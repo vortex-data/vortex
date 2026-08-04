@@ -218,5 +218,8 @@
   },
   "vortex-zigzag": {
     "zigzag_decode": 1
+  },
+  "vortex-zstd": {
+    "filter_zstd": 10
   }
 }
