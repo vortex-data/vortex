@@ -175,9 +175,9 @@ impl PruningState {
                 let zones_array = zones_eval.await?.execute::<StructArray>(&mut ctx)?;
                 // SAFETY: zoned layout validation checked that this zones child was
                 // written from the same column dtype and aggregate stats-table schema.
-                Ok(unsafe {
+                unsafe {
                     ZoneMap::new_unchecked(dtype, zones_array, aggregate_fns, zone_len, row_count)
-                })
+                }
             }
             .map_err(Arc::new)
             .boxed()

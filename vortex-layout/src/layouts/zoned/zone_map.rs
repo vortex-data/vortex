@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
@@ -25,10 +26,14 @@ use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::FieldName;
+use vortex_array::dtype::StructFields;
 use vortex_array::scalar_fn::EmptyOptions;
+use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
@@ -39,8 +44,6 @@ use vortex_expr::ScalarFnExprExt;
 use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::lambda::row_count::RowCount;
-use vortex_expr::lambda::row_count::contains_row_count;
-use vortex_expr::lambda::row_count::substitute_row_count;
 use vortex_expr::lit;
 use vortex_expr::root;
 use vortex_expr::stats::bind::StatBinder;
@@ -63,10 +66,12 @@ pub struct ZoneMap {
     array: StructArray,
     // Aggregate functions stored in the zone map, ordered by their stats-table fields.
     aggregate_fns: Arc<[AggregateFnRef]>,
-    // The length of each zone in the zone map.
-    zone_len: u64,
-    // Number of rows that the zone map covers
-    row_count: u64,
+    // Resolved stats-table column name for each entry of `aggregate_fns`, if present.
+    aggregate_field_names: Arc<[Option<FieldName>]>,
+    // Stats table with the per-zone row-count column appended.
+    scope: StructArray,
+    // Name of the row-count column in `scope`.
+    row_count_field: FieldName,
 }
 
 impl ZoneMap {
@@ -85,7 +90,7 @@ impl ZoneMap {
         }
 
         // SAFETY: We checked that the array matches the expected stats-table schema.
-        Ok(unsafe { Self::new_unchecked(column_dtype, array, aggregate_fns, zone_len, row_count) })
+        unsafe { Self::new_unchecked(column_dtype, array, aggregate_fns, zone_len, row_count) }
     }
 
     pub(super) unsafe fn new_unchecked(
@@ -94,14 +99,27 @@ impl ZoneMap {
         aggregate_fns: Arc<[AggregateFnRef]>,
         zone_len: u64,
         row_count: u64,
-    ) -> Self {
-        Self {
+    ) -> VortexResult<Self> {
+        let (scope, row_count_field) = pruning_scope(&array, zone_len, row_count)?;
+        let aggregate_field_names = aggregate_fns
+            .iter()
+            .map(|aggregate_fn| {
+                let field_name = FieldName::from(aggregate_fn.to_string());
+                array
+                    .unmasked_field_by_name_opt(&field_name)
+                    .is_some()
+                    .then_some(field_name)
+            })
+            .collect();
+
+        Ok(Self {
             column_dtype,
             array,
             aggregate_fns,
-            zone_len,
-            row_count,
-        }
+            aggregate_field_names,
+            scope,
+            row_count_field,
+        })
     }
 
     /// Returns the [`DType`] of the statistics table given a set of statistics and column [`DType`].
@@ -126,7 +144,7 @@ impl ZoneMap {
         }
 
         // SAFETY: We checked that the array matches the expected legacy stats-table schema.
-        Ok(unsafe { Self::new_unchecked(column_dtype, array, Arc::new([]), zone_len, row_count) })
+        unsafe { Self::new_unchecked(column_dtype, array, Arc::new([]), zone_len, row_count) }
     }
 
     /// Apply a pruning predicate to this zone map.
@@ -135,13 +153,8 @@ impl ZoneMap {
     /// [`BoundExpressionPruneExt::falsify`]. The returned mask has one value per zone, where
     /// `true` means the zone cannot contain matching rows and can be skipped.
     ///
-    /// If the predicate contains [`row_count`][vortex_expr::lambda::row_count]
-    /// placeholders, they are replaced after [`ArrayRef::apply_bound`] with per-zone
-    /// counts derived from `zone_len` and `row_count`. Uniform zones use a
-    /// [`ConstantArray`]; a short final zone uses a run-end encoded array.
-    /// `row_count` is a layout property rather than a stored stats field, and the
-    /// final zone may be shorter than the nominal zone length, so it is materialized
-    /// only after the predicate has been lowered to the zone-map table.
+    /// Row-count placeholders are resolved during lowering against a per-zone column that
+    /// [`pruning_scope`] materializes, so the lowered predicate is directly evaluable.
     ///
     /// [`BoundExpressionPruneExt::falsify`]: vortex_expr::stats::rewrite::BoundExpressionPruneExt::falsify
     pub fn prune(
@@ -154,36 +167,68 @@ impl ZoneMap {
     }
 
     /// Apply a predicate that [`Self::lower_stats`] already lowered to this zone map's
-    /// stats table.
+    /// pruning scope.
     ///
-    /// Lowering depends only on the column and stats-table dtypes, so callers that evaluate
+    /// Lowering depends only on the column and scope dtypes, so callers that evaluate
     /// the same predicate many times lower it once and call this function for each evaluation.
     pub(super) fn prune_lowered(
         &self,
         predicate: &BoundExpression,
         session: &VortexSession,
     ) -> VortexResult<Mask> {
-        let mut ctx = session.create_execution_ctx();
-        let num_zones = self.array.len();
-
-        let array = self.array.clone().into_array();
-        let applied = array.apply_bound(predicate)?;
-
-        if !contains_row_count(&applied) {
-            return null_as_false_mask(applied, &mut ctx);
+        if let Some(scalar) = predicate.as_opt::<Literal>() {
+            let len = self.scope.len();
+            return Ok(match scalar.as_bool().value() {
+                Some(true) => Mask::new_true(len),
+                Some(false) | None => Mask::new_false(len),
+            });
         }
 
-        let row_count_array = row_count_array(self.zone_len, self.row_count, num_zones)?;
-        let substituted = substitute_row_count(applied, &row_count_array)?;
-        null_as_false_mask(substituted, &mut ctx)
+        let mut ctx = session.create_execution_ctx();
+        let applied = self.scope.clone().into_array().apply_bound(predicate)?;
+        null_as_false_mask(applied, &mut ctx)
     }
 
-    /// Rewrite the stats references in `predicate` into expressions over the stats table.
+    /// Rewrite the stats references in `predicate` into expressions over the pruning scope.
     pub(super) fn lower_stats(&self, predicate: BoundExpression) -> VortexResult<BoundExpression> {
-        let binder = ZoneMapStatsBinder { zone_map: self };
+        let binder = ZoneMapStatsBinder {
+            zone_map: self,
+            scope_dtype: self.scope.dtype(),
+            bound: RefCell::default(),
+        };
         bind_stats(predicate, &binder)
     }
 }
+
+/// Append a per-zone row-count column to the stats table under a collision-free field name.
+fn pruning_scope(
+    array: &StructArray,
+    zone_len: u64,
+    row_count: u64,
+) -> VortexResult<(StructArray, FieldName)> {
+    let row_counts = row_count_array(zone_len, row_count, array.len())?;
+    let row_count_field = row_count_field_name(array.struct_fields());
+    let scope = array
+        .with_column(row_count_field.clone(), row_counts)
+        .vortex_expect("row-count column matches the stats table length");
+
+    Ok((scope, row_count_field))
+}
+
+/// Pick a column name unused by `stats_fields` (`StructFields` resolves duplicates to the first).
+fn row_count_field_name(stats_fields: &StructFields) -> FieldName {
+    if stats_fields.find(ROW_COUNT_FIELD).is_none() {
+        return FieldName::from(ROW_COUNT_FIELD);
+    }
+
+    let mut name = String::from(ROW_COUNT_FIELD);
+    while stats_fields.find(&name).is_some() {
+        name.push('_');
+    }
+    FieldName::from(name)
+}
+
+const ROW_COUNT_FIELD: &str = "row_count";
 
 /// This is equivalent to `fill_null(false)?.execute::<Mask>(ctx)`.
 /// However, in the case of very frequend and very short operations the cost of
@@ -214,6 +259,9 @@ fn null_as_false_mask(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<M
 
 struct ZoneMapStatsBinder<'a> {
     zone_map: &'a ZoneMap,
+    scope_dtype: &'a DType,
+    // Per-pass cache of lowered aggregates to avoid re-binding repeated stats.
+    bound: RefCell<Vec<(AggregateFnRef, Option<BoundExpression>)>>,
 }
 
 impl StatBinder for ZoneMapStatsBinder<'_> {
@@ -232,6 +280,34 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
             "Stats predicate root dtype does not match zone-map column dtype"
         );
 
+        if let Some((_, cached)) = self
+            .bound
+            .borrow()
+            .iter()
+            .find(|(cached_fn, _)| cached_fn == aggregate_fn)
+        {
+            return Ok(cached.clone());
+        }
+
+        let bound = self.bind_aggregate_uncached(aggregate_fn)?;
+        self.bound
+            .borrow_mut()
+            .push((aggregate_fn.clone(), bound.clone()));
+        Ok(bound)
+    }
+
+    fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>> {
+        get_item(self.zone_map.row_count_field.clone(), root())
+            .bind(self.scope_dtype)
+            .map(Some)
+    }
+}
+
+impl ZoneMapStatsBinder<'_> {
+    fn bind_aggregate_uncached(
+        &self,
+        aggregate_fn: &AggregateFnRef,
+    ) -> VortexResult<Option<BoundExpression>> {
         if let Some(stat_expr) = self.zone_map.aggregate_field_expr(aggregate_fn) {
             return Ok(Some(self.bind_target(stat_expr)?));
         }
@@ -278,16 +354,22 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
 
         Ok(None)
     }
-}
 
-impl ZoneMapStatsBinder<'_> {
     fn bind_target(&self, expr: Expression) -> VortexResult<BoundExpression> {
-        expr.bind(self.zone_map.array.dtype())
+        expr.bind(self.scope_dtype)
     }
 }
 
 impl ZoneMap {
     fn aggregate_field_expr(&self, requested: &AggregateFnRef) -> Option<Expression> {
+        // Fast path: match a stored aggregate directly without formatting its display name.
+        if let Some(field_name) = self.stored_field_name(requested) {
+            return Some(aggregate_result_expr(
+                requested,
+                get_item(field_name.clone(), root()),
+            ));
+        }
+
         let field_name = requested.to_string();
         if self.array.unmasked_field_by_name_opt(&field_name).is_some() {
             return Some(aggregate_result_expr(
@@ -297,24 +379,38 @@ impl ZoneMap {
         }
 
         let mut approximate = None;
-        for stored in self.aggregate_fns.iter() {
-            let field_name = stored.to_string();
-            if self.array.unmasked_field_by_name_opt(&field_name).is_none() {
-                continue;
-            }
-
+        for (stored, field_name) in self.stored_fields() {
             match stored.can_satisfy(requested) {
                 AggregateFnSatisfaction::Exact => {
-                    return Some(aggregate_result_expr(stored, get_item(field_name, root())));
+                    return Some(aggregate_result_expr(
+                        stored,
+                        get_item(field_name.clone(), root()),
+                    ));
                 }
                 AggregateFnSatisfaction::Approximate => {
-                    approximate = Some(aggregate_result_expr(stored, get_item(field_name, root())));
+                    approximate = Some(aggregate_result_expr(
+                        stored,
+                        get_item(field_name.clone(), root()),
+                    ));
                 }
                 AggregateFnSatisfaction::No => {}
             }
         }
 
         approximate
+    }
+
+    fn stored_field_name(&self, requested: &AggregateFnRef) -> Option<&FieldName> {
+        self.stored_fields()
+            .find(|(stored, _)| *stored == requested)
+            .map(|(_, field_name)| field_name)
+    }
+
+    fn stored_fields(&self) -> impl Iterator<Item = (&AggregateFnRef, &FieldName)> {
+        self.aggregate_fns
+            .iter()
+            .zip(self.aggregate_field_names.iter())
+            .filter_map(|(stored, field_name)| Some((stored, field_name.as_ref()?)))
     }
 
     fn stat_field_expr(&self, stat: Stat) -> Option<Expression> {
@@ -402,8 +498,11 @@ mod tests {
     use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::StructFields;
+    use vortex_array::scalar::Scalar;
     use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
@@ -412,6 +511,8 @@ mod tests {
     use vortex_expr::BoundExpression;
     use vortex_expr::Expression;
     use vortex_expr::cast;
+    use vortex_expr::eq;
+    use vortex_expr::get_item;
     use vortex_expr::is_not_null;
     use vortex_expr::lit;
     use vortex_expr::not_eq;
@@ -420,9 +521,12 @@ mod tests {
     use vortex_expr::stats::all_null;
     use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
     use vortex_functions::expr::is_null;
+    use vortex_functions::expr::list_contains;
     use vortex_mask::Mask;
 
+    use crate::layouts::zoned::zone_map::ROW_COUNT_FIELD;
     use crate::layouts::zoned::zone_map::ZoneMap;
+    use crate::layouts::zoned::zone_map::row_count_field_name;
     use crate::test::SESSION;
 
     fn falsify(expr: &Expression, dtype: DType) -> BoundExpression {
@@ -484,21 +588,16 @@ mod tests {
             Validity::AllValid,
         )
         .into_array();
-        let zone_map = ZoneMap::try_new_legacy(
+        let message = ZoneMap::try_new_legacy(
             PType::U64.into(),
             StructArray::from_fields(&[("null_count", null_counts)]).unwrap(),
             Arc::new([Stat::NullCount]),
             zone_len,
             row_count,
         )
-        .unwrap();
-
-        let pruning_expr = falsify(&is_not_null(root()), PType::U64.into());
-        let message = zone_map
-            .prune(&pruning_expr, &SESSION)
-            .err()
-            .map(|err| err.to_string())
-            .unwrap_or_default();
+        .err()
+        .map(|err| err.to_string())
+        .unwrap_or_default();
         assert!(
             message.contains("more than the"),
             "zone_len {zone_len} x {num_zones} zones over {row_count} rows should have been \
@@ -687,6 +786,105 @@ mod tests {
                 .to_string()
                 .contains("Array dtype does not match expected zone map dtype")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stat_column_cannot_shadow_the_row_count_field() -> VortexResult<()> {
+        let zone_map = unsafe {
+            ZoneMap::new_unchecked(
+                PType::U64.into(),
+                StructArray::from_fields(&[
+                    (
+                        "null_count",
+                        PrimitiveArray::new(buffer![0u64, 4, 2], Validity::AllValid).into_array(),
+                    ),
+                    (
+                        ROW_COUNT_FIELD,
+                        PrimitiveArray::new(buffer![999u64, 999, 999], Validity::AllValid)
+                            .into_array(),
+                    ),
+                ])?,
+                Arc::new([]),
+                4,
+                10,
+            )?
+        };
+
+        assert_ne!(zone_map.row_count_field.as_ref(), ROW_COUNT_FIELD);
+
+        let expr = is_not_null(root());
+        let pruning_expr = falsify(&expr, PType::U64.into());
+        let mask = zone_map.prune(&pruning_expr, &SESSION)?;
+        assert_arrays_eq!(
+            mask.into_array(),
+            BoolArray::from_iter([false, true, true]),
+            &mut SESSION.create_execution_ctx()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn row_count_field_name_keeps_looking_until_it_is_free() {
+        let taken = StructFields::new(
+            FieldNames::from(["row_count", "row_count_"]),
+            vec![PType::U64.into(), PType::U64.into()],
+        );
+        assert_eq!(row_count_field_name(&taken).as_ref(), "row_count__");
+
+        let free = StructFields::new(FieldNames::from(["max"]), vec![PType::U64.into()]);
+        assert_eq!(row_count_field_name(&free).as_ref(), ROW_COUNT_FIELD);
+    }
+
+    #[test]
+    fn constant_predicate_skips_per_zone_evaluation() -> VortexResult<()> {
+        let zone_map = ZoneMap::try_new(
+            PType::U64.into(),
+            StructArray::try_new(FieldNames::empty(), vec![], 3, Validity::NonNullable)?,
+            Arc::new([]),
+            4,
+            10,
+        )?;
+
+        let empty_list = Scalar::list(
+            Arc::new(DType::Primitive(PType::U64, Nullability::NonNullable)),
+            vec![],
+            Nullability::NonNullable,
+        );
+        let expr = list_contains(lit(empty_list), root());
+        let pruning_expr = falsify(&expr, PType::U64.into());
+        let mask = zone_map.prune(&pruning_expr, &SESSION)?;
+        assert_arrays_eq!(
+            mask.into_array(),
+            BoolArray::from_iter([true, true, true]),
+            &mut SESSION.create_execution_ctx()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_proofs_collapse_during_lowering() -> VortexResult<()> {
+        let zone_map = ZoneMap::try_new_legacy(
+            PType::U64.into(),
+            StructArray::from_fields(&[(
+                "null_count",
+                PrimitiveArray::new(buffer![0u64, 4, 2], Validity::AllValid).into_array(),
+            )])?,
+            Arc::new([Stat::NullCount]),
+            4,
+            10,
+        )?;
+        let scope_dtype = zone_map.scope.dtype();
+
+        let pruning_expr = falsify(&is_not_null(root()), PType::U64.into());
+        let lowered = zone_map.lower_stats(pruning_expr)?;
+
+        let expected = eq(
+            get_item("null_count", root()),
+            get_item(ROW_COUNT_FIELD, root()),
+        )
+        .bind(scope_dtype)?;
+        assert_eq!(lowered, expected);
         Ok(())
     }
 }

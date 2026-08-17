@@ -12,16 +12,23 @@
 //! by a caller: zone-map field references, file-level stat literals, or typed nulls for missing
 //! stats. This lets all callers share the same falsification rules while keeping layout-specific
 //! stat storage behind [`StatBinder`].
+//!
+//! Binding also resolves [`RowCount`] placeholders and collapses duplicate boolean operands
+//! (`a or a`, `a and a`) produced when independent rewrite rules lower to the same expression.
 
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_error::VortexResult;
 
 use crate::BoundExpression;
 use crate::bound::lit;
+use crate::lambda::row_count::RowCount;
 use crate::stats::stat_fn::StatFn;
 use crate::traversal::NodeExt;
+use crate::traversal::NodeRewriter;
 use crate::traversal::Transformed;
 
 /// A target that can bind abstract statistics to concrete expressions.
@@ -42,6 +49,11 @@ pub trait StatBinder {
         stat_dtype: &DType,
     ) -> VortexResult<Option<BoundExpression>>;
 
+    /// Bind the row count covered by each row of the stats scope.
+    ///
+    /// Returns `Ok(None)` if unknown. The returned expression must not contain [`RowCount`].
+    fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>>;
+
     /// Expression to use when a stat is unavailable.
     ///
     /// The default is a nullable null literal, which preserves three-valued
@@ -51,7 +63,7 @@ pub trait StatBinder {
     }
 }
 
-/// Bind all `vortex.stat` expressions in `predicate`.
+/// Bind all `vortex.stat` and `vortex.row_count` expressions in `predicate`.
 ///
 /// The predicate is usually the output of a stats rewrite rule. Rewrite rules
 /// are responsible for expressing stat semantics; binding maps aggregate-backed
@@ -60,18 +72,47 @@ pub fn bind_stats<B: StatBinder + ?Sized>(
     predicate: BoundExpression,
     binder: &B,
 ) -> VortexResult<BoundExpression> {
-    Ok(predicate
-        .transform_down(|expr| {
-            if !expr.is::<StatFn>() {
-                return Ok(Transformed::no(expr));
-            }
+    let mut rewriter = StatsRewriter { binder };
+    Ok(predicate.rewrite(&mut rewriter)?.into_inner())
+}
 
-            match bind_stat_fn(&expr, binder)? {
-                Some(bound) => Ok(Transformed::yes(bound)),
-                None => Ok(Transformed::yes(binder.missing_stat(expr.dtype().clone())?)),
-            }
-        })?
-        .into_inner())
+struct StatsRewriter<'a, B: ?Sized> {
+    binder: &'a B,
+}
+
+impl<B: StatBinder + ?Sized> NodeRewriter for StatsRewriter<'_, B> {
+    type NodeTy = BoundExpression;
+
+    fn visit_down(&mut self, expr: BoundExpression) -> VortexResult<Transformed<BoundExpression>> {
+        // Traversal recurses into substituted children, resolving binder-emitted `RowCount` in one pass.
+        let bound = if expr.is::<StatFn>() {
+            bind_stat_fn(&expr, self.binder)?
+        } else if expr.is::<RowCount>() {
+            self.binder.bind_row_count()?
+        } else {
+            return Ok(Transformed::no(expr));
+        };
+
+        match bound {
+            Some(bound) => Ok(Transformed::yes(bound)),
+            None => Ok(Transformed::yes(
+                self.binder.missing_stat(expr.dtype().clone())?,
+            )),
+        }
+    }
+
+    fn visit_up(&mut self, expr: BoundExpression) -> VortexResult<Transformed<BoundExpression>> {
+        // `a or a` and `a and a` are idempotent under Kleene three-valued logic.
+        let is_duplicate = expr
+            .as_opt::<Boolean>()
+            .is_some_and(|operator| matches!(operator, BooleanOperator::Or | BooleanOperator::And))
+            && expr.child(0) == expr.child(1);
+
+        if is_duplicate {
+            return Ok(Transformed::yes(expr.child(0).clone()));
+        }
+        Ok(Transformed::no(expr))
+    }
 }
 
 fn bind_stat_fn(
@@ -92,20 +133,26 @@ fn null_expr(dtype: DType) -> VortexResult<BoundExpression> {
 
 #[cfg(test)]
 mod tests {
+    use vortex_array::aggregate_fn::fns::all_nan::AllNan;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::scalar_fn::EmptyOptions;
     use vortex_array::stats::Stat;
     use vortex_error::VortexResult;
 
     use super::*;
+    use crate::ScalarFnExprExt;
     use crate::and;
     use crate::col;
+    use crate::eq;
     use crate::get_item;
     use crate::is_not_null;
+    use crate::lambda::row_count::RowCount as RowCountFn;
     use crate::lit;
     use crate::or;
     use crate::root;
+    use crate::stats::all_nan;
     use crate::stats::all_non_nan;
     use crate::stats::nan_count;
 
@@ -144,6 +191,16 @@ mod tests {
             aggregate_fn: &AggregateFnRef,
             _stat_dtype: &DType,
         ) -> VortexResult<Option<BoundExpression>> {
+            if aggregate_fn.is::<AllNan>() && self.bind_nan_count {
+                return Ok(Some(
+                    eq(
+                        get_item("f_nan_count", root()),
+                        RowCountFn.new_expr(EmptyOptions, []),
+                    )
+                    .bind(&self.stats_scope)?,
+                ));
+            }
+
             let Some(stat) = Stat::from_aggregate_fn(aggregate_fn) else {
                 return Ok(None);
             };
@@ -155,6 +212,10 @@ mod tests {
             } else {
                 Ok(None)
             }
+        }
+
+        fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>> {
+            lit(10u64).bind(&self.stats_scope).map(Some)
         }
     }
 
@@ -177,6 +238,54 @@ mod tests {
         assert_eq!(
             bound,
             lit(Scalar::null(DType::Bool(Nullability::Nullable))).bind(&binder.stats_scope)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn binder_emitted_row_count_resolves_in_the_same_pass() -> VortexResult<()> {
+        let binder = TestBinder::new(true);
+
+        let bound = bind_stats(all_nan(col("f")).bind(&binder.input_scope)?, &binder)?;
+
+        assert_eq!(
+            bound,
+            eq(col("f_nan_count"), lit(10u64)).bind(&binder.stats_scope)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_proofs_collapse() -> VortexResult<()> {
+        let binder = TestBinder::new(true);
+
+        let predicate = or(
+            eq(nan_count(col("f")), RowCountFn.new_expr(EmptyOptions, [])),
+            all_nan(col("f")),
+        );
+        let bound = bind_stats(predicate.bind(&binder.input_scope)?, &binder)?;
+
+        assert_eq!(
+            bound,
+            eq(col("f_nan_count"), lit(10u64)).bind(&binder.stats_scope)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_proofs_are_both_kept() -> VortexResult<()> {
+        let binder = TestBinder::new(true);
+
+        let predicate = or(eq(nan_count(col("f")), lit(0u64)), all_nan(col("f")));
+        let bound = bind_stats(predicate.bind(&binder.input_scope)?, &binder)?;
+
+        assert_eq!(
+            bound,
+            or(
+                eq(col("f_nan_count"), lit(0u64)),
+                eq(col("f_nan_count"), lit(10u64)),
+            )
+            .bind(&binder.stats_scope)?
         );
         Ok(())
     }
