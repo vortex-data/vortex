@@ -272,7 +272,6 @@ static_assertions = "1.1"
 syn = { version = "3.0.4", features = ["full"] }
 sysinfo = "0.38.0"
 tabled = { version = "0.21.0", default-features = false }
-taffy = "0.12"
 tar = "0.4"
 target-lexicon = "0.13"
 temp-env = "0.3"

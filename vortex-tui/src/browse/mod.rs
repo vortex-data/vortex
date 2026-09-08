@@ -6,28 +6,24 @@
 use app::AppState;
 use app::KeyMode;
 use app::Tab;
+use arrays::ArrayView;
 use input::InputEvent;
 use input::InputKeyCode;
-use vortex::error::VortexExpect;
 use vortex::layout::layouts::flat::Flat;
 
 pub mod app;
+mod arrays;
 pub(crate) mod input;
+mod segments;
 pub mod ui;
+
+#[cfg(test)]
+mod tests;
 
 /// Scroll amount for single-line navigation (up/down arrows).
 const SCROLL_LINE: usize = 1;
 /// Scroll amount for page navigation (PageUp/PageDown).
 const SCROLL_PAGE: usize = 10;
-/// Scroll amount for segment grid line navigation.
-const SEGMENT_SCROLL_LINE: usize = 10;
-/// Scroll amount for segment grid page navigation.
-const SEGMENT_SCROLL_PAGE: usize = 100;
-/// Scroll amount for segment grid horizontal step.
-const SEGMENT_SCROLL_HORIZONTAL_STEP: usize = 20;
-/// Scroll amount for segment grid horizontal jump (Home/End).
-const SEGMENT_SCROLL_HORIZONTAL_JUMP: usize = 200;
-
 pub(crate) enum HandleResult {
     Continue,
     Exit,
@@ -37,9 +33,9 @@ pub(crate) enum HandleResult {
 fn navigate_layout_up(app: &mut AppState, amount: usize) {
     let amount_u16 = amount.try_into().unwrap_or(u16::MAX);
     if app.cursor.layout().is::<Flat>() {
-        app.tree_scroll_offset = app.tree_scroll_offset.saturating_sub(amount_u16);
+        app.array_state.move_vertical(false, amount);
     } else {
-        app.layouts_list_state.scroll_up_by(amount_u16);
+        app.layouts_table_state.scroll_up_by(amount_u16);
     }
 }
 
@@ -47,9 +43,9 @@ fn navigate_layout_up(app: &mut AppState, amount: usize) {
 fn navigate_layout_down(app: &mut AppState, amount: usize) {
     let amount_u16 = amount.try_into().unwrap_or(u16::MAX);
     if app.cursor.layout().is::<Flat>() {
-        app.tree_scroll_offset = app.tree_scroll_offset.saturating_add(amount_u16);
+        app.array_state.move_vertical(true, amount);
     } else {
-        app.layouts_list_state.scroll_down_by(amount_u16);
+        app.layouts_table_state.scroll_down_by(amount_u16);
     }
 }
 
@@ -57,6 +53,51 @@ fn navigate_layout_down(app: &mut AppState, amount: usize) {
 ///
 /// Returns [`HandleResult::Exit`] if the user pressed the quit key.
 pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> HandleResult {
+    if app.current_tab == Tab::Segments {
+        app.segment_state.load(app.vxf.footer());
+    }
+    if app.current_tab == Tab::Layout && app.cursor.layout().is::<Flat>() {
+        app.prepare_array_view();
+        match (&event.code, event.ctrl, event.alt) {
+            (InputKeyCode::Char('t'), false, false) | (InputKeyCode::Esc, false, false) => {
+                app.array_state.view = ArrayView::Tree;
+                return HandleResult::Continue;
+            }
+            (InputKeyCode::Char('v'), false, false)
+            | (InputKeyCode::Enter, false, false)
+            | (InputKeyCode::Right, false, false) => {
+                app.array_state.view = ArrayView::Values;
+                return HandleResult::Continue;
+            }
+            (InputKeyCode::Char('['), false, false) => {
+                app.array_state.move_column(false);
+                return HandleResult::Continue;
+            }
+            (InputKeyCode::Char(']'), false, false) => {
+                app.array_state.move_column(true);
+                return HandleResult::Continue;
+            }
+            (InputKeyCode::Home, ..) => {
+                app.array_state.move_vertical(false, usize::MAX);
+                return HandleResult::Continue;
+            }
+            (InputKeyCode::End, ..) => {
+                app.array_state.move_vertical(true, usize::MAX);
+                return HandleResult::Continue;
+            }
+            (InputKeyCode::PageUp, ..) => {
+                app.array_state
+                    .move_vertical(false, app.array_state.viewport_rows.max(1));
+                return HandleResult::Continue;
+            }
+            (InputKeyCode::PageDown, ..) => {
+                app.array_state
+                    .move_vertical(true, app.array_state.viewport_rows.max(1));
+                return HandleResult::Continue;
+            }
+            _ => {}
+        }
+    }
     // Check if we're in Query tab with SQL input focus - handle text input first
     #[cfg(feature = "native")]
     {
@@ -102,6 +143,9 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
     }
 
     match (&event.code, event.ctrl, event.alt, event.shift) {
+        (InputKeyCode::Char('m'), false, false, _) if app.current_tab == Tab::Segments => {
+            app.segment_state.map_view = !app.segment_state.map_view;
+        }
         (InputKeyCode::Char('q'), ..) => {
             return HandleResult::Exit;
         }
@@ -131,7 +175,7 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
         | (InputKeyCode::Char('k'), false, false, _)
         | (InputKeyCode::Char('p'), true, ..) => match app.current_tab {
             Tab::Layout => navigate_layout_up(app, SCROLL_LINE),
-            Tab::Segments => app.segment_grid_state.scroll_up(SEGMENT_SCROLL_LINE),
+            Tab::Segments => app.segment_state.move_vertical(false, 1),
             #[cfg(feature = "native")]
             Tab::Query => {
                 app.query_state.table_state.select_previous();
@@ -141,7 +185,7 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
         | (InputKeyCode::Char('j'), false, false, _)
         | (InputKeyCode::Char('n'), true, ..) => match app.current_tab {
             Tab::Layout => navigate_layout_down(app, SCROLL_LINE),
-            Tab::Segments => app.segment_grid_state.scroll_down(SEGMENT_SCROLL_LINE),
+            Tab::Segments => app.segment_state.move_vertical(true, 1),
             #[cfg(feature = "native")]
             Tab::Query => {
                 app.query_state.table_state.select_next();
@@ -150,7 +194,14 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
         (InputKeyCode::PageUp, ..) | (InputKeyCode::Char('v'), _, true, _) => {
             match app.current_tab {
                 Tab::Layout => navigate_layout_up(app, SCROLL_PAGE),
-                Tab::Segments => app.segment_grid_state.scroll_up(SEGMENT_SCROLL_PAGE),
+                Tab::Segments => app.segment_state.move_vertical(
+                    false,
+                    if app.segment_state.map_view {
+                        app.segment_state.visible_rows
+                    } else {
+                        10
+                    },
+                ),
                 #[cfg(feature = "native")]
                 Tab::Query => {
                     app.query_state.prepare_prev_page();
@@ -160,7 +211,14 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
         (InputKeyCode::PageDown, ..) | (InputKeyCode::Char('v'), true, ..) => {
             match app.current_tab {
                 Tab::Layout => navigate_layout_down(app, SCROLL_PAGE),
-                Tab::Segments => app.segment_grid_state.scroll_down(SEGMENT_SCROLL_PAGE),
+                Tab::Segments => app.segment_state.move_vertical(
+                    true,
+                    if app.segment_state.map_view {
+                        app.segment_state.visible_rows
+                    } else {
+                        10
+                    },
+                ),
                 #[cfg(feature = "native")]
                 Tab::Query => {
                     app.query_state.prepare_next_page();
@@ -168,31 +226,28 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
             }
         }
         (InputKeyCode::Home, ..) | (InputKeyCode::Char('<'), _, true, _) => match app.current_tab {
-            Tab::Layout => app.layouts_list_state.select_first(),
-            Tab::Segments => app
-                .segment_grid_state
-                .scroll_left(SEGMENT_SCROLL_HORIZONTAL_JUMP),
+            Tab::Layout => app.layouts_table_state.select_first(),
+            Tab::Segments => app.segment_state.table_state.select_first(),
             #[cfg(feature = "native")]
             Tab::Query => {
                 app.query_state.table_state.select_first();
             }
         },
         (InputKeyCode::End, ..) | (InputKeyCode::Char('>'), _, true, _) => match app.current_tab {
-            Tab::Layout => app.layouts_list_state.select_last(),
-            Tab::Segments => app
-                .segment_grid_state
-                .scroll_right(SEGMENT_SCROLL_HORIZONTAL_JUMP),
+            Tab::Layout => app.layouts_table_state.select_last(),
+            Tab::Segments => app.segment_state.table_state.select_last(),
             #[cfg(feature = "native")]
             Tab::Query => {
                 app.query_state.table_state.select_last();
             }
         },
+        (InputKeyCode::Enter, ..) if app.current_tab == Tab::Segments => {
+            app.open_selected_segment();
+        }
         (InputKeyCode::Enter, ..)
             if app.current_tab == Tab::Layout && app.cursor.layout().nchildren() > 0 =>
         {
-            let selected = app.layouts_list_state.selected().unwrap_or_default();
-            app.cursor = app.cursor.child(selected);
-            app.reset_layout_view_state();
+            app.enter_selected_child();
         }
         (InputKeyCode::Left, ..)
         | (InputKeyCode::Char('h'), false, false, _)
@@ -201,9 +256,8 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
                 app.cursor = app.cursor.parent();
                 app.reset_layout_view_state();
             }
-            Tab::Segments => app
-                .segment_grid_state
-                .scroll_left(SEGMENT_SCROLL_HORIZONTAL_STEP),
+            Tab::Segments if app.segment_state.map_view => app.segment_state.move_horizontal(false),
+            Tab::Segments => app.segment_state.table_state.select_previous(),
             #[cfg(feature = "native")]
             Tab::Query => {
                 app.query_state.horizontal_scroll =
@@ -213,10 +267,9 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
         (InputKeyCode::Right, ..)
         | (InputKeyCode::Char('l'), false, false, _)
         | (InputKeyCode::Char('b'), _, true, _) => match app.current_tab {
-            Tab::Layout => {}
-            Tab::Segments => app
-                .segment_grid_state
-                .scroll_right(SEGMENT_SCROLL_HORIZONTAL_STEP),
+            Tab::Layout => app.enter_selected_child(),
+            Tab::Segments if app.segment_state.map_view => app.segment_state.move_horizontal(true),
+            Tab::Segments => app.open_selected_segment(),
             #[cfg(feature = "native")]
             Tab::Query => {
                 let max_col = app.query_state.column_count().saturating_sub(1);
@@ -227,14 +280,7 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
         },
 
         (InputKeyCode::Char('/'), ..) | (InputKeyCode::Char('s'), true, ..) => {
-            #[cfg(feature = "native")]
-            if app.current_tab == Tab::Query {
-                // Don't enter search mode from query tab
-            } else {
-                app.key_mode = KeyMode::Search;
-            }
-            #[cfg(not(feature = "native"))]
-            {
+            if app.current_tab == Tab::Layout && app.cursor.layout().nchildren() > 0 {
                 app.key_mode = KeyMode::Search;
             }
         }
@@ -287,45 +333,27 @@ pub(crate) fn handle_search_mode(app: &mut AppState, event: InputEvent) -> Handl
         (InputKeyCode::Home, ..) | (InputKeyCode::Char('<'), _, true, _)
             if app.current_tab == Tab::Layout =>
         {
-            app.layouts_list_state.select_first();
+            app.layouts_table_state.select_first();
         }
         (InputKeyCode::End, ..) | (InputKeyCode::Char('>'), _, true, _)
             if app.current_tab == Tab::Layout =>
         {
-            app.layouts_list_state.select_last();
+            app.layouts_table_state.select_last();
         }
 
         (InputKeyCode::Enter, ..) => {
-            if app.current_tab == Tab::Layout
-                && app.cursor.layout().nchildren() > 0
-                && let Some(selected) = app.layouts_list_state.selected()
-            {
-                app.cursor = match app.filter.as_ref() {
-                    None => app.cursor.child(selected),
-                    Some(filter) => {
-                        let child_idx = filter
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, show)| show.then_some(idx))
-                            .nth(selected)
-                            .vortex_expect("There must be a selected item in the filter");
-
-                        app.cursor.child(child_idx)
-                    }
-                };
-
-                app.reset_layout_view_state();
-                app.clear_search();
-                app.key_mode = KeyMode::Normal;
+            if app.current_tab == Tab::Layout {
+                app.enter_selected_child();
             }
         }
 
         (InputKeyCode::Backspace, ..) | (InputKeyCode::Char('h'), true, ..) => {
             app.search_filter.pop();
+            app.layouts_table_state.select_first();
         }
 
         (InputKeyCode::Char(c), false, false, _) => {
-            app.layouts_list_state.select_first();
+            app.layouts_table_state.select_first();
             app.search_filter.push(*c);
         }
 

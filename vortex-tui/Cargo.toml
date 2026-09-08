@@ -14,7 +14,6 @@ version = { workspace = true }
 [features]
 default = ["native"]
 native = [
-    "dep:arrow-array",
     "dep:arrow-schema",
     "dep:clap",
     "dep:crossterm",
@@ -41,6 +40,8 @@ test = false
 [dependencies]
 # Shared dependencies
 anyhow = { workspace = true }
+arrow-array = { workspace = true }
+arrow-cast = { workspace = true }
 flatbuffers = { workspace = true }
 futures = { workspace = true }
 fuzzy-matcher = { workspace = true }
@@ -49,7 +50,6 @@ itertools = { workspace = true }
 ratatui = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-taffy = { workspace = true }
 vortex = { version = "0.1.0", path = "../vortex", default-features = false, features = [
     "files",
     "parquet-variant",
@@ -58,7 +58,6 @@ vortex = { version = "0.1.0", path = "../vortex", default-features = false, feat
 vortex-arrow = { workspace = true }
 
 # Native-only dependencies (gated behind "native" feature)
-arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"], optional = true }
 crossterm = { workspace = true, features = ["event-stream"], optional = true }
@@ -90,6 +89,9 @@ web-sys = { version = "0.3.85", features = [
     "HtmlInputElement",
     "Window",
 ] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/{ version }/vx-{ target }{ archive-suffix }"

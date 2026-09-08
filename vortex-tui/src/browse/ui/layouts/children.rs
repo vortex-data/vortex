@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use humansize::DECIMAL;
+use humansize::format_size;
+use ratatui::prelude::*;
+use ratatui::widgets::Block;
+use ratatui::widgets::BorderType;
+use ratatui::widgets::Borders;
+use ratatui::widgets::Cell;
+use ratatui::widgets::Paragraph;
+use ratatui::widgets::Row;
+use ratatui::widgets::Table;
+use ratatui::widgets::Wrap;
+
+use crate::browse::app::AppState;
+use crate::browse::app::LayoutSummary;
+use crate::browse::ui::dtype::dtype_color;
+use crate::browse::ui::dtype::dtype_details;
+use crate::browse::ui::dtype::dtype_label;
+use crate::browse::ui::dtype::dtype_summary;
+use crate::browse::ui::format::row_count_label;
+use crate::browse::ui::theme::selection_style;
+
+fn container(title: impl Into<Line<'static>>) -> Block<'static> {
+    Block::new()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Color::DarkGray)
+}
+
+fn fraction(size: usize, total: usize) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        size as f64 / total as f64
+    }
+}
+
+fn size_bar(size: usize, total: usize) -> String {
+    const WIDTH: usize = 8;
+    const PARTIAL: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+    let units = if total == 0 {
+        0
+    } else {
+        usize::try_from(
+            (size as u128 * (WIDTH * 8) as u128)
+                .div_ceil(total as u128)
+                .min((WIDTH * 8) as u128),
+        )
+        .unwrap_or(WIDTH * 8)
+    };
+    let full = units / 8;
+    let remainder = units % 8;
+    format!(
+        "{}{}{}",
+        "█".repeat(full),
+        PARTIAL[remainder],
+        "░".repeat(WIDTH - full - usize::from(remainder > 0))
+    )
+}
+
+pub(super) fn render_children_list(app: &mut AppState, area: Rect, buf: &mut Buffer) {
+    let visible = app.visible_children();
+    let count = visible.len();
+    let selected = if count == 0 {
+        None
+    } else {
+        Some(
+            app.layouts_table_state
+                .selected()
+                .unwrap_or_default()
+                .min(count - 1),
+        )
+    };
+    app.layouts_table_state.select(selected);
+
+    let (list_area, detail_area) = if area.width >= 110 {
+        let [list, detail] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(34)]).areas(area);
+        (list, Some(detail))
+    } else {
+        (area, None)
+    };
+    let mut block = container(format!(
+        " Child layouts · {count}/{} ",
+        app.cursor.children().len()
+    ));
+    if let Some(selected) = selected {
+        block = block.title_bottom(format!(
+            " {}/{} · {} · {} ",
+            selected + 1,
+            count,
+            app.cursor.children()[visible[selected]].name,
+            dtype_summary(app.cursor.children()[visible[selected]].layout.dtype())
+        ));
+    }
+    let inner = block.inner(list_area);
+    block.render(list_area, buf);
+    if count == 0 {
+        let message = if app.search_filter.is_empty() {
+            "This layout has no children."
+        } else {
+            "No matching layouts. Esc clears the search."
+        };
+        Paragraph::new(message)
+            .wrap(Wrap { trim: false })
+            .render(inner, buf);
+        return;
+    }
+
+    let wide = inner.width >= 70;
+    let medium = inner.width >= 50;
+    let type_width = if inner.width >= 80 { 12 } else { 10 };
+    let mut headings = vec!["Name"];
+    let mut widths = vec![Constraint::Min(8)];
+    if wide {
+        headings.push("Encoding");
+        widths.push(Constraint::Length(8));
+    }
+    if medium {
+        headings.extend(["Type", "Rows"]);
+        widths.extend([Constraint::Length(type_width), Constraint::Length(7)]);
+    }
+    headings.extend(["Data bytes", "% parent"]);
+    widths.extend([Constraint::Length(10), Constraint::Length(8)]);
+    if wide {
+        headings.push("Size");
+        widths.push(Constraint::Length(8));
+    }
+
+    let total = app.cursor.total_size();
+    let rows = visible
+        .iter()
+        .map(|&index| {
+            let child = &app.cursor.children()[index];
+            let color = dtype_color(child.layout.dtype());
+            let mut cells =
+                vec![Cell::from(child.name.clone()).style(Style::new().fg(color).bold())];
+            if wide {
+                cells.push(Cell::from(
+                    child
+                        .layout
+                        .encoding_id()
+                        .as_ref()
+                        .trim_start_matches("vortex.")
+                        .to_string(),
+                ));
+            }
+            if medium {
+                cells.push(
+                    Cell::from(dtype_label(child.layout.dtype(), usize::from(type_width)))
+                        .style(color),
+                );
+                cells.push(Cell::from(row_count_label(child.layout.row_count())));
+            }
+            cells.push(Cell::from(format_size(child.total_size, DECIMAL)));
+            cells.push(Cell::from(format!(
+                "{:>6.1}%",
+                fraction(child.total_size, total) * 100.0
+            )));
+            if wide {
+                cells.push(Cell::from(size_bar(child.total_size, total)).style(color));
+            }
+            Row::new(cells)
+        })
+        .collect::<Vec<_>>();
+    StatefulWidget::render(
+        Table::new(rows, widths)
+            .header(
+                Row::new(headings)
+                    .style(Style::new().fg(Color::Gray).bold())
+                    .bottom_margin(1),
+            )
+            .row_highlight_style(selection_style())
+            .highlight_symbol("› "),
+        inner,
+        buf,
+        &mut app.layouts_table_state,
+    );
+
+    if let (Some(detail), Some(selected)) = (detail_area, selected) {
+        render_selection(
+            &app.cursor.children()[visible[selected]],
+            total,
+            detail,
+            buf,
+        );
+    }
+}
+
+fn render_selection(child: &LayoutSummary, parent_size: usize, area: Rect, buf: &mut Buffer) {
+    let density = if child.layout.row_count() == 0 {
+        "—".to_string()
+    } else {
+        format!(
+            "{:.2} B/row",
+            child.total_size as f64 / child.layout.row_count() as f64
+        )
+    };
+    let mut lines = vec![
+        Line::from(child.name.clone())
+            .style(Style::new().fg(dtype_color(child.layout.dtype())).bold()),
+        Line::from(child.layout.encoding_id().to_string()).dark_gray(),
+        Line::default(),
+        Line::from(format!("Rows          {}", child.layout.row_count())),
+        Line::from(format!("Segments      {}", child.segments.len())),
+        Line::from(format!(
+            "Data bytes    {}",
+            format_size(child.total_size, DECIMAL)
+        )),
+        Line::from(format!(
+            "Of parent     {:.1}%",
+            fraction(child.total_size, parent_size) * 100.0
+        )),
+        Line::from(format!("Density       {density}")),
+    ];
+    lines.extend(dtype_details(child.layout.dtype()));
+    Paragraph::new(lines)
+        .block(container(" Selection ").title_bottom(" Enter / → to explore "))
+        .wrap(Wrap { trim: false })
+        .render(area, buf);
+}

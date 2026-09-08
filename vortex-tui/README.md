@@ -53,6 +53,39 @@ Opening an interactive TUI to browse the sample file:
 vx browse ./vortex-bench/data/tpch/1/vortex_compressed/nation.vortex
 ```
 
+The layout browser shows each child's encoding, type, row count, and encoded data size, with
+size bars and percentages relative to its parent. On wide terminals, a selection pane also
+shows segment counts and bytes per row. The segment byte map highlights the selected child's
+segments at their file offsets; gaps remain visible, and the map ends at the last data segment
+(it excludes the footer). Shared segments are counted once in each subtree's size.
+
+Use `↑`/`↓` or `j`/`k` to select, `Enter`/`→`/`l` to explore, and `←`/`h` to return to the
+parent. Breadcrumbs show the current path. Press `/` to filter child names, `Esc` to clear the
+filter, and `Tab` to switch between layouts, segments, and SQL queries (native builds).
+Columns and the selection pane adapt to the terminal width.
+
+Dtypes use compact labels such as `ts[µs]?`, `list<i64>`, and `dec(38,2)`. A trailing `?`
+means nullable; `tz` on a timestamp indicates a timezone, which is shown in full in the
+selection pane along with the storage type. Nested types show their child types in that pane.
+
+The Segments tab opens a navigable map with columns side by side and their segments stacked
+below. Use `←`/`→` or `h`/`l` to move between columns, `↑`/`↓` or `j`/`k` to move between
+segments, and `Enter` to open the selected segment's first referencing layout. Press `m` to
+switch to a table in physical file order; both views share selection and highlight the same
+byte range. The selection pane shows exact offsets, row range, alignment, and preceding gap.
+Shared segments appear once, with their additional references listed in the selection pane;
+unreferenced segments have their own map column. `PageUp`/`PageDown` page and `Home`/`End`
+jump to the first/last physical segment.
+
+Inside a flat layout, the encoding tree shows each array's encoding, dtype, row count, and size.
+Select an array with `↑`/`↓`, then press `v` or `Enter` to inspect its values; `t` or `Esc`
+returns to the tree. This also works for child arrays such as dictionary codes and values.
+The values table shows row numbers and typed columns, quotes strings, and marks nulls explicitly.
+Use `PageUp`/`PageDown` and `Home`/`End` to browse rows, and `[`/`]` to select columns.
+The selected cell has a wider preview below the table. Values are decoded and cached in pages
+of 100 rows; individual previews are limited to 4,096 characters. Statistics arrays open in the
+values view automatically and support the same navigation.
+
 ### Inspecting File Footer
 
 The `inspect` subcommand allows you to examine the internal structure of a Vortex file at different levels:
@@ -136,6 +169,23 @@ Requires `wasm-pack` (`cargo install wasm-pack`).
 - The Query tab (DataFusion SQL) is only available in native builds.
 
 ## Development
+
+For a smaller development binary, use `cargo vx-small browse path/to/file.vortex`.
+This opts into light optimization (`opt-level = 1`) and line-table debug symbols, retaining
+debug assertions and file/line backtraces. Full variable and type information for debugger
+inspection is omitted. The initial build takes longer because dependencies are optimized.
+
+The equivalent build command is:
+
+```bash
+cargo --config 'profile.dev.opt-level=1' \
+      --config 'profile.dev.debug="line-tables-only"' build -p vortex-tui
+```
+
+This also reduces the unwind table enough to avoid Apple's `__eh_frame section too large`
+warning in the tested macOS build. Reducing debug symbols alone does not resolve that warning;
+the optimization is needed as well. `cargo vx` and ordinary development builds retain their
+existing settings.
 
 TODO:
 

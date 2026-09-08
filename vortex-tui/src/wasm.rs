@@ -66,6 +66,9 @@ fn maybe_load_flat_data(app: &Rc<RefCell<AppState>>) {
         // Store results — the borrow is safe because spawn_local runs between
         // animation frames, so the draw_web callback won't be holding it.
         let mut app = app.borrow_mut();
+        if !Arc::ptr_eq(app.cursor.layout(), &layout) {
+            return;
+        }
         app.cached_flat_array = Some(array);
         app.cached_flatbuffer_size = Some(fb_size);
     });
@@ -185,6 +188,7 @@ pub fn open_vortex_file(data: &[u8]) -> Result<(), JsValue> {
         closure.forget();
     }
 
+    maybe_load_flat_data(&app);
     terminal.draw_web(move |frame| {
         let mut app = app.borrow_mut();
         render_app(&mut app, frame);

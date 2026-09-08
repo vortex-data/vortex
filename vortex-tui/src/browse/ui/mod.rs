@@ -3,10 +3,18 @@
 
 //! UI rendering components for the TUI browser.
 
+#[cfg(feature = "native")]
+use std::path::Path;
+
+mod arrays;
+mod dtype;
+mod file_map;
+mod format;
 mod layouts;
 #[cfg(feature = "native")]
 mod query;
 mod segments;
+mod theme;
 
 use layouts::render_layouts;
 #[cfg(feature = "native")]
@@ -22,11 +30,13 @@ use ratatui::widgets::Block;
 use ratatui::widgets::BorderType;
 use ratatui::widgets::Borders;
 use ratatui::widgets::Tabs;
-pub use segments::SegmentGridState;
+use vortex::layout::layouts::flat::Flat;
 
+use self::theme::selection_style;
 use super::app::AppState;
 use super::app::KeyMode;
 use super::app::Tab;
+pub use super::segments::SegmentState;
 use crate::browse::ui::segments::segments_ui;
 
 /// Render the complete TUI application to the given frame.
@@ -46,14 +56,37 @@ pub fn render_app(app: &mut AppState, frame: &mut Frame<'_>) {
         .on_black()
         .left_aligned()
     } else {
-        Line::from("press q to quit |  ← to go up a level | ENTER to select | / to search")
-            .centered()
+        Line::from(match app.current_tab {
+            Tab::Layout if app.cursor.layout().is::<Flat>() && frame.area().width < 100 => {
+                "↑↓ select · v values · t tree · [ ] columns · ← parent · q quit"
+            }
+            Tab::Layout if app.cursor.layout().is::<Flat>() => {
+                "↑↓ select · PgUp/PgDn page · t tree · v values · [ ] columns · ← parent · q quit"
+            }
+            Tab::Layout => "↑↓/jk select · Enter/→ open · ← parent · / search · Tab views · q quit",
+            Tab::Segments if app.segment_state.map_view => {
+                "←→/hl columns · ↑↓/jk chunks · Enter layout · m table · Tab views · q quit"
+            }
+            Tab::Segments => {
+                "↑↓/jk select · Enter/→ layout · m map · PgUp/PgDn page · Tab views · q quit"
+            }
+            #[cfg(feature = "native")]
+            Tab::Query => "Enter run · Esc edit/results · [ ] page · s sort · Tab views",
+        })
+        .centered()
     };
+    #[cfg(feature = "native")]
+    let title = Path::new(&app.file_path)
+        .file_name()
+        .map(|name| format!(" Vortex · {} ", name.to_string_lossy()))
+        .unwrap_or_else(|| "Vortex Browser".to_string());
+    #[cfg(not(feature = "native"))]
+    let title = "Vortex Browser";
     let shell = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Rgb(89, 113, 253)))
-        .title_top("Vortex Browser")
+        .title_top(title)
         .title_bottom(bottom_text)
         .title_alignment(Alignment::Center);
 
@@ -93,12 +126,7 @@ pub fn render_app(app: &mut AppState, frame: &mut Frame<'_>) {
 
     let tabs = Tabs::new(tab_names)
         .style(Style::default().bold().white())
-        .highlight_style(
-            Style::default()
-                .bold()
-                .fg(Color::Rgb(16, 16, 16))
-                .bg(Color::Rgb(89, 113, 253)),
-        )
+        .highlight_style(selection_style())
         .select(Some(selected_tab));
 
     frame.render_widget(tabs, tab_view);

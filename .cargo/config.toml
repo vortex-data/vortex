@@ -6,6 +6,12 @@ rustflags = [
 [alias]
 vx = "run -p vortex-tui --"
 xtask = "run -p xtask --"
+vx-small = [
+    "run",
+    "--config", "profile.dev.opt-level=1",
+    "--config", 'profile.dev.debug="line-tables-only"',
+    "-p", "vortex-tui", "--",
+]
 
 [publish]
 # NOTE(aduffy): we run into frequent issues auto-releasing our workspace

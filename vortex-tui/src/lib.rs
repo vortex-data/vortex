@@ -156,8 +156,26 @@ mod native_cli {
 
     #[cfg(test)]
     mod tests {
+        use std::backtrace::Backtrace;
+        use std::backtrace::BacktraceStatus;
+        use std::panic::catch_unwind;
+        use std::panic::panic_any;
+
         use vortex::VortexSessionDefault;
+        use vortex::error::VortexResult;
+        use vortex::error::vortex_err;
         use vortex::session::VortexSession;
+
+        #[test]
+        fn development_build_preserves_panic_unwinding_and_backtraces() -> VortexResult<()> {
+            let result = catch_unwind(|| panic_any(Backtrace::force_capture()));
+            let trace = result
+                .err()
+                .and_then(|payload| payload.downcast::<Backtrace>().ok())
+                .ok_or_else(|| vortex_err!("Expected a caught panic carrying its backtrace"))?;
+            assert_eq!(trace.status(), BacktraceStatus::Captured);
+            Ok(())
+        }
 
         /// Regression test for https://github.com/vortex-data/vortex/issues/7910:
         /// `vx --help` must surface as a `clap::Error` rather than calling

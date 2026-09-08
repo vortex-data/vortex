@@ -4,9 +4,11 @@
 //! Application state and data structures for the TUI browser.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
-use ratatui::prelude::Size;
-use ratatui::widgets::ListState;
+use fuzzy_matcher::FuzzyMatcher;
+use fuzzy_matcher::skim::SkimMatcherV2;
+use ratatui::widgets::TableState;
 use vortex::array::ArrayRef;
 use vortex::dtype::DType;
 use vortex::error::VortexExpect;
@@ -21,7 +23,8 @@ use vortex::layout::segments::SegmentId;
 use vortex::layout::segments::SegmentSource;
 use vortex::session::VortexSession;
 
-use super::ui::SegmentGridState;
+use super::arrays::ArrayState;
+use super::segments::SegmentState;
 
 /// The currently active tab in the TUI browser.
 #[derive(Default, Copy, Clone, Eq, PartialEq)]
@@ -54,18 +57,45 @@ pub struct LayoutCursor {
     layout: LayoutRef,
     segment_map: Arc<[SegmentSpec]>,
     segment_source: Arc<dyn SegmentSource>,
+    breadcrumb: String,
+    summary: OnceLock<LayoutSummary>,
+    children: OnceLock<Vec<LayoutSummary>>,
+}
+
+pub(crate) struct LayoutSummary {
+    pub name: String,
+    pub layout: LayoutRef,
+    pub segments: Vec<SegmentId>,
+    pub total_size: usize,
+}
+
+impl LayoutSummary {
+    fn new(name: String, layout: LayoutRef, segment_map: &[SegmentSpec]) -> Self {
+        let mut segments = layout
+            .depth_first_traversal()
+            .map(|layout| layout.vortex_expect("Failed to load layout"))
+            .flat_map(|layout| layout.segment_ids())
+            .collect::<Vec<_>>();
+        // Layouts can share segments; physical sizes count each segment only once.
+        segments.sort_unstable();
+        segments.dedup();
+        let total_size = segments
+            .iter()
+            .map(|id| segment_map[**id as usize].length as usize)
+            .sum();
+        Self {
+            name,
+            layout,
+            segments,
+            total_size,
+        }
+    }
 }
 
 impl LayoutCursor {
     /// Create a new cursor pointing at the root layout.
     pub fn new(footer: Footer, segment_source: Arc<dyn SegmentSource>) -> Self {
-        Self {
-            path: Vec::new(),
-            layout: Arc::clone(footer.layout()),
-            segment_map: Arc::clone(footer.segment_map()),
-            footer,
-            segment_source,
-        }
+        Self::new_with_path(footer, segment_source, Vec::new())
     }
 
     /// Create a new cursor at a specific path within the layout tree.
@@ -77,10 +107,18 @@ impl LayoutCursor {
         path: Vec<usize>,
     ) -> Self {
         let mut layout = Arc::clone(footer.layout());
+        let mut breadcrumb = String::from("root");
 
         // Traverse the layout tree at each element of the path. Path components index into the
         // serialized (present) children, matching the order shown in the browser.
         for component in path.iter().copied() {
+            breadcrumb.push_str(" / ");
+            breadcrumb.push_str(
+                &layout
+                    .child_names()
+                    .nth(component)
+                    .vortex_expect("Missing child name"),
+            );
             layout = layout
                 .children()
                 .vortex_expect("Failed to get child layouts")
@@ -95,6 +133,9 @@ impl LayoutCursor {
             footer,
             layout,
             segment_source,
+            breadcrumb,
+            summary: OnceLock::new(),
+            children: OnceLock::new(),
         }
     }
 
@@ -138,18 +179,37 @@ impl LayoutCursor {
 
     /// Get the total size in bytes of all segments reachable from this layout.
     pub fn total_size(&self) -> usize {
-        self.layout_segments()
-            .iter()
-            .map(|id| self.segment_spec(*id).length as usize)
-            .sum()
+        self.summary().total_size
     }
 
-    fn layout_segments(&self) -> Vec<SegmentId> {
-        self.layout
-            .depth_first_traversal()
-            .map(|layout| layout.vortex_expect("Failed to load layout"))
-            .flat_map(|layout| layout.segment_ids().into_iter())
-            .collect()
+    pub(crate) fn breadcrumb(&self) -> &str {
+        &self.breadcrumb
+    }
+
+    pub(crate) fn summary(&self) -> &LayoutSummary {
+        self.summary.get_or_init(|| {
+            LayoutSummary::new(
+                self.breadcrumb.clone(),
+                Arc::clone(&self.layout),
+                &self.segment_map,
+            )
+        })
+    }
+
+    pub(crate) fn children(&self) -> &[LayoutSummary] {
+        self.children.get_or_init(|| {
+            self.layout
+                .child_names()
+                .zip(
+                    self.layout
+                        .children()
+                        .vortex_expect("Failed to load child layouts"),
+                )
+                .map(|(name, layout)| {
+                    LayoutSummary::new(name.to_string(), layout, &self.segment_map)
+                })
+                .collect()
+        })
     }
 
     /// Returns `true` if the cursor is currently pointing at a statistics table.
@@ -221,12 +281,6 @@ pub struct AppState {
     /// The current search filter string (only used in search mode).
     pub search_filter: String,
 
-    /// A boolean mask indicating which children match the current search filter.
-    ///
-    /// `None` when no filter is active, `Some(vec)` when filtering where `vec[i]` indicates
-    /// whether child `i` should be shown.
-    pub filter: Option<Vec<bool>>,
-
     /// The open Vortex file being browsed.
     pub vxf: VortexFile,
 
@@ -236,17 +290,13 @@ pub struct AppState {
     /// The currently selected tab.
     pub current_tab: Tab,
 
-    /// Selection state for the layout children list.
-    pub layouts_list_state: ListState,
+    /// Selection state for the layout children table.
+    pub layouts_table_state: TableState,
 
-    /// State for the segment grid display.
-    pub segment_grid_state: SegmentGridState,
+    /// State for the physical segment browser.
+    pub segment_state: SegmentState,
 
-    /// The size of the last rendered frame.
-    pub frame_size: Size,
-
-    /// Vertical scroll offset for the encoding tree display in flat layout view.
-    pub tree_scroll_offset: u16,
+    pub(crate) array_state: ArrayState,
 
     /// Cached array data for the current FlatLayout, loaded asynchronously on WASM.
     pub cached_flat_array: Option<ArrayRef>,
@@ -264,6 +314,62 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn prepare_array_view(&mut self) {
+        if let Some(array) = &self.cached_flat_array {
+            self.array_state.load(array, self.cursor.is_stats_table());
+        }
+    }
+
+    pub(crate) fn open_selected_segment(&mut self) {
+        self.segment_state.load(self.vxf.footer());
+        self.segment_state.clamp_selection();
+        let Some(owner) = self
+            .segment_state
+            .selected()
+            .and_then(|entry| entry.owners.first())
+        else {
+            return;
+        };
+        self.cursor = LayoutCursor::new_with_path(
+            self.vxf.footer().clone(),
+            self.vxf.segment_source(),
+            owner.path.clone(),
+        );
+        self.reset_layout_view_state();
+        self.clear_search();
+        self.current_tab = Tab::Layout;
+    }
+
+    pub(crate) fn visible_children(&self) -> Vec<usize> {
+        let matcher = SkimMatcherV2::default();
+        self.cursor
+            .children()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, child)| {
+                (self.search_filter.is_empty()
+                    || matcher
+                        .fuzzy_match(&child.name, &self.search_filter)
+                        .is_some())
+                .then_some(index)
+            })
+            .collect()
+    }
+
+    pub(crate) fn enter_selected_child(&mut self) {
+        let visible = self.visible_children();
+        let Some(selected) = self.layouts_table_state.selected() else {
+            return;
+        };
+        let Some(&index) = visible.get(selected.min(visible.len().saturating_sub(1))) else {
+            return;
+        };
+        self.cursor = self.cursor.child(index);
+        self.reset_layout_view_state();
+        self.clear_search();
+        self.key_mode = KeyMode::Normal;
+    }
+
     /// Create a new application state by opening a Vortex file from a path.
     ///
     /// # Errors
@@ -293,12 +399,10 @@ impl AppState {
             cursor,
             key_mode: KeyMode::default(),
             search_filter: String::new(),
-            filter: None,
             current_tab: Tab::default(),
-            layouts_list_state: ListState::default().with_selected(Some(0)),
-            segment_grid_state: SegmentGridState::default(),
-            frame_size: Size::new(0, 0),
-            tree_scroll_offset: 0,
+            layouts_table_state: TableState::default().with_selected(Some(0)),
+            segment_state: SegmentState::default(),
+            array_state: ArrayState::default(),
             cached_flat_array: None,
             cached_flatbuffer_size: None,
             query_state: super::ui::QueryState::default(),
@@ -327,12 +431,10 @@ impl AppState {
             cursor,
             key_mode: KeyMode::default(),
             search_filter: String::new(),
-            filter: None,
             current_tab: Tab::default(),
-            layouts_list_state: ListState::default().with_selected(Some(0)),
-            segment_grid_state: SegmentGridState::default(),
-            frame_size: Size::new(0, 0),
-            tree_scroll_offset: 0,
+            layouts_table_state: TableState::default().with_selected(Some(0)),
+            segment_state: SegmentState::default(),
+            array_state: ArrayState::default(),
             cached_flat_array: None,
             cached_flatbuffer_size: None,
         })
@@ -341,7 +443,7 @@ impl AppState {
     /// Clear the current search filter and return to showing all children.
     pub fn clear_search(&mut self) {
         self.search_filter.clear();
-        self.filter.take();
+        self.layouts_table_state.select_first();
     }
 
     /// Reset the layout view state after navigating to a different layout.
@@ -350,8 +452,8 @@ impl AppState {
     /// The caller is responsible for awaiting `load_flat_data()` afterward if the
     /// new layout is a [`Flat`].
     pub fn reset_layout_view_state(&mut self) {
-        self.layouts_list_state = ListState::default().with_selected(Some(0));
-        self.tree_scroll_offset = 0;
+        self.layouts_table_state = TableState::default().with_selected(Some(0));
+        self.array_state = ArrayState::default();
         self.cached_flat_array = None;
         self.cached_flatbuffer_size = None;
     }

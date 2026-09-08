@@ -35,6 +35,7 @@ use tokio::sync::oneshot;
 use vortex::session::VortexSession;
 
 use crate::browse::app::AppState;
+use crate::browse::ui::theme::selection_style;
 use crate::datafusion_helper::arrow_value_to_json;
 use crate::datafusion_helper::execute_vortex_query;
 use crate::datafusion_helper::json_value_to_display;
@@ -725,7 +726,7 @@ fn render_results_table(app: &mut AppState, area: Rect, buf: &mut Buffer) {
             };
 
             let style = if is_focused && i == app.query_state.horizontal_scroll {
-                Style::default().fg(Color::Black).bg(Color::Cyan).bold()
+                selection_style()
             } else {
                 Style::default().fg(Color::Green).bold()
             };
@@ -750,7 +751,7 @@ fn render_results_table(app: &mut AppState, area: Rect, buf: &mut Buffer) {
 
     let table = Table::new(rows, widths)
         .header(header)
-        .row_highlight_style(Style::default().bg(Color::DarkGray));
+        .row_highlight_style(selection_style());
 
     // Split area for table and scrollbar
     let [table_area, scrollbar_area] =
