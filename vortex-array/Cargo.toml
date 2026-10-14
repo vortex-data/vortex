@@ -115,10 +115,6 @@ name = "aggregate_sum"
 harness = false
 
 [[bench]]
-name = "aggregate_grouped"
-harness = false
-
-[[bench]]
 name = "aggregate_definedness"
 harness = false
 
