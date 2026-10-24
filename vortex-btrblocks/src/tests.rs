@@ -20,6 +20,7 @@ use rstest::rstest;
 use vortex_alp::ALP;
 use vortex_alp::ALPArrayExt;
 use vortex_alp::ALPArraySlotsExt;
+use vortex_aggregates::sum::sum;
 use vortex_array::ArrayId;
 #[cfg(feature = "zstd")]
 use vortex_array::ArrayPlugin;
@@ -28,7 +29,6 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::sum::sum;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
@@ -586,6 +586,7 @@ fn test_cuda_binary_zstd_follows_editions(
 
     // The CUDA preset enables both Zstd schemes; the edition filter must choose between them.
     let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
     vortex_zstd::initialize(&session);
     for family in EDITION_FAMILIES {
         session.editions().declare_family(family)?;
