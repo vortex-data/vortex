@@ -12,24 +12,21 @@ use divan::Bencher;
 use mimalloc::MiMalloc;
 use rand::prelude::*;
 use vortex_array::ArrayRef;
-use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::definedness::list_elements_definedness;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::list::ListArraySlotsExt;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
 use vortex_array::test_harness::mark_optimized;
 use vortex_array::validity::Validity;
-use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -98,10 +95,7 @@ fn run(aggregate_fn: &AggregateFnRef, batch: &ArrayRef, defined: Option<&Mask>) 
     let mut ctx = SESSION.create_execution_ctx();
     let mut acc = aggregate_fn.accumulator(batch.dtype()).unwrap();
     match defined {
-        Some(defined) => {
-            let logical = batch.clone().mask(defined.clone().into_array()).unwrap();
-            acc.accumulate(&logical, &mut ctx).unwrap();
-        }
+        Some(defined) => acc.accumulate_defined(batch, defined, &mut ctx).unwrap(),
         None => acc.accumulate(batch, &mut ctx).unwrap(),
     }
     acc.finish().unwrap()
@@ -151,8 +145,7 @@ fn defined(bencher: Bencher, name: &str) {
             )
         })
         .bench_values(|(mut acc, batch, mut ctx)| {
-            let logical = batch.mask(defined.clone().into_array()).unwrap();
-            acc.accumulate(&logical, &mut ctx).unwrap();
+            acc.accumulate_defined(&batch, &defined, &mut ctx).unwrap();
             acc.flush().unwrap()
         });
 }
@@ -199,28 +192,6 @@ fn lists_with_validity(density: f64) -> ListArray {
     .unwrap()
 }
 
-/// Reference selection for the fixture's u32 offsets. Each valid list contributes its elements.
-fn list_elements_definedness(lists: &ListArray, defined: &Mask, ctx: &mut ExecutionCtx) -> Mask {
-    let valid = lists
-        .validity()
-        .unwrap()
-        .execute_mask(lists.len(), ctx)
-        .unwrap();
-    let selected = defined & &valid;
-    let offsets = lists
-        .offsets()
-        .clone()
-        .execute::<PrimitiveArray>(ctx)
-        .unwrap();
-    let mut elements = BitBufferMut::new_unset(lists.elements().len());
-    for (bounds, keep) in offsets.as_slice::<u32>().windows(2).zip(selected.iter()) {
-        if keep {
-            elements.fill_range(bounds[0] as usize, bounds[1] as usize, true);
-        }
-    }
-    Mask::from_buffer(elements.freeze())
-}
-
 /// Derive the definedness on the elements of a list column from the lists' validity.
 #[divan::bench(args = VALID_DENSITIES)]
 fn list_elements_definedness_by_validity(bencher: Bencher, density: f64) {
@@ -228,5 +199,5 @@ fn list_elements_definedness_by_validity(bencher: Bencher, density: f64) {
     let defined = Mask::new_true(N);
     bencher
         .with_inputs(|| SESSION.create_execution_ctx())
-        .bench_values(|mut ctx| list_elements_definedness(&lists, &defined, &mut ctx));
+        .bench_values(|mut ctx| list_elements_definedness(&lists, &defined, &mut ctx).unwrap());
 }

@@ -24,6 +24,7 @@ use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
@@ -42,6 +43,7 @@ use crate::layouts::zoned::LegacyStatsAccumulator;
 use crate::layouts::zoned::LegacyStatsLayout;
 use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
+use crate::layouts::zoned::aggregate_defined_partials;
 use crate::layouts::zoned::aggregate_partials;
 use crate::layouts::zoned::legacy_stat_values;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
@@ -116,21 +118,9 @@ impl LayoutStrategy for ZonedStrategy {
             .aggregate_fns
             .clone()
             .unwrap_or_else(|| default_zoned_aggregate_fns(stream.dtype(), session));
-        // Fields of a nullable struct are written unmasked, so every aggregate over them sees
-        // values the logical column does not contain: counts come out wrong and min/max come out
-        // wider than the truth. Zone maps hold exact values only, so until the aggregates are
-        // computed over the masked values no zone map is written for such a field.
-        //
-        // TODO(joe): write zone maps for fields under a nullable struct. The struct validity has
-        //  to travel with each chunk, since repartitioning below the struct writer re-chunks the
-        //  stream, and the aggregates then run over `chunk.mask(validity)` while the data child
-        //  still receives the unmasked chunk.
-        if ctx.has_nullable_ancestor() {
-            return self
-                .child
-                .write_stream(ctx, segment_sink, stream, eof, session)
-                .await;
-        }
+        // Fields of a nullable struct are written unmasked, so an aggregate over all their rows
+        // sees values the logical column does not contain. Each chunk carries the definedness on its
+        // rows, and each zone aggregates its logical column, null in the undefined rows.
 
         // Readers before `vortex.zoned` only know the legacy `vortex.stats` layout. If the write
         // does not permit either layout, the column gets no zone map.
@@ -172,13 +162,14 @@ impl LayoutStrategy for ZonedStrategy {
                 let aggregate_fns = Arc::clone(&aggregate_fns);
                 let session = compute_session.clone();
                 session.handle().spawn_cpu(move || {
-                    let (sequence_id, chunk) = item?;
-                    let partials = aggregate_partials(
-                        &chunk,
-                        &aggregate_fns,
-                        &mut session.create_execution_ctx(),
-                    )?;
-                    Ok::<_, VortexError>((sequence_id, chunk, partials))
+                    let (sequence_id, chunk, defined) = item?;
+                    let mut ctx = session.create_execution_ctx();
+                    let partials = if defined.all_true() {
+                        aggregate_partials(&chunk, &aggregate_fns, &mut ctx)?
+                    } else {
+                        aggregate_defined_partials(&chunk, &defined, &aggregate_fns, &mut ctx)?
+                    };
+                    Ok::<_, VortexError>((sequence_id, chunk, defined, partials))
                 })
             })
             .buffered(concurrency);
@@ -189,9 +180,11 @@ impl LayoutStrategy for ZonedStrategy {
         let stream = SequentialStreamAdapter::new(
             stream_dtype,
             stream.map(move |item| {
-                let (sequence_id, chunk, partials) = item?;
+                let (sequence_id, chunk, defined, partials) = item?;
                 stats_accumulator2.lock().push_partials(partials)?;
-                Ok((sequence_id, chunk))
+                // The data child receives the same rows, and their definedness, e.g. for a list
+                // writer to drop the elements of undefined lists.
+                Ok((sequence_id, chunk, defined))
             }),
         )
         .sendable();
@@ -259,10 +252,18 @@ impl ZonedStrategy {
                 let stats = Arc::clone(&stats);
                 let session = compute_session.clone();
                 session.handle().spawn_cpu(move || {
-                    let (sequence_id, chunk) = item?;
+                    let (sequence_id, chunk, defined) = item?;
+                    // The legacy stats all describe the logical values, which are null in the
+                    // undefined rows. The masked chunk is temporary, so the stats it caches are
+                    // not cached on the stored chunk.
+                    let logical = if defined.all_true() {
+                        chunk.clone()
+                    } else {
+                        chunk.clone().mask(defined.clone().into_array())?
+                    };
                     let values =
-                        legacy_stat_values(&chunk, &stats, &mut session.create_execution_ctx())?;
-                    Ok::<_, VortexError>((sequence_id, chunk, values))
+                        legacy_stat_values(&logical, &stats, &mut session.create_execution_ctx())?;
+                    Ok::<_, VortexError>((sequence_id, chunk, defined, values))
                 })
             })
             .buffered(concurrency);
@@ -273,9 +274,9 @@ impl ZonedStrategy {
         let stream = SequentialStreamAdapter::new(
             stream_dtype,
             stream.map(move |item| {
-                let (sequence_id, chunk, values) = item?;
+                let (sequence_id, chunk, defined, values) = item?;
                 stats_accumulator2.lock().push_values(values)?;
-                Ok((sequence_id, chunk))
+                Ok((sequence_id, chunk, defined))
             }),
         )
         .sendable();
@@ -423,6 +424,7 @@ mod tests {
     use futures::stream;
     use rstest::rstest;
     use vortex_array::ArrayContext;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
@@ -431,9 +433,11 @@ mod tests {
     use vortex_array::aggregate_fn::fns::min::Min;
     use vortex_array::aggregate_fn::fns::sum::Sum;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::expr::stats::Stat;
     use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::extension::datetime::Timestamp;
     use vortex_error::VortexExpect;
@@ -441,6 +445,7 @@ mod tests {
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;
+    use vortex_mask::Mask;
     use vortex_utils::aliases::hash_set::HashSet;
 
     use super::*;
@@ -453,6 +458,8 @@ mod tests {
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::session::LayoutSession;
+    use crate::test::read_zone_field;
+    use crate::test::read_zone_stats;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -485,10 +492,31 @@ mod tests {
 
     /// Write three zones of primitives through `ctx`, returning the resulting layout.
     fn write_layout(ctx: LayoutWriterContext) -> VortexResult<LayoutRef> {
-        write_chunks(ctx, &[3, 3, 3])
+        let chunks = [
+            buffer![1, 2, 3].into_array(),
+            buffer![4, 5, 6].into_array(),
+            buffer![7, 8, 9].into_array(),
+        ];
+        Ok(write_chunks(ctx, chunks.map(|chunk| (chunk, Mask::new_true(3))))?.0)
     }
 
-    fn write_chunks(ctx: LayoutWriterContext, chunk_lens: &[usize]) -> VortexResult<LayoutRef> {
+    fn write_chunk_lens(ctx: LayoutWriterContext, chunk_lens: &[usize]) -> VortexResult<LayoutRef> {
+        let mut next_val = 0i32;
+        let chunks = chunk_lens.iter().map(|&len| {
+            let start = next_val;
+            next_val += i32::try_from(len).vortex_expect("chunk len fits i32");
+            let array = PrimitiveArray::from_iter(start..next_val).into_array();
+            (array, Mask::new_true(len))
+        });
+        Ok(write_chunks(ctx, chunks)?.0)
+    }
+
+    /// Write `chunks`, each with the definedness on its rows, as zones of three rows through `ctx`,
+    /// returning the resulting layout and the segments it was written to.
+    fn write_chunks(
+        ctx: LayoutWriterContext,
+        chunks: impl IntoIterator<Item = (ArrayRef, Mask)>,
+    ) -> VortexResult<(LayoutRef, Arc<TestSegments>)> {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
@@ -498,37 +526,116 @@ mod tests {
             },
         );
         let (mut ptr, eof) = SequenceId::root().split();
-        let mut next_val = 0i32;
-        let items = chunk_lens
-            .iter()
-            .map(|&len| {
-                let start = next_val;
-                next_val += i32::try_from(len).vortex_expect("chunk len fits i32");
-                let array = PrimitiveArray::from_iter(start..next_val).into_array();
-                Ok((ptr.advance(), array))
-            })
-            .collect::<Vec<_>>();
-        let stream = SequentialStreamAdapter::new(
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-            stream::iter(items),
-        )
-        .sendable();
+        let chunks: Vec<_> = chunks.into_iter().collect();
+        let dtype = chunks[0].0.dtype().clone();
+        let chunks: Vec<_> = chunks
+            .into_iter()
+            .map(|(chunk, defined)| Ok((ptr.advance(), chunk, defined)))
+            .collect();
+        let stream = SequentialStreamAdapter::new(dtype, stream::iter(chunks)).sendable();
 
-        block_on(|handle: Handle| async move {
+        let segments = Arc::new(TestSegments::default());
+        let segments2 = Arc::clone(&segments);
+        let layout = block_on(|handle: Handle| async move {
             let session = VortexSession::empty()
                 .with::<LayoutSession>()
                 .with::<RuntimeSession>()
                 .with_handle(handle);
             strategy
-                .write_stream(
-                    ctx,
-                    Arc::new(TestSegments::default()),
-                    stream,
-                    eof,
-                    &session,
-                )
+                .write_stream(ctx, segments2, stream, eof, &session)
                 .await
-        })
+        })?;
+        Ok((layout, segments))
+    }
+
+    /// Under a nullable ancestor, each zone aggregates its logical column, null in the rows the
+    /// ancestor nulls out, so undefined values never widen the zone's bounds and count as nulls.
+    #[test]
+    fn defined_zones_aggregate_only_defined_rows() -> VortexResult<()> {
+        let (layout, segments) = write_chunks(
+            LayoutWriterContext::new(ArrayContext::empty()),
+            [
+                (
+                    PrimitiveArray::from_option_iter([Some(1), Some(2), Some(3)]).into_array(),
+                    Mask::new_true(3),
+                ),
+                (
+                    PrimitiveArray::from_option_iter([Some(-40), None, Some(6)]).into_array(),
+                    Mask::from_iter([false, true, true]),
+                ),
+                (
+                    PrimitiveArray::from_option_iter([Some(7), Some(80), None]).into_array(),
+                    Mask::from_iter([true, false, false]),
+                ),
+            ],
+        )?;
+        assert!(layout.is::<Zoned>());
+
+        let mut exec_ctx = VortexSession::empty().create_execution_ctx();
+        let min = read_zone_stats(&layout, &segments, &Min.bind(Default::default()))?;
+        assert_arrays_eq!(
+            min,
+            PrimitiveArray::from_option_iter([Some(1i32), Some(6), Some(7)]),
+            &mut exec_ctx
+        );
+        let max = read_zone_stats(&layout, &segments, &Max.bind(Default::default()))?;
+        assert_arrays_eq!(
+            max,
+            PrimitiveArray::from_option_iter([Some(3i32), Some(6), Some(7)]),
+            &mut exec_ctx
+        );
+        // Undefined rows are null: the second zone has its own null and one undefined row, the
+        // third zone two undefined rows, one of which is also null.
+        let null_count = read_zone_stats(&layout, &segments, &NullCount.bind(EmptyOptions))?;
+        assert_arrays_eq!(
+            null_count,
+            PrimitiveArray::from_option_iter([Some(0u64), Some(2), Some(2)]),
+            &mut exec_ctx
+        );
+        Ok(())
+    }
+
+    /// A write that permits only the legacy stats layout records the logical values too.
+    #[test]
+    fn legacy_zones_aggregate_only_defined_rows() -> VortexResult<()> {
+        let ctx = LayoutWriterContext::new(ArrayContext::empty())
+            .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]));
+        let (layout, segments) = write_chunks(
+            ctx,
+            [
+                (
+                    PrimitiveArray::from_option_iter([Some(1), Some(2), Some(3)]).into_array(),
+                    Mask::new_true(3),
+                ),
+                (
+                    PrimitiveArray::from_option_iter([Some(-40), None, Some(6)]).into_array(),
+                    Mask::from_iter([false, true, true]),
+                ),
+                (
+                    PrimitiveArray::from_option_iter([Some(7), Some(80), None]).into_array(),
+                    Mask::from_iter([true, false, false]),
+                ),
+            ],
+        )?;
+        assert!(layout.is::<LegacyStats>());
+
+        let mut exec_ctx = VortexSession::empty().create_execution_ctx();
+        assert_arrays_eq!(
+            read_zone_field(&layout, &segments, Stat::Min.name())?,
+            PrimitiveArray::from_option_iter([Some(1i32), Some(6), Some(7)]),
+            &mut exec_ctx
+        );
+        assert_arrays_eq!(
+            read_zone_field(&layout, &segments, Stat::Max.name())?,
+            PrimitiveArray::from_option_iter([Some(3i32), Some(6), Some(7)]),
+            &mut exec_ctx
+        );
+        assert_arrays_eq!(
+            read_zone_field(&layout, &segments, Stat::NullCount.name())?,
+            PrimitiveArray::from_option_iter([Some(0u64), Some(2), Some(2)]),
+            &mut exec_ctx
+        );
+        Ok(())
     }
 
     #[test]
@@ -540,16 +647,6 @@ mod tests {
             !written.contains(&Sum.id().to_string()),
             "wrote {written:?}"
         );
-        Ok(())
-    }
-
-    /// A field of a nullable struct is written unmasked, so no aggregate over it is exact and no
-    /// zone map is written.
-    #[test]
-    fn a_nullable_ancestor_writes_no_zone_map() -> VortexResult<()> {
-        let layout =
-            write_layout(LayoutWriterContext::new(ArrayContext::empty()).with_nullable_ancestor())?;
-        assert!(!layout.is::<Zoned>());
         Ok(())
     }
 
@@ -630,7 +727,7 @@ mod tests {
                 } else {
                     LayoutWriterContext::new(ArrayContext::empty())
                 };
-                let err = write_chunks(ctx, chunk_lens)
+                let err = write_chunk_lens(ctx, chunk_lens)
                     .expect_err("misaligned chunk bounds must fail the write");
                 assert!(
                     err.to_string().contains(expected_msg),
