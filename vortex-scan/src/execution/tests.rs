@@ -40,6 +40,7 @@ use vortex_expr::gt;
 use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::or;
+use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_functions::expr::dynamic;
 use vortex_io::request::IoIntent;
@@ -270,7 +271,7 @@ async fn collect_scan(dtype: DType, builder: ScanBuilder) -> VortexResult<ArrayR
     1_048_576
 )]
 #[case::bool_only(get_item("flags", root()), get_item("flags", root()), 1_048_576)]
-#[case::mixed_fields(get_item("ints", root()), get_item("flags", root()), 131_072)]
+#[case::mixed_fields(get_item("ints", root()), get_item("flags", root()), 1_048_576)]
 #[case::constant_expressions(lit(1i32), lit(true), 131_072)]
 #[case::filter_string(lit(true), eq(get_item("strings", root()), lit("row 10")), 131_072)]
 #[case::project_string(
@@ -295,6 +296,38 @@ fn filtered_chunk_sizing(
         ],
         Nullability::NonNullable,
     );
+    assert_eq!(
+        filtered_rows_per_chunk(&dtype, &projection.bind(&dtype)?, &filter.bind(&dtype)?)?,
+        expected,
+    );
+    Ok(())
+}
+
+/// Several fixed-width columns share the narrow budget while their values total 32 bytes a row.
+#[rstest]
+#[case::four_i64(4, 1_048_576)]
+#[case::five_i64(5, 131_072)]
+fn filtered_chunk_sizing_sums_fixed_widths(
+    #[case] columns: usize,
+    #[case] expected: usize,
+) -> VortexResult<()> {
+    let names: Vec<String> = (0..columns).map(|column| format!("c{column}")).collect();
+    let dtype = DType::struct_(
+        names.iter().map(|name| {
+            (
+                name.as_str(),
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            )
+        }),
+        Nullability::NonNullable,
+    );
+    let projection = pack(
+        names
+            .iter()
+            .map(|name| (name.as_str(), get_item(name.as_str(), root()))),
+        Nullability::NonNullable,
+    );
+    let filter = gt(get_item("c0", root()), lit(10i64));
     assert_eq!(
         filtered_rows_per_chunk(&dtype, &projection.bind(&dtype)?, &filter.bind(&dtype)?)?,
         expected,
