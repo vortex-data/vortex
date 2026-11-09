@@ -28,6 +28,7 @@ mod format;
 pub mod metrics;
 mod opener;
 mod pruning;
+mod pruning_statistics;
 pub mod reader;
 mod sink;
 mod source;
