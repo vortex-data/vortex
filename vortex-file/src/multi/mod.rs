@@ -266,10 +266,16 @@ pub async fn open_cached(
         options = options.with_file_size(size);
     }
 
+    if options.has_decryption() {
+        return options.open(source).await;
+    }
     let wants_metadata = options.includes_metadata();
     let cached = session.multi_file().get_file(key);
     let Some(cached) = cached else {
         let file = options.open(source).await?;
+        if !file.footer().encryption_specs().is_empty() {
+            return Ok(file);
+        }
         session.multi_file().put_file(
             key,
             CachedFile {
