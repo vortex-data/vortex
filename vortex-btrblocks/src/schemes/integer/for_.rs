@@ -340,6 +340,7 @@ impl Scheme for FoRScheme {
 
 #[cfg(test)]
 mod tests {
+    use parking_lot::Mutex;
     use rstest::rstest;
     use vortex_array::ArrayId;
     use vortex_array::ArrayRef;
@@ -431,6 +432,44 @@ mod tests {
             _exec_ctx: &mut ExecutionCtx,
         ) -> VortexResult<ArrayRef> {
             unimplemented!()
+        }
+    }
+
+    /// Whether `FOR_V2` skipped when [`ExhaustedDepthV2Probe`] asked it at exhausted depth.
+    static V2_VERDICT_AT_EXHAUSTED_DEPTH: Mutex<Option<bool>> = Mutex::new(None);
+
+    /// Asks `FOR_V2` for its verdict once cascading is exhausted, records whether it skipped, and
+    /// never competes itself.
+    #[derive(Debug)]
+    struct ExhaustedDepthV2Probe;
+
+    impl Scheme for ExhaustedDepthV2Probe {
+        fn scheme_name(&self) -> &'static str {
+            "vortex.test.for.exhausted_depth_v2_probe"
+        }
+
+        fn matches(&self, canonical: &Canonical) -> bool {
+            canonical.dtype().is_int()
+        }
+
+        fn produced_encodings(&self) -> Vec<ArrayId> {
+            Vec::new()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            data: &ArrayAndStats,
+            compress_ctx: CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> CompressionEstimate {
+            if compress_ctx.finished_cascading() {
+                let verdict = FOR_V2.expected_compression_ratio(data, compress_ctx, exec_ctx);
+                *V2_VERDICT_AT_EXHAUSTED_DEPTH.lock() = Some(matches!(
+                    verdict,
+                    CompressionEstimate::Verdict(EstimateVerdict::Skip)
+                ));
+            }
+            CompressionEstimate::Verdict(EstimateVerdict::Skip)
         }
     }
 
@@ -604,15 +643,14 @@ mod tests {
         assert!(v1_compressed.nbytes() < input.nbytes() / 4);
         assert_arrays_eq!(v1_compressed, input, &mut ctx);
 
-        // V2 still skips at exhausted cascade depth because its per-chunk references child needs
-        // cascading.
-        let v2_compressor = CascadingCompressor::new(vec![&BURN_1, &BURN_2, &BURN_3, &FOR_V2]);
-        let v2_compressed = v2_compressor.compress(&input, &mut ctx)?;
-        assert!(
-            !v2_compressed.is::<FoR>(),
-            "expected FoR v2 to skip at exhausted cascade depth"
-        );
-        assert_arrays_eq!(v2_compressed, input, &mut ctx);
+        // V2 skips at exhausted cascade depth because its per-chunk references child needs
+        // cascading. The probe asks it there: going through selection would let the compressor
+        // fall back from the burners to a shallower FoR v2.
+        *V2_VERDICT_AT_EXHAUSTED_DEPTH.lock() = None;
+        let probe_compressor =
+            CascadingCompressor::new(vec![&BURN_1, &BURN_2, &BURN_3, &ExhaustedDepthV2Probe]);
+        probe_compressor.compress(&input, &mut ctx)?;
+        assert_eq!(*V2_VERDICT_AT_EXHAUSTED_DEPTH.lock(), Some(true));
         Ok(())
     }
 }
