@@ -167,7 +167,7 @@ pub(crate) fn eligible(expression: &Arc<dyn PhysicalExpr>) -> bool {
         && !DynamicFilterTracking::classify(expression).contains_dynamic_filter()
 }
 
-fn has_explicit_column_dependencies(expression: &Arc<dyn PhysicalExpr>) -> bool {
+pub(crate) fn has_explicit_column_dependencies(expression: &Arc<dyn PhysicalExpr>) -> bool {
     // These nodes read column data through their declared children. Arbitrary
     // PhysicalExpr implementations can also access the batch directly.
     (expression.is::<df_expr::Column>()
