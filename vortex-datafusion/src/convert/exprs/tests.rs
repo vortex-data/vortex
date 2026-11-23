@@ -2621,6 +2621,7 @@ fn test_encoded_comparison_matches_datafusion(
             expr.evaluate(&batch)?;
             if last.is_null() && encoding.starts_with("ree") {
                 let converted = DefaultExpressionConverter::new(VortexSession::default())
+                    .native_only()
                     .try_convert(&expr, &schema)?;
                 assert!(converted.is_none(), "{expr} should stay in DataFusion");
             } else {
