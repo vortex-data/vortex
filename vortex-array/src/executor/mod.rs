@@ -227,6 +227,7 @@ impl ArrayRef {
         // Whether `current_array` was rewritten since its parent was suspended, so its
         // parent-reduce rules have not yet seen it under that parent.
         let mut child_rewritten = false;
+        let mut canonical_cache = CanonicalCache::default();
         let kernels = ctx_kernels.execute_parent.as_ref();
         let max_iterations = ctx.max_iterations();
 
@@ -278,8 +279,11 @@ impl ArrayRef {
                         trace_op!(record_execute_until_return(&current_array));
                         return Ok(current_array);
                     }
-                    Some(frame) => {
+                    Some(mut frame) => {
                         let _slot_idx = frame.slot_idx;
+                        if let Some(key) = frame.cache_key.take() {
+                            canonical_cache.insert(key, &current_array);
+                        }
                         (current_array, current_builder) = pop_frame(frame, current_array)?;
                         child_rewritten = false;
                         trace_op!(record_execute_until_pop_frame(_slot_idx, &current_array));
@@ -459,6 +463,7 @@ impl ArrayRef {
                     (current_array, current_builder) = push_frame(
                         &mut stack,
                         &mut optimizer,
+                        &mut canonical_cache,
                         array,
                         current_builder.take(),
                         i,
@@ -477,6 +482,7 @@ impl ArrayRef {
                     (current_array, current_builder) = push_frame(
                         &mut stack,
                         &mut optimizer,
+                        &mut canonical_cache,
                         array,
                         current_builder.take(),
                         i,
@@ -652,6 +658,7 @@ fn spine_can_fuse(
 fn push_frame(
     stack: &mut Vec<StackFrame>,
     optimizer: &mut Optimizer<'_>,
+    canonical_cache: &mut CanonicalCache,
     array: ArrayRef,
     parent_builder: Option<Box<dyn ArrayBuilder>>,
     slot_idx: usize,
@@ -663,6 +670,7 @@ fn push_frame(
     // leaves the executor.
     let (parent, child) = unsafe { array.take_slot_unchecked(slot_idx) }?;
     trace_op!(record_execute_slot(slot_idx, &parent, &child, spine));
+    let (child, cache_key) = canonical_cache.lookup(child);
     stack.push(StackFrame {
         parent_array: parent,
         parent_builder,
@@ -672,6 +680,7 @@ fn push_frame(
         op: None,
         original_dtype: child.dtype().clone(),
         original_len: child.len(),
+        cache_key,
     });
     Ok((optimizer.optimize_array(&child)?, None))
 }
@@ -688,6 +697,103 @@ struct StackFrame {
     op: Option<Box<dyn BlockOp>>,
     original_dtype: DType,
     original_len: usize,
+    /// The child as it was focused, to cache its canonical form under once it gets there.
+    cache_key: Option<ArrayRef>,
+}
+
+/// The upper bound on the arrays one `execute_until` call's canonical cache holds.
+const CANONICAL_CACHE_CAPACITY: usize = 64;
+
+/// The canonical forms of shared slot children within one `execute_until` call.
+///
+/// Iteratively executed parents, such as the scalar functions of one expression tree, can
+/// share a child: the conjuncts of a filter unit all read the same column. Each parent asks for
+/// that child in its own slot, so without the cache the child is decoded once per parent.
+///
+/// Entries are keyed by array identity. Only shared children are cached, since a uniquely
+/// owned child can never be requested again, and a key is held alive by its entry so its
+/// allocation cannot be reused by a different array while the call runs.
+#[derive(Default)]
+struct CanonicalCache {
+    entries: Vec<(ArrayRef, ArrayRef)>,
+}
+
+impl CanonicalCache {
+    /// Returns the canonical form cached for `child` if there is one, else `child` with the
+    /// key to cache its canonical form under once it is executed.
+    fn lookup(&mut self, child: ArrayRef) -> (ArrayRef, Option<ArrayRef>) {
+        if !child.is_shared() || AnyCanonical::matches(&child) {
+            return (child, None);
+        }
+        if let Some((_, canonical)) = self
+            .entries
+            .iter()
+            .find(|(key, _)| ArrayRef::ptr_eq(key, &child))
+        {
+            #[cfg(any(test, feature = "_test-harness"))]
+            canonical_cache_stats::record_hit(canonical);
+            return (canonical.clone(), None);
+        }
+        let key = (self.entries.len() < CANONICAL_CACHE_CAPACITY).then(|| child.clone());
+        (child, key)
+    }
+
+    /// Caches `executed` as the canonical form of `key`, unless execution stopped short of
+    /// canonical.
+    fn insert(&mut self, key: ArrayRef, executed: &ArrayRef) {
+        if AnyCanonical::matches(executed) {
+            #[cfg(any(test, feature = "_test-harness"))]
+            canonical_cache_stats::record_insert();
+            self.entries.push((key, executed.clone()));
+        }
+    }
+}
+
+/// Per-thread counters of the `execute_until` canonical cache, for tests.
+#[cfg(any(test, feature = "_test-harness"))]
+pub(crate) mod canonical_cache_stats {
+    use std::cell::Cell;
+
+    use crate::ArrayRef;
+
+    /// Canonical cache activity on the current thread since it started.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct CanonicalCacheStats {
+        /// Slot children answered from the cache instead of being executed again.
+        pub hits: u64,
+        /// Canonical forms stored.
+        pub inserts: u64,
+        /// The canonical bytes the hits reused, i.e. the output their executions would build.
+        pub saved_bytes: u64,
+    }
+
+    thread_local! {
+        static STATS: Cell<CanonicalCacheStats> = const {
+            Cell::new(CanonicalCacheStats { hits: 0, inserts: 0, saved_bytes: 0 })
+        };
+    }
+
+    /// The canonical cache activity on the current thread so far.
+    pub fn current() -> CanonicalCacheStats {
+        STATS.with(Cell::get)
+    }
+
+    pub(super) fn record_hit(canonical: &ArrayRef) {
+        STATS.with(|stats| {
+            let mut current = stats.get();
+            current.hits += 1;
+            current.saved_bytes += canonical.nbytes();
+            stats.set(current);
+        });
+    }
+
+    pub(super) fn record_insert() {
+        STATS.with(|stats| {
+            let mut current = stats.get();
+            current.inserts += 1;
+            stats.set(current);
+        });
+    }
 }
 
 /// The kernels an [`ExecutionCtx`] snapshotted from its session when it was created.

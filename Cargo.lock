@@ -11044,6 +11044,7 @@ dependencies = [
  "mimalloc",
  "parquet 60.2.0",
  "rand 0.10.4",
+ "rstest",
  "serde_json",
  "tokio",
  "tracing",

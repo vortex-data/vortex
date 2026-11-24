@@ -38,6 +38,7 @@ use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::assert_arrays_eq;
 use crate::buffer::BufferHandle;
+use crate::builtins::ArrayBuiltins;
 use crate::kernel::ExecuteParentKernel;
 use crate::memory::BufferAllocatorRef;
 use crate::memory::MemorySession;
@@ -45,6 +46,9 @@ use crate::memory::MemorySessionExt;
 use crate::optimizer::kernels::ExecuteParentFn;
 use crate::optimizer::kernels::KernelSession;
 use crate::optimizer::kernels::execute_parent_key;
+use crate::scalar_fn::builtin::operators::BooleanOperator;
+use crate::scalar_fn::builtin::operators::CompareMode;
+use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::session::ArraySession;
 use crate::stats::Precision;
 use crate::stats::Stat;
@@ -537,5 +541,82 @@ fn test_stack_execute_parent_reattaches_slot_before_kernel(
         Precision::exact(1u64)
     );
     assert_arrays_eq!(output, expected, &mut ctx);
+    Ok(())
+}
+
+/// A comparison, which is not canonical until executed.
+fn comparison() -> VortexResult<ArrayRef> {
+    vortex_buffer::buffer![1i32, 2, 3].into_array().compare(
+        vortex_buffer::buffer![2i32, 2, 2].into_array(),
+        CompareOperator::Gt,
+        CompareMode::TOTAL_ORDER,
+    )
+}
+
+/// `child OR NOT child`: an expression tree whose two branches share `child`.
+fn shared_child_tree(child: &ArrayRef) -> VortexResult<ArrayRef> {
+    child
+        .clone()
+        .boolean(child.clone().not()?, BooleanOperator::Or)
+}
+
+fn cache_activity<T>(
+    f: impl FnOnce() -> VortexResult<T>,
+) -> VortexResult<(T, canonical_cache_stats::CanonicalCacheStats)> {
+    let before = canonical_cache_stats::current();
+    let result = f()?;
+    let after = canonical_cache_stats::current();
+    Ok((
+        result,
+        canonical_cache_stats::CanonicalCacheStats {
+            hits: after.hits - before.hits,
+            inserts: after.inserts - before.inserts,
+            saved_bytes: after.saved_bytes - before.saved_bytes,
+        },
+    ))
+}
+
+#[test]
+fn canonical_cache_reuses_shared_child_within_one_execution() -> VortexResult<()> {
+    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let child = comparison()?;
+    let tree = shared_child_tree(&child)?;
+
+    let (result, stats) = cache_activity(|| tree.execute_until::<AnyCanonical>(&mut ctx))?;
+
+    assert_arrays_eq!(
+        result,
+        BoolArray::from_iter([true, true, true]).into_array(),
+        &mut ctx
+    );
+    assert_eq!(stats.inserts, 1);
+    assert_eq!(stats.hits, 1);
+    Ok(())
+}
+
+#[test]
+fn canonical_cache_does_not_outlive_its_execution() -> VortexResult<()> {
+    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let child = comparison()?;
+
+    let (_, stats) = cache_activity(|| {
+        shared_child_tree(&child)?.execute_until::<AnyCanonical>(&mut ctx)?;
+        shared_child_tree(&child)?.execute_until::<AnyCanonical>(&mut ctx)
+    })?;
+
+    // Each execution computes the shared child once and reuses it once; nothing carries
+    // over from the first execution to the second.
+    assert_eq!(stats.inserts, 2);
+    assert_eq!(stats.hits, 2);
+    Ok(())
+}
+
+#[test]
+fn canonical_cache_skips_unique_children() -> VortexResult<()> {
+    let mut ctx = VortexSession::empty().create_execution_ctx();
+    // Built in its own statement, so no temporary keeps the comparison alive.
+    let tree = comparison()?.not()?;
+    let (_, stats) = cache_activity(|| tree.execute_until::<AnyCanonical>(&mut ctx))?;
+    assert_eq!(stats, canonical_cache_stats::CanonicalCacheStats::default());
     Ok(())
 }
