@@ -611,6 +611,21 @@ fn canonical_cache_does_not_outlive_its_execution() -> VortexResult<()> {
     Ok(())
 }
 
+/// Other encodings may decode a uniquely owned child in place, which a cached copy of the
+/// child's canonical form would prevent.
+#[test]
+fn canonical_cache_skips_children_of_other_encodings() -> VortexResult<()> {
+    let mut cache = CanonicalCache::default();
+    let child = comparison()?;
+    let _other_owner = child.clone();
+
+    let (_, key) = cache.lookup(child.clone(), false);
+    assert!(key.is_none());
+    let (_, key) = cache.lookup(child, true);
+    assert!(key.is_some());
+    Ok(())
+}
+
 #[test]
 fn canonical_cache_skips_unique_children() -> VortexResult<()> {
     let mut ctx = VortexSession::empty().create_execution_ctx();
