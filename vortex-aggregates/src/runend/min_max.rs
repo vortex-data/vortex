@@ -14,7 +14,6 @@ use super::active_physical_range;
 use crate::min_max::MinMax;
 use crate::min_max::make_minmax_dtype;
 use crate::min_max::min_max;
-use vortex_array::arrays::runend::array::RunEndArraySlotsExt;
 
 /// RunEnd-specific min/max kernel.
 ///
@@ -64,20 +63,20 @@ impl DynAggregateKernel for RunEndMinMaxKernel {
 
 #[cfg(test)]
 mod tests {
+    use vortex_array::ArrayRef;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::runend::RunEnd;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
 
-    use crate::ArrayRef;
-    use crate::ExecutionCtx;
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::AggregateFnVTableExt;
-    use crate::aggregate_fn::NumericalAggregateOpts;
-    use crate::aggregate_fn::fns::min_max::MinMax;
-    use crate::aggregate_fn::fns::min_max::MinMaxResult;
-    use crate::arrays::PrimitiveArray;
-    use crate::arrays::runend::RunEnd;
-    use crate::arrays::runend::tests::SESSION;
+    use crate::min_max::MinMax;
+    use crate::min_max::MinMaxResult;
+    use crate::runend::tests::SESSION;
 
     fn run_min_max(
         array: &ArrayRef,

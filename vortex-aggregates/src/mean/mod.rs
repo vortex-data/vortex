@@ -21,6 +21,7 @@ use vortex_array::dtype::i256;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -35,7 +36,6 @@ use crate::combined::PairOptions;
 use crate::count::Count;
 use crate::sum::Sum;
 use crate::sum::sum_decimal_dtype;
-use vortex_array::scalar_fn::builtin::operators::CompareMode;
 
 /// Compute the arithmetic mean of an array.
 ///

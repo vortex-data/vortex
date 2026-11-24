@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 
 use enum_iterator::all;
 use itertools::Itertools;
+use rstest::rstest;
+use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -17,9 +19,9 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::scalar::ScalarValue;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
-use vortex_array::scalar::ScalarValue;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -90,4 +92,43 @@ fn merge_unordered() {
     ] {
         assert_eq!(merged.get(stat), expected, "{stat}");
     }
+}
+
+#[rstest]
+#[case::leading_null_in_right(
+    PrimitiveArray::from_option_iter([Some(1i32), Some(2)]).into_array(),
+    PrimitiveArray::from_option_iter([None, Some(3i32)]).into_array(),
+    Precision::Absent
+)]
+#[case::nullable_right_proven_non_null(
+    PrimitiveArray::from_option_iter([None, Some(1i32), Some(2)]).into_array(),
+    PrimitiveArray::from_option_iter([Some(3i32), Some(4)]).into_array(),
+    Precision::exact(ScalarValue::from(true))
+)]
+#[case::trailing_pos_nan_in_left(
+    PrimitiveArray::from_iter([1.0f64, f64::NAN]).into_array(),
+    PrimitiveArray::from_iter([2.0f64]).into_array(),
+    Precision::Absent
+)]
+#[case::leading_neg_nan_in_right(
+    PrimitiveArray::from_iter([1.0f64]).into_array(),
+    PrimitiveArray::from_iter([-f64::NAN, 2.0f64]).into_array(),
+    Precision::Absent
+)]
+fn merge_sortedness_computed_chunks(
+    #[case] left: ArrayRef,
+    #[case] right: ArrayRef,
+    #[case] expected: Precision<ScalarValue>,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let requested = if left.dtype().is_float() {
+        [Stat::Min, Stat::Max, Stat::NaNCount, Stat::IsSorted]
+    } else {
+        [Stat::Min, Stat::Max, Stat::NullCount, Stat::IsSorted]
+    };
+    let left_stats = left.statistics().compute_all(&requested, &mut ctx)?;
+    let right_stats = right.statistics().compute_all(&requested, &mut ctx)?;
+    let merged = left_stats.merge_ordered(&right_stats, left.dtype());
+    assert_eq!(merged.get(Stat::IsSorted), expected);
+    Ok(())
 }

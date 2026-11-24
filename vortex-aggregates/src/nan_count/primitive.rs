@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use vortex_compute::lane_kernels::IndexedFoldExt;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::NativePType;
 use vortex_array::match_each_float_ptype;
+use vortex_compute::lane_kernels::IndexedFoldExt;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 

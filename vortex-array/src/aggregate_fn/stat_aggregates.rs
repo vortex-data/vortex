@@ -146,3 +146,11 @@ pub fn supports_uncompressed_size_in_bytes(dtype: &DType) -> bool {
         }
     }
 }
+
+/// Whether `dtype` can hold NaN values: floats, and extension types stored as floats.
+pub fn has_nan_values(dtype: &DType) -> bool {
+    match dtype {
+        DType::Extension(ext_dtype) => has_nan_values(ext_dtype.storage_dtype()),
+        _ => dtype.is_float(),
+    }
+}

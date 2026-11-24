@@ -9,7 +9,9 @@ use vortex_array::ExecutionCtx;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
+use vortex_array::dtype::DecimalType;
 use vortex_array::dtype::NativeDecimalType;
+use vortex_array::dtype::NativePType;
 use vortex_array::match_each_decimal_value_type;
 use vortex_array::scalar::DecimalValue;
 use vortex_buffer::BitBuffer;
@@ -23,8 +25,6 @@ use super::SumState;
 use super::checked_add_sum_states;
 use super::primitive::sum_signed_valid;
 use super::sum_signed_all;
-use vortex_array::dtype::DecimalType;
-use vortex_array::dtype::NativePType;
 
 /// Accumulate a decimal array into the sum state.
 /// Returns Ok(true) if saturated (overflow), Ok(false) if not.
@@ -164,7 +164,6 @@ mod tests {
 
     use std::sync::LazyLock;
 
-    use vortex_buffer::Buffer;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::AggregateDTypes;
@@ -181,6 +180,7 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;

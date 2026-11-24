@@ -6,13 +6,13 @@ use std::ops::BitOr;
 
 use num_traits::AsPrimitive;
 use num_traits::ToPrimitive;
-use vortex_buffer::BitBuffer;
-use vortex_compute::lane_kernels::IndexedFoldExt;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
 use vortex_array::match_each_native_ptype;
+use vortex_buffer::BitBuffer;
+use vortex_compute::lane_kernels::IndexedFoldExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
@@ -446,8 +446,6 @@ mod tests {
 
     use std::sync::LazyLock;
 
-    use vortex_buffer::BitBuffer;
-    use vortex_buffer::Buffer;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::Accumulator;
@@ -459,11 +457,13 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::dtype::PType;
-    use vortex_array::stats::Precision;
-    use vortex_array::stats::Stat;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
+    use vortex_buffer::BitBuffer;
+    use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;

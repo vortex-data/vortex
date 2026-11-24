@@ -13,7 +13,6 @@ use vortex_error::VortexResult;
 use super::active_physical_range;
 use crate::is_constant::IsConstant;
 use crate::is_constant::is_constant;
-use vortex_array::arrays::runend::array::RunEndArraySlotsExt;
 
 /// RunEnd-specific is_constant kernel.
 ///
@@ -60,21 +59,21 @@ impl DynAggregateKernel for RunEndIsConstantKernel {
 
 #[cfg(test)]
 mod tests {
+    use vortex_array::ArrayRef;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::runend::RunEnd;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::scalar::Scalar;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
 
-    use crate::ArrayRef;
-    use crate::ExecutionCtx;
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::AggregateFnVTableExt;
-    use crate::aggregate_fn::EmptyOptions;
-    use crate::aggregate_fn::fns::is_constant::IsConstant;
-    use crate::arrays::PrimitiveArray;
-    use crate::arrays::runend::RunEnd;
-    use crate::arrays::runend::tests::SESSION;
-    use crate::dtype::Nullability;
-    use crate::scalar::Scalar;
+    use crate::is_constant::IsConstant;
+    use crate::runend::tests::SESSION;
 
     fn run_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
         let mut acc = IsConstant.bind(EmptyOptions).accumulator(array.dtype())?;

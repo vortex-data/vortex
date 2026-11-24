@@ -23,19 +23,20 @@ use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::stat_aggregates;
+use vortex_array::aggregate_fn::stat_aggregates::has_nan_values;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::half::f16;
+use vortex_array::partial_ord::partial_max;
+use vortex_array::partial_ord::partial_min;
+use vortex_array::scalar::Scalar;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
 use vortex_array::stats::StatsProvider;
 use vortex_array::stats::StatsProviderExt;
-use vortex_array::partial_ord::partial_max;
-use vortex_array::partial_ord::partial_min;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -166,14 +167,6 @@ fn nan_minmax_result(dtype: &DType) -> VortexResult<MinMaxResult> {
         min: nan.clone(),
         max: nan,
     })
-}
-
-/// Whether `dtype` can hold NaN values: floats, and extension types stored as floats.
-pub(crate) fn has_nan_values(dtype: &DType) -> bool {
-    match dtype {
-        DType::Extension(ext_dtype) => has_nan_values(ext_dtype.storage_dtype()),
-        _ => dtype.is_float(),
-    }
 }
 
 /// A non-nullable NaN scalar of `dtype`, a float or an extension type stored as a float.
@@ -580,14 +573,14 @@ mod tests {
     use vortex_array::dtype::extension::ExtDType;
     use vortex_array::dtype::extension::ExtId;
     use vortex_array::dtype::extension::ExtVTable;
-    use vortex_array::stats::Precision;
-    use vortex_array::stats::Stat;
-    use vortex_array::stats::StatsProvider;
     use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::match_each_decimal_value_type;
     use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
+    use vortex_array::stats::StatsProvider;
     use vortex_array::validity::Validity;
     use vortex_buffer::BitBuffer;
     use vortex_buffer::Buffer;

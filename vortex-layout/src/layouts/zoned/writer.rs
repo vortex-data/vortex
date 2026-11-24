@@ -419,7 +419,6 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::arrays::ChunkedArray;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;

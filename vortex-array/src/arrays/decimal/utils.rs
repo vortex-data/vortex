@@ -3,8 +3,6 @@
 
 use std::ops::RangeInclusive;
 
-use itertools::Itertools;
-use itertools::MinMaxResult;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_compute::lane_kernels::IndexedFoldExt;
@@ -372,7 +370,6 @@ mod tests {
     use crate::arrays::DecimalArray;
     use crate::dtype::BigCast;
     use crate::dtype::DecimalDType;
-use crate::dtype::DecimalType;
     use crate::dtype::DecimalType;
     use crate::dtype::NativeDecimalType;
     use crate::dtype::ToI256;

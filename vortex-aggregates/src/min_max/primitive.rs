@@ -3,10 +3,6 @@
 
 use itertools::Either;
 use num_traits::Float;
-use vortex_buffer::BitBuffer;
-use vortex_compute::lane_kernels::IndexedFoldExt;
-use vortex_error::VortexExpect;
-use itertools::Itertools;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateArgs;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
@@ -16,6 +12,9 @@ use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::match_each_native_ptype;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
+use vortex_buffer::BitBuffer;
+use vortex_compute::lane_kernels::IndexedFoldExt;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
