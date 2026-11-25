@@ -38,6 +38,7 @@ use crate::arrays::VarBinView;
 use crate::arrays::struct_::compute::cast::struct_cast;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::proto::expr as pb;
 use crate::scalar_fn::Arity;
@@ -56,6 +57,46 @@ pub fn casts_non_null_values_losslessly(from: &DType, to: &DType) -> bool {
     match (from, to) {
         (DType::Primitive(from, _), DType::Primitive(to, _)) => from.casts_losslessly_to(*to),
         (from, to) => from.as_nullable() == to.as_nullable(),
+    }
+}
+
+/// Returns whether casting from `from` to `to` cannot fail on any non-null value.
+///
+/// This checks value conversion only; callers casting from a nullable source to a non-nullable
+/// target must still ensure no nulls are present.
+pub fn cast_is_infallible_for_values(from: &DType, to: &DType) -> bool {
+    if from == to {
+        return true;
+    }
+    if from.as_nullable() == to.as_nullable() {
+        return supports_nullability_cast(from);
+    }
+    match (from, to) {
+        // Every float target accepts all primitive values (rounding or saturating to infinity);
+        // integer targets accept all source values only when the cast is lossless.
+        (DType::Primitive(from, _), DType::Primitive(to, _)) => {
+            to.is_float() || from.casts_losslessly_to(*to)
+        }
+        // Bool maps false -> 0 and true -> 1 for every primitive target.
+        (DType::Bool(_), DType::Primitive(..)) => true,
+        // Increasing scale without reducing integer digits keeps every decimal value in range.
+        (DType::Decimal(from, _), DType::Decimal(to, _)) => {
+            to.scale() >= from.scale()
+                && i16::from(to.precision()) - i16::from(to.scale())
+                    >= i16::from(from.precision()) - i16::from(from.scale())
+        }
+        // Every native decimal converts to f64 across the full i8 scale range.
+        (DType::Decimal(..), DType::Primitive(PType::F64, _)) => true,
+        _ => false,
+    }
+}
+
+fn supports_nullability_cast(dtype: &DType) -> bool {
+    match dtype {
+        // Union and Variant canonical cast kernels currently reject casting outright.
+        DType::Union(..) | DType::Variant(_) => false,
+        DType::Extension(ext) => supports_nullability_cast(ext.storage_dtype()),
+        _ => true,
     }
 }
 
