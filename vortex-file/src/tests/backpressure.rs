@@ -23,6 +23,7 @@ use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::table::TableStrategy;
 
 use super::SESSION;
+use crate::MAGIC_BYTES;
 use crate::WriteOptionsSessionExt;
 use crate::WriteStrategyBuilder;
 
@@ -56,7 +57,8 @@ async fn byte_counts_belong_to_the_writer() -> VortexResult<()> {
     // Each leaf holds two 16-byte chunks. Segments queued for output also count.
     assert!(first.buffered_bytes() >= 64);
     assert!(first.bytes_written() > 0);
-    assert_eq!(second.estimated_size(), 0);
+    // The write task of the second writer wrote only the magic bytes.
+    assert!(second.estimated_size() <= MAGIC_BYTES.len() as u64);
 
     second.push(array).await?;
     assert!(second.estimated_size() > 0);
@@ -115,11 +117,10 @@ async fn estimate_stays_stable_and_finishes_at_file_size() -> VortexResult<()> {
         .with_data_block_target_bytes(Some(64 << 10))
         .build();
     let first = mixed_batch(0)?;
-    let mut buf = ByteBufferMut::empty();
     let mut writer = SESSION
         .write_options()
         .with_strategy(strategy)
-        .writer(&mut buf, first.dtype().clone());
+        .writer(ByteBufferMut::empty(), first.dtype().clone());
     let backpressure = writer.backpressure().clone();
     writer.push(first).await?;
     let mut largest = 0;
@@ -135,7 +136,8 @@ async fn estimate_stays_stable_and_finishes_at_file_size() -> VortexResult<()> {
 
     assert!(largest > 0, "expected a compression sample");
     let estimate = writer.estimated_size();
-    let size = writer.finish().await?.size();
+    let (summary, buf) = writer.finish().await?;
+    let size = summary.size();
     assert!(
         estimate.abs_diff(size) <= size / 5,
         "estimate {estimate}, size {size}"
@@ -195,17 +197,16 @@ async fn estimated_size_tracks_compressed_output(
     #[case] batches: usize,
 ) -> VortexResult<()> {
     let first = batch(0)?;
-    let mut buf = ByteBufferMut::empty();
     let mut writer = SESSION
         .write_options()
-        .writer(&mut buf, first.dtype().clone());
+        .writer(ByteBufferMut::empty(), first.dtype().clone());
     writer.push(first).await?;
     for index in 1..batches {
         writer.push(batch(index)?).await?;
     }
 
     let estimate = writer.estimated_size();
-    let size = writer.finish().await?.size();
+    let size = writer.finish().await?.0.size();
     assert!(
         estimate.abs_diff(size) <= size / 5,
         "estimate {estimate}, size {size}"

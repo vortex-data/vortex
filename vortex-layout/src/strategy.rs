@@ -32,7 +32,7 @@ pub struct LayoutWriterContext {
 }
 
 impl LayoutWriterContext {
-    /// Creates a context for a layout write with a fresh [`Backpressure`].
+    /// Creates a context for a layout write with a fresh [`Backpressure`] that has no limit.
     pub fn new(array_ctx: ArrayContext) -> Self {
         Self::with_backpressure(array_ctx, Backpressure::new())
     }

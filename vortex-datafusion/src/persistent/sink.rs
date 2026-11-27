@@ -161,12 +161,14 @@ impl FileSink for VortexSink {
             let import_schema = Arc::clone(&writer_schema);
             let dtype = dtype.clone();
             file_write_tasks.spawn(async move {
-                let mut object_writer = ObjectStoreWrite::new(object_store, &file.path)
-                    .await
-                    .map_err(|e| exec_datafusion_err!("Failed to create ObjectStoreWrite: {e}"))?;
-
                 let write_options = session.write_options();
                 let backpressure = write_options.backpressure();
+
+                // The parts in upload count on the limit of the write that makes them.
+                let mut object_writer = ObjectStoreWrite::new(object_store, &file.path)
+                    .await
+                    .map_err(|e| exec_datafusion_err!("Failed to create ObjectStoreWrite: {e}"))?
+                    .with_backpressure(backpressure.clone());
 
                 let file_size = Arc::clone(&file.size);
                 let stream = ReceiverStream::new(rx).map(move |rb| {
