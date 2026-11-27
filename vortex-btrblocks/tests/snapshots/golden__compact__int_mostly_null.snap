@@ -3,7 +3,9 @@ source: vortex-btrblocks/tests/golden.rs
 expression: rendered
 ---
 input: i32?, len=16384, nbytes=67584
-root: vortex.pco(i32?, len=16384) nbytes=3086
-  metadata: ptype: i32, nrows: 16384, slice: 0..16384
-  validity_child: vortex.bool(bool, len=16384) nbytes=2048
-    metadata: offset: 0
+root: vortex.sparse(i32?, len=16384) nbytes=1661
+  metadata: fill_value: null
+  patch_indices: vortex.pco(u16, len=823) nbytes=621
+    metadata: ptype: u16, nrows: 823, slice: 0..823
+  patch_values: vortex.pco(i32?, len=823) nbytes=1038
+    metadata: ptype: i32, nrows: 823, slice: 0..823
