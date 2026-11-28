@@ -62,17 +62,24 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
 
+    use crate::ArrayRef;
+    use crate::ExecutionCtx;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::aggregate_fn::AggregateFnVTableExt;
     use crate::aggregate_fn::EmptyOptions;
     use crate::aggregate_fn::fns::is_constant::IsConstant;
-    use crate::aggregate_fn::fns::is_constant::is_constant;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::runend::RunEnd;
     use crate::arrays::runend::tests::SESSION;
     use crate::dtype::Nullability;
     use crate::scalar::Scalar;
+
+    fn run_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        let mut acc = IsConstant.bind(EmptyOptions).accumulator(array.dtype())?;
+        acc.accumulate(array, ctx)?;
+        Ok(acc.finish()? == Scalar::bool(true, Nullability::NonNullable))
+    }
 
     #[test]
     fn test_runend_is_constant_sliced() -> VortexResult<()> {
@@ -95,7 +102,7 @@ mod tests {
                 &mut ctx,
             )?
             .into_array();
-            assert_eq!(is_constant(&array, &mut ctx)?, expected);
+            assert_eq!(run_is_constant(&array, &mut ctx)?, expected);
         }
 
         for values in [
@@ -110,7 +117,7 @@ mod tests {
                 &mut ctx,
             )?
             .into_array();
-            assert!(is_constant(&array, &mut ctx)?);
+            assert!(run_is_constant(&array, &mut ctx)?);
         }
         Ok(())
     }

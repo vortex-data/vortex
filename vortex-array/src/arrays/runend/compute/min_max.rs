@@ -66,14 +66,27 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
 
+    use crate::ArrayRef;
+    use crate::ExecutionCtx;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::aggregate_fn::AggregateFnVTableExt;
     use crate::aggregate_fn::NumericalAggregateOpts;
+    use crate::aggregate_fn::fns::min_max::MinMax;
     use crate::aggregate_fn::fns::min_max::MinMaxResult;
-    use crate::aggregate_fn::fns::min_max::min_max;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::runend::RunEnd;
     use crate::arrays::runend::tests::SESSION;
+
+    fn run_min_max(
+        array: &ArrayRef,
+        opts: NumericalAggregateOpts,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<MinMaxResult>> {
+        let mut acc = MinMax.bind(opts).accumulator(array.dtype())?;
+        acc.accumulate(array, ctx)?;
+        MinMaxResult::from_scalar(&acc.finish()?)
+    }
 
     #[test]
     fn test_runend_min_max_sliced() -> VortexResult<()> {
@@ -112,7 +125,7 @@ mod tests {
                 max: max.into(),
             });
             assert_eq!(
-                min_max(&array, &mut ctx, NumericalAggregateOpts::default())?,
+                run_min_max(&array, NumericalAggregateOpts::default(), &mut ctx)?,
                 expected
             );
         }
@@ -131,7 +144,7 @@ mod tests {
         )?
         .into_array();
         assert_eq!(
-            min_max(&all_null, &mut ctx, NumericalAggregateOpts::default())?,
+            run_min_max(&all_null, NumericalAggregateOpts::default(), &mut ctx)?,
             None
         );
 
@@ -144,10 +157,10 @@ mod tests {
         )?
         .into_array();
         assert_eq!(
-            min_max(
+            run_min_max(
                 &with_nans,
+                NumericalAggregateOpts { skip_nans: false },
                 &mut ctx,
-                NumericalAggregateOpts { skip_nans: false }
             )?,
             Some(MinMaxResult {
                 min: 1.5f32.into(),
