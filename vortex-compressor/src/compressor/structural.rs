@@ -177,7 +177,8 @@ impl CascadingCompressor {
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
-        let offset_ctx = fresh_root_ctx(&compress_ctx)
+        let offset_ctx = compress_ctx
+            .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
         let list_offsets_primitive = list_array
             .offsets()
@@ -217,7 +218,8 @@ impl CascadingCompressor {
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
-        let offset_ctx = fresh_root_ctx(&compress_ctx)
+        let offset_ctx = compress_ctx
+            .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
         let list_view_offsets_primitive = list_view
             .offsets()
@@ -230,7 +232,8 @@ impl CascadingCompressor {
             exec_ctx,
         )?;
 
-        let sizes_ctx = fresh_root_ctx(&compress_ctx)
+        let sizes_ctx = compress_ctx
+            .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::SIZES);
         let list_view_sizes_primitive = list_view
             .sizes()
@@ -294,18 +297,5 @@ impl CascadingCompressor {
         // SAFETY: compression rewrites each child slot to an equivalent physical representation,
         // preserving the parent array's logical values and statistics.
         unsafe { array.clone().with_slots(slots) }
-    }
-}
-
-/// Returns a fresh root [`CompressorContext`] preserving whether `parent` is compressing a sample.
-///
-/// Starting from a fresh root clears outer cascade history so root exclusions apply at index 0
-/// and ancestor exclusions do not cross into list or map offsets and sizes.
-fn fresh_root_ctx(parent: &CompressorContext) -> CompressorContext {
-    let ctx = CompressorContext::new();
-    if parent.is_sample() {
-        ctx.with_sampling()
-    } else {
-        ctx
     }
 }
