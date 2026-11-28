@@ -1,0 +1,183 @@
+# Project documentation
+/docs/** @connortsui20
+/tsc/** @connortsui20
+/*.md @connortsui20
+
+# Generic CI, build, release, and query benchmarks
+/.github/** @joseph-isaacs
+/.github/workflows/*docs* @connortsui20
+/.github/workflows/*vercel* @connortsui20
+/.github/workflows/*typos* @connortsui20
+/.cargo/** @joseph-isaacs
+/.config/** @joseph-isaacs
+/xtask/** @joseph-isaacs
+/scripts/** @joseph-isaacs
+/vortex-bench/** @joseph-isaacs
+/benchmarks/** @joseph-isaacs
+/wasm-test/** @joseph-isaacs
+/*.toml @joseph-isaacs
+/*.yml @joseph-isaacs
+/*.yaml @joseph-isaacs
+/*.json @joseph-isaacs
+/CMakeLists.txt @joseph-isaacs
+/.clang-format @joseph-isaacs
+/.python-version @joseph-isaacs
+/.agents/** @joseph-isaacs
+/.claude/** @joseph-isaacs
+/.idea/** @joseph-isaacs
+/AGENTS.md @joseph-isaacs
+/CLAUDE.md @joseph-isaacs
+/.gitignore @joseph-isaacs
+/.gitattributes @joseph-isaacs
+/.editorconfig @joseph-isaacs
+
+# Alex: CUDA, buffers, cloud object stores, and machine infrastructure
+/vortex-cuda/** @0ax1
+/vortex-python-cuda/** @0ax1
+/vortex-buffer/** @0ax1
+/vortex-cloud/** @0ax1
+/.github/runs-on.yml @0ax1
+/.github/actions/assert-cpu/** @0ax1
+/.github/actions/system-info/** @0ax1
+/scripts/setup-benchmark.sh @0ax1
+/scripts/bench-taskset.sh @0ax1
+/scripts/cudf-parquet-read.py @0ax1
+/.github/workflows/pr-bench-runner.yml @0ax1
+/.github/workflows/pr-bench-compress.yml @0ax1
+/.github/workflows/pr-bench-gpu-compress.yml @0ax1
+/.github/workflows/pr-bench-string.yml @0ax1
+
+# Mikhail: C/C++ FFI, DuckDB, SQL logic tests, and fuzzing
+/vortex-ffi/** @myrrc
+/lang/cpp/** @myrrc
+/vortex-duckdb/** @myrrc
+/vortex-sqllogictest/** @myrrc
+/fuzz/** @myrrc
+/scripts/*duckdb* @myrrc
+/scripts/*fuzz* @myrrc
+/scripts/**/test_minimize_fuzz* @myrrc
+/.github/workflows/*duckdb* @myrrc
+/.github/workflows/*fuzz* @myrrc
+/.github/workflows/*cuda* @0ax1
+/.github/workflows/*gpu* @0ax1
+
+# Matt: file/layout and DataFusion file-backed modules
+/vortex-file/** @mhk197
+/vortex-layout/** @mhk197
+/benchmarks/engines/df/** @mhk197
+/vortex-bench/src/engines/df/** @mhk197
+
+# Robert: Variant, masks, remaining IO, and other integrations
+/vortex-array/** @robert3005
+/vortex-io/** @robert3005
+/vortex-mask/** @robert3005
+/vortex-session/** @robert3005
+/vortex-arrow/** @robert3005
+/vortex-ipc/** @robert3005
+/vortex-python/** @robert3005
+/vortex-python-abi/** @robert3005
+/lang/java/** @robert3005
+/vortex-web/** @robert3005
+/vortex-tui/** @robert3005
+/vortex-array-macros/** @robert3005
+/vortex-edition/** @robert3005
+/vortex-error/** @robert3005
+/vortex-metrics/** @robert3005
+/vortex-test/** @robert3005
+/vortex-utils/** @robert3005
+/vortex/** @robert3005
+/REUSE.toml @robert3005
+/CITATION.cff @robert3005
+
+# Object-store adapters are Alex's exception within vortex-io
+/vortex-io/src/object_store/** @0ax1
+/vortex-io/src/compat/obj_store.rs @0ax1
+
+# Connor: array types, canonical arrays, scalar functions, compute, and extensions
+/vortex-array/src/arrays/bool/** @connortsui20
+/vortex-array/src/arrays/datetime/** @connortsui20
+/vortex-array/src/arrays/decimal/** @connortsui20
+/vortex-array/src/arrays/extension/** @connortsui20
+/vortex-array/src/arrays/fixed_size_list/** @connortsui20
+/vortex-array/src/arrays/list/** @connortsui20
+/vortex-array/src/arrays/listview/** @connortsui20
+/vortex-array/src/arrays/map/** @connortsui20
+/vortex-array/src/arrays/null/** @connortsui20
+/vortex-array/src/arrays/primitive/** @connortsui20
+/vortex-array/src/arrays/scalar_fn/** @connortsui20
+/vortex-array/src/arrays/struct_/** @connortsui20
+/vortex-array/src/arrays/union/** @connortsui20
+/vortex-array/src/arrays/varbin/** @connortsui20
+/vortex-array/src/arrays/varbinview/** @connortsui20
+/vortex-array/src/dtype/** @connortsui20
+/vortex-array/src/scalar/** @connortsui20
+/vortex-array/src/builders/** @connortsui20
+/vortex-array/src/scalar_fn/** @connortsui20
+/vortex-array/src/extension/** @connortsui20
+/vortex-array/src/compute/** @connortsui20
+/vortex-compute/** @connortsui20
+/vortex-functions/** @connortsui20
+/vortex-compressor/** @connortsui20
+/vortex-btrblocks/** @connortsui20
+/vortex-spatial/** @connortsui20
+/vortex-tensor/** @connortsui20
+/vortex-json/** @connortsui20
+
+# Robert: Variant implementation
+/vortex-array/src/arrays/variant/** @robert3005
+
+# Joe: framework, query paths, row encoding, and CI/DataFusion planning
+/vortex-array/src/array/** @joseph-isaacs
+/vortex-array/src/expr/** @joseph-isaacs
+/vortex-array/src/optimizer/** @joseph-isaacs
+/vortex-array/src/lib.rs @joseph-isaacs
+/vortex-array/src/arrays/mod.rs @joseph-isaacs
+/vortex-array/src/arrays/assertions.rs @joseph-isaacs
+/vortex-array/src/arrays/arbitrary.rs @joseph-isaacs
+/vortex-array/src/arrays/dict_test.rs @joseph-isaacs
+/vortex-array/src/arrays/validation_tests.rs @joseph-isaacs
+/vortex-array/src/arrays/chunked/** @joseph-isaacs
+/vortex-array/src/arrays/constant/** @joseph-isaacs
+/vortex-array/src/arrays/dict/** @joseph-isaacs
+/vortex-array/src/arrays/filter/** @joseph-isaacs
+/vortex-array/src/arrays/slice/** @joseph-isaacs
+/vortex-row/** @joseph-isaacs
+/vortex-expr/** @joseph-isaacs
+/vortex-index/** @joseph-isaacs
+/vortex-scan/** @joseph-isaacs
+/vortex-table/** @joseph-isaacs
+/vortex-datafusion/** @joseph-isaacs
+/vortex-datafusion/src/persistent/** @mhk197
+/vortex-datafusion/src/persistent/mod.rs @joseph-isaacs
+/vortex-datafusion/src/persistent/opener.rs @joseph-isaacs
+/vortex-datafusion/src/persistent/source.rs @joseph-isaacs
+/vortex-datafusion/src/persistent/stream.rs @joseph-isaacs
+/vortex-datafusion/src/persistent/tests.rs @joseph-isaacs
+/vortex-datafusion/src/persistent/pruning/** @joseph-isaacs
+/vortex-datafusion/src/convert/scalars.rs @robert3005
+/vortex-datafusion/src/convert/schema.rs @robert3005
+/vortex-datafusion/src/convert/stats/** @robert3005
+/vortex-datafusion/src/tests/schema_evolution.rs @mhk197
+/vortex-datafusion/examples/vortex_table.rs @mhk197
+
+# Encoding ownership
+/encodings/fastlanes/** @mhk197
+/encodings/elias-fano/** @connortsui20
+/encodings/zigzag/** @connortsui20
+/encodings/pco/** @robert3005
+/encodings/sequence/** @joseph-isaacs
+/encodings/decimal-byte-parts/** @connortsui20
+/encodings/datetime-parts/** @connortsui20
+/encodings/uuid/** @connortsui20
+/encodings/alp/** @robert3005
+/encodings/bytebool/** @robert3005
+/encodings/fsst/** @joseph-isaacs
+/encodings/onpair/** @joseph-isaacs
+/encodings/parquet-variant/** @robert3005
+/encodings/sparse/** @robert3005
+/encodings/zstd/** @robert3005
+/benchmarks/engines/ddb/** @myrrc
+/vortex-bench/src/engines/ddb/** @myrrc
+
+# All crate-local microbenchmarks
+**/benches/** @0ax1
