@@ -15,8 +15,8 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::defined_valid_rows;
 use vortex_array::aggregate_fn::definedness::list_elements_mask;
-use vortex_array::aggregate_fn::definedness::valid_definedness;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::List;
 use vortex_array::arrays::ListArray;
@@ -313,14 +313,14 @@ fn drop_absent_elements(
     defined: &Mask,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ListArray> {
-    let validity = list.validity()?;
-    let lists = valid_definedness(&validity, defined, exec_ctx)?;
+    let lists = defined_valid_rows(list.as_ref(), defined, exec_ctx)?;
     if lists.all_true() {
         return Ok(list);
     }
     // Execute the offsets one time. Sliced lists can hold a lazy subtraction from `reset_offsets`,
     // and the element selection and the kept offsets both read the offsets.
     let offsets = list.offsets().clone().execute::<PrimitiveArray>(exec_ctx)?;
+    let validity = list.list_validity();
     // SAFETY: The executed offsets hold the same values as the offsets of `list`.
     let list = unsafe {
         ListArray::new_unchecked(

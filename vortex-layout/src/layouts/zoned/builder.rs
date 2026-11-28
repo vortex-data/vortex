@@ -110,23 +110,6 @@ impl AggregateStatsAccumulator {
 
 pub(crate) fn aggregate_partials(
     array: &ArrayRef,
-    aggregate_fns: &[AggregateFnRef],
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Vec<Scalar>> {
-    aggregate_fns
-        .iter()
-        .map(|aggregate_fn| {
-            let mut accumulator = aggregate_fn.accumulator(array.dtype())?;
-            accumulator.accumulate(array, ctx)?;
-            accumulator.partial_scalar()
-        })
-        .collect()
-}
-
-/// Aggregate `array` as null wherever `defined` is false, e.g. a struct field as null wherever the
-/// struct is null.
-pub(crate) fn aggregate_defined_partials(
-    array: &ArrayRef,
     defined: &Mask,
     aggregate_fns: &[AggregateFnRef],
     ctx: &mut ExecutionCtx,

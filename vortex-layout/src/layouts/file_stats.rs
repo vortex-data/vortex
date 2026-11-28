@@ -15,7 +15,7 @@ use vortex_array::aggregate_fn::AggregateFnSatisfaction;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::definedness::struct_field_definedness;
+use vortex_array::aggregate_fn::definedness::defined_valid_rows;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
 use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
@@ -724,7 +724,7 @@ impl StatsNode {
                 let struct_array = array.clone().execute::<StructArray>(ctx)?;
                 // Fields are stored unmasked, so they are pushed with the struct's validity merged
                 // into the definedness: each field is null wherever the struct or an ancestor is null.
-                let field_definedness = struct_field_definedness(&struct_array, defined, ctx)?;
+                let field_definedness = defined_valid_rows(struct_array.as_ref(), defined, ctx)?;
                 for ((_, child), field) in children
                     .iter_mut()
                     .zip_eq(struct_array.iter_unmasked_fields())

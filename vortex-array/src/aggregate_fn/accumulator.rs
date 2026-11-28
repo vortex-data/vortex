@@ -330,31 +330,26 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
             return Ok(());
         }
 
-        // The default semantics: undefined rows read as null. The masked batch is a temporary
-        // array, so no statistics are read from or cached on it.
+        // Only the logical batch may cache the result of applying this mask.
         let masked = batch.clone().mask(defined.clone().into_array())?;
         if masked.dtype() == &self.dtypes.dtype {
-            return self.accumulate_batch(&masked, ctx);
+            return self.accumulate(&masked, ctx);
         }
 
-        // Masking widened a non-nullable input to nullable. Accumulate it as the nullable input,
-        // whose partial state must be the same, and fold the result into this state.
-        let mut nullable = Accumulator::try_new(
-            self.vtable.clone(),
-            self.options.clone(),
-            masked.dtype().clone(),
-        )?;
+        let nullable =
+            AggregateDTypes::try_new(&self.vtable, &self.options, masked.dtype().clone())?;
         vortex_ensure_eq!(
-            nullable.dtypes.partial_dtype,
+            nullable.partial_dtype,
             self.dtypes.partial_dtype,
             "Aggregate {} has a different partial dtype for a nullable input",
             self.aggregate_fn,
         );
-        nullable.accumulate_batch(&masked, ctx)?;
-        match nullable.take_partial() {
-            Some(partial) => self.fold_partial(partial),
-            None => Ok(()),
-        }
+        // Bind this call to the logical input dtype while keeping the running partial. Summing
+        // the batch independently could hide an overflowing prefix when later values cancel it.
+        let stored_dtypes = std::mem::replace(&mut self.dtypes, nullable);
+        let result = self.accumulate(&masked, ctx);
+        self.dtypes = stored_dtypes;
+        result
     }
 
     fn merge_from(&mut self, other: &mut dyn DynAccumulator) -> VortexResult<()> {

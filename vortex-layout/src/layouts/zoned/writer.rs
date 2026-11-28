@@ -43,7 +43,6 @@ use crate::layouts::zoned::LegacyStatsAccumulator;
 use crate::layouts::zoned::LegacyStatsLayout;
 use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
-use crate::layouts::zoned::aggregate_defined_partials;
 use crate::layouts::zoned::aggregate_partials;
 use crate::layouts::zoned::legacy_stat_values;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
@@ -164,11 +163,7 @@ impl LayoutStrategy for ZonedStrategy {
                 session.handle().spawn_cpu(move || {
                     let (sequence_id, chunk, defined) = item?;
                     let mut ctx = session.create_execution_ctx();
-                    let partials = if defined.all_true() {
-                        aggregate_partials(&chunk, &aggregate_fns, &mut ctx)?
-                    } else {
-                        aggregate_defined_partials(&chunk, &defined, &aggregate_fns, &mut ctx)?
-                    };
+                    let partials = aggregate_partials(&chunk, &defined, &aggregate_fns, &mut ctx)?;
                     Ok::<_, VortexError>((sequence_id, chunk, defined, partials))
                 })
             })

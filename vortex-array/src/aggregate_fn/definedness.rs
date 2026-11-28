@@ -30,17 +30,11 @@
 //! The helpers here derive the definedness on a child from the definedness on its parent:
 //!
 //! - a struct field is defined in the rows where the struct is defined and valid, see
-//!   [`struct_field_definedness`];
+//!   [`defined_valid_rows`];
 //! - a list element belongs to the logical elements column only if a defined, valid list
 //!   references it. Elements no such list references are not null but absent, so they cannot be
 //!   described by definedness: a writer drops them instead, keeping only the elements that
-//!   [`list_elements_definedness`] selects, so that the remaining elements are all defined;
-//! - a fixed-size list's elements follow the same rule: the elements of a null or undefined row are
-//!   absent, not null. They hold fixed slots, so they cannot be dropped from storage without
-//!   breaking the row stride; a consumer that aggregates the elements on their own filters them
-//!   out first, with [`fixed_size_list_logical_elements`], or with the mask that
-//!   [`fixed_size_list_elements_definedness`] returns. Element aggregates then agree with those of
-//!   the same data stored as a variable-size list.
+//!   [`list_elements_definedness`] selects.
 //!
 //! [`DynAccumulator::accumulate_defined`]: crate::aggregate_fn::DynAccumulator::accumulate_defined
 //! [`AggregateFnVTable::try_accumulate_defined`]: crate::aggregate_fn::AggregateFnVTable::try_accumulate_defined
@@ -56,42 +50,27 @@ use vortex_mask::Mask;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListArray;
 use crate::arrays::PrimitiveArray;
-use crate::arrays::StructArray;
-use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
-use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::arrays::list::ListArraySlotsExt;
 use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::match_each_unsigned_integer_ptype;
-use crate::validity::Validity;
 
-/// Intersect `defined` with `validity`: the defined rows that hold a value.
-pub fn valid_definedness(
-    validity: &Validity,
+/// Rows where both the array and its ancestors are valid.
+pub fn defined_valid_rows(
+    array: &ArrayRef,
     defined: &Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Mask> {
-    if validity.definitely_no_nulls() || defined.all_false() {
+    vortex_ensure_eq!(defined.len(), array.len());
+    if defined.all_false() {
         return Ok(defined.clone());
     }
-    let valid = validity.execute_mask(defined.len(), ctx)?;
-    Ok(&valid & defined)
-}
-
-/// The definedness on each field of `array`: the rows defined by `defined` where the struct is valid.
-pub fn struct_field_definedness(
-    array: &StructArray,
-    defined: &Mask,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Mask> {
-    vortex_ensure_eq!(
-        defined.len(),
-        array.len(),
-        "Definedness mask length must match the struct length",
-    );
-    valid_definedness(&array.validity()?, defined, ctx)
+    let validity = array.validity()?;
+    if validity.definitely_no_nulls() {
+        return Ok(defined.clone());
+    }
+    Ok(&validity.execute_mask(array.len(), ctx)? & defined)
 }
 
 /// The elements of `array` that belong to its logical elements column: the elements of each list
@@ -104,12 +83,7 @@ pub fn list_elements_definedness(
     defined: &Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Mask> {
-    vortex_ensure_eq!(
-        defined.len(),
-        array.len(),
-        "Definedness mask length must match the list length",
-    );
-    let lists = valid_definedness(&array.validity()?, defined, ctx)?;
+    let lists = defined_valid_rows(array.as_ref(), defined, ctx)?;
     list_elements_mask(array, &lists, ctx)
 }
 
@@ -149,76 +123,19 @@ fn referenced_elements<O: AsPrimitive<usize>>(
     elements_len: usize,
 ) -> BitBuffer {
     let mut buffer = BitBufferMut::new_unset(elements_len);
-    for_each_defined_run(lists, |start, end| {
-        fill_elements(&mut buffer, offsets[start].as_(), offsets[end].as_());
-    });
-    buffer.freeze()
-}
-
-/// The elements of `array` that belong to its logical elements column: the `list_size` elements of
-/// each row that `defined` selects and that is valid.
-///
-/// The elements of null or undefined rows are not part of the elements column, as for a variable
-/// size list, see [`list_elements_definedness`].
-pub fn fixed_size_list_elements_definedness(
-    array: &FixedSizeListArray,
-    defined: &Mask,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Mask> {
-    vortex_ensure_eq!(
-        defined.len(),
-        array.len(),
-        "Definedness mask length must match the list length",
-    );
-    let list_size = array.list_size() as usize;
-    let elements_len = array.elements().len();
-    let rows = valid_definedness(&array.validity()?, defined, ctx)?;
-    Ok(match rows.slices() {
-        AllOr::All => Mask::new_true(elements_len),
-        AllOr::None => Mask::new_false(elements_len),
-        AllOr::Some(slices) => Mask::from_slices(
-            elements_len,
-            slices
-                .iter()
-                .map(|&(start, end)| (start * list_size, end * list_size))
-                .filter(|(start, end)| start < end)
-                .collect(),
-        ),
-    })
-}
-
-/// The logical elements column of `array`: its elements without those of null or undefined rows,
-/// as [`fixed_size_list_elements_definedness`] selects them. Every row it keeps contributes its
-/// `list_size` elements, in row order.
-pub fn fixed_size_list_logical_elements(
-    array: &FixedSizeListArray,
-    defined: &Mask,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    let elements = fixed_size_list_elements_definedness(array, defined, ctx)?;
-    if elements.all_true() {
-        return Ok(array.elements().clone());
-    }
-    array.elements().filter(elements)
-}
-
-fn fill_elements(buffer: &mut BitBufferMut, start: usize, end: usize) {
-    if start < end {
-        buffer.fill_range(start, end, true);
-    }
-}
-
-/// Call `run` with the `start..end` of every run of consecutive lists selected by `lists`.
-fn for_each_defined_run(lists: &Mask, mut run: impl FnMut(usize, usize)) {
+    let mut fill = |start: usize, end: usize| {
+        buffer.fill_range(offsets[start].as_(), offsets[end].as_(), true);
+    };
     match lists.slices() {
-        AllOr::All => run(0, lists.len()),
+        AllOr::All => fill(0, lists.len()),
         AllOr::None => {}
         AllOr::Some(slices) => {
             for &(start, end) in slices {
-                run(start, end);
+                fill(start, end);
             }
         }
     }
+    buffer.freeze()
 }
 
 #[cfg(test)]
@@ -279,8 +196,8 @@ mod tests {
     use crate::arrays::Dict;
     use crate::arrays::DictArray;
     use crate::arrays::FixedSizeListArray;
+    use crate::arrays::StructArray;
     use crate::arrays::VarBinViewArray;
-    use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DecimalDType;
     use crate::dtype::Nullability;
@@ -288,6 +205,7 @@ mod tests {
     use crate::stats::Precision;
     use crate::stats::Stat;
     use crate::stats::StatsProviderExt;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -469,6 +387,29 @@ mod tests {
             }
             assert_eq!(defined_acc.finish()?, logical.finish()?, "{aggregate_fn}");
         }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::overflow(i64::MAX, 1, -1, None)]
+    #[case::headroom(-1, i64::MAX, 1, Some(i64::MAX))]
+    fn masked_sum_preserves_running_state(
+        #[case] initial: i64,
+        #[case] a: i64,
+        #[case] b: i64,
+        #[case] expected: Option<i64>,
+    ) -> VortexResult<()> {
+        let mut ctx = ctx();
+        let first = buffer![initial].into_array();
+        let next = buffer![a, 7i64, b].into_array();
+        let mut acc = SumV2
+            .bind(NumericalAggregateOpts::default())
+            .accumulator(first.dtype())?;
+
+        acc.accumulate(&first, &mut ctx)?;
+        acc.accumulate_defined(&next, &Mask::from_iter([true, false, true]), &mut ctx)?;
+        acc.accumulate(&buffer![0i64].into_array(), &mut ctx)?;
+        assert_eq!(acc.finish()?.as_primitive().typed_value::<i64>(), expected);
         Ok(())
     }
 
@@ -693,7 +634,7 @@ mod tests {
         let logical_field = array.clone().into_array().get_item("a")?;
 
         let field_definedness =
-            struct_field_definedness(&array, &Mask::new_true(array.len()), &mut ctx)?;
+            defined_valid_rows(array.as_ref(), &Mask::new_true(array.len()), &mut ctx)?;
         let aggregates = [
             Min.bind(NumericalAggregateOpts::default()),
             Max.bind(NumericalAggregateOpts::default()),
@@ -729,7 +670,7 @@ mod tests {
     fn non_nullable_parents_define_every_row() -> VortexResult<()> {
         let mut ctx = ctx();
         let array = StructArray::try_from_iter([("a", buffer![1i32, 2].into_array())])?;
-        assert!(struct_field_definedness(&array, &Mask::new_true(2), &mut ctx)?.all_true());
+        assert!(defined_valid_rows(array.as_ref(), &Mask::new_true(2), &mut ctx)?.all_true());
         Ok(())
     }
 
@@ -741,75 +682,12 @@ mod tests {
         )?;
         let defined = Mask::from_iter([true, true, false, true]);
 
-        let field_definedness = struct_field_definedness(&array, &defined, &mut ctx())?;
+        let field_definedness = defined_valid_rows(array.as_ref(), &defined, &mut ctx())?;
 
         assert_eq!(
             field_definedness,
             Mask::from_iter([true, false, false, true])
         );
-        Ok(())
-    }
-
-    /// A fixed-size list's elements under null and undefined rows are absent, so its element
-    /// aggregates match those of the same rows stored as a variable-size list.
-    #[test]
-    fn fixed_size_list_elements_match_list_semantics() -> VortexResult<()> {
-        let mut ctx = ctx();
-        // Rows [1, null], [7, 8] (null), [null, 3] (undefined) and [4, 5].
-        let elements = PrimitiveArray::from_option_iter([
-            Some(1i32),
-            None,
-            Some(7),
-            Some(8),
-            None,
-            Some(3),
-            Some(4),
-            Some(5),
-        ])
-        .into_array();
-        let validity = Validity::from_iter([true, false, true, true]);
-        let defined = Mask::from_iter([true, true, false, true]);
-        let fixed = FixedSizeListArray::try_new(elements.clone(), 2, validity.clone(), 4)?;
-        let list = ListArray::try_new(
-            elements,
-            buffer![0u32, 2, 4, 6, 8].into_array(),
-            validity,
-            &mut ctx,
-        )?;
-
-        assert_eq!(
-            fixed_size_list_elements_definedness(&fixed, &defined, &mut ctx)?,
-            list_elements_definedness(&list, &defined, &mut ctx)?
-        );
-        let logical = fixed_size_list_logical_elements(&fixed, &defined, &mut ctx)?;
-        assert_arrays_eq!(
-            logical,
-            PrimitiveArray::from_option_iter([Some(1i32), None, Some(4), Some(5)]),
-            &mut ctx
-        );
-
-        // One null from the first row; the null under the undefined row is absent.
-        let mut null_count = NullCount.bind(EmptyOptions).accumulator(logical.dtype())?;
-        null_count.accumulate(&logical, &mut ctx)?;
-        assert_eq!(
-            null_count.finish()?,
-            Scalar::primitive(1u64, Nullability::NonNullable)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn fixed_size_list_logical_elements_of_defined_valid_rows_are_all_elements() -> VortexResult<()>
-    {
-        let mut ctx = ctx();
-        let fixed = FixedSizeListArray::try_new(
-            buffer![1i32, 2, 3, 4].into_array(),
-            2,
-            Validity::NonNullable,
-            2,
-        )?;
-        let logical = fixed_size_list_logical_elements(&fixed, &Mask::new_true(2), &mut ctx)?;
-        assert_arrays_eq!(logical, buffer![1i32, 2, 3, 4].into_array(), &mut ctx);
         Ok(())
     }
 
