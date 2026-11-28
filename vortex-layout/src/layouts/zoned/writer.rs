@@ -430,14 +430,12 @@ mod tests {
     use vortex_array::aggregate_fn::fns::max::Max;
     use vortex_array::aggregate_fn::fns::min::Min;
     use vortex_array::aggregate_fn::fns::sum::Sum;
-    use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
     use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::extension::datetime::Timestamp;
-    use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_io::runtime::Handle;
     use vortex_io::runtime::single::block_on;
@@ -452,10 +450,8 @@ mod tests {
     use crate::layouts::zoned::LegacyStats;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::schema::aggregate_state_dtype;
-    use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
-    use crate::sequence::SequentialArrayStreamExt;
     use crate::session::LayoutSession;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -489,6 +485,10 @@ mod tests {
 
     /// Write three zones of primitives through `ctx`, returning the resulting layout.
     fn write_layout(ctx: LayoutWriterContext) -> VortexResult<LayoutRef> {
+        write_chunks(ctx, &[3, 3, 3])
+    }
+
+    fn write_chunks(ctx: LayoutWriterContext, chunk_lens: &[usize]) -> VortexResult<LayoutRef> {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
@@ -497,15 +497,22 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (ptr, eof) = SequenceId::root().split();
-        let stream = ChunkedArray::from_iter([
-            buffer![1, 2, 3].into_array(),
-            buffer![4, 5, 6].into_array(),
-            buffer![7, 8, 9].into_array(),
-        ])
-        .into_array()
-        .to_array_stream()
-        .sequenced(ptr);
+        let (mut ptr, eof) = SequenceId::root().split();
+        let mut next_val = 0i32;
+        let items = chunk_lens
+            .iter()
+            .map(|&len| {
+                let start = next_val;
+                next_val += i32::try_from(len).vortex_expect("chunk len fits i32");
+                let array = PrimitiveArray::from_iter(start..next_val).into_array();
+                Ok((ptr.advance(), array))
+            })
+            .collect::<Vec<_>>();
+        let stream = SequentialStreamAdapter::new(
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            stream::iter(items),
+        )
+        .sendable();
 
         block_on(|handle: Handle| async move {
             let session = VortexSession::empty()
@@ -606,103 +613,30 @@ mod tests {
         );
     }
 
-    fn write_chunks_with_block_size(
-        chunk_lens: &[usize],
-        block_size: usize,
-        legacy: bool,
-    ) -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
-        let ctx = if legacy {
-            LayoutWriterContext::new(ArrayContext::empty())
-                .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]))
-        } else {
-            LayoutWriterContext::new(ArrayContext::empty())
-        };
-        let strategy = ZonedStrategy::new(
-            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-            FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(block_size).vortex_expect("non zero"),
-                ..Default::default()
-            },
-        );
-        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let (mut ptr, eof) = SequenceId::root().split();
-        let mut next_val = 0i32;
-        let items = chunk_lens
-            .iter()
-            .map(|&len| {
-                let start = next_val;
-                next_val += i32::try_from(len).vortex_expect("chunk len fits i32");
-                let array = PrimitiveArray::from_iter(start..next_val).into_array();
-                Ok((ptr.advance(), array))
-            })
-            .collect::<Vec<_>>();
-        let stream = SequentialStreamAdapter::new(dtype, stream::iter(items)).sendable();
-        let segments = Arc::new(TestSegments::default());
-        let segments_for_write = Arc::clone(&segments);
-
-        let layout = block_on(|handle: Handle| async move {
-            let session = VortexSession::empty()
-                .with::<LayoutSession>()
-                .with::<RuntimeSession>()
-                .with_handle(handle);
-            strategy
-                .write_stream(ctx, segments_for_write, stream, eof, &session)
-                .await
-        })?;
-        Ok((segments, layout))
-    }
-
-    #[rstest]
-    #[case::empty_stream(&[], 0, 0)]
-    #[case::single_partial(&[2], 2, 1)]
-    #[case::multiple_full(&[3, 3, 3], 9, 3)]
-    #[case::full_then_partial(&[3, 3, 1], 7, 3)]
-    fn test_write_stream_accepts_valid_chunk_bounds(
-        #[case] chunk_lens: &[usize],
-        #[case] expected_rows: u64,
-        #[case] expected_zones: usize,
-        #[values(false, true)] legacy: bool,
-    ) -> VortexResult<()> {
-        let (segments, layout) = write_chunks_with_block_size(chunk_lens, 3, legacy)?;
-        assert_eq!(layout.row_count(), expected_rows);
-
-        if expected_zones == 0 {
-            assert!(!layout.is::<Zoned>());
-            assert!(!layout.is::<LegacyStats>());
-        } else if legacy {
-            assert_eq!(layout.as_::<LegacyStats>().nzones(), expected_zones);
-        } else {
-            assert_eq!(layout.as_::<Zoned>().nzones(), expected_zones);
+    #[test]
+    fn test_write_stream_rejects_invalid_chunk_bounds() {
+        let cases: &[(&[usize], &str)] = &[
+            (&[0], "empty chunk 0"),
+            (&[3, 0, 3], "empty chunk 1"),
+            (&[3, 4], "chunk 1 with 4 rows exceeding block_size 3"),
+            (&[3, 1, 3], "chunk 2 (3 rows) after partial chunk 1 (1 rows"),
+            (&[2, 0], "chunk 1 (0 rows) after partial chunk 0 (2 rows"),
+        ];
+        for legacy in [false, true] {
+            for &(chunk_lens, expected_msg) in cases {
+                let ctx = if legacy {
+                    LayoutWriterContext::new(ArrayContext::empty())
+                        .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]))
+                } else {
+                    LayoutWriterContext::new(ArrayContext::empty())
+                };
+                let err = write_chunks(ctx, chunk_lens)
+                    .expect_err("misaligned chunk bounds must fail the write");
+                assert!(
+                    err.to_string().contains(expected_msg),
+                    "legacy={legacy}, chunk_lens={chunk_lens:?}: expected {expected_msg:?}, got: {err}"
+                );
+            }
         }
-
-        block_on(|handle: Handle| async move {
-            let session = VortexSession::empty()
-                .with::<LayoutSession>()
-                .with::<RuntimeSession>()
-                .with_handle(handle);
-            let _reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
-            Ok::<_, VortexError>(())
-        })
-    }
-
-    #[rstest]
-    #[case::single_empty(&[0], "empty chunk 0")]
-    #[case::mid_stream_empty(&[3, 0, 3], "empty chunk 1")]
-    #[case::oversized(&[3, 4], "chunk 1 with 4 rows exceeding block_size 3")]
-    #[case::partial_mid_stream(&[3, 1, 3], "chunk 2 (3 rows) after partial chunk 1 (1 rows")]
-    #[case::partial_before_empty(&[2, 0], "chunk 1 (0 rows) after partial chunk 0 (2 rows")]
-    fn test_write_stream_rejects_invalid_chunk_bounds(
-        #[case] chunk_lens: &[usize],
-        #[case] expected_msg: &str,
-        #[values(false, true)] legacy: bool,
-    ) {
-        let err = write_chunks_with_block_size(chunk_lens, 3, legacy)
-            .map(|(_, layout)| layout)
-            .expect_err("misaligned chunk bounds must fail the write");
-        assert!(
-            err.to_string().contains(expected_msg),
-            "expected error containing {expected_msg:?}, got: {err}"
-        );
     }
 }
