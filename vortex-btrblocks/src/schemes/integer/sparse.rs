@@ -126,11 +126,15 @@ impl Scheme for SparseScheme {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
 
-        // We only store the positions of the non-top values. The fill value is not null, so
-        // `Sparse::encode` stores every null as a patch too.
-        CompressionEstimate::Verdict(EstimateVerdict::Ratio(
-            len / (len - most_frequent_count as f64),
-        ))
+        // When nulls outnumber the most frequent non-null value, `encode` uses a null fill and
+        // stores only the valid values as patches; otherwise it uses the top non-null value as
+        // fill and stores every non-fill value and null as a patch.
+        let patch_count = if stats.null_count() > most_frequent_count {
+            value_count as f64
+        } else {
+            len - most_frequent_count as f64
+        };
+        CompressionEstimate::Verdict(EstimateVerdict::Ratio(len / patch_count))
     }
 
     /// Children: values=0, indices=1. The values carry the validity of the patched rows.
@@ -227,6 +231,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
     use vortex_sparse::Sparse;
+    use vortex_sparse::SparseExt as _;
 
     use crate::schemes::integer::PcoScheme;
     use crate::schemes::integer::SparseScheme;
@@ -301,6 +306,33 @@ mod tests {
             "expected Sparse when valid rows fall outside sample, got {}",
             compressed.encoding_id(),
         );
+        assert_arrays_eq!(&compressed, &array, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_majority_null_below_ninety_percent_uses_null_fill() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let n = 1_000usize;
+        // 70% null, 28.5% zeros, 1.5% ones -> `null_count > most_frequent_count` and
+        // `most_frequent_count / value_count >= 0.9`, so Sparse chooses a null fill with
+        // `value_count` patches.
+        let array = PrimitiveArray::from_option_iter((0..n).map(|i| {
+            if i < 700 {
+                None
+            } else if i < 985 {
+                Some(0i64)
+            } else {
+                Some(1i64)
+            }
+        }))
+        .into_array();
+
+        let compressed =
+            CascadingCompressor::new(vec![&SparseScheme]).compress(&array, &mut ctx)?;
+        let sparse = compressed.as_opt::<Sparse>().expect("expected Sparse");
+        assert!(sparse.fill_scalar().is_null());
+        assert_eq!(sparse.patches().num_patches(), 300);
         assert_arrays_eq!(&compressed, &array, &mut ctx);
         Ok(())
     }
