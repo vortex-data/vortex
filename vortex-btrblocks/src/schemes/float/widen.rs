@@ -7,8 +7,6 @@
 //! narrowing `f64`/`f32` through `f16`) halves or quarters raw storage and lets child float
 //! schemes such as `ALP` and `ALPRD` operate at the narrower width without losing a single bit.
 
-use std::sync::OnceLock;
-
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -46,26 +44,14 @@ use crate::schemes::float::FloatRLEScheme;
 #[derive(Debug, Clone, Copy)]
 struct NarrowestFloatTarget(Option<PType>);
 
-/// Cached full-array compressed output from estimation when the array is too short to sample,
-/// reused directly by [`FloatWidenScheme::compress`] to avoid compressing the array twice.
-struct CachedFullWiden(OnceLock<ArrayRef>);
-
-/// Cached winning target width from sampled estimation so [`FloatWidenScheme::compress`] encodes
-/// only the winning width rather than trying both `f16` and `f32` again on the full array.
-struct CachedBestTarget(OnceLock<PType>);
-
 const SAMPLE_CHUNK_LEN: usize = 1024;
 const SAMPLE_CHUNK_COUNT: u32 = 2;
 
-fn candidate_targets(
-    source: PType,
-    narrowest: PType,
-    compress_ctx: &CompressorContext,
-) -> &'static [PType] {
+fn candidate_targets(source: PType, narrowest: PType) -> &'static [PType] {
     // When an `f64` array fits both `f16` and `f32`, compare both compressed children because
     // `ALP` and `ALPRD` skip `f16` and may compress `f32` smaller than raw `f16`.
     match (source, narrowest) {
-        (PType::F64, PType::F16) if !compress_ctx.finished_cascading() => &[PType::F16, PType::F32],
+        (PType::F64, PType::F16) => &[PType::F16, PType::F32],
         (_, PType::F16) => &[PType::F16],
         (_, PType::F32) => &[PType::F32],
         _ => &[],
@@ -79,8 +65,8 @@ fn compress_with_candidates(
     candidates: &[PType],
     compress_ctx: CompressorContext,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<(ArrayRef, Option<PType>)> {
-    let mut best: Option<(ArrayRef, PType)> = None;
+) -> VortexResult<ArrayRef> {
+    let mut best: Option<ArrayRef> = None;
     for &target in candidates {
         let narrowed = narrow_float_values(primitive, target, mask)?;
         let logical_dtype = primitive.dtype().clone();
@@ -96,16 +82,13 @@ fn compress_with_candidates(
             compressor.compress_encoded(FloatWidenScheme.id(), encoded, &compress_ctx, exec_ctx)?;
         if best
             .as_ref()
-            .is_none_or(|(current, _)| candidate.nbytes() < current.nbytes())
+            .is_none_or(|current| candidate.nbytes() < current.nbytes())
         {
-            best = Some((candidate, target));
+            best = Some(candidate);
         }
     }
 
-    Ok(match best {
-        Some((array, target)) => (array, Some(target)),
-        None => (primitive.clone().into_array(), None),
-    })
+    Ok(best.unwrap_or_else(|| primitive.clone().into_array()))
 }
 
 /// Lossless floating-point narrowing scheme (`f64 -> f32/f16`, `f32 -> f16`).
@@ -153,12 +136,11 @@ impl Scheme for FloatWidenScheme {
     fn expected_compression_ratio(
         &self,
         data: &ArrayAndStats,
-        compress_ctx: CompressorContext,
+        _compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
         let primitive = data.array_as_primitive().into_owned();
-        let ptype = primitive.ptype();
-        if ptype == PType::F16 || primitive.is_empty() {
+        if primitive.ptype() == PType::F16 || primitive.is_empty() {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
 
@@ -181,37 +163,16 @@ impl Scheme for FloatWidenScheme {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         };
 
-        // When the cascade budget is exhausted, `compress_child` leaves the narrowed primitive
-        // values uncompressed, so the exact ratio is known without sampling.
-        if compress_ctx.finished_cascading() {
-            let Ok(before) = uncompressed_size_in_bytes(data.array(), exec_ctx) else {
-                return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-            };
-            let before = before as u64;
-            let validity_bytes = before.saturating_sub(
-                u64::try_from(primitive.len() * ptype.byte_width()).unwrap_or(before),
-            );
-            let after = u64::try_from(primitive.len() * narrowest.byte_width())
-                .unwrap_or(before)
-                .saturating_add(validity_bytes);
-            if after == 0 {
-                return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-            }
-            return CompressionEstimate::Verdict(EstimateVerdict::Ratio(
-                before as f64 / after as f64,
-            ));
-        }
-
         // Use a callback so the sampled estimate reuses the full-array `narrowest` target rather
         // than re-deriving a narrower target (such as `f16`) from a sample that misses an
         // `f32`-only outlier.
         CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
             move |compressor, data, _best_so_far, compress_ctx, exec_ctx| {
-                let (sample, sample_ctx, is_full_array) =
+                let (sample, sample_ctx) =
                     match sample_aligned_chunks(data.array(), SAMPLE_CHUNK_LEN, SAMPLE_CHUNK_COUNT)
                     {
-                        Some(sample) => (sample, compress_ctx.with_sampling(), false),
-                        None => (data.array().clone(), compress_ctx, true),
+                        Some(sample) => (sample, compress_ctx.with_sampling()),
+                        None => (data.array().clone(), compress_ctx),
                     };
                 let sample_before = uncompressed_size_in_bytes(&sample, exec_ctx)?;
                 if sample_before == 0 {
@@ -224,9 +185,8 @@ impl Scheme for FloatWidenScheme {
                 if matches!(sample_mask, Mask::AllFalse(_)) {
                     return Ok(EstimateVerdict::Skip);
                 }
-                let candidates =
-                    candidate_targets(sample_primitive.ptype(), narrowest, &sample_ctx);
-                let (compressed, best_target) = compress_with_candidates(
+                let candidates = candidate_targets(sample_primitive.ptype(), narrowest);
+                let compressed = compress_with_candidates(
                     compressor,
                     &sample_primitive,
                     &sample_mask,
@@ -235,18 +195,6 @@ impl Scheme for FloatWidenScheme {
                     exec_ctx,
                 )?;
                 let sample_after = compressed.nbytes();
-                if is_full_array {
-                    drop(
-                        data.get_or_insert_with(|| CachedFullWiden(OnceLock::new()))
-                            .0
-                            .set(compressed),
-                    );
-                } else if let Some(target) = best_target {
-                    let _ = data
-                        .get_or_insert_with(|| CachedBestTarget(OnceLock::new()))
-                        .0
-                        .set(target);
-                }
                 if sample_after == 0 {
                     return Ok(EstimateVerdict::Skip);
                 }
@@ -264,14 +212,6 @@ impl Scheme for FloatWidenScheme {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        if let Some(cached) = data
-            .get_or_insert_with(|| CachedFullWiden(OnceLock::new()))
-            .0
-            .get()
-        {
-            return Ok(cached.clone());
-        }
-
         let primitive = data.array_as_primitive().into_owned();
         let mask = primitive
             .validity()?
@@ -283,33 +223,15 @@ impl Scheme for FloatWidenScheme {
             return Ok(data.array().clone());
         };
 
-        if let Some(target) = data
-            .get_or_insert_with(|| CachedBestTarget(OnceLock::new()))
-            .0
-            .get()
-            .copied()
-        {
-            return Ok(compress_with_candidates(
-                compressor,
-                &primitive,
-                &mask,
-                &[target],
-                compress_ctx,
-                exec_ctx,
-            )?
-            .0);
-        }
-
-        let candidates = candidate_targets(primitive.ptype(), narrowest, &compress_ctx);
-        Ok(compress_with_candidates(
+        let candidates = candidate_targets(primitive.ptype(), narrowest);
+        compress_with_candidates(
             compressor,
             &primitive,
             &mask,
             candidates,
             compress_ctx,
             exec_ctx,
-        )?
-        .0)
+        )
     }
 }
 

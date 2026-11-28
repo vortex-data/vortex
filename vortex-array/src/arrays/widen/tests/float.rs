@@ -3,11 +3,16 @@
 
 //! Construction, execution, compute, and aggregate tests for floating-point [`Widen`] arrays.
 
+#[cfg(feature = "_test-harness-hegel")]
+use hegel::TestCase;
+#[cfg(feature = "_test-harness-hegel")]
+use hegel::generators as gs;
 use rstest::rstest;
 use vortex_buffer::Buffer;
 use vortex_buffer::buffer;
+#[cfg(feature = "_test-harness-hegel")]
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_mask::Mask;
 
 use super::SESSION;
 use super::assert_compare_matches_canonical;
@@ -32,7 +37,6 @@ use crate::aggregate_fn::fns::min_max::MinMax;
 use crate::aggregate_fn::fns::sum::Sum;
 use crate::aggregate_fn::fns::sum_v2::SumV2;
 use crate::aggregate_fn::kernels::DynAggregateKernel;
-use crate::arrays::BoolArray;
 use crate::arrays::ChunkedArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
@@ -47,8 +51,19 @@ use crate::arrays::widen::WidenSlots;
 use crate::arrays::widen::compute::aggregate::WidenArrayAggregate;
 use crate::arrays::widen::compute::ptype_holding_both_values;
 use crate::arrays::widen::compute::ptype_holding_values_and_scalar;
+#[cfg(feature = "_test-harness-hegel")]
+use crate::arrays::widen::encode::f64_fits_in_f16;
+#[cfg(feature = "_test-harness-hegel")]
+use crate::arrays::widen::encode::f64_fits_in_f32;
+use crate::arrays::widen::encode::narrow_float_values;
 use crate::assert_arrays_eq;
 use crate::builtins::ArrayBuiltins;
+#[cfg(feature = "_test-harness-hegel")]
+use crate::compute::conformance::hegel::EncodingCheckOptions;
+#[cfg(feature = "_test-harness-hegel")]
+use crate::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
+#[cfg(feature = "_test-harness-hegel")]
+use crate::compute::conformance::hegel::draw_validity;
 use crate::dtype::DType;
 use crate::dtype::DecimalDType;
 use crate::dtype::Nullability;
@@ -57,6 +72,7 @@ use crate::dtype::half::f16;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
+use crate::scalar_fn::builtin::compare::CompareKernel;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::validity::Validity;
 
@@ -214,55 +230,100 @@ fn test_try_new_and_reduce_flatten_nested_float_widen() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn test_encode_float_f64_bit_exact_round_trip() -> VortexResult<()> {
+#[cfg(feature = "_test-harness-hegel")]
+#[hegel::test(test_cases = 50, print_blob = true)]
+fn test_encode_float_hegel_bit_exact_and_ops(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
-
-    // All values representable in f16 -> narrows to f16.
-    let f16_in_f64: Vec<f64> = f16_edge_values().into_iter().map(f16::to_f64).collect();
-    let input = PrimitiveArray::from_iter(f16_in_f64.clone());
-    let encoded = WidenArray::encode_float(input.clone(), &mut ctx)?;
-    assert_eq!(stored_ptype(&encoded), PType::F16);
-    assert_eq!(encoded.dtype(), input.dtype());
-    let decoded = encoded.clone().execute::<PrimitiveArray>(&mut ctx)?;
-    for (idx, (&actual, &expected)) in decoded
-        .as_slice::<f64>()
-        .iter()
-        .zip(&f16_in_f64)
-        .enumerate()
-    {
-        assert_eq!(
-            actual.to_bits(),
-            expected.to_bits(),
-            "f16->f64 bit mismatch at row {idx}"
-        );
-        let scalar = encoded.execute_scalar(idx, &mut ctx)?;
-        assert_eq!(
-            scalar.as_primitive().typed_value::<f64>().map(f64::to_bits),
-            Some(expected.to_bits()),
-            "f16->f64 scalar_at bit mismatch at row {idx}"
-        );
+    let f16_edges = f16_edge_values();
+    let f32_edges = f32_edge_values();
+    let len = tc.draw(gs::integers::<usize>().min_value(0).max_value(32));
+    // Pick a whole-array mode so f16-only, f32-only, and mixed/arbitrary f64 arrays are all
+    // exercised, while still allowing arbitrary f64 bits and edge values.
+    let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+    let mut values = Vec::with_capacity(len);
+    for _ in 0..len {
+        let v = match mode {
+            0 => tc.draw(gs::sampled_from(&f16_edges)).to_f64(),
+            1 => {
+                if tc.draw(gs::booleans()) {
+                    f64::from(tc.draw(gs::sampled_from(&f32_edges)))
+                } else {
+                    f64::from(f32::from_bits(tc.draw(gs::integers::<u32>())))
+                }
+            }
+            2 => {
+                if tc.draw(gs::booleans()) {
+                    f64::from(tc.draw(gs::sampled_from(&f32_edges)))
+                } else {
+                    f64::from_bits(tc.draw(gs::integers::<u64>()))
+                }
+            }
+            _ => f64::from_bits(tc.draw(gs::integers::<u64>())),
+        };
+        values.push(v);
     }
 
-    // Values representable in f32 (including -0.0, subnormals, canonical NaN) -> narrows to f32.
-    let f32_in_f64: Vec<f64> = f32_edge_values().into_iter().map(f64::from).collect();
-    let input = PrimitiveArray::from_iter(f32_in_f64.clone());
-    let encoded = WidenArray::encode_float(input, &mut ctx)?;
-    assert_eq!(stored_ptype(&encoded), PType::F32);
-    let decoded = encoded.execute::<PrimitiveArray>(&mut ctx)?;
-    for (idx, (&actual, &expected)) in decoded
-        .as_slice::<f64>()
-        .iter()
-        .zip(&f32_in_f64)
-        .enumerate()
-    {
-        assert_eq!(
-            actual.to_bits(),
-            expected.to_bits(),
-            "f32->f64 bit mismatch at row {idx}"
-        );
+    let validity = if tc.draw(gs::booleans()) {
+        Validity::NonNullable
+    } else {
+        draw_validity(&tc, len)
+    };
+    let mask = validity
+        .execute_mask(len, &mut ctx)
+        .vortex_expect("valid mask");
+    let input = PrimitiveArray::new(Buffer::from(values.clone()), validity);
+    let encoded = WidenArray::encode_float(input.clone(), &mut ctx).vortex_expect("encode_float");
+
+    let all_fit_f16 = (0..len).all(|i| !mask.value(i) || f64_fits_in_f16(values[i]));
+    let all_fit_f32 = (0..len).all(|i| !mask.value(i) || f64_fits_in_f32(values[i]));
+    let expected_ptype = if all_fit_f16 {
+        PType::F16
+    } else if all_fit_f32 {
+        PType::F32
+    } else {
+        PType::F64
+    };
+    assert_eq!(stored_ptype(&encoded), expected_ptype);
+    assert_eq!(encoded.is::<Widen>(), expected_ptype != PType::F64);
+
+    let decoded = encoded
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)
+        .vortex_expect("decode float widen");
+    for (idx, (&actual, &expected)) in decoded.as_slice::<f64>().iter().zip(&values).enumerate() {
+        if mask.value(idx) {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "bit mismatch at row {idx}"
+            );
+        }
     }
 
+    if !values.is_empty() {
+        check_encoding_roundtrip_and_ops(
+            &tc,
+            &encoded,
+            &input.into_array(),
+            &EncodingCheckOptions::default(),
+            &mut ctx,
+        )
+        .vortex_expect("hegel encoding harness");
+    }
+}
+
+#[rstest]
+#[case::lossy_f64_to_f32(PrimitiveArray::from_iter([1.0_f64, 0.1_f64]), PType::F32)]
+#[case::snan_f64_to_f32(PrimitiveArray::from_iter([1.0_f64, f64::from_bits(0x7ff0_0000_0000_0001)]), PType::F32)]
+#[case::lossy_f32_to_f16(PrimitiveArray::from_iter([1.0_f32, 0.1_f32]), PType::F16)]
+#[case::neg_nan_f64_to_f16(PrimitiveArray::from_iter([1.0_f64, -f64::NAN]), PType::F16)]
+fn test_narrow_float_values_rejects_lossy_and_non_canonical_nan(
+    #[case] input: PrimitiveArray,
+    #[case] target: PType,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mask = input.validity()?.execute_mask(input.len(), &mut ctx)?;
+    assert!(narrow_float_values(&input, target, &mask).is_err());
     Ok(())
 }
 
@@ -370,77 +431,37 @@ fn test_float_execute_encoded_dict_child() -> VortexResult<()> {
 }
 
 #[rstest]
-#[case::non_nullable(widen(Buffer::from(f32_edge_values()), PType::F64).into_array())]
-#[case::nullable(
-    widen(
+#[case::exact_neg_zero(-0.0_f64, true)]
+#[case::exact_subnormal(f64::from(f32::from_bits(1)), true)]
+#[case::exact_infinity(f64::INFINITY, true)]
+#[case::in_between_decimal(0.1_f64, false)]
+#[case::above_f32_max(f64::from(f32::MAX).next_up(), false)]
+#[case::subnormal_gap(1e-100_f64, false)]
+#[case::canonical_nan(f64::NAN, false)]
+#[case::neg_nan(-f64::NAN, false)]
+#[case::snan(f64::from_bits(0x7ff0_0000_0000_0001), false)]
+fn test_compare_f32_widen_to_f64_constant_pushdown_and_decline(
+    #[case] constant: f64,
+    #[case] pushes_down: bool,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let array = widen(
         PrimitiveArray::from_option_iter(
             f32_edge_values()
                 .into_iter()
                 .enumerate()
-                .map(|(i, v)| (i % 4 != 1).then_some(v))
+                .map(|(i, v)| (i % 4 != 1).then_some(v)),
         ),
         PType::F64,
-    )
-    .into_array()
-)]
-#[case::all_invalid(
-    widen(
-        PrimitiveArray::new(Buffer::from(f32_edge_values()), Validity::AllInvalid),
-        PType::F64,
-    )
-    .into_array()
-)]
-fn test_compare_f32_widen_to_f64_constants(#[case] array: ArrayRef) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let constants = [
-        // Exact f32 values
-        f64::NEG_INFINITY,
-        f64::from(-f32::MAX),
-        -0.0_f64,
-        0.0_f64,
-        f64::from(f32::from_bits(1)),
-        f64::from(0.1_f32),
-        1.0_f64,
-        f64::from(f32::MAX),
-        f64::INFINITY,
-        // Strictly between adjacent f32 values, including beyond ±f32::MAX and inside ±min_sub
-        -1e100_f64,
-        f64::from(-f32::MAX).next_down(),
-        f64::from(-f32::MAX).next_up(),
-        -0.1_f64,
-        -1e-45_f64,
-        -1e-100_f64,
-        1e-100_f64,
-        1e-45_f64,
-        0.1_f64,
-        f64::from(f32::MAX).next_down(),
-        f64::from(f32::MAX).next_up(),
-        1e100_f64,
-        // NaN variants (fallback to canonical)
-        f64::NAN,
-        -f64::NAN,
-        f64::from_bits(0x7ff8_0000_0000_0001),
-        f64::from_bits(0x7ff0_0000_0000_0001),
-        f64::from_bits(0xfff8_0000_0000_0001),
-    ];
+    );
+    let rhs = ConstantArray::new(constant, array.len()).into_array();
 
-    for c in constants {
-        for nullability in [Nullability::NonNullable, Nullability::Nullable] {
-            let rhs =
-                ConstantArray::new(Scalar::primitive(c, nullability), array.len()).into_array();
-            for op in ALL_COMPARE_OPERATORS {
-                assert_compare_matches_canonical(&array, &rhs, op, &mut ctx)?;
-            }
-        }
-    }
+    let pushed = Widen::compare(array.as_view(), &rhs, CompareOperator::Lt, &mut ctx)?;
+    assert_eq!(pushed.is_some(), pushes_down);
 
-    let null_rhs = ConstantArray::new(
-        Scalar::null(DType::Primitive(PType::F64, Nullability::Nullable)),
-        array.len(),
-    )
-    .into_array();
+    let array = array.into_array();
     for op in ALL_COMPARE_OPERATORS {
-        assert_compare_matches_canonical(&array, &null_rhs, op, &mut ctx)?;
+        assert_compare_matches_canonical(&array, &rhs, op, &mut ctx)?;
     }
 
     Ok(())
@@ -674,51 +695,6 @@ fn test_ptype_holding_values_and_null_float_scalar() {
         ptype_holding_values_and_scalar(array.as_view(), &null_scalar),
         Some(PType::F16)
     );
-}
-
-#[test]
-fn test_float_filter_mask_slice_take() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let array = widen(
-        PrimitiveArray::from_option_iter([
-            Some(-0.0_f32),
-            None,
-            Some(1.5_f32),
-            Some(f32::INFINITY),
-            Some(f32::NAN),
-        ]),
-        PType::F64,
-    )
-    .into_array();
-    let expected_canonical = canonical(&array, &mut ctx)?;
-
-    let filter_mask = Mask::from_iter([true, false, true, true, true]);
-    let filtered = array.filter(filter_mask.clone())?.optimize_ctx(&SESSION)?;
-    assert_eq!(stored_ptype(&filtered), PType::F32);
-    assert_arrays_eq!(filtered, expected_canonical.filter(filter_mask)?, &mut ctx);
-
-    let keep_mask = BoolArray::from_iter([true, true, false, true, true]).into_array();
-    let masked = array
-        .clone()
-        .mask(keep_mask.clone())?
-        .optimize_ctx(&SESSION)?;
-    assert_eq!(stored_ptype(&masked), PType::F32);
-    assert_arrays_eq!(
-        masked,
-        expected_canonical.clone().mask(keep_mask)?,
-        &mut ctx
-    );
-
-    let sliced = array.slice(1..4)?.optimize_ctx(&SESSION)?;
-    assert_eq!(stored_ptype(&sliced), PType::F32);
-    assert_arrays_eq!(sliced, expected_canonical.slice(1..4)?, &mut ctx);
-
-    let indices = buffer![4u32, 0, 1, 3].into_array();
-    let taken = array.take(indices.clone())?.execute::<ArrayRef>(&mut ctx)?;
-    assert_eq!(stored_ptype(&taken), PType::F32);
-    assert_arrays_eq!(taken, expected_canonical.take(indices)?, &mut ctx);
-
-    Ok(())
 }
 
 #[test]

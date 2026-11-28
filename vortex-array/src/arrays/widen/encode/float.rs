@@ -30,35 +30,53 @@ use crate::scalar::PValue;
 /// exiting early on non-narrowable columns.
 const FIT_CHECK_CHUNK_LEN: usize = 64;
 
-/// Returns whether `value` round-trips bit-for-bit through `f32`, accepting only the positive
-/// canonical quiet NaN (`f64::NAN`) among NaN bit patterns.
 #[inline]
-pub(in crate::arrays::widen) fn f64_fits_in_f32(value: f64) -> bool {
+fn f64_to_f32_exact(value: f64) -> Option<f32> {
     #[expect(
         clippy::cast_possible_truncation,
         reason = "round-trip bit comparison immediately verifies that narrowing to f32 was lossless"
     )]
     let narrowed = value as f32;
-    f64::from(narrowed).to_bits() == value.to_bits()
-        && (!value.is_nan() || value.to_bits() == f64::NAN.to_bits())
+    (f64::from(narrowed).to_bits() == value.to_bits()
+        && (!value.is_nan() || value.to_bits() == f64::NAN.to_bits()))
+    .then_some(narrowed)
+}
+
+#[inline]
+fn f32_to_f16_exact(value: f32) -> Option<f16> {
+    let narrowed = f16::from_f32(value);
+    (narrowed.to_f32().to_bits() == value.to_bits()
+        && (!value.is_nan() || value.to_bits() == f32::NAN.to_bits()))
+    .then_some(narrowed)
+}
+
+#[inline]
+fn f64_to_f16_exact(value: f64) -> Option<f16> {
+    let narrowed = f16::from_f64(value);
+    (narrowed.to_f64().to_bits() == value.to_bits()
+        && (!value.is_nan() || value.to_bits() == f64::NAN.to_bits()))
+    .then_some(narrowed)
+}
+
+/// Returns whether `value` round-trips bit-for-bit through `f32`, accepting only the positive
+/// canonical quiet NaN (`f64::NAN`) among NaN bit patterns.
+#[inline]
+pub(in crate::arrays::widen) fn f64_fits_in_f32(value: f64) -> bool {
+    f64_to_f32_exact(value).is_some()
 }
 
 /// Returns whether `value` round-trips bit-for-bit through `f16`, accepting only the positive
 /// canonical quiet NaN (`f32::NAN`) among NaN bit patterns.
 #[inline]
 pub(in crate::arrays::widen) fn f32_fits_in_f16(value: f32) -> bool {
-    let narrowed = f16::from_f32(value);
-    narrowed.to_f32().to_bits() == value.to_bits()
-        && (!value.is_nan() || value.to_bits() == f32::NAN.to_bits())
+    f32_to_f16_exact(value).is_some()
 }
 
 /// Returns whether `value` round-trips bit-for-bit through `f16`, accepting only the positive
 /// canonical quiet NaN (`f64::NAN`) among NaN bit patterns.
 #[inline]
 pub(in crate::arrays::widen) fn f64_fits_in_f16(value: f64) -> bool {
-    let narrowed = f16::from_f64(value);
-    narrowed.to_f64().to_bits() == value.to_bits()
-        && (!value.is_nan() || value.to_bits() == f64::NAN.to_bits())
+    f64_to_f16_exact(value).is_some()
 }
 
 fn f64_slice_fits_in_f32(values: &[f64]) -> bool {
@@ -130,9 +148,9 @@ pub fn narrowest_float_ptype(array: &PrimitiveArray, mask: &Mask) -> Option<PTyp
 /// Narrows floating-point `array` to the strictly narrower floating-point type `target`,
 /// preserving its validity and writing zero into null slots.
 ///
-/// Callers **must** verify that every valid element in `array` fits losslessly in `target`
-/// (for example via [`narrowest_float_ptype`]); otherwise values are rounded silently. Use
-/// [`WidenArray::encode_float`] for checked encoding.
+/// Verifies that every valid element reproduces its original bit pattern on widening back
+/// (accepting only the positive canonical quiet NaN among NaN bit patterns) and returns an error
+/// if any valid element would be rounded or alter its NaN bits.
 ///
 /// Null slots are zeroed so arbitrary null payloads cannot introduce signaling NaNs into the
 /// narrowed child. `mask` **must** be the validity mask of `array`.
@@ -148,19 +166,18 @@ pub fn narrow_float_values(
     let validity = array.validity()?;
     match (array.ptype(), target) {
         (PType::F64, PType::F32) => {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "caller verified bit-exact f32 representation on valid lanes; null lanes are zeroed"
-            )]
-            let buffer = narrow_slice_with_mask(array.as_slice::<f64>(), mask, |v| v as f32);
+            let buffer =
+                narrow_slice_with_mask(array.as_slice::<f64>(), mask, f64_to_f32_exact, target)?;
             Ok(PrimitiveArray::new(buffer, validity))
         }
         (PType::F64, PType::F16) => {
-            let buffer = narrow_slice_with_mask(array.as_slice::<f64>(), mask, f16::from_f64);
+            let buffer =
+                narrow_slice_with_mask(array.as_slice::<f64>(), mask, f64_to_f16_exact, target)?;
             Ok(PrimitiveArray::new(buffer, validity))
         }
         (PType::F32, PType::F16) => {
-            let buffer = narrow_slice_with_mask(array.as_slice::<f32>(), mask, f16::from_f32);
+            let buffer =
+                narrow_slice_with_mask(array.as_slice::<f32>(), mask, f32_to_f16_exact, target)?;
             Ok(PrimitiveArray::new(buffer, validity))
         }
         (src, dst) => {
@@ -172,26 +189,33 @@ pub fn narrow_float_values(
 fn narrow_slice_with_mask<W: Copy, N: Copy>(
     slice: &[W],
     mask: &Mask,
-    narrow: impl Fn(W) -> N,
-) -> Buffer<N> {
+    try_narrow: impl Fn(W) -> Option<N>,
+    target: PType,
+) -> VortexResult<Buffer<N>> {
     let len = slice.len();
     match mask {
         Mask::AllTrue(_) => {
             let mut out = BufferMut::<N>::with_capacity(len);
             for &value in slice {
-                out.push(narrow(value));
+                let Some(narrowed) = try_narrow(value) else {
+                    vortex_bail!("float value cannot be narrowed losslessly to {target}");
+                };
+                out.push(narrowed);
             }
-            out.freeze()
+            Ok(out.freeze())
         }
-        Mask::AllFalse(_) => Buffer::<N>::zeroed(len),
+        Mask::AllFalse(_) => Ok(Buffer::<N>::zeroed(len)),
         Mask::Values(values) => {
             let mut out = BufferMut::<N>::zeroed(len);
             for (start, end) in values.bit_buffer().set_slices() {
                 for (dst, &src) in out[start..end].iter_mut().zip(&slice[start..end]) {
-                    *dst = narrow(src);
+                    let Some(narrowed) = try_narrow(src) else {
+                        vortex_bail!("float value cannot be narrowed losslessly to {target}");
+                    };
+                    *dst = narrowed;
                 }
             }
-            out.freeze()
+            Ok(out.freeze())
         }
     }
 }

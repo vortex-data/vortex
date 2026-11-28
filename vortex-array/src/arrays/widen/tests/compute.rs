@@ -358,6 +358,20 @@ fn test_compare_out_of_range_keeps_validity(
     Ok(())
 }
 
+fn nullable_float() -> WidenArray {
+    widen(
+        PrimitiveArray::from_option_iter([
+            Some(-0.0_f32),
+            None,
+            Some(1.5_f32),
+            Some(f32::NEG_INFINITY),
+            Some(f32::INFINITY),
+            Some(f32::NAN),
+        ]),
+        PType::F64,
+    )
+}
+
 /// Runs the shared compute conformance suites on each fixture. The cast suite needs the partially
 /// valid fixture to check the nullability contract of `CastReduce`.
 #[rstest]
@@ -367,6 +381,7 @@ fn test_compare_out_of_range_keeps_validity(
 #[case::partially_valid(partially_valid())]
 #[case::all_invalid(all_invalid())]
 #[case::one_row(one_row())]
+#[case::nullable_float(nullable_float())]
 fn test_conformance(#[case] array: WidenArray) {
     let mut ctx = SESSION.create_execution_ctx();
     let array = array.into_array();
