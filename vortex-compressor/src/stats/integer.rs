@@ -612,7 +612,7 @@ pub(super) struct Scan<T> {
 
 /// The state of a [`scan`], kept in locals so that it stays in registers: the counter is reached
 /// through a pointer, so a count update could otherwise alias it.
-struct ScanState<T> {
+struct ScanState<T, const AVX2: bool> {
     /// The last valid value.
     prev: T,
     /// Occurrences of `prev` in the current run not yet added to the counter.
@@ -662,10 +662,38 @@ where
     T: PrimInt,
     C: Counter<T>,
 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if MIN_MAX && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the scan and its lane reductions can use AVX2 on this CPU.
+        return unsafe { scan_into_avx2::<T, C, MIN_MAX, RUNS>(values, validity, counter, bounds) };
+    }
+    scan_loop::<T, C, MIN_MAX, RUNS, false>(values, validity, counter, bounds)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_into_avx2<T: PrimInt, C: Counter<T>, const MIN_MAX: bool, const RUNS: bool>(
+    values: &[T],
+    validity: &Mask,
+    counter: &mut C,
+    bounds: &mut Bounds<T>,
+) -> u32 {
+    scan_loop::<T, C, MIN_MAX, RUNS, true>(values, validity, counter, bounds)
+}
+
+// Inline the complete scan into the selected instruction set, including the bounds folds.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn scan_loop<T: PrimInt, C: Counter<T>, const MIN_MAX: bool, const RUNS: bool, const AVX2: bool>(
+    values: &[T],
+    validity: &Mask,
+    counter: &mut C,
+    bounds: &mut Bounds<T>,
+) -> u32 {
     let head = validity
         .first()
         .vortex_expect("all-null arrays are handled before");
-    let mut state = ScanState {
+    let mut state = ScanState::<T, AVX2> {
         prev: values[head],
         pending: 0,
         runs: 1,
@@ -706,7 +734,7 @@ where
     state.runs
 }
 
-impl<T: PrimInt> ScanState<T> {
+impl<T: PrimInt, const AVX2: bool> ScanState<T, AVX2> {
     /// Accumulates a chunk of valid values.
     #[allow(clippy::inline_always)]
     #[inline(always)]
@@ -717,7 +745,7 @@ impl<T: PrimInt> ScanState<T> {
         counter: &mut C,
     ) {
         if MIN_MAX {
-            bounds.fold(values);
+            bounds.fold::<AVX2>(values);
         }
         if C::COUNTS || RUNS {
             let changes = transitions(&self.prev, values);
@@ -787,9 +815,9 @@ impl<T: PrimInt> ScanState<T> {
     #[inline(always)]
     fn fold_partial_bounds(&self, values: &[T; CHUNK], valid: u64, bounds: &mut Bounds<T>) {
         if size_of::<T>() <= 4 {
-            bounds.fold_masked(values, valid);
+            bounds.fold_masked::<AVX2>(values, valid);
         } else {
-            bounds.fold(&forward_fill(values, valid, self.prev));
+            bounds.fold::<AVX2>(&forward_fill(values, valid, self.prev));
         }
     }
 }
@@ -828,16 +856,16 @@ impl<T: PrimInt> Bounds<T> {
     /// Folds a chunk into the bounds of each lane.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn fold(&mut self, values: &[T; CHUNK]) {
-        self.fold_valid::<false>(values, u64::MAX);
+    fn fold<const AVX2: bool>(&mut self, values: &[T; CHUNK]) {
+        self.fold_valid::<AVX2, false>(values, u64::MAX);
     }
 
     /// Folds the valid values of a chunk, whose bits are set in `valid`, into the bounds of each
     /// lane.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn fold_masked(&mut self, values: &[T; CHUNK], valid: u64) {
-        self.fold_valid::<true>(values, valid);
+    fn fold_masked<const AVX2: bool>(&mut self, values: &[T; CHUNK], valid: u64) {
+        self.fold_valid::<AVX2, true>(values, valid);
     }
 
     /// Folds a chunk into the bounds of each lane, reading the values whose bit is unset in
@@ -848,17 +876,19 @@ impl<T: PrimInt> Bounds<T> {
     /// groups and loads them one by one: 16-bit values use a whole chunk, and so do 32-bit values
     /// with 256-bit vectors. On NEON, 32 lanes of 32-bit values are twice as fast as 16. Without
     /// 64-bit vector compares in the baseline instruction set, 64-bit values use only a few lanes.
-    /// `size_of` and `cfg!` are constants, so the dispatch folds.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn fold_valid<const MASKED: bool>(&mut self, values: &[T; CHUNK], valid: u64) {
-        let avx2 = cfg!(target_feature = "avx2");
+    fn fold_valid<const AVX2: bool, const MASKED: bool>(
+        &mut self,
+        values: &[T; CHUNK],
+        valid: u64,
+    ) {
         match size_of::<T>() {
             1 => self.lanes::<32, MASKED>(values, valid),
             2 => self.lanes::<CHUNK, MASKED>(values, valid),
-            4 if avx2 => self.lanes::<CHUNK, MASKED>(values, valid),
+            4 if AVX2 => self.lanes::<CHUNK, MASKED>(values, valid),
             4 => self.lanes::<32, MASKED>(values, valid),
-            _ if avx2 => self.lanes::<8, MASKED>(values, valid),
+            _ if AVX2 => self.lanes::<8, MASKED>(values, valid),
             _ => self.lanes::<4, MASKED>(values, valid),
         }
     }

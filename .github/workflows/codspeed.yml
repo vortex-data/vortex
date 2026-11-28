@@ -252,11 +252,8 @@ jobs:
             runner: amd64-codspeed-walltime
             build-runner: amd64-codspeed-build
             rustflags: "-C target-feature=+avx2 -C force-frame-pointers=yes"
-          # Every AVX-512 extension Sapphire Rapids implements, not just the two the current
-          # `cfg(target_feature)` gates test for. Those gates decide which kernel the code
-          # under test selects, but the rest of the build — anything the compiler
-          # auto-vectorizes, the scalar baselines included — sees the whole feature set, and
-          # a two-feature build is not what anything ships on.
+          # Use the full Sapphire Rapids AVX-512 feature set for auto-vectorized code.
+          # Runtime dispatch sees the measurement host's features on both x86 legs.
           - features: avx512
             runner: amd64-codspeed-walltime
             build-runner: amd64-codspeed-build

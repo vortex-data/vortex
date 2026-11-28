@@ -10,7 +10,6 @@ pub use ::alp::RDEncoder;
 use ::alp::alp_rd_combine_codes_inplace;
 use ::alp::bit_width;
 pub use array::*;
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::dispatch;
 use fearless_simd_macros::simd;
@@ -29,6 +28,7 @@ use vortex_array::patches::Patches;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_buffer::simd_level;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -270,7 +270,7 @@ fn split_parts<T: ALPRDFloat>(
     encoder: &RDEncoder,
     values: &[T],
 ) -> (Vec<u16>, Vec<T::UINT>, Vec<u64>, Vec<u16>) {
-    dispatch!(Level::new(), simd => split_parts_simd(simd, encoder, values))
+    dispatch!(simd_level(), simd => split_parts_simd(simd, encoder, values))
 }
 
 /// The split is generic, so it is instantiated in this crate; whatever of it LLVM inlines here is
@@ -296,7 +296,7 @@ fn combine_codes<T: ALPRDFloat>(
     left_parts_dict: &[u16],
     right_bit_width: u8,
 ) {
-    dispatch!(Level::new(), simd => combine_codes_simd::<_, T>(
+    dispatch!(simd_level(), simd => combine_codes_simd::<_, T>(
         simd,
         right_parts,
         left_parts,

@@ -218,7 +218,7 @@ impl BitBuffer {
     /// # Code generation
     ///
     /// `collect_bool_words` calls `collect_bool_words_inline`, which selects a `pack_bool_word_*`
-    /// kernel at compile time and passes it to `collect_bool_words_with`. That shared word loop
+    /// kernel for the current CPU and passes it to `collect_bool_words_with`. That shared word loop
     /// materializes each full 64-value chunk as a byte-per-value `[bool; 64]`, then passes it to the
     /// selected kernel. For simple predicates, LLVM vectorizes the loop and removes the physical
     /// stack array. On AVX-512, it still combines the comparison masks, expands the result into 64
@@ -230,7 +230,7 @@ impl BitBuffer {
     /// # Performance
     ///
     /// `collect_bool_words_inline` and `collect_bool_words_with` can inline into the caller, so LLVM
-    /// sees `f`, the fill loop, and the packing kernel together. A retained bounds check inside `f`
+    /// sees `f` and the fill loop together. A retained bounds check inside `f`
     /// can prevent vectorization. A caller that proves `len <= values.len()` can use
     /// `unsafe { *values.get_unchecked(i) }` because this method only passes indices in `0..len`.
     ///
@@ -254,8 +254,7 @@ impl BitBuffer {
     /// Collects Boolean values with a fill-and-pack loop selected for the current CPU.
     ///
     /// This has the same callback contract as [`Self::collect_bool`]. On x86-64,
-    /// `collect_bool_words_multiversioned` selects `collect_bool_words_avx512`,
-    /// `collect_bool_words_avx2`, or `collect_bool_words_inline` at runtime. Each wider version is a
+    /// the CPU selects an AVX-512BW, AVX2, SSE2, or portable loop. Each wider version is a
     /// `#[target_feature]` function, so Rust cannot inline it into a caller compiled without those
     /// features.
     ///

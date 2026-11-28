@@ -9,7 +9,6 @@ use std::ops::Range;
 
 use fastlanes::BitPacking;
 use fastlanes::Delta;
-use fearless_simd::Level;
 use itertools::Itertools;
 use num_traits::AsPrimitive;
 use vortex_array::ArrayView;
@@ -21,6 +20,7 @@ use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_buffer::filter::ChunkDecoder;
+use vortex_buffer::simd_level;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -124,7 +124,7 @@ where
             bases,
             deltas,
             num_chunks,
-            untranspose: TransposeKernel::untranspose(Level::new()),
+            untranspose: TransposeKernel::untranspose(simd_level()),
             scratch: RefCell::new(Box::new(Scratch {
                 transposed: [T::default(); FL_CHUNK_SIZE],
                 logical: [const { MaybeUninit::uninit() }; FL_CHUNK_SIZE],

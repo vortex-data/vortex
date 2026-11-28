@@ -4,7 +4,6 @@
 use std::mem::MaybeUninit;
 
 use ::alp::ENCODE_CHUNK_SIZE;
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::dispatch;
 use fearless_simd_macros::simd;
@@ -21,6 +20,7 @@ use vortex_array::patches::Patches;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_buffer::simd_level;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_mask::Mask;
@@ -74,7 +74,7 @@ fn encode_into<T: ALPFloat>(
     patch_values: &mut Vec<T>,
     chunk_offsets: &mut Vec<u64>,
 ) -> Exponents {
-    dispatch!(Level::new(), simd => encode_into_simd(
+    dispatch!(simd_level(), simd => encode_into_simd(
         simd,
         values,
         exponents,
