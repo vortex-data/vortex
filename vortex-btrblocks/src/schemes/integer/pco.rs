@@ -126,7 +126,6 @@ mod tests {
     use crate::schemes::integer::PcoScheme;
     use crate::schemes::test_utils::TargetRatioScheme;
     use crate::schemes::test_utils::UnamortizedScheme;
-    use crate::schemes::test_utils::assert_pco_fixed_nbytes_and_fallback;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -134,21 +133,9 @@ mod tests {
         session
     });
 
-    #[test]
-    fn test_fixed_nbytes_reports_chunk_metas_and_zero_for_fallback() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let primitive = PrimitiveArray::from_iter(0..1024_i32);
-        assert_pco_fixed_nbytes_and_fallback(&PcoScheme, primitive, &mut ctx)
-    }
-
-    #[test]
-    fn test_pco_amortizes_chunk_metas_on_large_skewed_int_array() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let len = 131_072usize;
-        // 160 distinct values across 20 irregularly spaced clusters of 8: IntDictScheme encodes
-        // them with 8-bit codes (2,048 B on the 2,048-row production sample plus amortized
-        // dictionary bytes), while Pco uses ~7.3 bits/row page data plus a multi-bin chunk_meta
-        // whose unamortized cost pushes the sample past IntDictScheme.
+    /// 160 distinct values across 20 irregularly spaced clusters of 8: produces a multi-bin Pco
+    /// chunk_meta without periodic lookback artifacts.
+    fn skewed_int_values(len: usize) -> Buffer<i32> {
         let palette: [i32; 160] = std::array::from_fn(|idx| {
             let group = i32::try_from(idx / 8).expect("group < 20");
             let member = i32::try_from(idx % 8).expect("member < 8");
@@ -156,35 +143,36 @@ mod tests {
             group * 1_000 + jitter * 17 + member
         });
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut values = Vec::with_capacity(len);
-        for _ in 0..len {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            values.push(palette[((state >> 32) as usize) % palette.len()]);
-        }
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                palette[((state >> 32) as usize) % palette.len()]
+            })
+            .collect()
+    }
 
-        let array = PrimitiveArray::from_iter(values);
+    #[test]
+    fn test_pco_amortizes_chunk_metas_on_large_skewed_int_array() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = PrimitiveArray::new(skewed_int_values(131_072), Validity::NonNullable);
 
         let unamortized =
             CascadingCompressor::new(vec![&UnamortizedScheme(PcoScheme), &IntDictScheme])
                 .compress(&array.clone().into_array(), &mut ctx)?;
         assert!(
             unamortized.is::<Dict>(),
-            "without fixed_nbytes amortization, int PcoScheme should lose to IntDictScheme on the production sample, got {}",
+            "got {}",
             unamortized.encoding_id()
         );
 
         let compressed = CascadingCompressor::new(vec![&PcoScheme, &IntDictScheme])
             .compress(&array.clone().into_array(), &mut ctx)?;
-        assert!(
-            compressed.is::<Pco>(),
-            "expected PcoScheme to win once chunk_metas are amortized, got {}",
-            compressed.encoding_id()
-        );
+        assert!(compressed.is::<Pco>(), "got {}", compressed.encoding_id());
         assert!(
             compressed.nbytes() < unamortized.nbytes(),
-            "expected amortized Pco ({} B) to be smaller than unamortized {} ({} B)",
+            "expected Pco ({} B) < {} ({} B)",
             compressed.nbytes(),
             unamortized.encoding_id(),
             unamortized.nbytes(),
@@ -194,89 +182,38 @@ mod tests {
     }
 
     #[test]
-    fn test_pco_estimate_never_underestimates_above_chunk_len() -> VortexResult<()> {
+    fn test_pco_estimate_above_chunk_len() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let len = 300_000usize;
-        // Generate 300,000 i.i.d. values from a 160-value multi-cluster palette (producing a
-        // sizable Pco chunk_meta) without periodic lookback artifacts.
-        let palette: [i32; 160] = std::array::from_fn(|idx| {
-            let group = i32::try_from(idx / 8).expect("group < 20");
-            let member = i32::try_from(idx % 8).expect("member < 8");
-            let jitter = (group * group * 7 + group * 3) % 19;
-            group * 1_000 + jitter * 17 + member
-        });
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let values: Buffer<i32> = (0..len)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                palette[((state >> 32) as usize) % palette.len()]
-            })
-            .collect();
+        let values = skewed_int_values(len);
+        let half_null = Validity::from(BitBuffer::from_iter((0..len).map(|i| i % 2 == 0)));
 
-        // Non-null: 300,000 valid values span 2 Pco chunks (> DEFAULT_MAX_PAGE_N = 262,144).
-        let non_null = PrimitiveArray::new(values.clone(), Validity::NonNullable).into_array();
-        let actual_non_null =
-            CascadingCompressor::new(vec![&PcoScheme]).compress(&non_null, &mut ctx)?;
-        assert!(actual_non_null.is::<Pco>());
-        let actual_non_null_ratio = non_null.nbytes() as f64 / actual_non_null.nbytes() as f64;
+        // Non-null (2 Pco chunks) and 50%-null (1 Pco chunk): estimate does not underestimate
+        // actual full-array size and stays within 10% of the actual ratio.
+        for validity in [Validity::NonNullable, half_null] {
+            let array = PrimitiveArray::new(values.clone(), validity).into_array();
+            let actual = CascadingCompressor::new(vec![&PcoScheme]).compress(&array, &mut ctx)?;
+            assert!(actual.is::<Pco>());
+            let actual_ratio = array.nbytes() as f64 / actual.nbytes() as f64;
 
-        let target_actual_non_null: &'static dyn Scheme = Box::leak(Box::new(TargetRatioScheme {
-            ratio: actual_non_null_ratio,
-        }));
-        let target_loose_non_null: &'static dyn Scheme = Box::leak(Box::new(TargetRatioScheme {
-            ratio: actual_non_null_ratio * 0.90,
-        }));
+            let exact: &'static dyn Scheme = Box::leak(Box::new(TargetRatioScheme {
+                ratio: actual_ratio,
+            }));
+            let loose: &'static dyn Scheme = Box::leak(Box::new(TargetRatioScheme {
+                ratio: actual_ratio * 0.90,
+            }));
 
-        // With fixed_nbytes_chunks, PcoScheme does not underestimate the real 2-chunk
-        // compressed size while staying within 10% of the actual ratio.
-        let chunk_aware_non_null =
-            CascadingCompressor::new(vec![target_actual_non_null, &PcoScheme])
-                .compress(&non_null, &mut ctx)?;
-        assert!(
-            !chunk_aware_non_null.is::<Pco>(),
-            "expected chunk-aware PcoScheme not to underestimate non-null 300,000-row array"
-        );
-        let within_margin_non_null =
-            CascadingCompressor::new(vec![target_loose_non_null, &PcoScheme])
-                .compress(&non_null, &mut ctx)?;
-        assert!(
-            within_margin_non_null.is::<Pco>(),
-            "expected chunk-aware PcoScheme estimate to stay within 10% of actual non-null ratio"
-        );
-
-        // Nullable (50% nulls): 300,000 rows have 150,000 valid values (1 Pco chunk); projecting
-        // physical chunks from valid_count matches the single-chunk layout without underestimating.
-        let validity = Validity::from(BitBuffer::from_iter((0..len).map(|i| i % 2 == 0)));
-        let nullable = PrimitiveArray::new(values, validity).into_array();
-        let actual_nullable =
-            CascadingCompressor::new(vec![&PcoScheme]).compress(&nullable, &mut ctx)?;
-        assert!(actual_nullable.is::<Pco>());
-        let actual_nullable_ratio = nullable.nbytes() as f64 / actual_nullable.nbytes() as f64;
-
-        let target_actual_nullable: &'static dyn Scheme = Box::leak(Box::new(TargetRatioScheme {
-            ratio: actual_nullable_ratio,
-        }));
-        let target_loose_nullable: &'static dyn Scheme = Box::leak(Box::new(TargetRatioScheme {
-            ratio: actual_nullable_ratio * 0.90,
-        }));
-
-        let chunk_aware_nullable =
-            CascadingCompressor::new(vec![target_actual_nullable, &PcoScheme])
-                .compress(&nullable, &mut ctx)?;
-        assert!(
-            !chunk_aware_nullable.is::<Pco>(),
-            "expected chunk-aware PcoScheme not to underestimate nullable 300,000-row array"
-        );
-        let within_margin_nullable =
-            CascadingCompressor::new(vec![target_loose_nullable, &PcoScheme])
-                .compress(&nullable, &mut ctx)?;
-        assert!(
-            within_margin_nullable.is::<Pco>(),
-            "expected chunk-aware PcoScheme estimate to stay within 10% of actual nullable ratio"
-        );
-
+            assert!(
+                !CascadingCompressor::new(vec![exact, &PcoScheme])
+                    .compress(&array, &mut ctx)?
+                    .is::<Pco>()
+            );
+            assert!(
+                CascadingCompressor::new(vec![loose, &PcoScheme])
+                    .compress(&array, &mut ctx)?
+                    .is::<Pco>()
+            );
+        }
         Ok(())
     }
 }

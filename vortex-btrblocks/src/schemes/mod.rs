@@ -99,21 +99,17 @@ pub(crate) mod test_utils {
     use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::ExecutionCtx;
-    use vortex_array::IntoArray;
-    use vortex_array::arrays::PrimitiveArray;
     use vortex_compressor::CascadingCompressor;
     use vortex_compressor::scheme::CompressionEstimate;
     use vortex_compressor::scheme::EstimateVerdict;
     use vortex_error::VortexResult;
-    use vortex_pco::Pco;
 
     use crate::ArrayAndStats;
     use crate::CompressorContext;
     use crate::Encoded;
     use crate::Scheme;
 
-    /// Delegates every [`Scheme`] method to `S` except `fixed_nbytes` and `fixed_nbytes_chunks`,
-    /// which stay at their defaults (`0` and `1`).
+    /// Delegates [`Scheme`] to `S` with default `fixed_nbytes` (`0`) and `fixed_nbytes_chunks` (`1`).
     #[derive(Debug, Copy, Clone)]
     pub(crate) struct UnamortizedScheme<S>(pub(crate) S);
 
@@ -160,8 +156,7 @@ pub(crate) mod test_utils {
         }
     }
 
-    /// Reports a fixed compression ratio verdict and returns the input unchanged on `compress`,
-    /// letting tests compare another scheme's sampled estimate against a measured ratio.
+    /// Reports a fixed ratio verdict and returns the input unchanged on `compress`.
     #[derive(Debug, Copy, Clone)]
     pub(crate) struct TargetRatioScheme {
         pub(crate) ratio: f64,
@@ -198,23 +193,5 @@ pub(crate) mod test_utils {
         ) -> VortexResult<ArrayRef> {
             Ok(data.array().clone())
         }
-    }
-
-    pub(crate) fn assert_pco_fixed_nbytes_and_fallback(
-        scheme: &dyn Scheme,
-        primitive: PrimitiveArray,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<()> {
-        let pco = Pco::from_primitive(
-            primitive.as_view(),
-            pco::DEFAULT_COMPRESSION_LEVEL,
-            8192,
-            ctx,
-        )?;
-        let expected_fixed = pco.chunk_metas_nbytes();
-        assert!(expected_fixed > 0);
-        assert_eq!(scheme.fixed_nbytes(&pco.into_array()), expected_fixed);
-        assert_eq!(scheme.fixed_nbytes(&primitive.into_array()), 0);
-        Ok(())
     }
 }

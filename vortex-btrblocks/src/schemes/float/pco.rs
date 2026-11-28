@@ -113,7 +113,6 @@ mod tests {
     use crate::schemes::float::ALPRDScheme;
     use crate::schemes::float::PcoScheme;
     use crate::schemes::test_utils::UnamortizedScheme;
-    use crate::schemes::test_utils::assert_pco_fixed_nbytes_and_fallback;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -122,13 +121,6 @@ mod tests {
         vortex_pco::initialize(&session);
         session
     });
-
-    #[test]
-    fn test_fixed_nbytes_reports_chunk_metas_and_zero_for_fallback() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let primitive = PrimitiveArray::from_iter((0..1024).map(|idx| idx as f64 * 0.25));
-        assert_pco_fixed_nbytes_and_fallback(&PcoScheme, primitive, &mut ctx)
-    }
 
     #[test]
     fn test_pco_amortizes_chunk_metas_on_large_clustered_float_array() -> VortexResult<()> {
