@@ -3,14 +3,22 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt;
+use futures::StreamExt;
+use futures::TryStreamExt;
+use futures::stream;
 use prost::Message;
+use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::VariantArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::scalar::Scalar;
 use vortex_array::test_harness::check_metadata;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -22,11 +30,13 @@ use vortex_session::registry::ReadContext;
 use super::Variant;
 use super::VariantLayout;
 use super::VariantLayoutMetadata;
+use super::sample::sample_prefix;
 use super::storage_dtype;
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
 use crate::LayoutId;
 use crate::LayoutRef;
+use crate::SizeScope;
 use crate::VTable;
 use crate::layout_children;
 use crate::layouts::flat::FlatLayout;
@@ -34,6 +44,9 @@ use crate::layouts::struct_::Struct;
 use crate::layouts::struct_::StructLayout;
 use crate::segments::SegmentId;
 use crate::segments::TestSegments;
+use crate::sequence::SequenceId;
+use crate::sequence::SequentialStreamAdapter;
+use crate::sequence::SequentialStreamExt;
 use crate::session::LayoutSessionExt;
 use crate::test::SESSION;
 
@@ -221,5 +234,37 @@ fn variant_rejects_invalid_shredded_dtype() -> VortexResult<()> {
         err.to_string()
             .contains("invalid shredded dtype in Variant layout")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> VortexResult<()> {
+    let core = ConstantArray::new(Scalar::variant(1i32.into()), 1).into_array();
+    let chunk = VariantArray::try_new(core, None)?.into_array();
+    let (mut producer, eof) = SequenceId::root().split();
+    let tail = stream::iter([chunk.clone(), chunk.clone()]).map(move |chunk| {
+        let mut id = producer.advance();
+        // A sibling can finish its preceding writes before delivering this batch.
+        assert!(id.collapse().now_or_never().is_some());
+        Ok((id, chunk))
+    });
+    let input = SequentialStreamAdapter::new(chunk.dtype().clone(), tail).sendable();
+    let (sample, mut replay) = sample_prefix(
+        chunk,
+        10,
+        input,
+        eof,
+        &SizeScope::new(),
+        &mut SESSION.create_execution_ctx(),
+    )
+    .await?;
+    assert_eq!(sample.len(), 3);
+    let mut count = 0;
+    while let Some((mut id, _)) = replay.try_next().await? {
+        // Even an exhausted producer can hold an earlier sequence pointer until dropped.
+        assert!(id.collapse().now_or_never().is_some());
+        count += 1;
+    }
+    assert_eq!(count, 3);
     Ok(())
 }

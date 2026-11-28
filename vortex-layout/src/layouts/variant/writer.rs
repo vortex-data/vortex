@@ -38,6 +38,8 @@ use super::CORE;
 use super::SHREDDED;
 use super::Variant;
 use super::VariantLayout;
+use super::sample::MAX_BUFFERED_BYTES;
+use super::sample::sample_prefix;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
@@ -110,7 +112,11 @@ impl LayoutStrategy for VariantStrategy {
                 .await;
         }
         let dtype = stream.dtype().clone();
-        let mut policy = self.shredding.as_ref();
+        // A short sample at end of stream is replayed before any run writes its footer.
+        let mut policy = self
+            .shredding
+            .as_ref()
+            .map(|policy| (policy, eof.split_off()));
         let mut schema = None;
         let mut writers = Vec::new();
         let mut active = None;
@@ -119,8 +125,28 @@ impl LayoutStrategy for VariantStrategy {
             let mut exec = session.create_execution_ctx();
             let mut variant = chunk.clone().execute::<VariantArray>(&mut exec)?;
             if variant.shredded().is_none() && !chunk.is_empty() {
-                if let Some((column, policy)) = policy.take() {
-                    schema = policy.schema(column, &variant, &mut exec)?;
+                if let Some(((column, policy), sample_eof)) = policy.take() {
+                    let rows = policy.sample_rows(column);
+                    if rows > chunk.len() && chunk.nbytes() < MAX_BUFFERED_BYTES {
+                        // Release the input ID before waiting for more chunks. A sibling column
+                        // may need to write its segment before the parent can send another row batch.
+                        drop(id);
+                        drop(variant);
+                        let (sample, replay) = sample_prefix(
+                            chunk,
+                            rows,
+                            stream,
+                            sample_eof,
+                            ctx.size_scope(),
+                            &mut exec,
+                        )
+                        .await?;
+                        schema = policy.schema(column, &sample, &mut exec)?;
+                        stream = replay;
+                        continue;
+                    }
+                    let sample = variant.core_storage().slice(0..rows.min(chunk.len()))?;
+                    schema = policy.schema(column, &sample, &mut exec)?;
                 }
                 if let Some(schema) = &schema {
                     variant =
@@ -172,6 +198,7 @@ impl LayoutStrategy for VariantStrategy {
                 break;
             }
         }
+        drop(policy);
         drop(active);
         drop(stream);
         if writers.is_empty() {

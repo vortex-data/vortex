@@ -114,14 +114,13 @@ fn infers_the_fields_of_one_type() -> VortexResult<()> {
 
 #[test]
 fn infers_from_a_bounded_sample() -> VortexResult<()> {
-    // The sample sees a string at `commit.rev` in row 0 and at `mixed` in row 2.
+    // The first two rows disagree on `commit.rev`, and neither contains `mixed`.
     let policy = InferredShredding::default().with_max_sampled_rows(2);
     assert_eq!(
         inferred(&policy)?,
         Some(object(&[
-            ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
+            ("commit", object(&[("collection", utf8())])),
             ("kind", utf8()),
-            ("mixed", utf8()),
         ]))
     );
     Ok(())

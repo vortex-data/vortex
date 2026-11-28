@@ -8,9 +8,6 @@ use std::collections::BTreeMap;
 use parquet_variant::Variant as PqVariant;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
-use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::VariantArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
@@ -25,7 +22,7 @@ use crate::arrow::prepare_variant_for_export;
 
 /// Shreds the object fields that a sample of the values has in common.
 ///
-/// The schema is inferred from the first chunk of a stream. It shreds each object field that
+/// The schema is inferred from a bounded prefix of unshredded rows. It shreds each object field that
 /// holds a string in every sampled row that has it, and that enough sampled rows have. A field
 /// that also holds values of other types is not shredded, and stays in the residual binary
 /// value.
@@ -49,7 +46,7 @@ impl Default for InferredShredding {
 }
 
 impl InferredShredding {
-    /// Reads at most `rows` rows of the first chunk, spread evenly over it. The default is 1024.
+    /// Requests up to `rows` unshredded rows from the writer. The default is 1024.
     pub fn with_max_sampled_rows(mut self, rows: usize) -> Self {
         self.max_sampled_rows = rows.max(1);
         self
@@ -76,30 +73,28 @@ impl InferredShredding {
 }
 
 impl VariantShreddingPolicy for InferredShredding {
+    fn sample_rows(&self, _column: &FieldPath) -> usize {
+        self.max_sampled_rows
+    }
+
     fn schema(
         &self,
         _column: &FieldPath,
-        first: &VariantArray,
+        sample: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<DType>> {
-        self.infer_schema(first.as_array(), ctx)
+        self.infer_schema(sample, ctx)
     }
 }
 
 impl InferredShredding {
-    /// Infers a shredding schema from sampled rows of an unshredded Parquet Variant array.
+    /// Infers a shredding schema from the leading rows of an unshredded Parquet Variant array.
     pub fn infer_schema(
         &self,
-        first: &ArrayRef,
+        array: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<DType>> {
-        let sample = if first.len() > self.max_sampled_rows {
-            let step = first.len().div_ceil(self.max_sampled_rows);
-            let indices = PrimitiveArray::from_iter((0..u64::try_from(first.len())?).step_by(step));
-            first.take(indices.into_array())?
-        } else {
-            first.clone()
-        };
+        let sample = array.slice(0..array.len().min(self.max_sampled_rows))?;
         let storage = prepare_variant_for_export(sample, None, ctx)?;
         let variants = storage
             .as_::<ParquetVariant>()
