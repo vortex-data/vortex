@@ -80,6 +80,19 @@ fn collect_bool_words_dispatch<const SPECIALIZE_LOOP: bool, F: FnMut(usize) -> b
     len: usize,
     f: F,
 ) {
+    // Keep a single copy of the scalar tail in the NEON loop. Duplicating it before dispatch
+    // also duplicates the predicate and slows dense Boolean row evaluation.
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON was detected above.
+        unsafe {
+            if SPECIALIZE_LOOP && len >= 64 {
+                return collect_bool_words_neon(words, len, f);
+            }
+            return collect_bool_words_with(words, len, f, |b| pack_bool_word_neon(b));
+        }
+    }
+
     if len < 64 {
         if len != 0 {
             words[0] = collect_bool_word_tail(len, f);
@@ -110,16 +123,6 @@ fn collect_bool_words_dispatch<const SPECIALIZE_LOOP: bool, F: FnMut(usize) -> b
         if is_x86_feature_detected!("sse2") {
             // SAFETY: SSE2 was detected above.
             return unsafe { collect_bool_words_sse2(words, len, f) };
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        // SAFETY: NEON was detected above.
-        unsafe {
-            if SPECIALIZE_LOOP {
-                return collect_bool_words_neon(words, len, f);
-            }
-            return collect_bool_words_with(words, len, f, |b| pack_bool_word_neon(b));
         }
     }
     collect_bool_words_with(words, len, f, pack_bool_word_swar)
