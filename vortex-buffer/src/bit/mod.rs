@@ -58,7 +58,7 @@ where
 ///
 /// Writes via `=` (not `|=`), so the destination need not be zero-initialised.
 ///
-/// The fill loop can inline into the caller. Full words use the widest supported pack kernel.
+/// The fill loop can inline into the caller. On x86-64, full words use AVX2 or SSE2 when available.
 /// See [`BitBuffer::collect_bool`] for the performance note on avoiding bounds checks in `f`.
 ///
 /// Prefer this entry point for every predicate; only switch to

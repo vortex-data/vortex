@@ -13,9 +13,9 @@
 //! - aarch64 NEON (baseline): per-lane `ushl` by the bit position, then an `addp` reduction tree.
 //! - elsewhere (and under Miri): a branch-free SWAR multiply.
 //!
-//! Both entry points select a pack kernel once per slice. The default keeps the predicate
-//! in the caller. [`collect_bool_words_multiversioned`] specializes the entire fill-and-pack
-//! loop for cheap predicates that benefit from wider vectorization.
+//! Both entry points select a pack kernel once per slice. On x86-64 the default keeps the
+//! predicate in the caller and packs with AVX2 or SSE2. [`collect_bool_words_multiversioned`]
+//! can use AVX-512BW for the entire fill-and-pack loop.
 //!
 //! The bit-at-a-time loop lives on as [`collect_bool_word_scalar`], the reference implementation
 //! for tests and benchmarks. The word loop packs its tail chunk with [`collect_bool_word_tail`],
@@ -89,14 +89,14 @@ fn collect_bool_words_dispatch<const SPECIALIZE_LOOP: bool, F: FnMut(usize) -> b
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
+        // Calling an AVX-512 packer per word prevents LLVM from fusing the predicate and pack
+        // in an AVX2 build. Use AVX-512 when the whole loop can share its target features.
+        if SPECIALIZE_LOOP
+            && is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+        {
             // SAFETY: both required AVX-512 features were detected above.
-            unsafe {
-                if SPECIALIZE_LOOP {
-                    return collect_bool_words_avx512(words, len, f);
-                }
-                return collect_bool_words_with(words, len, f, |b| pack_bool_word_avx512(b));
-            }
+            return unsafe { collect_bool_words_avx512(words, len, f) };
         }
         if is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 was detected above.

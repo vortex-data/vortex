@@ -220,12 +220,8 @@ impl BitBuffer {
     /// `collect_bool_words` calls `collect_bool_words_inline`, which selects a `pack_bool_word_*`
     /// kernel for the current CPU and passes it to `collect_bool_words_with`. That shared word loop
     /// materializes each full 64-value chunk as a byte-per-value `[bool; 64]`, then passes it to the
-    /// selected kernel. For simple predicates, LLVM vectorizes the loop and removes the physical
-    /// stack array. On AVX-512, it still combines the comparison masks, expands the result into 64
-    /// `0` or `1` bytes with `vpbroadcastq` and `vmovdqu8`, then recreates the mask with `vptestmb`.
-    /// [LLVM issue #219235](https://github.com/llvm/llvm-project/issues/219235) tracks replacing
-    /// that round trip with a direct `kmovq` store. The conversion is per chunk. This method does
-    /// not create a full-column byte buffer.
+    /// selected kernel. For simple predicates, LLVM can vectorize the loop and remove the stack
+    /// array. Only one chunk of booleans is materialized at a time.
     ///
     /// # Performance
     ///
@@ -257,6 +253,9 @@ impl BitBuffer {
     /// the CPU selects an AVX-512BW, AVX2, SSE2, or portable loop. Each wider version is a
     /// `#[target_feature]` function, so Rust cannot inline it into a caller compiled without those
     /// features.
+    /// On AVX-512, LLVM can expand comparison masks into bytes and recreate the mask with
+    /// `vptestmb`. [LLVM issue #219235](https://github.com/llvm/llvm-project/issues/219235)
+    /// tracks eliminating that round trip.
     ///
     /// Use this method only for a small, bounds-check-free predicate whose wider loop has been
     /// benchmarked. Use [`Self::collect_bool`] for general predicates.
