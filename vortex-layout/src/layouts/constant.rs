@@ -269,6 +269,25 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stream_rejects_mismatched_constant_chunk_definedness() -> VortexResult<()> {
+        let array = ConstantArray::new(42i32, 3).into_array();
+        let dtype = array.dtype().clone();
+        let item = (SequenceId::root().advance(), array, Mask::new_true(2));
+        let mut stream = SequentialStreamAdapter::new(dtype, stream::iter([Ok(item)]));
+        let error = stream
+            .next()
+            .await
+            .expect("one chunk")
+            .expect_err("mask too short");
+        assert!(
+            error
+                .to_string()
+                .contains("Definedness has 2 rows for a chunk of length 3")
+        );
+        Ok(())
+    }
+
     /// Writes `chunks` with a [`ConstantStrategy`] in front of an 8K row repartition, reads the
     /// layout back, and checks that it holds the same rows.
     fn round_trip(chunks: Vec<ArrayRef>, dtype: DType) -> VortexResult<LayoutRef> {

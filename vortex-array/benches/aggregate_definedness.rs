@@ -18,6 +18,7 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::definedness::list_elements_definedness;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::fns::sum::Sum;
@@ -95,7 +96,12 @@ fn run(aggregate_fn: &AggregateFnRef, batch: &ArrayRef, defined: Option<&Mask>) 
     let mut ctx = SESSION.create_execution_ctx();
     let mut acc = aggregate_fn.accumulator(batch.dtype()).unwrap();
     match defined {
-        Some(defined) => acc.accumulate_defined(batch, defined, &mut ctx).unwrap(),
+        Some(defined) => acc
+            .accumulate_defined(
+                &mut DefinedBatch::try_new(batch, defined).unwrap(),
+                &mut ctx,
+            )
+            .unwrap(),
         None => acc.accumulate(batch, &mut ctx).unwrap(),
     }
     acc.finish().unwrap()
@@ -145,7 +151,11 @@ fn defined(bencher: Bencher, name: &str) {
             )
         })
         .bench_values(|(mut acc, batch, mut ctx)| {
-            acc.accumulate_defined(&batch, &defined, &mut ctx).unwrap();
+            acc.accumulate_defined(
+                &mut DefinedBatch::try_new(&batch, &defined).unwrap(),
+                &mut ctx,
+            )
+            .unwrap();
             acc.flush().unwrap()
         });
 }

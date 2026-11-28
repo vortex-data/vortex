@@ -382,16 +382,17 @@ impl DictStreamState {
         &mut self,
         labeler: &mut DictChunkLabeler,
         chunk: ArrayRef,
-        mut defined: Mask,
+        defined: Mask,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<DictionaryChunk>> {
         let mut res = Vec::new();
         let mut to_be_encoded = Some(chunk);
         // The codes of each encoded prefix take the definedness on its rows.
+        let mut row = 0;
         let mut codes_definedness = |encoded: &ArrayRef| {
-            let prefix = defined.slice(..encoded.len());
-            defined = defined.slice(encoded.len()..);
-            prefix
+            let start = row;
+            row += encoded.len();
+            defined.slice(start..row)
         };
         while let Some(remaining) = to_be_encoded.take() {
             match self.encoder.take() {
@@ -923,13 +924,24 @@ mod tests {
         let big = "x".repeat(49);
         let chunk = VarBinArray::from(vec!["a", big.as_str(), "b"]).into_array();
         let mut labeler = DictChunkLabeler::new(SequenceId::root().advance());
-        let defined = Mask::new_true(chunk.len());
+        let defined = Mask::from_iter([true, false, true]);
         let encoded = state.encode(
             &mut labeler,
             chunk,
             defined,
             &mut SESSION.create_execution_ctx(),
         )?;
+        let masks: Vec<_> = encoded
+            .iter()
+            .filter_map(|chunk| match chunk {
+                DictionaryChunk::Codes { defined, .. } => Some(defined.clone()),
+                DictionaryChunk::Values(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            masks,
+            [Mask::new_true(1), Mask::new_false(1), Mask::new_true(1)]
+        );
         let drained = state.drain_values(&mut labeler);
 
         assert_eq!(encoded_row_count(&encoded) + encoded_row_count(&drained), 3);

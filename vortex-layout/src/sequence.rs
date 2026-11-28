@@ -22,6 +22,7 @@ use vortex_array::dtype::DType;
 use vortex_array::stream::ArrayStream;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_mask::Mask;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -367,11 +368,13 @@ where
                 array.dtype(),
                 this.dtype
             );
-            debug_assert_eq!(
-                defined.len(),
-                array.len(),
-                "Definedness must have the length of its chunk"
-            );
+            if defined.len() != array.len() {
+                return Poll::Ready(Some(Err(vortex_err!(
+                    "Definedness has {} rows for a chunk of length {}",
+                    defined.len(),
+                    array.len()
+                ))));
+            }
         }
 
         Poll::Ready(array)

@@ -11,7 +11,6 @@ use prost::Message;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::ArrayRef;
@@ -21,6 +20,7 @@ use crate::aggregate_fn::AggregateFn;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::AggregateFnSatisfaction;
+use crate::aggregate_fn::definedness::DefinedBatch;
 use crate::dtype::DType;
 use crate::proto::expr as pb;
 use crate::scalar::Scalar;
@@ -254,9 +254,9 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
     /// Try to accumulate `batch` under a [definedness](crate::aggregate_fn::definedness) mask,
     /// handling the rows the mask leaves undefined itself.
     ///
-    /// `defined` has the length of `batch` and leaves at least one row undefined. Returns `true` if the
+    /// At least one row is undefined. Returns `true` if the
     /// batch was handled, or `false` to accumulate it under the default definedness semantics: the
-    /// undefined rows read as null, as if `batch` were masked by `defined`. When returning
+    /// undefined rows read as null in [`DefinedBatch::logical`]. When returning
     /// `false`, the partial state must be unchanged.
     ///
     /// The default semantics accumulate a masked batch, whose dtype is the input dtype made
@@ -268,8 +268,7 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
         &self,
         _args: AggregateArgs<'_, Self::Options>,
         _state: &mut Self::Partial,
-        _batch: &ArrayRef,
-        _defined: &Mask,
+        _batch: &mut DefinedBatch<'_>,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
         Ok(false)

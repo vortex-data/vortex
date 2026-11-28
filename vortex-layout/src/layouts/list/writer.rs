@@ -16,15 +16,14 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::definedness::defined_valid_rows;
-use vortex_array::aggregate_fn::definedness::list_elements_mask;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::List;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListView;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::list::ListArrayExt;
-use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::list::ListDataParts;
+use vortex_array::arrays::list::element_mask_from_offsets;
 use vortex_array::arrays::listview::list_from_list_view;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
@@ -263,13 +262,12 @@ async fn transpose_list_column(
         let (sequence_id, array, defined) = chunk?;
         let mut sp = sequence_id.descend();
         let list = canonicalize_to_list(array, &mut exec_ctx)?;
-        let list = drop_absent_elements(list, &defined, &mut exec_ctx)?;
         let ListDataParts {
             elements,
             offsets,
             validity,
             ..
-        } = list.into_data_parts();
+        } = drop_absent_elements(list, &defined, &mut exec_ctx)?;
         let n_elements = elements.len() as u64;
         let row_count = offsets.len().saturating_sub(1);
         let offsets = global_offsets(offsets, element_base, first, &mut exec_ctx)?;
@@ -312,42 +310,38 @@ fn drop_absent_elements(
     list: ListArray,
     defined: &Mask,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<ListArray> {
+) -> VortexResult<ListDataParts> {
     let lists = defined_valid_rows(list.as_ref(), defined, exec_ctx)?;
+    let mut parts = list.into_data_parts();
     if lists.all_true() {
-        return Ok(list);
+        return Ok(parts);
     }
     // Execute the offsets one time. Sliced lists can hold a lazy subtraction from `reset_offsets`,
     // and the element selection and the kept offsets both read the offsets.
-    let offsets = list.offsets().clone().execute::<PrimitiveArray>(exec_ctx)?;
-    let validity = list.list_validity();
-    // SAFETY: The executed offsets hold the same values as the offsets of `list`.
-    let list = unsafe {
-        ListArray::new_unchecked(
-            list.elements().clone(),
-            offsets.clone().into_array(),
-            validity.clone(),
-        )
-    };
-
-    let elements = list_elements_mask(&list, &lists, exec_ctx)?;
+    let stored_offsets = parts.offsets.execute::<PrimitiveArray>(exec_ctx)?;
+    // Offsets are non-negative, so they can be read as unsigned.
+    let offsets = stored_offsets.reinterpret_cast(stored_offsets.ptype().to_unsigned());
+    let elements_len = parts.elements.len();
+    let elements = match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
+        element_mask_from_offsets(offsets.as_slice::<O>(), &lists, 0..elements_len)
+    });
     if elements.all_true() {
-        return Ok(list);
+        parts.offsets = stored_offsets.into_array();
+        return Ok(parts);
     }
 
-    // Offsets are non-negative, so they can be read as unsigned.
-    let offsets = offsets.reinterpret_cast(offsets.ptype().to_unsigned());
     let kept = match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
         kept_offsets(offsets.as_slice::<O>(), &lists)
     });
 
     // Writers serialize what they receive, so the filter is executed rather than left lazy.
-    let elements = list
-        .elements()
+    parts.elements = parts
+        .elements
         .filter(elements)?
         .execute::<Canonical>(exec_ctx)?
         .into_array();
-    ListArray::try_new(elements, kept.into_array(), validity, exec_ctx)
+    parts.offsets = kept.into_array();
+    Ok(parts)
 }
 
 /// The `u64` offsets of the lists after the elements of the lists that `lists` does not select are
@@ -454,6 +448,7 @@ mod tests {
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::list::ListArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -630,8 +625,13 @@ mod tests {
             &mut ctx,
         )?;
         let normalised = drop_absent_elements(list.clone(), &Mask::new_true(3), &mut ctx)?;
-        assert_arrays_eq!(normalised, list, &mut ctx);
-        assert_eq!(normalised.elements().len(), 3);
+        assert_arrays_eq!(&normalised.elements, list.elements(), &mut ctx);
+        assert_arrays_eq!(&normalised.offsets, list.offsets(), &mut ctx);
+        assert!(
+            normalised
+                .validity
+                .mask_eq(&list.list_validity(), list.len(), &mut ctx)?
+        );
         Ok(())
     }
 

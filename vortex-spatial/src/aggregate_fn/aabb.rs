@@ -401,6 +401,7 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::DynAccumulator;
     use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::aggregate_fn::definedness::DefinedBatch;
     use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ExtensionArray;
@@ -492,7 +493,7 @@ mod tests {
         let expected = aabb_dtype();
         let mut ctx = SESSION.create_execution_ctx();
         for defined in [Mask::from_iter([true, false]), Mask::new_false(2)] {
-            acc.accumulate_defined(&points, &defined, &mut ctx)?;
+            acc.accumulate_defined(&mut DefinedBatch::try_new(&points, &defined)?, &mut ctx)?;
             assert_eq!(acc.partial_scalar()?.dtype(), &expected);
             assert_eq!(acc.finish()?.dtype(), &expected);
         }

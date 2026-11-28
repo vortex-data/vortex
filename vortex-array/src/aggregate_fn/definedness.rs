@@ -39,21 +39,67 @@
 //! [`AggregateFnVTable::try_accumulate_defined`]: crate::aggregate_fn::AggregateFnVTable::try_accumulate_defined
 //! [`UncompressedSizeInBytes`]: crate::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes
 
-use num_traits::AsPrimitive;
-use vortex_buffer::BitBuffer;
-use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
-use vortex_mask::AllOr;
 use vortex_mask::Mask;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::IntoArray;
 use crate::arrays::ListArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::list::ListArraySlotsExt;
-use crate::arrays::primitive::PrimitiveArrayExt;
-use crate::match_each_unsigned_integer_ptype;
+use crate::arrays::list::element_mask_from_offsets;
+use crate::builtins::ArrayBuiltins;
+use crate::match_each_integer_ptype;
+
+/// A stored batch and its ancestor definedness, shared by aggregates over the same rows.
+pub struct DefinedBatch<'a> {
+    stored: &'a ArrayRef,
+    defined: &'a Mask,
+    logical: Option<ArrayRef>,
+}
+
+impl<'a> DefinedBatch<'a> {
+    /// Bind a mask with one bit per stored row.
+    pub fn try_new(stored: &'a ArrayRef, defined: &'a Mask) -> VortexResult<Self> {
+        vortex_ensure_eq!(
+            defined.len(),
+            stored.len(),
+            "Definedness mask length must match the batch length"
+        );
+        Ok(Self {
+            stored,
+            defined,
+            logical: None,
+        })
+    }
+
+    /// The stored column, including values hidden by an ancestor.
+    pub fn stored(&self) -> &ArrayRef {
+        self.stored
+    }
+
+    /// The rows that belong to the logical column.
+    pub fn defined(&self) -> &Mask {
+        self.defined
+    }
+
+    /// The logical column, with undefined rows masked to null. Aggregates share its cached statistics.
+    pub fn logical(&mut self) -> VortexResult<&ArrayRef> {
+        if self.defined.all_true() {
+            return Ok(self.stored);
+        }
+        Ok(match &mut self.logical {
+            Some(logical) => logical,
+            slot @ None => slot.insert(
+                self.stored
+                    .clone()
+                    .mask(self.defined.clone().into_array())?,
+            ),
+        })
+    }
+}
 
 /// Rows where both the array and its ancestors are valid.
 pub fn defined_valid_rows(
@@ -83,58 +129,14 @@ pub fn list_elements_definedness(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Mask> {
     let lists = defined_valid_rows(array.as_ref(), defined, ctx)?;
-    list_elements_mask(array, &lists, ctx)
-}
-
-/// The elements of `array` referenced by the lists selected by `lists`, where `lists` already
-/// incorporates the list array's validity.
-pub fn list_elements_mask(
-    array: &ListArray,
-    lists: &Mask,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Mask> {
-    vortex_ensure_eq!(
-        lists.len(),
-        array.len(),
-        "Definedness mask length must match the list length",
-    );
     let elements_len = array.elements().len();
     if lists.all_false() || elements_len == 0 {
         return Ok(Mask::new_false(elements_len));
     }
-
     let offsets = array.offsets().clone().execute::<PrimitiveArray>(ctx)?;
-    // Offsets are non-negative, so they can be read as unsigned.
-    let offsets = offsets.reinterpret_cast(offsets.ptype().to_unsigned());
-
-    let elements = match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
-        referenced_elements(offsets.as_slice::<O>(), lists, elements_len)
-    });
-    Ok(Mask::from_buffer(elements))
-}
-
-/// The elements that the lists `lists` selects reference, given the lists' `offsets`.
-///
-/// Offsets are monotonic, so a run of selected lists covers one contiguous element range.
-fn referenced_elements<O: AsPrimitive<usize>>(
-    offsets: &[O],
-    lists: &Mask,
-    elements_len: usize,
-) -> BitBuffer {
-    let mut buffer = BitBufferMut::new_unset(elements_len);
-    let mut fill = |start: usize, end: usize| {
-        buffer.fill_range(offsets[start].as_(), offsets[end].as_(), true);
-    };
-    match lists.slices() {
-        AllOr::All => fill(0, lists.len()),
-        AllOr::None => {}
-        AllOr::Some(slices) => {
-            for &(start, end) in slices {
-                fill(start, end);
-            }
-        }
-    }
-    buffer.freeze()
+    Ok(match_each_integer_ptype!(offsets.ptype(), |O| {
+        element_mask_from_offsets(offsets.as_slice::<O>(), &lists, 0..elements_len)
+    }))
 }
 
 #[cfg(test)]
@@ -276,9 +278,10 @@ mod tests {
         defined: &Mask,
     ) -> VortexResult<()> {
         let mut ctx = ctx();
+        let mut input = DefinedBatch::try_new(batch, defined)?;
         for aggregate_fn in aggregates {
             let mut defined_acc = aggregate_fn.accumulator(batch.dtype())?;
-            defined_acc.accumulate_defined(batch, defined, &mut ctx)?;
+            defined_acc.accumulate_defined(&mut input, &mut ctx)?;
 
             let masked = batch.clone().mask(defined.clone().into_array())?;
             let mut logical = aggregate_fn.accumulator(masked.dtype())?;
@@ -388,7 +391,8 @@ mod tests {
             let mut defined_acc = aggregate_fn.accumulator(batch.dtype())?;
             let mut logical = aggregate_fn.accumulator(&batch.dtype().as_nullable())?;
             for defined in &defined_masks {
-                defined_acc.accumulate_defined(&batch, defined, &mut ctx)?;
+                defined_acc
+                    .accumulate_defined(&mut DefinedBatch::try_new(&batch, defined)?, &mut ctx)?;
                 logical.accumulate(&batch.clone().mask(defined.clone().into_array())?, &mut ctx)?;
             }
             assert_eq!(defined_acc.finish()?, logical.finish()?, "{aggregate_fn}");
@@ -413,7 +417,10 @@ mod tests {
             .accumulator(first.dtype())?;
 
         acc.accumulate(&first, &mut ctx)?;
-        acc.accumulate_defined(&next, &Mask::from_iter([true, false, true]), &mut ctx)?;
+        acc.accumulate_defined(
+            &mut DefinedBatch::try_new(&next, &Mask::from_iter([true, false, true]))?,
+            &mut ctx,
+        )?;
         acc.accumulate(&buffer![0i64].into_array(), &mut ctx)?;
         assert_eq!(acc.finish()?.as_primitive().typed_value::<i64>(), expected);
         Ok(())
@@ -547,7 +554,7 @@ mod tests {
                 }
                 let mut acc = aggregate.accumulator(stored)?;
                 for defined in defined_masks(batch.len()) {
-                    acc.accumulate_defined(batch, &defined, &mut ctx)?;
+                    acc.accumulate_defined(&mut DefinedBatch::try_new(batch, &defined)?, &mut ctx)?;
                     assert_eq!(
                         acc.partial_scalar()?.dtype(),
                         &partial,
@@ -570,8 +577,10 @@ mod tests {
         for batch in non_nullable_batches(&mut ctx)? {
             let mut defined_acc = size.accumulator(batch.dtype())?;
             defined_acc.accumulate_defined(
-                &batch,
-                &Mask::from_iter((0..batch.len()).map(|i| i % 2 == 0)),
+                &mut DefinedBatch::try_new(
+                    &batch,
+                    &Mask::from_iter((0..batch.len()).map(|i| i % 2 == 0)),
+                )?,
                 &mut ctx,
             )?;
             let mut stored = size.accumulator(batch.dtype())?;
@@ -584,13 +593,7 @@ mod tests {
     #[test]
     fn definedness_length_must_match_batch() -> VortexResult<()> {
         let batch = buffer![1i32, 2, 3].into_array();
-        let mut acc = Sum
-            .bind(NumericalAggregateOpts::default())
-            .accumulator(batch.dtype())?;
-        assert!(
-            acc.accumulate_defined(&batch, &Mask::new_true(2), &mut ctx())
-                .is_err()
-        );
+        assert!(DefinedBatch::try_new(&batch, &Mask::new_true(2)).is_err());
         Ok(())
     }
 
@@ -603,7 +606,22 @@ mod tests {
 
         let partially = buffer![5i32, 1, 3].into_array();
         let mut acc = min.accumulator(partially.dtype())?;
-        acc.accumulate_defined(&partially, &Mask::from_iter([true, false, true]), &mut ctx)?;
+        let defined = Mask::from_iter([true, false, true]);
+        let mut input = DefinedBatch::try_new(&partially, &defined)?;
+        acc.accumulate_defined(&mut input, &mut ctx)?;
+        // Min computes both extrema. The next aggregate sees the same logical array and its cached max.
+        assert_eq!(
+            input.logical()?.statistics().get_as::<i32>(Stat::Max),
+            Precision::exact(5i32)
+        );
+        let mut max = Max
+            .bind(NumericalAggregateOpts::default())
+            .accumulator(partially.dtype())?;
+        max.accumulate_defined(&mut input, &mut ctx)?;
+        assert_eq!(
+            max.finish()?,
+            Scalar::primitive(5i32, Nullability::Nullable)
+        );
         assert_eq!(
             acc.finish()?,
             Scalar::primitive(3i32, Nullability::Nullable)
@@ -614,7 +632,10 @@ mod tests {
         );
 
         let fully = buffer![5i32, 1, 3].into_array();
-        acc.accumulate_defined(&fully, &Mask::new_true(3), &mut ctx)?;
+        acc.accumulate_defined(
+            &mut DefinedBatch::try_new(&fully, &Mask::new_true(3))?,
+            &mut ctx,
+        )?;
         assert_eq!(
             acc.finish()?,
             Scalar::primitive(1i32, Nullability::Nullable)
@@ -659,7 +680,10 @@ mod tests {
         let mut acc = Sum
             .bind(NumericalAggregateOpts::default())
             .accumulator(batch.dtype())?;
-        acc.accumulate_defined(&batch, &Mask::from_iter([true, false, true]), &mut ctx)?;
+        acc.accumulate_defined(
+            &mut DefinedBatch::try_new(&batch, &Mask::from_iter([true, false, true]))?,
+            &mut ctx,
+        )?;
 
         assert_eq!(
             acc.finish()?,
@@ -692,23 +716,24 @@ mod tests {
             NullCount.bind(EmptyOptions),
             IsConstant.bind(EmptyOptions),
         ];
+        let mut input = DefinedBatch::try_new(&field, &field_definedness)?;
         for aggregate_fn in &aggregates {
             let mut defined_acc = aggregate_fn.accumulator(field.dtype())?;
-            defined_acc.accumulate_defined(&field, &field_definedness, &mut ctx)?;
+            defined_acc.accumulate_defined(&mut input, &mut ctx)?;
             let mut logical = aggregate_fn.accumulator(logical_field.dtype())?;
             logical.accumulate(&logical_field, &mut ctx)?;
             assert_eq!(defined_acc.finish()?, logical.finish()?, "{aggregate_fn}");
         }
 
         let mut min = aggregates[0].accumulator(field.dtype())?;
-        min.accumulate_defined(&field, &field_definedness, &mut ctx)?;
+        min.accumulate_defined(&mut input, &mut ctx)?;
         assert_eq!(
             min.finish()?,
             Scalar::primitive(1i32, Nullability::Nullable)
         );
         // The field's own null, and the two rows the struct nulls out.
         let mut null_count = aggregates[3].accumulator(field.dtype())?;
-        null_count.accumulate_defined(&field, &field_definedness, &mut ctx)?;
+        null_count.accumulate_defined(&mut input, &mut ctx)?;
         assert_eq!(
             null_count.finish()?,
             Scalar::primitive(3u64, Nullability::NonNullable)

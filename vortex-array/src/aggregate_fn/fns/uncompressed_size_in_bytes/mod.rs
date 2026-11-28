@@ -43,6 +43,7 @@ use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnVTable;
 use crate::aggregate_fn::DynAccumulator;
 use crate::aggregate_fn::EmptyOptions;
+use crate::aggregate_fn::definedness::DefinedBatch;
 use crate::array::ArrayView;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
@@ -189,11 +190,10 @@ impl AggregateFnVTable for UncompressedSizeInBytes {
         &self,
         _args: AggregateArgs<'_, Self::Options>,
         partial: &mut Self::Partial,
-        batch: &ArrayRef,
-        _defined: &Mask,
+        batch: &mut DefinedBatch<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
-        let size = uncompressed_size_in_bytes_u64(batch, ctx)?;
+        let size = uncompressed_size_in_bytes_u64(batch.stored(), ctx)?;
         *partial = partial
             .checked_add(size)
             .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))?;

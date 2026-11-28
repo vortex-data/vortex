@@ -9,6 +9,7 @@ use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::arrays::StructArray;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
@@ -114,11 +115,12 @@ pub(crate) fn aggregate_partials(
     aggregate_fns: &[AggregateFnRef],
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<Scalar>> {
+    let mut batch = DefinedBatch::try_new(array, defined)?;
     aggregate_fns
         .iter()
         .map(|aggregate_fn| {
             let mut accumulator = aggregate_fn.accumulator(array.dtype())?;
-            accumulator.accumulate_defined(array, defined, ctx)?;
+            accumulator.accumulate_defined(&mut batch, ctx)?;
             accumulator.partial_scalar()
         })
         .collect()

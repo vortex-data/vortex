@@ -8,17 +8,15 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
-use vortex_mask::Mask;
 
 use crate::ArrayRef;
 use crate::Columnar;
 use crate::ExecutionCtx;
-use crate::IntoArray;
 use crate::aggregate_fn::AggregateDTypes;
 use crate::aggregate_fn::AggregateFn;
 use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::AggregateFnVTable;
-use crate::builtins::ArrayBuiltins;
+use crate::aggregate_fn::definedness::DefinedBatch;
 use crate::columnar::AnyColumnar;
 use crate::dtype::DType;
 use crate::scalar::Scalar;
@@ -183,17 +181,11 @@ pub trait DynAccumulator: 'static + Send {
     /// Accumulate a new array into the accumulator's state.
     fn accumulate(&mut self, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()>;
 
-    /// Accumulate the logical column that `defined` describes over `batch`.
-    ///
-    /// `defined` must have the length of `batch`. See the [`definedness`](crate::aggregate_fn::definedness)
-    /// module for what definedness means and the semantics aggregates give it. An aggregate defines
-    /// its own semantics with [`AggregateFnVTable::try_accumulate_defined`]; by default the
-    /// undefined rows are null whatever they hold, so the result equals accumulating
-    /// `batch.mask(defined)`.
+    /// Accumulate the batch under its definedness mask. Aggregates over the same rows can
+    /// share a [`DefinedBatch`] and the statistics computed on its logical column.
     fn accumulate_defined(
         &mut self,
-        batch: &ArrayRef,
-        defined: &Mask,
+        batch: &mut DefinedBatch<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()>;
 
@@ -301,22 +293,20 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
 
     fn accumulate_defined(
         &mut self,
-        batch: &ArrayRef,
-        defined: &Mask,
+        batch: &mut DefinedBatch<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        vortex_ensure_eq!(
-            defined.len(),
-            batch.len(),
-            "Definedness mask length must match the batch length",
-        );
-        if defined.all_true() {
-            return self.accumulate(batch, ctx);
+        if batch.defined().all_true() {
+            return self.accumulate(batch.stored(), ctx);
         }
         if self.is_saturated() {
             return Ok(());
         }
-        vortex_ensure_eq!(batch.dtype(), &self.dtypes.dtype, "Input DType mismatch");
+        vortex_ensure_eq!(
+            batch.stored().dtype(),
+            &self.dtypes.dtype,
+            "Input DType mismatch"
+        );
 
         self.ensure_partial()?;
         let partial = self.partial.as_mut().vortex_expect("partial materialized");
@@ -324,16 +314,15 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
             self.dtypes.args(&self.options),
             partial,
             batch,
-            defined,
             ctx,
         )? {
             return Ok(());
         }
 
         // Only the logical batch may cache the result of applying this mask.
-        let masked = batch.clone().mask(defined.clone().into_array())?;
+        let masked = batch.logical()?;
         if masked.dtype() == &self.dtypes.dtype {
-            return self.accumulate(&masked, ctx);
+            return self.accumulate(masked, ctx);
         }
 
         let nullable =
@@ -353,7 +342,7 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
         // Bind this call to the logical input dtype while keeping the running partial. Summing
         // the batch independently could hide an overflowing prefix when later values cancel it.
         let stored_dtype = std::mem::replace(&mut self.dtypes.dtype, nullable.dtype);
-        let result = self.accumulate(&masked, ctx);
+        let result = self.accumulate(masked, ctx);
         self.dtypes.dtype = stored_dtype;
         result
     }

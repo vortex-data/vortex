@@ -13,7 +13,6 @@ use std::hash::Hash;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::ArrayRef;
@@ -25,6 +24,7 @@ use crate::aggregate_fn::AggregateDTypes;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnVTable;
 use crate::aggregate_fn::DynAccumulator;
+use crate::aggregate_fn::definedness::DefinedBatch;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
@@ -323,12 +323,11 @@ impl<T: BinaryCombined> AggregateFnVTable for Combined<T> {
         &self,
         _args: AggregateArgs<'_, Self::Options>,
         state: &mut Self::Partial,
-        batch: &ArrayRef,
-        defined: &Mask,
+        batch: &mut DefinedBatch<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
-        state.0.accumulate_defined(batch, defined, ctx)?;
-        state.1.accumulate_defined(batch, defined, ctx)?;
+        state.0.accumulate_defined(batch, ctx)?;
+        state.1.accumulate_defined(batch, ctx)?;
         Ok(true)
     }
 

@@ -15,6 +15,7 @@ use vortex_array::aggregate_fn::AggregateFnSatisfaction;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::definedness::defined_valid_rows;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
@@ -411,8 +412,9 @@ impl StatsAccumulator {
         defined: &Mask,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        let mut batch = DefinedBatch::try_new(array, defined)?;
         for (_, accumulator) in &mut self.aggregates {
-            accumulator.accumulate_defined(array, defined, ctx)?;
+            accumulator.accumulate_defined(&mut batch, ctx)?;
         }
         Ok(())
     }
