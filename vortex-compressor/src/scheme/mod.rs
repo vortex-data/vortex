@@ -198,8 +198,8 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     ///
     /// Defaults to `1` (a single fixed table paid once for the whole array). Schemes whose fixed
     /// metadata repeats per chunk of valid values (such as Pco's per-chunk tANS tables) return
-    /// their physical chunk count from `data`'s validity so neither multi-chunk arrays nor
-    /// mostly-null arrays are misestimated.
+    /// their physical chunk count from `data`'s validity so the estimator scales the sample's
+    /// average per-chunk fixed overhead by physical chunks rather than logical rows.
     ///
     /// # Errors
     ///

@@ -1295,6 +1295,13 @@ fn test_amortize_fixed_nbytes_scales_by_sample_and_full_chunks() {
         super::sample::amortize_fixed_nbytes(10_000, 1_000, 1, 93, 300_000, 30_000_000),
         9_930
     );
+    // Multi-chunk sample (2 sample chunks, 10 full chunks, 10% sample):
+    // fixed = 2,000 -> ceil(2,000 * 10 * 500,000 / (2 * 5,000,000)) = 1,000 bytes (would be
+    // 2,000 if `sample_chunks` were ignored).
+    assert_eq!(
+        super::sample::amortize_fixed_nbytes(10_000, 2_000, 2, 10, 500_000, 5_000_000),
+        9_000
+    );
 }
 
 type MapEntryFixture<'a> = (i32, Option<&'a str>);
