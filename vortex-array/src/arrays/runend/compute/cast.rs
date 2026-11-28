@@ -5,66 +5,35 @@ use vortex_error::VortexResult;
 
 use crate::ArrayRef;
 use crate::ArrayView;
-use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::arrays::runend::RunEnd;
 use crate::arrays::runend::array::RunEndArrayExt;
 use crate::arrays::runend::array::RunEndArraySlotsExt;
-use crate::arrays::runend::array::has_all_runs_referenced;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
-use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
 
 impl CastReduce for RunEnd {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
         let safe_for_unused_values = match (array.dtype(), dtype) {
-            (DType::Primitive(from, _), DType::Primitive(to, _)) => from.casts_losslessly_to(*to),
+            (DType::Primitive(from, _), DType::Primitive(to, _)) => {
+                to.is_float() || from.casts_losslessly_to(*to)
+            }
             (from, to) => from.as_nullable() == to.as_nullable(),
         };
-        let may_reject_unused_values = !safe_for_unused_values
-            || (!dtype.is_nullable() && !array.values().validity()?.definitely_no_nulls());
-        if may_reject_unused_values && !has_all_runs_referenced(array) {
+        if !safe_for_unused_values
+            || (!dtype.is_nullable() && !array.values().validity()?.definitely_no_nulls())
+        {
             return Ok(None);
         }
 
-        cast_runs(array, dtype, None).map(Some)
+        let ends = array.ends().clone();
+        let values = array.values().cast(dtype.clone())?;
+        // SAFETY: The cast preserves the number of values paired with the original ends.
+        Ok(Some(
+            unsafe { RunEnd::new_unchecked(ends, values, array.offset(), array.len()) }.into_array(),
+        ))
     }
-}
-
-impl CastKernel for RunEnd {
-    fn cast(
-        array: ArrayView<'_, Self>,
-        dtype: &DType,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        if array.is_empty() {
-            return array.values().slice(0..0)?.cast(dtype.clone()).map(Some);
-        }
-
-        cast_runs(array, dtype, Some(ctx)).map(Some)
-    }
-}
-
-/// Cast the run values. With an execution context, first trim runs outside the logical range.
-fn cast_runs(
-    array: ArrayView<'_, RunEnd>,
-    dtype: &DType,
-    ctx: Option<&mut ExecutionCtx>,
-) -> VortexResult<ArrayRef> {
-    let (ends, values) = if let Some(ctx) = ctx {
-        let runs = array.find_physical_range(0..array.len(), ctx)?;
-        (
-            array.ends().slice(runs.clone())?,
-            array.values().slice(runs)?,
-        )
-    } else {
-        (array.ends().clone(), array.values().clone())
-    };
-    let values = values.cast(dtype.clone())?;
-
-    // SAFETY: Both children retain the same runs, which cover the entire logical range.
-    Ok(unsafe { RunEnd::new_unchecked(ends, values, array.offset(), array.len()) }.into_array())
 }
 
 #[cfg(test)]
