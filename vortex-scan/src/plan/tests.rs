@@ -1227,6 +1227,58 @@ fn test_eval_of_pack() -> VortexResult<()> {
     Ok(())
 }
 
+#[test]
+fn test_filter_of_concat_preserves_lazy_children() -> VortexResult<()> {
+    let dtype = primitive(PType::I32, Nullability::NonNullable);
+    let nested = concat(
+        2,
+        dtype.clone(),
+        vec![flat(1, dtype.clone(), 2), flat(1, dtype.clone(), 3)],
+    );
+    let slots = vec![
+        Some(LazyPlanRef::ready(flat(2, dtype.clone(), 0))),
+        Some(LazyPlanRef::lazy(|| {
+            Err(vortex_err!("unselected middle chunk initialized"))
+        })),
+        Some(LazyPlanRef::ready(nested)),
+    ]
+    .into_iter()
+    .collect();
+    // SAFETY: Three 2-row children of matching dtype cover 6 rows; the middle slot fails if forced.
+    let layout = unsafe { ConcatPlan::from_slots_unchecked(dtype, 6, vec![0, 2, 4].into(), slots) }
+        .into_plan();
+    let eval = make_eval(gt(root(), lit(5_i32)), layout)?.into_plan();
+    let optimized = optimize(FilterPlan::new(eval).into_plan(), &SESSION)?;
+
+    let segments = Scan::segments(&SESSION, &optimized, 1..6, &Mask::from_indices(5, [0, 3]))?;
+    assert_eq!(segments, vec![SegmentId::from(0), SegmentId::from(2)]);
+
+    let error = child_of(&optimized, 1).expect_err("middle initializer must fail when forced");
+    assert!(
+        error
+            .to_string()
+            .contains("unselected middle chunk initialized")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_filter_of_filter() -> VortexResult<()> {
+    let dtype = DType::Bool(Nullability::NonNullable);
+    let layout = concat(
+        4,
+        dtype.clone(),
+        vec![flat(2, dtype.clone(), 0), flat(2, dtype, 1)],
+    );
+    let eval = make_eval(root(), layout)?.into_plan();
+    let optimized = optimize(FilterPlan::new(eval).into_plan(), &SESSION)?;
+    insta::assert_snapshot!(child_of(&optimized, 0)?.display_tree(), @"
+    root: vortex.plan.filter(bool, rows=2)
+      child: vortex.test.source(bool, rows=2)
+    ");
+    Ok(())
+}
+
 fn list_plan(
     dtype: DType,
     elements: PlanRef,

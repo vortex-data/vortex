@@ -10,6 +10,7 @@ use vortex_array::EmptyMetadata;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_mask::Mask;
+use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::execution::operators::MaskStage;
@@ -21,6 +22,7 @@ use crate::plan::PlanParts;
 use crate::plan::PlanRef;
 use crate::plan::PlanSlots;
 use crate::plan::PlanVTable;
+use crate::plan::optimizer::PlanParentReduceRule;
 
 /// Keeps only the selected rows of its child.
 ///
@@ -115,5 +117,23 @@ impl PlanVTable for Filter {
                 chain.with(MaskStage::new(mask.clone(), predicate))
             }
         }))
+    }
+}
+
+/// Collapses `Filter(Filter(x)) -> Filter(x)`.
+#[derive(Debug)]
+pub(crate) struct FilterFilterRule;
+
+impl PlanParentReduceRule<Filter> for FilterFilterRule {
+    type Parent = Filter;
+
+    fn reduce_parent(
+        &self,
+        child: &Plan<Filter>,
+        _parent: &Plan<Filter>,
+        _child_idx: usize,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<PlanRef>> {
+        Ok(Some(child.to_plan()))
     }
 }

@@ -22,6 +22,8 @@ use crate::execution::pipeline::Compiler;
 use crate::execution::pipeline::overlapping;
 use crate::plan::Eval;
 use crate::plan::EvalPlan;
+use crate::plan::Filter;
+use crate::plan::FilterPlan;
 use crate::plan::LazyPlanRef;
 use crate::plan::Plan;
 use crate::plan::PlanId;
@@ -242,6 +244,30 @@ impl PlanParentReduceRule<Concat> for ExpressionConcatRule {
             child
                 .map_chunks(expression.dtype().clone(), move |chunk| {
                     Ok(EvalPlan::try_new(expression.clone(), chunk)?.into_plan())
+                })
+                .into_plan(),
+        ))
+    }
+}
+
+/// Pushes a [`Filter`] into every chunk of a [`Concat`] so unselected chunks are skipped.
+#[derive(Debug)]
+pub(crate) struct FilterConcatRule;
+
+impl PlanParentReduceRule<Concat> for FilterConcatRule {
+    type Parent = Filter;
+
+    fn reduce_parent(
+        &self,
+        child: &Plan<Concat>,
+        _parent: &Plan<Filter>,
+        _child_idx: usize,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<PlanRef>> {
+        Ok(Some(
+            child
+                .map_chunks(child.dtype().clone(), |chunk| {
+                    Ok(FilterPlan::new(chunk).into_plan())
                 })
                 .into_plan(),
         ))

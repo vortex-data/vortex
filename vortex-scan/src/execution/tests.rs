@@ -21,6 +21,7 @@ use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::StructFields;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
@@ -28,10 +29,13 @@ use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_expr::Expression;
+use vortex_expr::and;
 use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::lit;
+use vortex_expr::lt;
+use vortex_expr::or;
 use vortex_expr::root;
 use vortex_functions::expr::dynamic;
 use vortex_io::session::RuntimeSessionExt;
@@ -54,6 +58,7 @@ use crate::planning::planner::WorkScope;
 use crate::prepare::ScanBuilder;
 use crate::prepare::filtered_rows_per_chunk;
 use crate::source::ScanInput;
+use crate::source::SegmentId;
 use crate::strict_sorted_buffer::StrictSortedBuffer;
 use crate::test::SESSION;
 use crate::test::Store;
@@ -851,5 +856,108 @@ async fn shared_cache_prunes_zones_once() -> VortexResult<()> {
     assert_eq!(plans.pruning().count(), 1);
     // Each scan reads the one chunk pruning keeps; only the first reads the zone map.
     assert_eq!(reads, vec![2, 1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_conjuncts_skip_unselected_concat_chunks() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (zoned_store, zoned_layout) = source(&session, Strategy::ZonedTable).await?;
+    let mut zoned_file = scan_input(&zoned_store, &zoned_layout)?;
+    zoned_file.cache = Some(ScanCache::with_retained_bytes(0));
+    let zoned_filter = and(
+        gt(get_item("ints", root()), lit(2_999_i32)),
+        eq(get_item("strings", root()), lit("row 3001")),
+    )
+    .bind(zoned_layout.dtype())?;
+    let zoned_proj = get_item("ints", root()).bind(zoned_layout.dtype())?;
+    let zoned_actual = collect_scan(
+        zoned_proj.dtype().clone(),
+        ScanBuilder::new(session.clone(), zoned_file)
+            .with_projection(zoned_proj)
+            .with_some_filter(Some(zoned_filter)),
+    )
+    .await?;
+    assert_arrays_eq!(
+        zoned_actual,
+        PrimitiveArray::from_iter([3_001_i32]).into_array(),
+        &mut SESSION.create_execution_ctx()
+    );
+    // 1 zone map segment + chunk 3 of `ints` + chunk 3 of `strings` (chunks 0..3 of `strings`
+    // are neither prefetched nor evaluated).
+    assert_eq!(zoned_store.requests(), 3);
+
+    let store = Arc::new(Store::default());
+    let ints_all = Buffer::from_iter(0_i32..400).into_array();
+    let ints_plan = store.chunked(&ints_all, &[100, 100, 100, 100])?;
+    let str_dtype = DType::Utf8(true.into());
+    let str_chunk = |start: usize| -> VortexResult<PlanRef> {
+        let arr = VarBinArray::from_iter(
+            (start..start + 100).map(|row| (row % 3 != 0).then(|| format!("row {row:03}"))),
+            str_dtype.clone(),
+        )
+        .into_array();
+        store.flat(&arr)
+    };
+    let chunk_0 = str_chunk(0)?;
+    let chunk_1_id = SegmentId::try_from(store.len())?;
+    let chunk_1 = str_chunk(100)?;
+    store.corrupt(chunk_1_id);
+    let strings_plan = ConcatPlan::try_new(
+        str_dtype.clone(),
+        vec![chunk_0, chunk_1, str_chunk(200)?, str_chunk(300)?],
+    )?
+    .into_plan();
+    let row_dtype = DType::Struct(
+        StructFields::from_iter([
+            ("ints", ints_plan.dtype().clone()),
+            ("strings", strings_plan.dtype().clone()),
+        ]),
+        false.into(),
+    );
+    let table = struct_plan(400, row_dtype, vec![ints_plan, strings_plan]);
+    let mut input = store.input(table.clone());
+    input.cache = Some(ScanCache::with_retained_bytes(0));
+
+    // Direct scan of chunk 1 (`100..200`) must reach the corrupt `strings` segment and fail.
+    let strings_proj = get_item("strings", root()).bind(table.dtype())?;
+    assert!(
+        collect_scan(
+            strings_proj.dtype().clone(),
+            ScanBuilder::new(session.clone(), input.clone())
+                .with_row_range(100..200)
+                .with_projection(strings_proj),
+        )
+        .await
+        .is_err()
+    );
+
+    // When the first conjunct eliminates all rows in chunk 1 (`100..200`), the second conjunct
+    // (`strings > 'row 060'`) skips compiling and decoding chunk 1.
+    let filter = and(
+        or(
+            lt(get_item("ints", root()), lit(100_i32)),
+            gt(get_item("ints", root()), lit(249_i32)),
+        ),
+        gt(get_item("strings", root()), lit("row 060")),
+    )
+    .bind(table.dtype())?;
+    let projection = get_item("ints", root()).bind(table.dtype())?;
+    let actual = collect_scan(
+        projection.dtype().clone(),
+        ScanBuilder::new(session, input)
+            .with_row_range(50..350)
+            .with_projection(projection)
+            .with_some_filter(Some(filter)),
+    )
+    .await?;
+    let expected: Vec<i32> = (50_i32..350)
+        .filter(|&row| !(100..=249).contains(&row) && row % 3 != 0 && row > 60)
+        .collect();
+    assert_arrays_eq!(
+        actual,
+        Buffer::from(expected).into_array(),
+        &mut SESSION.create_execution_ctx()
+    );
     Ok(())
 }

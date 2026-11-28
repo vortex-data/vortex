@@ -81,11 +81,9 @@ impl FilterPlans {
             .conjuncts()
             .iter()
             .map(|expr| {
-                let plan = optimize(
-                    plan_row_idx_expression(expr.clone(), root.clone(), session)?,
-                    session,
-                )?;
-                Ok(FilterPlan::new(plan).into_plan())
+                // Wrap before `optimize` so rules can push `Filter` through `Concat` chunks.
+                let plan = plan_row_idx_expression(expr.clone(), root.clone(), session)?;
+                optimize(FilterPlan::new(plan).into_plan(), session)
             })
             .collect::<VortexResult<_>>()?;
         let pruning = expression

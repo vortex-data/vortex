@@ -319,6 +319,11 @@ impl Store {
         self.segments.lock()[*segment as usize].clone()
     }
 
+    pub fn corrupt(&self, segment: SegmentId) {
+        self.segments.lock()[*segment as usize] =
+            BufferHandle::new_host(ByteBufferMut::copy_from(b"bad!").freeze());
+    }
+
     pub fn len(&self) -> usize {
         self.segments.lock().len()
     }

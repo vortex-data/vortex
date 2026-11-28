@@ -9,6 +9,7 @@ use vortex_session::VortexSession;
 use super::rules::*;
 use crate::plan::Concat;
 use crate::plan::Eval;
+use crate::plan::Filter;
 use crate::plan::Pack;
 use crate::plan::PlanRef;
 use crate::plan::Take;
@@ -20,6 +21,8 @@ use crate::plan::builtins::ExpressionConcatRule;
 use crate::plan::builtins::ExpressionPackRule;
 use crate::plan::builtins::ExpressionTakeRule;
 use crate::plan::builtins::ExpressionZonedRule;
+use crate::plan::builtins::FilterConcatRule;
+use crate::plan::builtins::FilterFilterRule;
 use crate::plan::builtins::ZonedDataRule;
 
 static EVAL_IDENTITY_RULE: PlanReduceRuleAdapter<Eval, EvalIdentityRule> =
@@ -36,6 +39,10 @@ static PLAN_RULES: PlanRuleSet = PlanRuleSet::new(&[
 
 static EXPRESSION_CONCAT_RULE: PlanParentReduceRuleAdapter<Concat, ExpressionConcatRule> =
     PlanParentReduceRuleAdapter::new(ExpressionConcatRule);
+static FILTER_CONCAT_RULE: PlanParentReduceRuleAdapter<Concat, FilterConcatRule> =
+    PlanParentReduceRuleAdapter::new(FilterConcatRule);
+static FILTER_FILTER_RULE: PlanParentReduceRuleAdapter<Filter, FilterFilterRule> =
+    PlanParentReduceRuleAdapter::new(FilterFilterRule);
 static EXPRESSION_TAKE_RULE: PlanParentReduceRuleAdapter<Take, ExpressionTakeRule> =
     PlanParentReduceRuleAdapter::new(ExpressionTakeRule);
 static EXPRESSION_PACK_RULE: PlanParentReduceRuleAdapter<Pack, ExpressionPackRule> =
@@ -45,6 +52,8 @@ static EXPRESSION_ZONED_RULE: PlanParentReduceRuleAdapter<Zoned, ExpressionZoned
 static PARENT_RULES: PlanParentRuleSet = PlanParentRuleSet::new(&[
     &PlanParentReduceRuleAdapter::new(EvalEvalRule),
     &EXPRESSION_CONCAT_RULE,
+    &FILTER_CONCAT_RULE,
+    &FILTER_FILTER_RULE,
     &EXPRESSION_TAKE_RULE,
     &EXPRESSION_PACK_RULE,
     &EXPRESSION_ZONED_RULE,
