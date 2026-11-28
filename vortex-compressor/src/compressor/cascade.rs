@@ -489,25 +489,41 @@ impl CascadingCompressor {
             return Ok(Selection::unchanged(data));
         }
 
-        let Some((winner, winner_estimate)) =
-            self.choose_best_scheme(&eligible_schemes, &data, compress_ctx.clone(), exec_ctx)?
+        let Some(selected) = self.choose_best_scheme_with_output(
+            &eligible_schemes,
+            &data,
+            compress_ctx.clone(),
+            exec_ctx,
+        )?
         else {
             return Ok(Selection::unchanged(data));
         };
+        let winner = selected.scheme;
+        let winner_estimate = selected.estimate;
 
         // Run the winning scheme's `encode` and compress the children it registers, unless an
         // estimate already produced its complete output. On failure, emit an ERROR event carrying
         // the scheme name and cascade history before propagating.
-        let error_ctx = trace::enabled_error_context(&compress_ctx);
-        let _winner_span = trace::winner_compress_span(winner.id(), before_nbytes).entered();
-        let compressed = self
-            .compress_with_scheme(winner, &data, &compress_ctx, exec_ctx)
-            .inspect_err(|err| {
-                // NB: this is the only way we can tell which scheme panicked / bailed on their
-                // data, especially for third-party schemes where the error site may not carry any
-                // compressor context.
-                trace::scheme_compress_failed(winner.id(), before_nbytes, error_ctx.as_ref(), err);
-            })?;
+        let compressed = match selected.output {
+            Some(compressed) => compressed,
+            None => {
+                let error_ctx = trace::enabled_error_context(&compress_ctx);
+                let _winner_span =
+                    trace::winner_compress_span(winner.id(), before_nbytes).entered();
+                self.compress_with_scheme(winner, &data, &compress_ctx, exec_ctx)
+                    .inspect_err(|err| {
+                        // NB: this is the only way we can tell which scheme panicked / bailed on
+                        // their data, especially for third-party schemes where the error site may
+                        // not carry any compressor context.
+                        trace::scheme_compress_failed(
+                            winner.id(),
+                            before_nbytes,
+                            error_ctx.as_ref(),
+                            err,
+                        );
+                    })?
+            }
+        };
 
         // The winner was picked on estimates. A trial output is measured, so it wins when smaller.
         let compressed = match data.get::<TrialOutput>() {

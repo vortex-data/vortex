@@ -1689,6 +1689,81 @@ mod fsl_sparse_vs_dense {
         assert_arrays_eq!(&compressed, &fsl, &mut exec_ctx);
         Ok(())
     }
+
+    static NESTED_LEAF_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug)]
+    struct CountingConstantU64Scheme;
+
+    impl Scheme for CountingConstantU64Scheme {
+        fn scheme_name(&self) -> &'static str {
+            "test.counting_constant_u64"
+        }
+
+        fn matches(&self, canonical: &Canonical) -> bool {
+            ConstantU64Scheme.matches(canonical)
+        }
+
+        fn produced_encodings(&self) -> Vec<ArrayId> {
+            ConstantU64Scheme.produced_encodings()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            data: &ArrayAndStats,
+            compress_ctx: CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> CompressionEstimate {
+            NESTED_LEAF_CALLS.fetch_add(1, Ordering::Relaxed);
+            ConstantU64Scheme.expected_compression_ratio(data, compress_ctx, exec_ctx)
+        }
+
+        fn compress(
+            &self,
+            compressor: &CascadingCompressor,
+            data: &ArrayAndStats,
+            compress_ctx: CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<ArrayRef> {
+            ConstantU64Scheme.compress(compressor, data, compress_ctx, exec_ctx)
+        }
+    }
+
+    #[test]
+    fn test_nested_fsl_reuses_sample_trial_output() -> VortexResult<()> {
+        let mut exec_ctx = SESSION.create_execution_ctx();
+        NESTED_LEAF_CALLS.store(0, Ordering::Relaxed);
+        let comp = CascadingCompressor::new(vec![&HalfSizeFslScheme, &CountingConstantU64Scheme]);
+
+        // Six nested levels of width-1 nullable fixed-size lists where dense wins at every level.
+        // Without reusing the winning trial output in sample mode, leaf work doubles at each level
+        // (>= 2^6 = 64 calls); with reuse it stays linear in depth (<= depth + 1 = 7 calls).
+        let depth = 6usize;
+        let rows = 4_096usize;
+        let mut current = PrimitiveArray::from_iter(iter::repeat_n(7u64, rows)).into_array();
+        for level in 0..depth {
+            let validity = Validity::Array(
+                BoolArray::from_iter((0..rows).map(|i| (i + level) % 2 == 0)).into_array(),
+            );
+            current = FixedSizeListArray::new(current, 1, validity, rows).into_array();
+        }
+
+        let result = comp.compress(&current, &mut exec_ctx)?;
+        assert!(
+            result.is::<FixedSizeList>(),
+            "dense FixedSizeList should win at outer level, got {}",
+            result.encoding_id()
+        );
+        assert_arrays_eq!(&result, &current, &mut exec_ctx);
+
+        let leaf_calls = NESTED_LEAF_CALLS.load(Ordering::Relaxed);
+        assert!(
+            leaf_calls <= depth + 1,
+            "expected linear leaf evaluations (<= {}) across {depth} nested FSL levels, saw {leaf_calls}",
+            depth + 1
+        );
+        Ok(())
+    }
 }
 
 mod ext_scheme_vs_storage {

@@ -334,14 +334,28 @@ pub(crate) fn estimate_compression_ratio_with_sampling(
     compress_ctx: CompressorContext,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<EstimateScore> {
+    Ok(estimate_with_sampling(compressor, scheme, data, compress_ctx, exec_ctx)?.0)
+}
+
+/// Like [`estimate_compression_ratio_with_sampling`], and when `compress_ctx` is already in sample
+/// mode also returns the compressed sample array so the caller can reuse it if this scheme wins
+/// instead of compressing the same sample a second time.
+pub(super) fn estimate_with_sampling(
+    compressor: &CascadingCompressor,
+    scheme: &dyn Scheme,
+    data: &ArrayAndStats,
+    compress_ctx: CompressorContext,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<(EstimateScore, Option<ArrayRef>)> {
     let sample = compression_sample(data, scheme.stats_options(), &compress_ctx, exec_ctx)?;
 
     // A sample of only nulls compresses to almost nothing whatever the scheme, so its ratio says
     // nothing about how the scheme handles the array's values.
     if sample.all_invalid {
-        return Ok(EstimateScore::ZeroBytes);
+        return Ok((EstimateScore::ZeroBytes, None));
     }
 
+    let is_sample = compress_ctx.is_sample();
     let error_ctx = trace::enabled_error_context(&compress_ctx);
     let sample_ctx = compress_ctx.with_sampling();
 
@@ -366,7 +380,10 @@ pub(crate) fn estimate_compression_ratio_with_sampling(
         trace::zero_byte_sample_result(scheme.id(), sample.before);
     }
 
-    Ok(score)
+    // Inside sample compression `sample.data` is the whole input `data` and `sample_ctx` equals
+    // `compress_ctx`, so `compressed` is already the exact output for `data`.
+    let reusable = is_sample.then_some(compressed);
+    Ok((score, reusable))
 }
 
 #[cfg(test)]
