@@ -99,10 +99,12 @@ class StubWorker implements WorkerLike {
 }
 
 const originalWorker = globalThis.Worker;
+const originalFetch = globalThis.fetch;
 let mountedRoot: Root | null = null;
 let mountedContainer: HTMLDivElement | null = null;
 
 afterEach(async () => {
+  globalThis.fetch = originalFetch;
   if (mountedRoot) {
     const root = mountedRoot;
     mountedRoot = null;
@@ -310,5 +312,60 @@ describe('App worker recovery', () => {
     expect(workers[1]!.terminated).toBe(false);
     expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(container.textContent).toContain('fresh.vortex');
+  });
+
+  test('aborts in-flight URL fetch on unmount without creating a new worker when it settles', async () => {
+    const workers: StubWorker[] = [];
+    const FakeWorkerCtor = class {
+      constructor() {
+        const stub = new StubWorker(() => {});
+        workers.push(stub);
+        // biome-ignore lint/correctness/noConstructorReturn: stub constructor delegates to StubWorker instance.
+        return stub;
+      }
+    };
+    globalThis.Worker = FakeWorkerCtor as unknown as typeof Worker;
+
+    let resolveBlob!: (blob: Blob) => void;
+    const blobPromise = new Promise<Blob>((resolve) => {
+      resolveBlob = resolve;
+    });
+    let fetchSignal: AbortSignal | undefined;
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) => {
+      fetchSignal = init?.signal ?? undefined;
+      return Promise.resolve({
+        ok: true,
+        blob: () => blobPromise,
+      } as Response);
+    }) as typeof fetch;
+
+    const container = await mountApp();
+    expect(workers).toHaveLength(1);
+
+    const urlInput = container.querySelector<HTMLInputElement>('input[type="url"]')!;
+    const form = container.querySelector<HTMLFormElement>('form')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      setter?.call(urlInput, 'https://example.test/late.vortex');
+      urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+
+    const root = mountedRoot!;
+    mountedRoot = null;
+    await act(async () => {
+      root.unmount();
+    });
+
+    expect(fetchSignal?.aborted).toBe(true);
+    expect(workers[0]!.terminated).toBe(true);
+
+    await act(async () => {
+      resolveBlob(new Blob(['late']));
+    });
+
+    expect(workers).toHaveLength(1);
   });
 });
