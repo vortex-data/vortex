@@ -172,7 +172,8 @@ impl CascadingCompressor {
     ) -> VortexResult<ArrayRef> {
         let list_array = list_array.reset_offsets(true, exec_ctx)?;
 
-        let compressed_elems = self.compress(list_array.elements(), exec_ctx)?;
+        let compressed_elems =
+            self.compress_with_ctx(list_array.elements(), compress_ctx.fresh_root(), exec_ctx)?;
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
@@ -211,7 +212,8 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let compressed_elems = self.compress(list_view.elements(), exec_ctx)?;
+        let compressed_elems =
+            self.compress_with_ctx(list_view.elements(), compress_ctx.fresh_root(), exec_ctx)?;
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
@@ -273,7 +275,7 @@ impl CascadingCompressor {
         Ok(MapArray::try_new(data_parts.map_dtype, entries)?.into_array())
     }
 
-    /// Compress very child slot of the array, then re-build it from them.
+    /// Compress every child slot of the array, then re-build it from them.
     pub(super) fn compress_physical_slots(
         &self,
         array: &ArrayRef,
