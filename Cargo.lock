@@ -11572,6 +11572,7 @@ dependencies = [
  "insta",
  "itertools 0.14.0",
  "object_store 0.14.2",
+ "parking_lot 0.12.5",
  "rstest",
  "tempfile",
  "tokio",
@@ -11894,12 +11895,15 @@ name = "vortex-fuzz"
 version = "0.1.0"
 dependencies = [
  "arbitrary",
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
  "flatbuffers",
  "hegeltest",
  "itertools 0.14.0",
  "libfuzzer-sys",
  "num-traits",
  "parquet-variant",
+ "parquet-variant-compute",
  "prost 0.14.4",
  "rand 0.10.3",
  "rstest",
@@ -12147,6 +12151,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
  "arrow-buffer 60.2.0",
+ "arrow-cast 60.1.0",
  "arrow-schema 60.2.0",
  "chrono",
  "codspeed-divan-compat",
