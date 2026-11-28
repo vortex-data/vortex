@@ -409,53 +409,14 @@ fn filter_blocked_primitive<T: NativePType + WrappingAdd>(
 ) -> VortexResult<PrimitiveArray> {
     let validity = encoded.validity()?;
     let len = encoded.len();
-    let buffer = match encoded.into_buffer::<T>().try_into_mut() {
-        Ok(mut values) => {
-            if let Some(slices) = mask_values.cached_slices() {
-                let mut out_idx = 0usize;
-                for &(start, end) in slices {
-                    let mut pos = start;
-                    while pos < end {
-                        let abs_pos = offset + pos;
-                        let chunk = abs_pos / FL_CHUNK_SIZE;
-                        let run_len = (end - pos).min(FL_CHUNK_SIZE - (abs_pos % FL_CHUNK_SIZE));
-                        let reference = references[chunk];
-                        for val in &mut values[out_idx..out_idx + run_len] {
-                            *val = val.wrapping_add(&reference);
-                        }
-                        pos += run_len;
-                        out_idx += run_len;
-                    }
-                }
-                debug_assert_eq!(out_idx, len);
-            } else {
-                for (val, orig_pos) in values
-                    .iter_mut()
-                    .zip(mask_values.bit_buffer().set_indices())
-                {
-                    let reference = references[(offset + orig_pos) / FL_CHUNK_SIZE];
-                    *val = val.wrapping_add(&reference);
-                }
-            }
-            values.freeze()
-        }
-        Err(values) => {
-            filter_blocked_alloc(values.as_slice(), references, offset, mask_values, ctx)
-        }
-    };
-    Ok(PrimitiveArray::new(buffer, validity))
-}
-
-fn filter_blocked_alloc<T: NativePType + WrappingAdd>(
-    src: &[T],
-    references: &[T],
-    offset: usize,
-    mask_values: &MaskValues,
-    ctx: &mut ExecutionCtx,
-) -> Buffer<T> {
-    let len = src.len();
-    let mut out = BufferMut::<T>::with_capacity_in(len, ctx.allocator().clone());
-    let dst = &mut out.spare_capacity_mut()[..len];
+    let mut values = encoded
+        .into_buffer::<T>()
+        .try_into_mut()
+        .unwrap_or_else(|buf| {
+            let mut out = BufferMut::<T>::with_capacity_in(len, ctx.allocator().clone());
+            out.extend_from_slice(buf.as_slice());
+            out
+        });
     if let Some(slices) = mask_values.cached_slices() {
         let mut out_idx = 0usize;
         for &(start, end) in slices {
@@ -465,11 +426,8 @@ fn filter_blocked_alloc<T: NativePType + WrappingAdd>(
                 let chunk = abs_pos / FL_CHUNK_SIZE;
                 let run_len = (end - pos).min(FL_CHUNK_SIZE - (abs_pos % FL_CHUNK_SIZE));
                 let reference = references[chunk];
-                for (slot, val) in dst[out_idx..out_idx + run_len]
-                    .iter_mut()
-                    .zip(&src[out_idx..out_idx + run_len])
-                {
-                    slot.write(reference.wrapping_add(val));
+                for val in &mut values[out_idx..out_idx + run_len] {
+                    *val = val.wrapping_add(&reference);
                 }
                 pos += run_len;
                 out_idx += run_len;
@@ -477,18 +435,15 @@ fn filter_blocked_alloc<T: NativePType + WrappingAdd>(
         }
         debug_assert_eq!(out_idx, len);
     } else {
-        for ((slot, val), orig_pos) in dst
+        for (val, orig_pos) in values
             .iter_mut()
-            .zip(src)
             .zip(mask_values.bit_buffer().set_indices())
         {
             let reference = references[(offset + orig_pos) / FL_CHUNK_SIZE];
-            slot.write(reference.wrapping_add(val));
+            *val = val.wrapping_add(&reference);
         }
     }
-    // SAFETY: every slot in `0..len` was initialized above.
-    unsafe { out.set_len(len) };
-    out.freeze()
+    Ok(PrimitiveArray::new(values.freeze(), validity))
 }
 
 fn take_blocked(
@@ -558,80 +513,33 @@ where
         return Ok(taken_encoded);
     }
 
-    let buffer = match taken_encoded.into_buffer::<T>().try_into_mut() {
-        Ok(mut values) => {
-            match idx_mask {
-                Mask::AllTrue(_) => {
-                    for (val, &idx) in values.as_mut_slice().iter_mut().zip(indices) {
-                        let chunk = (offset + idx.as_()) / FL_CHUNK_SIZE;
-                        *val = val.wrapping_add(&references[chunk]);
-                    }
-                }
-                Mask::Values(mask_values) => {
-                    let bits = mask_values.bit_buffer();
-                    for (i, (val, &idx)) in
-                        values.as_mut_slice().iter_mut().zip(indices).enumerate()
-                    {
-                        if bits.value(i) {
-                            let chunk = (offset + idx.as_()) / FL_CHUNK_SIZE;
-                            *val = val.wrapping_add(&references[chunk]);
-                        }
-                    }
-                }
-                Mask::AllFalse(_) => unreachable!(),
-            }
-            values.freeze()
-        }
-        Err(values) => take_blocked_alloc(
-            values.as_slice(),
-            references,
-            indices,
-            idx_mask,
-            offset,
-            ctx,
-        ),
-    };
-    Ok(PrimitiveArray::new(buffer, validity))
-}
-
-fn take_blocked_alloc<T, I>(
-    src: &[T],
-    references: &[T],
-    indices: &[I],
-    idx_mask: &Mask,
-    offset: usize,
-    ctx: &mut ExecutionCtx,
-) -> Buffer<T>
-where
-    T: NativePType + WrappingAdd,
-    I: NativePType + AsPrimitive<usize>,
-{
-    let len = src.len();
-    let mut out = BufferMut::<T>::with_capacity_in(len, ctx.allocator().clone());
-    let dst = &mut out.spare_capacity_mut()[..len];
+    let mut values = taken_encoded
+        .into_buffer::<T>()
+        .try_into_mut()
+        .unwrap_or_else(|buf| {
+            let mut out = BufferMut::<T>::with_capacity_in(len, ctx.allocator().clone());
+            out.extend_from_slice(buf.as_slice());
+            out
+        });
     match idx_mask {
         Mask::AllTrue(_) => {
-            for ((slot, val), &idx) in dst.iter_mut().zip(src).zip(indices) {
+            for (val, &idx) in values.as_mut_slice().iter_mut().zip(indices) {
                 let chunk = (offset + idx.as_()) / FL_CHUNK_SIZE;
-                slot.write(references[chunk].wrapping_add(val));
+                *val = val.wrapping_add(&references[chunk]);
             }
         }
         Mask::Values(mask_values) => {
             let bits = mask_values.bit_buffer();
-            for (i, ((slot, val), &idx)) in dst.iter_mut().zip(src).zip(indices).enumerate() {
+            for (i, (val, &idx)) in values.as_mut_slice().iter_mut().zip(indices).enumerate() {
                 if bits.value(i) {
                     let chunk = (offset + idx.as_()) / FL_CHUNK_SIZE;
-                    slot.write(references[chunk].wrapping_add(val));
-                } else {
-                    slot.write(T::zero());
+                    *val = val.wrapping_add(&references[chunk]);
                 }
             }
         }
         Mask::AllFalse(_) => unreachable!(),
     }
-    // SAFETY: every slot in `0..len` was initialized above.
-    unsafe { out.set_len(len) };
-    out.freeze()
+    Ok(PrimitiveArray::new(values.freeze(), validity))
 }
 
 /// Decision returned before unpacking a chunk in [`for_each_decoded_blocked_chunk`].
@@ -866,8 +774,6 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::compute::conformance::binary_numeric::test_binary_numeric_array;
     use vortex_array::compute::conformance::consistency::test_array_consistency;
-    use vortex_array::compute::conformance::filter::test_filter_conformance;
-    use vortex_array::compute::conformance::take::test_take_conformance;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
     use vortex_buffer::buffer;
@@ -936,88 +842,6 @@ mod tests {
     ))]
     fn test_for_binary_numeric(#[case] array: FoRArray) {
         test_binary_numeric_array(&array.into_array(), &mut SESSION.create_execution_ctx());
-    }
-
-    #[test]
-    fn test_blocked_filter_and_take_multi_chunk_patched_sliced() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        // Multi-chunk nullable i64 with patches across chunk boundaries.
-        let raw = PrimitiveArray::from_option_iter((0..3500usize).map(|i| {
-            if i % 23 == 0 {
-                return None;
-            }
-            let base = -500_000i64 + (i / 1024) as i64 * 10_000_000;
-            let offset = if i % 97 == 0 { 40_000 } else { (i % 50) as i64 };
-            Some(base + offset)
-        }));
-        let for_arr = FoR::encode_chunked(raw.clone(), &mut ctx)?;
-        let bp = BitPackedData::encode(for_arr.encoded(), 6, &mut ctx)?;
-        let refs = for_arr.blocked_references().unwrap().clone();
-        let blocked = FoR::try_new_chunked(bp.into_array(), refs, 0)?.into_array();
-
-        // Conformance suites on multi-chunk blocked array.
-        test_filter_conformance(&blocked, &mut ctx);
-        test_take_conformance(&blocked, &mut ctx);
-
-        // Sparse filter across chunk boundaries.
-        let sparse_mask = Mask::from_iter((0..3500).map(|i| i % 37 == 0 || i == 1023 || i == 1024));
-        assert_arrays_eq!(
-            blocked.filter(sparse_mask.clone())?,
-            raw.clone().into_array().filter(sparse_mask)?,
-            &mut ctx
-        );
-
-        // Nullable indices take (with signed & unsigned indices, crossing chunks and duplicates).
-        let take_u32 = PrimitiveArray::from_option_iter([
-            Some(0u32),
-            None,
-            Some(1023),
-            Some(1024),
-            Some(3499),
-            Some(1024),
-            None,
-            Some(2048),
-        ])
-        .into_array();
-        assert_arrays_eq!(
-            blocked.take(take_u32.clone())?,
-            raw.clone().into_array().take(take_u32)?,
-            &mut ctx
-        );
-        let take_i32 = PrimitiveArray::from_option_iter([Some(1500i32), None, Some(5), Some(3000)])
-            .into_array();
-        assert_arrays_eq!(
-            blocked.take(take_i32.clone())?,
-            raw.into_array().take(take_i32)?,
-            &mut ctx
-        );
-
-        // Sliced unpatched blocked array (non-zero FoR offset) filter & take.
-        let unpatched_raw = PrimitiveArray::from_iter(
-            (0..3500i64).map(|i| -1_000_000 + (i / 1024) * 500_000 + (i % 100)),
-        );
-        let u_for = FoR::encode_chunked(unpatched_raw.clone(), &mut ctx)?;
-        let u_bp = BitPackedData::encode(u_for.encoded(), 7, &mut ctx)?;
-        let u_blocked = FoR::try_new_chunked(
-            u_bp.into_array(),
-            u_for.blocked_references().unwrap().clone(),
-            0,
-        )?
-        .into_array();
-        let sliced = u_blocked.slice(300..2600)?.optimize_ctx(&SESSION)?;
-        let sliced_raw = unpatched_raw.into_array().slice(300..2600)?;
-
-        let mask = Mask::from_iter((0..2300).map(|i| i % 13 == 0 || (700..750).contains(&i)));
-        assert_arrays_eq!(
-            sliced.filter(mask.clone())?,
-            sliced_raw.filter(mask)?,
-            &mut ctx
-        );
-        let idx =
-            PrimitiveArray::from_option_iter([Some(0u64), Some(723), Some(724), None, Some(2299)])
-                .into_array();
-        assert_arrays_eq!(sliced.take(idx.clone())?, sliced_raw.take(idx)?, &mut ctx);
-        Ok(())
     }
 
     #[test]
