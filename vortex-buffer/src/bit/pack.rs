@@ -305,22 +305,17 @@ fn pack_bool_word_inline(bools: &[bool; 64]) -> u64 {
 pub unsafe fn pack_bool_word_sse2(bools: &[bool; 64]) -> u64 {
     use std::arch::x86_64::__m128i;
     use std::arch::x86_64::_mm_cmpgt_epi8;
-    use std::arch::x86_64::_mm_loadu_si128;
     use std::arch::x86_64::_mm_movemask_epi8;
     use std::arch::x86_64::_mm_setzero_si128;
 
-    let ptr = bools.as_ptr().cast::<u8>();
-    let zero = _mm_setzero_si128();
-
-    let mut packed = 0u64;
-    for lane in 0..4 {
-        // SAFETY: `lane * 16 + 16 <= 64`, so the 16-byte load is in bounds.
-        let chunk = unsafe { _mm_loadu_si128(ptr.add(lane * 16).cast::<__m128i>()) };
-        // Boolean bytes are 0 or 1, so a signed comparison against zero selects true lanes.
-        let mask = _mm_movemask_epi8(_mm_cmpgt_epi8(chunk, zero)) as u16;
-        packed |= u64::from(mask) << (16 * lane);
-    }
-    packed
+    // SAFETY: the four vectors cover exactly the 64 initialized bytes and accept any bit pattern.
+    let [first, second, third, fourth] =
+        unsafe { bools.as_ptr().cast::<[__m128i; 4]>().read_unaligned() };
+    // Boolean bytes are 0 or 1, so a signed comparison against zero selects true lanes.
+    let mask = |chunk| _mm_movemask_epi8(_mm_cmpgt_epi8(chunk, _mm_setzero_si128())) as u32;
+    let lo = mask(first) | (mask(second) << 16);
+    let hi = mask(third) | (mask(fourth) << 16);
+    u64::from(lo) | (u64::from(hi) << 32)
 }
 
 /// AVX2 byte→bit pack kernel: two 32-byte comparisons and `vpmovmskb` rounds.
