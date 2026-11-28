@@ -370,9 +370,9 @@ fn validate_zone_chunks(
     SequentialStreamAdapter::new(
         dtype,
         stream.map(move |item| {
-            let (sequence_id, chunk) = item?;
+            let (sequence_id, chunk, defined) = item?;
             validator.validate_chunk(chunk.len())?;
-            Ok((sequence_id, chunk))
+            Ok((sequence_id, chunk, defined))
         }),
     )
     .sendable()
