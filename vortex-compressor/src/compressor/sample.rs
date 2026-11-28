@@ -302,21 +302,36 @@ fn sample_rows(array: &ArrayRef) -> ArrayRef {
     sample(array, SAMPLE_SIZE, sample_count)
 }
 
-/// Returns the compressed size of a sample once the `fixed` bytes of its `total` are charged at
-/// the share that the sample's `sample_len` rows make up of the full array's `full_len` rows.
+/// Returns the compressed size of a sample once the `fixed` bytes of its `total` are scaled by
+/// the ratio of `full_chunks / sample_chunks` and charged at the share that `sample_len` rows make
+/// up of `full_len` rows.
 ///
 /// A sample pays in full for bytes that do not grow with the input, such as a symbol table, which
-/// makes a scheme look worse than it is at full size. The amortized share rounds up, so a
-/// non-empty output never becomes a zero-byte one.
-fn amortize_fixed_nbytes(total: u64, fixed: u64, sample_len: usize, full_len: usize) -> u64 {
+/// makes a scheme look worse than it is at full size. Schemes whose fixed metadata repeats once
+/// per physical chunk report `sample_chunks` and `full_chunks` from [`Scheme::fixed_nbytes_chunks`]
+/// so the amortized overhead reflects the full column's actual chunk count. The amortized share
+/// rounds up, so a non-empty output never becomes a zero-byte one.
+pub(super) fn amortize_fixed_nbytes(
+    total: u64,
+    fixed: u64,
+    sample_chunks: usize,
+    full_chunks: usize,
+    sample_len: usize,
+    full_len: usize,
+) -> u64 {
     if sample_len >= full_len {
         return total;
     }
 
     let fixed = fixed.min(total);
-    let amortized = (u128::from(fixed) * sample_len as u128).div_ceil(full_len as u128);
-    // The share is at most `fixed` because `sample_len < full_len`.
-    (total - fixed) + u64::try_from(amortized).unwrap_or(fixed)
+    let sample_chunks = sample_chunks.max(1) as u128;
+    let full_chunks = full_chunks.max(1) as u128;
+    let numerator = u128::from(fixed)
+        .saturating_mul(full_chunks)
+        .saturating_mul(sample_len as u128);
+    let denominator = sample_chunks.saturating_mul(full_len as u128);
+    let amortized = numerator.div_ceil(denominator);
+    (total - fixed).saturating_add(u64::try_from(amortized).unwrap_or(u64::MAX))
 }
 
 /// Estimates a scheme's compression ratio by compressing the array's compression sample.
@@ -354,12 +369,21 @@ pub(crate) fn estimate_compression_ratio_with_sampling(
             }
         };
 
-    let after = amortize_fixed_nbytes(
-        compressed.nbytes(),
-        scheme.fixed_nbytes(&compressed),
-        sample.data.array().len(),
-        data.array().len(),
-    );
+    let fixed = scheme.fixed_nbytes(&compressed);
+    let after = if fixed == 0 || sample.data.array().len() >= data.array().len() {
+        compressed.nbytes()
+    } else {
+        let sample_chunks = scheme.fixed_nbytes_chunks(&sample.data, exec_ctx)?;
+        let full_chunks = scheme.fixed_nbytes_chunks(data, exec_ctx)?;
+        amortize_fixed_nbytes(
+            compressed.nbytes(),
+            fixed,
+            sample_chunks,
+            full_chunks,
+            sample.data.array().len(),
+            data.array().len(),
+        )
+    };
     let score = EstimateScore::from_sample_sizes(sample.before, after);
 
     if matches!(score, EstimateScore::ZeroBytes) {
