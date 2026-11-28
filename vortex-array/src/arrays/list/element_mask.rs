@@ -45,20 +45,15 @@ pub fn element_mask_from_offsets<O: IntegerPType>(
                 for &(start, stop) in runs {
                     fill(offsets[start], offsets[stop]);
                 }
-            } else if values.true_count() / (lists.false_count() + 1) >= 8 {
-                // Even if every unset bit separates two runs, the average run has at least eight rows.
-                for (start, stop) in values.bit_buffer().set_slices() {
-                    fill(offsets[start], offsets[stop]);
-                }
-            } else if let Some(indices) = values.cached_indices() {
+            } else if let Some(indices) = values.cached_indices()
+                && values.density() <= 0.5
+            {
                 for &row in indices {
                     fill(offsets[row], offsets[row + 1]);
                 }
             } else {
-                for (bounds, selected) in offsets.windows(2).zip(values.bit_buffer().iter()) {
-                    if selected {
-                        fill(bounds[0], bounds[1]);
-                    }
+                for (start, stop) in values.bit_buffer().set_slices() {
+                    fill(offsets[start], offsets[stop]);
                 }
             }
         }
