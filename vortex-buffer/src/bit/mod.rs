@@ -36,9 +36,8 @@ pub use view::*;
 
 /// Packs up to 64 boolean values into a little-endian `u64` word.
 ///
-/// This is [`collect_bool_words`] for a single word: a full 64-bit word is materialized as a
-/// `[bool; 64]` and packed with the detected byte→bit kernel; shorter
-/// lengths fall back to the bit-at-a-time [`collect_bool_word_scalar`] loop.
+/// This is [`collect_bool_words`] for a single word. A full word uses the same inline pack
+/// operation. Shorter lengths use the bit-at-a-time [`collect_bool_word_scalar`] loop.
 #[inline]
 pub fn collect_bool_word<F>(len: usize, f: F) -> u64
 where
@@ -58,7 +57,7 @@ where
 ///
 /// Writes via `=` (not `|=`), so the destination need not be zero-initialised.
 ///
-/// The fill loop can inline into the caller. On x86-64, full words use AVX2 or SSE2 when available.
+/// On x86-64 the fill and pack can inline into the caller without a per-word feature check.
 /// See [`BitBuffer::collect_bool`] for the performance note on avoiding bounds checks in `f`.
 ///
 /// Prefer this entry point for every predicate; only switch to

@@ -13,13 +13,16 @@
 //! - aarch64 NEON (baseline): per-lane `ushl` by the bit position, then an `addp` reduction tree.
 //! - elsewhere (and under Miri): a branch-free SWAR multiply.
 //!
-//! Both entry points select a pack kernel once per slice. On x86-64 the default keeps the
-//! predicate in the caller and packs with AVX2 or SSE2. [`collect_bool_words_multiversioned`]
-//! can use AVX-512BW for the entire fill-and-pack loop.
+//! On x86-64 the default packs with an inline vector comparison so LLVM can fuse it with
+//! the predicate. [`collect_bool_words_multiversioned`] checks CPU features once per slice
+//! and runs the entire fill-and-pack loop with the selected instruction set.
 //!
 //! The bit-at-a-time loop lives on as [`collect_bool_word_scalar`], the reference implementation
 //! for tests and benchmarks. The word loop packs its tail chunk with [`collect_bool_word_tail`],
 //! its own copy of that loop.
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use wide::i8x64;
 
 /// Packs up to 64 boolean values into a little-endian `u64` word one bit at a time.
 ///
@@ -40,7 +43,7 @@ where
     packed
 }
 
-/// Keeps the predicate in the caller, including when a pack kernel needs additional CPU features.
+/// Keeps the predicate and pack operation together in the caller.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn collect_bool_words_inline<F>(words: &mut [u64], len: usize, f: F)
@@ -80,6 +83,11 @@ fn collect_bool_words_dispatch<const SPECIALIZE_LOOP: bool, F: FnMut(usize) -> b
     len: usize,
     f: F,
 ) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if !SPECIALIZE_LOOP {
+        return collect_bool_words_with(words, len, f, pack_bool_word_inline);
+    }
+
     // Keep a single copy of the scalar tail in the NEON loop. Duplicating it before dispatch
     // also duplicates the predicate and slows dense Boolean row evaluation.
     #[cfg(all(target_arch = "aarch64", not(miri)))]
@@ -102,23 +110,13 @@ fn collect_bool_words_dispatch<const SPECIALIZE_LOOP: bool, F: FnMut(usize) -> b
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        // Calling an AVX-512 packer per word prevents LLVM from fusing the predicate and pack
-        // in an AVX2 build. Use AVX-512 when the whole loop can share its target features.
-        if SPECIALIZE_LOOP
-            && is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512bw")
-        {
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
             // SAFETY: both required AVX-512 features were detected above.
             return unsafe { collect_bool_words_avx512(words, len, f) };
         }
         if is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 was detected above.
-            unsafe {
-                if SPECIALIZE_LOOP {
-                    return collect_bool_words_avx2(words, len, f);
-                }
-                return collect_bool_words_with(words, len, f, |b| pack_bool_word_avx2(b));
-            }
+            return unsafe { collect_bool_words_avx2(words, len, f) };
         }
         if is_x86_feature_detected!("sse2") {
             // SAFETY: SSE2 was detected above.
@@ -277,6 +275,17 @@ pub fn pack_bool_word_swar(bools: &[bool; 64]) -> u64 {
         packed |= (word.wrapping_mul(MAGIC) >> 56) << (8 * chunk_idx);
     }
     packed
+}
+
+/// Packs a 64-lane comparison using the instructions available to the inline caller.
+/// An out-of-line pack would force it to materialize the predicate results for every word.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn pack_bool_word_inline(bools: &[bool; 64]) -> u64 {
+    // A bool occupies one byte (0 or 1), and lane zero supplies the least significant bit.
+    let bytes: i8x64 = wide::bytemuck::pod_read_unaligned(wide::bytemuck::cast_slice(bools));
+    bytes.simd_gt(i8x64::ZERO).to_bitmask()
 }
 
 /// SSE2 byte→bit pack kernel: four 16-byte `pcmpeqb`-against-zero + `pmovmskb` rounds.

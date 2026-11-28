@@ -217,11 +217,9 @@ impl BitBuffer {
     ///
     /// # Code generation
     ///
-    /// `collect_bool_words` calls `collect_bool_words_inline`, which selects a `pack_bool_word_*`
-    /// kernel for the current CPU and passes it to `collect_bool_words_with`. That shared word loop
-    /// materializes each full 64-value chunk as a byte-per-value `[bool; 64]`, then passes it to the
-    /// selected kernel. For simple predicates, LLVM can vectorize the loop and remove the stack
-    /// array. Only one chunk of booleans is materialized at a time.
+    /// The word loop fills a `[bool; 64]` with predicate results and packs it into one word.
+    /// On x86-64 the pack is an inline vector comparison. For simple predicates, LLVM can
+    /// vectorize the fill and eliminate the temporary array.
     ///
     /// # Performance
     ///
