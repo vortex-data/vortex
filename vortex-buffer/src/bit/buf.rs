@@ -251,8 +251,8 @@ impl BitBuffer {
     /// the CPU selects an AVX-512BW, AVX2, SSE2, or portable loop. Each wider version is a
     /// `#[target_feature]` function, so Rust cannot inline it into a caller compiled without those
     /// features.
-    /// On AVX-512, LLVM can expand comparison masks into bytes and recreate the mask with
-    /// `vptestmb`. [LLVM issue #219235](https://github.com/llvm/llvm-project/issues/219235)
+    /// On AVX-512, LLVM can expand comparison masks into bytes and compare the bytes again
+    /// to recreate the mask. [LLVM issue #219235](https://github.com/llvm/llvm-project/issues/219235)
     /// tracks eliminating that round trip.
     ///
     /// Use this method only for a small, bounds-check-free predicate whose wider loop has been

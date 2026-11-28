@@ -34,9 +34,6 @@ simdutf8 = { workspace = true }
 tracing = { workspace = true, optional = true }
 vortex-error = { workspace = true }
 
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-wide = { workspace = true }
-
 [lints]
 workspace = true
 

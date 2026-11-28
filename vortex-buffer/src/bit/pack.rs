@@ -7,22 +7,19 @@
 //! auto-vectorizer turns into vector stores for simple predicates) and then packs the 64 bytes
 //! into a single `u64` with a byte→bit kernel:
 //!
-//! - x86-64 AVX-512BW: one `vptestmb` produces the full 64-bit mask.
+//! - x86-64 AVX-512BW: one byte comparison produces the full 64-bit mask.
 //! - x86-64 AVX2: two `vpmovmskb` halves.
 //! - x86-64 SSE2 (baseline): four `pmovmskb` quarters.
 //! - aarch64 NEON (baseline): per-lane `ushl` by the bit position, then an `addp` reduction tree.
 //! - elsewhere (and under Miri): a branch-free SWAR multiply.
 //!
-//! On x86-64 the default packs with an inline vector comparison so LLVM can fuse it with
-//! the predicate. [`collect_bool_words_multiversioned`] checks CPU features once per slice
-//! and runs the entire fill-and-pack loop with the selected instruction set.
+//! On x86-64 the default uses the widest pack kernel enabled for the build, so LLVM can
+//! inline it into the predicate loop. [`collect_bool_words_multiversioned`] checks CPU
+//! features once per slice and runs the entire loop with the selected instruction set.
 //!
 //! The bit-at-a-time loop lives on as [`collect_bool_word_scalar`], the reference implementation
 //! for tests and benchmarks. The word loop packs its tail chunk with [`collect_bool_word_tail`],
 //! its own copy of that loop.
-
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use wide::i8x64;
 
 /// Packs up to 64 boolean values into a little-endian `u64` word one bit at a time.
 ///
@@ -277,18 +274,27 @@ pub fn pack_bool_word_swar(bools: &[bool; 64]) -> u64 {
     packed
 }
 
-/// Packs a 64-lane comparison using the instructions available to the inline caller.
-/// An out-of-line pack would force it to materialize the predicate results for every word.
+/// A packer requiring extra target features cannot inline, forcing the predicate loop to
+/// materialize 64 booleans for each call. Select only from features enabled for this build.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn pack_bool_word_inline(bools: &[bool; 64]) -> u64 {
-    // A bool occupies one byte (0 or 1), and lane zero supplies the least significant bit.
-    let bytes: i8x64 = wide::bytemuck::pod_read_unaligned(wide::bytemuck::cast_slice(bools));
-    bytes.simd_gt(i8x64::ZERO).to_bitmask()
+    // SAFETY: each SIMD branch requires its kernel's target features at compile time.
+    unsafe {
+        if cfg!(all(target_feature = "avx512f", target_feature = "avx512bw")) {
+            pack_bool_word_avx512(bools)
+        } else if cfg!(target_feature = "avx2") {
+            pack_bool_word_avx2(bools)
+        } else if cfg!(target_feature = "sse2") {
+            pack_bool_word_sse2(bools)
+        } else {
+            pack_bool_word_swar(bools)
+        }
+    }
 }
 
-/// SSE2 byte→bit pack kernel: four 16-byte `pcmpeqb`-against-zero + `pmovmskb` rounds.
+/// SSE2 byte→bit pack kernel: four 16-byte comparisons and `pmovmskb` rounds.
 ///
 /// # Safety
 ///
@@ -298,7 +304,7 @@ fn pack_bool_word_inline(bools: &[bool; 64]) -> u64 {
 #[target_feature(enable = "sse2")]
 pub unsafe fn pack_bool_word_sse2(bools: &[bool; 64]) -> u64 {
     use std::arch::x86_64::__m128i;
-    use std::arch::x86_64::_mm_cmpeq_epi8;
+    use std::arch::x86_64::_mm_cmpgt_epi8;
     use std::arch::x86_64::_mm_loadu_si128;
     use std::arch::x86_64::_mm_movemask_epi8;
     use std::arch::x86_64::_mm_setzero_si128;
@@ -310,14 +316,14 @@ pub unsafe fn pack_bool_word_sse2(bools: &[bool; 64]) -> u64 {
     for lane in 0..4 {
         // SAFETY: `lane * 16 + 16 <= 64`, so the 16-byte load is in bounds.
         let chunk = unsafe { _mm_loadu_si128(ptr.add(lane * 16).cast::<__m128i>()) };
-        // `cmpeq` against zero sets 0xFF for *false* bytes; invert to get the truthy mask.
-        let zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, zero)) as u32 as u64;
-        packed |= (!zero_mask & 0xFFFF) << (16 * lane);
+        // Boolean bytes are 0 or 1, so a signed comparison against zero selects true lanes.
+        let mask = _mm_movemask_epi8(_mm_cmpgt_epi8(chunk, zero)) as u16;
+        packed |= u64::from(mask) << (16 * lane);
     }
     packed
 }
 
-/// AVX2 byte→bit pack kernel: two 32-byte `vpcmpeqb`-against-zero + `vpmovmskb` rounds.
+/// AVX2 byte→bit pack kernel: two 32-byte comparisons and `vpmovmskb` rounds.
 ///
 /// # Safety
 ///
@@ -327,27 +333,19 @@ pub unsafe fn pack_bool_word_sse2(bools: &[bool; 64]) -> u64 {
 #[target_feature(enable = "avx2")]
 pub unsafe fn pack_bool_word_avx2(bools: &[bool; 64]) -> u64 {
     use std::arch::x86_64::__m256i;
-    use std::arch::x86_64::__m512i;
-    use std::arch::x86_64::_mm256_cmpeq_epi8;
+    use std::arch::x86_64::_mm256_cmpgt_epi8;
     use std::arch::x86_64::_mm256_movemask_epi8;
     use std::arch::x86_64::_mm256_setzero_si256;
 
-    // A single load gives AVX-512 callers a 64-byte stride and compact load displacements
-    // when LLVM fuses the masks. AVX2 callers lower the load to two 32-byte accesses.
-    // SAFETY: the array holds 64 initialized bytes, and both vector types accept any bit pattern.
-    let [lo, hi] = unsafe {
-        let word = bools.as_ptr().cast::<__m512i>().read_unaligned();
-        std::mem::transmute::<__m512i, [__m256i; 2]>(word)
-    };
+    // SAFETY: both vectors fit within the 64 initialized bytes and accept any bit pattern.
+    let [lo, hi] = unsafe { bools.as_ptr().cast::<[__m256i; 2]>().read_unaligned() };
     let zero = _mm256_setzero_si256();
-
-    // `cmpeq` against zero sets 0xFF for *false* bytes; invert to get the truthy mask.
-    let lo_mask = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(lo, zero)) as u32) as u64;
-    let hi_mask = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(hi, zero)) as u32) as u64;
-    lo_mask | (hi_mask << 32)
+    let lo_mask = _mm256_movemask_epi8(_mm256_cmpgt_epi8(lo, zero)) as u32;
+    let hi_mask = _mm256_movemask_epi8(_mm256_cmpgt_epi8(hi, zero)) as u32;
+    u64::from(lo_mask) | (u64::from(hi_mask) << 32)
 }
 
-/// AVX-512BW byte→bit pack kernel: a single 64-byte `vptestmb` produces the whole word.
+/// AVX-512BW byte→bit pack kernel: a single 64-byte comparison produces the whole word.
 ///
 /// # Safety
 ///
@@ -357,13 +355,13 @@ pub unsafe fn pack_bool_word_avx2(bools: &[bool; 64]) -> u64 {
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn pack_bool_word_avx512(bools: &[bool; 64]) -> u64 {
     use std::arch::x86_64::__m512i;
+    use std::arch::x86_64::_mm512_cmpgt_epi8_mask;
     use std::arch::x86_64::_mm512_loadu_si512;
-    use std::arch::x86_64::_mm512_test_epi8_mask;
+    use std::arch::x86_64::_mm512_setzero_si512;
 
     // SAFETY: the 64-byte load covers exactly the `[bool; 64]` array.
     let chunk = unsafe { _mm512_loadu_si512(bools.as_ptr().cast::<__m512i>()) };
-    // Mask bit `i` is set iff byte `i` AND byte `i` is nonzero, i.e. iff `bools[i]`.
-    _mm512_test_epi8_mask(chunk, chunk)
+    _mm512_cmpgt_epi8_mask(chunk, _mm512_setzero_si512())
 }
 
 /// NEON byte→bit pack kernel: shift each `0x00`/`0x01` byte left by its bit position
