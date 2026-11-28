@@ -1,6 +1,8 @@
+# Default owner for paths without a more specific rule
+* @robert3005
+
 # Project documentation
 /docs/** @connortsui20
-/tsc/** @connortsui20
 /*.md @connortsui20
 
 # Generic CI, build, release, and query benchmarks
@@ -58,14 +60,17 @@
 /scripts/**/test_minimize_fuzz* @myrrc
 /.github/workflows/*duckdb* @myrrc
 /.github/workflows/*fuzz* @myrrc
+/.github/scripts/*fuzz* @myrrc
+/.github/scripts/fuzz_report/** @myrrc
+/.github/actions/*fuzz*/** @myrrc
+/.github/actions/setup-duckdb/** @myrrc
 /.github/workflows/*cuda* @0ax1
 /.github/workflows/*gpu* @0ax1
 
 # Matt: file/layout and DataFusion file-backed modules
 /vortex-file/** @mhk197
 /vortex-layout/** @mhk197
-/benchmarks/engines/df/** @mhk197
-/vortex-bench/src/engines/df/** @mhk197
+/benchmarks/datafusion-bench/** @mhk197
 
 # Robert: Variant, masks, remaining IO, and other integrations
 /vortex-array/** @robert3005
@@ -176,8 +181,7 @@
 /encodings/parquet-variant/** @robert3005
 /encodings/sparse/** @robert3005
 /encodings/zstd/** @robert3005
-/benchmarks/engines/ddb/** @myrrc
-/vortex-bench/src/engines/ddb/** @myrrc
+/benchmarks/duckdb-bench/** @myrrc
 
 # All crate-local microbenchmarks
 **/benches/** @0ax1
