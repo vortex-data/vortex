@@ -1743,7 +1743,7 @@ mod fsl_sparse_vs_dense {
         let mut current = PrimitiveArray::from_iter(iter::repeat_n(7u64, rows)).into_array();
         for level in 0..depth {
             let validity = Validity::Array(
-                BoolArray::from_iter((0..rows).map(|i| (i + level) % 2 == 0)).into_array(),
+                BoolArray::from_iter((0..rows).map(|i| ((i >> level) & 1) == 0)).into_array(),
             );
             current = FixedSizeListArray::new(current, 1, validity, rows).into_array();
         }

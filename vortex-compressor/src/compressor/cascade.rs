@@ -504,12 +504,11 @@ impl CascadingCompressor {
         // Run the winning scheme's `encode` and compress the children it registers, unless an
         // estimate already produced its complete output. On failure, emit an ERROR event carrying
         // the scheme name and cascade history before propagating.
+        let _winner_span = trace::winner_compress_span(winner.id(), before_nbytes).entered();
         let compressed = match selected.output {
             Some(compressed) => compressed,
             None => {
                 let error_ctx = trace::enabled_error_context(&compress_ctx);
-                let _winner_span =
-                    trace::winner_compress_span(winner.id(), before_nbytes).entered();
                 self.compress_with_scheme(winner, &data, &compress_ctx, exec_ctx)
                     .inspect_err(|err| {
                         // NB: this is the only way we can tell which scheme panicked / bailed on
