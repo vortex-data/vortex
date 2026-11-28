@@ -20,6 +20,8 @@ pub struct SegmentState {
     pub(crate) column_offset: usize,
     pub(crate) row_offset: usize,
     pub(crate) visible_rows: usize,
+    pub(super) scope: Option<(Vec<usize>, String)>,
+    owner_selection: Option<(SegmentId, usize)>,
 }
 
 pub(crate) struct SegmentGroup {
@@ -37,6 +39,8 @@ impl Default for SegmentState {
             column_offset: 0,
             row_offset: 0,
             visible_rows: 1,
+            scope: None,
+            owner_selection: None,
         }
     }
 }
@@ -138,6 +142,19 @@ impl SegmentState {
                     .max(entry.spec.byte_range().end),
             );
         }
+        if let Some((path, _)) = &self.scope {
+            entries.retain_mut(|entry| {
+                let Some(index) = entry
+                    .owners
+                    .iter()
+                    .position(|owner| owner.path.starts_with(path))
+                else {
+                    return false;
+                };
+                entry.owners[..=index].rotate_right(1);
+                true
+            });
+        }
         let mut ordering = (0..entries.len()).collect::<Vec<_>>();
         ordering.sort_by_key(|&index| entries[index].owners.first().map(|owner| &owner.path));
         // Keep schema order in the map, while the table stays in physical file order.
@@ -161,6 +178,41 @@ impl SegmentState {
         }
         self.entries = Some(entries);
         self.clamp_selection();
+    }
+
+    pub(super) fn set_scope(&mut self, scope: Option<(Vec<usize>, String)>, footer: &Footer) {
+        let selected = self.selected().map(|entry| entry.id);
+        *self = Self {
+            scope,
+            map_view: false,
+            ..Self::default()
+        };
+        self.load(footer);
+        if let Some(index) = self
+            .entries
+            .iter()
+            .flatten()
+            .position(|entry| Some(entry.id) == selected)
+        {
+            self.table_state.select(Some(index));
+        }
+    }
+
+    pub(super) fn owner_index(&self) -> usize {
+        self.owner_selection
+            .filter(|(id, _)| self.selected().is_some_and(|entry| entry.id == *id))
+            .map_or(0, |(_, index)| index)
+    }
+
+    pub(super) fn move_owner(&mut self, next: bool) {
+        let Some(entry) = self.selected() else { return };
+        let index = self.owner_index();
+        let index = if next {
+            (index + 1).min(entry.owners.len().saturating_sub(1))
+        } else {
+            index.saturating_sub(1)
+        };
+        self.owner_selection = Some((entry.id, index));
     }
 
     pub(crate) fn clamp_selection(&mut self) {

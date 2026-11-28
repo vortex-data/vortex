@@ -24,7 +24,7 @@ use crate::browse::app::AppState;
 use crate::browse::arrays::ArrayView;
 use crate::browse::ui::theme::selection_style;
 
-fn container(title: impl Into<Line<'static>>) -> Block<'static> {
+pub(super) fn container(title: impl Into<Line<'static>>) -> Block<'static> {
     Block::new()
         .title(title)
         .borders(Borders::ALL)
@@ -35,9 +35,13 @@ fn container(title: impl Into<Line<'static>>) -> Block<'static> {
 pub(super) fn render_array(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     app.prepare_array_view();
     if app.array_state.nodes.is_empty() {
-        Paragraph::new("Loading array data…")
-            .dark_gray()
-            .render(area, buf);
+        match &app.flat_error {
+            Some(error) => Paragraph::new(format!("Unable to read array: {error}"))
+                .red()
+                .wrap(Wrap { trim: false }),
+            None => Paragraph::new("Loading array data…").dark_gray(),
+        }
+        .render(area, buf);
         return;
     }
     let [switcher, _, content] = Layout::vertical([
@@ -47,29 +51,30 @@ pub(super) fn render_array(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     ])
     .areas(area);
     let view = app.array_state.view;
-    Line::from(vec![
-        Span::styled(
-            " [t] Encoding tree ",
-            if view == ArrayView::Tree {
-                selection_style()
-            } else {
-                Style::new().dark_gray()
-            },
-        ),
-        Span::raw("  "),
-        Span::styled(
-            " [v] Values ",
-            if view == ArrayView::Values {
-                selection_style()
-            } else {
-                Style::new().dark_gray()
-            },
-        ),
-    ])
+    let tabs = [
+        (ArrayView::Tree, " [t] Encoding tree "),
+        (ArrayView::Values, " [v] Values "),
+        (ArrayView::Buffers, " [b] Buffers "),
+    ];
+    Line::from(
+        tabs.into_iter()
+            .map(|(tab, label)| {
+                Span::styled(
+                    label,
+                    if tab == view {
+                        selection_style()
+                    } else {
+                        Style::new().dark_gray()
+                    },
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
     .render(switcher, buf);
     match view {
         ArrayView::Tree => render_tree(app, content, buf),
         ArrayView::Values => render_values(app, content, buf),
+        ArrayView::Buffers => super::buffers::render_buffers(&mut app.array_state, content, buf),
     }
 }
 
@@ -198,15 +203,14 @@ fn render_tree(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     }
 }
 
-fn render_values(app: &mut AppState, area: Rect, buf: &mut Buffer) {
+pub(super) fn render_values(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     app.array_state.load_page(&app.session);
     let state = &mut app.array_state;
-    let Some(node) = state.selected() else {
-        return;
-    };
-    let length = node.array.len();
-    let path = node.path.clone();
-    let is_stats = app.cursor.is_stats_table() && path == "root";
+    let (length, path) = state.selected().map_or_else(
+        || (app.cursor.layout().row_count(), app.cursor.breadcrumb()),
+        |node| (node.array.len() as u64, node.path.as_str()),
+    );
+    let is_stats = app.cursor.is_stats_table() && (state.nodes.is_empty() || path == "root");
     let index_heading = if is_stats { "chunk" } else { "row" };
     let show_preview = area.height >= 12;
     let [table_area, _, preview_area] = Layout::vertical([
@@ -228,6 +232,9 @@ fn render_values(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     block.render(table_area, buf);
     state.viewport_rows = usize::from(inner.height.saturating_sub(3));
     let Some(page) = state.page() else {
+        Paragraph::new("Loading rows…")
+            .dark_gray()
+            .render(inner, buf);
         return;
     };
     let page = match page {
@@ -289,7 +296,7 @@ fn render_values(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         .iter()
         .enumerate()
         .map(|(index, row)| {
-            let mut cells = vec![Cell::from((page.start + index).to_string()).dark_gray()];
+            let mut cells = vec![Cell::from((page.start + index as u64).to_string()).dark_gray()];
             cells.extend(row.iter().skip(column_start).take(count).map(|value| {
                 Cell::from(value.clone()).style(if value == "null" {
                     Style::new().dark_gray().italic()
@@ -300,7 +307,7 @@ fn render_values(app: &mut AppState, area: Rect, buf: &mut Buffer) {
             Row::new(cells)
         })
         .collect::<Vec<_>>();
-    let selected = state.value_row.saturating_sub(page.start);
+    let selected = usize::try_from(state.value_row.saturating_sub(page.start)).unwrap_or_default();
     let preview = page
         .rows
         .get(selected)

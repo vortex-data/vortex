@@ -8,17 +8,10 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use ratzilla::CanvasBackend;
 use ratzilla::WebRenderer;
 use ratzilla::ratatui::Terminal;
-use vortex::array::MaskFuture;
-use vortex::array::serde::SerializedArray;
-use vortex::error::VortexExpect;
-use vortex::expr::root;
-use vortex::layout::layouts::flat::Flat;
-use vortex::layout::segments::SegmentSource;
 use vortex::session::VortexSession;
 use wasm_bindgen::prelude::*;
 
@@ -35,88 +28,15 @@ pub fn init() {
     console_error_panic_hook::set_once();
 }
 
-/// Spawn an async task to load the flat layout array data and cache it in AppState.
-///
-/// This avoids calling `block_on()` in the render loop, which would deadlock in WASM
-/// since the single-threaded event loop can't process spawned tasks while busy-waiting.
-fn maybe_load_flat_data(app: &Rc<RefCell<AppState>>) {
-    let borrowed = app.borrow();
-    if !borrowed.cursor.layout().is::<Flat>() {
+fn maybe_read(app: &Rc<RefCell<AppState>>) {
+    let Some(read) = app.borrow_mut().take_read() else {
         return;
-    }
-    if borrowed.cached_flat_array.is_some() {
-        return;
-    }
-
-    // Extract everything we need before dropping the borrow.
-    let layout = borrowed.cursor.layout().clone();
-    let segment_source = borrowed.vxf.segment_source();
-    let session = borrowed.session.clone();
-    let row_count = layout.row_count();
-    drop(borrowed);
-
+    };
     let app = app.clone();
     wasm_bindgen_futures::spawn_local(async move {
-        // Load the array data.
-        let array = load_flat_array(&layout, &segment_source, &session, row_count).await;
-
-        // Load the flatbuffer size.
-        let fb_size = load_flatbuffer_size(&layout, &segment_source).await;
-
-        // Store results — the borrow is safe because spawn_local runs between
-        // animation frames, so the draw_web callback won't be holding it.
-        let mut app = app.borrow_mut();
-        if !Arc::ptr_eq(app.cursor.layout(), &layout) {
-            return;
-        }
-        app.cached_flat_array = Some(array);
-        app.cached_flatbuffer_size = Some(fb_size);
+        let result = read.await;
+        app.borrow_mut().finish_read(result);
     });
-}
-
-async fn load_flat_array(
-    layout: &vortex::layout::LayoutRef,
-    segment_source: &Arc<dyn SegmentSource>,
-    session: &VortexSession,
-    row_count: u64,
-) -> vortex::array::ArrayRef {
-    let reader = layout
-        .new_reader(
-            "".into(),
-            segment_source.clone(),
-            session,
-            &Default::default(),
-        )
-        .vortex_expect("Failed to create reader");
-    let expr = root()
-        .bind(reader.dtype())
-        .vortex_expect("root must bind against the layout dtype");
-    reader
-        .projection_evaluation(
-            &(0..row_count),
-            &expr,
-            MaskFuture::new_true(
-                usize::try_from(row_count).vortex_expect("row_count overflowed usize"),
-            ),
-        )
-        .vortex_expect("Failed to construct projection")
-        .await
-        .vortex_expect("Failed to read flat array")
-}
-
-async fn load_flatbuffer_size(
-    layout: &vortex::layout::LayoutRef,
-    segment_source: &Arc<dyn SegmentSource>,
-) -> usize {
-    let segment_id = layout.as_::<Flat>().segment_id();
-    let segment = segment_source
-        .request(segment_id)
-        .await
-        .vortex_expect("Failed to read segment");
-    SerializedArray::try_from(segment)
-        .vortex_expect("Failed to parse segment")
-        .metadata()
-        .len()
 }
 
 /// Open a Vortex file from raw bytes and launch the interactive browser.
@@ -175,9 +95,7 @@ pub fn open_vortex_file(data: &[u8]) -> Result<(), JsValue> {
                     }
                 }
             }
-            // After handling the key event, trigger async loading if we navigated
-            // to a FlatLayout.
-            maybe_load_flat_data(&app_for_keys);
+            maybe_read(&app_for_keys);
         });
         let document = window
             .document()
@@ -188,7 +106,7 @@ pub fn open_vortex_file(data: &[u8]) -> Result<(), JsValue> {
         closure.forget();
     }
 
-    maybe_load_flat_data(&app);
+    maybe_read(&app);
     terminal.draw_web(move |frame| {
         let mut app = app.borrow_mut();
         render_app(&mut app, frame);

@@ -7,6 +7,7 @@
 use std::path::Path;
 
 mod arrays;
+mod buffers;
 mod dtype;
 mod file_map;
 mod format;
@@ -36,6 +37,7 @@ use self::theme::selection_style;
 use super::app::AppState;
 use super::app::KeyMode;
 use super::app::Tab;
+use super::arrays::ArrayView;
 pub use super::segments::SegmentState;
 use crate::browse::ui::segments::segments_ui;
 
@@ -57,13 +59,21 @@ pub fn render_app(app: &mut AppState, frame: &mut Frame<'_>) {
         .left_aligned()
     } else {
         Line::from(match app.current_tab {
+            Tab::Layout if app.array_state.view == ArrayView::Values => {
+                "↑↓ rows · PgUp/PgDn page · [ ] columns · Esc tree · Tab views · q quit"
+            }
+            Tab::Layout if app.array_state.view == ArrayView::Buffers => {
+                "[ ] buffer · ↑↓ scroll · PgUp/PgDn page · Esc tree · s segments · q quit"
+            }
             Tab::Layout if app.cursor.layout().is::<Flat>() && frame.area().width < 100 => {
-                "↑↓ select · v values · t tree · [ ] columns · ← parent · q quit"
+                "↑↓ select · v values · b buffers · s segments · ← parent · q quit"
             }
             Tab::Layout if app.cursor.layout().is::<Flat>() => {
-                "↑↓ select · PgUp/PgDn page · t tree · v values · [ ] columns · ← parent · q quit"
+                "↑↓ select · PgUp/PgDn page · t tree · v values · b buffers · s segments · ← parent · q quit"
             }
-            Tab::Layout => "↑↓/jk select · Enter/→ open · ← parent · / search · Tab views · q quit",
+            Tab::Layout => {
+                "↑↓ select · Enter open · ← parent · v rows · m bytes · s segments · / search · Tab views · q quit"
+            }
             Tab::Segments if app.segment_state.map_view => {
                 "←→/hl columns · ↑↓/jk chunks · Enter layout · m table · Tab views · q quit"
             }

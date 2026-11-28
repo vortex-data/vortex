@@ -5,6 +5,7 @@ use ratatui::style::Color;
 use vortex::array::IntoArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::StructArray;
+use vortex::array::arrays::VarBinViewArray;
 use vortex::buffer::buffer;
 #[cfg(feature = "native")]
 use vortex::io::session::RuntimeSessionExt;
@@ -18,8 +19,7 @@ use crate::convert::Strategy;
 use crate::convert::exec_convert;
 
 #[cfg(feature = "native")]
-#[tokio::test]
-async fn statistics_headers_fit_before_and_after_resize() -> VortexResult<()> {
+async fn example_file() -> VortexResult<(tempfile::TempDir, AppState)> {
     let session = VortexSession::default().with_tokio();
     let temp = tempfile::tempdir()?;
     let parquet = temp.path().join("example.parquet");
@@ -34,10 +34,20 @@ async fn statistics_headers_fit_before_and_after_resize() -> VortexResult<()> {
     )
     .await
     .map_err(|e| vortex_err!("{e}"))?;
-    let mut app = AppState::new(&session, parquet.with_extension("vortex")).await?;
+    let app = AppState::new(&session, parquet.with_extension("vortex")).await?;
+    Ok((temp, app))
+}
+
+#[cfg(feature = "native")]
+#[tokio::test]
+async fn statistics_headers_fit_before_and_after_resize() -> VortexResult<()> {
+    let (_temp, mut app) = example_file().await?;
     app.cursor = app.cursor.child(1).child(1);
     assert!(app.cursor.is_stats_table());
-    app.load_flat_data().await;
+    let read = app
+        .take_read()
+        .ok_or_else(|| vortex_err!("Expected a flat read"))?;
+    app.finish_read(read.await);
     let mut terminal = Terminal::new(TestBackend::new(120, 32))?;
     for (width, height) in [(120, 32), (80, 24), (60, 18), (120, 32)] {
         terminal.backend_mut().resize(width, height);
@@ -179,5 +189,75 @@ fn array_views_handle_empty_arrays_and_small_terminals() -> VortexResult<()> {
     app.prepare_array_view();
     handle_normal_mode(&mut app, key(InputKeyCode::Char('v')));
     assert!(render(&mut app, 80, 30)?.contains("This array is empty"));
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+#[tokio::test]
+async fn root_preview_pages_and_ignores_superseded_reads() -> VortexResult<()> {
+    let (_temp, mut app) = example_file().await?;
+    assert!(app.take_read().is_none());
+    handle_normal_mode(&mut app, key(InputKeyCode::Char('v')));
+    let first = app
+        .take_read()
+        .ok_or_else(|| vortex_err!("Missing first page request"))?;
+    assert!(app.take_read().is_none());
+    handle_normal_mode(&mut app, key(InputKeyCode::End));
+    let last = app
+        .take_read()
+        .ok_or_else(|| vortex_err!("Missing final page request"))?;
+    app.finish_read(last.await);
+    app.finish_read(first.await);
+    let screen = render(&mut app, 120, 32)?;
+    assert!(screen.contains("Row 1000/1000"));
+    assert!(screen.contains("2023-11-01T00:18:56"));
+    handle_normal_mode(&mut app, key(InputKeyCode::Home));
+    let first = app
+        .take_read()
+        .ok_or_else(|| vortex_err!("Missing first page request"))?;
+    app.finish_read(first.await);
+    assert!(render(&mut app, 120, 32)?.contains("2023-11-01T00:03:03"));
+    handle_normal_mode(&mut app, key(InputKeyCode::Esc));
+    assert!(render(&mut app, 80, 24)?.contains("Child layouts"));
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+#[tokio::test]
+async fn flat_read_error_allows_return_to_layouts() -> VortexResult<()> {
+    let mut app = app();
+    handle_normal_mode(&mut app, key(InputKeyCode::Enter));
+    let read = app
+        .take_read()
+        .ok_or_else(|| vortex_err!("Missing flat read"))?;
+    app.finish_read(read.await);
+    assert!(render(&mut app, 80, 24)?.contains("Unable to read array"));
+    assert!(app.take_read().is_none());
+    handle_normal_mode(&mut app, key(InputKeyCode::Left));
+    assert!(render(&mut app, 80, 24)?.contains("Child layouts"));
+    Ok(())
+}
+
+#[test]
+fn buffer_view_shows_bytes_and_scrolls_each_buffer_independently() -> VortexResult<()> {
+    let mut app = app();
+    app.cursor = app.cursor.child(0);
+    let payload = format!("Az\n{}END", "0".repeat(768));
+    app.cached_flat_array = Some(VarBinViewArray::from_iter_str([payload]).into_array());
+    handle_normal_mode(&mut app, key(InputKeyCode::Char('b')));
+    let first = render(&mut app, 100, 24)?;
+    assert!(first.contains("Buffer 1/2 · buffer_0"));
+    assert!(first.contains("00000000  41 7a 0a 30"));
+    assert!(first.contains("Az.000"));
+    handle_normal_mode(&mut app, key(InputKeyCode::End));
+    assert!(render(&mut app, 100, 24)?.contains("END"));
+    handle_normal_mode(&mut app, key(InputKeyCode::Char(']')));
+    let next = render(&mut app, 60, 16)?;
+    assert!(next.contains("Buffer 2/2 · views"));
+    assert!(next.contains("00000000"));
+    handle_normal_mode(&mut app, key(InputKeyCode::Char('[')));
+    assert!(render(&mut app, 100, 24)?.contains("Az.000"));
+    handle_normal_mode(&mut app, key(InputKeyCode::Esc));
+    assert!(render(&mut app, 80, 24)?.contains("Enter/v to inspect"));
     Ok(())
 }

@@ -79,3 +79,51 @@ fn map_scrolls_to_selected_chunks_and_clamps_at_edges() -> VortexResult<()> {
     assert_eq!(app.segment_state.row_offset, 0);
     Ok(())
 }
+
+#[test]
+fn shared_segment_opens_the_chosen_owner_from_a_layout_scope() -> VortexResult<()> {
+    let mut app = app();
+    handle_normal_mode(&mut app, key(InputKeyCode::End));
+    handle_normal_mode(&mut app, key(InputKeyCode::Enter));
+    handle_normal_mode(&mut app, key(InputKeyCode::Char('s')));
+    let screen = render(&mut app, 100, 30)?;
+    assert!(screen.contains("1 segment · 300 B data · root / shared"));
+    assert!(screen.contains("owner 1/2"));
+    handle_normal_mode(&mut app, key(InputKeyCode::Char(']')));
+    assert!(render(&mut app, 100, 30)?.contains("Owner  root / large"));
+    handle_normal_mode(&mut app, key(InputKeyCode::Enter));
+    assert_eq!(app.cursor.breadcrumb(), "root / large");
+    handle_normal_mode(&mut app, key(InputKeyCode::Char('s')));
+    handle_normal_mode(&mut app, key(InputKeyCode::Esc));
+    assert!(render(&mut app, 100, 30)?.contains("2 segments"));
+    assert_eq!(app.segment_state.selected().map(|entry| *entry.id), Some(1));
+    Ok(())
+}
+
+#[test]
+fn byte_lanes_share_a_scale_and_keep_layout_navigation() -> VortexResult<()> {
+    let mut app = app();
+    handle_normal_mode(&mut app, key(InputKeyCode::Char('m')));
+    let screen = render(&mut app, 95, 24)?;
+    assert!(screen.contains("Layout byte ranges"));
+    let lane = |name: &str| -> VortexResult<&str> {
+        let row = screen
+            .lines()
+            .find(|row| row.contains(name) && row.contains('━'))
+            .ok_or_else(|| vortex_err!("Missing lane for {name}"))?;
+        Ok(row.trim_end_matches(['│', ' ']))
+    };
+    let small = lane("small")?;
+    let large = lane("large")?;
+    let shared = lane("shared")?;
+    assert!(small.ends_with('·'));
+    assert!(large.ends_with('━'));
+    assert_eq!(large.find('━'), shared.find('━'));
+    handle_normal_mode(&mut app, key(InputKeyCode::End));
+    handle_normal_mode(&mut app, key(InputKeyCode::Enter));
+    assert_eq!(app.cursor.breadcrumb(), "root / shared");
+    handle_normal_mode(&mut app, key(InputKeyCode::Left));
+    assert_eq!(app.layouts_table_state.selected(), Some(2));
+    assert!(render(&mut app, 60, 16)?.contains("› shared"));
+    Ok(())
+}

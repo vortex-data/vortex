@@ -15,7 +15,7 @@ use vortex::layout::segments::SegmentId;
 use crate::browse::app::AppState;
 
 // Integer scaling preserves byte boundaries even for file offsets above 2^53.
-fn cell_range(segment: &SegmentSpec, extent: u64, width: u16) -> Range<usize> {
+pub(super) fn cell_range(segment: &SegmentSpec, extent: u64, width: u16) -> Range<usize> {
     if extent == 0 || segment.length == 0 {
         return 0..0;
     }
@@ -27,6 +27,14 @@ fn cell_range(segment: &SegmentSpec, extent: u64, width: u16) -> Range<usize> {
         ..usize::try_from(end.min(u128::from(width))).unwrap_or_default()
 }
 
+pub(super) fn data_extent(segments: &[SegmentSpec]) -> u64 {
+    segments
+        .iter()
+        .map(|segment| segment.offset.saturating_add(u64::from(segment.length)))
+        .max()
+        .unwrap_or_default()
+}
+
 pub(super) fn render_file_map(
     app: &AppState,
     selected: &[SegmentId],
@@ -34,11 +42,7 @@ pub(super) fn render_file_map(
     buf: &mut Buffer,
 ) {
     let segments = app.vxf.footer().segment_map();
-    let extent = segments
-        .iter()
-        .map(|segment| segment.offset.saturating_add(u64::from(segment.length)))
-        .max()
-        .unwrap_or_default();
+    let extent = data_extent(segments);
     let block = Block::new()
         .title(" Segment byte map ")
         .title_bottom(Line::from(vec![

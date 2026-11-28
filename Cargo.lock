@@ -12624,6 +12624,7 @@ dependencies = [
  "flatbuffers 26.12.11",
  "futures",
  "fuzzy-matcher",
+ "getrandom 0.4.3",
  "humansize",
  "indicatif",
  "itertools 0.14.0",

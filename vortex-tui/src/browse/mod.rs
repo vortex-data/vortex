@@ -14,6 +14,7 @@ use vortex::layout::layouts::flat::Flat;
 pub mod app;
 mod arrays;
 pub(crate) mod input;
+mod read;
 mod segments;
 pub mod ui;
 
@@ -21,31 +22,108 @@ pub mod ui;
 mod tests;
 
 /// Scroll amount for single-line navigation (up/down arrows).
-const SCROLL_LINE: usize = 1;
+const SCROLL_LINE: u64 = 1;
 /// Scroll amount for page navigation (PageUp/PageDown).
-const SCROLL_PAGE: usize = 10;
+const SCROLL_PAGE: u64 = 10;
 pub(crate) enum HandleResult {
     Continue,
     Exit,
 }
 
-/// Navigate the layout list up by the given amount.
-fn navigate_layout_up(app: &mut AppState, amount: usize) {
-    let amount_u16 = amount.try_into().unwrap_or(u16::MAX);
-    if app.cursor.layout().is::<Flat>() {
-        app.array_state.move_vertical(false, amount);
+fn navigate_layout(app: &mut AppState, down: bool, amount: u64) {
+    if app.cursor.layout().is::<Flat>() || app.array_state.view == ArrayView::Values {
+        app.array_state
+            .move_vertical(down, amount, app.cursor.layout().row_count());
     } else {
-        app.layouts_table_state.scroll_up_by(amount_u16);
+        let amount = amount.try_into().unwrap_or(u16::MAX);
+        if down {
+            app.layouts_table_state.scroll_down_by(amount);
+        } else {
+            app.layouts_table_state.scroll_up_by(amount);
+        }
     }
 }
 
-/// Navigate the layout list down by the given amount.
-fn navigate_layout_down(app: &mut AppState, amount: usize) {
-    let amount_u16 = amount.try_into().unwrap_or(u16::MAX);
-    if app.cursor.layout().is::<Flat>() {
-        app.array_state.move_vertical(true, amount);
-    } else {
-        app.layouts_table_state.scroll_down_by(amount_u16);
+fn navigate_page(app: &mut AppState, down: bool) {
+    match app.current_tab {
+        Tab::Layout => {
+            let rows =
+                if app.cursor.layout().is::<Flat>() || app.array_state.view == ArrayView::Values {
+                    app.array_state.viewport_rows.max(1) as u64
+                } else {
+                    SCROLL_PAGE
+                };
+            navigate_layout(app, down, rows);
+        }
+        Tab::Segments => app
+            .segment_state
+            .move_vertical(down, app.segment_state.visible_rows.max(1)),
+        #[cfg(feature = "native")]
+        Tab::Query if down => app.query_state.prepare_next_page(),
+        #[cfg(feature = "native")]
+        Tab::Query => app.query_state.prepare_prev_page(),
+    }
+}
+
+fn handle_layout_key(app: &mut AppState, event: &InputEvent) -> bool {
+    let flat = app.cursor.layout().is::<Flat>();
+    app.prepare_array_view();
+    let inspecting = flat || app.array_state.view == ArrayView::Values;
+    match (&event.code, event.ctrl, event.alt) {
+        (InputKeyCode::Char('s'), false, false) => app.show_layout_segments(),
+        (InputKeyCode::Char('m'), false, false) if !inspecting => app.byte_lanes = !app.byte_lanes,
+        (InputKeyCode::Char('v'), false, false) => app.array_state.view = ArrayView::Values,
+        (InputKeyCode::Char('t') | InputKeyCode::Esc, false, false) if inspecting => {
+            app.array_state.view = ArrayView::Tree;
+        }
+        (InputKeyCode::Enter | InputKeyCode::Right | InputKeyCode::Char('l'), false, false)
+            if inspecting =>
+        {
+            app.array_state.view = ArrayView::Values;
+        }
+        (InputKeyCode::Char('b'), false, false) if flat => app.array_state.open_buffers(),
+        (InputKeyCode::Char(c @ ('[' | ']')), false, false) if inspecting => {
+            app.array_state.move_column(*c == ']', app.cursor.dtype());
+        }
+        (InputKeyCode::Home | InputKeyCode::End, ..) if inspecting => {
+            navigate_layout(app, matches!(event.code, InputKeyCode::End), u64::MAX);
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[cfg(feature = "native")]
+fn handle_sql_input(app: &mut AppState, event: InputEvent) {
+    match (&event.code, event.ctrl, event.alt, event.shift) {
+        (InputKeyCode::Tab, ..) => {
+            app.current_tab = Tab::Layout;
+        }
+        (InputKeyCode::Esc, ..) => {
+            app.query_state.toggle_focus();
+        }
+        (InputKeyCode::Enter, ..) => {
+            app.query_state.sort_column = None;
+            app.query_state.sort_direction = ui::SortDirection::None;
+            app.query_state.prepare_initial_query();
+            app.query_state.focus = ui::QueryFocus::ResultsTable;
+        }
+        (InputKeyCode::Left, ..) => app.query_state.move_cursor_left(),
+        (InputKeyCode::Right, ..) => app.query_state.move_cursor_right(),
+        (InputKeyCode::Home, ..) => app.query_state.move_cursor_start(),
+        (InputKeyCode::End, ..) => app.query_state.move_cursor_end(),
+        (InputKeyCode::Char('a'), true, ..) => app.query_state.move_cursor_start(),
+        (InputKeyCode::Char('e'), true, ..) => app.query_state.move_cursor_end(),
+        (InputKeyCode::Char('u'), true, ..) => app.query_state.clear_input(),
+        (InputKeyCode::Char('b'), true, ..) => app.query_state.move_cursor_left(),
+        (InputKeyCode::Char('f'), true, ..) => app.query_state.move_cursor_right(),
+        (InputKeyCode::Char('d'), true, ..) => app.query_state.delete_char_forward(),
+        (InputKeyCode::Backspace, ..) => app.query_state.delete_char(),
+        (InputKeyCode::Delete, ..) => app.query_state.delete_char_forward(),
+        (InputKeyCode::Char(c), false, false, _) => {
+            app.query_state.insert_char(*c);
+        }
+        _ => {}
     }
 }
 
@@ -56,93 +134,25 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
     if app.current_tab == Tab::Segments {
         app.segment_state.load(app.vxf.footer());
     }
-    if app.current_tab == Tab::Layout && app.cursor.layout().is::<Flat>() {
-        app.prepare_array_view();
-        match (&event.code, event.ctrl, event.alt) {
-            (InputKeyCode::Char('t'), false, false) | (InputKeyCode::Esc, false, false) => {
-                app.array_state.view = ArrayView::Tree;
-                return HandleResult::Continue;
-            }
-            (InputKeyCode::Char('v'), false, false)
-            | (InputKeyCode::Enter, false, false)
-            | (InputKeyCode::Right, false, false) => {
-                app.array_state.view = ArrayView::Values;
-                return HandleResult::Continue;
-            }
-            (InputKeyCode::Char('['), false, false) => {
-                app.array_state.move_column(false);
-                return HandleResult::Continue;
-            }
-            (InputKeyCode::Char(']'), false, false) => {
-                app.array_state.move_column(true);
-                return HandleResult::Continue;
-            }
-            (InputKeyCode::Home, ..) => {
-                app.array_state.move_vertical(false, usize::MAX);
-                return HandleResult::Continue;
-            }
-            (InputKeyCode::End, ..) => {
-                app.array_state.move_vertical(true, usize::MAX);
-                return HandleResult::Continue;
-            }
-            (InputKeyCode::PageUp, ..) => {
-                app.array_state
-                    .move_vertical(false, app.array_state.viewport_rows.max(1));
-                return HandleResult::Continue;
-            }
-            (InputKeyCode::PageDown, ..) => {
-                app.array_state
-                    .move_vertical(true, app.array_state.viewport_rows.max(1));
-                return HandleResult::Continue;
-            }
-            _ => {}
-        }
+    if app.current_tab == Tab::Layout && handle_layout_key(app, &event) {
+        return HandleResult::Continue;
     }
-    // Check if we're in Query tab with SQL input focus - handle text input first
     #[cfg(feature = "native")]
-    {
-        use ui::QueryFocus;
-        use ui::SortDirection;
-
-        let in_sql_input =
-            app.current_tab == Tab::Query && app.query_state.focus == QueryFocus::SqlInput;
-
-        if in_sql_input {
-            match (&event.code, event.ctrl, event.alt, event.shift) {
-                (InputKeyCode::Tab, ..) => {
-                    app.current_tab = Tab::Layout;
-                }
-                (InputKeyCode::Esc, ..) => {
-                    app.query_state.toggle_focus();
-                }
-                (InputKeyCode::Enter, ..) => {
-                    app.query_state.sort_column = None;
-                    app.query_state.sort_direction = SortDirection::None;
-                    app.query_state.prepare_initial_query();
-                    app.query_state.focus = QueryFocus::ResultsTable;
-                }
-                (InputKeyCode::Left, ..) => app.query_state.move_cursor_left(),
-                (InputKeyCode::Right, ..) => app.query_state.move_cursor_right(),
-                (InputKeyCode::Home, ..) => app.query_state.move_cursor_start(),
-                (InputKeyCode::End, ..) => app.query_state.move_cursor_end(),
-                (InputKeyCode::Char('a'), true, ..) => app.query_state.move_cursor_start(),
-                (InputKeyCode::Char('e'), true, ..) => app.query_state.move_cursor_end(),
-                (InputKeyCode::Char('u'), true, ..) => app.query_state.clear_input(),
-                (InputKeyCode::Char('b'), true, ..) => app.query_state.move_cursor_left(),
-                (InputKeyCode::Char('f'), true, ..) => app.query_state.move_cursor_right(),
-                (InputKeyCode::Char('d'), true, ..) => app.query_state.delete_char_forward(),
-                (InputKeyCode::Backspace, ..) => app.query_state.delete_char(),
-                (InputKeyCode::Delete, ..) => app.query_state.delete_char_forward(),
-                (InputKeyCode::Char(c), false, false, _) => {
-                    app.query_state.insert_char(*c);
-                }
-                _ => {}
-            }
-            return HandleResult::Continue;
-        }
+    if app.current_tab == Tab::Query && app.query_state.focus == ui::QueryFocus::SqlInput {
+        handle_sql_input(app, event);
+        return HandleResult::Continue;
     }
 
     match (&event.code, event.ctrl, event.alt, event.shift) {
+        (InputKeyCode::Esc, ..)
+            if app.current_tab == Tab::Segments && app.segment_state.scope.is_some() =>
+        {
+            app.segment_state.set_scope(None, app.vxf.footer());
+        }
+        (InputKeyCode::Char('[' | ']'), false, false, _) if app.current_tab == Tab::Segments => {
+            app.segment_state
+                .move_owner(matches!(event.code, InputKeyCode::Char(']')));
+        }
         (InputKeyCode::Char('m'), false, false, _) if app.current_tab == Tab::Segments => {
             app.segment_state.map_view = !app.segment_state.map_view;
         }
@@ -174,7 +184,7 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
         (InputKeyCode::Up, ..)
         | (InputKeyCode::Char('k'), false, false, _)
         | (InputKeyCode::Char('p'), true, ..) => match app.current_tab {
-            Tab::Layout => navigate_layout_up(app, SCROLL_LINE),
+            Tab::Layout => navigate_layout(app, false, SCROLL_LINE),
             Tab::Segments => app.segment_state.move_vertical(false, 1),
             #[cfg(feature = "native")]
             Tab::Query => {
@@ -184,7 +194,7 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
         (InputKeyCode::Down, ..)
         | (InputKeyCode::Char('j'), false, false, _)
         | (InputKeyCode::Char('n'), true, ..) => match app.current_tab {
-            Tab::Layout => navigate_layout_down(app, SCROLL_LINE),
+            Tab::Layout => navigate_layout(app, true, SCROLL_LINE),
             Tab::Segments => app.segment_state.move_vertical(true, 1),
             #[cfg(feature = "native")]
             Tab::Query => {
@@ -192,38 +202,10 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
             }
         },
         (InputKeyCode::PageUp, ..) | (InputKeyCode::Char('v'), _, true, _) => {
-            match app.current_tab {
-                Tab::Layout => navigate_layout_up(app, SCROLL_PAGE),
-                Tab::Segments => app.segment_state.move_vertical(
-                    false,
-                    if app.segment_state.map_view {
-                        app.segment_state.visible_rows
-                    } else {
-                        10
-                    },
-                ),
-                #[cfg(feature = "native")]
-                Tab::Query => {
-                    app.query_state.prepare_prev_page();
-                }
-            }
+            navigate_page(app, false)
         }
         (InputKeyCode::PageDown, ..) | (InputKeyCode::Char('v'), true, ..) => {
-            match app.current_tab {
-                Tab::Layout => navigate_layout_down(app, SCROLL_PAGE),
-                Tab::Segments => app.segment_state.move_vertical(
-                    true,
-                    if app.segment_state.map_view {
-                        app.segment_state.visible_rows
-                    } else {
-                        10
-                    },
-                ),
-                #[cfg(feature = "native")]
-                Tab::Query => {
-                    app.query_state.prepare_next_page();
-                }
-            }
+            navigate_page(app, true)
         }
         (InputKeyCode::Home, ..) | (InputKeyCode::Char('<'), _, true, _) => match app.current_tab {
             Tab::Layout => app.layouts_table_state.select_first(),
@@ -252,10 +234,7 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
         (InputKeyCode::Left, ..)
         | (InputKeyCode::Char('h'), false, false, _)
         | (InputKeyCode::Char('b'), true, ..) => match app.current_tab {
-            Tab::Layout => {
-                app.cursor = app.cursor.parent();
-                app.reset_layout_view_state();
-            }
+            Tab::Layout => app.go_to_parent(),
             Tab::Segments if app.segment_state.map_view => app.segment_state.move_horizontal(false),
             Tab::Segments => app.segment_state.table_state.select_previous(),
             #[cfg(feature = "native")]
@@ -280,7 +259,10 @@ pub(crate) fn handle_normal_mode(app: &mut AppState, event: InputEvent) -> Handl
         },
 
         (InputKeyCode::Char('/'), ..) | (InputKeyCode::Char('s'), true, ..) => {
-            if app.current_tab == Tab::Layout && app.cursor.layout().nchildren() > 0 {
+            if app.current_tab == Tab::Layout
+                && app.array_state.view == ArrayView::Tree
+                && app.cursor.layout().nchildren() > 0
+            {
                 app.key_mode = KeyMode::Search;
             }
         }
@@ -313,22 +295,22 @@ pub(crate) fn handle_search_mode(app: &mut AppState, event: InputEvent) -> Handl
         (InputKeyCode::Up, ..) | (InputKeyCode::Char('p'), true, ..)
             if app.current_tab == Tab::Layout =>
         {
-            navigate_layout_up(app, SCROLL_LINE);
+            navigate_layout(app, false, SCROLL_LINE);
         }
         (InputKeyCode::Down, ..) | (InputKeyCode::Char('n'), true, ..)
             if app.current_tab == Tab::Layout =>
         {
-            navigate_layout_down(app, SCROLL_LINE);
+            navigate_layout(app, true, SCROLL_LINE);
         }
         (InputKeyCode::PageUp, ..) | (InputKeyCode::Char('v'), _, true, _)
             if app.current_tab == Tab::Layout =>
         {
-            navigate_layout_up(app, SCROLL_PAGE);
+            navigate_layout(app, false, SCROLL_PAGE);
         }
         (InputKeyCode::PageDown, ..) | (InputKeyCode::Char('v'), true, ..)
             if app.current_tab == Tab::Layout =>
         {
-            navigate_layout_down(app, SCROLL_PAGE);
+            navigate_layout(app, true, SCROLL_PAGE);
         }
         (InputKeyCode::Home, ..) | (InputKeyCode::Char('<'), _, true, _)
             if app.current_tab == Tab::Layout =>
@@ -371,6 +353,7 @@ mod native {
     use crossterm::event::EventStream;
     use crossterm::event::KeyEventKind;
     use futures::StreamExt;
+    use futures::future::OptionFuture;
     use ratatui::DefaultTerminal;
     use vortex::error::VortexResult;
     use vortex::session::VortexSession;
@@ -379,34 +362,26 @@ mod native {
     use super::*;
 
     async fn run(mut terminal: DefaultTerminal, mut app: AppState) -> VortexResult<()> {
-        // Eagerly load data if the initial layout is flat.
-        if app.cursor.layout().is::<Flat>() {
-            app.load_flat_data().await;
-        }
-
         let mut events = EventStream::new();
+        let mut pending_read = None;
         loop {
+            if let Some(read) = app.take_read() {
+                pending_read = Some(Box::pin(read));
+            }
             terminal.draw(|frame| render_app(&mut app, frame))?;
 
-            // Take the pending query receiver so we can select! on it
-            // without holding a mutable borrow on app.
-            let pending_rx = app.query_state.pending_rx.take();
-
-            let event = if let Some(mut rx) = pending_rx {
-                tokio::select! {
-                    event = events.next() => {
-                        // No query result yet — put the receiver back.
-                        app.query_state.pending_rx = Some(rx);
-                        event
-                    }
-                    result = &mut rx => {
-                        app.query_state.apply_pending_result(result);
-                        // Re-render immediately to show updated results.
-                        continue;
-                    }
+            let event = tokio::select! {
+                event = events.next() => event,
+                Some(result) = OptionFuture::from(pending_read.as_mut()) => {
+                    pending_read = None;
+                    app.finish_read(result);
+                    continue;
                 }
-            } else {
-                events.next().await
+                Some(result) = OptionFuture::from(app.query_state.pending_rx.as_mut()) => {
+                    app.query_state.pending_rx = None;
+                    app.query_state.apply_pending_result(result);
+                    continue;
+                }
             };
 
             let Some(raw_event) = event else {
@@ -427,11 +402,6 @@ mod native {
 
                 if matches!(result, HandleResult::Exit) {
                     return Ok(());
-                }
-
-                // After handling, load flat data if we navigated to a FlatLayout.
-                if app.cursor.layout().is::<Flat>() && app.cached_flat_array.is_none() {
-                    app.load_flat_data().await;
                 }
 
                 // Spawn any pending query execution as a background task.

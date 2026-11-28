@@ -11,6 +11,7 @@ use arrow_cast::display::FormatOptions;
 use ratatui::widgets::TableState;
 use vortex::array::ArrayRef;
 use vortex::array::VortexSessionExecute;
+use vortex::array::buffer::BufferHandle;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
 use vortex::session::VortexSession;
@@ -26,6 +27,7 @@ pub(crate) enum ArrayView {
     #[default]
     Tree,
     Values,
+    Buffers,
 }
 
 #[derive(Default)]
@@ -33,11 +35,12 @@ pub(crate) struct ArrayState {
     pub view: ArrayView,
     pub nodes: Vec<ArrayNode>,
     pub tree_state: TableState,
-    pub value_row: usize,
+    pub value_row: u64,
     pub value_column: usize,
     pub values_state: TableState,
     pub viewport_rows: usize,
-    page: Option<(usize, usize, Result<ValuePage, String>)>,
+    page: Option<(u64, Result<ValuePage, String>)>,
+    pub buffers: BufferView,
 }
 
 pub(crate) struct ArrayNode {
@@ -49,7 +52,7 @@ pub(crate) struct ArrayNode {
 }
 
 pub(crate) struct ValuePage {
-    pub start: usize,
+    pub start: u64,
     pub columns: Vec<(String, DType)>,
     pub rows: Vec<Vec<String>>,
 }
@@ -63,8 +66,9 @@ impl ArrayState {
         {
             return;
         }
+        let requested_view = self.nodes.is_empty().then_some(self.view);
         *self = Self::default();
-        self.view = if stats_table {
+        self.view = if stats_table || requested_view == Some(ArrayView::Values) {
             ArrayView::Values
         } else {
             ArrayView::Tree
@@ -77,11 +81,7 @@ impl ArrayState {
             array.clone(),
         )];
         while let Some((name, path, prefix, indent, array)) = stack.pop() {
-            let children = array
-                .children_names()
-                .into_iter()
-                .zip(array.children())
-                .collect::<Vec<_>>();
+            let children = array.named_children();
             let count = children.len();
             for (index, (name, child)) in children.into_iter().enumerate().rev() {
                 let last = index + 1 == count;
@@ -102,6 +102,9 @@ impl ArrayState {
             });
         }
         self.tree_state.select_first();
+        if requested_view == Some(ArrayView::Buffers) {
+            self.open_buffers();
+        }
     }
 
     pub fn selected(&self) -> Option<&ArrayNode> {
@@ -113,76 +116,141 @@ impl ArrayState {
         )
     }
 
-    pub fn move_vertical(&mut self, down: bool, amount: usize) {
-        if self.view == ArrayView::Tree {
-            let index = self.tree_state.selected().unwrap_or_default();
-            let next = if down {
-                index
-                    .saturating_add(amount)
-                    .min(self.nodes.len().saturating_sub(1))
-            } else {
-                index.saturating_sub(amount)
-            };
-            if next != index {
-                self.value_row = 0;
-                self.value_column = 0;
-                self.values_state = TableState::default();
-            }
-            self.tree_state.select(Some(next));
-        } else {
-            let last = self
+    pub fn open_buffers(&mut self) {
+        if self.view != ArrayView::Buffers {
+            self.buffers = self
                 .selected()
-                .map_or(0, |node| node.array.len().saturating_sub(1));
-            self.value_row = if down {
-                self.value_row.saturating_add(amount).min(last)
-            } else {
-                self.value_row.saturating_sub(amount)
-            };
+                .map(|node| BufferView::new(&node.array))
+                .unwrap_or_default();
+            self.view = ArrayView::Buffers;
         }
     }
 
-    pub fn move_column(&mut self, right: bool) {
-        let count = self.selected().map_or(1, |node| match node.array.dtype() {
-            DType::Struct(fields, _) => fields.nfields().max(1),
-            _ => 1,
-        });
-        self.value_column = if right {
-            (self.value_column + 1).min(count - 1)
-        } else {
-            self.value_column.saturating_sub(1)
-        };
+    pub fn move_vertical(&mut self, down: bool, amount: u64, layout_rows: u64) {
+        match self.view {
+            ArrayView::Tree => {
+                let index = self.tree_state.selected().unwrap_or_default();
+                let next = move_index(index, down, amount, self.nodes.len());
+                if next != index {
+                    self.value_row = 0;
+                    self.value_column = 0;
+                    self.page = None;
+                }
+                self.tree_state.select(Some(next));
+            }
+            ArrayView::Buffers => self.buffers.scroll(down, amount),
+            ArrayView::Values => {
+                let count = self
+                    .selected()
+                    .map_or(layout_rows, |node| node.array.len() as u64);
+                self.value_row = if down {
+                    self.value_row
+                        .saturating_add(amount)
+                        .min(count.saturating_sub(1))
+                } else {
+                    self.value_row.saturating_sub(amount)
+                };
+            }
+        }
+    }
+
+    pub fn move_column(&mut self, right: bool, layout_dtype: &DType) {
+        if self.view == ArrayView::Buffers {
+            self.buffers.select(right);
+        } else if self.view == ArrayView::Values {
+            let dtype = self
+                .selected()
+                .map_or(layout_dtype, |node| node.array.dtype());
+            let count = match dtype {
+                DType::Struct(fields, _) => fields.nfields(),
+                _ => 1,
+            };
+            self.value_column = move_index(self.value_column, right, 1, count);
+        }
+    }
+
+    pub fn page_start(&self) -> u64 {
+        self.value_row / VALUE_PAGE_SIZE as u64 * VALUE_PAGE_SIZE as u64
     }
 
     pub fn load_page(&mut self, session: &VortexSession) {
-        let Some(node) = self.selected() else {
-            return;
-        };
-        let index = self.tree_state.selected().unwrap_or_default();
-        let start = self.value_row / VALUE_PAGE_SIZE * VALUE_PAGE_SIZE;
-        if self
-            .page
-            .as_ref()
-            .is_some_and(|(cached_index, cached_start, _)| {
-                *cached_index == index && *cached_start == start
-            })
-        {
+        if self.page().is_some() {
             return;
         }
-        let page = ValuePage::load(&node.array, start, session).map_err(|error| error.to_string());
-        self.page = Some((index, start, page));
+        let Some(node) = self.selected() else { return };
+        let start = self.page_start();
+        let page = usize::try_from(start)
+            .map_err(Into::into)
+            .and_then(|start| ValuePage::load(&node.array, start, session));
+        self.set_page(start, page);
+    }
+
+    pub fn set_page(&mut self, start: u64, page: VortexResult<ValuePage>) {
+        self.page = Some((start, page.map_err(|error| error.to_string())));
         self.values_state = TableState::default();
     }
 
     pub fn page(&self) -> Option<Result<&ValuePage, &str>> {
         self.page
             .as_ref()
-            .map(|(_, _, page)| page.as_ref().map_err(String::as_str))
+            .filter(|(start, _)| *start == self.page_start())
+            .map(|(_, page)| page.as_ref().map_err(String::as_str))
+    }
+}
+
+fn move_index(index: usize, forward: bool, amount: u64, count: usize) -> usize {
+    let amount = usize::try_from(amount).unwrap_or(usize::MAX);
+    if forward {
+        index.saturating_add(amount).min(count.saturating_sub(1))
+    } else {
+        index.saturating_sub(amount)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BufferView {
+    pub handles: Vec<BufferHandle>,
+    pub names: Vec<String>,
+    pub index: usize,
+    pub offset: usize,
+    pub bytes_per_row: usize,
+}
+
+impl BufferView {
+    fn new(array: &ArrayRef) -> Self {
+        Self {
+            handles: array.buffer_handles(),
+            names: array.buffer_names(),
+            bytes_per_row: 16,
+            ..Default::default()
+        }
+    }
+
+    fn select(&mut self, right: bool) {
+        let index = move_index(self.index, right, 1, self.handles.len());
+        if index != self.index {
+            self.index = index;
+            self.offset = 0;
+        }
+    }
+
+    fn scroll(&mut self, down: bool, amount: u64) {
+        let width = self.bytes_per_row.max(1);
+        let rows = self
+            .handles
+            .get(self.index)
+            .map_or(0, |handle| handle.len().div_ceil(width));
+        self.offset = move_index(self.offset / width, down, amount, rows) * width;
     }
 }
 
 impl ValuePage {
     fn load(array: &ArrayRef, start: usize, session: &VortexSession) -> VortexResult<Self> {
         let end = start.saturating_add(VALUE_PAGE_SIZE).min(array.len());
+        Self::format(array.slice(start..end)?, start as u64, session)
+    }
+
+    pub fn format(array: ArrayRef, start: u64, session: &VortexSession) -> VortexResult<Self> {
         let columns = match array.dtype() {
             DType::Struct(fields, _) if fields.nfields() > 0 => fields
                 .names()
@@ -195,9 +263,7 @@ impl ValuePage {
         };
         // Decode only this page, once. Arrow formatters then reuse materialized buffers,
         // including nested children and validity, for all of the displayed cells.
-        let array = array
-            .slice(start..end)?
-            .execute_arrow(None, &mut session.create_execution_ctx())?;
+        let array = array.execute_arrow(None, &mut session.create_execution_ctx())?;
         let fields = array
             .as_any()
             .downcast_ref::<StructArray>()

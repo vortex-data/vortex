@@ -58,6 +58,7 @@ pub struct LayoutCursor {
     segment_map: Arc<[SegmentSpec]>,
     segment_source: Arc<dyn SegmentSource>,
     breadcrumb: String,
+    is_stats_table: bool,
     summary: OnceLock<LayoutSummary>,
     children: OnceLock<Vec<LayoutSummary>>,
 }
@@ -108,10 +109,15 @@ impl LayoutCursor {
     ) -> Self {
         let mut layout = Arc::clone(footer.layout());
         let mut breadcrumb = String::from("root");
+        let mut is_stats_table = false;
 
         // Traverse the layout tree at each element of the path. Path components index into the
         // serialized (present) children, matching the order shown in the browser.
         for component in path.iter().copied() {
+            is_stats_table = match layout.as_opt::<Zoned>() {
+                Some(zoned) => (1..=zoned.zone_maps().len()).contains(&component),
+                None => layout.is::<LegacyStats>() && component == 1,
+            };
             breadcrumb.push_str(" / ");
             breadcrumb.push_str(
                 &layout
@@ -134,6 +140,7 @@ impl LayoutCursor {
             layout,
             segment_source,
             breadcrumb,
+            is_stats_table,
             summary: OnceLock::new(),
             children: OnceLock::new(),
         }
@@ -217,12 +224,7 @@ impl LayoutCursor {
     /// The statistics tables of a zoned layout are its children after the first, one for each
     /// zone map.
     pub fn is_stats_table(&self) -> bool {
-        let parent = self.parent();
-        let child = self.path.last().copied().unwrap_or_default();
-        match parent.layout().as_opt::<Zoned>() {
-            Some(zoned) => (1..=zoned.zone_maps().len()).contains(&child),
-            None => parent.layout().is::<LegacyStats>() && child == 1,
-        }
+        self.is_stats_table
     }
 
     /// Get the data type of the current layout.
@@ -296,7 +298,10 @@ pub struct AppState {
     /// State for the physical segment browser.
     pub segment_state: SegmentState,
 
+    pub(crate) byte_lanes: bool,
     pub(crate) array_state: ArrayState,
+    pub(super) pending_read: Option<super::read::ReadKind>,
+    pub(super) flat_error: Option<String>,
 
     /// Cached array data for the current FlatLayout, loaded asynchronously on WASM.
     pub cached_flat_array: Option<ArrayRef>,
@@ -320,13 +325,30 @@ impl AppState {
         }
     }
 
+    pub(crate) fn go_to_parent(&mut self) {
+        if let Some(&index) = self.cursor.path.last() {
+            self.cursor = self.cursor.parent();
+            self.reset_layout_view_state();
+            self.layouts_table_state.select(Some(index));
+        }
+    }
+
+    pub(crate) fn show_layout_segments(&mut self) {
+        let scope = (
+            self.cursor.path.clone(),
+            self.cursor.breadcrumb().to_string(),
+        );
+        self.segment_state.set_scope(Some(scope), self.vxf.footer());
+        self.current_tab = Tab::Segments;
+    }
+
     pub(crate) fn open_selected_segment(&mut self) {
         self.segment_state.load(self.vxf.footer());
         self.segment_state.clamp_selection();
         let Some(owner) = self
             .segment_state
             .selected()
-            .and_then(|entry| entry.owners.first())
+            .and_then(|entry| entry.owners.get(self.segment_state.owner_index()))
         else {
             return;
         };
@@ -402,8 +424,11 @@ impl AppState {
             current_tab: Tab::default(),
             layouts_table_state: TableState::default().with_selected(Some(0)),
             segment_state: SegmentState::default(),
+            byte_lanes: false,
             array_state: ArrayState::default(),
             cached_flat_array: None,
+            pending_read: None,
+            flat_error: None,
             cached_flatbuffer_size: None,
             query_state: super::ui::QueryState::default(),
             file_path,
@@ -434,8 +459,11 @@ impl AppState {
             current_tab: Tab::default(),
             layouts_table_state: TableState::default().with_selected(Some(0)),
             segment_state: SegmentState::default(),
+            byte_lanes: false,
             array_state: ArrayState::default(),
             cached_flat_array: None,
+            pending_read: None,
+            flat_error: None,
             cached_flatbuffer_size: None,
         })
     }
@@ -449,63 +477,12 @@ impl AppState {
     /// Reset the layout view state after navigating to a different layout.
     ///
     /// This resets the list selection to the first item and clears any scroll offset.
-    /// The caller is responsible for awaiting `load_flat_data()` afterward if the
-    /// new layout is a [`Flat`].
     pub fn reset_layout_view_state(&mut self) {
         self.layouts_table_state = TableState::default().with_selected(Some(0));
         self.array_state = ArrayState::default();
         self.cached_flat_array = None;
         self.cached_flatbuffer_size = None;
-    }
-
-    /// Asynchronously load and cache the flat layout array data and flatbuffer size.
-    #[cfg(feature = "native")]
-    pub(crate) async fn load_flat_data(&mut self) {
-        use vortex::array::MaskFuture;
-        use vortex::array::serde::SerializedArray;
-        use vortex::expr::root;
-
-        let layout = &Arc::clone(self.cursor.layout());
-        let row_count = layout.row_count();
-
-        // Load the array.
-        let reader = layout
-            .new_reader(
-                "".into(),
-                self.vxf.segment_source(),
-                &self.session,
-                &Default::default(),
-            )
-            .vortex_expect("Failed to create reader");
-        let expr = root()
-            .bind(reader.dtype())
-            .vortex_expect("root must bind against the layout dtype");
-        let array = reader
-            .projection_evaluation(
-                &(0..row_count),
-                &expr,
-                MaskFuture::new_true(
-                    usize::try_from(row_count).vortex_expect("row_count overflowed usize"),
-                ),
-            )
-            .vortex_expect("Failed to construct projection")
-            .await
-            .vortex_expect("Failed to read flat array");
-        self.cached_flat_array = Some(array);
-
-        // Load the flatbuffer size.
-        let segment_id = layout.as_::<Flat>().segment_id();
-        let segment = self
-            .cursor
-            .segment_source
-            .request(segment_id)
-            .await
-            .vortex_expect("Failed to read segment");
-        self.cached_flatbuffer_size = Some(
-            SerializedArray::try_from(segment)
-                .vortex_expect("Failed to parse segment")
-                .metadata()
-                .len(),
-        );
+        self.pending_read = None;
+        self.flat_error = None;
     }
 }

@@ -51,11 +51,24 @@ pub(super) fn segments_ui(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         Constraint::Min(0),
     ])
     .areas(area);
+    let scope = app
+        .segment_state
+        .scope
+        .as_ref()
+        .map(|(_, name)| format!(" · {name} · Esc all segments"));
     Line::from(format!(
-        " {} segments · {} data · {} between segments · m: map/table",
+        " {} {} · {} data{}",
         entries.len(),
+        if entries.len() == 1 {
+            "segment"
+        } else {
+            "segments"
+        },
         format_size(size, DECIMAL),
-        format_size(gaps, DECIMAL)
+        scope.unwrap_or_else(|| format!(
+            " · {} between segments · m map/table",
+            format_size(gaps, DECIMAL)
+        ))
     ))
     .render(summary, buf);
     if map_height > 0 {
@@ -86,7 +99,12 @@ pub(super) fn segments_ui(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         render_table(&mut app.segment_state, table, buf);
     }
     if !details.is_empty() {
-        render_details(app.segment_state.selected(), details, buf);
+        render_details(
+            app.segment_state.selected(),
+            app.segment_state.owner_index(),
+            details,
+            buf,
+        );
     }
 }
 
@@ -108,15 +126,24 @@ fn render_table(state: &mut SegmentState, area: Rect, buf: &mut Buffer) {
     let inner = block.inner(area);
     block.render(area, buf);
     if entries.is_empty() {
-        Paragraph::new("This file has no data segments.")
-            .wrap(Wrap { trim: false })
-            .render(inner, buf);
+        Paragraph::new(if state.scope.is_some() {
+            "This layout has no data segments."
+        } else {
+            "This file has no data segments."
+        })
+        .wrap(Wrap { trim: false })
+        .render(inner, buf);
         return;
     }
+    state.visible_rows = usize::from(inner.height.saturating_sub(2)).max(1);
     let medium = inner.width >= 65;
     let show_gap = inner.width >= 90;
-    let id_width =
-        u16::try_from(entries.len().saturating_sub(1).to_string().len().max(2)).unwrap_or(10);
+    let max_id = entries
+        .iter()
+        .map(|entry| *entry.id)
+        .max()
+        .unwrap_or_default();
+    let id_width = u16::try_from(max_id.to_string().len().max(2)).unwrap_or(10);
     let mut headings = vec!["ID", "Layout"];
     let mut widths = vec![Constraint::Length(id_width), Constraint::Min(10)];
     if medium {
@@ -186,11 +213,11 @@ fn render_table(state: &mut SegmentState, area: Rect, buf: &mut Buffer) {
     );
 }
 
-fn render_details(entry: Option<&SegmentEntry>, area: Rect, buf: &mut Buffer) {
+fn render_details(entry: Option<&SegmentEntry>, owner_index: usize, area: Rect, buf: &mut Buffer) {
     let Some(entry) = entry else {
         return;
     };
-    let owner = entry.owners.first();
+    let owner = entry.owners.get(owner_index);
     let range = entry.spec.byte_range();
     let mut lines = if area.width >= 60 {
         vec![
@@ -255,6 +282,7 @@ fn render_details(entry: Option<&SegmentEntry>, area: Rect, buf: &mut Buffer) {
                     .fg(dtype_color(&owner.dtype)),
             );
         } else {
+            lines.insert(1, Line::from(owner.name.clone()).cyan().bold());
             lines.extend(dtype_details(&owner.dtype));
             lines.push(Line::default());
             lines.push(
@@ -276,7 +304,15 @@ fn render_details(entry: Option<&SegmentEntry>, area: Rect, buf: &mut Buffer) {
     }
     let mut block = container(" Selection ");
     if owner.is_some() {
-        block = block.title_bottom(" Enter to open layout ");
+        block = if entry.owners.len() > 1 {
+            block.title_bottom(format!(
+                " [ ] owner {}/{} · Enter open ",
+                owner_index + 1,
+                entry.owners.len()
+            ))
+        } else {
+            block.title_bottom(" Enter to open layout ")
+        };
     }
     Paragraph::new(lines)
         .block(block)

@@ -19,6 +19,8 @@ use crate::browse::ui::dtype::dtype_color;
 use crate::browse::ui::dtype::dtype_details;
 use crate::browse::ui::dtype::dtype_label;
 use crate::browse::ui::dtype::dtype_summary;
+use crate::browse::ui::file_map::cell_range;
+use crate::browse::ui::file_map::data_extent;
 use crate::browse::ui::format::row_count_label;
 use crate::browse::ui::theme::selection_style;
 
@@ -83,6 +85,18 @@ pub(super) fn render_children_list(app: &mut AppState, area: Rect, buf: &mut Buf
     } else {
         (area, None)
     };
+    if app.byte_lanes && count > 0 {
+        render_lanes(app, &visible, list_area, buf);
+        if let (Some(detail), Some(index)) = (detail_area, selected) {
+            render_selection(
+                &app.cursor.children()[visible[index]],
+                app.cursor.total_size(),
+                detail,
+                buf,
+            );
+        }
+        return;
+    }
     let mut block = container(format!(
         " Child layouts · {count}/{} ",
         app.cursor.children().len()
@@ -187,6 +201,58 @@ pub(super) fn render_children_list(app: &mut AppState, area: Rect, buf: &mut Buf
             detail,
             buf,
         );
+    }
+}
+
+fn render_lanes(app: &mut AppState, visible: &[usize], area: Rect, buf: &mut Buffer) {
+    let segments = app.vxf.footer().segment_map();
+    let extent = data_extent(segments);
+    let block = container(" Layout byte ranges ")
+        .title_bottom(format!(" 0 .. {} bytes · m table ", extent));
+    let inner = block.inner(area);
+    block.render(area, buf);
+    if inner.is_empty() {
+        return;
+    }
+
+    let height = usize::from(inner.height);
+    let selected = app.layouts_table_state.selected().unwrap_or_default();
+    let offset = app.layouts_table_state.offset_mut();
+    *offset = (*offset)
+        .min(selected)
+        .max((selected + 1).saturating_sub(height))
+        .min(visible.len().saturating_sub(height));
+    let [labels, bars] = Layout::horizontal([
+        Constraint::Length((inner.width / 3).min(30)),
+        Constraint::Fill(1),
+    ])
+    .areas(inner);
+
+    for (line, &index) in visible.iter().skip(*offset).take(height).enumerate() {
+        let child = &app.cursor.children()[index];
+        let row = inner.y + u16::try_from(line).unwrap_or_default();
+        let selected = *offset + line == selected;
+        let label = Rect::new(labels.x, row, labels.width, 1);
+        let style = if selected {
+            selection_style()
+        } else {
+            Style::new().fg(dtype_color(child.layout.dtype()))
+        };
+        Line::from(format!(
+            "{} {}",
+            if selected { "›" } else { " " },
+            child.name
+        ))
+        .style(style)
+        .render(label, buf);
+
+        let mut cells = vec!['·'; usize::from(bars.width)];
+        for id in &child.segments {
+            cells[cell_range(&segments[**id as usize], extent, bars.width)].fill('━');
+        }
+        Line::from(cells.into_iter().collect::<String>())
+            .style(style)
+            .render(Rect::new(bars.x, row, bars.width, 1), buf);
     }
 }
 

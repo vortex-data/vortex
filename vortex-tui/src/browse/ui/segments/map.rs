@@ -31,7 +31,12 @@ pub(super) fn render_map(state: &mut SegmentState, area: Rect, buf: &mut Buffer)
         .min(state.groups.len().saturating_sub(columns));
     block.render(area, buf);
     if columns == 0 {
-        Paragraph::new("This file has no data segments.").render(inner, buf);
+        Paragraph::new(if state.scope.is_some() {
+            "This layout has no data segments."
+        } else {
+            "This file has no data segments."
+        })
+        .render(inner, buf);
         return;
     }
     let areas = Layout::horizontal(vec![

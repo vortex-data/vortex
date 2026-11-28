@@ -3,8 +3,8 @@
 
 .PHONY: serve clean-web
 
-web/pkg: src/**/*.rs Cargo.toml
-	wasm-pack build --target web --no-default-features --out-dir web/pkg
+web/pkg: $(shell find src -name '*.rs') Cargo.toml
+	wasm-pack build --target web --out-dir web/pkg -- --no-default-features
 
 serve: web/pkg
 	@echo "Open http://localhost:8000"

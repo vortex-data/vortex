@@ -62,7 +62,10 @@ segments at their file offsets; gaps remain visible, and the map ends at the las
 Use `↑`/`↓` or `j`/`k` to select, `Enter`/`→`/`l` to explore, and `←`/`h` to return to the
 parent. Breadcrumbs show the current path. Press `/` to filter child names, `Esc` to clear the
 filter, and `Tab` to switch between layouts, segments, and SQL queries (native builds).
-Columns and the selection pane adapt to the terminal width.
+Press `v` to preview rows of the current layout, including the file root. Use `Home` or `End`
+to jump to either end, `[` or `]` to select a column, and `Esc` to return. Each read requests
+up to 100 rows. Press `m` in the child list to compare the children's byte ranges on a shared
+file-offset scale. Filtering and opening children work in both views.
 
 Dtypes use compact labels such as `ts[µs]?`, `list<i64>`, and `dec(38,2)`. A trailing `?`
 means nullable; `tz` on a timestamp indicates a timezone, which is shown in full in the
@@ -70,7 +73,9 @@ selection pane along with the storage type. Nested types show their child types 
 
 The Segments tab opens a navigable map with columns side by side and their segments stacked
 below. Use `←`/`→` or `h`/`l` to move between columns, `↑`/`↓` or `j`/`k` to move between
-segments, and `Enter` to open the selected segment's first referencing layout. Press `m` to
+segments, and `Enter` to open the referencing layout. Use `[` and `]` to choose among shared
+references. From a layout, press `s` to see just its subtree's segments, then `Esc` for all
+segments in the file. Press `m` to
 switch to a table in physical file order; both views share selection and highlight the same
 byte range. The selection pane shows exact offsets, row range, alignment, and preceding gap.
 Shared segments appear once, with their additional references listed in the selection pane;
@@ -80,6 +85,8 @@ jump to the first/last physical segment.
 Inside a flat layout, the encoding tree shows each array's encoding, dtype, row count, and size.
 Select an array with `↑`/`↓`, then press `v` or `Enter` to inspect its values; `t` or `Esc`
 returns to the tree. This also works for child arrays such as dictionary codes and values.
+Press `b` on an array to inspect its buffers by offset, hex bytes, and printable ASCII. Use
+`[` or `]` to switch buffers, the arrow and page keys to scroll, and `Home` or `End` to jump.
 The values table shows row numbers and typed columns, quotes strings, and marks nulls explicitly.
 Use `PageUp`/`PageDown` and `Home`/`End` to browse rows, and `[`/`]` to select columns.
 The selected cell has a wider preview below the table. Values are decoded and cached in pages

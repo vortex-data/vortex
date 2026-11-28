@@ -89,7 +89,7 @@ fn tree_selection_controls_which_array_is_previewed() -> VortexResult<()> {
     let mut state = ArrayState::default();
     state.load(&array, false);
     assert_eq!(state.nodes.len(), 3);
-    state.move_vertical(true, 2);
+    state.move_vertical(true, 2, 0);
     state.view = ArrayView::Values;
     state.load_page(&VortexSession::default());
     let page = state
@@ -97,7 +97,7 @@ fn tree_selection_controls_which_array_is_previewed() -> VortexResult<()> {
         .ok_or_else(|| vortex::error::vortex_err!("Missing page"))?
         .map_err(|error| vortex::error::vortex_err!("{error}"))?;
     assert_eq!(page.rows, vec![vec!["3"], vec!["4"]]);
-    state.move_vertical(true, usize::MAX);
+    state.move_vertical(true, u64::MAX, 0);
     assert_eq!(state.value_row, 1);
     state.load(&buffer![8_i32].into_array(), false);
     assert_eq!(state.value_row, 0);

@@ -14,6 +14,7 @@ version = { workspace = true }
 [features]
 default = ["native"]
 native = [
+    "dep:anyhow",
     "dep:arrow-schema",
     "dep:clap",
     "dep:crossterm",
@@ -21,6 +22,8 @@ native = [
     "dep:env_logger",
     "dep:indicatif",
     "dep:parquet",
+    "dep:serde",
+    "dep:serde_json",
     "dep:tokio",
     "dep:vortex-datafusion",
     "ratatui/crossterm",
@@ -39,7 +42,6 @@ test = false
 
 [dependencies]
 # Shared dependencies
-anyhow = { workspace = true }
 arrow-array = { workspace = true }
 arrow-cast = { workspace = true }
 flatbuffers = { workspace = true }
@@ -47,9 +49,7 @@ futures = { workspace = true }
 fuzzy-matcher = { workspace = true }
 humansize = { workspace = true }
 itertools = { workspace = true }
-ratatui = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
+ratatui = { workspace = true, features = ["std"] }
 vortex = { version = "0.1.0", path = "../vortex", default-features = false, features = [
     "files",
     "parquet-variant",
@@ -58,6 +58,7 @@ vortex = { version = "0.1.0", path = "../vortex", default-features = false, feat
 vortex-arrow = { workspace = true }
 
 # Native-only dependencies (gated behind "native" feature)
+anyhow = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"], optional = true }
 crossterm = { workspace = true, features = ["event-stream"], optional = true }
@@ -65,6 +66,8 @@ datafusion = { workspace = true, optional = true }
 env_logger = { workspace = true, optional = true }
 indicatif = { workspace = true, features = ["futures"], optional = true }
 parquet = { workspace = true, features = ["arrow", "async"], optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
     "rt-multi-thread",
     "macros",
@@ -74,6 +77,8 @@ vortex-datafusion = { workspace = true, optional = true }
 # WASM-only dependencies
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1.7"
+# Select browser entropy for rand used by Vortex encodings.
+getrandom = { version = "0.4", features = ["wasm_js"] }
 ratzilla = "0.3"
 wasm-bindgen = "0.2.108"
 wasm-bindgen-futures = { workspace = true }

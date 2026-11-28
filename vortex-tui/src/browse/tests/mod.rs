@@ -97,8 +97,11 @@ fn app_with_footer(footer: Footer) -> AppState {
         current_tab: Tab::Layout,
         layouts_table_state: TableState::default().with_selected(Some(0)),
         segment_state: Default::default(),
+        byte_lanes: false,
         array_state: Default::default(),
         cached_flat_array: None,
+        pending_read: None,
+        flat_error: None,
         cached_flatbuffer_size: None,
         #[cfg(feature = "native")]
         query_state: Default::default(),

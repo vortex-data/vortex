@@ -23,8 +23,10 @@ use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::session::LayoutSessionExt;
 
 use super::arrays::render_array;
+use super::arrays::render_values;
 use super::file_map::render_file_map;
 use crate::browse::app::AppState;
+use crate::browse::arrays::ArrayView;
 
 mod children;
 use children::render_children_list;
@@ -57,6 +59,9 @@ pub fn render_layouts(app_state: &mut AppState, area: Rect, buf: &mut Buffer) {
         .selected()
         .and_then(|index| visible.get(index.min(visible.len().saturating_sub(1))));
     let segments = match selected {
+        _ if app_state.array_state.view == ArrayView::Values => {
+            &app_state.cursor.summary().segments
+        }
         Some(&index) => app_state.cursor.children()[index].segments.as_slice(),
         None if app_state.cursor.children().is_empty() => &app_state.cursor.summary().segments,
         None => &[],
@@ -68,6 +73,8 @@ pub fn render_layouts(app_state: &mut AppState, area: Rect, buf: &mut Buffer) {
     // Render the list view if the layout has children
     if app_state.cursor.layout().is::<Flat>() {
         render_array(app_state, detail_area, buf);
+    } else if app_state.array_state.view == ArrayView::Values {
+        render_values(app_state, detail_area, buf);
     } else {
         render_children_list(app_state, detail_area, buf);
     }
