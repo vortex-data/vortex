@@ -315,18 +315,19 @@ pub unsafe fn pack_bool_word_sse2(bools: &[bool; 64]) -> u64 {
 #[target_feature(enable = "avx2")]
 pub unsafe fn pack_bool_word_avx2(bools: &[bool; 64]) -> u64 {
     use std::arch::x86_64::__m256i;
+    use std::arch::x86_64::__m512i;
     use std::arch::x86_64::_mm256_cmpeq_epi8;
-    use std::arch::x86_64::_mm256_loadu_si256;
     use std::arch::x86_64::_mm256_movemask_epi8;
     use std::arch::x86_64::_mm256_setzero_si256;
 
-    let ptr = bools.as_ptr().cast::<u8>();
+    // A single load gives AVX-512 callers a 64-byte stride and compact load displacements
+    // when LLVM fuses the masks. AVX2 callers lower the load to two 32-byte accesses.
+    // SAFETY: the array holds 64 initialized bytes, and both vector types accept any bit pattern.
+    let [lo, hi] = unsafe {
+        let word = bools.as_ptr().cast::<__m512i>().read_unaligned();
+        std::mem::transmute::<__m512i, [__m256i; 2]>(word)
+    };
     let zero = _mm256_setzero_si256();
-
-    // SAFETY: both 32-byte loads are within the 64-byte array.
-    let lo = unsafe { _mm256_loadu_si256(ptr.cast::<__m256i>()) };
-    // SAFETY: see above.
-    let hi = unsafe { _mm256_loadu_si256(ptr.add(32).cast::<__m256i>()) };
 
     // `cmpeq` against zero sets 0xFF for *false* bytes; invert to get the truthy mask.
     let lo_mask = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(lo, zero)) as u32) as u64;
