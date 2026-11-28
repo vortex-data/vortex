@@ -504,7 +504,7 @@ impl SparseData {
             return Ok(
                 ConstantArray::new(Scalar::null(array.dtype().clone()), array.len()).into_array(),
             );
-        } else if fill_value.as_ref().is_some_and(Scalar::is_null)
+        } else if (fill_value.as_ref().is_some_and(Scalar::is_null) && !mask.all_true())
             || mask.false_count() as f64 > (0.9 * mask.len() as f64)
         {
             // Array is dominated by NULL but has non-NULL values
@@ -974,5 +974,36 @@ mod test {
         ]);
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn encode_null_fill_all_valid() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let original =
+            PrimitiveArray::new(buffer![1.0f64, 2.0, 3.0, 4.0], Validity::AllValid).into_array();
+        let encoded = Sparse::encode(
+            &original,
+            Some(Scalar::null(original.dtype().clone())),
+            &mut ctx,
+        )?;
+        assert_arrays_eq!(&encoded, &original, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn encode_null_fill_below_threshold() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let original = PrimitiveArray::from_option_iter([Some(10i32), None, Some(20), None, None])
+            .into_array();
+        let encoded = Sparse::encode(
+            &original,
+            Some(Scalar::null(original.dtype().clone())),
+            &mut ctx,
+        )?;
+        let sparse = encoded.as_opt::<Sparse>().expect("expected Sparse");
+        assert!(sparse.fill_scalar().is_null());
+        assert_eq!(sparse.patches().num_patches(), 2);
+        assert_arrays_eq!(&encoded, &original, &mut ctx);
+        Ok(())
     }
 }
