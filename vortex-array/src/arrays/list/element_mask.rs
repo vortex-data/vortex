@@ -30,34 +30,36 @@ pub fn element_mask_from_offsets<O: IntegerPType>(
     }
 
     let mut bits = BitBufferMut::new_unset(len);
-    let mut fill = |start: usize, stop: usize| {
+    let mut fill = |start: O, stop: O| {
         bits.fill_range(
-            offsets[start].as_() - elements.start,
-            offsets[stop].as_() - elements.start,
+            start.as_() - elements.start,
+            stop.as_() - elements.start,
             true,
         );
     };
     match lists {
-        Mask::AllTrue(rows) => fill(0, *rows),
+        Mask::AllTrue(rows) => fill(offsets[0], offsets[*rows]),
         Mask::AllFalse(_) => unreachable!("handled above"),
         Mask::Values(values) => {
             if let Some(runs) = values.cached_slices() {
                 for &(start, stop) in runs {
-                    fill(start, stop);
+                    fill(offsets[start], offsets[stop]);
                 }
             } else if values.true_count() / (lists.false_count() + 1) >= 8 {
                 // Even if every unset bit separates two runs, the average run has at least eight rows.
                 for (start, stop) in values.bit_buffer().set_slices() {
-                    fill(start, stop);
+                    fill(offsets[start], offsets[stop]);
                 }
             } else if let Some(indices) = values.cached_indices() {
                 for &row in indices {
-                    fill(row, row + 1);
+                    fill(offsets[row], offsets[row + 1]);
                 }
             } else {
-                values
-                    .bit_buffer()
-                    .for_each_set_index(|row| fill(row, row + 1));
+                for (bounds, selected) in offsets.windows(2).zip(values.bit_buffer().iter()) {
+                    if selected {
+                        fill(bounds[0], bounds[1]);
+                    }
+                }
             }
         }
     }
