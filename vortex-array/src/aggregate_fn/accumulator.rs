@@ -344,11 +344,17 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
             "Aggregate {} has a different partial dtype for a nullable input",
             self.aggregate_fn,
         );
+        vortex_ensure_eq!(
+            nullable.return_dtype,
+            self.dtypes.return_dtype,
+            "Aggregate {} has a different return dtype for a nullable input",
+            self.aggregate_fn,
+        );
         // Bind this call to the logical input dtype while keeping the running partial. Summing
         // the batch independently could hide an overflowing prefix when later values cancel it.
-        let stored_dtypes = std::mem::replace(&mut self.dtypes, nullable);
+        let stored_dtype = std::mem::replace(&mut self.dtypes.dtype, nullable.dtype);
         let result = self.accumulate(&masked, ctx);
-        self.dtypes = stored_dtypes;
+        self.dtypes.dtype = stored_dtype;
         result
     }
 

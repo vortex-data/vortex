@@ -261,11 +261,9 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
     ///
     /// The default semantics accumulate a masked batch, whose dtype is the input dtype made
     /// nullable, into the same partial state. An aggregate that keeps them must therefore have the
-    /// same [`partial_dtype`] for a nullable input as for the non-nullable input. An aggregate
+    /// same partial and return dtypes for a nullable input as for the non-nullable input. An aggregate
     /// whose result is not a function of the logical values, such as the size of the stored
     /// array, overrides this to define its own semantics.
-    ///
-    /// [`partial_dtype`]: AggregateFnVTable::partial_dtype
     fn try_accumulate_defined(
         &self,
         _args: AggregateArgs<'_, Self::Options>,

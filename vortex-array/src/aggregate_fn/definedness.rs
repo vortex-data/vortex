@@ -19,8 +19,7 @@
 //! - By default, undefined rows read as null: the result equals aggregating the batch masked by
 //!   the definedness. This suits every aggregate of the logical values, such as a minimum, a sum or a
 //!   null count. The masked batch has the input dtype made nullable, so an aggregate that keeps
-//!   the default must have the same partial dtype for a nullable input as for the non-nullable
-//!   input.
+//!   the default must preserve both its partial and result dtypes when the input becomes nullable.
 //! - An aggregate that describes the stored array rather than its logical values defines its own
 //!   semantics. [`UncompressedSizeInBytes`] measures the bytes the batch holds, which definedness
 //!   does not change, so it ignores the definedness.
@@ -156,11 +155,11 @@ mod tests {
     use crate::ArrayRef;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
-    use crate::aggregate_fn::AggregateDTypes;
     use crate::aggregate_fn::AggregateFnRef;
     use crate::aggregate_fn::AggregateFnVTable;
     use crate::aggregate_fn::AggregateFnVTableExt;
     use crate::aggregate_fn::EmptyOptions;
+    use crate::aggregate_fn::ExtensionStoragePushdown;
     use crate::aggregate_fn::NumericalAggregateOpts;
     use crate::aggregate_fn::combined::PairOptions;
     use crate::aggregate_fn::fns::all_nan::AllNan;
@@ -182,6 +181,7 @@ mod tests {
     use crate::aggregate_fn::fns::mean::Mean;
     use crate::aggregate_fn::fns::min::Min;
     use crate::aggregate_fn::fns::min_max::MinMax;
+    use crate::aggregate_fn::fns::min_max::minmax_compute_supported_dtype;
     use crate::aggregate_fn::fns::nan_count::NanCount;
     use crate::aggregate_fn::fns::null_count::NullCount;
     use crate::aggregate_fn::fns::sum::Sum;
@@ -195,12 +195,18 @@ mod tests {
     use crate::arrays::DecimalArray;
     use crate::arrays::Dict;
     use crate::arrays::DictArray;
+    use crate::arrays::ExtensionArray;
     use crate::arrays::FixedSizeListArray;
     use crate::arrays::StructArray;
     use crate::arrays::VarBinViewArray;
     use crate::builtins::ArrayBuiltins;
+    use crate::dtype::DType;
     use crate::dtype::DecimalDType;
+    use crate::dtype::MapDType;
     use crate::dtype::Nullability;
+    use crate::dtype::UnionVariants;
+    use crate::extension::datetime::TimeUnit;
+    use crate::extension::datetime::Timestamp;
     use crate::scalar::Scalar;
     use crate::stats::Precision;
     use crate::stats::Stat;
@@ -413,7 +419,7 @@ mod tests {
         Ok(())
     }
 
-    /// A non-nullable batch of each kind of dtype.
+    /// Non-nullable inputs covering the built-in aggregates and their nested and extension states.
     fn non_nullable_batches(ctx: &mut ExecutionCtx) -> VortexResult<Vec<ArrayRef>> {
         let i32s = buffer![5i32, -9, 3, 3, 7, 1].into_array();
         Ok(vec![
@@ -428,7 +434,22 @@ mod tests {
                 ctx,
             )
             .into_array(),
-            StructArray::try_from_iter([("a", i32s.clone())])?.into_array(),
+            StructArray::try_from_iter([("lhs", i32s.clone()), ("rhs", i32s.clone())])?
+                .into_array(),
+            buffer![1u64, 2, 9].into_array(),
+            VarBinViewArray::from_iter_bin([b"a", b"b", b"c"]).into_array(),
+            ExtensionArray::new(
+                Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
+                buffer![100i64, 200, 300].into_array(),
+            )
+            .into_array(),
+            FixedSizeListArray::try_new(
+                buffer![1u8, 2, 3, 4].into_array(),
+                2,
+                Validity::NonNullable,
+                2,
+            )?
+            .into_array(),
             ListArray::try_new(
                 i32s.clone(),
                 buffer![0u32, 1, 1, 3, 4, 5, 6].into_array(),
@@ -440,75 +461,104 @@ mod tests {
         ])
     }
 
-    /// An aggregate that keeps the default definedness semantics accumulates a batch masked to the
-    /// nullable input dtype into its partial state, so its partial dtype must not depend on the
-    /// nullability of its input.
-    fn assert_default_definedness_keeps_partial_dtype<V: AggregateFnVTable>(
-        vtable: V,
-        options: V::Options,
-    ) -> VortexResult<()> {
-        let mut ctx = ctx();
-        for batch in non_nullable_batches(&mut ctx)? {
-            let Ok(dtypes) = AggregateDTypes::try_new(&vtable, &options, batch.dtype().clone())
-            else {
-                continue;
-            };
-            let args = dtypes.args(&options);
-            let mut partial = vtable.empty_partial(args)?;
-            let defined = Mask::from_iter((0..batch.len()).map(|i| i % 2 == 0));
-            if vtable.try_accumulate_defined(args, &mut partial, &batch, &defined, &mut ctx)? {
-                continue;
-            }
-            assert_eq!(
-                vtable.partial_dtype(&options, &batch.dtype().as_nullable()),
-                Some(dtypes.partial_dtype.clone()),
-                "{} over {}",
-                vtable.id(),
-                batch.dtype(),
-            );
-        }
-        Ok(())
-    }
-
     #[test]
-    fn default_definedness_keeps_partial_dtype_of_every_aggregate() -> VortexResult<()> {
+    fn definedness_preserves_aggregate_dtypes() -> VortexResult<()> {
         let opts = NumericalAggregateOpts::default();
         let nans = NumericalAggregateOpts::include_nans();
         let max_bytes = NonZeroUsize::new(2).expect("non zero");
-        assert_default_definedness_keeps_partial_dtype(AllNan, EmptyOptions)?;
-        assert_default_definedness_keeps_partial_dtype(AllNonDistinct, EmptyOptions)?;
-        assert_default_definedness_keeps_partial_dtype(AllNonNan, EmptyOptions)?;
-        assert_default_definedness_keeps_partial_dtype(AllNonNull, EmptyOptions)?;
-        assert_default_definedness_keeps_partial_dtype(AllNull, EmptyOptions)?;
-        assert_default_definedness_keeps_partial_dtype(
-            BoundedMax,
-            BoundedMaxOptions { max_bytes },
+        let aggregates = [
+            AllNan.bind(EmptyOptions),
+            AllNonDistinct.bind(EmptyOptions),
+            AllNonNan.bind(EmptyOptions),
+            AllNonNull.bind(EmptyOptions),
+            AllNull.bind(EmptyOptions),
+            BoundedMax.bind(BoundedMaxOptions { max_bytes }),
+            BoundedMin.bind(BoundedMinOptions { max_bytes }),
+            Count.bind(opts),
+            Count.bind(nans),
+            First.bind(EmptyOptions),
+            IsConstant.bind(EmptyOptions),
+            IsSorted.bind(IsSortedOptions { strict: false }),
+            IsSorted.bind(IsSortedOptions { strict: true }),
+            Last.bind(EmptyOptions),
+            Max.bind(opts),
+            Max.bind(nans),
+            Mean::combined().bind(PairOptions(opts, opts)),
+            Mean::combined().bind(PairOptions(nans, nans)),
+            Min.bind(opts),
+            Min.bind(nans),
+            MinMax.bind(opts),
+            MinMax.bind(nans),
+            NanCount.bind(EmptyOptions),
+            NullCount.bind(EmptyOptions),
+            Sum.bind(opts),
+            Sum.bind(nans),
+            SumV2.bind(opts),
+            SumV2.bind(nans),
+            UncompressedSizeInBytes.bind(EmptyOptions),
+            ExtensionStoragePushdown::new(MinMax, Timestamp).bind(opts),
+            ExtensionStoragePushdown::new(IsSorted, Timestamp)
+                .bind(IsSortedOptions { strict: false }),
+        ];
+
+        let mut ctx = ctx();
+        let batches = non_nullable_batches(&mut ctx)?;
+        let non_nullable = Nullability::NonNullable;
+        let map = MapDType::try_new(
+            DType::Utf8(non_nullable),
+            DType::Bool(Nullability::Nullable),
+            true,
         )?;
-        assert_default_definedness_keeps_partial_dtype(
-            BoundedMin,
-            BoundedMinOptions { max_bytes },
-        )?;
-        assert_default_definedness_keeps_partial_dtype(Count, opts)?;
-        assert_default_definedness_keeps_partial_dtype(Count, nans)?;
-        assert_default_definedness_keeps_partial_dtype(First, EmptyOptions)?;
-        assert_default_definedness_keeps_partial_dtype(IsConstant, EmptyOptions)?;
-        assert_default_definedness_keeps_partial_dtype(
-            IsSorted,
-            IsSortedOptions { strict: false },
-        )?;
-        assert_default_definedness_keeps_partial_dtype(IsSorted, IsSortedOptions { strict: true })?;
-        assert_default_definedness_keeps_partial_dtype(Last, EmptyOptions)?;
-        assert_default_definedness_keeps_partial_dtype(Max, opts)?;
-        assert_default_definedness_keeps_partial_dtype(Mean::combined(), PairOptions(opts, opts))?;
-        assert_default_definedness_keeps_partial_dtype(Min, opts)?;
-        assert_default_definedness_keeps_partial_dtype(MinMax, opts)?;
-        assert_default_definedness_keeps_partial_dtype(MinMax, nans)?;
-        assert_default_definedness_keeps_partial_dtype(NanCount, EmptyOptions)?;
-        assert_default_definedness_keeps_partial_dtype(NullCount, EmptyOptions)?;
-        assert_default_definedness_keeps_partial_dtype(Sum, opts)?;
-        assert_default_definedness_keeps_partial_dtype(Sum, nans)?;
-        assert_default_definedness_keeps_partial_dtype(SumV2, opts)?;
-        assert_default_definedness_keeps_partial_dtype(UncompressedSizeInBytes, EmptyOptions)?;
+        let union = UnionVariants::new(["value"].into(), vec![DType::Utf8(Nullability::Nullable)])?;
+        let other_dtypes = [
+            DType::Null,
+            DType::FixedSizeBinary(4, non_nullable),
+            DType::Map(map, non_nullable),
+            DType::Union(union, non_nullable),
+            DType::Variant(non_nullable),
+        ];
+        for aggregate in aggregates {
+            let dtypes =
+                |dtype: &DType| (aggregate.state_dtype(dtype), aggregate.return_dtype(dtype));
+            for stored in batches
+                .iter()
+                .map(|batch| batch.dtype())
+                .chain(&other_dtypes)
+            {
+                assert_eq!(
+                    dtypes(stored),
+                    dtypes(&stored.as_nullable()),
+                    "{aggregate} over {stored}"
+                );
+            }
+
+            let mut exercised = false;
+            for batch in &batches {
+                let stored = batch.dtype();
+                let (partial, result) = dtypes(stored);
+                let Some(result) = result else {
+                    assert!(partial.is_none(), "{aggregate} over {stored}");
+                    continue;
+                };
+                let partial = partial.expect("supported aggregate has a partial dtype");
+                // MinMax declares list extrema for expression lowering ahead of kernel support.
+                if aggregate.id() == MinMax.id() && !minmax_compute_supported_dtype(stored) {
+                    continue;
+                }
+                let mut acc = aggregate.accumulator(stored)?;
+                for defined in defined_masks(batch.len()) {
+                    acc.accumulate_defined(batch, &defined, &mut ctx)?;
+                    assert_eq!(
+                        acc.partial_scalar()?.dtype(),
+                        &partial,
+                        "{aggregate} over {stored}"
+                    );
+                    assert_eq!(acc.finish()?.dtype(), &result, "{aggregate} over {stored}");
+                }
+                exercised = true;
+            }
+            assert!(exercised, "missing a supported input for {aggregate}");
+        }
         Ok(())
     }
 
