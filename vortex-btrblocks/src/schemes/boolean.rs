@@ -214,7 +214,7 @@ impl Scheme for BoolSparseScheme {
                 if fill {
                     bits.select_unset(nth as usize)
                 } else {
-                    bits.select(nth as usize)
+                    bits.last_set_index()
                 }
                 .vortex_expect("exception count matches bitmap")
             })
