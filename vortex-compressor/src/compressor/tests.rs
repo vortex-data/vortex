@@ -24,7 +24,9 @@ use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeListArray;
+use vortex_array::arrays::List;
 use vortex_array::arrays::ListArray;
+use vortex_array::arrays::ListView;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::Map;
 use vortex_array::arrays::NullArray;
@@ -38,6 +40,8 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::list::ListArraySlotsExt;
+use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveSlots;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
@@ -85,6 +89,7 @@ use crate::scheme::DeferredEstimate;
 use crate::scheme::Encoded;
 use crate::scheme::EstimateScore;
 use crate::scheme::EstimateVerdict;
+use crate::scheme::MAX_CASCADE;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
@@ -1336,6 +1341,56 @@ fn map_compression_preserves_repeated_entry_children() -> VortexResult<()> {
     assert!(compressed.is::<Map>());
     assert_eq!(compressed.dtype(), array.dtype());
     assert_arrays_eq!(&compressed, &array, &mut exec_ctx);
+    Ok(())
+}
+
+#[test]
+fn test_nested_list_offsets_use_fresh_root_ctx() -> VortexResult<()> {
+    let mut exec_ctx = SESSION.create_execution_ctx();
+    let comp = CascadingCompressor::new(vec![&IntDictScheme]);
+    let outer = SchemeId {
+        name: "test.outer_scheme",
+    };
+    let mut parent_ctx = CompressorContext::new();
+    for depth in 0..(MAX_CASCADE - 1) {
+        parent_ctx = parent_ctx.descend_with_scheme(outer, depth);
+    }
+
+    let elements = PrimitiveArray::from_iter(0..600i32).into_array();
+    let list_offsets = iter::once(0u32)
+        .chain(iter::repeat_n(300u32, 512))
+        .chain(iter::repeat_n(600u32, 512))
+        .collect::<Buffer<u32>>();
+    let list = ListArray::try_new(
+        elements.clone(),
+        PrimitiveArray::new(list_offsets, Validity::NonNullable).into_array(),
+        Validity::NonNullable,
+        &mut exec_ctx,
+    )?
+    .into_array();
+    let compressed_list = comp.compress_child(&list, &parent_ctx, outer, 0, &mut exec_ctx)?;
+    assert!(!compressed_list.as_::<List>().offsets().is::<Dict>());
+    assert_arrays_eq!(&compressed_list, &list, &mut exec_ctx);
+
+    let lv_offsets = (0..1024)
+        .map(|i| if i % 2 == 0 { 300u32 } else { 0u32 })
+        .collect::<Buffer<u32>>();
+    let lv_sizes = iter::repeat_n(1u32, 1024).collect::<Buffer<u32>>();
+    let list_view = ListViewArray::try_new(
+        elements,
+        PrimitiveArray::new(lv_offsets, Validity::NonNullable).into_array(),
+        PrimitiveArray::new(lv_sizes, Validity::NonNullable).into_array(),
+        Validity::NonNullable,
+        &mut exec_ctx,
+    )?
+    .into_array();
+    let compressed_lv = comp.compress_child(&list_view, &parent_ctx, outer, 0, &mut exec_ctx)?;
+    assert!(!compressed_lv.as_::<ListView>().offsets().is::<Dict>());
+    assert_arrays_eq!(&compressed_lv, &list_view, &mut exec_ctx);
+
+    let map = map_array_from_rows(&[Some(vec![(1, Some("a"))]), None], false)?;
+    let compressed_map = comp.compress_child(&map, &parent_ctx, outer, 0, &mut exec_ctx)?;
+    assert_arrays_eq!(&compressed_map, &map, &mut exec_ctx);
     Ok(())
 }
 
