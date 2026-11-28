@@ -11,9 +11,9 @@
 //! it in the residual binary value. So the schema only has to fit most rows to be worth it, and
 //! [`InferredShredding`] infers it from a sample.
 //!
-//! The Parquet kernel accepts UTF-8 leaves under structs and lists. Numeric schemas need a
-//! separate type-preservation decision: for example, parquet-rs permits a scale-zero decimal
-//! to occupy an integer column, which would change the type exposed by an untyped Variant read.
+//! Vortex currently accepts UTF-8 shredding leaves at the root or nested in structs and lists.
+//! Numeric schemas need a separate type-preservation decision. For example, parquet-rs permits a
+//! scale-zero decimal to occupy an integer column, which would change its type on an untyped read.
 
 mod infer;
 #[cfg(test)]
@@ -74,7 +74,7 @@ fn shredding_type(dtype: &DType) -> VortexResult<DataType> {
             true,
         ))),
         _ => vortex_bail!(
-            "a Parquet Variant can only be shredded into strings, structs and lists, not {dtype}"
+            "unsupported dtype {dtype} in Vortex's Parquet Variant shredding schema (expected UTF-8, struct, or list)"
         ),
     })
 }
