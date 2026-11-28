@@ -259,7 +259,6 @@ impl_gather!(u64,
 mod tests {
     use super::super::arch::_mm_movemask_epi8;
     use super::super::arch::_mm_set_epi64x;
-
     use super::*;
 
     #[test]

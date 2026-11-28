@@ -670,6 +670,7 @@ where
     scan_loop::<T, C, MIN_MAX, RUNS, false>(values, validity, counter, bounds)
 }
 
+/// Runs the scan with AVX2 lane reductions. The caller must check for AVX2 support.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn scan_into_avx2<T: PrimInt, C: Counter<T>, const MIN_MAX: bool, const RUNS: bool>(
@@ -681,6 +682,7 @@ unsafe fn scan_into_avx2<T: PrimInt, C: Counter<T>, const MIN_MAX: bool, const R
     scan_loop::<T, C, MIN_MAX, RUNS, true>(values, validity, counter, bounds)
 }
 
+/// Accumulates statistics over valid values and returns their run count when requested.
 // Inline the complete scan into the selected instruction set, including the bounds folds.
 #[allow(clippy::inline_always)]
 #[inline(always)]
