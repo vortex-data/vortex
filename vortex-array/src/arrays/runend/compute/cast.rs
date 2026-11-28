@@ -15,6 +15,8 @@ use crate::scalar_fn::builtin::cast::CastReduce;
 
 impl CastReduce for RunEnd {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+        // TODO: Expose a shared predicate for whether a cast is infallible given the source and
+        // target dtypes and the known validity of the input.
         let safe_for_unused_values = match (array.dtype(), dtype) {
             (DType::Primitive(from, _), DType::Primitive(to, _)) => {
                 to.is_float() || from.casts_losslessly_to(*to)
