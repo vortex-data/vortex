@@ -14,6 +14,7 @@
 use std::future;
 use std::sync::Arc;
 use std::task::Poll;
+use std::task::ready;
 
 use async_lock::Semaphore;
 use async_lock::SemaphoreGuardArc;
@@ -26,6 +27,7 @@ use futures::stream;
 use futures::stream::BoxStream;
 use vortex_array::ArrayRef;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_io::request::IoService;
 use vortex_io::runtime::Handle;
@@ -69,8 +71,9 @@ impl ChunkBudget {
 impl ScanDriver {
     /// A driver spawning on `handle`, with at most `concurrency` chunks in flight at once, whatever
     /// the machine's core count. If `concurrency` is zero, chunks run inline on the root run,
-    /// which interleaves every chunk's reads. When `ordered`, the driver holds batches until the
-    /// scan is done and yields them in row order.
+    /// which interleaves every chunk's reads. When `ordered`, concurrent scans buffer up to
+    /// `concurrency` chunks to yield batches in row order, while inline scans hold all batches
+    /// until the scan finishes.
     pub fn new(handle: Handle, concurrency: usize, ordered: bool) -> Self {
         Self {
             handle,
@@ -147,50 +150,106 @@ impl ScanDriver {
         let slots = self
             .budget
             .map(|budget| (Arc::new(Semaphore::new(1)), budget.slots));
-        let batches = run_stream(self.handle, root, scope, io, map_fn, inline)
-            .map_ok(move |yielded| match yielded {
-                Yielded::Batch(start, batch) => {
-                    stream::once(future::ready(Ok((start, batch)))).boxed()
-                }
-                Yielded::Spawn(scope, chunk) => {
-                    let (handle, io, map_fn) = (
-                        chunk_handle.clone(),
-                        Arc::clone(&chunk_io),
-                        Arc::clone(&chunk_map),
-                    );
-                    let Some((own, shared)) = slots.clone() else {
-                        return chunk_stream(&handle, chunk, scope, io, map_fn);
-                    };
-                    stream::once(async move {
-                        let slot = acquire_slot(own, shared).await;
-                        chunk_stream(&handle, chunk, scope, io, map_fn).map(move |batch| {
-                            let _ = &slot;
-                            batch
+        let ordered_concurrent = self.ordered && !inline;
+        let mut next_row = 0_u64;
+        let chunks = run_stream(self.handle, root, scope, io, map_fn, inline).map(
+            move |yielded| -> VortexResult<BoxStream<'static, VortexResult<(u64, A)>>> {
+                match yielded? {
+                    Yielded::Batch(start, batch) => {
+                        vortex_ensure!(
+                            !ordered_concurrent,
+                            "concurrent ordered scan root yielded an unchunked batch at row {start}"
+                        );
+                        Ok(stream::once(future::ready(Ok((start, batch)))).boxed())
+                    }
+                    Yielded::Spawn(scope, chunk) => {
+                        if ordered_concurrent {
+                            vortex_ensure!(
+                                scope.rows.start >= next_row,
+                                "ordered scan spawned out-of-order chunk {:?} before {next_row}",
+                                scope.rows
+                            );
+                            next_row = scope.rows.end;
+                        }
+                        let (handle, io, map_fn) = (
+                            chunk_handle.clone(),
+                            Arc::clone(&chunk_io),
+                            Arc::clone(&chunk_map),
+                        );
+                        let Some((own, shared)) = slots.clone() else {
+                            return Ok(chunk_stream(&handle, chunk, scope, io, map_fn));
+                        };
+                        Ok(stream::once(async move {
+                            let slot = acquire_slot(own, shared).await;
+                            chunk_stream(&handle, chunk, scope, io, map_fn).map(move |batch| {
+                                let _ = &slot;
+                                batch
+                            })
                         })
-                    })
-                    .flatten()
-                    .boxed()
+                        .flatten()
+                        .boxed())
+                    }
                 }
-            })
-            .try_flatten_unordered(in_flight);
+            },
+        );
+        let stream = if ordered_concurrent {
+            // `ChunkPlanner` emits disjoint chunks in ascending row order; collecting and sorting
+            // within each chunk drops its budget slot before `try_buffered` queues its batches.
+            stop_on_error(
+                chunks
+                    .map_ok(|chunk| async move {
+                        let mut batches: Vec<(u64, A)> = chunk.try_collect().await?;
+                        batches.sort_by_key(|(start, _)| *start);
+                        VortexResult::Ok(stream::iter(
+                            batches.into_iter().map(|(_, batch)| Ok(batch)),
+                        ))
+                    })
+                    .try_buffered(in_flight)
+                    .try_flatten()
+                    .boxed(),
+            )
+        } else {
+            let batches = chunks.try_flatten_unordered(in_flight);
+            if !self.ordered {
+                batches.map_ok(|(_, batch)| batch).boxed()
+            } else {
+                stream::once(async move {
+                    let mut held: Vec<(u64, A)> = batches.try_collect().await?;
+                    // Morsels finish in whatever order their reads arrive.
+                    held.sort_by_key(|(start, _)| *start);
+                    VortexResult::Ok(stream::iter(held.into_iter().map(|(_, batch)| Ok(batch))))
+                })
+                .try_flatten()
+                .boxed()
+            }
+        };
         // The prepared scan holds the file's shared cache: keep it until the stream ends, so
         // scans of the file that start meanwhile find it.
-        let batches = batches.chain(stream::poll_fn(move |_| {
-            let _ = &scan;
-            Poll::Ready(None)
-        }));
-        if !self.ordered {
-            return batches.map_ok(|(_, batch)| batch).boxed();
-        }
-        stream::once(async move {
-            let mut held: Vec<(u64, A)> = batches.try_collect().await?;
-            // Morsels finish in whatever order their reads arrive.
-            held.sort_by_key(|(start, _)| *start);
-            VortexResult::Ok(stream::iter(held.into_iter().map(|(_, batch)| Ok(batch))))
-        })
-        .try_flatten()
-        .boxed()
+        stream
+            .chain(stream::poll_fn(move |_| {
+                let _ = &scan;
+                Poll::Ready(None)
+            }))
+            .boxed()
     }
+}
+
+/// Yields the first error and drops the upstream stream without polling it again.
+fn stop_on_error<T: Send + 'static>(
+    stream: BoxStream<'static, VortexResult<T>>,
+) -> BoxStream<'static, VortexResult<T>> {
+    let mut stream = Some(stream);
+    stream::poll_fn(move |cx| {
+        let Some(input) = stream.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let item = ready!(input.poll_next_unpin(cx));
+        if !matches!(item, Some(Ok(_))) {
+            stream = None;
+        }
+        Poll::Ready(item)
+    })
+    .boxed()
 }
 
 /// Waits for a slot to run a chunk in: the driver's own slot or one from the shared budget,
