@@ -13,6 +13,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
+use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
@@ -75,9 +76,10 @@ impl Scheme for NullDominatedSparseScheme {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
 
-        // If the majority (90%) of values is null, this will compress well.
+        // If the majority (90%) of values is null, sample so Sparse competes on the same sample
+        // as Pco and reflects index compression.
         if stats.null_count() as f64 / len > 0.9 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Ratio(len / value_count as f64));
+            return CompressionEstimate::Deferred(DeferredEstimate::Sample);
         }
 
         // Otherwise we don't go this route.
@@ -127,5 +129,81 @@ impl Scheme for NullDominatedSparseScheme {
         _exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         unimplemented!("{} compresses through Scheme::encode", self.scheme_name())
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "pco")]
+mod tests {
+    use std::sync::LazyLock;
+
+    use rand::RngExt;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
+    use vortex_compressor::CascadingCompressor;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+    use vortex_sparse::Sparse;
+
+    use crate::schemes::float::NullDominatedSparseScheme;
+    use crate::schemes::float::PcoScheme as FloatPcoScheme;
+    use crate::schemes::integer::PcoScheme as IntPcoScheme;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_pco::initialize(&session);
+        vortex_sparse::initialize(&session);
+        session
+    });
+
+    #[test]
+    fn test_mostly_null_f64_prefers_sparse_over_pco() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut rng = StdRng::seed_from_u64(111);
+        let n = 16_384usize;
+        let mut validity = Vec::with_capacity(n);
+        let values: Buffer<f64> = (0..n)
+            .map(|_| {
+                let valid = rng.random_range(0..100) < 5;
+                validity.push(valid);
+                if valid {
+                    rng.random::<f64>() * 100.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let array = PrimitiveArray::new(
+            values,
+            Validity::Array(BoolArray::from_iter(validity).into_array()),
+        )
+        .into_array();
+
+        let pco_only =
+            CascadingCompressor::new(vec![&FloatPcoScheme]).compress(&array, &mut ctx)?;
+        let compressed = CascadingCompressor::new(vec![
+            &NullDominatedSparseScheme,
+            &FloatPcoScheme,
+            &IntPcoScheme,
+        ])
+        .compress(&array, &mut ctx)?;
+
+        assert!(
+            compressed.is::<Sparse>(),
+            "expected Sparse over Pco on 95%-null f64, got {} ({} B vs Pco {} B)",
+            compressed.encoding_id(),
+            compressed.nbytes(),
+            pco_only.nbytes(),
+        );
+        assert!(compressed.nbytes() < pco_only.nbytes());
+        assert_arrays_eq!(&compressed, &array, &mut ctx);
+        Ok(())
     }
 }
