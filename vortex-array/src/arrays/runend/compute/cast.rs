@@ -33,7 +33,8 @@ impl CastReduce for RunEnd {
         let values = array.values().cast(dtype.clone())?;
         // SAFETY: The cast preserves the number of values paired with the original ends.
         Ok(Some(
-            unsafe { RunEnd::new_unchecked(ends, values, array.offset(), array.len()) }.into_array(),
+            unsafe { RunEnd::new_unchecked(ends, values, array.offset(), array.len()) }
+                .into_array(),
         ))
     }
 }
