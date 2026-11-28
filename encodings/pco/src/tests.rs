@@ -324,8 +324,13 @@ fn test_chunk_metas_nbytes() -> VortexResult<()> {
     assert_eq!(multi.chunk_metas.len(), 2);
     assert_eq!(
         multi.chunk_metas_nbytes(),
+        (multi.chunk_metas[0].len() + multi.chunk_metas[1].len()) as u64
+    );
+    assert_eq!(
+        multi.chunk_metas_nbytes(),
         pco_a.chunk_metas_nbytes() + pco_b.chunk_metas_nbytes()
     );
+    assert!(multi.chunk_metas_nbytes() > 0);
     assert!(multi.chunk_metas_nbytes() < multi.as_array().nbytes());
     Ok(())
 }
