@@ -366,6 +366,27 @@ impl VortexSource {
         self.vortex_predicate.as_ref()
     }
 
+    /// Returns the [`VortexSession`] used by this source.
+    pub fn session(&self) -> &VortexSession {
+        &self.session
+    }
+
+    /// Returns the [`ExpressionConverter`] configured on this source.
+    pub fn expression_converter(&self) -> &Arc<dyn ExpressionConverter> {
+        &self.expression_converter
+    }
+
+    /// Returns the custom [`VortexReaderFactory`], or `None` when openers use the default
+    /// object-store reader.
+    pub fn vortex_reader_factory(&self) -> Option<&Arc<dyn VortexReaderFactory>> {
+        self.vortex_reader_factory.as_ref()
+    }
+
+    /// Returns the [`FileMetadataCache`] attached to this source, if any.
+    pub fn file_metadata_cache(&self) -> Option<&Arc<FileMetadataCache>> {
+        self.file_metadata_cache.as_ref()
+    }
+
     fn create_vortex_opener(
         &self,
         object_store: Arc<dyn ObjectStore>,

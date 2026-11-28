@@ -90,12 +90,16 @@ use vortex_tensor::fixed_shape_tensor::FixedShapeTensorMetadata;
 use vortex_tensor::vector::ARROW_VECTOR_EXTENSION_NAME;
 use vortex_tensor::vector::Vector;
 
+use crate::CachedVortexMetadata;
+use crate::VortexFormat;
 use crate::VortexFormatFactory;
 use crate::VortexSource;
 use crate::common_tests::TestSessionContext;
 use crate::convert::exprs::DefaultExpressionConverter;
 use crate::convert::exprs::ExpressionConverter;
 use crate::convert::exprs::ProcessedProjection;
+use crate::reader::DefaultVortexReaderFactory;
+use crate::reader::VortexReaderFactory;
 
 #[rstest]
 #[tokio::test]
@@ -1713,5 +1717,131 @@ async fn test_projection_folded_to_literal_keeps_filtered_rows() -> anyhow::Resu
         pretty_format_batches(&expected)?.to_string()
     );
     assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    Ok(())
+}
+
+fn find_vortex_source(plan: &dyn ExecutionPlan) -> Option<&VortexSource> {
+    if let Some(source) = plan
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+        .and_then(|config| config.file_source.downcast_ref::<VortexSource>())
+    {
+        return Some(source);
+    }
+    plan.children()
+        .into_iter()
+        .find_map(|child| find_vortex_source(child.as_ref()))
+}
+
+#[tokio::test]
+async fn test_format_and_source_expose_configured_components() -> anyhow::Result<()> {
+    let default_factory = VortexFormatFactory::new();
+    assert!(!default_factory.session().allows_unknown());
+    assert!(default_factory.options().is_none());
+    assert!(default_factory.expression_converter().is_none());
+
+    let session = VortexSession::default();
+    session.allow_unknown();
+    let default_format = VortexFormat::new(session.clone());
+    assert!(default_format.session().allows_unknown());
+    assert!(default_format.expression_converter().is_none());
+
+    let converter: Arc<dyn ExpressionConverter> =
+        Arc::new(DefaultExpressionConverter::new(session.clone()));
+    let table_opts = crate::VortexTableOptions {
+        scan_v2: true,
+        ..Default::default()
+    };
+    let factory = VortexFormatFactory::new_with_session(session.clone())
+        .with_options(table_opts)
+        .with_expression_converter(Arc::clone(&converter));
+    assert!(factory.session().allows_unknown());
+    assert!(
+        factory
+            .options()
+            .ok_or_else(|| anyhow!("expected factory options"))?
+            .scan_v2
+    );
+    assert!(Arc::ptr_eq(
+        factory
+            .expression_converter()
+            .ok_or_else(|| anyhow!("expected factory converter"))?,
+        &converter,
+    ));
+
+    let format =
+        VortexFormat::new(session.clone()).with_expression_converter(Arc::clone(&converter));
+    assert!(format.session().allows_unknown());
+    assert!(Arc::ptr_eq(
+        format
+            .expression_converter()
+            .ok_or_else(|| anyhow!("expected format converter"))?,
+        &converter,
+    ));
+
+    let ctx = TestSessionContext::new_with_factory(Arc::new(factory));
+    let batch =
+        RecordBatch::try_from_iter(vec![("id", Arc::new(Int32Array::from(vec![1, 2])) as _)])?;
+    let path = object_store::path::Path::from("meta.vortex");
+    ctx.write_arrow_batch(path.clone(), &batch).await?;
+    let table = ctx
+        .table_provider("meta", "/meta.vortex", batch.schema().as_ref().clone())
+        .await?;
+    ctx.session.register_table("meta", table)?;
+
+    let df = ctx.session.sql("SELECT id FROM meta").await?;
+    let physical = df.clone().create_physical_plan().await?;
+    let planned = find_vortex_source(physical.as_ref())
+        .ok_or_else(|| anyhow!("expected planned VortexSource"))?;
+    let cache = ctx
+        .session
+        .runtime_env()
+        .cache_manager
+        .get_file_metadata_cache();
+    assert!(planned.session().allows_unknown());
+    assert!(planned.options().scan_v2);
+    assert!(Arc::ptr_eq(planned.expression_converter(), &converter));
+    assert!(planned.vortex_reader_factory().is_none());
+    assert!(Arc::ptr_eq(
+        planned
+            .file_metadata_cache()
+            .ok_or_else(|| anyhow!("expected file metadata cache"))?,
+        &cache,
+    ));
+
+    let rows: usize = df.collect().await?.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(rows, 2);
+
+    let meta = ctx.store.head(&path).await?;
+    let entry = cache
+        .get(&path)
+        .ok_or_else(|| anyhow!("expected cached Vortex metadata entry"))?;
+    assert!(entry.is_valid_for(&meta));
+    let cached = entry
+        .file_metadata
+        .as_any()
+        .downcast_ref::<CachedVortexMetadata>()
+        .ok_or_else(|| anyhow!("expected CachedVortexMetadata"))?;
+    assert_eq!(cached.footer().row_count(), 2);
+    assert_eq!(
+        CachedVortexMetadata::from(cached.clone().footer().clone())
+            .footer()
+            .row_count(),
+        2
+    );
+
+    let reader_factory: Arc<dyn VortexReaderFactory> =
+        Arc::new(DefaultVortexReaderFactory::new(Arc::clone(&ctx.store)));
+    let custom_source = VortexSource::new(TableSchema::from(batch.schema()), session)
+        .with_vortex_reader_factory(Arc::clone(&reader_factory));
+    assert!(custom_source.file_metadata_cache().is_none());
+    let installed = custom_source
+        .vortex_reader_factory()
+        .ok_or_else(|| anyhow!("expected custom reader factory"))?;
+    assert!(installed.is::<DefaultVortexReaderFactory>());
+    let default_reader = installed
+        .downcast_ref::<DefaultVortexReaderFactory>()
+        .ok_or_else(|| anyhow!("expected DefaultVortexReaderFactory"))?;
+    assert!(Arc::ptr_eq(default_reader.object_store(), &ctx.store));
     Ok(())
 }

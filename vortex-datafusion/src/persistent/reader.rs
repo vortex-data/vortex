@@ -3,6 +3,7 @@
 
 //! Factory for creating [`VortexReadAt`] instances for [`PartitionedFile`]s.
 
+use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -25,13 +26,25 @@ use vortex::session::VortexSession;
 /// - coalesce I/O in a remote storage layer.
 ///
 /// [`VortexSource::with_vortex_reader_factory`]: crate::VortexSource::with_vortex_reader_factory
-pub trait VortexReaderFactory: Debug + Send + Sync + 'static {
+pub trait VortexReaderFactory: Any + Debug + Send + Sync {
     /// Create a reader for a target object.
     fn create_reader(
         &self,
         file: &PartitionedFile,
         session: &VortexSession,
     ) -> DFResult<Arc<dyn VortexReadAt>>;
+}
+
+impl dyn VortexReaderFactory {
+    /// Returns `true` if this factory is of type `T`.
+    pub fn is<T: VortexReaderFactory>(&self) -> bool {
+        (self as &dyn Any).is::<T>()
+    }
+
+    /// Attempts to downcast this factory to a concrete type `T`.
+    pub fn downcast_ref<T: VortexReaderFactory>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
+    }
 }
 
 /// Default [`VortexReaderFactory`] backed by DataFusion's [`ObjectStore`].
@@ -60,6 +73,11 @@ impl DefaultVortexReaderFactory {
     /// ```
     pub fn new(object_store: Arc<dyn ObjectStore>) -> Self {
         Self { object_store }
+    }
+
+    /// Returns the [`ObjectStore`] used by this factory's readers.
+    pub fn object_store(&self) -> &Arc<dyn ObjectStore> {
+        &self.object_store
     }
 }
 
