@@ -193,6 +193,25 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
         0
     }
 
+    /// Number of independent fixed-cost chunks the scheme writes for `data`, used to scale
+    /// [`Scheme::fixed_nbytes`] from the sample to the full array.
+    ///
+    /// Defaults to `1` (a single fixed table paid once for the whole array). Schemes whose fixed
+    /// metadata repeats per chunk of valid values (such as Pco's per-chunk tANS tables) return
+    /// their physical chunk count from `data`'s validity so the estimator scales the sample's
+    /// average per-chunk fixed overhead by physical chunks rather than logical rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if computing the chunk count (such as counting valid values) fails.
+    fn fixed_nbytes_chunks(
+        &self,
+        _data: &ArrayAndStats,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        Ok(1)
+    }
+
     /// Cheaply estimate the compression ratio for this scheme on the given array.
     ///
     /// This method should be fast and infallible. Any expensive or fallible work should be

@@ -56,6 +56,7 @@ use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::validity::Validity;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
@@ -1073,12 +1074,19 @@ fn sampling_uses_scheme_stats_options() -> VortexResult<()> {
 }
 
 /// Compresses every `i32` row to one byte, after a table of [`FixedTableScheme::TABLE_NBYTES`]
-/// bytes that stays the same size however many rows there are.
+/// bytes that stays the same size however many rows there are (or repeats every `chunk_len` valid
+/// values when set).
 #[derive(Debug)]
-struct FixedTableScheme;
+struct FixedTableScheme {
+    chunk_len: Option<usize>,
+}
 
 impl FixedTableScheme {
     const TABLE_NBYTES: usize = 4096;
+    const UNCHUNKED: Self = Self { chunk_len: None };
+    const CHUNKED: Self = Self {
+        chunk_len: Some(262_144),
+    };
 }
 
 impl Scheme for FixedTableScheme {
@@ -1096,6 +1104,21 @@ impl Scheme for FixedTableScheme {
 
     fn fixed_nbytes(&self, _compressed: &ArrayRef) -> u64 {
         Self::TABLE_NBYTES as u64
+    }
+
+    fn fixed_nbytes_chunks(
+        &self,
+        data: &ArrayAndStats,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        match self.chunk_len {
+            None => Ok(1),
+            Some(chunk_len) => Ok(data
+                .array()
+                .valid_count(exec_ctx)?
+                .div_ceil(chunk_len)
+                .max(1)),
+        }
     }
 
     fn expected_compression_ratio(
@@ -1129,12 +1152,12 @@ impl Scheme for FixedTableScheme {
 fn sampling_amortizes_fixed_nbytes_over_the_full_array() -> VortexResult<()> {
     let array =
         PrimitiveArray::new(Buffer::from_iter(0..102_400i32), Validity::NonNullable).into_array();
-    let compressor = CascadingCompressor::new(vec![&FixedTableScheme]);
+    let compressor = CascadingCompressor::new(vec![&FixedTableScheme::UNCHUNKED]);
     let mut exec_ctx = SESSION.create_execution_ctx();
 
     let score = estimate_compression_ratio_with_sampling(
         &compressor,
-        &FixedTableScheme,
+        &FixedTableScheme::UNCHUNKED,
         &ArrayAndStats::new(array, GenerateStatsOptions::default()),
         CompressorContext::new(),
         &mut exec_ctx,
@@ -1150,12 +1173,12 @@ fn sampling_amortizes_fixed_nbytes_over_the_full_array() -> VortexResult<()> {
 fn sampling_charges_fixed_nbytes_in_full_without_subsampling() -> VortexResult<()> {
     let array =
         PrimitiveArray::new(Buffer::from_iter(0..8192i32), Validity::NonNullable).into_array();
-    let compressor = CascadingCompressor::new(vec![&FixedTableScheme]);
+    let compressor = CascadingCompressor::new(vec![&FixedTableScheme::UNCHUNKED]);
     let mut exec_ctx = SESSION.create_execution_ctx();
 
     let score = estimate_compression_ratio_with_sampling(
         &compressor,
-        &FixedTableScheme,
+        &FixedTableScheme::UNCHUNKED,
         &ArrayAndStats::new(array, GenerateStatsOptions::default()),
         CompressorContext::new().with_sampling(),
         &mut exec_ctx,
@@ -1166,6 +1189,58 @@ fn sampling_charges_fixed_nbytes_in_full_without_subsampling() -> VortexResult<(
         EstimateScore::from_sample_sizes(4 * 8192, 4096 + 8192)
     );
     Ok(())
+}
+
+/// `fixed_nbytes_chunks` scales amortized fixed overhead by physical valid-value chunks (2 chunks
+/// for 300k non-null rows, 1 chunk for 300k rows with 50% nulls).
+#[test]
+fn test_sampling_scales_fixed_nbytes_by_valid_chunks() -> VortexResult<()> {
+    let compressor = CascadingCompressor::new(vec![&FixedTableScheme::CHUNKED]);
+    let mut exec_ctx = SESSION.create_execution_ctx();
+    let values = Buffer::from_iter(0..300_000_i32);
+    let half_null = Validity::from(BitBuffer::from_iter((0..300_000usize).map(|i| i % 2 == 0)));
+
+    let mut score = |validity| {
+        let array = PrimitiveArray::new(values.clone(), validity).into_array();
+        estimate_compression_ratio_with_sampling(
+            &compressor,
+            &FixedTableScheme::CHUNKED,
+            &ArrayAndStats::new(array, GenerateStatsOptions::default()),
+            CompressorContext::new(),
+            &mut exec_ctx,
+        )
+    };
+
+    // 300k non-null -> 2 chunks: ceil(4096 * 2 * 3072 / 300,000) = 84 B.
+    assert_eq!(
+        score(Validity::NonNullable)?,
+        EstimateScore::from_sample_sizes(4 * 3072, 3072 + 84)
+    );
+    // 300k 50%-null (150k valid) -> 1 chunk: ceil(4096 * 1 * 3072 / 300,000) = 42 B.
+    assert_eq!(
+        score(half_null)?,
+        EstimateScore::from_sample_sizes(4 * 3072 + 3072 / 8, 3072 + 42)
+    );
+    Ok(())
+}
+
+#[test]
+fn test_amortize_fixed_nbytes_scales_by_sample_and_full_chunks() {
+    // Sparse 10M rows (100k valid -> 1 chunk), 1% sample -> ceil(1,000 * 1 * 100k / 10M) = 10 B.
+    assert_eq!(
+        super::sample::amortize_fixed_nbytes(10_000, 1_000, 1, 1, 100_000, 10_000_000),
+        9_010
+    );
+    // 30M rows, 93 full chunks, 1 sample chunk -> ceil(1,000 * 93 * 300k / 30M) = 930 B.
+    assert_eq!(
+        super::sample::amortize_fixed_nbytes(10_000, 1_000, 1, 93, 300_000, 30_000_000),
+        9_930
+    );
+    // Multi-chunk sample (2 sample chunks, 10 full chunks, 10% sample) -> 1,000 B (not 2,000 B).
+    assert_eq!(
+        super::sample::amortize_fixed_nbytes(10_000, 2_000, 2, 10, 500_000, 5_000_000),
+        9_000
+    );
 }
 
 type MapEntryFixture<'a> = (i32, Option<&'a str>);
