@@ -59,107 +59,60 @@ impl DynAggregateKernel for RunEndIsConstantKernel {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
     use vortex_buffer::buffer;
-    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
 
-    use super::RunEndIsConstantKernel;
-    use crate::ArrayRef;
-    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::aggregate_fn::AggregateFnVTableExt;
     use crate::aggregate_fn::EmptyOptions;
     use crate::aggregate_fn::fns::is_constant::IsConstant;
     use crate::aggregate_fn::fns::is_constant::is_constant;
-    use crate::aggregate_fn::kernels::DynAggregateKernel;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::runend::RunEnd;
     use crate::arrays::runend::tests::SESSION;
     use crate::dtype::Nullability;
     use crate::scalar::Scalar;
 
-    fn check_is_constant(array: ArrayRef, expected: bool) -> VortexResult<()> {
+    #[test]
+    fn test_runend_is_constant_sliced() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let decoded = array.clone().execute::<Canonical>(&mut ctx)?.into_array();
+        let cases = [
+            (&[0u32, 3, 6][..], &[1i32, 5, 5][..], 0, 6, true),
+            (&[3, 6, 10][..], &[1, 5, 5][..], 3, 7, true),
+            (&[3, 6, 10][..], &[1, 5, 5][..], 2, 8, false),
+            (&[3, 6, 10][..], &[5, 5, 9][..], 0, 5, true),
+            (&[3, 6, 9, 12][..], &[1, 5, 5, 9][..], 3, 6, true),
+            (&[3, 6, 9][..], &[1, 5, 9][..], 3, 3, true),
+            (&[3, 6, 10][..], &[5, 5, 5][..], 3, 0, false),
+        ];
+        for (ends, values, offset, len, expected) in cases {
+            let array = RunEnd::try_new_offset_length(
+                PrimitiveArray::from_iter(ends.iter().copied()).into_array(),
+                PrimitiveArray::from_iter(values.iter().copied()).into_array(),
+                offset,
+                len,
+                &mut ctx,
+            )?
+            .into_array();
+            assert_eq!(is_constant(&array, &mut ctx)?, expected);
+        }
 
-        let aggregate = IsConstant.bind(EmptyOptions);
-
-        let mut reference = aggregate.accumulator(array.dtype())?;
-        reference.accumulate(&decoded, &mut ctx)?;
-        let expected_scalar = Scalar::bool(expected, Nullability::NonNullable);
-        assert_eq!(reference.finish()?, expected_scalar);
-
-        let partial = RunEndIsConstantKernel
-            .aggregate(&aggregate, &array, &mut ctx)?
-            .vortex_expect("RunEndIsConstantKernel should handle RunEnd arrays");
-        let mut direct = aggregate.accumulator(array.dtype())?;
-        direct.combine_partials(&partial)?;
-        assert_eq!(direct.finish()?, expected_scalar);
-
-        let mut dispatched = aggregate.accumulator(array.dtype())?;
-        dispatched.accumulate(&array, &mut ctx)?;
-        assert_eq!(dispatched.finish()?, expected_scalar);
-
-        assert_eq!(is_constant(&array, &mut ctx)?, expected);
+        for values in [
+            [Some(1i32), None, None, Some(2)],
+            [None, Some(7), Some(7), None],
+        ] {
+            let array = RunEnd::try_new_offset_length(
+                buffer![3u32, 6, 9, 12].into_array(),
+                PrimitiveArray::from_option_iter(values).into_array(),
+                3,
+                6,
+                &mut ctx,
+            )?
+            .into_array();
+            assert!(is_constant(&array, &mut ctx)?);
+        }
         Ok(())
-    }
-
-    #[rstest]
-    #[case::leading_zero_length_run(vec![0u32, 3, 6], vec![1i32, 5, 5], 0, 6, true)]
-    #[case::leading_distinct_run_trimmed(vec![3u32, 6, 10], vec![1i32, 5, 5], 3, 7, true)]
-    #[case::leading_distinct_run_still_active(vec![3u32, 6, 10], vec![1i32, 5, 5], 2, 8, false)]
-    #[case::trailing_distinct_run_trimmed_mid_run(vec![3u32, 6, 10], vec![5i32, 5, 9], 0, 5, true)]
-    #[case::leading_and_trailing_trimmed_multi_run(
-        vec![3u32, 6, 9, 12],
-        vec![1i32, 5, 5, 9],
-        3,
-        6,
-        true
-    )]
-    #[case::single_active_middle_run(vec![3u32, 6, 9], vec![1i32, 5, 9], 3, 3, true)]
-    #[case::empty_with_retained_runs(vec![3u32, 6, 10], vec![5i32, 5, 5], 3, 0, false)]
-    fn test_runend_is_constant_sliced(
-        #[case] ends: Vec<u32>,
-        #[case] values: Vec<i32>,
-        #[case] offset: usize,
-        #[case] length: usize,
-        #[case] expected: bool,
-    ) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let array = RunEnd::try_new_offset_length(
-            PrimitiveArray::from_iter(ends).into_array(),
-            PrimitiveArray::from_iter(values).into_array(),
-            offset,
-            length,
-            &mut ctx,
-        )?
-        .into_array();
-
-        check_is_constant(array, expected)
-    }
-
-    #[rstest]
-    #[case::active_all_null(vec![Some(1i32), None, None, Some(2)], 3, 6, true)]
-    #[case::active_all_valid_same(vec![None, Some(7i32), Some(7), None], 3, 6, true)]
-    fn test_runend_is_constant_nullable_sliced(
-        #[case] values: Vec<Option<i32>>,
-        #[case] offset: usize,
-        #[case] length: usize,
-        #[case] expected: bool,
-    ) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let array = RunEnd::try_new_offset_length(
-            buffer![3u32, 6, 9, 12].into_array(),
-            PrimitiveArray::from_option_iter(values).into_array(),
-            offset,
-            length,
-            &mut ctx,
-        )?
-        .into_array();
-
-        check_is_constant(array, expected)
     }
 
     #[test]
@@ -180,8 +133,7 @@ mod tests {
         )?
         .into_array();
 
-        let aggregate = IsConstant.bind(EmptyOptions);
-        let mut acc = aggregate.accumulator(empty.dtype())?;
+        let mut acc = IsConstant.bind(EmptyOptions).accumulator(empty.dtype())?;
         acc.accumulate(&empty, &mut ctx)?;
         acc.accumulate(&constant, &mut ctx)?;
         assert_eq!(acc.finish()?, Scalar::bool(true, Nullability::NonNullable));

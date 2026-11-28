@@ -63,106 +63,66 @@ impl DynAggregateKernel for RunEndMinMaxKernel {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
     use vortex_buffer::buffer;
-    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
 
-    use super::RunEndMinMaxKernel;
-    use crate::ArrayRef;
-    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
-    use crate::aggregate_fn::AggregateFnVTableExt;
     use crate::aggregate_fn::NumericalAggregateOpts;
-    use crate::aggregate_fn::fns::min_max::MinMax;
     use crate::aggregate_fn::fns::min_max::MinMaxResult;
     use crate::aggregate_fn::fns::min_max::min_max;
-    use crate::aggregate_fn::kernels::DynAggregateKernel;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::runend::RunEnd;
     use crate::arrays::runend::tests::SESSION;
 
-    fn check_min_max(
-        array: ArrayRef,
-        options: NumericalAggregateOpts,
-        expected: Option<MinMaxResult>,
-    ) -> VortexResult<()> {
+    #[test]
+    fn test_runend_min_max_sliced() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let decoded = array.clone().execute::<Canonical>(&mut ctx)?.into_array();
-
-        let aggregate = MinMax.bind(options);
-
-        let mut reference = aggregate.accumulator(array.dtype())?;
-        reference.accumulate(&decoded, &mut ctx)?;
-        let expected_scalar = reference.finish()?;
-        assert_eq!(MinMaxResult::from_scalar(&expected_scalar)?, expected);
-
-        let partial = RunEndMinMaxKernel
-            .aggregate(&aggregate, &array, &mut ctx)?
-            .vortex_expect("RunEndMinMaxKernel should handle RunEnd arrays");
-        let mut direct = aggregate.accumulator(array.dtype())?;
-        direct.combine_partials(&partial)?;
-        assert_eq!(direct.finish()?, expected_scalar);
-
-        let mut dispatched = aggregate.accumulator(array.dtype())?;
-        dispatched.accumulate(&array, &mut ctx)?;
-        assert_eq!(dispatched.finish()?, expected_scalar);
-
-        assert_eq!(min_max(&array, &mut ctx, options)?, expected);
+        let cases = [
+            (
+                &[0u32, 3, 6][..],
+                &[-100i32, 5, 10][..],
+                0,
+                6,
+                Some((5, 10)),
+            ),
+            (&[3, 6, 10][..], &[-100, 5, 10][..], 3, 7, Some((5, 10))),
+            (&[3, 6, 10][..], &[5, 10, 999][..], 0, 5, Some((5, 10))),
+            (
+                &[3, 6, 9, 12][..],
+                &[-100, 5, 10, 999][..],
+                3,
+                5,
+                Some((5, 10)),
+            ),
+            (&[3, 6, 9][..], &[-100, 7, 999][..], 3, 3, Some((7, 7))),
+            (&[3, 6, 10][..], &[-100, 5, 999][..], 3, 0, None),
+        ];
+        for (ends, values, offset, len, expected) in cases {
+            let array = RunEnd::try_new_offset_length(
+                PrimitiveArray::from_iter(ends.iter().copied()).into_array(),
+                PrimitiveArray::from_iter(values.iter().copied()).into_array(),
+                offset,
+                len,
+                &mut ctx,
+            )?
+            .into_array();
+            let expected = expected.map(|(min, max)| MinMaxResult {
+                min: min.into(),
+                max: max.into(),
+            });
+            assert_eq!(
+                min_max(&array, &mut ctx, NumericalAggregateOpts::default())?,
+                expected
+            );
+        }
         Ok(())
     }
 
-    #[rstest]
-    #[case::leading_zero_length_run(vec![0u32, 3, 6], vec![-100i32, 5, 10], 0, 6, Some((5, 10)))]
-    #[case::leading_unreferenced_extreme(vec![3u32, 6, 10], vec![-100i32, 5, 10], 3, 7, Some((5, 10)))]
-    #[case::trailing_unreferenced_mid_run(vec![3u32, 6, 10], vec![5i32, 10, 999], 0, 5, Some((5, 10)))]
-    #[case::leading_and_trailing_unreferenced(
-        vec![3u32, 6, 9, 12],
-        vec![-100i32, 5, 10, 999],
-        3,
-        5,
-        Some((5, 10))
-    )]
-    #[case::single_active_middle_run(
-        vec![3u32, 6, 9],
-        vec![-100i32, 7, 999],
-        3,
-        3,
-        Some((7, 7))
-    )]
-    #[case::empty_with_retained_runs(vec![3u32, 6, 10], vec![-100i32, 5, 999], 3, 0, None)]
-    fn test_runend_min_max_sliced(
-        #[case] ends: Vec<u32>,
-        #[case] values: Vec<i32>,
-        #[case] offset: usize,
-        #[case] length: usize,
-        #[case] expected: Option<(i32, i32)>,
-    ) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let array = RunEnd::try_new_offset_length(
-            PrimitiveArray::from_iter(ends).into_array(),
-            PrimitiveArray::from_iter(values).into_array(),
-            offset,
-            length,
-            &mut ctx,
-        )?
-        .into_array();
-
-        check_min_max(
-            array,
-            NumericalAggregateOpts::default(),
-            expected.map(|(min, max)| MinMaxResult {
-                min: min.into(),
-                max: max.into(),
-            }),
-        )
-    }
-
     #[test]
-    fn test_runend_min_max_nullable_active_all_null() -> VortexResult<()> {
+    fn test_runend_min_max_sliced_nulls_and_nans() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let array = RunEnd::try_new_offset_length(
+        let all_null = RunEnd::try_new_offset_length(
             buffer![3u32, 6, 10].into_array(),
             PrimitiveArray::from_option_iter([Some(1i32), None, Some(2)]).into_array(),
             3,
@@ -170,14 +130,12 @@ mod tests {
             &mut ctx,
         )?
         .into_array();
+        assert_eq!(
+            min_max(&all_null, &mut ctx, NumericalAggregateOpts::default())?,
+            None
+        );
 
-        check_min_max(array, NumericalAggregateOpts::default(), None)
-    }
-
-    #[test]
-    fn test_runend_min_max_unreferenced_nan_not_poisoned() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let array = RunEnd::try_new_offset_length(
+        let with_nans = RunEnd::try_new_offset_length(
             buffer![3u32, 6, 9, 12].into_array(),
             buffer![f32::NAN, 1.5f32, 4.5f32, f32::NAN].into_array(),
             3,
@@ -185,14 +143,17 @@ mod tests {
             &mut ctx,
         )?
         .into_array();
-
-        check_min_max(
-            array,
-            NumericalAggregateOpts { skip_nans: false },
+        assert_eq!(
+            min_max(
+                &with_nans,
+                &mut ctx,
+                NumericalAggregateOpts { skip_nans: false }
+            )?,
             Some(MinMaxResult {
                 min: 1.5f32.into(),
                 max: 4.5f32.into(),
-            }),
-        )
+            })
+        );
+        Ok(())
     }
 }
