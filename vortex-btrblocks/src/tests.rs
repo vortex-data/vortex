@@ -403,8 +403,10 @@ fn test_fixed_size_list_drops_null_rows(
 #[test]
 fn test_fixed_size_list_prefers_dense_when_elements_compress_better_than_sparse() -> VortexResult<()>
 {
+    static FSL_PROBE: PrimitiveProbe = PrimitiveProbe::new("test.fsl_probe", PType::U8, false);
     let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .unrestricted()
+        .with_new_scheme(&FSL_PROBE)
         .build();
     let rows = 8_000;
     let list_size: u32 = 16;
@@ -423,16 +425,11 @@ fn test_fixed_size_list_prefers_dense_when_elements_compress_better_than_sparse(
     );
 
     // 95% nulls with random elements still pick Sparse, and dense runs only on the sample.
-    static FSL_PROBE: PrimitiveProbe = PrimitiveProbe::new("test.fsl_probe", PType::U8, false);
     FSL_PROBE.reset();
-    let probe_comp = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&FixedSizeListSparseScheme)
-        .with_new_scheme(&FSL_PROBE)
-        .build();
     let mut sparse_rng = StdRng::seed_from_u64(456);
     let valid_flags: Vec<bool> = (0..rows).map(|_| sparse_rng.next_u32() % 20 == 0).collect();
     let sparse_friendly = random_byte_lists(rows, |row| valid_flags[row]);
-    let compressed_sparse = assert_roundtrip(&probe_comp, &sparse_friendly)?;
+    let compressed_sparse = assert_roundtrip(&compressor, &sparse_friendly)?;
     assert!(
         compressed_sparse.is::<Sparse>(),
         "expected Sparse for 95%-null random FixedSizeList:\n{}",
