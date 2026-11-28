@@ -3,8 +3,6 @@
 
 //! Pco (pcodec) integer compression.
 
-use std::num::NonZeroUsize;
-
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -51,11 +49,13 @@ impl Scheme for PcoScheme {
             .map_or(0, |pco| pco.chunk_metas_nbytes())
     }
 
-    /// Pco starts a new chunk every `pco::DEFAULT_MAX_PAGE_N` (262,144) valid values. Scaling by
-    /// `full_len.div_ceil(262_144)` is exact for non-null arrays and slightly overestimates when
-    /// nulls reduce the valid count below `full_len`.
-    fn fixed_nbytes_chunk_len(&self) -> Option<NonZeroUsize> {
-        NonZeroUsize::new(pco::DEFAULT_MAX_PAGE_N)
+    /// Pco starts a new chunk every `pco::DEFAULT_MAX_PAGE_N` (262,144) valid values.
+    fn fixed_nbytes_chunks(
+        &self,
+        data: &ArrayAndStats,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        crate::schemes::pco_fixed_nbytes_chunks(data, exec_ctx)
     }
 
     fn expected_compression_ratio(
@@ -182,6 +182,13 @@ mod tests {
             "expected PcoScheme to win once chunk_metas are amortized, got {}",
             compressed.encoding_id()
         );
+        assert!(
+            compressed.nbytes() < unamortized.nbytes(),
+            "expected amortized Pco ({} B) to be smaller than unamortized {} ({} B)",
+            compressed.nbytes(),
+            unamortized.encoding_id(),
+            unamortized.nbytes(),
+        );
         assert_arrays_eq!(compressed, array, &mut ctx);
         Ok(())
     }
@@ -222,7 +229,7 @@ mod tests {
             ratio: actual_non_null_ratio * 0.90,
         }));
 
-        // With fixed_nbytes_chunk_len, PcoScheme does not underestimate the real 2-chunk
+        // With fixed_nbytes_chunks, PcoScheme does not underestimate the real 2-chunk
         // compressed size while staying within 10% of the actual ratio.
         let chunk_aware_non_null =
             CascadingCompressor::new(vec![target_actual_non_null, &PcoScheme])
@@ -239,9 +246,8 @@ mod tests {
             "expected chunk-aware PcoScheme estimate to stay within 10% of actual non-null ratio"
         );
 
-        // Nullable (50% nulls): 300,000 rows have only 150,000 valid values (1 Pco chunk), so
-        // scaling by full_len.div_ceil(262_144) = 2 biases toward a slight overestimate rather
-        // than an underestimate.
+        // Nullable (50% nulls): 300,000 rows have 150,000 valid values (1 Pco chunk); projecting
+        // physical chunks from valid_count matches the single-chunk layout without underestimating.
         let validity = Validity::from(BitBuffer::from_iter((0..len).map(|i| i % 2 == 0)));
         let nullable = PrimitiveArray::new(values, validity).into_array();
         let actual_nullable =

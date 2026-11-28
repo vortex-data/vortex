@@ -81,6 +81,18 @@ fn rle_ancestor_exclusions() -> Vec<AncestorExclusion> {
     ]
 }
 
+#[cfg(feature = "pco")]
+pub(crate) fn pco_fixed_nbytes_chunks(
+    data: &crate::ArrayAndStats,
+    exec_ctx: &mut vortex_array::ExecutionCtx,
+) -> vortex_error::VortexResult<usize> {
+    if data.array().len() <= pco::DEFAULT_MAX_PAGE_N {
+        return Ok(1);
+    }
+    let valid_count = data.array().valid_count(exec_ctx)?;
+    Ok(valid_count.div_ceil(pco::DEFAULT_MAX_PAGE_N).max(1))
+}
+
 #[cfg(all(test, feature = "pco"))]
 pub(crate) mod test_utils {
     use vortex_array::ArrayId;
@@ -100,8 +112,8 @@ pub(crate) mod test_utils {
     use crate::Encoded;
     use crate::Scheme;
 
-    /// Delegates every [`Scheme`] method to `S` except `fixed_nbytes` and `fixed_nbytes_chunk_len`,
-    /// which stay at their defaults (`0` and `None`).
+    /// Delegates every [`Scheme`] method to `S` except `fixed_nbytes` and `fixed_nbytes_chunks`,
+    /// which stay at their defaults (`0` and `1`).
     #[derive(Debug, Copy, Clone)]
     pub(crate) struct UnamortizedScheme<S>(pub(crate) S);
 

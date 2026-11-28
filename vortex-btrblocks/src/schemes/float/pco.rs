@@ -3,8 +3,6 @@
 
 //! Pco (pcodec) float compression.
 
-use std::num::NonZeroUsize;
-
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -50,11 +48,13 @@ impl Scheme for PcoScheme {
             .map_or(0, |pco| pco.chunk_metas_nbytes())
     }
 
-    /// Pco starts a new chunk every `pco::DEFAULT_MAX_PAGE_N` (262,144) valid values. Scaling by
-    /// `full_len.div_ceil(262_144)` is exact for non-null arrays and slightly overestimates when
-    /// nulls reduce the valid count below `full_len`.
-    fn fixed_nbytes_chunk_len(&self) -> Option<NonZeroUsize> {
-        NonZeroUsize::new(pco::DEFAULT_MAX_PAGE_N)
+    /// Pco starts a new chunk every `pco::DEFAULT_MAX_PAGE_N` (262,144) valid values.
+    fn fixed_nbytes_chunks(
+        &self,
+        data: &ArrayAndStats,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        crate::schemes::pco_fixed_nbytes_chunks(data, exec_ctx)
     }
 
     fn expected_compression_ratio(
@@ -172,6 +172,13 @@ mod tests {
             compressed.is::<Pco>(),
             "expected float PcoScheme to win once chunk_metas are amortized, got {}",
             compressed.encoding_id()
+        );
+        assert!(
+            compressed.nbytes() < unamortized.nbytes(),
+            "expected amortized Pco ({} B) to be smaller than unamortized {} ({} B)",
+            compressed.nbytes(),
+            unamortized.encoding_id(),
+            unamortized.nbytes(),
         );
         assert_arrays_eq!(compressed, array, &mut ctx);
         Ok(())

@@ -15,7 +15,6 @@ use std::fmt;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::hash::Hasher;
-use std::num::NonZeroUsize;
 
 pub use encoded::Child;
 pub use encoded::ChildDecision;
@@ -194,15 +193,23 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
         0
     }
 
-    /// Maximum number of rows over which [`Scheme::fixed_nbytes`] is amortized before the fixed
-    /// cost repeats in another chunk, or `None` if it is paid once for the whole array.
+    /// Number of independent fixed-cost chunks the scheme writes for `data`, used to scale
+    /// [`Scheme::fixed_nbytes`] from the sample to the full array.
     ///
-    /// When `Some(chunk_len)` and the sample has fewer than `chunk_len` rows, the compressor
-    /// scales `fixed_nbytes` by `full_len.div_ceil(chunk_len)` before amortizing over `full_len`
-    /// (capped at `fixed_nbytes`). Once the sample itself reaches `chunk_len` rows, `fixed_nbytes`
-    /// is kept in full so nullable multi-chunk samples never undercount metadata.
-    fn fixed_nbytes_chunk_len(&self) -> Option<NonZeroUsize> {
-        None
+    /// Defaults to `1` (a single fixed table paid once for the whole array). Schemes whose fixed
+    /// metadata repeats per chunk of valid values (such as Pco's per-chunk tANS tables) return
+    /// their physical chunk count from `data`'s validity so neither multi-chunk arrays nor
+    /// mostly-null arrays are mis-estimated.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if computing the chunk count (such as counting valid values) fails.
+    fn fixed_nbytes_chunks(
+        &self,
+        _data: &ArrayAndStats,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        Ok(1)
     }
 
     /// Cheaply estimate the compression ratio for this scheme on the given array.

@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::iter;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicUsize;
@@ -57,6 +56,7 @@ use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::validity::Validity;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
@@ -1194,8 +1194,13 @@ impl Scheme for ChunkedFixedTableScheme {
         Self::TABLE_NBYTES as u64
     }
 
-    fn fixed_nbytes_chunk_len(&self) -> Option<NonZeroUsize> {
-        NonZeroUsize::new(Self::CHUNK_LEN)
+    fn fixed_nbytes_chunks(
+        &self,
+        data: &ArrayAndStats,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        let valid_count = data.array().valid_count(exec_ctx)?;
+        Ok(valid_count.div_ceil(Self::CHUNK_LEN).max(1))
     }
 
     fn expected_compression_ratio(
@@ -1246,15 +1251,49 @@ fn test_sampling_scales_fixed_nbytes_by_chunk_count_above_chunk_len() -> VortexR
     Ok(())
 }
 
-/// Once the sample itself reaches `fixed_nbytes_chunk_len` (e.g. a 1% sample of a 30M-row
-/// nullable array where the sample may still hold only one valid-value chunk), `fixed_nbytes` is
-/// kept unamortized so metadata is never undercounted.
+/// Nullable columns whose valid count fits in a single physical chunk are charged one chunk of
+/// fixed metadata rather than `full_len.div_ceil(chunk_len)`.
 #[test]
-fn test_amortize_fixed_nbytes_keeps_total_when_sample_reaches_chunk_len() {
-    let chunk_len = NonZeroUsize::new(262_144);
+fn test_sampling_projects_fixed_nbytes_chunks_from_valid_count() -> VortexResult<()> {
+    let validity = Validity::from(BitBuffer::from_iter((0..300_000usize).map(|i| i % 2 == 0)));
+    let array = PrimitiveArray::new(Buffer::from_iter(0..300_000_i32), validity).into_array();
+    let compressor = CascadingCompressor::new(vec![&ChunkedFixedTableScheme]);
+    let mut exec_ctx = SESSION.create_execution_ctx();
+
+    let score = estimate_compression_ratio_with_sampling(
+        &compressor,
+        &ChunkedFixedTableScheme,
+        &ArrayAndStats::new(array, GenerateStatsOptions::default()),
+        CompressorContext::new(),
+        &mut exec_ctx,
+    )?;
+
+    // 300,000 rows with 50% nulls have 150,000 valid values (1 chunk, not 2), so the 3,072-row
+    // sample is charged ceil(4096 * 1 * 3072 / 300,000) = 42 bytes of fixed overhead instead of 84.
+    // Uncompressed sample size is 3072 * 4 (values) + 3072 / 8 (validity bitmap) = 12,672 bytes.
     assert_eq!(
-        super::sample::amortize_fixed_nbytes(10_000, 1_000, chunk_len, 300_000, 30_000_000),
-        10_000
+        score,
+        EstimateScore::from_sample_sizes(4 * 3072 + 3072 / 8, 3072 + 42)
+    );
+    Ok(())
+}
+
+/// `amortize_fixed_nbytes` projects physical chunk counts accurately for both sparse large
+/// columns (e.g. 10M rows with 100k valid values -> 1 chunk) and multi-chunk nullable columns
+/// (e.g. 30M rows with 93 full chunks and 1 sample chunk).
+#[test]
+fn test_amortize_fixed_nbytes_scales_by_sample_and_full_chunks() {
+    // 10M rows, 100k valid (1 physical chunk), 1% sample (100k rows, 1 sample chunk):
+    // fixed = 1,000 -> ceil(1,000 * 1 * 100,000 / (1 * 10,000,000)) = 10 bytes.
+    assert_eq!(
+        super::sample::amortize_fixed_nbytes(10_000, 1_000, 1, 1, 100_000, 10_000_000),
+        9_010
+    );
+    // 30M rows, 24.375M valid (93 full chunks), 300k-row sample with 243,750 valid (1 chunk):
+    // fixed = 1,000 -> ceil(1,000 * 93 * 300,000 / (1 * 30,000,000)) = 930 bytes.
+    assert_eq!(
+        super::sample::amortize_fixed_nbytes(10_000, 1_000, 1, 93, 300_000, 30_000_000),
+        9_930
     );
 }
 
