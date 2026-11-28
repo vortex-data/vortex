@@ -1228,8 +1228,9 @@ impl Scheme for ChunkedFixedTableScheme {
     }
 }
 
-/// Above `fixed_nbytes_chunk_len`, the compressor charges one fixed table per chunk of `full_len`
-/// rather than spreading a single table across the whole array.
+/// When `fixed_nbytes_chunks` reports more than one chunk for the full array, the compressor
+/// charges one fixed table per projected chunk rather than spreading a single table across the
+/// whole array.
 #[test]
 fn test_sampling_scales_fixed_nbytes_by_chunk_count_above_chunk_len() -> VortexResult<()> {
     let array =
