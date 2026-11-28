@@ -21,12 +21,15 @@ use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
+use vortex_array::dtype::FieldPath;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_functions::variant_get::VariantGet;
 use vortex_functions::variant_get::VariantGetOptions;
 use vortex_functions::variant_get::VariantPath;
+use vortex_functions::variant_shred::VariantShred;
+use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_set::HashSet;
@@ -55,6 +58,7 @@ use crate::sequence::SequentialStreamExt;
 /// it may lead to unreadable files in the future.
 #[derive(Clone)]
 pub struct VariantStrategy {
+    shredding: Option<(FieldPath, Arc<dyn VariantShreddingPolicy>)>,
     /// Writes the struct of the core storage and the shredded child.
     storage: Arc<dyn LayoutStrategy>,
     /// Writes a Variant stream that is not shredded.
@@ -65,7 +69,21 @@ impl VariantStrategy {
     /// Creates a Variant writer that writes the struct of a shredded Variant through `storage`,
     /// and a Variant that is not shredded through `fallback`.
     pub fn new(storage: Arc<dyn LayoutStrategy>, fallback: Arc<dyn LayoutStrategy>) -> Self {
-        Self { storage, fallback }
+        Self {
+            storage,
+            fallback,
+            shredding: None,
+        }
+    }
+
+    /// Applies a schema policy to unshredded batches of this logical column.
+    pub fn with_shredding(
+        mut self,
+        column: FieldPath,
+        policy: Arc<dyn VariantShreddingPolicy>,
+    ) -> Self {
+        self.shredding = Some((column, policy));
+        self
     }
 }
 
@@ -92,11 +110,26 @@ impl LayoutStrategy for VariantStrategy {
                 .await;
         }
         let dtype = stream.dtype().clone();
+        let mut policy = self.shredding.as_ref();
+        let mut schema = None;
         let mut writers = Vec::new();
         let mut active = None;
         let mut all_sent = true;
         while let Some((id, chunk)) = stream.try_next().await? {
-            let (shredding, array) = storage_chunk(chunk, &mut session.create_execution_ctx())?;
+            let mut exec = session.create_execution_ctx();
+            let mut variant = chunk.clone().execute::<VariantArray>(&mut exec)?;
+            if variant.shredded().is_none() && !chunk.is_empty() {
+                if let Some((column, policy)) = policy.take() {
+                    schema = policy.schema(column, &variant, &mut exec)?;
+                }
+                if let Some(schema) = &schema {
+                    variant =
+                        VariantShred::try_new(variant.core_storage().clone(), schema.clone())?
+                            .into_array()
+                            .execute::<VariantArray>(&mut exec)?;
+                }
+            }
+            let (shredding, array) = storage_chunk(chunk, &variant, &mut exec)?;
             let sender = match &active {
                 Some((previous, sender)) if previous == &shredding => sender,
                 _ => {
@@ -166,9 +199,9 @@ struct Shredding {
 
 fn storage_chunk(
     chunk: ArrayRef,
+    variant: &VariantArray,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(Option<Shredding>, ArrayRef)> {
-    let variant = chunk.clone().execute::<VariantArray>(ctx)?;
     let Some(shredded) = variant.shredded() else {
         return Ok((None, chunk));
     };

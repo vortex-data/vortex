@@ -220,6 +220,8 @@ impl VTable for ParquetVariant {
 mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use arrow_array::ArrayRef as ArrowArrayRef;
     use arrow_array::Int32Array;
@@ -239,6 +241,7 @@ mod tests {
     use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::EqMode;
+    use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
@@ -252,9 +255,11 @@ mod tests {
     use vortex_array::arrays::variant::VariantArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::session::DTypeSessionExt;
+    use vortex_array::field_path;
     use vortex_array::serde::SerializeOptions;
     use vortex_array::serde::SerializedArray;
     use vortex_array::session::ArraySessionExt;
@@ -283,6 +288,7 @@ mod tests {
     use vortex_functions::expr::variant_get;
     use vortex_functions::variant_get::VariantPath;
     use vortex_functions::variant_get::VariantPathElement;
+    use vortex_functions::variant_shred::VariantShred;
     use vortex_io::runtime::tokio::TokioRuntime;
     use vortex_io::session::RuntimeSession;
     use vortex_layout::VTable;
@@ -298,6 +304,7 @@ mod tests {
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
+    use crate::InferredShredding;
     use crate::ParquetVariant;
     use crate::array::ParquetVariantArraySlotsExt;
 
@@ -695,6 +702,172 @@ mod tests {
         }
         let dtype = chunks[0].dtype().clone();
         ChunkedArray::try_new(chunks, dtype).map(IntoArray::into_array)
+    }
+
+    const WRITER_ROWS: [&str; 3] = [
+        r#"{"kind":"commit","n":1,"commit":{"collection":"post"},"mixed":1}"#,
+        r#"{"kind":"identity","n":2,"mixed":"two"}"#,
+        r#"{"kind":"commit","n":3,"commit":{"collection":"like"}}"#,
+    ];
+
+    fn writer_rows(session: &VortexSession) -> VortexResult<ArrayRef> {
+        let json: ArrowArrayRef = Arc::new(StringArray::from(WRITER_ROWS.to_vec()));
+        ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &session.arrow())
+    }
+
+    /// A writer with a shredding policy writes an unshredded Variant with the Variant layout
+    /// too, and a scan extracts what the unshredded Variant holds.
+    #[rstest]
+    #[tokio::test]
+    async fn test_file_roundtrip_variant_shredded_by_the_writer(
+        parquet_variant_file_session: VortexResult<VortexSession>,
+    ) -> VortexResult<()> {
+        let session = parquet_variant_file_session?;
+        crate::initialize(&session);
+        let unshredded = writer_rows(&session)?;
+
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_strategy(
+                vortex_file::WriteStrategyBuilder::from_session(&session)
+                    .with_variant_shredding(InferredShredding::default())
+                    .build(),
+            )
+            .write(&mut bytes, unshredded.to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(bytes)?;
+        assert!(file.footer().layout().is::<VariantLayoutEncoding>());
+
+        let utf8 = DType::Utf8(Nullability::Nullable);
+        let i64 = DType::Primitive(PType::I64, Nullability::Nullable);
+        let mut ctx = session.create_execution_ctx();
+        for (path, dtype) in [
+            (VariantPath::field("kind"), utf8.clone()),
+            (
+                VariantPath::new([
+                    VariantPathElement::field("commit"),
+                    VariantPathElement::field("collection"),
+                ]),
+                utf8.clone(),
+            ),
+            (VariantPath::field("n"), i64.clone()),
+            // A field of two types is not shredded, and stays in the core storage.
+            (VariantPath::field("mixed"), utf8),
+            (VariantPath::field("mixed"), i64),
+        ] {
+            let extraction = variant_get(root(), path, Some(dtype));
+            let expected = unshredded
+                .clone()
+                .apply(&extraction)?
+                .execute::<ArrayRef>(&mut ctx)?;
+            let scanned = file
+                .scan()?
+                .with_projection(extraction.bind(file.dtype())?)
+                .into_array_stream()?
+                .read_all()
+                .await?;
+            assert_arrays_eq!(scanned, expected, &mut ctx);
+        }
+        Ok(())
+    }
+
+    /// A single policy sees logical paths, regardless of chunking or the physical storage tree.
+    #[rstest]
+    #[case::both(true, true)]
+    #[case::payload_only(true, false)]
+    #[case::other_only(false, true)]
+    #[case::neither(false, false)]
+    #[tokio::test]
+    async fn test_file_variant_shredding_for_each_field(
+        parquet_variant_file_session: VortexResult<VortexSession>,
+        #[case] shred_payload: bool,
+        #[case] shred_other: bool,
+    ) -> VortexResult<()> {
+        let session = parquet_variant_file_session?;
+        crate::initialize(&session);
+        let raw = writer_rows(&session)?;
+        let event = VxStruct::from_fields(&[("payload", raw.clone())])?.into_array();
+        let table = VxStruct::from_fields(&[("event", event), ("other", raw)])?.into_array();
+        let input =
+            ChunkedArray::try_new(vec![table.clone(), table.clone()], table.dtype().clone())?
+                .into_array();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let schema = DType::struct_(
+            [("kind", DType::Utf8(Nullability::Nullable))],
+            Nullability::Nullable,
+        );
+        let strategy = vortex_file::WriteStrategyBuilder::from_session(&session)
+            .with_variant_shredding(
+                move |column: &FieldPath, _: &VariantArray, _: &mut ExecutionCtx| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let enabled = if *column == field_path!(event.payload) {
+                        shred_payload
+                    } else if *column == field_path!(other) {
+                        shred_other
+                    } else {
+                        return Err(vortex_err!("unexpected logical column {column}"));
+                    };
+                    Ok(enabled.then(|| schema.clone()))
+                },
+            )
+            .build();
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_strategy(strategy)
+            .write(&mut bytes, input.to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(bytes)?;
+        let fields = file.footer().layout().children()?;
+        assert_eq!(
+            fields[0].children()?[0].is::<VariantLayoutEncoding>(),
+            shred_payload
+        );
+        assert_eq!(fields[1].is::<VariantLayoutEncoding>(), shred_other);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn policy_first_sees_an_unshredded_batch(
+        #[values(false, true)] allow_layout: bool,
+    ) -> VortexResult<()> {
+        let session = file_session_with_layout_edition(allow_layout)?;
+        crate::initialize(&session);
+        let raw = writer_rows(&session)?;
+        let dtype = raw.dtype().clone();
+        let schema = DType::struct_(
+            [("kind", DType::Utf8(Nullability::Nullable))],
+            Nullability::Nullable,
+        );
+        let shredded = VariantShred::try_new(raw.clone(), schema)?
+            .into_array()
+            .execute::<VariantArray>(&mut session.create_execution_ctx())?
+            .into_array();
+        let input = ChunkedArray::try_new(vec![shredded, raw.clone(), raw], dtype)?.into_array();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let strategy = vortex_file::WriteStrategyBuilder::from_session(&session)
+            .with_variant_shredding(
+                move |column: &FieldPath, first: &VariantArray, _: &mut ExecutionCtx| {
+                    assert!(column.is_root());
+                    assert!(first.shredded().is_none());
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Ok(None)
+                },
+            )
+            .build();
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_strategy(strategy)
+            .write(&mut bytes, input.to_array_stream())
+            .await?;
+        assert_eq!(calls.load(Ordering::Relaxed), usize::from(allow_layout));
+        Ok(())
     }
 
     /// The write's edition selects the physical layout. Both layouts preserve shredded

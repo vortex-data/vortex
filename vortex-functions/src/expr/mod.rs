@@ -72,6 +72,8 @@ use crate::variant_get::VariantGetOptions;
 use crate::variant_get::VariantPath;
 use crate::variant_pack::VariantPack;
 use crate::variant_pack::VariantPackOptions;
+use crate::variant_shred::VariantShred;
+use crate::variant_shred::VariantShredOptions;
 use crate::zip::Zip;
 
 /// Convert a [`Date`], [`Time`], or [`Timestamp`] to a coarser `unit` with an explicit
@@ -807,6 +809,12 @@ pub fn bound_variant_get(
 /// [`VariantPackOptions::complete`].
 pub fn variant_pack(core: Expression, shredded: Expression, complete: bool) -> Expression {
     VariantPack.new_expr(VariantPackOptions::new(complete), [core, shredded])
+}
+
+/// Creates an expression that shreds the unshredded Variant `child` by `schema`, keeping the
+/// values it holds.
+pub fn variant_shred(child: Expression, schema: DType) -> Expression {
+    VariantShred.new_expr(VariantShredOptions::new(schema), vec![child])
 }
 
 // ---- Like ----
