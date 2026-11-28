@@ -160,28 +160,6 @@ mod tests {
     }
 
     #[test]
-    fn test_runend_min_max_leading_null_end() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let array = RunEnd::try_new_offset_length(
-            PrimitiveArray::from_option_iter([None, Some(3u32), Some(6)]).into_array(),
-            buffer![-100i32, 5, 10].into_array(),
-            0,
-            6,
-            &mut ctx,
-        )?
-        .into_array();
-
-        check_min_max(
-            array,
-            NumericalAggregateOpts::default(),
-            Some(MinMaxResult {
-                min: 5i32.into(),
-                max: 10i32.into(),
-            }),
-        )
-    }
-
-    #[test]
     fn test_runend_min_max_nullable_active_all_null() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let array = RunEnd::try_new_offset_length(

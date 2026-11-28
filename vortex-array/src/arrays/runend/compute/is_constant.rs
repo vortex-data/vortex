@@ -163,21 +163,6 @@ mod tests {
     }
 
     #[test]
-    fn test_runend_is_constant_leading_null_end() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let array = RunEnd::try_new_offset_length(
-            PrimitiveArray::from_option_iter([None, Some(3u32), Some(6)]).into_array(),
-            buffer![1i32, 5, 5].into_array(),
-            0,
-            6,
-            &mut ctx,
-        )?
-        .into_array();
-
-        check_is_constant(array, true)
-    }
-
-    #[test]
     fn test_runend_is_constant_empty_batch_preserves_accumulator() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let empty = RunEnd::try_new_offset_length(

@@ -39,8 +39,8 @@ pub(super) fn active_physical_range(
     if run_end.offset() == 0 {
         let last_end = usize::try_from(&ends.execute_scalar(num_runs - 1, ctx)?)?;
         if last_end == run_end.len() {
-            let first_end = ends.execute_scalar(0, ctx)?;
-            if !first_end.is_null() && usize::try_from(&first_end)? > 0 {
+            let first_end = usize::try_from(&ends.execute_scalar(0, ctx)?)?;
+            if first_end > 0 {
                 return Ok(0..num_runs);
             }
         }
