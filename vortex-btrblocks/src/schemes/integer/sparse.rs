@@ -17,7 +17,6 @@ use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::IntDictScheme;
 use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
-use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexExpect;
@@ -105,7 +104,7 @@ impl Scheme for SparseScheme {
         // If the majority (90%) of values is null, sample so Sparse competes on the same sample
         // as Pco and reflects child compression of patch values and indices.
         if stats.null_count() as f64 / len > 0.9 {
-            return CompressionEstimate::Deferred(DeferredEstimate::Sample);
+            return crate::schemes::null_dominated_sparse_estimate(&SparseScheme, len, value_count);
         }
 
         let (_, most_frequent_count) = stats
@@ -151,11 +150,15 @@ impl Scheme for SparseScheme {
             .vortex_expect(
                 "this must be present since `SparseScheme` declared that we need distinct values",
             );
-        let fill = Scalar::primitive_value(
-            most_frequent_value,
-            most_frequent_value.ptype(),
-            array.dtype().nullability(),
-        );
+        let fill = if stats.null_count() > most_frequent_count {
+            Scalar::null(array.dtype().clone())
+        } else {
+            Scalar::primitive_value(
+                most_frequent_value,
+                most_frequent_value.ptype(),
+                array.dtype().nullability(),
+            )
+        };
 
         if most_frequent_count as usize == len {
             // If the most frequent value is the only value, we should compress as constant instead.
@@ -270,6 +273,34 @@ mod tests {
             pco_only.nbytes(),
         );
         assert!(compressed.nbytes() < pco_only.nbytes());
+        assert_arrays_eq!(&compressed, &array, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_all_null_sample_still_selects_sparse() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let n = 16_384usize;
+        // Put two distinct valid values near the end so the deterministic sample is all null.
+        let mut validity = vec![false; n];
+        let mut values = vec![0i64; n];
+        validity[n - 2] = true;
+        values[n - 2] = 10;
+        validity[n - 1] = true;
+        values[n - 1] = 20;
+        let array = PrimitiveArray::new(
+            Buffer::from(values),
+            Validity::Array(BoolArray::from_iter(validity).into_array()),
+        )
+        .into_array();
+
+        let compressed =
+            CascadingCompressor::new(vec![&SparseScheme, &PcoScheme]).compress(&array, &mut ctx)?;
+        assert!(
+            compressed.is::<Sparse>(),
+            "expected Sparse when valid rows fall outside sample, got {}",
+            compressed.encoding_id(),
+        );
         assert_arrays_eq!(&compressed, &array, &mut ctx);
         Ok(())
     }

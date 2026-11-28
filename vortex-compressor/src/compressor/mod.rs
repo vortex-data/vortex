@@ -18,14 +18,19 @@ pub(crate) use sample::estimate_compression_ratio_with_sampling;
 pub use sample::sample_aligned_chunks;
 pub(crate) use sample::sample_slices;
 pub(crate) use structural::leaf_validity_slot;
+use vortex_array::ExecutionCtx;
+use vortex_error::VortexResult;
 
 use crate::builtins::IntDictScheme;
 use crate::scheme::ChildPolicy;
 use crate::scheme::ChildSelection;
+use crate::scheme::CompressorContext;
 use crate::scheme::DescendantExclusion;
+use crate::scheme::EstimateScore;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
+use crate::stats::ArrayAndStats;
 
 /// Synthetic scheme ID used for the compressor's own root-level cascading.
 pub(crate) const ROOT_SCHEME_ID: SchemeId = SchemeId {
@@ -120,6 +125,21 @@ impl CascadingCompressor {
     pub fn with_variant_storage_compressor(mut self, compressor: CascadingCompressor) -> Self {
         self.variant_storage = Some(Arc::new(compressor));
         self
+    }
+
+    /// Estimates `scheme`'s compression ratio by compressing `data`'s shared compression sample.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sampling or sample compression fails.
+    pub fn estimate_with_sampling(
+        &self,
+        scheme: &dyn Scheme,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<EstimateScore> {
+        estimate_compression_ratio_with_sampling(self, scheme, data, compress_ctx, exec_ctx)
     }
 }
 

@@ -22,7 +22,12 @@ use vortex_compressor::builtins::IntDictScheme;
 use vortex_compressor::builtins::StringDictScheme;
 use vortex_compressor::scheme::AncestorExclusion;
 use vortex_compressor::scheme::ChildSelection;
+use vortex_compressor::scheme::CompressionEstimate;
+use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::DescendantExclusion;
+use vortex_compressor::scheme::EstimateScore;
+use vortex_compressor::scheme::EstimateVerdict;
+use vortex_compressor::scheme::Scheme;
 use vortex_compressor::scheme::SchemeExt;
 
 use crate::schemes::integer::RunEndScheme;
@@ -91,6 +96,27 @@ pub(crate) fn pco_fixed_nbytes_chunks(
     }
     let valid_count = data.array().valid_count(exec_ctx)?;
     Ok(valid_count.div_ceil(pco::DEFAULT_MAX_PAGE_N).max(1))
+}
+
+/// Estimates a null-dominated `Sparse` candidate on the shared compression sample so it competes
+/// directly with `Pco` and reflects child compression, falling back to `len / value_count` when
+/// all valid values fall outside the sample.
+pub(crate) fn null_dominated_sparse_estimate(
+    scheme: &'static dyn Scheme,
+    len: f64,
+    value_count: u32,
+) -> CompressionEstimate {
+    CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
+        move |compressor, data, _, compress_ctx, exec_ctx| match compressor.estimate_with_sampling(
+            scheme,
+            data,
+            compress_ctx,
+            exec_ctx,
+        )? {
+            EstimateScore::FiniteCompression(ratio) => Ok(EstimateVerdict::Ratio(ratio)),
+            EstimateScore::ZeroBytes => Ok(EstimateVerdict::Ratio(len / value_count as f64)),
+        },
+    )))
 }
 
 #[cfg(all(test, feature = "pco"))]

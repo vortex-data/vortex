@@ -504,7 +504,9 @@ impl SparseData {
             return Ok(
                 ConstantArray::new(Scalar::null(array.dtype().clone()), array.len()).into_array(),
             );
-        } else if mask.false_count() as f64 > (0.9 * mask.len() as f64) {
+        } else if fill_value.as_ref().is_some_and(Scalar::is_null)
+            || mask.false_count() as f64 > (0.9 * mask.len() as f64)
+        {
             // Array is dominated by NULL but has non-NULL values
             // The values are stored as they are, so their validity must not stay a lazy filter
             // over the input's bitmap, which may itself be compressed.

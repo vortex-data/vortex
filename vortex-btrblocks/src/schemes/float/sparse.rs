@@ -11,9 +11,9 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_array::scalar::Scalar;
 use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
-use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
@@ -79,7 +79,11 @@ impl Scheme for NullDominatedSparseScheme {
         // If the majority (90%) of values is null, sample so Sparse competes on the same sample
         // as Pco and reflects index compression.
         if stats.null_count() as f64 / len > 0.9 {
-            return CompressionEstimate::Deferred(DeferredEstimate::Sample);
+            return crate::schemes::null_dominated_sparse_estimate(
+                &NullDominatedSparseScheme,
+                len,
+                value_count,
+            );
         }
 
         // Otherwise we don't go this route.
@@ -94,8 +98,12 @@ impl Scheme for NullDominatedSparseScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        // We pass None as we only run this pathway for NULL-dominated float arrays.
-        let sparse_encoded = Sparse::encode(data.array(), None, exec_ctx)?;
+        // Always encode with a null fill so samples that dip below 90% null keep the null-fill branch.
+        let sparse_encoded = Sparse::encode(
+            data.array(),
+            Some(Scalar::null(data.array().dtype().clone())),
+            exec_ctx,
+        )?;
         let Some(sparse) = sparse_encoded.as_opt::<Sparse>() else {
             return Ok(Encoded::leaf(sparse_encoded));
         };
@@ -203,6 +211,38 @@ mod tests {
             pco_only.nbytes(),
         );
         assert!(compressed.nbytes() < pco_only.nbytes());
+        assert_arrays_eq!(&compressed, &array, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_all_null_sample_still_selects_sparse() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let n = 16_384usize;
+        // Put two distinct valid values near the end so the deterministic sample is all null.
+        let mut validity = vec![false; n];
+        let mut values = vec![0.0f64; n];
+        validity[n - 2] = true;
+        values[n - 2] = 1.5;
+        validity[n - 1] = true;
+        values[n - 1] = 2.5;
+        let array = PrimitiveArray::new(
+            Buffer::from(values),
+            Validity::Array(BoolArray::from_iter(validity).into_array()),
+        )
+        .into_array();
+
+        let compressed = CascadingCompressor::new(vec![
+            &NullDominatedSparseScheme,
+            &FloatPcoScheme,
+            &IntPcoScheme,
+        ])
+        .compress(&array, &mut ctx)?;
+        assert!(
+            compressed.is::<Sparse>(),
+            "expected Sparse when valid rows fall outside sample, got {}",
+            compressed.encoding_id(),
+        );
         assert_arrays_eq!(&compressed, &array, &mut ctx);
         Ok(())
     }
