@@ -292,10 +292,13 @@ impl<T> Buffer<T> {
 
     /// Create a `Buffer<T>` zero-copy from a `ByteBuffer`.
     ///
+    /// Empty buffers return an unbacked [`Self::empty_aligned`] regardless of pointer alignment.
+    ///
     /// ## Panics
     ///
-    /// Panics if the buffer is not aligned to the given alignment, if the length is not a multiple
-    /// of the size of `T`, or if the given alignment is not aligned to that of `T`.
+    /// Panics if the given alignment is not aligned to that of `T`, or (for non-empty buffers) if
+    /// the buffer is not aligned to the given alignment or its length is not a multiple of the
+    /// size of `T`.
     pub fn from_byte_buffer_aligned(buffer: ByteBuffer, alignment: Alignment) -> Self {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
         if !alignment.is_aligned_to(Alignment::of::<T>()) {
@@ -320,10 +323,13 @@ impl<T> Buffer<T> {
 
     /// Create a `Buffer<T>` zero-copy from a `Bytes`.
     ///
+    /// Empty inputs return an unbacked [`Self::empty_aligned`] regardless of pointer alignment.
+    ///
     /// ## Panics
     ///
-    /// Panics if the buffer is not aligned to the size of `T`, or the length is not a multiple of
-    /// the size of `T`.
+    /// Panics if the given alignment is not aligned to that of `T`, or (for non-empty inputs) if
+    /// the buffer is not aligned to the given alignment or its length is not a multiple of the
+    /// size of `T`.
     pub fn from_bytes_aligned(bytes: Bytes, alignment: Alignment) -> Self {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
         if !alignment.is_aligned_to(Alignment::of::<T>()) {
@@ -511,8 +517,11 @@ impl<T> Buffer<T> {
     /// it has been taken from.
     ///
     /// # Panics:
-    /// Requires that the given sub slice is in fact contained within the Bytes buffer; otherwise this function will panic.
-    /// Also requires that the given alignment aligns to the type of slice and is smaller or equal to the buffers alignment
+    /// Requires that the given sub slice is in fact contained within the buffer and that
+    /// `alignment` aligns to `T`; otherwise this function will panic.
+    /// Empty subsets return an unbacked [`Self::empty_aligned`]. For non-empty subsets,
+    /// `alignment` must also be smaller than or equal to the buffer's alignment and the subset
+    /// pointer must be aligned to `alignment`.
     pub fn slice_ref_with_alignment(&self, subset: &[T], alignment: Alignment) -> Self {
         if !alignment.is_aligned_to(Alignment::of::<T>()) {
             vortex_panic!("slice_ref alignment must at least align to type T")
@@ -847,6 +856,9 @@ impl Buf for ByteBuffer {
 
     #[inline]
     fn advance(&mut self, cnt: usize) {
+        if cnt == 0 {
+            return;
+        }
         assert!(cnt <= self.length, "cannot advance past the buffer length");
         if cnt == self.length {
             *self = Self::empty_aligned(self.alignment);
@@ -1822,6 +1834,15 @@ mod test {
             },
             "slice_ref subset must be contained in the buffer",
         );
+    }
+
+    #[test]
+    fn test_buf_advance_zero_preserves_backing_after_clear() {
+        let mut buf = ByteBuffer::copy_from([1u8, 2, 3, 4]);
+        buf.clear();
+        buf.advance(0);
+        assert!(buf.backing.is_some());
+        assert!(buf.try_into_mut().is_ok());
     }
 
     #[test]
