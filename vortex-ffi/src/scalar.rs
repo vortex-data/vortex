@@ -11,7 +11,6 @@ use vortex::dtype::DecimalDType;
 use vortex::dtype::Nullability;
 use vortex::dtype::half::f16;
 use vortex::dtype::i256;
-use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
@@ -21,6 +20,7 @@ use vortex::scalar::ScalarValue;
 
 use crate::box_wrapper;
 use crate::dtype::vx_dtype;
+use crate::error::catch_or;
 use crate::error::try_or;
 use crate::error::vx_error;
 use crate::string::vx_view;
@@ -37,40 +37,56 @@ box_wrapper!(
 
 /// Clone a vx_scalar
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_clone(scalar: *const vx_scalar) -> *mut vx_scalar {
-    vx_scalar::new(vx_scalar::as_ref(scalar).clone())
+pub unsafe extern "C" fn vx_scalar_clone(scalar: *const vx_scalar) -> *mut vx_scalar {
+    catch_or(ptr::null_mut(), || {
+        let Ok(scalar) = vx_scalar::try_as_ref(scalar) else {
+            return ptr::null_mut();
+        };
+        vx_scalar::new(scalar.clone())
+    })
 }
 
 /// Return scalar's dtype.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_dtype(scalar: *const vx_scalar) -> *const vx_dtype {
-    vx_dtype::new(vx_scalar::as_ref(scalar).dtype().clone())
+pub unsafe extern "C" fn vx_scalar_dtype(scalar: *const vx_scalar) -> *const vx_dtype {
+    catch_or(ptr::null(), || {
+        let Ok(scalar) = vx_scalar::try_as_ref(scalar) else {
+            return ptr::null();
+        };
+        vx_dtype::new(scalar.dtype().clone())
+    })
 }
 
 /// Return whether scalar is a typed Null value.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_is_null(scalar: *const vx_scalar) -> bool {
-    vx_scalar::as_ref(scalar).is_null()
+pub unsafe extern "C" fn vx_scalar_is_null(scalar: *const vx_scalar) -> bool {
+    catch_or(false, || {
+        vx_scalar::try_as_ref(scalar)
+            .map(Scalar::is_null)
+            .unwrap_or(false)
+    })
 }
 
 /// Create a boolean scalar.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_new_bool(
-    value: bool,
-    is_nullable: bool,
-) -> *mut vx_scalar {
-    vx_scalar::new(Scalar::bool(value, Nullability::from(is_nullable)))
+pub unsafe extern "C" fn vx_scalar_new_bool(value: bool, is_nullable: bool) -> *mut vx_scalar {
+    catch_or(ptr::null_mut(), || {
+        vx_scalar::new(Scalar::bool(value, Nullability::from(is_nullable)))
+    })
 }
 
 /// Return the boolean value stored in the scalar.
 ///
 /// Panics if the scalar is not a Bool scalar, or is null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_get_bool(scalar: *const vx_scalar) -> bool {
-    vx_scalar::as_ref(scalar)
-        .as_bool()
-        .value()
-        .vortex_expect("scalar is null or not a bool")
+pub unsafe extern "C" fn vx_scalar_get_bool(scalar: *const vx_scalar) -> bool {
+    catch_or(false, || {
+        vx_scalar::try_as_ref(scalar)
+            .ok()
+            .and_then(|scalar| scalar.as_bool_opt())
+            .and_then(|scalar| scalar.value())
+            .unwrap_or(false)
+    })
 }
 
 macro_rules! scalar_primitive {
@@ -78,24 +94,29 @@ macro_rules! scalar_primitive {
         paste! {
             #[doc = concat!(" Create a ", stringify!($ptype), " scalar.")]
             #[unsafe(no_mangle)]
-            pub unsafe extern "C-unwind" fn [<vx_scalar_new_ $ptype>](
+            pub unsafe extern "C" fn [<vx_scalar_new_ $ptype>](
                 value: $ptype,
                 is_nullable: bool,
             ) -> *mut vx_scalar {
-                vx_scalar::new(Scalar::primitive(value, Nullability::from(is_nullable)))
+                catch_or(ptr::null_mut(), || {
+                    vx_scalar::new(Scalar::primitive(value, Nullability::from(is_nullable)))
+                })
             }
 
             #[doc = concat!(" Return ", stringify!($ptype), " value stored in scalar.")]
             ///
             /// Panics if scalar is not a primitive scalar of this type or is null.
             #[unsafe(no_mangle)]
-            pub unsafe extern "C-unwind" fn [<vx_scalar_get_ $ptype>](
+            pub unsafe extern "C" fn [<vx_scalar_get_ $ptype>](
                 scalar: *const vx_scalar,
             ) -> $ptype {
-                vx_scalar::as_ref(scalar)
-                    .as_primitive()
-                    .typed_value::<$ptype>()
-                    .vortex_expect(concat!("scalar is null or not a ", stringify!($ptype)))
+                catch_or($ptype::default(), || {
+                    vx_scalar::try_as_ref(scalar)
+                        .ok()
+                        .and_then(|scalar| scalar.as_primitive_opt())
+                        .and_then(|scalar| scalar.typed_value::<$ptype>())
+                        .unwrap_or_default()
+                })
             }
         }
     };
@@ -115,14 +136,13 @@ scalar_primitive!(f64);
 /// Create a 16-bit floating point scalar.
 /// The value is read from raw uint16_t.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_new_f16_bits(
-    bits: u16,
-    is_nullable: bool,
-) -> *mut vx_scalar {
-    vx_scalar::new(Scalar::primitive(
-        f16::from_bits(bits),
-        Nullability::from(is_nullable),
-    ))
+pub unsafe extern "C" fn vx_scalar_new_f16_bits(bits: u16, is_nullable: bool) -> *mut vx_scalar {
+    catch_or(ptr::null_mut(), || {
+        vx_scalar::new(Scalar::primitive(
+            f16::from_bits(bits),
+            Nullability::from(is_nullable),
+        ))
+    })
 }
 
 /// Return 16-bit floating point value stored in scalar.
@@ -130,12 +150,15 @@ pub unsafe extern "C-unwind" fn vx_scalar_new_f16_bits(
 ///
 /// Panics if scalar is not a primitive scalar of this type or is null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_get_f16_bits(scalar: *const vx_scalar) -> u16 {
-    let value = vx_scalar::as_ref(scalar)
-        .as_primitive()
-        .typed_value::<f16>()
-        .vortex_expect("scalar is null or not a u16");
-    f16::to_bits(value)
+pub unsafe extern "C" fn vx_scalar_get_f16_bits(scalar: *const vx_scalar) -> u16 {
+    catch_or(0, || {
+        vx_scalar::try_as_ref(scalar)
+            .ok()
+            .and_then(|scalar| scalar.as_primitive_opt())
+            .and_then(|scalar| scalar.typed_value::<f16>())
+            .map(f16::to_bits)
+            .unwrap_or(0)
+    })
 }
 
 /// Create a UTF-8 scalar.
@@ -143,7 +166,7 @@ pub unsafe extern "C-unwind" fn vx_scalar_get_f16_bits(scalar: *const vx_scalar)
 /// "value" bytes are copied into scalar.
 /// Errors on invalid UTF-8.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_new_utf8(
+pub unsafe extern "C" fn vx_scalar_new_utf8(
     value: vx_view,
     is_nullable: bool,
     err: *mut *mut vx_error,
@@ -165,7 +188,7 @@ pub unsafe extern "C-unwind" fn vx_scalar_new_utf8(
 ///
 /// Returns NULL and sets "err" on error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_new_binary(
+pub unsafe extern "C" fn vx_scalar_new_binary(
     ptr: *const u8,
     len: usize,
     is_nullable: bool,
@@ -186,12 +209,17 @@ pub unsafe extern "C-unwind" fn vx_scalar_new_binary(
 ///
 /// Panics if scalar is not a Utf8 scalar, or is null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_get_utf8(scalar: *const vx_scalar) -> vx_view {
-    let value = vx_scalar::as_ref(scalar)
-        .as_utf8()
-        .value()
-        .vortex_expect("scalar is null or not a utf8");
-    vx_view::from_str(value.as_str())
+pub unsafe extern "C" fn vx_scalar_get_utf8(scalar: *const vx_scalar) -> vx_view {
+    catch_or(vx_view::null(), || {
+        let Some(value) = vx_scalar::try_as_ref(scalar)
+            .ok()
+            .and_then(|scalar| scalar.as_utf8_opt())
+            .and_then(|scalar| scalar.value())
+        else {
+            return vx_view::null();
+        };
+        vx_view::from_str(value.as_str())
+    })
 }
 
 /// Return binary bytes stored in the scalar.
@@ -200,12 +228,17 @@ pub unsafe extern "C-unwind" fn vx_scalar_get_utf8(scalar: *const vx_scalar) -> 
 ///
 /// Panics if scalar is not a Binary scalar, or is null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_get_binary(scalar: *const vx_scalar) -> vx_view {
-    let value = vx_scalar::as_ref(scalar)
-        .as_binary()
-        .value()
-        .vortex_expect("scalar is null or not a binary");
-    vx_view::from_bytes(value.as_slice())
+pub unsafe extern "C" fn vx_scalar_get_binary(scalar: *const vx_scalar) -> vx_view {
+    catch_or(vx_view::null(), || {
+        let Some(value) = vx_scalar::try_as_ref(scalar)
+            .ok()
+            .and_then(|scalar| scalar.as_binary_opt())
+            .and_then(|scalar| scalar.value())
+        else {
+            return vx_view::null();
+        };
+        vx_view::from_bytes(value.as_slice())
+    })
 }
 
 /// Create a typed null scalar.
@@ -215,13 +248,13 @@ pub unsafe extern "C-unwind" fn vx_scalar_get_binary(scalar: *const vx_scalar) -
 ///
 /// Returns NULL and sets "err" on error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_new_null(
+pub unsafe extern "C" fn vx_scalar_new_null(
     dtype: *const vx_dtype,
     err: *mut *mut vx_error,
 ) -> *mut vx_scalar {
     try_or(err, ptr::null_mut(), || {
         Ok(vx_scalar::new(Scalar::null(
-            vx_dtype::as_ref(dtype).as_nullable(),
+            vx_dtype::try_as_ref(dtype)?.as_nullable(),
         )))
     })
 }
@@ -235,14 +268,14 @@ pub unsafe extern "C-unwind" fn vx_scalar_new_null(
 ///
 /// Returns NULL and sets "err" on error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_new_extension(
+pub unsafe extern "C" fn vx_scalar_new_extension(
     dtype: *const vx_dtype,
     storage: *const vx_scalar,
     err: *mut *mut vx_error,
 ) -> *mut vx_scalar {
     try_or(err, ptr::null_mut(), || {
-        let dtype = vx_dtype::as_ref(dtype);
-        let storage = vx_scalar::as_ref(storage);
+        let dtype = vx_dtype::try_as_ref(dtype)?;
+        let storage = vx_scalar::try_as_ref(storage)?;
         let DType::Extension(ext) = dtype else {
             vortex_bail!(
                 "vx_scalar_new_extension: dtype {} is not an extension type",
@@ -269,7 +302,7 @@ macro_rules! scalar_decimal {
             ///
             /// Returns NULL and sets "err" on error.
             #[unsafe(no_mangle)]
-            pub unsafe extern "C-unwind" fn [<vx_scalar_new_decimal_ $int>](
+            pub unsafe extern "C" fn [<vx_scalar_new_decimal_ $int>](
                 value: $int,
                 precision: u8,
                 scale: i8,
@@ -291,17 +324,17 @@ macro_rules! scalar_decimal {
             /// Panics if the scalar is not a decimal scalar, is null, or the
             #[doc = concat!(" unscaled value does not fit in ", stringify!($int), ".")]
             #[unsafe(no_mangle)]
-            pub unsafe extern "C-unwind" fn [<vx_scalar_get_decimal_ $int>](
+            pub unsafe extern "C" fn [<vx_scalar_get_decimal_ $int>](
                 scalar: *const vx_scalar,
             ) -> $int {
-                vx_scalar::as_ref(scalar)
-                    .as_decimal()
-                    .decimal_value()
-                    .and_then(|value| value.cast::<$int>())
-                    .vortex_expect(concat!(
-                        "scalar is null or its decimal value does not fit in ",
-                        stringify!($int)
-                    ))
+                catch_or(0, || {
+                    vx_scalar::try_as_ref(scalar)
+                        .ok()
+                        .and_then(|scalar| scalar.as_decimal_opt())
+                        .and_then(|scalar| scalar.decimal_value())
+                        .and_then(|value| value.cast::<$int>())
+                        .unwrap_or(0)
+                })
             }
         }
     };
@@ -319,7 +352,7 @@ scalar_decimal!(i64, I64);
 ///
 /// Returns NULL and sets "err" on error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_new_decimal_i128_le(
+pub unsafe extern "C" fn vx_scalar_new_decimal_i128_le(
     bytes16: *const u8,
     precision: u8,
     scale: i8,
@@ -344,7 +377,7 @@ pub unsafe extern "C-unwind" fn vx_scalar_new_decimal_i128_le(
 ///
 /// Returns NULL and sets "err" on error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_new_decimal_i256_le(
+pub unsafe extern "C" fn vx_scalar_new_decimal_i256_le(
     bytes32: *const u8,
     precision: u8,
     scale: i8,
@@ -366,7 +399,7 @@ pub unsafe extern "C-unwind" fn vx_scalar_new_decimal_i256_le(
 ///
 /// NULL "elements" are allowed only if len == 0.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_new_list(
+pub unsafe extern "C" fn vx_scalar_new_list(
     element_dtype: *const vx_dtype,
     elements: *const *const vx_scalar,
     len: usize,
@@ -375,7 +408,7 @@ pub unsafe extern "C-unwind" fn vx_scalar_new_list(
 ) -> *mut vx_scalar {
     try_or(err, ptr::null_mut(), || {
         let dtype = DType::List(
-            Arc::new(vx_dtype::as_ref(element_dtype).clone()),
+            Arc::new(vx_dtype::try_as_ref(element_dtype)?.clone()),
             Nullability::from(is_nullable),
         );
         let values = scalar_values_from_raw(elements, len)?;
@@ -390,7 +423,7 @@ pub unsafe extern "C-unwind" fn vx_scalar_new_list(
 ///
 /// NULL "elements" are allowed only if len == 0.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_new_fixed_size_list(
+pub unsafe extern "C" fn vx_scalar_new_fixed_size_list(
     element_dtype: *const vx_dtype,
     elements: *const *const vx_scalar,
     len: u32,
@@ -399,7 +432,7 @@ pub unsafe extern "C-unwind" fn vx_scalar_new_fixed_size_list(
 ) -> *mut vx_scalar {
     try_or(err, ptr::null_mut(), || {
         let dtype = DType::FixedSizeList(
-            Arc::new(vx_dtype::as_ref(element_dtype).clone()),
+            Arc::new(vx_dtype::try_as_ref(element_dtype)?.clone()),
             len,
             Nullability::from(is_nullable),
         );
@@ -415,17 +448,17 @@ pub unsafe extern "C-unwind" fn vx_scalar_new_fixed_size_list(
 ///
 /// NULL "fields" are allowed only if len == 0.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_scalar_new_struct(
+pub unsafe extern "C" fn vx_scalar_new_struct(
     struct_dtype: *const vx_dtype,
     fields: *const *const vx_scalar,
     len: usize,
     err: *mut *mut vx_error,
 ) -> *mut vx_scalar {
     try_or(err, ptr::null_mut(), || {
-        vortex_ensure!(!struct_dtype.is_null(), "struct dtype is null");
+        let struct_dtype = vx_dtype::try_as_ref(struct_dtype)?;
         let values = scalar_values_from_raw(fields, len)?;
         Ok(vx_scalar::new(Scalar::try_new(
-            vx_dtype::as_ref(struct_dtype).clone(),
+            struct_dtype.clone(),
             Some(ScalarValue::Tuple(values)),
         )?))
     })

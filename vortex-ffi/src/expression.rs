@@ -6,7 +6,6 @@ use std::slice;
 use std::sync::Arc;
 
 use vortex::dtype::FieldName;
-use vortex::error::VortexExpect;
 use vortex::expr::Expression;
 use vortex::expr::and_collect;
 use vortex::expr::binary;
@@ -24,6 +23,7 @@ use vortex::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 
 use crate::box_wrapper;
+use crate::error::catch_or;
 use crate::error::try_or;
 use crate::error::vx_error;
 use crate::scalar::vx_scalar;
@@ -60,15 +60,18 @@ box_wrapper!(
 /// vx_array_free(array);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_expression_root() -> *mut vx_expression {
-    vx_expression::new(root())
+    catch_or(ptr::null_mut(), || vx_expression::new(root()))
 }
 
 /// Increase reference count on vx_expression
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_expression_clone(
-    ptr: *const vx_expression,
-) -> *mut vx_expression {
-    vx_expression::new(vx_expression::as_ref(ptr).clone())
+pub unsafe extern "C" fn vx_expression_clone(ptr: *const vx_expression) -> *mut vx_expression {
+    catch_or(ptr::null_mut(), || {
+        let Ok(expr) = vx_expression::try_as_ref(ptr) else {
+            return ptr::null_mut();
+        };
+        vx_expression::new(expr.clone())
+    })
 }
 
 /// Create a literal expression from a scalar.
@@ -101,12 +104,14 @@ pub unsafe extern "C-unwind" fn vx_expression_clone(
 /// vx_expression_free(age);
 /// vx_expression_free(root);
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_expression_literal(
+pub unsafe extern "C" fn vx_expression_literal(
     scalar: *const vx_scalar,
     err: *mut *mut vx_error,
 ) -> *mut vx_expression {
     try_or(err, ptr::null_mut(), || {
-        Ok(vx_expression::new(lit(vx_scalar::as_ref(scalar).clone())))
+        Ok(vx_expression::new(lit(
+            vx_scalar::try_as_ref(scalar)?.clone()
+        )))
     })
 }
 
@@ -129,10 +134,15 @@ pub unsafe extern "C" fn vx_expression_select(
     len: usize,
     child: *const vx_expression,
 ) -> *mut vx_expression {
-    let names =
-        unsafe { to_field_names(names, len) }.vortex_expect("converting names to field names");
-    let expr = select(names, vx_expression::as_ref(child).clone());
-    vx_expression::new(expr)
+    catch_or(ptr::null_mut(), || {
+        let Ok(child) = vx_expression::try_as_ref(child) else {
+            return ptr::null_mut();
+        };
+        let Ok(names) = (unsafe { to_field_names(names, len) }) else {
+            return ptr::null_mut();
+        };
+        vx_expression::new(select(names, child.clone()))
+    })
 }
 
 /// Create an AND expression for multiple child expressions.
@@ -142,14 +152,23 @@ pub unsafe extern "C" fn vx_expression_and(
     expressions: *const *const vx_expression,
     len: usize,
 ) -> *mut vx_expression {
-    if len == 0 || expressions.is_null() {
-        return ptr::null_mut();
-    }
-    let slice = unsafe { slice::from_raw_parts(expressions, len) };
-    match and_collect(slice.iter().map(|x| vx_expression::as_ref(*x).clone())) {
-        Some(expr) => vx_expression::new(expr),
-        None => ptr::null_mut(),
-    }
+    catch_or(ptr::null_mut(), || {
+        if len == 0 || expressions.is_null() {
+            return ptr::null_mut();
+        }
+        let slice = unsafe { slice::from_raw_parts(expressions, len) };
+        let Ok(children) = slice
+            .iter()
+            .map(|x| vx_expression::try_as_ref(*x).cloned())
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return ptr::null_mut();
+        };
+        match and_collect(children) {
+            Some(expr) => vx_expression::new(expr),
+            None => ptr::null_mut(),
+        }
+    })
 }
 
 /// Create an OR disjunction expression for multiple child expressions.
@@ -159,14 +178,23 @@ pub unsafe extern "C" fn vx_expression_or(
     expressions: *const *const vx_expression,
     len: usize,
 ) -> *mut vx_expression {
-    if len == 0 || expressions.is_null() {
-        return ptr::null_mut();
-    }
-    let slice = unsafe { slice::from_raw_parts(expressions, len) };
-    match or_collect(slice.iter().map(|x| vx_expression::as_ref(*x).clone())) {
-        Some(expr) => vx_expression::new(expr),
-        None => ptr::null_mut(),
-    }
+    catch_or(ptr::null_mut(), || {
+        if len == 0 || expressions.is_null() {
+            return ptr::null_mut();
+        }
+        let slice = unsafe { slice::from_raw_parts(expressions, len) };
+        let Ok(children) = slice
+            .iter()
+            .map(|x| vx_expression::try_as_ref(*x).cloned())
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return ptr::null_mut();
+        };
+        match or_collect(children) {
+            Some(expr) => vx_expression::new(expr),
+            None => ptr::null_mut(),
+        }
+    })
 }
 
 /// Equalities, inequalities, and boolean operations over possibly null values.
@@ -249,9 +277,19 @@ pub unsafe extern "C" fn vx_expression_binary(
     lhs: *const vx_expression,
     rhs: *const vx_expression,
 ) -> *mut vx_expression {
-    let lhs = vx_expression::as_ref(lhs).clone();
-    let rhs = vx_expression::as_ref(rhs).clone();
-    vx_expression::new(binary(BinaryOperator::from(operator), lhs, rhs))
+    catch_or(ptr::null_mut(), || {
+        let (Ok(lhs), Ok(rhs)) = (
+            vx_expression::try_as_ref(lhs),
+            vx_expression::try_as_ref(rhs),
+        ) else {
+            return ptr::null_mut();
+        };
+        vx_expression::new(binary(
+            BinaryOperator::from(operator),
+            lhs.clone(),
+            rhs.clone(),
+        ))
+    })
 }
 
 /// Create a logical NOT of the child expression.
@@ -259,7 +297,12 @@ pub unsafe extern "C" fn vx_expression_binary(
 /// Returns the logical negation of the input boolean expression.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_expression_not(child: *const vx_expression) -> *mut vx_expression {
-    vx_expression::new(not(vx_expression::as_ref(child).clone()))
+    catch_or(ptr::null_mut(), || {
+        let Ok(child) = vx_expression::try_as_ref(child) else {
+            return ptr::null_mut();
+        };
+        vx_expression::new(not(child.clone()))
+    })
 }
 
 /// Create an expression that checks for null values.
@@ -267,7 +310,12 @@ pub unsafe extern "C" fn vx_expression_not(child: *const vx_expression) -> *mut 
 /// Returns a boolean array indicating which positions contain null values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_expression_is_null(child: *const vx_expression) -> *mut vx_expression {
-    vx_expression::new(is_null(vx_expression::as_ref(child).clone()))
+    catch_or(ptr::null_mut(), || {
+        let Ok(child) = vx_expression::try_as_ref(child) else {
+            return ptr::null_mut();
+        };
+        vx_expression::new(is_null(child.clone()))
+    })
 }
 
 /// Create an expression that extracts a named field from a struct expression.
@@ -285,12 +333,17 @@ pub unsafe extern "C" fn vx_expression_get_item(
     item: vx_view,
     child: *const vx_expression,
 ) -> *mut vx_expression {
-    let Ok(item) = (unsafe { item.as_str() }) else {
-        return ptr::null_mut();
-    };
-    let item: Arc<str> = Arc::from(item);
-    let item: FieldName = item.into();
-    vx_expression::new(get_item(item, vx_expression::as_ref(child).clone()))
+    catch_or(ptr::null_mut(), || {
+        let Ok(child) = vx_expression::try_as_ref(child) else {
+            return ptr::null_mut();
+        };
+        let Ok(item) = (unsafe { item.as_str() }) else {
+            return ptr::null_mut();
+        };
+        let item: Arc<str> = Arc::from(item);
+        let item: FieldName = item.into();
+        vx_expression::new(get_item(item, child.clone()))
+    })
 }
 
 /// Create an expression that checks if a value is contained in a list.
@@ -301,9 +354,15 @@ pub unsafe extern "C" fn vx_expression_list_contains(
     list: *const vx_expression,
     value: *const vx_expression,
 ) -> *mut vx_expression {
-    let list = vx_expression::as_ref(list).clone();
-    let value = vx_expression::as_ref(value).clone();
-    vx_expression::new(list_contains(list, value))
+    catch_or(ptr::null_mut(), || {
+        let (Ok(list), Ok(value)) = (
+            vx_expression::try_as_ref(list),
+            vx_expression::try_as_ref(value),
+        ) else {
+            return ptr::null_mut();
+        };
+        vx_expression::new(list_contains(list.clone(), value.clone()))
+    })
 }
 
 #[cfg(test)]
@@ -333,10 +392,13 @@ mod tests {
     use crate::expression::vx_expression;
     use crate::expression::vx_expression_and;
     use crate::expression::vx_expression_binary;
+    use crate::expression::vx_expression_clone;
     use crate::expression::vx_expression_free;
     use crate::expression::vx_expression_get_item;
+    use crate::expression::vx_expression_is_null;
     use crate::expression::vx_expression_list_contains;
     use crate::expression::vx_expression_literal;
+    use crate::expression::vx_expression_not;
     use crate::expression::vx_expression_or;
     use crate::expression::vx_expression_root;
     use crate::expression::vx_expression_select;
@@ -602,6 +664,42 @@ mod tests {
         unsafe {
             assert!(vx_expression_and(ptr::null(), 2).is_null());
             assert!(vx_expression_or(ptr::null(), 2).is_null());
+        }
+    }
+
+    #[test]
+    fn test_expression_null_and_invalid_inputs_return_null() {
+        unsafe {
+            let root = vx_expression_root();
+            assert!(!root.is_null());
+
+            assert!(vx_expression_clone(ptr::null()).is_null());
+            assert!(vx_expression_not(ptr::null()).is_null());
+            assert!(vx_expression_is_null(ptr::null()).is_null());
+            assert!(vx_expression_get_item(vx_view::from_str("a"), ptr::null()).is_null());
+            assert!(vx_expression_get_item(vx_view::from_bytes(&[0xff]), root).is_null());
+            assert!(
+                vx_expression_binary(vx_binary_operator::VX_OPERATOR_EQ, ptr::null(), root)
+                    .is_null()
+            );
+            assert!(
+                vx_expression_binary(vx_binary_operator::VX_OPERATOR_EQ, root, ptr::null())
+                    .is_null()
+            );
+            assert!(vx_expression_list_contains(ptr::null(), root).is_null());
+            assert!(vx_expression_list_contains(root, ptr::null()).is_null());
+
+            let name = vx_view::from_str("a");
+            assert!(vx_expression_select(&raw const name, 1, ptr::null()).is_null());
+            assert!(vx_expression_select(ptr::null(), 1, root).is_null());
+            let bad_name = vx_view::from_bytes(&[0xff]);
+            assert!(vx_expression_select(&raw const bad_name, 1, root).is_null());
+
+            let with_null = [root.cast_const(), ptr::null()];
+            assert!(vx_expression_and(with_null.as_ptr(), with_null.len()).is_null());
+            assert!(vx_expression_or(with_null.as_ptr(), with_null.len()).is_null());
+
+            vx_expression_free(root);
         }
     }
 }

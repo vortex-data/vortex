@@ -8,11 +8,11 @@ use vortex::array::arrays::StructArray;
 use vortex::array::validity::Validity;
 use vortex::dtype::FieldName;
 use vortex::error::vortex_bail;
-use vortex::error::vortex_ensure;
 
 use crate::array::vx_array;
 use crate::array::vx_validity;
 use crate::box_wrapper;
+use crate::error::catch_or;
 use crate::error::try_or_default;
 use crate::error::vx_error;
 use crate::string::vx_view;
@@ -36,19 +36,25 @@ pub unsafe extern "C" fn vx_struct_column_builder_new(
     validity: *const vx_validity,
     capacity: usize,
 ) -> *mut vx_struct_column_builder {
-    if validity.is_null() {
-        return ptr::null_mut();
-    }
-
-    let names = Vec::with_capacity(capacity);
-    let fields = Vec::with_capacity(capacity);
-    let validity = unsafe { &*validity }.into();
-    let builder = StructBuilder {
-        names,
-        fields,
-        validity,
-    };
-    vx_struct_column_builder::new(builder)
+    catch_or(ptr::null_mut(), || {
+        if validity.is_null() {
+            return ptr::null_mut();
+        }
+        let Ok(validity) = Validity::try_from(unsafe { &*validity }) else {
+            return ptr::null_mut();
+        };
+        let mut names = Vec::new();
+        let mut fields = Vec::new();
+        if names.try_reserve(capacity).is_err() || fields.try_reserve(capacity).is_err() {
+            return ptr::null_mut();
+        }
+        let builder = StructBuilder {
+            names,
+            fields,
+            validity,
+        };
+        vx_struct_column_builder::new(builder)
+    })
 }
 
 /// Add a named field to a struct array builder.
@@ -64,12 +70,9 @@ pub unsafe extern "C" fn vx_struct_column_builder_add_field(
     error: *mut *mut vx_error,
 ) {
     try_or_default(error, || {
-        vortex_ensure!(!builder.is_null());
-        vortex_ensure!(!field.is_null());
-        let builder = vx_struct_column_builder::as_mut(builder);
-
+        let builder = vx_struct_column_builder::try_as_mut(builder)?;
         let name = unsafe { to_field_name(name)? };
-        let field = (*vx_array::as_ref(field)).clone();
+        let field = vx_array::try_as_ref(field)?.clone();
 
         if !builder.fields.is_empty() && field.len() != builder.fields[0].len() {
             vortex_bail!(
@@ -106,13 +109,12 @@ pub unsafe extern "C" fn vx_struct_column_builder_add_field(
 /// vx_array_free(struct_array);
 /// vx_array_free(field_array);
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn vx_struct_column_builder_finalize(
+pub extern "C" fn vx_struct_column_builder_finalize(
     builder: *mut vx_struct_column_builder,
     error: *mut *mut vx_error,
 ) -> *const vx_array {
     try_or_default(error, || {
-        vortex_ensure!(!builder.is_null());
-        let builder = *vx_struct_column_builder::into_box(builder);
+        let builder = *vx_struct_column_builder::try_into_box(builder)?;
         let rows = if builder.fields.is_empty() {
             0
         } else {
