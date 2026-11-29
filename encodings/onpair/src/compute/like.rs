@@ -307,7 +307,7 @@ mod tests {
     }
 
     /// Differential property test for OnPair `Like` pushdown covering escaped `\%`/`\_`/`\\`,
-    /// cross-symbol substring boundaries, 254-byte DFA state boundaries, sliced/nullable inputs,
+    /// cross-symbol substring boundaries, long `ContainsScan` patterns, sliced/nullable inputs,
     /// and negated/case-insensitive options against canonical `Utf8` `Like`.
     #[hegel::test(test_cases = 48, print_blob = true)]
     #[cfg_attr(miri, ignore)]
@@ -337,7 +337,7 @@ mod tests {
             .vortex_expect("validity mask");
 
         let include_long = tc.draw(gs::integers::<u8>().max_value(3)) == 0;
-        let long_base = "ab%cd_ef\\gh".repeat(26); // 286 bytes (> 254-byte DFA boundary)
+        let long_base = "ab%cd_ef\\gh".repeat(26); // 286 bytes
         let rows: Vec<String> = (0..len)
             .map(|i| {
                 if include_long && i == len / 2 {
@@ -378,10 +378,9 @@ mod tests {
         };
 
         // Pick a literal slice from an actual row (crossing token boundaries), an escaped
-        // metacharacter sequence, or a ~254-byte boundary substring.
+        // metacharacter sequence, or a long multi-token substring.
         let sample_row = &rows[tc.draw(gs::integers::<usize>().max_value(len - 1))];
-        let pattern_branch = tc.draw(gs::integers::<u8>().max_value(6));
-        let pattern_str = match pattern_branch {
+        let pattern_str = match tc.draw(gs::integers::<u8>().max_value(6)) {
             0 => "%".to_owned(),
             1 => {
                 // Substring crossing arbitrary char boundaries of a corpus row.
@@ -406,7 +405,7 @@ mod tests {
                 }
             }
             2 => {
-                // Around the 254-byte ContainsScan state limit (250..=260 bytes).
+                // Long ContainsScan substring (250..=260 bytes).
                 let target_len = tc.draw(gs::integers::<usize>().min_value(250).max_value(260));
                 let sub = &long_base[..target_len.min(long_base.len())];
                 format!("%{}%", escape_like_literal(sub))
@@ -468,33 +467,17 @@ mod tests {
                 .vortex_expect("like kernel");
             if !options.case_insensitive && !is_null_pat {
                 match Pattern::parse(pattern_str.as_bytes()) {
-                    Some(Pattern::Any | Pattern::Equals(_) | Pattern::StartsWith(_)) => {
+                    Some(_) => {
                         let kernel_out = kernel_out
                             .vortex_expect("OnPair LikeKernel should push down parsed pattern");
                         assert_arrays_eq!(kernel_out, &expected, &mut ctx);
-                    }
-                    Some(Pattern::Contains(lit))
-                        if pattern_branch == 2
-                            && include_long
-                            && !lit.is_empty()
-                            && lit.len() <= 254 =>
-                    {
-                        let kernel_out = kernel_out.vortex_expect(
-                            "OnPair LikeKernel should push down <= 254-byte ContainsScan",
-                        );
-                        assert_arrays_eq!(kernel_out, &expected, &mut ctx);
-                    }
-                    Some(Pattern::Contains(_)) => {
-                        if let Some(kernel_out) = kernel_out {
-                            assert_arrays_eq!(kernel_out, &expected, &mut ctx);
-                        }
                     }
                     None => {
                         assert!(kernel_out.is_none());
                     }
                 }
-            } else if let Some(kernel_out) = kernel_out {
-                assert_arrays_eq!(kernel_out, &expected, &mut ctx);
+            } else {
+                assert!(kernel_out.is_none());
             }
         }
     }
