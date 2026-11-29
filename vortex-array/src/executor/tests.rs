@@ -26,6 +26,7 @@ use crate::VortexSessionExecute;
 use crate::array::Array;
 use crate::array::ArrayParts;
 use crate::array::ArrayView;
+use crate::array::EmptyArrayData;
 use crate::array::vtable::NotSupported;
 use crate::array::vtable::ValidityChild;
 use crate::array::vtable::ValidityVTable;
@@ -210,21 +211,21 @@ impl ArrayEq for TestValuesData {
 }
 
 #[derive(Clone, Debug)]
-struct StepChild;
+struct TestChild;
 
-impl ValidityVTable<StepChild> for StepChild {
-    fn validity(array: ArrayView<'_, StepChild>) -> VortexResult<Validity> {
+impl ValidityVTable<TestChild> for TestChild {
+    fn validity(array: ArrayView<'_, TestChild>) -> VortexResult<Validity> {
         array.data().values.validity()
     }
 }
 
-impl VTable for StepChild {
+impl VTable for TestChild {
     type TypedArrayData = TestValuesData;
     type OperationsVTable = NotSupported;
     type ValidityVTable = Self;
 
     fn id(&self) -> ArrayId {
-        static ID: CachedId = CachedId::new("vortex.test.executor-step-child");
+        static ID: CachedId = CachedId::new("vortex.test.executor-test-child");
         *ID
     }
 
@@ -237,7 +238,7 @@ impl VTable for StepChild {
     ) -> VortexResult<()> {
         vortex_ensure_eq!(data.values.dtype(), dtype);
         vortex_ensure_eq!(data.values.len(), len);
-        vortex_ensure!(slots.is_empty(), "StepChild must not have slots");
+        vortex_ensure!(slots.is_empty(), "TestChild must not have slots");
         Ok(())
     }
 
@@ -246,7 +247,7 @@ impl VTable for StepChild {
     }
 
     fn buffer(_array: ArrayView<'_, Self>, idx: usize) -> BufferHandle {
-        vortex_panic!("StepChild buffer index {idx} out of bounds")
+        vortex_panic!("TestChild buffer index {idx} out of bounds")
     }
 
     fn buffer_name(_array: ArrayView<'_, Self>, _idx: usize) -> Option<String> {
@@ -262,70 +263,7 @@ impl VTable for StepChild {
     }
 
     fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {
-        vortex_panic!("StepChild slot index {idx} out of bounds")
-    }
-
-    fn execute(array: Array<Self>, _ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
-        Ok(ExecutionResult::done(ready_child(
-            array.data().values.clone(),
-        )?))
-    }
-}
-
-#[derive(Clone, Debug)]
-struct ReadyChild;
-
-impl ValidityVTable<ReadyChild> for ReadyChild {
-    fn validity(array: ArrayView<'_, ReadyChild>) -> VortexResult<Validity> {
-        array.data().values.validity()
-    }
-}
-
-impl VTable for ReadyChild {
-    type TypedArrayData = TestValuesData;
-    type OperationsVTable = NotSupported;
-    type ValidityVTable = Self;
-
-    fn id(&self) -> ArrayId {
-        static ID: CachedId = CachedId::new("vortex.test.executor-ready-child");
-        *ID
-    }
-
-    fn validate(
-        &self,
-        data: &Self::TypedArrayData,
-        dtype: &DType,
-        len: usize,
-        slots: &[Option<ArrayRef>],
-    ) -> VortexResult<()> {
-        vortex_ensure_eq!(data.values.dtype(), dtype);
-        vortex_ensure_eq!(data.values.len(), len);
-        vortex_ensure!(slots.is_empty(), "ReadyChild must not have slots");
-        Ok(())
-    }
-
-    fn nbuffers(_array: ArrayView<'_, Self>) -> usize {
-        0
-    }
-
-    fn buffer(_array: ArrayView<'_, Self>, idx: usize) -> BufferHandle {
-        vortex_panic!("ReadyChild buffer index {idx} out of bounds")
-    }
-
-    fn buffer_name(_array: ArrayView<'_, Self>, _idx: usize) -> Option<String> {
-        None
-    }
-
-    fn with_buffers(
-        &self,
-        array: ArrayView<'_, Self>,
-        buffers: &[BufferHandle],
-    ) -> VortexResult<ArrayParts<Self>> {
-        with_empty_buffers(self, array, buffers)
-    }
-
-    fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {
-        vortex_panic!("ReadyChild slot index {idx} out of bounds")
+        vortex_panic!("TestChild slot index {idx} out of bounds")
     }
 
     fn execute(array: Array<Self>, _ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
@@ -333,11 +271,11 @@ impl VTable for ReadyChild {
     }
 }
 
-fn step_child(values: PrimitiveArray) -> VortexResult<ArrayRef> {
+fn test_child(values: PrimitiveArray) -> VortexResult<ArrayRef> {
     let dtype = values.dtype().clone();
     let len = values.len();
     Ok(Array::try_from_parts(ArrayParts::new(
-        StepChild,
+        TestChild,
         dtype,
         len,
         TestValuesData { values },
@@ -346,56 +284,30 @@ fn step_child(values: PrimitiveArray) -> VortexResult<ArrayRef> {
     .into_array())
 }
 
-fn ready_child(values: PrimitiveArray) -> VortexResult<ArrayRef> {
-    let dtype = values.dtype().clone();
-    let len = values.len();
-    Ok(Array::try_from_parts(ArrayParts::new(
-        ReadyChild,
-        dtype,
-        len,
-        TestValuesData { values },
-        ArraySlots::new(),
-    ))?
-    .into_array())
-}
-
+/// Parent with 1 or 2 child slots:
+/// - 1 slot: suspends via `ExecuteSlot(0)` without a builder and returns the executed child.
+/// - 2 slots: appends slot 0 into the builder, suspends via `ExecuteSlot(1)` with an active
+///   `parent_builder`, then appends slot 1 and finishes the builder.
 #[derive(Clone, Debug)]
-struct UnitArrayData;
+struct TestParent;
 
-impl Display for UnitArrayData {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("unit")
+impl ValidityChild<TestParent> for TestParent {
+    fn validity_child(array: ArrayView<'_, TestParent>) -> ArrayRef {
+        array
+            .slots()
+            .last()
+            .and_then(Option::clone)
+            .vortex_expect("TestParent child slot must be present")
     }
 }
 
-impl ArrayHash for UnitArrayData {
-    fn array_hash<H: Hasher>(&self, _state: &mut H, _eq_mode: EqMode) {}
-}
-
-impl ArrayEq for UnitArrayData {
-    fn array_eq(&self, _other: &Self, _eq_mode: EqMode) -> bool {
-        true
-    }
-}
-
-/// Parent that appends slot 0 into the executor builder and then executes slot 1 via
-/// `ExecuteSlot` before appending it, suspending with `frame.parent_builder = Some(...)`.
-#[derive(Clone, Debug)]
-struct BuilderParent;
-
-impl ValidityVTable<BuilderParent> for BuilderParent {
-    fn validity(_array: ArrayView<'_, BuilderParent>) -> VortexResult<Validity> {
-        Ok(Validity::NonNullable)
-    }
-}
-
-impl VTable for BuilderParent {
-    type TypedArrayData = UnitArrayData;
+impl VTable for TestParent {
+    type TypedArrayData = EmptyArrayData;
     type OperationsVTable = NotSupported;
-    type ValidityVTable = Self;
+    type ValidityVTable = ValidityVTableFromChild;
 
     fn id(&self) -> ArrayId {
-        static ID: CachedId = CachedId::new("vortex.test.executor-builder-parent");
+        static ID: CachedId = CachedId::new("vortex.test.executor-test-parent");
         *ID
     }
 
@@ -406,11 +318,14 @@ impl VTable for BuilderParent {
         len: usize,
         slots: &[Option<ArrayRef>],
     ) -> VortexResult<()> {
-        vortex_ensure_eq!(slots.len(), 2);
+        vortex_ensure!(
+            matches!(slots.len(), 1 | 2),
+            "TestParent expects 1 or 2 slots"
+        );
         let mut total_len = 0;
         for slot in slots {
             let Some(child) = slot else {
-                vortex_bail!("BuilderParent child slot is missing");
+                vortex_bail!("TestParent child slot is missing");
             };
             vortex_ensure_eq!(child.dtype(), dtype);
             total_len += child.len();
@@ -424,7 +339,7 @@ impl VTable for BuilderParent {
     }
 
     fn buffer(_array: ArrayView<'_, Self>, idx: usize) -> BufferHandle {
-        vortex_panic!("BuilderParent buffer index {idx} out of bounds")
+        vortex_panic!("TestParent buffer index {idx} out of bounds")
     }
 
     fn buffer_name(_array: ArrayView<'_, Self>, _idx: usize) -> Option<String> {
@@ -443,11 +358,21 @@ impl VTable for BuilderParent {
         match idx {
             0 => "first".to_string(),
             1 => "second".to_string(),
-            _ => vortex_panic!("BuilderParent slot index {idx} out of bounds"),
+            _ => vortex_panic!("TestParent slot index {idx} out of bounds"),
         }
     }
 
     fn execute(array: Array<Self>, _ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
+        if array.slots().len() == 1 {
+            let child = array.slots()[0]
+                .as_ref()
+                .vortex_expect("TestParent child slot must be present");
+            if !child.is::<Primitive>() {
+                return Ok(ExecutionResult::execute_slot::<Primitive>(array, 0));
+            }
+            return Ok(ExecutionResult::done(child.clone()));
+        }
+
         if array.slots()[0].is_some() {
             return Ok(ExecutionResult::append_child(array, 0));
         }
@@ -466,16 +391,21 @@ struct ForbiddenBuilderParentKernel {
     called: Arc<AtomicBool>,
 }
 
-impl ExecuteParentKernel<ReadyChild> for ForbiddenBuilderParentKernel {
-    type Parent = BuilderParent;
+impl ExecuteParentKernel<TestChild> for ForbiddenBuilderParentKernel {
+    type Parent = TestParent;
 
     fn execute_parent(
         &self,
-        _array: ArrayView<'_, ReadyChild>,
+        _array: ArrayView<'_, TestChild>,
         parent: <Self::Parent as Matcher>::Match<'_>,
         _child_idx: usize,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        // Decline Step 2b before AppendChild(0) runs; any call after slot 0 is taken proves
+        // Step 2a fired while frame.parent_builder was active.
+        if parent.slots()[0].is_some() {
+            return Ok(None);
+        }
         self.called.store(true, Ordering::SeqCst);
         Ok(Some(
             PrimitiveArray::from_iter(0..i32::try_from(parent.len()).vortex_expect("len"))
@@ -489,8 +419,8 @@ fn test_stack_execute_parent_skips_when_parent_builder_is_active() -> VortexResu
     let called = Arc::new(AtomicBool::new(false));
     let session = VortexSession::empty().with::<ArraySession>();
     session.kernels().register_execute_parent_kernel(
-        BuilderParent.id(),
-        ReadyChild,
+        TestParent.id(),
+        TestChild,
         ForbiddenBuilderParentKernel {
             called: Arc::clone(&called),
         },
@@ -498,12 +428,12 @@ fn test_stack_execute_parent_skips_when_parent_builder_is_active() -> VortexResu
     let mut ctx = session.create_execution_ctx();
 
     let first = PrimitiveArray::from_iter([10i32, 20]).into_array();
-    let second = step_child(PrimitiveArray::from_iter([30i32, 40]))?;
+    let second = test_child(PrimitiveArray::from_iter([30i32, 40]))?;
     let parent = Array::try_from_parts(ArrayParts::new(
-        BuilderParent,
+        TestParent,
         first.dtype().clone(),
         first.len() + second.len(),
-        UnitArrayData,
+        EmptyArrayData,
         smallvec![Some(first), Some(second)],
     ))?
     .into_array();
@@ -521,98 +451,28 @@ fn test_stack_execute_parent_skips_when_parent_builder_is_active() -> VortexResu
     Ok(())
 }
 
-/// Parent whose validity comes directly from child slot 0 via [`ValidityVTableFromChild`].
-#[derive(Clone, Debug)]
-struct SlotInspectParent;
-
-impl ValidityChild<SlotInspectParent> for SlotInspectParent {
-    fn validity_child(array: ArrayView<'_, SlotInspectParent>) -> ArrayRef {
-        array.slots()[0]
-            .clone()
-            .vortex_expect("SlotInspectParent child slot must be present")
-    }
-}
-
-impl VTable for SlotInspectParent {
-    type TypedArrayData = UnitArrayData;
-    type OperationsVTable = NotSupported;
-    type ValidityVTable = ValidityVTableFromChild;
-
-    fn id(&self) -> ArrayId {
-        static ID: CachedId = CachedId::new("vortex.test.executor-slot-inspect-parent");
-        *ID
-    }
-
-    fn validate(
-        &self,
-        _data: &Self::TypedArrayData,
-        dtype: &DType,
-        len: usize,
-        slots: &[Option<ArrayRef>],
-    ) -> VortexResult<()> {
-        vortex_ensure_eq!(slots.len(), 1);
-        let Some(child) = &slots[0] else {
-            vortex_bail!("SlotInspectParent child slot is missing");
-        };
-        vortex_ensure_eq!(child.dtype(), dtype);
-        vortex_ensure_eq!(child.len(), len);
-        Ok(())
-    }
-
-    fn nbuffers(_array: ArrayView<'_, Self>) -> usize {
-        0
-    }
-
-    fn buffer(_array: ArrayView<'_, Self>, idx: usize) -> BufferHandle {
-        vortex_panic!("SlotInspectParent buffer index {idx} out of bounds")
-    }
-
-    fn buffer_name(_array: ArrayView<'_, Self>, _idx: usize) -> Option<String> {
-        None
-    }
-
-    fn with_buffers(
-        &self,
-        array: ArrayView<'_, Self>,
-        buffers: &[BufferHandle],
-    ) -> VortexResult<ArrayParts<Self>> {
-        with_empty_buffers(self, array, buffers)
-    }
-
-    fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {
-        match idx {
-            0 => "child".to_string(),
-            _ => vortex_panic!("SlotInspectParent slot index {idx} out of bounds"),
-        }
-    }
-
-    fn execute(array: Array<Self>, _ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
-        let child = array.slots()[0]
-            .as_ref()
-            .vortex_expect("SlotInspectParent child slot must be present");
-        if !child.is::<Primitive>() {
-            return Ok(ExecutionResult::execute_slot::<Primitive>(array, 0));
-        }
-        Ok(ExecutionResult::done(child.clone()))
-    }
-}
-
 #[derive(Debug)]
 struct InspectSlotParentKernel {
+    seen_once: AtomicBool,
     called: Arc<AtomicBool>,
     rewrite_to: Option<PrimitiveArray>,
 }
 
-impl ExecuteParentKernel<ReadyChild> for InspectSlotParentKernel {
-    type Parent = SlotInspectParent;
+impl ExecuteParentKernel<TestChild> for InspectSlotParentKernel {
+    type Parent = TestParent;
 
     fn execute_parent(
         &self,
-        array: ArrayView<'_, ReadyChild>,
+        array: ArrayView<'_, TestChild>,
         parent: <Self::Parent as Matcher>::Match<'_>,
         child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        // Decline the initial Step 2b probe so TestParent suspends via ExecuteSlot(0), then
+        // verify the Step 2a probe observes the child slot reattached.
+        if !self.seen_once.swap(true, Ordering::Relaxed) {
+            return Ok(None);
+        }
         self.called.store(true, Ordering::SeqCst);
         let slot = parent.slots()[child_idx]
             .as_ref()
@@ -640,25 +500,26 @@ fn test_stack_execute_parent_reattaches_slot_before_kernel(
     let called = Arc::new(AtomicBool::new(false));
     let session = VortexSession::empty().with::<ArraySession>();
     session.kernels().register_execute_parent_kernel(
-        SlotInspectParent.id(),
-        ReadyChild,
+        TestParent.id(),
+        TestChild,
         InspectSlotParentKernel {
+            seen_once: AtomicBool::new(false),
             called: Arc::clone(&called),
             rewrite_to,
         },
     );
     let mut ctx = session.create_execution_ctx();
 
-    let child = step_child(PrimitiveArray::from_option_iter([
+    let child = test_child(PrimitiveArray::from_option_iter([
         Some(1i32),
         None,
         Some(3),
     ]))?;
     let parent = Array::try_from_parts(ArrayParts::new(
-        SlotInspectParent,
+        TestParent,
         child.dtype().clone(),
         child.len(),
-        UnitArrayData,
+        EmptyArrayData,
         smallvec![Some(child)],
     ))?
     .into_array();
