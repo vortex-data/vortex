@@ -113,6 +113,7 @@ jobs:
             -p vortex-cuda-ffi \
             -p vortex-cub \
             -p vortex-nvcomp \
+            -p gpu-scan-cli \
             -p vortex-test-e2e-cuda \
             -p vortex-python-cuda \
             --all-features \
@@ -123,15 +124,31 @@ jobs:
       - name: Compute Sanitizer (memcheck & initcheck)
         run: |
           # Focused Arrow export and stream tests reuse the already-compiled vortex-cuda test
-          # binary to catch device UAF and uninitialized reads on PRs and develop.
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="compute-sanitizer --tool memcheck --leak-check=full --error-exitcode 1" \
-            cargo test --lib --profile ci --locked -p vortex-cuda --all-features --target x86_64-unknown-linux-gnu -- \
+          # binary (matching the package set above so Cargo does not rebuild with different
+          # features) to catch device UAF and uninitialized reads on PRs and develop.
+          CUDA_LIB_TEST_BIN=$(cargo test --tests --no-run \
+            --profile ci \
+            --locked \
+            -p vortex-cuda \
+            -p vortex-cuda-ffi \
+            -p vortex-cub \
+            -p vortex-nvcomp \
+            -p gpu-scan-cli \
+            -p vortex-test-e2e-cuda \
+            -p vortex-python-cuda \
+            --all-features \
+            --target x86_64-unknown-linux-gnu \
+            --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "vortex_cuda" and (.target.kind | index("lib")) and .profile.test == true) | .executable')
+          test -x "$CUDA_LIB_TEST_BIN"
+          compute-sanitizer --tool memcheck --leak-check=full --error-exitcode 1 \
+            "$CUDA_LIB_TEST_BIN" \
               arrow::tests::test_export_device_array_stream \
               arrow::canonical::tests::test_export_varbinview_multiple_variadic_buffers \
               arrow::canonical::tests::test_export_sliced_fsst_varbin \
               stream::tests::
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="compute-sanitizer --tool initcheck --error-exitcode 1" \
-            cargo test --lib --profile ci --locked -p vortex-cuda --all-features --target x86_64-unknown-linux-gnu -- \
+          compute-sanitizer --tool initcheck --error-exitcode 1 \
+            "$CUDA_LIB_TEST_BIN" \
               arrow::tests::test_export_device_array_stream \
               arrow::canonical::tests::test_export_varbinview_multiple_variadic_buffers \
               arrow::canonical::tests::test_export_sliced_fsst_varbin \
