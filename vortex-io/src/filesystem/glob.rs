@@ -40,7 +40,13 @@ impl dyn FileSystem + '_ {
         let glob_pattern = glob::Pattern::new(pattern)
             .map_err(|e| vortex_err!("Invalid glob pattern '{}': {}", pattern, e))?;
 
-        let listing_prefix = glob_list_prefix(pattern).trim_end_matches('/');
+        let raw_prefix = glob_list_prefix(pattern);
+        let trimmed_prefix = raw_prefix.trim_end_matches('/');
+        let listing_prefix = if trimmed_prefix.is_empty() && !raw_prefix.is_empty() {
+            "/"
+        } else {
+            trimmed_prefix
+        };
 
         tracing::debug!(
             "Performing glob with pattern '{}' and listing prefix '{}'",
@@ -92,6 +98,7 @@ mod tests {
 
     use async_trait::async_trait;
     use futures::TryStreamExt;
+    use parking_lot::Mutex;
     use vortex_error::vortex_panic;
 
     use super::*;
@@ -248,5 +255,82 @@ mod tests {
     #[test]
     fn test_validate_glob_escaped_bracket() {
         assert!(validate_glob("path\\[test].txt").is_err());
+    }
+
+    #[derive(Debug)]
+    struct RecordingListFileSystem {
+        recorded_prefixes: Mutex<Vec<String>>,
+        files: Vec<FileListing>,
+    }
+
+    impl RecordingListFileSystem {
+        fn new(files: &[(&str, u64)]) -> Self {
+            Self {
+                recorded_prefixes: Mutex::new(Vec::new()),
+                files: files
+                    .iter()
+                    .map(|&(path, size)| FileListing {
+                        path: path.to_string(),
+                        size: Some(size),
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl FileSystem for RecordingListFileSystem {
+        fn list(&self, prefix: &str) -> BoxStream<'_, VortexResult<FileListing>> {
+            self.recorded_prefixes.lock().push(prefix.to_string());
+            let files: Vec<_> = self
+                .files
+                .iter()
+                .filter(|f| {
+                    if prefix.is_empty() {
+                        !f.path.starts_with('/')
+                    } else {
+                        f.path.starts_with(prefix)
+                    }
+                })
+                .cloned()
+                .map(Ok)
+                .collect();
+            stream::iter(files).boxed()
+        }
+
+        async fn head(&self, _path: &str) -> VortexResult<Option<FileListing>> {
+            vortex_panic!("head() should not be called for wildcard globs")
+        }
+
+        async fn open_read(&self, _path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
+            vortex_panic!("open_read() should not be called")
+        }
+
+        async fn delete(&self, _path: &str) -> VortexResult<()> {
+            vortex_panic!("delete() should not be called")
+        }
+    }
+
+    #[tokio::test]
+    async fn test_glob_preserves_root_slash_and_empty_listing_prefix() -> VortexResult<()> {
+        let fs = RecordingListFileSystem::new(&[
+            ("/data-01/part.vortex", 10),
+            ("a.vortex", 20),
+            ("notes.txt", 30),
+        ]);
+        let fs_dyn: &dyn FileSystem = &fs;
+
+        let abs_matches: Vec<FileListing> =
+            fs_dyn.glob("/data-*/part.vortex")?.try_collect().await?;
+        assert_eq!(abs_matches.len(), 1);
+        assert_eq!(abs_matches[0].path, "/data-01/part.vortex");
+
+        let rel_matches: Vec<FileListing> = fs_dyn.glob("*.vortex")?.try_collect().await?;
+        assert_eq!(rel_matches.len(), 1);
+        assert_eq!(rel_matches[0].path, "a.vortex");
+
+        let recorded = fs.recorded_prefixes.lock().clone();
+        assert_eq!(recorded, vec!["/", ""]);
+        Ok(())
     }
 }
