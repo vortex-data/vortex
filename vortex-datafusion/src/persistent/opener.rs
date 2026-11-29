@@ -2756,21 +2756,22 @@ mod tests {
             )
             .await?;
 
-            let extract_b = |batches: &[RecordBatch]| -> Vec<Option<i32>> {
-                batches
-                    .iter()
-                    .flat_map(|rb| {
-                        rb.column(1)
-                            .as_any()
-                            .downcast_ref::<Int32Array>()
-                            .expect("Int32 column b")
-                            .iter()
-                    })
-                    .collect()
-            };
+            let expected_array = SESSION.arrow().from_arrow_array(
+                Arc::new(Int32Array::from(expected_b)),
+                new.schema().field(1),
+            )?;
+            let control_batch = concat_batches(&new.schema(), &control)?;
+            let actual_batch = concat_batches(&new.schema(), &actual)?;
+            let control_b = SESSION
+                .arrow()
+                .from_arrow_array(Arc::clone(control_batch.column(1)), new.schema().field(1))?;
+            let actual_b = SESSION
+                .arrow()
+                .from_arrow_array(Arc::clone(actual_batch.column(1)), new.schema().field(1))?;
 
-            assert_eq!(extract_b(&control), expected_b);
-            assert_eq!(extract_b(&actual), expected_b);
+            let mut exec_ctx = SESSION.create_execution_ctx();
+            assert_arrays_eq!(control_b, expected_array, &mut exec_ctx);
+            assert_arrays_eq!(actual_b, expected_array, &mut exec_ctx);
         }
 
         Ok(())
@@ -2987,14 +2988,15 @@ mod tests {
             .await?;
         assert!(cache.get(&path).is_none());
         assert!(opener.file_schemas.is_empty());
-        let values: Vec<Option<i32>> = second_batches[0]
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .expect("Int32 column b")
-            .iter()
-            .collect();
-        assert_eq!(values, vec![Some(8), Some(9)]);
+        let actual_b = SESSION.arrow().from_arrow_array(
+            Arc::clone(second_batches[0].column(1)),
+            table_schema.file_schema().field(1),
+        )?;
+        let expected_b = SESSION.arrow().from_arrow_array(
+            Arc::new(Int32Array::from(vec![Some(8), Some(9)])),
+            table_schema.file_schema().field(1),
+        )?;
+        assert_arrays_eq!(actual_b, expected_b, &mut SESSION.create_execution_ctx());
 
         Ok(())
     }
@@ -3021,37 +3023,79 @@ mod tests {
         opener.file_metadata_cache = Some(cache);
         opener.scan_v2 = scan_v2;
 
+        let path = Path::from(file_path);
         let first_size = write_arrow_to_vortex(Arc::clone(&object_store), file_path, first).await?;
-        let first_meta = object_store.head(&Path::from(file_path)).await?;
+        let first_meta = object_store.head(&path).await?;
         let pinned_timestamp = first_meta.last_modified;
 
-        let first_out = opener
-            .open(PartitionedFile::from(first_meta))?
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        assert_eq!(first_out[0].column(1).null_count(), 2);
+        // Keep `first_stream` open while opening the replacement so the weak cache entries from
+        // the first generation are still live when the new ETag arrives.
+        let first_stream = opener.open(PartitionedFile::from(first_meta))?.await?;
+        let first_reader = (!scan_v2).then(|| {
+            opener
+                .layout_readers
+                .get(&path)
+                .expect("live layout reader for first generation")
+                .value()
+                .1
+                .upgrade()
+                .expect("first layout reader should be alive")
+        });
+        let first_segment_source = scan_v2.then(|| {
+            opener
+                .segment_sources
+                .get(&path)
+                .expect("live segment source for first generation")
+                .value()
+                .1
+                .upgrade()
+                .expect("first segment source should be alive")
+        });
 
         let second_size =
             write_arrow_to_vortex(Arc::clone(&object_store), file_path, second).await?;
         assert_eq!(first_size, second_size);
-        let mut second_meta = object_store.head(&Path::from(file_path)).await?;
+        let mut second_meta = object_store.head(&path).await?;
         // Simulate a coarse-clock store (e.g. 1s S3 mtime) where only `e_tag` changed.
         second_meta.last_modified = pinned_timestamp;
 
-        let second_out = opener
-            .open(PartitionedFile::from(second_meta))?
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        let b_values: Vec<Option<i32>> = second_out[0]
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .expect("Int32 column b")
-            .iter()
-            .collect();
-        assert_eq!(b_values, vec![Some(8), Some(9)]);
+        let second_stream = opener.open(PartitionedFile::from(second_meta))?.await?;
+        if let Some(first_reader) = first_reader {
+            let second_reader = opener
+                .layout_readers
+                .get(&path)
+                .expect("live layout reader for second generation")
+                .value()
+                .1
+                .upgrade()
+                .expect("second layout reader should be alive");
+            assert!(!Arc::ptr_eq(&first_reader, &second_reader));
+        }
+        if let Some(first_segment_source) = first_segment_source {
+            let second_segment_source = opener
+                .segment_sources
+                .get(&path)
+                .expect("live segment source for second generation")
+                .value()
+                .1
+                .upgrade()
+                .expect("second segment source should be alive");
+            assert!(!Arc::ptr_eq(&first_segment_source, &second_segment_source));
+        }
+
+        let first_out = first_stream.try_collect::<Vec<_>>().await?;
+        assert_eq!(first_out[0].column(1).null_count(), 2);
+
+        let second_out = second_stream.try_collect::<Vec<_>>().await?;
+        let actual_b = SESSION.arrow().from_arrow_array(
+            Arc::clone(second_out[0].column(1)),
+            table_schema.file_schema().field(1),
+        )?;
+        let expected_b = SESSION.arrow().from_arrow_array(
+            Arc::new(Int32Array::from(vec![Some(8), Some(9)])),
+            table_schema.file_schema().field(1),
+        )?;
+        assert_arrays_eq!(actual_b, expected_b, &mut SESSION.create_execution_ctx());
         assert_eq!(opener.file_schemas.len(), 1);
         if scan_v2 {
             assert_eq!(opener.segment_sources.len(), 1);

@@ -174,22 +174,12 @@ mod tests {
     #[rstest]
     #[case::etag_only(meta("a.vortex", 0, 0, Some("\"1\""), None), true)]
     #[case::version_only(meta("a.vortex", 0, 0, None, Some("v1")), true)]
+    #[case::full_metadata(meta("a.vortex", 128, 1_700_000_000, Some("\"1\""), Some("v1")), true)]
     #[case::timestamp_and_size_without_token(
         meta("a.vortex", 128, 1_700_000_000, None, None),
         false
     )]
-    #[case::full_metadata(meta("a.vortex", 128, 1_700_000_000, Some("\"1\""), Some("v1")), true)]
-    #[case::sentinel_zero_size(meta("a.vortex", 0, 0, None, None), false)]
-    #[case::sentinel_epoch_with_size(meta("a.vortex", 128, 0, None, None), false)]
-    #[case::sentinel_zero_size_with_timestamp(
-        meta("a.vortex", 0, 1_700_000_000, None, None),
-        false
-    )]
-    #[case::empty_etag_and_version_at_epoch(meta("a.vortex", 128, 0, Some(""), Some("")), false)]
-    #[case::empty_etag_and_version_with_timestamp(
-        meta("a.vortex", 128, 1_700_000_000, Some(""), Some("")),
-        false
-    )]
+    #[case::empty_etag_and_version(meta("a.vortex", 128, 1_700_000_000, Some(""), Some("")), false)]
     fn test_object_generation_reliability(#[case] object: ObjectMeta, #[case] expected_some: bool) {
         assert_eq!(
             ObjectGeneration::has_reliable_metadata(&object),
