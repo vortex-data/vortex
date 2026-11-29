@@ -311,27 +311,43 @@ fn filtered_chunk_sizing_sums_fixed_widths(
     #[case] columns: usize,
     #[case] expected: usize,
 ) -> VortexResult<()> {
-    let names: Vec<String> = (0..columns).map(|column| format!("c{column}")).collect();
+    let names = ["a", "b", "c", "d", "e"];
     let dtype = DType::struct_(
-        names.iter().map(|name| {
-            (
-                name.as_str(),
-                DType::Primitive(PType::I64, Nullability::NonNullable),
-            )
-        }),
+        names.map(|name| (name, DType::Primitive(PType::I64, Nullability::NonNullable))),
         Nullability::NonNullable,
     );
     let projection = pack(
-        names
+        names[..columns]
             .iter()
-            .map(|name| (name.as_str(), get_item(name.as_str(), root()))),
+            .map(|&name| (name, get_item(name, root()))),
         Nullability::NonNullable,
     );
-    let filter = gt(get_item("c0", root()), lit(10i64));
+    let filter = gt(get_item("a", root()), lit(10i64));
     assert_eq!(
         filtered_rows_per_chunk(&dtype, &projection.bind(&dtype)?, &filter.bind(&dtype)?)?,
         expected,
     );
+    Ok(())
+}
+
+#[test]
+fn filtered_chunk_sizing_falls_back_when_row_width_overflows() -> VortexResult<()> {
+    let non_nullable = Nullability::NonNullable;
+    // Each list doubles its child's width, without allocating any array values.
+    let half_address_space = (0..usize::BITS - 1).fold(DType::Bool(non_nullable), |child, _| {
+        DType::FixedSizeList(Arc::new(child), 2, non_nullable)
+    });
+    let list = DType::FixedSizeList(Arc::new(half_address_space.clone()), 2, non_nullable);
+    let pair = DType::struct_(
+        [("a", half_address_space.clone()), ("b", half_address_space)],
+        non_nullable,
+    );
+    for dtype in [list, pair] {
+        let projection = root().bind(&dtype)?;
+        let filter = lit(true).bind(&dtype)?;
+        let rows = filtered_rows_per_chunk(&dtype, &projection, &filter)?;
+        assert_eq!(rows, 131_072);
+    }
     Ok(())
 }
 
