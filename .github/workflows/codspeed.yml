@@ -67,8 +67,12 @@ jobs:
             bench:
               - "**/benches/**"
               - "vortex-bench/**"
+              - "vortex-python/benchmark/**"
               - "benchmarks/**"
               - "scripts/codspeed_bench_counts.json"
+              - "scripts/codspeed_shards.py"
+              - "scripts/bench-taskset.sh"
+              - "scripts/setup-benchmark.sh"
               - ".github/workflows/codspeed.yml"
             cuda:
               - "vortex-cuda/**"

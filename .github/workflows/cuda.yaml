@@ -120,6 +120,7 @@ jobs:
             --no-fail-fast \
             --target x86_64-unknown-linux-gnu
       - name: Verify generated CUDA FFI header is up to date
+        if: ${{ !cancelled() }}
         run: git --no-pager diff --exit-code -- vortex-cuda/ffi/cinclude/vortex_cuda.h
       - name: Compute Sanitizer (memcheck & initcheck)
         run: |
@@ -154,6 +155,7 @@ jobs:
               arrow::canonical::tests::test_export_sliced_fsst_varbin \
               stream::tests::
       - name: Clippy CUDA crates
+        if: ${{ !cancelled() }}
         run: |
           cargo clippy --profile ci --locked --all-features --all-targets \
             --target x86_64-unknown-linux-gnu \
@@ -166,6 +168,7 @@ jobs:
             -p vortex-python-cuda \
             -- -D warnings
       - name: Python CUDA extension checks
+        if: ${{ !cancelled() }}
         env:
           MATURIN_PEP517_ARGS: "--profile ci"
         run: |
