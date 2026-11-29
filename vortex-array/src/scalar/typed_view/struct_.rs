@@ -325,22 +325,45 @@ pub(crate) fn map_struct_cast_fields(
         .collect()
 }
 
-/// Checks that any target struct field absent from `source` is nullable, matching
+/// Recursively checks that any target struct field absent from `source` is nullable, matching
 /// [`struct_cast_fields`](crate::arrays::struct_::compute::cast::struct_cast_fields).
 pub(crate) fn check_struct_cast_added_fields(
     source: &StructFields,
     target: &StructFields,
 ) -> VortexResult<()> {
-    if source.names() != target.names() {
-        for (src_idx, target_dtype) in map_struct_cast_fields(source, target)
-            .into_iter()
-            .zip(target.fields())
-        {
-            if src_idx.is_none() {
+    if source.names() == target.names() {
+        for (src_dtype, target_dtype) in source.fields().zip(target.fields()) {
+            if let (Some(src_child), Some(target_child)) = (
+                src_dtype.as_struct_fields_opt(),
+                target_dtype.as_struct_fields_opt(),
+            ) {
+                check_struct_cast_added_fields(src_child, target_child)?;
+            }
+        }
+        return Ok(());
+    }
+
+    for (src_idx, target_dtype) in map_struct_cast_fields(source, target)
+        .into_iter()
+        .zip(target.fields())
+    {
+        match src_idx {
+            None => {
                 vortex_ensure!(
                     target_dtype.is_nullable(),
                     "CAST for struct only supports added nullable fields"
                 );
+            }
+            Some(i) => {
+                let src_dtype = source
+                    .field_by_index(i)
+                    .vortex_expect("valid source field index");
+                if let (Some(src_child), Some(target_child)) = (
+                    src_dtype.as_struct_fields_opt(),
+                    target_dtype.as_struct_fields_opt(),
+                ) {
+                    check_struct_cast_added_fields(src_child, target_child)?;
+                }
             }
         }
     }
@@ -410,6 +433,7 @@ mod tests {
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::ConstantArray;
+    use crate::arrays::struct_::StructArrayExt;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
@@ -763,6 +787,78 @@ mod tests {
             Nullability::NonNullable,
         );
         assert!(dup_src.cast(&dup_extra_nonnull).is_err());
+
+        // Null outer struct recursively validates added non-nullable fields in nested child structs.
+        let nested_src_dtype = DType::struct_(
+            [(
+                "inner",
+                DType::struct_(
+                    [("x", DType::Primitive(PType::I32, Nullability::NonNullable))],
+                    Nullability::NonNullable,
+                ),
+            )],
+            Nullability::Nullable,
+        );
+        let nested_dst_dtype = DType::struct_(
+            [(
+                "inner",
+                DType::Struct(
+                    StructFields::new(
+                        ["x", "x"].into(),
+                        vec![
+                            DType::Primitive(PType::I32, Nullability::NonNullable),
+                            DType::Primitive(PType::I32, Nullability::NonNullable),
+                        ],
+                    ),
+                    Nullability::NonNullable,
+                ),
+            )],
+            Nullability::Nullable,
+        );
+        let nested_null = Scalar::null(nested_src_dtype);
+        let scalar_err = nested_null.cast(&nested_dst_dtype).unwrap_err();
+        assert!(
+            scalar_err
+                .to_string()
+                .contains("CAST for struct only supports added nullable fields"),
+            "{scalar_err}"
+        );
+        let const_err = ConstantArray::new(nested_null.clone(), 1)
+            .into_array()
+            .cast(nested_dst_dtype.clone())
+            .and_then(|a| a.execute::<Canonical>(&mut ctx))
+            .and_then(|c| {
+                c.into_struct()
+                    .unmasked_field(0)
+                    .clone()
+                    .execute::<Canonical>(&mut ctx)
+            })
+            .unwrap_err();
+        let mat_err = ConstantArray::new(nested_null, 1)
+            .into_array()
+            .execute::<Canonical>(&mut ctx)?
+            .into_array()
+            .cast(nested_dst_dtype)
+            .and_then(|a| a.execute::<Canonical>(&mut ctx))
+            .and_then(|c| {
+                c.into_struct()
+                    .unmasked_field(0)
+                    .clone()
+                    .execute::<Canonical>(&mut ctx)
+            })
+            .unwrap_err();
+        assert!(
+            const_err
+                .to_string()
+                .contains("CAST for struct only supports added nullable fields"),
+            "{const_err}"
+        );
+        assert!(
+            mat_err
+                .to_string()
+                .contains("CAST for struct only supports added nullable fields"),
+            "{mat_err}"
+        );
         Ok(())
     }
 

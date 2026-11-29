@@ -627,7 +627,7 @@ fn list_different_lengths_same_flattened_elements() -> VortexResult<()> {
 }
 
 #[test]
-fn long_array_mismatch_at_last_row() -> VortexResult<()> {
+fn test_all_non_distinct_long_array_mismatch_at_last_row() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let base: Vec<i32> = (0..1000).collect();
     let mut diff = base.clone();
