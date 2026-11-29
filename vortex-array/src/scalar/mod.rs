@@ -50,4 +50,4 @@ pub struct Scalar {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

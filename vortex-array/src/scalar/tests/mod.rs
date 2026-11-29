@@ -5,6 +5,7 @@
 
 mod casting;
 mod consistency;
+pub(crate) mod hegel;
 mod nested;
 mod nullability;
 mod primitives;

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Tests for type casting and coercion between different scalar types.
+//! Focused corner-case tests for scalar casting (`f16` legacy bits, `bool -> primitive`,
+//! extension storage guards, and `Union` nullability/schema rules).
 
 #[cfg(test)]
 mod tests {
-    use std::f32;
     use std::sync::Arc;
 
     use rstest::rstest;
@@ -30,9 +30,6 @@ mod tests {
     struct Apples;
 
     impl ExtVTable for Apples {
-        // The metadata is the storage dtype, so the tests can wrap any storage dtype. It is the
-        // nullable form of that dtype, because the extension dtype applies the top-level
-        // nullability.
         type Metadata = DType;
         type StoredMetadata = ();
         type NativeValue<'a> = &'a str;
@@ -71,7 +68,6 @@ mod tests {
     }
 
     impl Apples {
-        /// An `Apples` dtype with the supplied storage, reconstructed through the read path.
         fn new(storage_dtype: DType) -> ExtDType<Apples> {
             ExtDType::try_from_storage((), storage_dtype)
                 .vortex_expect("Apples accepts every storage dtype")
@@ -102,59 +98,7 @@ mod tests {
                 .cast(&DType::Extension(apples_u8.erased()))
                 .is_err()
         );
-
         Ok(())
-    }
-
-    #[test]
-    fn test_struct_field_values() {
-        let f16_value = f16::from_f32(0.42);
-        let f32_value = f32::consts::PI;
-
-        let struct_dtype = DType::Struct(
-            StructFields::from_iter([
-                (
-                    "a",
-                    FieldDType::from(DType::Primitive(PType::U32, Nullability::NonNullable)),
-                ),
-                (
-                    "b",
-                    FieldDType::from(DType::Primitive(PType::F16, Nullability::NonNullable)),
-                ),
-                (
-                    "c",
-                    FieldDType::from(DType::Primitive(PType::F32, Nullability::NonNullable)),
-                ),
-            ]),
-            Nullability::NonNullable,
-        );
-
-        let field_values = vec![
-            Some(ScalarValue::Primitive(PValue::U32(42))),
-            Some(ScalarValue::Primitive(PValue::F16(f16_value))),
-            Some(ScalarValue::Primitive(PValue::F32(f32_value))),
-        ];
-
-        let scalar = Scalar::new(struct_dtype, Some(ScalarValue::Tuple(field_values)));
-
-        let struct_scalar = scalar.as_struct();
-        let fields: Vec<_> = (0..3)
-            .map(|i| struct_scalar.field_by_idx(i).unwrap())
-            .collect();
-
-        // Check first field (no coercion needed)
-        assert_eq!(fields[0].as_primitive().pvalue().unwrap(), PValue::U32(42));
-
-        assert_eq!(
-            fields[1].as_primitive().pvalue().unwrap(),
-            PValue::F16(f16_value)
-        );
-
-        // Check third field (no coercion needed)
-        assert_eq!(
-            fields[2].as_primitive().pvalue().unwrap(),
-            PValue::F32(f32_value)
-        );
     }
 
     #[rstest]
@@ -178,49 +122,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_fake_coercion_for_matching_type() {
-        // Test that when types already match, no coercion happens.
-        let i32_value = 42i32;
-        let scalar = Scalar::new(
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-            Some(ScalarValue::Primitive(PValue::I32(i32_value))),
-        );
-
-        assert_eq!(
-            scalar.as_primitive().pvalue().unwrap(),
-            PValue::I32(i32_value)
-        );
-    }
-
-    #[test]
-    fn test_list_element_values() {
-        let f16_value1 = f16::from_f32(1.0);
-        let f16_value2 = f16::from_f32(2.0);
-
-        let list_dtype = DType::List(
-            Arc::new(DType::Primitive(PType::F16, Nullability::NonNullable)),
-            Nullability::NonNullable,
-        );
-
-        let elements = vec![
-            Some(ScalarValue::Primitive(PValue::F16(f16_value1))),
-            Some(ScalarValue::Primitive(PValue::F16(f16_value2))),
-        ];
-
-        let scalar = Scalar::new(list_dtype, Some(ScalarValue::Tuple(elements)));
-
-        let list_scalar = scalar.as_list();
-        let elements = list_scalar.elements().unwrap();
-
-        for (i, expected) in [f16_value1, f16_value2].iter().enumerate() {
-            assert_eq!(
-                elements[i].as_primitive().pvalue().unwrap(),
-                PValue::F16(*expected)
-            );
-        }
-    }
-
     #[rstest]
     #[case::zero(0x0000)]
     #[case::negative_zero(0x8000)]
@@ -234,114 +135,99 @@ mod tests {
 
         assert_eq!(scalar.value(), Some(&expected));
         assert!(Scalar::validate(&dtype, Some(&value)).is_err());
-
         Ok(())
     }
 
     #[test]
-    fn test_f16_construction_rejects_bit_overflow() {
-        let error = Scalar::try_new(
+    fn test_f16_legacy_bit_restrictions() -> VortexResult<()> {
+        let err = Scalar::try_new(
             DType::Primitive(PType::F16, Nullability::NonNullable),
             Some(ScalarValue::Primitive(PValue::U64(u64::MAX))),
         )
         .unwrap_err();
-
         assert!(
-            error
-                .to_string()
-                .contains("f16 bit representation must fit in 16 bits")
+            err.to_string()
+                .contains("f16 bit representation must fit in 16 bits"),
+            "{err}"
         );
-    }
 
-    #[test]
-    fn test_nested_f16_requires_canonical_values() {
-        let dtype = DType::list(
+        let list_dtype = DType::list(
             DType::Primitive(PType::F16, Nullability::NonNullable),
             Nullability::NonNullable,
         );
-        let value = ScalarValue::Tuple(vec![Some(ScalarValue::Primitive(PValue::U64(0x3c00)))]);
-
-        assert!(Scalar::try_new(dtype, Some(value)).is_err());
-    }
-
-    #[test]
-    fn test_extension_dtype_requires_canonical_storage() -> VortexResult<()> {
-        let ext_dtype = Apples::new(DType::Primitive(PType::F16, Nullability::NonNullable));
-
-        let f16_value = f16::from_f32(0.42);
-        let dtype = DType::Extension(ext_dtype.erased());
         assert!(
             Scalar::try_new(
-                dtype.clone(),
+                list_dtype,
+                Some(ScalarValue::Tuple(vec![Some(ScalarValue::Primitive(
+                    PValue::U64(0x3c00)
+                ))])),
+            )
+            .is_err()
+        );
+
+        let f16_value = f16::from_f32(0.42);
+        let ext_dtype = DType::Extension(
+            Apples::new(DType::Primitive(PType::F16, Nullability::NonNullable)).erased(),
+        );
+        assert!(
+            Scalar::try_new(
+                ext_dtype.clone(),
                 Some(ScalarValue::Primitive(PValue::U64(u64::from(
                     f16_value.to_bits()
                 )))),
             )
             .is_err()
         );
-
-        let scalar = Scalar::try_new(dtype, Some(ScalarValue::Primitive(PValue::F16(f16_value))))?;
-
+        let scalar = Scalar::try_new(
+            ext_dtype,
+            Some(ScalarValue::Primitive(PValue::F16(f16_value))),
+        )?;
         assert_eq!(
             scalar
                 .as_extension()
                 .to_storage_scalar()
                 .as_primitive()
-                .pvalue()
-                .unwrap(),
-            PValue::F16(f16_value)
+                .pvalue(),
+            Some(PValue::F16(f16_value))
         );
 
-        Ok(())
-    }
-
-    #[test]
-    fn test_extension_dtype_nested_struct_values() -> VortexResult<()> {
-        let struct_dtype = DType::Struct(
+        let struct_ext = Apples::new(DType::Struct(
             StructFields::from_iter([
                 (
                     "id",
                     FieldDType::from(DType::Primitive(PType::U32, Nullability::NonNullable)),
                 ),
                 (
-                    "value",
+                    "val",
                     FieldDType::from(DType::Primitive(PType::F16, Nullability::NonNullable)),
                 ),
             ]),
             Nullability::NonNullable,
-        );
-        let ext_dtype = Apples::new(struct_dtype);
-
-        let f16_value = f16::from_f32(1.5);
-        let field_values = vec![
-            Some(ScalarValue::Primitive(PValue::U32(123))),
-            Some(ScalarValue::Primitive(PValue::F16(f16_value))),
-        ];
-
-        let scalar = Scalar::try_new(
-            DType::Extension(ext_dtype.erased()),
-            Some(ScalarValue::Tuple(field_values)),
+        ));
+        let struct_scalar = Scalar::try_new(
+            DType::Extension(struct_ext.erased()),
+            Some(ScalarValue::Tuple(vec![
+                Some(ScalarValue::Primitive(PValue::U32(123))),
+                Some(ScalarValue::Primitive(PValue::F16(f16::from_f32(1.5)))),
+            ])),
         )?;
-
-        let fields = scalar
+        let fields: Vec<_> = struct_scalar
             .as_extension()
             .to_storage_scalar()
             .as_struct()
             .fields_iter()
             .vortex_expect("non null")
-            .collect::<Vec<_>>();
-        assert_eq!(fields[0].as_primitive().pvalue().unwrap(), PValue::U32(123));
+            .collect();
         assert_eq!(
-            fields[1].as_primitive().pvalue().unwrap(),
-            PValue::F16(f16_value)
+            fields[1].as_primitive().pvalue(),
+            Some(PValue::F16(f16::from_f32(1.5)))
         );
-
         Ok(())
     }
 
     #[test]
-    fn union_casts_apply_inner_nullability() -> VortexResult<()> {
-        let source_variants = UnionVariants::try_new(
+    fn union_nullability_casts() -> VortexResult<()> {
+        let src = UnionVariants::try_new(
             ["int", "string"].into(),
             vec![
                 DType::Primitive(PType::I32, Nullability::NonNullable),
@@ -349,8 +235,7 @@ mod tests {
             ],
             vec![5, 9],
         )?;
-
-        let target_variants = UnionVariants::try_new(
+        let dst = UnionVariants::try_new(
             ["int", "string"].into(),
             vec![
                 DType::Primitive(PType::I32, Nullability::NonNullable),
@@ -358,230 +243,134 @@ mod tests {
             ],
             vec![5, 9],
         )?;
-        let target_dtype = DType::Union(target_variants, Nullability::NonNullable);
+        let dst_dtype = DType::Union(dst, Nullability::NonNullable);
 
-        let unchanged_child = Scalar::union(
-            source_variants.clone(),
+        let unchanged = Scalar::union(
+            src.clone(),
             5,
-            Scalar::primitive(42_i32, Nullability::NonNullable),
+            Scalar::from(42_i32),
             Nullability::NonNullable,
-        )?;
-        let changed_child = Scalar::union(
-            source_variants,
+        )?
+        .cast(&dst_dtype)?;
+        let changed = Scalar::union(
+            src.clone(),
             9,
-            Scalar::utf8("hello", Nullability::NonNullable),
+            Scalar::from("hello"),
             Nullability::NonNullable,
-        )?;
-
-        let unchanged_child = unchanged_child.cast(&target_dtype)?;
-        let changed_child = changed_child.cast(&target_dtype)?;
-
-        assert_eq!(unchanged_child.dtype(), &target_dtype);
+        )?
+        .cast(&dst_dtype)?;
+        assert_eq!(unchanged.as_union().child(), Some(Scalar::from(42_i32)));
         assert_eq!(
-            unchanged_child
-                .as_union()
-                .child()
-                .map(|scalar| scalar.dtype().clone()),
-            Some(DType::Primitive(PType::I32, Nullability::NonNullable))
-        );
-        assert_eq!(changed_child.dtype(), &target_dtype);
-        assert_eq!(
-            changed_child
-                .as_union()
-                .child()
-                .map(|scalar| scalar.dtype().clone()),
-            Some(DType::Utf8(Nullability::Nullable))
-        );
-
-        assert_eq!(
-            unchanged_child.as_union().child(),
-            Some(Scalar::primitive(42i32, Nullability::NonNullable))
-        );
-        assert_eq!(
-            changed_child.as_union().child(),
+            changed.as_union().child(),
             Some(Scalar::utf8("hello", Nullability::Nullable))
         );
-        Ok(())
-    }
 
-    #[test]
-    fn union_cast_rejects_null_for_non_nullable_child() -> VortexResult<()> {
-        let source_variants = UnionVariants::try_new(
+        // Outer nullability widening preserves selected child nullability and inner null.
+        let nullable_outer = DType::Union(src.clone(), Nullability::Nullable);
+        let widened = Scalar::union(src, 5, Scalar::from(42_i32), Nullability::NonNullable)?
+            .cast(&nullable_outer)?;
+        assert_eq!(widened.dtype(), &nullable_outer);
+        assert_eq!(widened.as_union().type_id(), Some(5));
+
+        let nullable_child = UnionVariants::try_new(
             ["int"].into(),
             vec![DType::Primitive(PType::I32, Nullability::Nullable)],
             vec![5],
         )?;
-        let target_variants = UnionVariants::try_new(
+        let nonnull_child = UnionVariants::try_new(
             ["int"].into(),
             vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
             vec![5],
         )?;
-        let scalar = Scalar::union(
-            source_variants,
+        let inner_null = Scalar::union(
+            nullable_child.clone(),
             5,
             Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
             Nullability::NonNullable,
         )?;
-
         assert!(
-            scalar
-                .cast(&DType::Union(target_variants, Nullability::NonNullable))
+            inner_null
+                .cast(&DType::Union(
+                    nonnull_child.clone(),
+                    Nullability::NonNullable
+                ))
                 .is_err()
         );
-
-        Ok(())
-    }
-
-    #[test]
-    fn union_cast_widens_outer_nullability_with_selected_inner_null() -> VortexResult<()> {
-        let variants = UnionVariants::try_new(
-            ["int"].into(),
-            vec![DType::Primitive(PType::I32, Nullability::Nullable)],
-            vec![5],
-        )?;
-        let scalar = Scalar::union(
-            variants.clone(),
-            5,
-            Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
-            Nullability::NonNullable,
-        )?;
-        let target_dtype = DType::Union(variants, Nullability::Nullable);
-
-        let cast = scalar.cast(&target_dtype)?;
-        let selected_child = cast
-            .as_union()
-            .child()
-            .vortex_expect("present union must have a selected child");
-
-        assert_eq!(cast.dtype(), &target_dtype);
-        assert!(selected_child.is_null());
-        assert_eq!(
-            selected_child.dtype(),
-            &DType::Primitive(PType::I32, Nullability::Nullable)
+        let widened_inner_null =
+            inner_null.cast(&DType::Union(nullable_child.clone(), Nullability::Nullable))?;
+        assert!(
+            widened_inner_null
+                .as_union()
+                .child()
+                .vortex_expect("present")
+                .is_null()
         );
 
-        Ok(())
-    }
-
-    #[test]
-    fn union_nullability_cast_recurses_inside_list() -> VortexResult<()> {
-        let source_variants = UnionVariants::try_new(
-            ["int"].into(),
-            vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
-            vec![5],
-        )?;
-        let source_union_dtype = DType::Union(source_variants.clone(), Nullability::NonNullable);
-        let scalar = Scalar::list(
-            source_union_dtype,
+        // Recurses inside List.
+        let list = Scalar::list(
+            DType::Union(nonnull_child.clone(), Nullability::NonNullable),
             vec![Scalar::union(
-                source_variants,
+                nonnull_child,
                 5,
-                Scalar::primitive(42_i32, Nullability::NonNullable),
+                Scalar::from(42_i32),
                 Nullability::NonNullable,
             )?],
             Nullability::NonNullable,
         );
-
-        let target_variants = UnionVariants::try_new(
-            ["int"].into(),
-            vec![DType::Primitive(PType::I32, Nullability::Nullable)],
-            vec![5],
-        )?;
-        let target_union_dtype = DType::Union(target_variants, Nullability::NonNullable);
-        let target_dtype = DType::List(Arc::new(target_union_dtype.clone()), Nullability::Nullable);
-
-        let cast = scalar.cast(&target_dtype)?;
-        let union = cast
-            .as_list()
-            .element(0)
-            .vortex_expect("list must contain its union child");
-
-        assert_eq!(cast.dtype(), &target_dtype);
-        assert_eq!(union.dtype(), &target_union_dtype);
+        let target_list = DType::List(
+            Arc::new(DType::Union(nullable_child, Nullability::NonNullable)),
+            Nullability::Nullable,
+        );
+        let cast_list = list.cast(&target_list)?;
         assert_eq!(
-            union.as_union().child(),
+            cast_list
+                .as_list()
+                .element(0)
+                .vortex_expect("elem")
+                .as_union()
+                .child(),
             Some(Scalar::primitive(42_i32, Nullability::Nullable))
         );
-
         Ok(())
     }
 
     #[test]
     fn union_cast_rejects_schema_changes() -> VortexResult<()> {
-        let source_variants = UnionVariants::try_new(
+        let source = UnionVariants::try_new(
             ["int"].into(),
             vec![DType::Primitive(PType::I32, Nullability::Nullable)],
             vec![5],
         )?;
         let scalar = Scalar::union(
-            source_variants,
+            source,
             5,
             Scalar::primitive(42_i32, Nullability::Nullable),
             Nullability::NonNullable,
         )?;
 
-        let changed_name = UnionVariants::try_new(
-            ["integer"].into(),
-            vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
-            vec![5],
-        )?;
-        let changed_type_id = UnionVariants::try_new(
-            ["int"].into(),
-            vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
-            vec![6],
-        )?;
-        let changed_dtype = UnionVariants::try_new(
-            ["int"].into(),
-            vec![DType::Primitive(PType::I64, Nullability::Nullable)],
-            vec![5],
-        )?;
-
-        for variants in [changed_name, changed_type_id, changed_dtype] {
+        for variants in [
+            UnionVariants::try_new(
+                ["integer"].into(),
+                vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
+                vec![5],
+            )?,
+            UnionVariants::try_new(
+                ["int"].into(),
+                vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
+                vec![6],
+            )?,
+            UnionVariants::try_new(
+                ["int"].into(),
+                vec![DType::Primitive(PType::I64, Nullability::Nullable)],
+                vec![5],
+            )?,
+        ] {
             assert!(
                 scalar
                     .cast(&DType::Union(variants, Nullability::NonNullable))
                     .is_err()
             );
         }
-
-        Ok(())
-    }
-
-    #[test]
-    fn cast_changes_only_outer_union_nullability() -> VortexResult<()> {
-        let variants = UnionVariants::try_new(
-            ["int", "string"].into(),
-            vec![
-                DType::Primitive(PType::I32, Nullability::NonNullable),
-                DType::Utf8(Nullability::NonNullable),
-            ],
-            vec![5, 9],
-        )?;
-        let scalar = Scalar::union(
-            variants.clone(),
-            5,
-            Scalar::primitive(42_i32, Nullability::NonNullable),
-            Nullability::NonNullable,
-        )?;
-
-        let expected = DType::Union(variants, Nullability::Nullable);
-        let nullable = scalar.cast(&expected)?;
-
-        assert_eq!(nullable.dtype(), &expected);
-        assert!(nullable.dtype().is_nullable());
-        assert_eq!(nullable.as_union().type_id(), Some(5));
-        assert_eq!(
-            nullable
-                .as_union()
-                .child()
-                .map(|scalar| scalar.dtype().clone()),
-            Some(DType::Primitive(PType::I32, Nullability::NonNullable))
-        );
-
-        assert_eq!(
-            nullable.as_union().child(),
-            Some(Scalar::primitive(42i32, Nullability::NonNullable))
-        );
         Ok(())
     }
 }
