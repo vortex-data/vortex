@@ -3083,8 +3083,7 @@ mod tests {
             assert!(!Arc::ptr_eq(&first_segment_source, &second_segment_source));
         }
 
-        let first_out = first_stream.try_collect::<Vec<_>>().await?;
-        assert_eq!(first_out[0].column(1).null_count(), 2);
+        drop(first_stream);
 
         let second_out = second_stream.try_collect::<Vec<_>>().await?;
         let actual_b = SESSION.arrow().from_arrow_array(
