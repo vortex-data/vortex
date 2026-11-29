@@ -235,6 +235,7 @@ public final class VortexWriter implements AutoCloseable {
                     throw new IOException("failed to write batch");
                 }
             } finally {
+                Reference.reachabilityFence(this);
                 array.release();
             }
         } catch (RuntimeException e) {
@@ -256,6 +257,8 @@ public final class VortexWriter implements AutoCloseable {
             ok = NativeWriter.writeBatch(pointer, arrowArrayAddr, arrowSchemaAddr);
         } catch (RuntimeException e) {
             throw new IOException("failed to write batch", e);
+        } finally {
+            Reference.reachabilityFence(this);
         }
         if (!ok) {
             throw new IOException("failed to write batch");
@@ -286,6 +289,8 @@ public final class VortexWriter implements AutoCloseable {
             ok = NativeWriter.writeArray(pointer, arrowArrayAddr);
         } catch (RuntimeException e) {
             throw new IOException("failed to write batch", e);
+        } finally {
+            Reference.reachabilityFence(this);
         }
 
         if (!ok) {
@@ -307,11 +312,15 @@ public final class VortexWriter implements AutoCloseable {
         if (closed.get()) {
             throw new IllegalStateException("writer closed without a write summary");
         }
-        long bytesWritten = NativeWriter.bytesWritten(pointer);
-        if (bytesWritten < 0) {
-            throw new IllegalStateException("native writer returned an invalid byte count");
+        try {
+            long bytesWritten = NativeWriter.bytesWritten(pointer);
+            if (bytesWritten < 0) {
+                throw new IllegalStateException("native writer returned an invalid byte count");
+            }
+            return bytesWritten;
+        } finally {
+            Reference.reachabilityFence(this);
         }
-        return bytesWritten;
     }
 
     /**
@@ -329,11 +338,15 @@ public final class VortexWriter implements AutoCloseable {
         if (closed.get()) {
             throw new IllegalStateException("writer closed without a write summary");
         }
-        long bufferedBytes = NativeWriter.bufferedBytes(pointer);
-        if (bufferedBytes < 0) {
-            throw new IllegalStateException("native writer returned an invalid buffered byte count");
+        try {
+            long bufferedBytes = NativeWriter.bufferedBytes(pointer);
+            if (bufferedBytes < 0) {
+                throw new IllegalStateException("native writer returned an invalid buffered byte count");
+            }
+            return bufferedBytes;
+        } finally {
+            Reference.reachabilityFence(this);
         }
-        return bufferedBytes;
     }
 
     /**
@@ -355,11 +368,15 @@ public final class VortexWriter implements AutoCloseable {
         if (closed.get()) {
             throw new IllegalStateException("writer closed without a write summary");
         }
-        long estimatedSize = NativeWriter.estimatedSize(pointer);
-        if (estimatedSize < 0) {
-            throw new IllegalStateException("native writer returned an invalid estimated size");
+        try {
+            long estimatedSize = NativeWriter.estimatedSize(pointer);
+            if (estimatedSize < 0) {
+                throw new IllegalStateException("native writer returned an invalid estimated size");
+            }
+            return estimatedSize;
+        } finally {
+            Reference.reachabilityFence(this);
         }
-        return estimatedSize;
     }
 
     /**
@@ -377,11 +394,15 @@ public final class VortexWriter implements AutoCloseable {
         if (closed.get()) {
             throw new IllegalStateException("writer closed without a write summary");
         }
-        double ratio = NativeWriter.compressionRatio(pointer);
-        if (ratio < 0) {
-            throw new IllegalStateException("native writer returned an invalid compression ratio");
+        try {
+            double ratio = NativeWriter.compressionRatio(pointer);
+            if (ratio < 0) {
+                throw new IllegalStateException("native writer returned an invalid compression ratio");
+            }
+            return ratio;
+        } finally {
+            Reference.reachabilityFence(this);
         }
-        return ratio;
     }
 
     /**
