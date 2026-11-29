@@ -5,7 +5,15 @@ name: Release Checks
 # Every job checks out `inputs.ref`: without it, a job checks out the commit that the run started
 # from, the tip of `develop`.
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+
 on:
+  schedule:
+    # Run nightly on develop so release-only checks catch regressions early.
+    - cron: "0 4 * * *"
+  workflow_dispatch: { }
   workflow_call:
     inputs:
       ref:
@@ -117,6 +125,52 @@ jobs:
       - name: Test Release
         run: |
           cargo publish --dry-run --allow-dirty --workspace
+
+  check-java-publish-build:
+    name: "Java publish dry-run (${{ matrix.target }})"
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: amd64-medium
+            image: ubuntu26-full-x64-pre-v2
+            tag: check-java-publish-build-amd64
+          - target: aarch64-unknown-linux-gnu
+            runner: arm64-medium
+            image: ubuntu26-full-arm64-pre-v2
+            tag: check-java-publish-build-arm64
+    runs-on: >-
+      ${{ github.repository == 'vortex-data/vortex'
+          && format('runs-on={0}/runner={1}/image={2}/extras=s3-cache/tag={3}', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), matrix.runner, matrix.image, matrix.tag)
+          || 'ubuntu-latest' }}
+    steps:
+      - parallel:
+          - uses: runs-on/action@v2
+            if: github.repository == 'vortex-data/vortex'
+            with:
+              sccache: s3
+          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+            with:
+              fetch-depth: 0
+              ref: ${{ inputs.ref }}
+      - parallel:
+          - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6
+            with:
+              distribution: "corretto"
+              java-version: "17"
+          - uses: ./.github/actions/setup-prebuild
+            with:
+              enable-sccache: ${{ github.repository == 'vortex-data/vortex' && 'true' || 'false' }}
+          - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
+            with:
+              version: 0.17.0
+      - name: Install cargo-zigbuild
+        uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
+        with:
+          tool: cargo-zigbuild
+      - run: cargo zigbuild --profile ci --target ${{ matrix.target }}.2.31 --package vortex-jni
 
   compat-check:
     name: "Compat check"

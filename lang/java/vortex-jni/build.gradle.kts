@@ -131,7 +131,16 @@ val libExt =
 // bundled resources always use the `lib` prefix so that NativeLoader can build one name.
 val bundledLibraryName = "libvortex_jni$libExt"
 val cargoLibraryName = if (osShortName == "win") "vortex_jni$libExt" else bundledLibraryName
-val nativeLibrary = rustWorkspaceDir.resolve("target/debug/$cargoLibraryName")
+val isCi = System.getenv("CI") == "true"
+val cargoProfileDir = if (isCi) "ci" else "debug"
+val cargoBuildTarget = System.getenv("CARGO_BUILD_TARGET")?.takeIf { it.isNotBlank() }
+val cargoOutputDir =
+    if (cargoBuildTarget != null) {
+        "target/$cargoBuildTarget/$cargoProfileDir"
+    } else {
+        "target/$cargoProfileDir"
+    }
+val nativeLibrary = rustWorkspaceDir.resolve("$cargoOutputDir/$cargoLibraryName")
 val nativeLibraryDir = "src/main/resources/native/$osShortName-$osArch"
 
 val buildJniLibrary =
@@ -146,7 +155,11 @@ val buildJniLibrary =
 
         workingDir = rustWorkspaceDir
         executable = "cargo"
-        args("build", "--package", "vortex-jni")
+        if (isCi) {
+            args("build", "--profile", "ci", "--locked", "--package", "vortex-jni")
+        } else {
+            args("build", "--package", "vortex-jni")
+        }
     }
 
 tasks.register<Copy>("makeTestFiles") {
