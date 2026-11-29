@@ -303,12 +303,24 @@ impl VortexReadAt for ObjectStoreReadAt {
 #[cfg(test)]
 mod tests {
 
+    use std::fmt;
     #[cfg(unix)]
     use std::fs;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use futures::stream::BoxStream;
+    use object_store::CopyOptions;
+    use object_store::GetResult;
+    use object_store::ListResult;
+    use object_store::MultipartUpload;
+    use object_store::ObjectMeta;
+    use object_store::PutMultipartOptions;
+    use object_store::PutOptions;
     use object_store::PutPayload;
+    use object_store::PutResult;
     #[cfg(unix)]
     use object_store::local::LocalFileSystem;
     use object_store::memory::InMemory;
@@ -457,6 +469,135 @@ mod tests {
         assert!(reader.read_at(20, 4, Alignment::new(64)).await.is_err());
         let buffer = reader.read_at(18, 4, Alignment::new(64)).await?;
         assert_eq!(buffer.to_host().await.as_slice(), b"data");
+        Ok(())
+    }
+
+    struct StreamStore {
+        chunks: Vec<Bytes>,
+    }
+
+    impl StreamStore {
+        fn not_implemented(operation: &str) -> object_store::Error {
+            object_store::Error::NotImplemented {
+                operation: operation.into(),
+                implementer: "StreamStore".into(),
+            }
+        }
+    }
+
+    impl fmt::Debug for StreamStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("StreamStore").finish()
+        }
+    }
+
+    impl fmt::Display for StreamStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "StreamStore")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for StreamStore {
+        async fn put_opts(
+            &self,
+            _location: &ObjectPath,
+            _payload: PutPayload,
+            _opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            Err(Self::not_implemented("put_opts"))
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            _location: &ObjectPath,
+            _opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            Err(Self::not_implemented("put_multipart_opts"))
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let chunks = self.chunks.clone();
+            let size = chunks.iter().map(Bytes::len).sum::<usize>() as u64;
+            let range = match options.range {
+                Some(GetRange::Bounded(range)) => range,
+                _ => 0..size,
+            };
+            Ok(GetResult {
+                payload: GetResultPayload::Stream(stream::iter(chunks.into_iter().map(Ok)).boxed()),
+                meta: ObjectMeta {
+                    location: location.clone(),
+                    last_modified: Default::default(),
+                    size,
+                    e_tag: None,
+                    version: None,
+                },
+                range,
+                attributes: Default::default(),
+                extensions: Default::default(),
+            })
+        }
+
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            stream::empty().boxed()
+        }
+
+        fn list(
+            &self,
+            _prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            stream::empty().boxed()
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            _prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<ListResult> {
+            Err(Self::not_implemented("list_with_delimiter"))
+        }
+
+        async fn copy_opts(
+            &self,
+            _from: &ObjectPath,
+            _to: &ObjectPath,
+            _options: CopyOptions,
+        ) -> object_store::Result<()> {
+            Err(Self::not_implemented("copy_opts"))
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_payload_rejects_short_and_long_bodies() -> VortexResult<()> {
+        let executor = Arc::new(CountingExecutor::default()) as Arc<dyn Executor>;
+        let handle = Handle::new(Arc::downgrade(&executor));
+        let path = ObjectPath::from("stream.bin");
+
+        let chunks = vec![Bytes::from_static(b"abc"), Bytes::from_static(b"de")];
+        let store = Arc::new(StreamStore { chunks }) as Arc<dyn ObjectStore>;
+        let reader = ObjectStoreReadAt::new(store, path, handle);
+
+        let exact = reader.read_at(0, 5, Alignment::new(1)).await?;
+        assert_eq!(exact.to_host().await.as_slice(), b"abcde");
+
+        let short_err = reader.read_at(0, 8, Alignment::new(1)).await.unwrap_err();
+        assert!(
+            short_err.to_string().contains("too few bytes"),
+            "unexpected error: {short_err}"
+        );
+
+        let long_err = reader.read_at(0, 4, Alignment::new(1)).await.unwrap_err();
+        assert!(
+            long_err.to_string().contains("too many bytes"),
+            "unexpected error: {long_err}"
+        );
+
         Ok(())
     }
 }
