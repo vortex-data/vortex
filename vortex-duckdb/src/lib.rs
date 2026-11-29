@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::ffi::c_char;
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -75,7 +76,7 @@ thread_local! {
 }
 
 /// Restores the previous thread-local Scan V2 override when dropped.
-pub struct ScanV2Guard(Option<bool>);
+pub struct ScanV2Guard(Option<bool>, PhantomData<*const ()>);
 
 impl Drop for ScanV2Guard {
     fn drop(&mut self) {
@@ -86,15 +87,15 @@ impl Drop for ScanV2Guard {
 /// Overrides the Scan V2 executor choice on the current thread until the returned guard drops.
 pub fn with_scan_v2_override(enabled: bool) -> ScanV2Guard {
     let previous = SCAN_V2_OVERRIDE.with(|cell| cell.replace(Some(enabled)));
-    ScanV2Guard(previous)
+    ScanV2Guard(previous, PhantomData)
 }
 
-/// Selects the planner-driven V2 scan executor for scans initialized from now on.
+/// Selects the planner-driven V2 scan executor for scans bound from now on.
 pub fn set_scan_v2(enabled: bool) {
     SCAN_V2.store(enabled, Ordering::Relaxed);
 }
 
-/// Whether scans initialized now use the planner-driven V2 scan executor.
+/// Whether scans bound now use the planner-driven V2 scan executor.
 pub fn scan_v2() -> bool {
     SCAN_V2_OVERRIDE
         .with(Cell::get)

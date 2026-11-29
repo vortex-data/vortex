@@ -96,6 +96,7 @@ fn drive_datafusion(
             .with_option_extension(options);
         let vortex_session = VortexSession::default();
         vortex_session.enable_edition(CORE_2026_08_3)?;
+        // Needed for `vortex.duration` in `datafusion/13_duration.slt` (currently the only `UNSTABLE` member).
         vortex_session.enable_edition(UNSTABLE)?;
         let factory = Arc::new(VortexFormatFactory::new_with_session(vortex_session));
         let session_state_builder = SessionStateBuilder::new()
@@ -228,15 +229,6 @@ fn missing_generated_data(path: &Path) -> bool {
     })
 }
 
-/// Whether `path` is a redundant `parquet.slt` benchmark suite on a pull request.
-///
-/// `parity.slt` already checks Parquet-vs-Vortex equivalence on PRs; full Parquet
-/// benchmark suites still run on `develop` pushes and locally.
-fn skip_parquet_suite_on_pr(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == "parquet.slt")
-        && std::env::var("GITHUB_EVENT_NAME").as_deref() == Ok("pull_request")
-}
-
 /// Rewrites the expected output of each file in place, completing from a single
 /// reference engine per file (DuckDB for `duckdb/` files, DataFusion otherwise).
 fn complete_files(args: &Arguments, files: &[PathBuf], slt_root: &Path) -> anyhow::Result<()> {
@@ -308,8 +300,8 @@ fn main() -> anyhow::Result<ExitCode> {
         let (run_datafusion, run_duckdb) = engines_for(&path);
         // Generated-data trials (TPC-H, TPC-DS, ClickBench, StatPopGen, JOB) are ignored (rather
         // than removed) when the data is absent, so `--list` and the run summary
-        // still account for them. Redundant `parquet.slt` suites are also ignored on PRs.
-        let ignored = missing_generated_data(&path) || skip_parquet_suite_on_pr(&path);
+        // still account for them.
+        let ignored = missing_generated_data(&path);
         let scan_versions: &[ScanVersion] = if is_generated_dataset(&path) {
             &[ScanVersion::V1]
         } else {
