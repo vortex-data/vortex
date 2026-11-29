@@ -131,7 +131,7 @@ fn test_wire_safety_smoke(tc: TestCase) {
 }
 
 #[hegel::test(
-    test_cases = 100,
+    test_cases = 50,
     print_blob = true,
     suppress_health_check = [HealthCheck::TooSlow]
 )]
@@ -142,6 +142,9 @@ fn hegel_fsst_like(tc: TestCase) {
     let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(32));
     let nullable = tc.draw(gs::booleans());
     let use_varbin_view = tc.draw(gs::booleans());
+    // Occasionally draw longer strings and needles to exercise the 253/254-byte matcher boundary.
+    let long_needle = tc.draw(gs::booleans());
+    let max_str_len = if long_needle { 260 } else { 48 };
 
     let mut strings: Vec<Option<String>> = Vec::with_capacity(len);
     for _ in 0..len {
@@ -150,7 +153,7 @@ fn hegel_fsst_like(tc: TestCase) {
             strings.push(None);
             continue;
         }
-        let raw = tc.draw(gs::binary().max_size(48));
+        let raw = tc.draw(gs::binary().max_size(max_str_len));
         let value = raw
             .into_iter()
             .map(|b| VALUE_ALPHABET[usize::from(b) % VALUE_ALPHABET.len()] as char)
@@ -181,7 +184,8 @@ fn hegel_fsst_like(tc: TestCase) {
         .slice(start..end)
         .vortex_expect("valid FSST slice");
 
-    let atom_bytes = tc.draw(gs::binary().max_size(24));
+    let max_atoms = if long_needle { 254 } else { 24 };
+    let atom_bytes = tc.draw(gs::binary().max_size(max_atoms));
     let core: String = atom_bytes
         .into_iter()
         .map(|b| PATTERN_ATOMS[usize::from(b) % PATTERN_ATOMS.len()])

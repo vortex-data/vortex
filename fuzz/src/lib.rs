@@ -34,7 +34,6 @@ mod array;
 pub mod arrow_roundtrip;
 pub mod compress;
 pub mod error;
-pub mod fsst_like;
 #[cfg(test)]
 mod hegel_smoke;
 mod row;
@@ -79,8 +78,6 @@ pub use file::run_file_corruption;
 pub use file::run_file_session;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use file::run_variant_file_roundtrip;
-pub use fsst_like::FuzzFsstLike;
-pub use fsst_like::run_fsst_like_fuzz;
 #[cfg(any(feature = "native", feature = "cuda"))]
 pub use gpu::FuzzCompressGpu;
 #[cfg(feature = "cuda")]
