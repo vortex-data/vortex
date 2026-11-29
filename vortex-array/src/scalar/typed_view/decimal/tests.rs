@@ -166,8 +166,32 @@ fn test_decimal_cast_exact_and_lossy_and_unsupported() -> VortexResult<()> {
         DType::Utf8(Nullability::NonNullable),
         DType::Binary(Nullability::NonNullable),
     ] {
-        assert!(d.cast(&target).is_err());
+        let err = d.cast(&target).unwrap_err();
+        assert!(err.to_string().contains("Cannot cast"), "{err}");
     }
+    // Out-of-range decimal -> int casts report the target range error.
+    let u8_err = Scalar::decimal(
+        DecimalValue::I32(25_600),
+        DecimalDType::new(10, 2),
+        Nullability::NonNullable,
+    )
+    .cast(&DType::Primitive(PType::U8, Nullability::NonNullable))
+    .unwrap_err();
+    assert!(
+        u8_err.to_string().contains("out of range for u8"),
+        "{u8_err}"
+    );
+    let u32_err = Scalar::decimal(
+        DecimalValue::I32(-5_000),
+        DecimalDType::new(10, 2),
+        Nullability::NonNullable,
+    )
+    .cast(&DType::Primitive(PType::U32, Nullability::NonNullable))
+    .unwrap_err();
+    assert!(
+        u32_err.to_string().contains("out of range for u32"),
+        "{u32_err}"
+    );
     Ok(())
 }
 
@@ -193,10 +217,18 @@ fn cast_decimal_to_f64_spans_the_scale_domain(
     );
     let value: f64 =
         (&scalar.cast(&DType::Primitive(PType::F64, Nullability::NonNullable))?).try_into()?;
-    assert!(
-        (value - expected).abs() <= expected.abs() * 1e-15,
-        "decimal({precision},{scale}) storing {stored} cast to {value}, expected {expected}"
-    );
+    if scale.abs() <= 22 {
+        assert_eq!(
+            value, expected,
+            "decimal({precision},{scale}) storing {stored} cast to {value}, expected {expected}"
+        );
+    } else {
+        // `10^scale` is not exact in `f64` above `10^22`.
+        assert!(
+            (value - expected).abs() <= expected.abs() * 1e-15,
+            "decimal({precision},{scale}) storing {stored} cast to {value}, expected {expected}"
+        );
+    }
     Ok(())
 }
 
@@ -225,19 +257,26 @@ fn cast_decimal_to_narrow_float_and_wide_i256_to_f64() -> VortexResult<()> {
 
 #[test]
 fn test_decimal_conversions_and_partial_ord_mismatch() -> VortexResult<()> {
-    // Unsigned From<T> -> wider signed DecimalValue.
-    assert_eq!(DecimalValue::from(255u8).decimal_type(), DecimalType::I16);
+    // Unsigned From<T> -> wider signed DecimalValue (check both width and exact value).
+    let from_u8 = DecimalValue::from(255u8);
     assert_eq!(
-        DecimalValue::from(65535u16).decimal_type(),
-        DecimalType::I32
+        (from_u8.decimal_type(), from_u8),
+        (DecimalType::I16, DecimalValue::I16(255))
     );
+    let from_u16 = DecimalValue::from(65535u16);
     assert_eq!(
-        DecimalValue::from(u32::MAX).decimal_type(),
-        DecimalType::I64
+        (from_u16.decimal_type(), from_u16),
+        (DecimalType::I32, DecimalValue::I32(65_535))
     );
+    let from_u32 = DecimalValue::from(u32::MAX);
     assert_eq!(
-        DecimalValue::from(u64::MAX).decimal_type(),
-        DecimalType::I128
+        (from_u32.decimal_type(), from_u32),
+        (DecimalType::I64, DecimalValue::I64(i64::from(u32::MAX)))
+    );
+    let from_u64 = DecimalValue::from(u64::MAX);
+    assert_eq!(
+        (from_u64.decimal_type(), from_u64),
+        (DecimalType::I128, DecimalValue::I128(i128::from(u64::MAX)))
     );
 
     // Scalar::from(DecimalValue) / TryFrom roundtrip across widths.
@@ -437,6 +476,7 @@ fn test_decimal_scalar_checked_binary_numeric_edge_cases() -> VortexResult<()> {
     )?
     .ok_or_else(|| vortex_err!("expected carry digit"))?;
     assert_eq!(sum_dtype, DecimalDType::new(4, 0));
+    assert_eq!(sum.decimal_type(), DecimalType::I16);
     assert_eq!(sum, DecimalValue::I16(1_001));
 
     // Saturated precision overflow for Add and Mul.

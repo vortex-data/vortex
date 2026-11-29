@@ -254,21 +254,22 @@ fn test_pvalue_cross_type_eq_ord_hash_zero_and_bytes() {
     assert_eq!(PValue::F32(42.0).partial_cmp(&PValue::F64(42.0)), None);
 
     // Zero values and is_instance_of across all PTypes.
-    for ptype in [
-        PType::U8,
-        PType::U16,
-        PType::U32,
-        PType::U64,
-        PType::I8,
-        PType::I16,
-        PType::I32,
-        PType::I64,
-        PType::F16,
-        PType::F32,
-        PType::F64,
+    for (ptype, expected_zero) in [
+        (PType::U8, PValue::U8(0)),
+        (PType::U16, PValue::U16(0)),
+        (PType::U32, PValue::U32(0)),
+        (PType::U64, PValue::U64(0)),
+        (PType::I8, PValue::I8(0)),
+        (PType::I16, PValue::I16(0)),
+        (PType::I32, PValue::I32(0)),
+        (PType::I64, PValue::I64(0)),
+        (PType::F16, PValue::F16(f16::ZERO)),
+        (PType::F32, PValue::F32(0.0)),
+        (PType::F64, PValue::F64(0.0)),
     ] {
         let z = PValue::zero(&ptype);
         assert_eq!(z.ptype(), ptype);
+        assert_eq!(z, expected_zero);
         assert!(z.is_instance_of(&ptype));
     }
     assert!(!PValue::U8(10).is_instance_of(&PType::U16));
@@ -333,7 +334,9 @@ fn test_coerce_pvalue_and_bounds() -> VortexResult<()> {
     assert!(f16::coerce(PValue::U32(u32::from(u16::MAX) + 1)).is_err());
     assert!(f16::coerce(PValue::U64(u64::from(u16::MAX) + 1)).is_err());
 
-    // f32 bit coercion bounds.
+    // f32 bit coercion bounds (including narrow unsigned widths U8/U16).
+    assert_eq!(f32::coerce(PValue::U8(0x2A))?.to_bits(), 0x2Au32);
+    assert_eq!(f32::coerce(PValue::U16(0x1234))?.to_bits(), 0x1234u32);
     assert_eq!(f32::coerce(PValue::U32(0x3f80_0000))?, 1.0f32);
     assert_eq!(
         f32::coerce(PValue::U64(u64::from(u32::MAX)))?.to_bits(),
@@ -341,7 +344,13 @@ fn test_coerce_pvalue_and_bounds() -> VortexResult<()> {
     );
     assert!(f32::coerce(PValue::U64(u64::from(u32::MAX) + 1)).is_err());
 
-    // f64 accepts all unsigned widths as bit patterns.
+    // f64 accepts all unsigned widths (U8/U16/U32/U64) as bit patterns.
+    assert_eq!(f64::coerce(PValue::U8(0x2A))?.to_bits(), 0x2Au64);
+    assert_eq!(f64::coerce(PValue::U16(0x1234))?.to_bits(), 0x1234u64);
+    assert_eq!(
+        f64::coerce(PValue::U32(0x1234_5678))?.to_bits(),
+        0x1234_5678u64
+    );
     assert_eq!(f64::coerce(PValue::U64(0x3ff0_0000_0000_0000))?, 1.0f64);
     assert_eq!(f64::coerce(PValue::U64(u64::MAX))?.to_bits(), u64::MAX);
     Ok(())

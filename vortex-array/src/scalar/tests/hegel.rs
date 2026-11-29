@@ -235,9 +235,31 @@ fn draw_pvalue(tc: &TestCase, ptype: PType) -> PValue {
     }
 }
 
+fn widen_decimal_value(tc: &TestCase, val: DecimalValue) -> DecimalValue {
+    if !tc.draw(gs::booleans()) {
+        return val;
+    }
+    let (v, min_tier) = match val {
+        DecimalValue::I8(x) => (i128::from(x), 0u8),
+        DecimalValue::I16(x) => (i128::from(x), 1),
+        DecimalValue::I32(x) => (i128::from(x), 2),
+        DecimalValue::I64(x) => (i128::from(x), 3),
+        DecimalValue::I128(x) => (x, 4),
+        DecimalValue::I256(_) => return val,
+    };
+    match tc.draw(gs::integers::<u8>().min_value(min_tier).max_value(5)) {
+        0 => DecimalValue::I8(i8::try_from(v).vortex_expect("fits in i8")),
+        1 => DecimalValue::I16(i16::try_from(v).vortex_expect("fits in i16")),
+        2 => DecimalValue::I32(i32::try_from(v).vortex_expect("fits in i32")),
+        3 => DecimalValue::I64(i64::try_from(v).vortex_expect("fits in i64")),
+        4 => DecimalValue::I128(v),
+        _ => DecimalValue::I256(i256::from_i128(v)),
+    }
+}
+
 fn draw_decimal_value(tc: &TestCase, decimal_dtype: DecimalDType) -> DecimalValue {
     let p = decimal_dtype.precision() as usize;
-    match decimal_dtype.canonical_values_type() {
+    let canonical = match decimal_dtype.canonical_values_type() {
         DecimalType::I8 => DecimalValue::I8(
             tc.draw(
                 gs::integers::<i8>()
@@ -289,12 +311,17 @@ fn draw_decimal_value(tc: &TestCase, decimal_dtype: DecimalDType) -> DecimalValu
             };
             DecimalValue::I256(val)
         }
-    }
+    };
+    widen_decimal_value(tc, canonical)
 }
 
-fn draw_variant_inner(tc: &TestCase) -> Scalar {
-    let inner_dtype = draw_scalar_dtype(tc, 1, false);
-    let inner = draw_scalar(tc, &inner_dtype);
+fn draw_variant_inner(tc: &TestCase, allow_nested_variant: bool) -> Scalar {
+    let inner_dtype = if allow_nested_variant && tc.draw(gs::integers::<u8>().max_value(3)) == 0 {
+        DType::Variant(Nullability::from(tc.draw(gs::booleans())))
+    } else {
+        draw_scalar_dtype(tc, 1, false)
+    };
+    let inner = draw_scalar_with_variant_depth(tc, &inner_dtype, false);
     if inner.is_null() {
         Scalar::null(DType::Null)
     } else {
@@ -303,6 +330,14 @@ fn draw_variant_inner(tc: &TestCase) -> Scalar {
 }
 
 pub(crate) fn draw_scalar(tc: &TestCase, dtype: &DType) -> Scalar {
+    draw_scalar_with_variant_depth(tc, dtype, true)
+}
+
+fn draw_scalar_with_variant_depth(
+    tc: &TestCase,
+    dtype: &DType,
+    allow_nested_variant: bool,
+) -> Scalar {
     if dtype.is_nullable() && tc.draw(gs::integers::<u8>().max_value(3)) == 0 {
         return Scalar::null(dtype.clone());
     }
@@ -315,7 +350,7 @@ pub(crate) fn draw_scalar(tc: &TestCase, dtype: &DType) -> Scalar {
         DType::Utf8(n) => Scalar::utf8(tc.draw(gs::text().max_size(24)), *n),
         DType::Binary(n) => Scalar::binary(tc.draw(gs::binary().max_size(24)), *n),
         DType::Variant(n) => {
-            let s = Scalar::variant(draw_variant_inner(tc));
+            let s = Scalar::variant(draw_variant_inner(tc, allow_nested_variant));
             if *n == Nullability::Nullable {
                 s.into_nullable()
             } else {
@@ -523,37 +558,121 @@ fn hegel_scalar_cast_matches_constant_array_cast(tc: TestCase) {
         ),
     }
 
-    if !scalar.is_null() {
-        let canon_res = ConstantArray::new(scalar.clone(), 1)
-            .into_array()
-            .execute::<Canonical>(&mut ctx)
-            .and_then(|c| c.into_array().cast(target.clone()))
-            .and_then(|arr| arr.execute::<Canonical>(&mut ctx))
-            .and_then(|c| c.into_array().execute_scalar(0, &mut ctx));
-        match (&scalar_res, &canon_res) {
-            (Ok(s), Ok(a)) => {
-                assert_eq!(
-                    s.dtype(),
-                    a.dtype(),
-                    "Canonical dtype mismatch casting {scalar:?} to {target}"
-                );
-                assert_eq!(
-                    s, a,
-                    "Canonical value mismatch casting {scalar:?} to {target}"
-                );
-            }
-            (Err(err), Ok(a)) => panic!(
-                "Scalar::cast failed ({err}) while Canonical::cast succeeded ({a:?}) for {scalar:?} -> {target}"
-            ),
-            _ => {}
+    let canon_res = ConstantArray::new(scalar.clone(), 1)
+        .into_array()
+        .execute::<Canonical>(&mut ctx)
+        .and_then(|c| c.into_array().cast(target.clone()))
+        .and_then(|arr| arr.execute::<Canonical>(&mut ctx))
+        .and_then(|c| c.into_array().execute_scalar(0, &mut ctx));
+    match (&scalar_res, &canon_res) {
+        (Ok(s), Ok(a)) => {
+            assert_eq!(
+                s.dtype(),
+                a.dtype(),
+                "Canonical dtype mismatch casting {scalar:?} to {target}"
+            );
+            assert_eq!(
+                s, a,
+                "Canonical value mismatch casting {scalar:?} to {target}"
+            );
         }
+        (Err(_), Err(_)) => {}
+        (Ok(s), Err(err)) => {
+            // Known cases where Scalar::cast is intentionally more permissive than Canonical::cast:
+            // 1. Typed nulls & empty collections: Scalar::cast skips casting inner values when a
+            //    scalar is null or an empty List/FixedSizeList/Map, whereas Canonical::cast
+            //    requires a CastKernel and casts inner child arrays even when empty/all-null.
+            //    Struct added-non-nullable-field errors are NEVER ignored here.
+            // 2. List <-> FixedSizeList: ListScalar::cast converts between them, while
+            //    Canonical::cast has no CastKernel between ListView and FixedSizeList.
+            // 3. Decimal <-> Primitive: DecimalScalar/PrimitiveScalar support numeric casts that
+            //    Canonical::cast has no CastKernel for.
+            let is_added_nonnull_field_err = err
+                .to_string()
+                .contains("CAST for struct only supports added nullable fields");
+            let is_known_exception = !is_added_nonnull_field_err
+                && (contains_empty_collection_or_null(&scalar)
+                    || contains_known_canonical_cast_gap(scalar.dtype(), &target));
+            assert!(
+                is_known_exception,
+                "Scalar::cast succeeded ({s:?}) while Canonical::cast failed ({err}) for {scalar:?} -> {target}"
+            );
+        }
+        (Err(err), Ok(a)) => panic!(
+            "Scalar::cast failed ({err}) while Canonical::cast succeeded ({a:?}) for {scalar:?} -> {target}"
+        ),
+    }
+}
+
+fn contains_empty_collection_or_null(scalar: &Scalar) -> bool {
+    if scalar.is_null() {
+        return true;
+    }
+    match scalar.dtype() {
+        DType::List(..) | DType::FixedSizeList(..) => {
+            let list = scalar.as_list();
+            list.is_empty()
+                || list
+                    .elements()
+                    .is_some_and(|elems| elems.iter().any(contains_empty_collection_or_null))
+        }
+        DType::Struct(..) => scalar
+            .as_struct()
+            .fields_iter()
+            .is_some_and(|mut fields| fields.any(|f| contains_empty_collection_or_null(&f))),
+        DType::Map(..) => {
+            let map = scalar.as_map();
+            map.is_empty()
+                || map.entries().any(|(k, v)| {
+                    contains_empty_collection_or_null(&k) || contains_empty_collection_or_null(&v)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn contains_known_canonical_cast_gap(source: &DType, target: &DType) -> bool {
+    match (source, target) {
+        (DType::FixedSizeList(..), DType::List(..))
+        | (DType::List(..), DType::FixedSizeList(..))
+        | (DType::Decimal(..), DType::Primitive(..))
+        | (DType::Primitive(..), DType::Decimal(..)) => true,
+        (DType::List(a, _), DType::List(b, _))
+        | (DType::FixedSizeList(a, ..), DType::FixedSizeList(b, ..)) => {
+            contains_known_canonical_cast_gap(a, b)
+        }
+        (DType::Struct(a, _), DType::Struct(b, _)) => {
+            b.names().iter().zip(b.fields()).any(|(name, tb)| {
+                a.find(name).is_some_and(|i| {
+                    contains_known_canonical_cast_gap(
+                        &a.field_by_index(i).vortex_expect("valid field"),
+                        &tb,
+                    )
+                })
+            })
+        }
+        (DType::Map(a, _), DType::Map(b, _)) => {
+            contains_known_canonical_cast_gap(&a.key_dtype(), &b.key_dtype())
+                || contains_known_canonical_cast_gap(&a.value_dtype(), &b.value_dtype())
+        }
+        _ => false,
+    }
+}
+
+fn draw_multi_width_i128(tc: &TestCase) -> i128 {
+    match tc.draw(gs::integers::<u8>().max_value(4)) {
+        0 => i128::from(tc.draw(gs::integers::<i8>())),
+        1 => i128::from(tc.draw(gs::integers::<i16>())),
+        2 => i128::from(tc.draw(gs::integers::<i32>())),
+        3 => i128::from(tc.draw(gs::integers::<i64>())),
+        _ => tc.draw(gs::integers::<i128>()),
     }
 }
 
 #[hegel::test(test_cases = 200)]
 fn hegel_decimal_value_eq_ord_hash_across_widths(tc: TestCase) {
-    let v1 = tc.draw(gs::integers::<i128>());
-    let v2 = tc.draw(gs::integers::<i128>());
+    let v1 = draw_multi_width_i128(&tc);
+    let v2 = draw_multi_width_i128(&tc);
 
     let reps = |v: i128| -> Vec<DecimalValue> {
         let mut out = vec![
@@ -610,6 +729,46 @@ fn contains_variant(dtype: &DType) -> bool {
     }
 }
 
+fn make_nested_nullable(dtype: &DType) -> DType {
+    match dtype {
+        DType::List(elem, nullability) => DType::List(
+            Arc::new(make_nested_nullable(elem).as_nullable()),
+            *nullability,
+        ),
+        DType::FixedSizeList(elem, size, nullability) => DType::FixedSizeList(
+            Arc::new(make_nested_nullable(elem).as_nullable()),
+            *size,
+            *nullability,
+        ),
+        DType::Struct(fields, n) => DType::struct_(
+            fields
+                .names()
+                .iter()
+                .zip(fields.fields())
+                .map(|(name, f)| (name.clone(), make_nested_nullable(&f).as_nullable())),
+            *n,
+        ),
+        DType::Map(m, n) => DType::map(
+            m.key_dtype(),
+            make_nested_nullable(&m.value_dtype()).as_nullable(),
+            m.keys_sorted(),
+            *n,
+        )
+        .vortex_expect("valid map dtype"),
+        DType::Union(u, n) => DType::Union(
+            UnionVariants::new(
+                u.names().clone(),
+                u.variants()
+                    .map(|v| make_nested_nullable(&v).as_nullable())
+                    .collect(),
+            )
+            .vortex_expect("valid union variants"),
+            *n,
+        ),
+        _ => dtype.clone(),
+    }
+}
+
 #[hegel::test(test_cases = 200)]
 fn hegel_eq_ord_hash_and_nullability_laws(tc: TestCase) {
     let depth = tc.draw(gs::integers::<u8>().max_value(2));
@@ -638,12 +797,24 @@ fn hegel_eq_ord_hash_and_nullability_laws(tc: TestCase) {
         assert_eq!(ord == Ordering::Equal, a == b);
     }
 
-    // Nullability invariance and null-orders-first law
+    // Nullability invariance (top-level and nested) and null-orders-first law
     let a_nullable = a.clone().into_nullable();
+    assert_eq!(a_nullable.dtype(), &dtype.as_nullable());
     assert_eq!(a, a_nullable);
     assert_eq!(hash_of(&a), hash_of(&a_nullable));
     if !contains_variant(&dtype) {
         assert_eq!(a.partial_cmp(&a_nullable), Some(Ordering::Equal));
+    }
+
+    let nested_nullable_dtype = make_nested_nullable(&dtype);
+    if nested_nullable_dtype != dtype
+        && let Ok(a_nested) = Scalar::try_new(nested_nullable_dtype, a.value().cloned())
+    {
+        assert_eq!(a, a_nested);
+        assert_eq!(hash_of(&a), hash_of(&a_nested));
+        if !contains_variant(&dtype) {
+            assert_eq!(a.partial_cmp(&a_nested), Some(Ordering::Equal));
+        }
     }
 
     if !a.is_null() {

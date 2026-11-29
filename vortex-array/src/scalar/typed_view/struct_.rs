@@ -218,6 +218,7 @@ impl<'a> StructScalar<'a> {
         let own_st = self.struct_fields();
 
         let Some(fs) = self.fields else {
+            check_struct_cast_added_fields(own_st, st)?;
             return Scalar::try_new(dtype.clone(), None);
         };
 
@@ -301,6 +302,25 @@ impl<'a> StructScalar<'a> {
     }
 }
 
+/// Checks that any target struct field absent from `source` is nullable, matching
+/// [`struct_cast_fields`](crate::arrays::struct_::compute::cast::struct_cast_fields).
+pub(crate) fn check_struct_cast_added_fields(
+    source: &StructFields,
+    target: &StructFields,
+) -> VortexResult<()> {
+    if source.names() != target.names() {
+        for (target_name, target_dtype) in target.names().iter().zip(target.fields()) {
+            if source.find(target_name).is_none() {
+                vortex_ensure!(
+                    target_dtype.is_nullable(),
+                    "CAST for struct only supports added nullable fields"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Scalar {
     /// Creates a new struct scalar with the given fields, checking dtypes at runtime.
     pub fn struct_(dtype: DType, children: impl IntoIterator<Item = Scalar>) -> Self {
@@ -354,6 +374,8 @@ impl Scalar {
 
 #[cfg(test)]
 mod tests {
+    use std::hash::DefaultHasher;
+
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -566,6 +588,34 @@ mod tests {
         );
         assert!(evolved.as_struct().field("c").unwrap().is_null());
 
+        // Renaming fields with the same field count matches by name (not positionally).
+        let renamed_nullable = DType::struct_(
+            [
+                ("x", DType::Primitive(PType::I32, Nullability::Nullable)),
+                ("y", DType::Primitive(PType::I64, Nullability::Nullable)),
+            ],
+            Nullability::NonNullable,
+        );
+        let renamed = src.cast(&renamed_nullable)?;
+        assert!(renamed.as_struct().field("x").unwrap().is_null());
+        assert!(renamed.as_struct().field("y").unwrap().is_null());
+        let struct_renamed = ConstantArray::new(src.clone(), 1)
+            .into_array()
+            .execute::<crate::Canonical>(&mut ctx)?
+            .into_array()
+            .cast(renamed_nullable)?
+            .execute_scalar(0, &mut ctx)?;
+        assert_eq!(struct_renamed, renamed);
+
+        let renamed_nonnull = DType::struct_(
+            [
+                ("x", DType::Primitive(PType::I32, Nullability::NonNullable)),
+                ("y", DType::Primitive(PType::I64, Nullability::NonNullable)),
+            ],
+            Nullability::NonNullable,
+        );
+        assert!(src.cast(&renamed_nonnull).is_err());
+
         // Adding a non-nullable field is rejected.
         let added_nonnull = DType::struct_(
             [
@@ -576,12 +626,107 @@ mod tests {
         );
         assert!(src.cast(&added_nonnull).is_err());
 
-        // Direct StructScalar::cast on null to non-nullable struct returns Err instead of panicking.
+        // Null nullable struct cast to nullable struct adding a non-nullable field is rejected
+        // by both Scalar::cast and StructScalar::cast (matching StructArray::cast).
         let null_struct = Scalar::null(DType::struct_(
-            [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
+            [("a", DType::Primitive(PType::I32, Nullability::Nullable))],
             Nullability::Nullable,
         ));
+        let nullable_added_nonnull = DType::struct_(
+            [
+                ("a", DType::Primitive(PType::I32, Nullability::Nullable)),
+                ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
+            ],
+            Nullability::Nullable,
+        );
+        let err = null_struct.cast(&nullable_added_nonnull).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("CAST for struct only supports added nullable fields"),
+            "{err}"
+        );
+        let err = null_struct
+            .as_struct()
+            .cast(&nullable_added_nonnull)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("CAST for struct only supports added nullable fields"),
+            "{err}"
+        );
+        // Adding a nullable field to a null struct succeeds with a typed null.
+        let nullable_added_nullable = DType::struct_(
+            [
+                ("a", DType::Primitive(PType::I32, Nullability::Nullable)),
+                ("b", DType::Primitive(PType::I32, Nullability::Nullable)),
+            ],
+            Nullability::Nullable,
+        );
+        let null_evolved = null_struct.as_struct().cast(&nullable_added_nullable)?;
+        assert!(null_evolved.is_null());
+        assert_eq!(null_evolved.dtype(), &nullable_added_nullable);
+
+        // Direct StructScalar::cast on null to non-nullable struct returns Err instead of panicking.
         assert!(null_struct.as_struct().cast(&added_nonnull).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn test_struct_hash_ignores_nested_nullability() {
+        let nullable_dtype = DType::Struct(
+            StructFields::new(
+                ["value"].into(),
+                vec![DType::Primitive(PType::I32, Nullability::Nullable)],
+            ),
+            Nullability::NonNullable,
+        );
+        let non_nullable_dtype = DType::Struct(
+            StructFields::new(
+                ["value"].into(),
+                vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
+            ),
+            Nullability::NonNullable,
+        );
+        let nullable = Scalar::struct_(
+            nullable_dtype,
+            [Scalar::primitive(42_i32, Nullability::Nullable)],
+        );
+        let non_nullable = Scalar::struct_(
+            non_nullable_dtype,
+            [Scalar::primitive(42_i32, Nullability::NonNullable)],
+        );
+        let nullable = nullable.as_struct();
+        let non_nullable = non_nullable.as_struct();
+
+        assert_eq!(nullable, non_nullable);
+
+        let mut nullable_hasher = DefaultHasher::new();
+        nullable.hash(&mut nullable_hasher);
+        let mut non_nullable_hasher = DefaultHasher::new();
+        non_nullable.hash(&mut non_nullable_hasher);
+        assert_eq!(nullable_hasher.finish(), non_nullable_hasher.finish());
+    }
+
+    #[test]
+    fn test_struct_ordering_direction() {
+        let dtype = DType::struct_(
+            [
+                ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
+                ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
+            ],
+            Nullability::NonNullable,
+        );
+        let smaller = Scalar::struct_(dtype.clone(), [Scalar::from(1i32), Scalar::from(10i32)]);
+        let larger = Scalar::struct_(dtype, [Scalar::from(1i32), Scalar::from(20i32)]);
+
+        assert_ne!(smaller.as_struct(), larger.as_struct());
+        assert_eq!(
+            smaller.as_struct().partial_cmp(&larger.as_struct()),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            larger.as_struct().partial_cmp(&smaller.as_struct()),
+            Some(Ordering::Greater)
+        );
     }
 }

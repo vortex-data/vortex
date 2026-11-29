@@ -233,6 +233,9 @@ impl<'a> ListScalar<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
+    use std::hash::DefaultHasher;
+    use std::hash::Hasher;
     use std::sync::Arc;
 
     use super::*;
@@ -295,6 +298,75 @@ mod tests {
             Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
             vec![Scalar::primitive(1i64, Nullability::NonNullable)],
             Nullability::NonNullable,
+        );
+    }
+
+    #[test]
+    fn test_list_hash_ignores_nested_nullability() {
+        let nullable = Scalar::list(
+            DType::Primitive(PType::I32, Nullability::Nullable),
+            vec![Scalar::primitive(42_i32, Nullability::Nullable)],
+            Nullability::NonNullable,
+        );
+        let non_nullable = Scalar::list(
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            vec![Scalar::primitive(42_i32, Nullability::NonNullable)],
+            Nullability::NonNullable,
+        );
+        let nullable = nullable.as_list();
+        let non_nullable = non_nullable.as_list();
+
+        assert_eq!(nullable, non_nullable);
+
+        let mut nullable_hasher = DefaultHasher::new();
+        nullable.hash(&mut nullable_hasher);
+        let mut non_nullable_hasher = DefaultHasher::new();
+        non_nullable.hash(&mut non_nullable_hasher);
+        assert_eq!(nullable_hasher.finish(), non_nullable_hasher.finish());
+    }
+
+    #[test]
+    fn test_list_and_fsl_ordering_direction() {
+        let elem = Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable));
+
+        let smaller_list = Scalar::list(
+            Arc::clone(&elem),
+            vec![Scalar::from(1i32), Scalar::from(2i32)],
+            Nullability::NonNullable,
+        );
+        let larger_list = Scalar::list(
+            Arc::clone(&elem),
+            vec![Scalar::from(1i32), Scalar::from(3i32)],
+            Nullability::NonNullable,
+        );
+        assert_ne!(smaller_list.as_list(), larger_list.as_list());
+        assert_eq!(
+            smaller_list.as_list().partial_cmp(&larger_list.as_list()),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            larger_list.as_list().partial_cmp(&smaller_list.as_list()),
+            Some(Ordering::Greater)
+        );
+
+        let smaller_fsl = Scalar::fixed_size_list(
+            Arc::clone(&elem),
+            vec![Scalar::from(1i32), Scalar::from(2i32)],
+            Nullability::NonNullable,
+        );
+        let larger_fsl = Scalar::fixed_size_list(
+            elem,
+            vec![Scalar::from(1i32), Scalar::from(3i32)],
+            Nullability::NonNullable,
+        );
+        assert_ne!(smaller_fsl.as_list(), larger_fsl.as_list());
+        assert_eq!(
+            smaller_fsl.as_list().partial_cmp(&larger_fsl.as_list()),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            larger_fsl.as_list().partial_cmp(&smaller_fsl.as_list()),
+            Some(Ordering::Greater)
         );
     }
 }

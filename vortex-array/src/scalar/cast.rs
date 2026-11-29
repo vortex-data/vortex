@@ -11,6 +11,7 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 
+use super::check_struct_cast_added_fields;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
@@ -60,6 +61,12 @@ impl Scalar {
 
         // Cast nulls after checking the extension dtype restrictions.
         if self.value().is_none() || matches!(self.dtype(), DType::Null) {
+            if let (Some(source), Some(target)) = (
+                self.dtype().as_struct_fields_opt(),
+                target_dtype.as_struct_fields_opt(),
+            ) {
+                check_struct_cast_added_fields(source, target)?;
+            }
             vortex_ensure!(
                 target_dtype.is_nullable(),
                 "Cannot cast null to {target_dtype}: target type is non-nullable"

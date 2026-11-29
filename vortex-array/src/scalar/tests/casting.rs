@@ -259,11 +259,15 @@ mod tests {
             Nullability::NonNullable,
         )?
         .cast(&dst_dtype)?;
-        assert_eq!(unchanged.as_union().child(), Some(Scalar::from(42_i32)));
+        let unchanged_child = unchanged.as_union().child().vortex_expect("present");
+        assert_eq!(unchanged_child, Scalar::from(42_i32));
         assert_eq!(
-            changed.as_union().child(),
-            Some(Scalar::utf8("hello", Nullability::Nullable))
+            unchanged_child.dtype(),
+            &DType::Primitive(PType::I32, Nullability::NonNullable)
         );
+        let changed_child = changed.as_union().child().vortex_expect("present");
+        assert_eq!(changed_child, Scalar::utf8("hello", Nullability::Nullable));
+        assert_eq!(changed_child.dtype(), &DType::Utf8(Nullability::Nullable));
 
         // Outer nullability widening preserves selected child nullability and inner null.
         let nullable_outer = DType::Union(src.clone(), Nullability::Nullable);
@@ -322,14 +326,21 @@ mod tests {
             Nullability::Nullable,
         );
         let cast_list = list.cast(&target_list)?;
+        assert_eq!(cast_list.dtype(), &target_list);
+        let cast_elem_child = cast_list
+            .as_list()
+            .element(0)
+            .vortex_expect("elem")
+            .as_union()
+            .child()
+            .vortex_expect("present");
         assert_eq!(
-            cast_list
-                .as_list()
-                .element(0)
-                .vortex_expect("elem")
-                .as_union()
-                .child(),
-            Some(Scalar::primitive(42_i32, Nullability::Nullable))
+            cast_elem_child,
+            Scalar::primitive(42_i32, Nullability::Nullable)
+        );
+        assert_eq!(
+            cast_elem_child.dtype(),
+            &DType::Primitive(PType::I32, Nullability::Nullable)
         );
         Ok(())
     }

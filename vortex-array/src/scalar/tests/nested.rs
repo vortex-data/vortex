@@ -8,13 +8,21 @@
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
+    use std::hash::DefaultHasher;
+    use std::hash::Hash;
+    use std::hash::Hasher;
     use std::sync::Arc;
 
+    use rstest::rstest;
     use vortex_error::VortexResult;
 
     use crate::dtype::DType;
+    use crate::dtype::DecimalDType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::dtype::half::f16;
+    use crate::scalar::DecimalValue;
     use crate::scalar::PValue;
     use crate::scalar::Scalar;
     use crate::scalar::ScalarValue;
@@ -146,5 +154,115 @@ mod tests {
             Nullability::NonNullable,
         );
         assert_eq!(string_list.approx_nbytes(), 5);
+    }
+
+    #[test]
+    fn test_scalar_hash_ignores_nested_nullability() {
+        let hash_of = |s: &Scalar| {
+            let mut h = DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+
+        let list_nullable = Scalar::list(
+            DType::Primitive(PType::I32, Nullability::Nullable),
+            vec![Scalar::primitive(42i32, Nullability::Nullable)],
+            Nullability::NonNullable,
+        );
+        let list_nonnull = Scalar::list(
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            vec![Scalar::primitive(42i32, Nullability::NonNullable)],
+            Nullability::NonNullable,
+        );
+        assert_eq!(list_nullable, list_nonnull);
+        assert_eq!(hash_of(&list_nullable), hash_of(&list_nonnull));
+
+        let struct_nullable = Scalar::struct_(
+            DType::struct_(
+                [("v", DType::Primitive(PType::I32, Nullability::Nullable))],
+                Nullability::NonNullable,
+            ),
+            vec![Scalar::primitive(42i32, Nullability::Nullable)],
+        );
+        let struct_nonnull = Scalar::struct_(
+            DType::struct_(
+                [("v", DType::Primitive(PType::I32, Nullability::NonNullable))],
+                Nullability::NonNullable,
+            ),
+            vec![Scalar::primitive(42i32, Nullability::NonNullable)],
+        );
+        assert_eq!(struct_nullable, struct_nonnull);
+        assert_eq!(hash_of(&struct_nullable), hash_of(&struct_nonnull));
+    }
+
+    #[rstest]
+    #[case::decimal(
+        Scalar::decimal(
+            DecimalValue::I32(100),
+            DecimalDType::new(5, 2),
+            Nullability::NonNullable,
+        ),
+        Scalar::decimal(
+            DecimalValue::I32(200),
+            DecimalDType::new(5, 2),
+            Nullability::NonNullable,
+        )
+    )]
+    #[case::f16(
+        Scalar::primitive(f16::from_f32(-1.5), Nullability::NonNullable),
+        Scalar::primitive(f16::from_f32(2.5), Nullability::NonNullable),
+    )]
+    #[case::f32(
+        Scalar::primitive(-1.5f32, Nullability::NonNullable),
+        Scalar::primitive(2.5f32, Nullability::NonNullable),
+    )]
+    #[case::f64(
+        Scalar::primitive(1.5f64, Nullability::NonNullable),
+        Scalar::primitive(f64::NAN, Nullability::NonNullable)
+    )]
+    #[case::list(
+        Scalar::list(
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            vec![Scalar::from(1i32), Scalar::from(2i32)],
+            Nullability::NonNullable,
+        ),
+        Scalar::list(
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            vec![Scalar::from(1i32), Scalar::from(3i32)],
+            Nullability::NonNullable,
+        ),
+    )]
+    #[case::fixed_size_list(
+        Scalar::fixed_size_list(
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            vec![Scalar::from(1i32), Scalar::from(2i32)],
+            Nullability::NonNullable,
+        ),
+        Scalar::fixed_size_list(
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            vec![Scalar::from(1i32), Scalar::from(3i32)],
+            Nullability::NonNullable,
+        ),
+    )]
+    #[case::struct_(
+        Scalar::struct_(
+            DType::struct_(
+                [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
+                Nullability::NonNullable,
+            ),
+            vec![Scalar::from(1i32)],
+        ),
+        Scalar::struct_(
+            DType::struct_(
+                [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
+                Nullability::NonNullable,
+            ),
+            vec![Scalar::from(2i32)],
+        ),
+    )]
+    fn test_scalar_ordering_direction(#[case] smaller: Scalar, #[case] larger: Scalar) {
+        assert_ne!(smaller, larger);
+        assert_eq!(smaller.partial_cmp(&larger), Some(Ordering::Less));
+        assert_eq!(larger.partial_cmp(&smaller), Some(Ordering::Greater));
     }
 }

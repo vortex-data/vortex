@@ -202,7 +202,7 @@ fn hegel_nullable_garbage_under_nulls_ignored(tc: TestCase) {
         (a, b)
     };
 
-    let [a, b]: [ArrayRef; 2] = match tc.draw(gs::integers::<u8>().max_value(4)) {
+    let [a, b]: [ArrayRef; 2] = match tc.draw(gs::integers::<u8>().max_value(5)) {
         0 => {
             let (va, vb) = draw_i32_pair(1);
             [va, vb].map(|v| PrimitiveArray::new(Buffer::from(v), validity.clone()).into_array())
@@ -237,7 +237,7 @@ fn hegel_nullable_garbage_under_nulls_ignored(tc: TestCase) {
                 .into_array()
             })
         }
-        _ => {
+        4 => {
             let (va, vb) = draw_i32_pair(2);
             [va, vb].map(|v| {
                 FixedSizeListArray::try_new(
@@ -249,6 +249,42 @@ fn hegel_nullable_garbage_under_nulls_ignored(tc: TestCase) {
                 .vortex_expect("fsl")
                 .into_array()
             })
+        }
+        _ => {
+            let (va, vb) = draw_i32_pair(2);
+            let offsets_a: Vec<u32> = (0..len)
+                .map(|i| u32::try_from(i * 2).vortex_expect("small len"))
+                .collect();
+            let sizes_a: Vec<u32> = vec![2; len];
+            // Null rows can also carry different offsets/sizes pointing to garbage elements.
+            let mut offsets_b = offsets_a.clone();
+            let mut sizes_b = sizes_a.clone();
+            for (i, &v) in valid.iter().enumerate() {
+                if !v {
+                    offsets_b[i] = 0;
+                    sizes_b[i] = tc.draw(gs::integers::<u32>().max_value(2));
+                }
+            }
+            [
+                ListViewArray::try_new(
+                    PrimitiveArray::from_iter(va).into_array(),
+                    PrimitiveArray::from_iter(offsets_a).into_array(),
+                    PrimitiveArray::from_iter(sizes_a).into_array(),
+                    validity.clone(),
+                    &mut ctx,
+                )
+                .vortex_expect("listview a")
+                .into_array(),
+                ListViewArray::try_new(
+                    PrimitiveArray::from_iter(vb).into_array(),
+                    PrimitiveArray::from_iter(offsets_b).into_array(),
+                    PrimitiveArray::from_iter(sizes_b).into_array(),
+                    validity,
+                    &mut ctx,
+                )
+                .vortex_expect("listview b")
+                .into_array(),
+            ]
         }
     };
 
@@ -541,4 +577,51 @@ fn variant_reordered_fields_repeated_names_map_and_ext_storage() -> VortexResult
         Scalar::extension_ref(ext_dt.clone(), rhs_eq),
         Scalar::extension_ref(ext_dt, rhs_ne),
     )
+}
+
+#[test]
+fn list_different_lengths_same_flattened_elements() -> VortexResult<()> {
+    // Equal flattened elements [1, 2, 3] partitioned differently across rows on the non-zero-copy
+    // ListView path (out-of-order / overlapping offsets): [[1, 2], [3]] vs [[1], [2, 3]].
+    let mut ctx = SESSION.create_execution_ctx();
+    let elems = buffer![1i32, 2, 3].into_array();
+    let lhs = ListViewArray::try_new(
+        elems.clone(),
+        buffer![0u32, 2].into_array(),
+        buffer![2u32, 1].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let rhs = ListViewArray::try_new(
+        elems.clone(),
+        buffer![0u32, 1].into_array(),
+        buffer![1u32, 2].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    assert!(!all_non_distinct(&lhs, &rhs, &mut ctx)?);
+    assert_matches_baseline(&lhs, &rhs)?;
+
+    // Non-zero-copy out-of-order offsets sharing the same backing elements: [[3], [1, 2]] vs [[2, 3], [1]].
+    let ooo_lhs = ListViewArray::try_new(
+        elems.clone(),
+        buffer![2u32, 0].into_array(),
+        buffer![1u32, 2].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let ooo_rhs = ListViewArray::try_new(
+        elems,
+        buffer![1u32, 0].into_array(),
+        buffer![2u32, 1].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    assert!(!all_non_distinct(&ooo_lhs, &ooo_rhs, &mut ctx)?);
+    assert_matches_baseline(&ooo_lhs, &ooo_rhs)?;
+    Ok(())
 }
