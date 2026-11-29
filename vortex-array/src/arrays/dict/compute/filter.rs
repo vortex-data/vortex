@@ -8,23 +8,43 @@ use super::select::select_codes;
 use super::slice::inherit_selection_stats;
 use super::slice::slice_constant_code;
 use crate::ArrayRef;
+use crate::ExecutionCtx;
 use crate::array::ArrayView;
 use crate::arrays::Constant;
 use crate::arrays::Dict;
 use crate::arrays::dict::DictArraySlotsExt;
+use crate::arrays::filter::FilterKernel;
 use crate::arrays::filter::FilterReduce;
 
 impl FilterReduce for Dict {
     fn filter(array: ArrayView<'_, Dict>, mask: &Mask) -> VortexResult<Option<ArrayRef>> {
-        if let Some(code) = array.codes().as_opt::<Constant>() {
-            return slice_constant_code(array, code.scalar(), mask.true_count());
-        }
-
-        let codes = array.codes().filter(mask.clone())?;
-        inherit_selection_stats(array.codes(), &codes);
-
-        Ok(Some(select_codes(array, codes)?))
+        filter_dict(array, mask, None)
     }
+}
+
+impl FilterKernel for Dict {
+    fn filter(
+        array: ArrayView<'_, Dict>,
+        mask: &Mask,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        filter_dict(array, mask, Some(ctx))
+    }
+}
+
+fn filter_dict(
+    array: ArrayView<'_, Dict>,
+    mask: &Mask,
+    ctx: Option<&mut ExecutionCtx>,
+) -> VortexResult<Option<ArrayRef>> {
+    if let Some(code) = array.codes().as_opt::<Constant>() {
+        return slice_constant_code(array, code.scalar(), mask.true_count());
+    }
+
+    let codes = array.codes().filter(mask.clone())?;
+    inherit_selection_stats(array.codes(), &codes);
+
+    select_codes(array, codes, ctx)
 }
 
 #[cfg(test)]

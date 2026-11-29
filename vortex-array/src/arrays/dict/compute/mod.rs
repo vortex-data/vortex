@@ -28,11 +28,11 @@ impl TakeExecute for Dict {
     fn take(
         array: ArrayView<'_, Dict>,
         indices: &ArrayRef,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let codes = array.codes().take(indices.clone())?;
 
-        Ok(Some(select_codes(array, codes)?))
+        select_codes(array, codes, Some(ctx))
     }
 }
 
