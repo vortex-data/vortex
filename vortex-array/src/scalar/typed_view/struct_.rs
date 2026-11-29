@@ -790,6 +790,12 @@ mod tests {
             Nullability::NonNullable,
         );
         assert!(dup_src.cast(&dup_extra_nonnull).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_struct_cast_added_fields_nested_and_containers() -> VortexResult<()> {
+        let mut ctx = VortexSession::empty().create_execution_ctx();
 
         // Null outer struct recursively validates added non-nullable fields in nested child structs.
         let nested_src_dtype = DType::struct_(
