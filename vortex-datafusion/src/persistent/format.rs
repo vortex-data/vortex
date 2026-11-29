@@ -69,6 +69,8 @@ use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 
 use super::cache::CachedVortexMetadata;
+use super::cache::ObjectGeneration;
+use super::cache::is_cached_metadata_valid;
 use super::sink::VortexSink;
 use super::source::VortexSource;
 use crate::PrecisionExt as _;
@@ -522,7 +524,7 @@ impl FileFormat for VortexFormat {
                 SpawnedTask::spawn(async move {
                     // Check if we have entry metadata for this file
                     if let Some(entry) = cache.get(&object.location)
-                        && entry.is_valid_for(&object)
+                        && is_cached_metadata_valid(&entry, &object)
                         && let Some(cached_vortex) = entry
                             .file_metadata
                             .as_any()
@@ -549,10 +551,12 @@ impl FileFormat for VortexFormat {
                         .open_read(reader)
                         .await?;
 
-                    // Cache the metadata
-                    let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
-                    let entry = CachedFileMetadataEntry::new(object.clone(), cached_metadata);
-                    cache.put(&object.location, entry);
+                    // Cache the metadata when the object has a reliable generation
+                    if ObjectGeneration::has_reliable_metadata(&object) {
+                        let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
+                        let entry = CachedFileMetadataEntry::new(object.clone(), cached_metadata);
+                        cache.put(&object.location, entry);
+                    }
 
                     let inferred_schema = session.arrow().to_arrow_schema(vxf.dtype())?;
                     VortexResult::Ok((object.location, inferred_schema))
@@ -595,7 +599,7 @@ impl FileFormat for VortexFormat {
             // Try to get entry metadata first
             let cached_metadata = file_metadata_cache
                 .get(&object.location)
-                .filter(|entry| entry.is_valid_for(&object))
+                .filter(|entry| is_cached_metadata_valid(entry, &object))
                 .and_then(|entry| {
                     entry
                         .file_metadata
@@ -634,10 +638,12 @@ impl FileFormat for VortexFormat {
                             ))
                         })?;
 
-                    // Cache the metadata
-                    let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
-                    let entry = CachedFileMetadataEntry::new(object.clone(), file_metadata);
-                    file_metadata_cache.put(&object.location, entry);
+                    // Cache the metadata when the object has a reliable generation
+                    if ObjectGeneration::has_reliable_metadata(&object) {
+                        let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
+                        let entry = CachedFileMetadataEntry::new(object.clone(), file_metadata);
+                        file_metadata_cache.put(&object.location, entry);
+                    }
 
                     (
                         vxf.dtype().clone(),

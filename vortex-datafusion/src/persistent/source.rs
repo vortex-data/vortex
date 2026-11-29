@@ -32,7 +32,6 @@ use datafusion_physical_plan::filter_pushdown::PushedDown;
 use datafusion_physical_plan::filter_pushdown::PushedDownPredicate;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use object_store::ObjectStore;
-use object_store::path::Path;
 use vortex::expr::Expression;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::layout::LayoutReader;
@@ -46,6 +45,7 @@ use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
+use super::cache::FileCache;
 use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
 use crate::VortexTableOptions;
@@ -207,19 +207,19 @@ pub struct VortexSource {
     pub(crate) vortex_predicate: Option<PhysicalExprRef>,
     /// DataFusion-native metrics exposed through `DataSourceExec`.
     df_metrics: ExecutionPlanMetricsSet,
-    /// Shared layout readers, the source only lives as long as one scan.
-    ///
-    /// Sharing the readers allows us to only read every layout once from the file, even across partitions.
-    layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
-    /// Shared V2 segment sources, keyed by path and alive only while a scan reads the file.
-    segment_sources: Arc<DashMap<Path, Weak<dyn SegmentSource>>>,
-    scan_caches: Arc<DashMap<Path, WeakScanCache>>,
+    /// Shared layout readers keyed by path with their object generation so replacements overwrite
+    /// stale entries while concurrent partitions of the same file generation share one reader.
+    layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
+    /// Shared V2 segment sources keyed by path with their object generation, alive only while a
+    /// scan reads the file.
+    segment_sources: Arc<FileCache<Weak<dyn SegmentSource>>>,
+    scan_caches: Arc<FileCache<WeakScanCache>>,
     /// The chunks in flight that the V2 scans of all partitions share: about four per core.
     chunk_budget: ChunkBudget,
-    /// Shared full-file natural splits keyed by path.
-    natural_splits: Arc<DashMap<Path, Arc<NaturalSplits>>>,
-    /// Shared physical Arrow schemas of each file, keyed by path.
-    file_schemas: Arc<DashMap<Path, SchemaRef>>,
+    /// Shared full-file natural splits keyed by path with their object generation.
+    natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
+    /// Shared physical Arrow schemas of each file, keyed by path with their object generation.
+    file_schemas: Arc<FileCache<SchemaRef>>,
     /// The Vortex expression of each dynamic filter of the predicate, keyed by the filter.
     dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
     expression_converter: Arc<dyn ExpressionConverter>,
