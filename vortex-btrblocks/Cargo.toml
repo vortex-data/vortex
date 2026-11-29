@@ -44,6 +44,7 @@ vortex-zstd = { workspace = true, optional = true }
 divan = { workspace = true }
 enum-iterator = { workspace = true }
 hegeltest = { workspace = true }
+insta = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness-hegel"] }

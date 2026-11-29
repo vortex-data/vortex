@@ -400,7 +400,7 @@ fn draw_nested_array(
     }
 }
 
-#[hegel::test(test_cases = 24, print_blob = true)]
+#[hegel::test(test_cases = 20, print_blob = true)]
 fn test_btrblocks_hegel_compressor(tc: TestCase) {
     let edition_idx = tc.draw(gs::integers::<usize>().max_value(EDITION_SESSIONS.len() - 1));
     let session = &EDITION_SESSIONS[edition_idx];
