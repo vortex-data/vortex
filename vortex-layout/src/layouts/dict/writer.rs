@@ -592,8 +592,17 @@ impl Stream for DictionaryTransformer {
                 },
                 Poll::Ready(Some(Ok(DictionaryChunk::Values(values)))) => {
                     match mem::replace(&mut self.state, TransformerState::Idle) {
-                        TransformerState::Active { values_tx, .. } => {
-                            drop(values_tx.send(Ok(values)));
+                        TransformerState::Active {
+                            codes_tx,
+                            values_tx,
+                            ..
+                        } => {
+                            let result = if codes_tx.is_closed() {
+                                Err(vortex_err!("codes receiver dropped"))
+                            } else {
+                                Ok(values)
+                            };
+                            drop(values_tx.send(result));
                         }
                         TransformerState::Discarding => {}
                         TransformerState::Idle => {
@@ -1379,21 +1388,23 @@ mod tests {
     }
 
     #[rstest]
-    #[case::drop_before_next_codes(false)]
-    #[case::drop_while_pending_send(true)]
+    #[case::drop_before_next_codes(3, false)]
+    #[case::drop_while_pending_send(3, true)]
+    #[case::single_chunk_group(1, false)]
     #[tokio::test]
     async fn test_dict_transformer_dropped_codes_receiver_skips_rest_of_group(
+        #[case] group1_codes_chunks: u8,
         #[case] drop_while_pending: bool,
     ) -> VortexResult<()> {
         let mut seq = SequenceId::root();
-        let chunks = vec![
-            codes_chunk(seq.advance(), &[0]),
-            codes_chunk(seq.advance(), &[1]),
-            codes_chunk(seq.advance(), &[2]),
+        let mut chunks: Vec<_> = (0..group1_codes_chunks)
+            .map(|c| codes_chunk(seq.advance(), &[c]))
+            .collect();
+        chunks.extend([
             values_chunk(seq.advance(), &[10, 20, 30]),
             codes_chunk(seq.advance(), &[0, 1]),
             values_chunk(seq.advance(), &[40, 50]),
-        ];
+        ]);
 
         let mut transformer = DictionaryTransformer::new(futures::stream::iter(chunks).boxed());
         let (codes1, values1) = transformer.next().await.expect("expected first group")?;
