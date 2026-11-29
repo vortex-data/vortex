@@ -23,6 +23,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::List;
 use vortex_array::arrays::ListArray;
@@ -40,6 +41,7 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveSlots;
@@ -1515,6 +1517,138 @@ fn extension_with_lazy_storage_is_not_passed_through() -> VortexResult<()> {
         compressed.display_tree()
     );
     assert_arrays_eq!(&compressed, &array, &mut exec_ctx);
+    Ok(())
+}
+
+/// Triggers sampled competition against `FixedSizeListDenseScheme` at every level.
+#[derive(Debug)]
+struct SampleFslScheme;
+
+impl Scheme for SampleFslScheme {
+    fn scheme_name(&self) -> &'static str {
+        "test.sample_fsl"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches!(canonical, Canonical::FixedSizeList(_))
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        CompressionEstimate::Deferred(DeferredEstimate::Sample)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        Ok(data.array().clone())
+    }
+}
+
+#[derive(Debug)]
+struct CountingConstantU64(AtomicUsize);
+
+impl Scheme for CountingConstantU64 {
+    fn scheme_name(&self) -> &'static str {
+        "test.counting_constant_u64"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches!(canonical, Canonical::Primitive(p) if p.ptype() == PType::U64)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        CompressionEstimate::Verdict(EstimateVerdict::Ratio(100.0))
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        Ok(ConstantArray::new(7u64, data.array().len()).into_array())
+    }
+}
+
+#[test]
+fn test_fsl_dense_elements_preserve_is_sample() -> VortexResult<()> {
+    let mut exec_ctx = SESSION.create_execution_ctx();
+    let comp = CascadingCompressor::new(Vec::new());
+    let rows = 1_024;
+    let fsl = FixedSizeListArray::new(
+        PrimitiveArray::from_iter(iter::repeat_n(7u64, rows * 4)).into_array(),
+        4,
+        Validity::Array(BoolArray::from_iter((0..rows).map(|i| i % 2 == 0)).into_array()),
+        rows,
+    )
+    .into_array();
+
+    let canonical = fsl.clone().execute::<Canonical>(&mut exec_ctx)?;
+    let compressed = comp.compress_canonical(
+        canonical,
+        CompressorContext::new().with_sampling(),
+        &mut exec_ctx,
+    )?;
+    let elements = compressed
+        .as_opt::<FixedSizeList>()
+        .ok_or_else(|| vortex_err!("expected FixedSizeList, got {}", compressed.encoding_id()))?
+        .elements();
+    assert!(!elements.is::<Constant>());
+    assert_arrays_eq!(&compressed, &fsl, &mut exec_ctx);
+    Ok(())
+}
+
+#[test]
+fn test_nested_fsl_reuses_sample_trial_output() -> VortexResult<()> {
+    static LEAF: CountingConstantU64 = CountingConstantU64(AtomicUsize::new(0));
+    LEAF.0.store(0, Ordering::Relaxed);
+    let mut exec_ctx = SESSION.create_execution_ctx();
+    let comp = CascadingCompressor::new(vec![&SampleFslScheme, &LEAF]);
+
+    let depth = 6usize;
+    let rows = 4_096usize;
+    let mut current = PrimitiveArray::from_iter(iter::repeat_n(7u64, rows)).into_array();
+    for level in 0..depth {
+        let validity = Validity::Array(
+            BoolArray::from_iter((0..rows).map(|i| ((i >> level) & 1) == 0)).into_array(),
+        );
+        current = FixedSizeListArray::new(current, 1, validity, rows).into_array();
+    }
+
+    let result = comp.compress(&current, &mut exec_ctx)?;
+    assert!(result.is::<FixedSizeList>(), "{}", result.encoding_id());
+    assert_arrays_eq!(&result, &current, &mut exec_ctx);
+
+    let calls = LEAF.0.load(Ordering::Relaxed);
+    assert!(
+        calls <= depth + 1,
+        "expected <= {} leaf calls, saw {calls}",
+        depth + 1
+    );
     Ok(())
 }
 
