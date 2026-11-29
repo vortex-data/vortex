@@ -8,21 +8,16 @@ name: Codspeed Benchmarking
 #   unrelated to the PR being tested.
 # - `workflow_dispatch`: groups by branch and queues if run on develop.
 concurrency:
-  group: >-
-    ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha
-        || (github.event.action == 'labeled'
-            && github.event.label.name != 'changelog/performance'
-            && github.event.label.name != 'bench/codspeed'
-            && format('ignored-label-{0}', github.run_id))
-        || '' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/develop' && github.event_name != 'merge_group' }}
 on:
   push:
     branches: [develop]
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review, labeled]
+    types: [opened, reopened, synchronize, ready_for_review]
   merge_group: { }
   workflow_dispatch: { }
+  workflow_call: { }
 
 permissions:
   contents: read
@@ -35,11 +30,7 @@ env:
 jobs:
   changes:
     name: "Detect benchmark and CUDA changes"
-    if: >-
-      github.event.pull_request.draft != true &&
-      (github.event.action != 'labeled'
-       || github.event.label.name == 'changelog/performance'
-       || github.event.label.name == 'bench/codspeed')
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

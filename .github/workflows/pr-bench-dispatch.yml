@@ -226,3 +226,11 @@ jobs:
     secrets: inherit
     with:
       matrix_preset: "pr-scan"
+
+  codspeed-bench:
+    if: >-
+      github.event.pull_request.draft != true &&
+      (github.event.label.name == 'changelog/performance'
+       || github.event.label.name == 'bench/codspeed')
+    uses: ./.github/workflows/codspeed.yml
+    secrets: inherit

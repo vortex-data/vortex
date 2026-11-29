@@ -142,6 +142,7 @@ pub fn workspace_root() -> PathBuf {
         .expect("Can't find workspace root")
 }
 
+/// Returns a unique temporary file path in `parent` without creating or reserving the file.
 pub fn temp_download_filepath(parent: &Path) -> PathBuf {
     parent.join(format!(".tmp_download_{}.file", uuid::Uuid::new_v4()))
 }

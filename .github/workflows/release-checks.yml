@@ -144,7 +144,7 @@ jobs:
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner={1}/image={2}/extras=s3-cache/tag={3}', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), matrix.runner, matrix.image, matrix.tag)
-          || 'ubuntu-latest' }}
+          || (matrix.target == 'aarch64-unknown-linux-gnu' && 'ubuntu-24.04-arm' || 'ubuntu-latest') }}
     steps:
       - parallel:
           - uses: runs-on/action@v2
@@ -724,7 +724,7 @@ jobs:
   # CUDA tests also run on pull requests (cuda.yaml); the sanitizer and cuDF checks run only here.
   cuda-test:
     if: github.repository == 'vortex-data/vortex'
-    name: "CUDA tests"
+    name: "CUDA tests (release)"
     timeout-minutes: 30
     runs-on: runs-on=${{ github.run_id }}/region=${{ vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || 'us-east-1' }}/runner=gpu/extras=s3-cache/tag=cuda-tests
     steps:
