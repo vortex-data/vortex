@@ -11684,6 +11684,7 @@ name = "vortex-elias-fano"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "prost 0.14.4",
@@ -12134,6 +12135,7 @@ name = "vortex-onpair"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "onpair",
@@ -12545,7 +12547,7 @@ dependencies = [
 name = "vortex-zigzag"
 version = "0.1.0"
 dependencies = [
- "num-traits",
+ "hegeltest",
  "rstest",
  "vortex-array",
  "vortex-buffer",

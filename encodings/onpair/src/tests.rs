@@ -3,6 +3,8 @@
 
 use std::sync::LazyLock;
 
+use hegel::TestCase;
+use hegel::generators as gs;
 use onpair::CompactDictionaryView;
 use prost::Message;
 use rstest::rstest;
@@ -23,6 +25,9 @@ use vortex_array::builders::VarBinBuilder;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::consistency::test_array_consistency;
 use vortex_array::compute::conformance::filter::test_filter_conformance;
+use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
+use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
+use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::compute::conformance::take::test_take_conformance;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -33,7 +38,9 @@ use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
+use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_error::VortexExpect;
 use vortex_session::VortexSession;
 
 use crate::DEFAULT_CONFIG;
@@ -45,6 +52,7 @@ use crate::compress::onpair_compress;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
+    vortex_array::initialize(&session);
     crate::initialize(&session);
     session
 });
@@ -866,4 +874,243 @@ fn codes_buffer_has_little_spare_capacity(
         codes.len()
     );
     Ok(())
+}
+
+fn draw_onpair_strings(tc: &TestCase, len: usize) -> Vec<String> {
+    const PREFIXES: [&str; 6] = [
+        "",
+        "https://www.example.com/",
+        "GET /api/v1/users/",
+        "redis://cache-",
+        "utf8_你好_",
+        "a/b/c/",
+    ];
+    const SUFFIXES: [&str; 6] = [
+        "",
+        "profile HTTP/1.1",
+        "products/42",
+        ".svc.cluster.local:6379",
+        "long_non_inlined_payload_segment_value",
+        "x",
+    ];
+    (0..len)
+        .map(|_| match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => String::new(),
+            1 | 2 => format!(
+                "{}{:04x}/{}",
+                tc.draw(gs::sampled_from(&PREFIXES)),
+                tc.draw(gs::integers::<u16>().max_value(31)),
+                tc.draw(gs::sampled_from(&SUFFIXES)),
+            ),
+            _ => tc.draw(gs::sampled_from(&SUFFIXES)).to_owned(),
+        })
+        .collect()
+}
+
+/// End-to-end smoke check on a realistic URL/log corpus covering multi-byte merged dictionary
+/// tokens, canonical decode, and equality pushdown (replaces the old 100k-row `big_data` bench).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_onpair_realistic_corpus_roundtrip_and_eq() -> vortex_error::VortexResult<()> {
+    const TEMPLATES: [&str; 6] = [
+        "GET /api/v1/users/{id}/profile HTTP/1.1",
+        "POST /api/v1/users/{id}/sessions HTTP/1.1",
+        "https://www.example.com/products/{id}",
+        "https://cdn.example.com/img/{id}.webp",
+        "redis://cache-{id}.svc.cluster.local:6379",
+        "ERROR request_id={id} method=PUT status=500",
+    ];
+    let len = 2_048;
+    let strings: Vec<String> = (0..len)
+        .map(|idx| TEMPLATES[idx % TEMPLATES.len()].replace("{id}", &format!("{:04x}", idx % 256)))
+        .collect();
+    let varbin = VarBinArray::from_iter(
+        strings.iter().map(|s| Some(s.as_bytes())),
+        DType::Utf8(Nullability::NonNullable),
+    );
+    let mut ctx = SESSION.create_execution_ctx();
+    let encoded = onpair_compress(&varbin.clone().into_array(), DEFAULT_CONFIG, &mut ctx)?;
+    assert_arrays_eq!(&encoded, &varbin, &mut ctx);
+
+    let needle = strings[42].as_str();
+    let eq = encoded.compare(
+        ConstantArray::new(needle, len).into_array(),
+        CompareOperator::Eq,
+        CompareMode::TOTAL_ORDER,
+    )?;
+    assert_arrays_eq!(
+        eq,
+        BoolArray::from_iter(strings.iter().map(|s| s == needle)),
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[hegel::test(test_cases = 40, print_blob = true)]
+#[cfg_attr(miri, ignore)]
+fn test_onpair_hegel_encoding_harness(tc: TestCase) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let len = if tc.draw(gs::integers::<u8>().max_value(4)) == 0 {
+        tc.draw(gs::integers::<usize>().min_value(65).max_value(140))
+    } else {
+        tc.draw(gs::integers::<usize>().max_value(64))
+    };
+    let nullability = if tc.draw(gs::booleans()) {
+        Nullability::Nullable
+    } else {
+        Nullability::NonNullable
+    };
+    let is_binary = tc.draw(gs::booleans());
+    let dtype = if is_binary {
+        DType::Binary(nullability)
+    } else {
+        DType::Utf8(nullability)
+    };
+    let validity = draw_validity_for(&tc, nullability, len);
+    let mask = validity
+        .execute_mask(len, &mut ctx)
+        .vortex_expect("validity mask");
+    let strings = draw_onpair_strings(&tc, len);
+    let canonical = VarBinViewArray::from_iter(
+        strings
+            .iter()
+            .enumerate()
+            .map(|(i, s)| mask.value(i).then_some(s.as_bytes())),
+        dtype,
+    )
+    .into_array();
+    let encoded =
+        onpair_compress(&canonical, DEFAULT_CONFIG, &mut ctx).vortex_expect("onpair_compress");
+
+    check_encoding_roundtrip_and_ops(
+        &tc,
+        &encoded,
+        &canonical,
+        &EncodingCheckOptions::default(),
+        &mut ctx,
+    )
+    .vortex_expect("OnPair harness check");
+}
+
+/// Dense repeated `Dict(codes, OnPair)` takes across nullable/sliced/repeated codes (#10422).
+#[hegel::test(test_cases = 40, print_blob = true)]
+#[cfg_attr(miri, ignore)]
+fn test_onpair_dict_dense_repeated_takes(tc: TestCase) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(48));
+    let val_nullability = if tc.draw(gs::booleans()) {
+        Nullability::Nullable
+    } else {
+        Nullability::NonNullable
+    };
+    let val_validity = draw_validity_for(&tc, val_nullability, raw_len);
+    let val_mask = val_validity
+        .execute_mask(raw_len, &mut ctx)
+        .vortex_expect("values mask");
+    let strings = draw_onpair_strings(&tc, raw_len);
+    let canonical_raw = VarBinViewArray::from_iter(
+        strings
+            .iter()
+            .enumerate()
+            .map(|(i, s)| val_mask.value(i).then_some(s.as_bytes())),
+        DType::Utf8(val_nullability),
+    )
+    .into_array();
+    let encoded_raw =
+        onpair_compress(&canonical_raw, DEFAULT_CONFIG, &mut ctx).vortex_expect("onpair_compress");
+
+    let (encoded_vals, canonical_vals) = if raw_len > 1 && tc.draw(gs::booleans()) {
+        let start = tc.draw(gs::integers::<usize>().max_value(raw_len - 1));
+        let end = tc.draw(
+            gs::integers::<usize>()
+                .min_value(start + 1)
+                .max_value(raw_len),
+        );
+        (
+            encoded_raw
+                .slice(start..end)
+                .vortex_expect("slice onpair")
+                .optimize_ctx(&SESSION)
+                .vortex_expect("optimize slice"),
+            canonical_raw
+                .slice(start..end)
+                .vortex_expect("slice canonical"),
+        )
+    } else {
+        (encoded_raw, canonical_raw)
+    };
+
+    let vals_len = canonical_vals.len();
+    // Draw more codes than distinct values so take paths exercise heavy code repetition.
+    let codes_len = tc.draw(gs::integers::<usize>().max_value(160));
+    let raw_codes: Vec<u16> = if codes_len == 0 {
+        Vec::new()
+    } else {
+        let max_code = u16::try_from(vals_len - 1).vortex_expect("fits u16");
+        tc.draw(
+            gs::vecs(gs::integers::<u16>().max_value(max_code))
+                .min_size(codes_len)
+                .max_size(codes_len),
+        )
+    };
+    let codes_nullability = if tc.draw(gs::booleans()) {
+        Nullability::Nullable
+    } else {
+        Nullability::NonNullable
+    };
+    let codes_validity = draw_validity_for(&tc, codes_nullability, codes_len);
+    let codes = match tc.draw(gs::integers::<u8>().max_value(3)) {
+        0 => PrimitiveArray::new(
+            Buffer::from_iter(
+                raw_codes
+                    .iter()
+                    .map(|&c| u8::try_from(c).vortex_expect("u8")),
+            ),
+            codes_validity,
+        )
+        .into_array(),
+        1 => PrimitiveArray::new(Buffer::from(raw_codes), codes_validity).into_array(),
+        2 => PrimitiveArray::new(
+            Buffer::from_iter(raw_codes.iter().map(|&c| u32::from(c))),
+            codes_validity,
+        )
+        .into_array(),
+        _ => PrimitiveArray::new(
+            Buffer::from_iter(raw_codes.iter().map(|&c| u64::from(c))),
+            codes_validity,
+        )
+        .into_array(),
+    };
+
+    let dict = DictArray::try_new(codes.clone(), encoded_vals)
+        .vortex_expect("dict onpair")
+        .into_array();
+    let expected = canonical_vals.take(codes).vortex_expect("canonical take");
+
+    let (dict, expected) = if codes_len > 0 && tc.draw(gs::booleans()) {
+        let a = tc.draw(gs::integers::<usize>().max_value(codes_len));
+        let b = tc.draw(gs::integers::<usize>().max_value(codes_len));
+        let range = a.min(b)..a.max(b);
+        (
+            dict.slice(range.clone()).vortex_expect("slice dict"),
+            expected.slice(range).vortex_expect("slice expected"),
+        )
+    } else {
+        (dict, expected)
+    };
+
+    assert_arrays_eq!(&dict, &expected, &mut ctx);
+    let optimized = dict.optimize_ctx(&SESSION).vortex_expect("optimize dict");
+    assert_arrays_eq!(&optimized, &expected, &mut ctx);
+    if !optimized.is_empty() {
+        let probe = tc.draw(gs::integers::<usize>().max_value(optimized.len() - 1));
+        assert_eq!(
+            optimized
+                .execute_scalar(probe, &mut ctx)
+                .vortex_expect("probe dict"),
+            expected
+                .execute_scalar(probe, &mut ctx)
+                .vortex_expect("probe expected"),
+        );
+    }
 }

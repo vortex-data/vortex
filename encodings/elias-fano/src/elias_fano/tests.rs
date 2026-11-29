@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use hegel::TestCase;
+use hegel::generators as gs;
 use prost::Message;
 use rstest::rstest;
 use vortex_array::Array;
@@ -16,6 +18,8 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::compute::conformance::consistency::test_array_consistency;
+use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
+use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::dtype::PType;
@@ -23,6 +27,7 @@ use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::VTable;
 use vortex_buffer::buffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
@@ -295,4 +300,73 @@ fn test_elias_fano_metadata() {
         }
         .encode_to_vec(),
     );
+}
+
+#[hegel::test(test_cases = 48, print_blob = true)]
+fn test_elias_fano_hegel_encoding_harness(tc: TestCase) {
+    const UNSIGNED_PTYPES: [PType; 4] = [PType::U8, PType::U16, PType::U32, PType::U64];
+
+    let mut ctx = SESSION.create_execution_ctx();
+    let ptype = tc.draw(gs::sampled_from(&UNSIGNED_PTYPES));
+    let max_val: u64 = match ptype {
+        PType::U8 => u64::from(u8::MAX),
+        PType::U16 => u64::from(u16::MAX),
+        PType::U32 => u64::from(u32::MAX),
+        PType::U64 => u64::MAX,
+        _ => unreachable!(),
+    };
+    let len = tc.draw(gs::integers::<usize>().max_value(96));
+    let mut values: Vec<u64> = match tc.draw(gs::integers::<u8>().max_value(3)) {
+        0 => vec![0; len],
+        1 => (0..len)
+            .map(|_| tc.draw(gs::integers::<u64>().max_value(max_val.min(64))))
+            .collect(),
+        2 => (0..len)
+            .map(|_| match tc.draw(gs::integers::<u8>().max_value(5)) {
+                0 => 0,
+                1 => max_val,
+                _ => tc.draw(gs::integers::<u64>().max_value(max_val)),
+            })
+            .collect(),
+        _ => (0..len)
+            .map(|_| tc.draw(gs::integers::<u64>().max_value(max_val.min(10_000))))
+            .collect(),
+    };
+    values.sort_unstable();
+
+    let canonical_prim = primitive(ptype, &values);
+    let ef = encode(&canonical_prim).vortex_expect("sorted unsigned encodes");
+
+    // Exercise both Primitive and Unary `upper` representations.
+    let encoded = if tc.draw(gs::booleans()) {
+        let counts = ef
+            .upper()
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)
+            .vortex_expect("execute upper");
+        if let Some(unary_upper) = unary_encode(counts.as_ref().as_::<Primitive>(), &mut ctx)
+            .vortex_expect("unary_encode upper")
+        {
+            EliasFano::try_new(
+                unary_upper.into_array(),
+                ef.lower().clone(),
+                ef.lower_bits(),
+            )
+            .vortex_expect("ef with unary upper")
+            .into_array()
+        } else {
+            ef.into_array()
+        }
+    } else {
+        ef.into_array()
+    };
+
+    check_encoding_roundtrip_and_ops(
+        &tc,
+        &encoded,
+        &canonical_prim.into_array(),
+        &EncodingCheckOptions::default(),
+        &mut ctx,
+    )
+    .vortex_expect("EliasFano harness check");
 }

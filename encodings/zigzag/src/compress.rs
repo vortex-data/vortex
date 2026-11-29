@@ -104,10 +104,18 @@ where
 mod tests {
     use std::sync::LazyLock;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
+    use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
+    use vortex_array::compute::conformance::hegel::draw_validity_for;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::optimizer::ArrayOptimizer;
+    use vortex_buffer::Buffer;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -115,6 +123,7 @@ mod tests {
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
+        vortex_array::initialize(&session);
         crate::initialize(&session);
         session
     });
@@ -190,5 +199,104 @@ mod tests {
         }
         assert_arrays_eq!(decoded, expected, &mut ctx);
         Ok(())
+    }
+
+    fn draw_signed_prim<T>(
+        tc: &TestCase,
+        len: usize,
+        validity: Validity,
+        boundaries: &[T],
+    ) -> PrimitiveArray
+    where
+        T: NativePType + gs::Integer,
+    {
+        let vals: Vec<T> = (0..len)
+            .map(|_| {
+                if tc.draw(gs::integers::<u8>().max_value(3)) == 0 {
+                    tc.draw(gs::sampled_from(boundaries))
+                } else {
+                    tc.draw(gs::integers::<T>())
+                }
+            })
+            .collect();
+        PrimitiveArray::new(Buffer::from(vals), validity)
+    }
+
+    #[hegel::test(test_cases = 48, print_blob = true)]
+    fn test_zigzag_hegel_encoding_harness(tc: TestCase) {
+        let mut ctx = SESSION.create_execution_ctx();
+        let len = if tc.draw(gs::integers::<u8>().max_value(4)) == 0 {
+            tc.draw(gs::integers::<usize>().min_value(65).max_value(140))
+        } else {
+            tc.draw(gs::integers::<usize>().max_value(64))
+        };
+        let nullability = if tc.draw(gs::booleans()) {
+            Nullability::Nullable
+        } else {
+            Nullability::NonNullable
+        };
+        let validity = draw_validity_for(&tc, nullability, len);
+        let prim = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => draw_signed_prim::<i8>(
+                &tc,
+                len,
+                validity,
+                &[i8::MIN, i8::MIN + 1, -1, 0, 1, i8::MAX],
+            ),
+            1 => draw_signed_prim::<i16>(
+                &tc,
+                len,
+                validity,
+                &[i16::MIN, i16::MIN + 1, -1, 0, 1, i16::MAX],
+            ),
+            2 => draw_signed_prim::<i32>(
+                &tc,
+                len,
+                validity,
+                &[i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX],
+            ),
+            _ => draw_signed_prim::<i64>(
+                &tc,
+                len,
+                validity,
+                &[i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX],
+            ),
+        };
+
+        // Exercise owned in-place decode (#12048) on a uniquely owned encoded buffer.
+        let owned_encoded = zigzag_encode(prim.as_view())
+            .vortex_expect("zigzag_encode")
+            .into_array();
+        assert_arrays_eq!(owned_encoded, &prim, &mut ctx);
+
+        // Exercise shared Arc out-of-place decode, slicing, serde, compare, and chained ops.
+        let encoded = zigzag_encode(prim.as_view())
+            .vortex_expect("zigzag_encode")
+            .into_array();
+        let canonical = prim.into_array();
+        let (encoded, canonical) = if len > 0 && tc.draw(gs::booleans()) {
+            let a = tc.draw(gs::integers::<usize>().max_value(len));
+            let b = tc.draw(gs::integers::<usize>().max_value(len));
+            let range = a.min(b)..a.max(b);
+            (
+                encoded
+                    .slice(range.clone())
+                    .vortex_expect("slice zigzag")
+                    .optimize_ctx(&SESSION)
+                    .vortex_expect("optimize sliced zigzag"),
+                canonical.slice(range).vortex_expect("slice canonical"),
+            )
+        } else {
+            (encoded, canonical)
+        };
+
+        check_encoding_roundtrip_and_ops(
+            &tc,
+            &encoded,
+            &canonical,
+            &EncodingCheckOptions::default(),
+            &mut ctx,
+        )
+        .vortex_expect("ZigZag harness check");
     }
 }
