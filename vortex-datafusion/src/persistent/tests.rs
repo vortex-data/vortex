@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -1838,8 +1839,9 @@ async fn test_format_and_source_expose_configured_components() -> anyhow::Result
     let installed = custom_source
         .vortex_reader_factory()
         .ok_or_else(|| anyhow!("expected custom reader factory"))?;
-    assert!(installed.is::<DefaultVortexReaderFactory>());
-    let default_reader = installed
+    let any_installed: &dyn Any = installed.as_ref();
+    assert!(any_installed.is::<DefaultVortexReaderFactory>());
+    let default_reader = any_installed
         .downcast_ref::<DefaultVortexReaderFactory>()
         .ok_or_else(|| anyhow!("expected DefaultVortexReaderFactory"))?;
     assert!(Arc::ptr_eq(default_reader.object_store(), &ctx.store));

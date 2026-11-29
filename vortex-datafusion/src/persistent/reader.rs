@@ -35,18 +35,6 @@ pub trait VortexReaderFactory: Any + Debug + Send + Sync {
     ) -> DFResult<Arc<dyn VortexReadAt>>;
 }
 
-impl dyn VortexReaderFactory {
-    /// Returns `true` if this factory is of type `T`.
-    pub fn is<T: VortexReaderFactory>(&self) -> bool {
-        (self as &dyn Any).is::<T>()
-    }
-
-    /// Attempts to downcast this factory to a concrete type `T`.
-    pub fn downcast_ref<T: VortexReaderFactory>(&self) -> Option<&T> {
-        (self as &dyn Any).downcast_ref()
-    }
-}
-
 /// Default [`VortexReaderFactory`] backed by DataFusion's [`ObjectStore`].
 ///
 /// This is the reader used by [`crate::VortexSource`] and
