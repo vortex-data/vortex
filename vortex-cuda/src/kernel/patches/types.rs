@@ -416,6 +416,8 @@ mod tests {
                 NonNullable,
             )
             .into_array();
+            // SAFETY: `device_co` has identical length, dtype, and values to `cpu_sliced`'s
+            // chunk_offsets (only relocated to device memory), and all other fields are unchanged.
             unsafe {
                 Patches::new_unchecked(
                     cpu_sliced.array_len(),
@@ -461,6 +463,9 @@ mod tests {
         .into_array();
 
         // Device-resident chunk_offsets with offset < PATCH_CHUNK_SIZE and nonzero base.
+        // SAFETY: `indices` is strictly sorted within `[offset, offset + array_len)` and matches
+        // `values` in length; `device_co` is a non-nullable monotonic u32 chunk_offsets array
+        // spanning the 3 chunks of `[100, 3100)` with `offset_within_chunk = 1`.
         let patches =
             unsafe { Patches::new_unchecked(3000, 100, indices, values, Some(device_co), Some(1)) };
 

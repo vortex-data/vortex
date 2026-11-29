@@ -243,6 +243,7 @@ mod tests {
     use rstest::rstest;
     use vortex::array::IntoArray;
     use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::slice::SliceKernel;
     use vortex::array::assert_arrays_eq;
     use vortex::array::dtype::NativePType;
     use vortex::array::optimizer::ArrayOptimizer;
@@ -820,10 +821,9 @@ mod tests {
         )?;
 
         // First slice pushed into BitPacked on CPU so its Patches have nonzero offset / base.
-        let cpu_sliced = bitpacked
-            .into_array()
-            .slice(cpu_range)?
-            .optimize_ctx(&ctx)?;
+        let cpu_sliced =
+            <BitPacked as SliceKernel>::slice(bitpacked.as_view(), cpu_range, &mut ctx)?
+                .vortex_expect("BitPacked SliceKernel should slice patched array");
         let cpu_bp = cpu_sliced.as_::<BitPacked>();
         let cpu_patches = cpu_bp
             .patches()
