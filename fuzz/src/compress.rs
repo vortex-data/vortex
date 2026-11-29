@@ -4,7 +4,7 @@
 //! Fuzzer module for testing compressed encoding canonicalization and BtrBlocks round-trips.
 //!
 //! Generates arbitrary standalone compressed encodings (`Dict`, `Constant`, `RunEnd`) as well as
-//! `BtrBlocksCompressor` outputs (default, compact, and with random scheme exclusions), then
+//! `BtrBlocksCompressor` outputs with random scheme exclusions (and optional compact preset), then
 //! verifies `RecursiveCanonical`, `slice`, `take`, and `filter` equivalence against canonical
 //! reference execution.
 
@@ -48,20 +48,16 @@ pub enum EncodingKind {
     Dict,
     Constant,
     RunEnd,
-    BtrBlocksDefault,
-    BtrBlocksCompact,
     BtrBlocksExcluded,
 }
 
 impl<'a> Arbitrary<'a> for EncodingKind {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        match u.int_in_range(0..=5)? {
+        match u.int_in_range(0..=3)? {
             0 => Ok(EncodingKind::Dict),
             1 => Ok(EncodingKind::Constant),
             2 => Ok(EncodingKind::RunEnd),
-            3 => Ok(EncodingKind::BtrBlocksDefault),
-            4 => Ok(EncodingKind::BtrBlocksCompact),
-            5 => Ok(EncodingKind::BtrBlocksExcluded),
+            3 => Ok(EncodingKind::BtrBlocksExcluded),
             _ => unreachable!(),
         }
     }
@@ -112,16 +108,6 @@ impl<'a> Arbitrary<'a> for FuzzCompressRoundtrip {
             EncodingKind::RunEnd => {
                 CompressTarget::Encoded(ArbitraryRunEndArray::arbitrary(u)?.0.into_array())
             }
-            EncodingKind::BtrBlocksDefault => CompressTarget::BtrBlocks {
-                source: arbitrary_btrblocks_input(u)?,
-                compact: false,
-                scheme_mask: 0,
-            },
-            EncodingKind::BtrBlocksCompact => CompressTarget::BtrBlocks {
-                source: arbitrary_btrblocks_input(u)?,
-                compact: true,
-                scheme_mask: 0,
-            },
             EncodingKind::BtrBlocksExcluded => {
                 let scheme_mask: u32 = u.arbitrary()?;
                 let compact: bool = u.arbitrary()?;
