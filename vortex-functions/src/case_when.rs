@@ -818,6 +818,7 @@ mod tests {
         let condition = dict.compare(
             ConstantArray::new(0i32, 6).into_array(),
             CompareOperator::NotEq,
+            CompareMode::TOTAL_ORDER,
         )?;
         let division = ConstantArray::new(12i32, 6)
             .into_array()
