@@ -21,7 +21,6 @@ pub use delta::DeltaScheme;
 pub use elias_fano::EliasFanoScheme;
 pub(crate) use for_::FOR_V1;
 pub use for_::FoRScheme;
-pub use for_::FoRV2Config;
 #[cfg(feature = "pco")]
 pub use pco::PcoScheme;
 pub use rle::IntRLEScheme;

@@ -26,10 +26,8 @@ use vortex_btrblocks::CompressionSession;
 use vortex_btrblocks::CompressorContext;
 use vortex_btrblocks::Encoded;
 use vortex_btrblocks::Scheme;
-use vortex_btrblocks::SchemeExt;
 use vortex_btrblocks::schemes::integer::BitPackingScheme;
 use vortex_btrblocks::schemes::integer::FoRScheme;
-use vortex_btrblocks::schemes::integer::FoRV2Config;
 use vortex_btrblocks::schemes::integer::IntDictScheme;
 use vortex_btrblocks::schemes::integer::RunEndScheme;
 use vortex_btrblocks::schemes::integer::SequenceScheme;
@@ -464,24 +462,5 @@ fn test_v2_rejects_all_constant_block_sample() -> VortexResult<()> {
         &nullable_array,
     )?;
     assert!(!has_blocked_for(&nullable_ids));
-    Ok(())
-}
-
-#[test]
-fn test_v2_with_config_overrides_guardrails() -> VortexResult<()> {
-    static STRICT_FOR_V2: FoRScheme = FoRScheme::v2_with_config(FoRV2Config {
-        min_compression_ratio: 1_000.0,
-        ..FoRV2Config::DEFAULT
-    });
-
-    let array = drifting();
-    let default_ids = compress_roundtrip(for_only(), &array)?;
-    assert!(has_blocked_for(&default_ids));
-
-    let strict_builder = BtrBlocksCompressorBuilder::from_session(&UNSTABLE_SESSION)
-        .exclude_schemes([FOR_V1.id()])
-        .with_new_scheme(&STRICT_FOR_V2);
-    let strict_ids = compress_roundtrip(strict_builder, &array)?;
-    assert!(!has_blocked_for(&strict_ids));
     Ok(())
 }
