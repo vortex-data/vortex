@@ -642,4 +642,51 @@ mod tests {
         assert_eq!(arrow_array.data_type(), &arrow_dt);
         Ok(())
     }
+    #[test]
+    fn exact_listview_trim_keeps_arrow_target_width_nulls_and_element_buffer() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = PrimitiveArray::from_iter([1i32, 2, 3, 4]);
+        let elements_ptr = elements.as_slice::<i32>().as_ptr();
+        let source = unsafe {
+            ListViewArray::try_new(
+                elements.into_array(),
+                PrimitiveArray::from_iter([0i64, 2]).into_array(),
+                PrimitiveArray::from_iter([2u16, 2]).into_array(),
+                Validity::from_iter([true, false]),
+                &mut ctx,
+            )?
+            .with_zero_copy_to_list(true)
+        }
+        .into_array();
+        let item = Arc::new(Field::new("item", DataType::Int32, false));
+        let inferred = source.clone().execute_arrow(None, &mut ctx)?;
+        assert!(matches!(inferred.data_type(), DataType::List(_)));
+        for dtype in [
+            DataType::List(Arc::clone(&item)),
+            DataType::LargeList(item),
+        ] {
+            let target = Field::new("lists", dtype.clone(), true);
+            let result = source.clone().execute_arrow(Some(&target), &mut ctx)?;
+            assert_eq!(result.data_type(), &dtype);
+            assert_eq!(result.len(), 2);
+            assert_eq!(result.null_count(), 1);
+            let values = match &dtype {
+                DataType::List(_) => result
+                    .as_any()
+                    .downcast_ref::<GenericListArray<i32>>()
+                    .unwrap()
+                    .values(),
+                DataType::LargeList(_) => result
+                    .as_any()
+                    .downcast_ref::<GenericListArray<i64>>()
+                    .unwrap()
+                    .values(),
+                _ => unreachable!(),
+            };
+            let values = values.as_any().downcast_ref::<Int32Array>().unwrap();
+            assert_eq!(values.values().as_ptr(), elements_ptr);
+            assert_eq!(values.values(), &[1, 2, 3, 4]);
+        }
+        Ok(())
+    }
 }

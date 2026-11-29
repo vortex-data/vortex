@@ -443,6 +443,12 @@ impl ListViewArray {
     /// over all indices `i` of offsets. Otherwise, `offsets` and `sizes` may hold references to elements that no longer exist
     /// and the array will be corrupted.
     pub unsafe fn trim_elements(&self, start: usize, end: usize) -> VortexResult<ListViewArray> {
+        // Trimming an already-exact domain needs no new slice or subtraction expression.
+        // This keeps offset/size types, physical representations and truthful caches intact.
+        if start == 0 && end == self.elements().len() {
+            return Ok(self.clone());
+        }
+
         let adjusted_offsets = match_each_integer_ptype!(self.offsets().dtype().as_ptype(), |O| {
             let offset = <O as FromPrimitive>::from_usize(start)
                 .vortex_expect("unable to convert the min offset `start` into a `usize`");
@@ -1226,8 +1232,85 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let trimmed = listview.rebuild(ListViewRebuildMode::TrimElements, &mut ctx)?;
 
-        // min(offsets) = 0, so nothing to trim; output should equal input.
+        // min(offsets) = 0, so nothing to trim; retain the non-zctl physical layout too.
+        assert!(ArrayRef::ptr_eq(
+            &trimmed.clone().into_array(),
+            &listview.clone().into_array()
+        ));
+        assert!(!trimmed.is_zero_copy_to_list());
         assert_arrays_eq!(trimmed, listview, &mut ctx);
+        Ok(())
+    }
+    #[test]
+    fn trim_exact_domain_preserves_arrays_types_nulls_and_cached_statistics() -> VortexResult<()> {
+        use crate::stats::{Precision, Stat, StatsProviderExt};
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = PrimitiveArray::from_iter([1i32, 2, 3, 4]).into_array();
+        let offsets = PrimitiveArray::from_iter([0i32, 2])
+            .into_array()
+            .cast(DType::Primitive(PType::I64, Nullability::NonNullable))?;
+        let sizes = PrimitiveArray::from_iter([2u16, 2]).into_array();
+        let view = unsafe {
+            ListViewArray::try_new(
+                elements,
+                offsets,
+                sizes,
+                Validity::from_iter([true, false]),
+                &mut ctx,
+            )?
+            .with_zero_copy_to_list(true)
+        };
+        view.statistics()
+            .set(Stat::NullCount, Precision::exact(1u64));
+        let original = view.clone().into_array();
+        let trimmed = view.rebuild(ListViewRebuildMode::TrimElements, &mut ctx)?;
+        // This fails before the patch: native trim creates fresh Sub(0) and Slice nodes.
+        assert!(ArrayRef::ptr_eq(&original, &trimmed.clone().into_array()));
+        assert_eq!(trimmed.dtype(), view.dtype());
+        assert_eq!(trimmed.offsets().dtype().as_ptype(), PType::I64);
+        assert_eq!(trimmed.sizes().dtype().as_ptype(), PType::U16);
+        assert!(trimmed.is_zero_copy_to_list());
+        assert_eq!(
+            trimmed.statistics().get_as::<u64>(Stat::NullCount),
+            Precision::Exact(1)
+        );
+        assert!(trimmed.is_valid(0, &mut ctx)?);
+        assert!(!trimmed.is_valid(1, &mut ctx)?);
+        assert_arrays_eq!(trimmed, view, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn nonzero_trim_still_excludes_invisible_fallible_elements() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = PrimitiveArray::from_iter([1000i64, 5, 6, 1000])
+            .into_array()
+            .cast(DType::Primitive(PType::I8, Nullability::NonNullable))?;
+        assert!(
+            elements
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)
+                .is_err()
+        );
+        let view = unsafe {
+            ListViewArray::try_new(
+                elements,
+                PrimitiveArray::from_iter([1i32, 2]).into_array(),
+                PrimitiveArray::from_iter([1u16, 1]).into_array(),
+                Validity::from_iter([true, false]),
+                &mut ctx,
+            )?
+            .with_zero_copy_to_list(true)
+        };
+        let trimmed = view.rebuild(ListViewRebuildMode::TrimElements, &mut ctx)?;
+        assert_eq!(trimmed.elements().len(), 2);
+        assert_arrays_eq!(
+            trimmed.elements().clone(),
+            PrimitiveArray::from_iter([5i8, 6]),
+            &mut ctx
+        );
+        assert_eq!(trimmed.dtype(), view.dtype());
+        assert!(!trimmed.is_valid(1, &mut ctx)?);
         Ok(())
     }
 }
