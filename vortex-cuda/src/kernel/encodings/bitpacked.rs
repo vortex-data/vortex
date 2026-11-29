@@ -200,9 +200,9 @@ where
 
     // We hold this here to keep the device buffers alive.
     let device_patches = if let Some(patches) = patches {
-        let mut device_patches = load_device_patches(&patches, ctx).await?;
+        let mut device_patches = load_device_patches(&patches, patch_range.is_some(), ctx).await?;
         if let Some(range) = patch_range {
-            slice_device_patches(&patches, range, &mut device_patches);
+            slice_device_patches(range, &mut device_patches);
         }
         Some(device_patches)
     } else {
