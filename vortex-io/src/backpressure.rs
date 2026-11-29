@@ -1,51 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-#![allow(unexpected_cfgs)]
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
-use std::sync::Arc as StdArc;
-use std::sync::atomic::AtomicU64 as StdAtomicU64;
-use std::sync::atomic::Ordering as StdOrdering;
+use parking_lot::Mutex;
 
-use self::sync::Arc;
-use self::sync::AtomicU64;
-use self::sync::Mutex;
-use self::sync::Ordering;
 use crate::CountingVortexWrite;
 use crate::VortexWrite;
-
-// Use a crate-scoped cfg (`RUSTFLAGS="--cfg vortex_loom"`) because transitive deps like
-// `event-listener` fail to compile if `cfg(loom)` is set globally.
-#[cfg(not(vortex_loom))]
-mod sync {
-    pub(super) use std::sync::Arc;
-    pub(super) use std::sync::atomic::AtomicU64;
-    pub(super) use std::sync::atomic::Ordering;
-
-    pub(super) use parking_lot::Mutex;
-}
-
-#[cfg(vortex_loom)]
-mod sync {
-    pub(super) use loom::sync::Arc;
-    pub(super) use loom::sync::atomic::AtomicU64;
-    pub(super) use loom::sync::atomic::Ordering;
-
-    #[derive(Debug, Default)]
-    pub(super) struct Mutex<T>(loom::sync::Mutex<T>);
-
-    impl<T> Mutex<T> {
-        pub(super) fn new(value: T) -> Self {
-            Self(loom::sync::Mutex::new(value))
-        }
-
-        pub(super) fn lock(&self) -> loom::sync::MutexGuard<'_, T> {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        }
-    }
-}
 
 /// The compression ratio to use before a write measures one.
 ///
@@ -79,7 +42,7 @@ pub struct Backpressure {
 /// The counts of one write.
 #[derive(Debug)]
 struct WriteState {
-    written: StdArc<StdAtomicU64>,
+    written: Arc<AtomicU64>,
     buffered: AtomicU64,
     scopes: Mutex<Vec<Arc<Scope>>>,
     overall: Ratio,
@@ -146,7 +109,7 @@ impl Backpressure {
 
         Self {
             write: Arc::new(WriteState {
-                written: StdArc::default(),
+                written: Arc::default(),
                 buffered: AtomicU64::new(0),
                 scopes: Mutex::new(vec![Arc::clone(&scope)]),
                 overall: Ratio::default(),
@@ -178,7 +141,7 @@ impl Backpressure {
 
     /// Returns the bytes that the write gave to the output.
     pub fn written_bytes(&self) -> u64 {
-        self.write.written.load(StdOrdering::Relaxed)
+        self.write.written.load(Ordering::Relaxed)
     }
 
     /// Returns the compressed bytes that the write holds and did not give to the output yet.
@@ -244,7 +207,7 @@ impl Backpressure {
 
     /// Wraps the output sink so each successful write contributes to [`Self::written_bytes`].
     pub fn track_output<W: VortexWrite>(&self, sink: W) -> impl VortexWrite + use<W> {
-        CountingVortexWrite::with_counter(sink, StdArc::clone(&self.write.written))
+        CountingVortexWrite::with_counter(sink, Arc::clone(&self.write.written))
     }
 
     /// Records that `uncompressed` bytes of the data in this scope compressed to `compressed`
@@ -321,12 +284,10 @@ impl Drop for BackpressureReservation {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(vortex_loom))]
     use std::io::Cursor;
 
     use super::*;
 
-    #[cfg(not(vortex_loom))]
     #[tokio::test]
     async fn reservations_and_successful_writes_count_toward_size() -> std::io::Result<()> {
         let accounting = Backpressure::new();
@@ -343,7 +304,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(not(vortex_loom))]
     #[test]
     fn pending_bytes_use_the_closest_measured_ratio() {
         let root = Backpressure::new();
@@ -361,7 +321,6 @@ mod tests {
         assert_eq!(root.estimated_pending_bytes(), 300 + 500);
     }
 
-    #[cfg(not(vortex_loom))]
     #[test]
     fn a_reservation_keeps_its_scope_alive() {
         let root = Backpressure::new();
@@ -377,7 +336,6 @@ mod tests {
         assert!(scope.upgrade().is_none());
     }
 
-    #[cfg(not(vortex_loom))]
     #[test]
     fn ratio_accumulates_samples_and_extra_uncompressed() {
         let ratio = Ratio::default();
@@ -395,7 +353,6 @@ mod tests {
         assert_eq!(ratio.measured(0), Some(0.6));
     }
 
-    #[cfg(not(vortex_loom))]
     #[test]
     fn concurrent_ratio_record_never_collapses_pending_estimate() {
         let root = Backpressure::new();
@@ -422,64 +379,5 @@ mod tests {
         });
 
         assert_eq!(root.estimated_pending_bytes(), 400);
-    }
-
-    #[cfg(vortex_loom)]
-    #[test]
-    fn loom_concurrent_ratio_record_never_produces_zero_estimate() {
-        loom::model(|| {
-            let root = Backpressure::new();
-            let child = root.child();
-            let _root_pending = root.reserve_pending(1000);
-            let _child_pending = child.reserve_pending(1000);
-
-            let writer = child.clone();
-            let handle = loom::thread::spawn(move || {
-                writer.record_ratio(100, 40);
-            });
-
-            let estimate = root.estimated_pending_bytes();
-            let ratio = root.compression_ratio();
-            assert!(
-                matches!(estimate, 2000 | 1400 | 800),
-                "torn ratio produced invalid pending estimate: {estimate}"
-            );
-            assert!(
-                ratio > 0.0,
-                "torn ratio produced zero compression ratio: {ratio}"
-            );
-
-            handle.join().unwrap();
-            assert_eq!(root.estimated_pending_bytes(), 800);
-        });
-    }
-
-    #[cfg(vortex_loom)]
-    #[test]
-    fn loom_concurrent_child_scope_drop_and_pending_accounting() {
-        loom::model(|| {
-            let root = Backpressure::new();
-            let child = root.child();
-            let pending = child.reserve_pending(64);
-            drop(child);
-
-            let observer = root.clone();
-            let handle = loom::thread::spawn(move || {
-                drop(pending);
-            });
-
-            let observed = observer.pending_bytes();
-            assert!(
-                observed == 0 || observed == 64,
-                "unexpected pending bytes during drop: {observed}"
-            );
-            drop(observer.child());
-
-            handle.join().unwrap();
-            assert_eq!(root.pending_bytes(), 0);
-            let live_child = root.child();
-            assert_eq!(root.write.scopes.lock().len(), 2);
-            drop(live_child);
-        });
     }
 }

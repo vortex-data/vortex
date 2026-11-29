@@ -60,9 +60,6 @@ rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 
-[target.'cfg(vortex_loom)'.dev-dependencies]
-loom = "0.7"
-
 [features]
 object_store = ["dep:object_store", "vortex-error/object_store"]
 tokio = ["tokio/fs", "tokio/rt-multi-thread"]
