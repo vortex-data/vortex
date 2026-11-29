@@ -445,6 +445,7 @@ fn compare_arrays(
     validate_comparison_dtypes(lhs.dtype(), rhs.dtype())?;
 
     match lhs.dtype() {
+        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         // Every value of the null dtype is null, so every comparison result is null.
         DType::Null => Ok(ConstantArray::new(
             Scalar::null(DType::Bool(Nullability::Nullable)),
@@ -545,7 +546,7 @@ pub(super) fn compare_validity(
     rhs: Validity,
     nullability: Nullability,
 ) -> VortexResult<Validity> {
-    Ok(lhs.and(rhs)?.union_nullability(nullability))
+    Ok(lhs.and_lazy(rhs)?.union_nullability(nullability))
 }
 
 #[cfg(test)]
