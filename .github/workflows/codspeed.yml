@@ -8,7 +8,9 @@ name: Codspeed Benchmarking
 #   unrelated to the PR being tested.
 # - `workflow_dispatch`: groups by branch and queues if run on develop.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || '' }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'push' && format('{0}-{1}', github.ref, github.sha)
+        || format('{0}-{1}', github.event.pull_request.head.repo.full_name || github.repository, github.head_ref || github.ref_name) }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/develop' && github.event_name != 'merge_group' }}
 on:
   push:
@@ -17,7 +19,6 @@ on:
     types: [opened, reopened, synchronize, ready_for_review]
   merge_group: { }
   workflow_dispatch: { }
-  workflow_call: { }
 
 permissions:
   contents: read

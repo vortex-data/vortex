@@ -227,10 +227,19 @@ jobs:
     with:
       matrix_preset: "pr-scan"
 
-  codspeed-bench:
+  dispatch-codspeed:
+    name: "Dispatch CodSpeed benchmarks"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     if: >-
       github.event.pull_request.draft != true &&
+      github.event.pull_request.head.repo.full_name == 'vortex-data/vortex' &&
       (github.event.label.name == 'changelog/performance'
        || github.event.label.name == 'bench/codspeed')
-    uses: ./.github/workflows/codspeed.yml
-    secrets: inherit
+    steps:
+      - name: Dispatch codspeed.yml on PR head branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: gh workflow run codspeed.yml --ref "$HEAD_REF"
