@@ -191,18 +191,14 @@ impl Scheme for FoRScheme {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        // V1 fuses single-reference FoR with BitPacking directly inside `encode`; V2 registers
-        // per-chunk references as a child to compress.
-        if self.mode == FoRSchemeMode::V2 && compress_ctx.finished_cascading() {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        }
-
         let v1_eligible = v1_fast_eligible(data, exec_ctx);
 
-        // Single-reference mode, nested 16x64 samples, single-block arrays, and RunEnd ends
+        // Single-reference mode, exhausted cascade depth (where blocked references could not be
+        // compressed as a child), nested 16x64 samples, single-block arrays, and RunEnd ends
         // (where random binary search probes regress severely under per-chunk indirection) stay
         // strictly on single-reference FoR.v1.
         let v1_only = self.mode == FoRSchemeMode::V1
+            || compress_ctx.finished_cascading()
             || compress_ctx.is_sample()
             || data.array_len() <= FL_CHUNK_SIZE
             || is_runend_ends(&compress_ctx);
@@ -250,6 +246,7 @@ impl Scheme for FoRScheme {
     ) -> VortexResult<Encoded> {
         let primitive = data.array().clone().execute::<PrimitiveArray>(exec_ctx)?;
         let use_v2 = self.mode == FoRSchemeMode::V2
+            && !compress_ctx.finished_cascading()
             && !compress_ctx.is_sample()
             && data.array_len() > FL_CHUNK_SIZE
             && !is_runend_ends(compress_ctx)
@@ -718,6 +715,7 @@ mod tests {
     use vortex_compressor::scheme::EstimateVerdict;
     use vortex_error::VortexResult;
     use vortex_fastlanes::FoR;
+    use vortex_fastlanes::FoRArraySlotsExt;
     use vortex_fastlanes::for_v1_id;
     use vortex_fastlanes::for_v2_id;
     use vortex_sequence::Sequence;
@@ -949,14 +947,15 @@ mod tests {
         assert!(v1_compressed.nbytes() < input.nbytes() / 4);
         assert_arrays_eq!(v1_compressed, input, &mut ctx);
 
-        // V2 still skips at exhausted cascade depth because its per-chunk references child needs
-        // cascading.
+        // V2 falls back to single-reference FoR.v1 at exhausted cascade depth instead of skipping.
         let v2_compressor = CascadingCompressor::new(vec![&BURN_1, &BURN_2, &BURN_3, &FOR_V2]);
         let v2_compressed = v2_compressor.compress(&input, &mut ctx)?;
         assert!(
-            !v2_compressed.is::<FoR>(),
-            "expected FoR v2 to skip at exhausted cascade depth"
+            v2_compressed.is::<FoR>() && v2_compressed.as_::<FoR>().blocked_references().is_none(),
+            "expected FoR v2 to fall back to global-reference FoR.v1 at exhausted cascade depth, got {}",
+            v2_compressed.encoding_id()
         );
+        assert!(v2_compressed.nbytes() < input.nbytes() / 4);
         assert_arrays_eq!(v2_compressed, input, &mut ctx);
         Ok(())
     }
