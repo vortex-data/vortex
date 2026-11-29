@@ -3648,4 +3648,91 @@ mod tests {
         assert_eq!(actual, values);
         Ok(())
     }
+
+    #[rstest]
+    #[case::single_chunk(300, 200, false, false)]
+    #[case::cross_chunk_with_patches(600, 700, true, false)]
+    #[case::cross_chunk_with_for(600, 700, false, true)]
+    #[crate::test]
+    async fn test_fused_dict_sliced_bitpacked_values(
+        #[case] slice_start: usize,
+        #[case] slice_len: usize,
+        #[case] with_patches: bool,
+        #[case] with_for: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let total_len = slice_start + slice_len + 128;
+        let raw_values: Vec<u32> = (0..total_len)
+            .map(|i| {
+                if with_patches && i % 250 == 0 {
+                    100_000
+                } else {
+                    (i as u32) % 16
+                }
+            })
+            .collect();
+        let values_prim = PrimitiveArray::new(Buffer::from(raw_values), NonNullable);
+        let values_bp = BitPacked::encode(&values_prim.into_array(), 4, &mut ctx)?;
+        assert_eq!(values_bp.patches().is_some(), with_patches);
+
+        let sliced = values_bp
+            .into_array()
+            .slice(slice_start..slice_start + slice_len)?;
+        let values = if with_for {
+            FoR::try_new(sliced, 100u32.into())?.into_array()
+        } else {
+            sliced
+        };
+        let codes = PrimitiveArray::from_iter(0..slice_len as u32);
+        let dict = DictArray::try_new(codes.into_array(), values)?.into_array();
+
+        let actual = decode_fused(&dict).await?;
+        assert_arrays_eq!(actual, dict, &mut ctx);
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_fused_runend_sliced_bitpacked_inputs() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let num_runs = 400usize;
+        let ends_slice_start = 700usize;
+        let values_slice_start = 250usize;
+
+        let all_ends: Vec<u16> = (1..=(ends_slice_start + num_runs + 64))
+            .map(|i| i as u16)
+            .collect();
+        let ends_bp = BitPacked::encode(
+            &PrimitiveArray::new(Buffer::from(all_ends), NonNullable).into_array(),
+            11,
+            &mut ctx,
+        )?;
+        let ends_sliced = ends_bp
+            .into_array()
+            .slice(ends_slice_start..ends_slice_start + num_runs)?;
+
+        let all_values: Vec<u32> = (0..(values_slice_start + num_runs + 64))
+            .map(|i| {
+                if i % 200 == 0 {
+                    100_000
+                } else {
+                    (i as u32) % 16
+                }
+            })
+            .collect();
+        let values_bp = BitPacked::encode(
+            &PrimitiveArray::new(Buffer::from(all_values), NonNullable).into_array(),
+            4,
+            &mut ctx,
+        )?;
+        assert!(values_bp.patches().is_some());
+        let values_sliced = values_bp
+            .into_array()
+            .slice(values_slice_start..values_slice_start + num_runs)?;
+
+        let re = RunEnd::new(ends_sliced, values_sliced, &mut ctx).into_array();
+
+        let actual = decode_fused(&re).await?;
+        assert_arrays_eq!(actual, re, &mut ctx);
+        Ok(())
+    }
 }

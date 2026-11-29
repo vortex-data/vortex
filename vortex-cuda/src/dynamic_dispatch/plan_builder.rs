@@ -1369,7 +1369,7 @@ mod tests {
         } else {
             sliced
         };
-        let codes = PrimitiveArray::from_iter((0..64u32).map(|i| i % slice_len as u32));
+        let codes = PrimitiveArray::from_iter(0..slice_len as u32);
         let dict = DictArray::try_new(codes.into_array(), values)?.into_array();
 
         let DispatchPlan::Fused(plan) =
