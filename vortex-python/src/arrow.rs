@@ -11,7 +11,6 @@ use std::ffi::CStr;
 use std::ptr::addr_of;
 use std::sync::Arc;
 
-use arrow_array::Array;
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchIterator;
 use arrow_array::RecordBatchOptions;
@@ -311,24 +310,6 @@ impl<'py> FromPyArrow<'_, 'py> for RecordBatch {
 
         RecordBatch::try_new_with_options(schema, columns, &options).map_err(to_py_err)
     }
-}
-
-/// Convert a [`StructArray`] to a [`RecordBatch`] without panicking on top-level struct nulls.
-pub(crate) fn struct_array_to_record_batch(
-    array: &StructArray,
-    schema: Option<Arc<Schema>>,
-) -> Result<RecordBatch, ArrowError> {
-    let row_count = array.len();
-    let (fields, columns, nulls) = array.clone().into_parts();
-    if nulls.is_some_and(|n| n.null_count() > 0) {
-        return Err(ArrowError::InvalidArgumentError(
-            "Cannot convert nullable StructArray to RecordBatch, see StructArray documentation"
-                .to_string(),
-        ));
-    }
-    let schema = schema.unwrap_or_else(|| Arc::new(Schema::new(fields)));
-    let options = RecordBatchOptions::default().with_row_count(Some(row_count));
-    RecordBatch::try_new_with_options(schema, columns, &options)
 }
 
 impl ToPyArrow for RecordBatch {

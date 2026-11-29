@@ -7,8 +7,6 @@ use std::task::Poll;
 
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchReader;
-use arrow_array::cast::AsArray;
-use arrow_schema::ArrowError;
 use arrow_schema::Field;
 use arrow_schema::SchemaRef;
 use futures::StreamExt;
@@ -50,17 +48,17 @@ use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::std_file::StdFileSystem;
 use vortex::layout::scan::arrow::RecordBatchIteratorAdapter;
+use vortex::layout::scan::arrow::to_record_batch;
+use vortex::layout::scan::arrow::vortex_err_to_arrow;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::split_by::SplitBy;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::utils::parallelism::get_available_parallelism;
 use vortex_arrow::ArrowSessionExt;
-use vortex_arrow::ExecuteArrowExt;
 
 use crate::arrays::PyArrayRef;
 use crate::arrow::IntoPyArrow;
 use crate::arrow::ToPyArrow;
-use crate::arrow::struct_array_to_record_batch;
 use crate::current_runtime;
 use crate::error::PyVortexResult;
 use crate::expr::PyExpr;
@@ -542,11 +540,6 @@ fn take_rows(
     .boxed()
 }
 
-fn to_record_batch(chunk: ArrayRef, target: &Field) -> VortexResult<RecordBatch> {
-    let arrow = chunk.execute_arrow(Some(target), &mut session().create_execution_ctx())?;
-    Ok(struct_array_to_record_batch(arrow.as_struct(), None)?)
-}
-
 #[pymethods]
 impl PyVortexDataset {
     fn schema(self_: PyRef<Self>) -> PyResult<Py<PyAny>> {
@@ -620,7 +613,7 @@ impl PyVortexDataset {
             row_range,
             split_by,
             concurrency,
-            move |chunk| to_record_batch(chunk, &target),
+            move |chunk| to_record_batch(chunk, &target, &mut session().create_execution_ctx()),
         )?;
         if let Some(limit) = limit {
             batches = take_rows(batches, limit);
@@ -628,7 +621,7 @@ impl PyVortexDataset {
 
         let batches = current_runtime()
             .block_on_stream(batches)
-            .map(|batch| batch.map_err(|e| ArrowError::ExternalError(Box::new(e))));
+            .map(|batch| batch.map_err(vortex_err_to_arrow));
 
         let reader: Box<dyn RecordBatchReader + Send> =
             Box::new(RecordBatchIteratorAdapter::new(batches, schema));
