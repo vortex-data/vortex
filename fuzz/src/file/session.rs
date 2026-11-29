@@ -106,6 +106,17 @@ fn drops(mask: &Mask, index: usize) -> bool {
     mask[index % VARIANTS / 8] >> (index % 8) & 1 != 0
 }
 
+/// Clears drop bits for kernels matching `keep`, used by PR smoke tests to avoid open bugs.
+#[cfg(test)]
+pub(crate) fn mask_without_dropping(mut mask: Mask, keep: impl Fn(&str) -> bool) -> Mask {
+    for (index, name) in KERNELS.names.iter().enumerate() {
+        if keep(name) {
+            mask[index % VARIANTS / 8] &= !(1 << (index % 8));
+        }
+    }
+    mask
+}
+
 pub fn run_file_session(fuzz: FuzzFileSession) -> VortexResult<bool> {
     let FuzzFileSession { action, variants } = fuzz;
     if has_nullable_struct(action.array.dtype()) || has_duplicate_field_names(action.array.dtype())

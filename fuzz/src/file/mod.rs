@@ -8,6 +8,8 @@ mod session;
 mod settings;
 #[cfg(feature = "native")]
 mod variant;
+#[cfg(feature = "native")]
+mod variant_file;
 
 use std::panic;
 use std::sync::Once;
@@ -19,6 +21,8 @@ pub use corruption::*;
 pub use roundtrip::FileRoundTrip;
 pub use session::*;
 pub use settings::*;
+#[cfg(feature = "native")]
+pub use variant_file::*;
 use vortex::expr::Expression;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::arbitrary::ArbitraryArray;

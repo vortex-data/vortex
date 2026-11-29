@@ -48,8 +48,8 @@ pub mod wire;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod file;
 
-// GPU fuzzer module (only available when cuda feature is enabled)
-#[cfg(feature = "cuda")]
+// GPU fuzzer module (generator compiles on native hosts; CUDA execution requires `cuda` feature)
+#[cfg(any(feature = "native", feature = "cuda"))]
 pub mod gpu;
 pub use array::Action;
 pub use array::CompressorStrategy;
@@ -66,6 +66,8 @@ pub use file::FuzzFileCorruption;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use file::FuzzFileSession;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub use file::FuzzVariantFile;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use file::WriteSettings;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use file::has_duplicate_field_names;
@@ -75,9 +77,11 @@ pub use file::has_nullable_struct;
 pub use file::run_file_corruption;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use file::run_file_session;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub use file::run_variant_file_roundtrip;
 pub use fsst_like::FuzzFsstLike;
 pub use fsst_like::run_fsst_like_fuzz;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "native", feature = "cuda"))]
 pub use gpu::FuzzCompressGpu;
 #[cfg(feature = "cuda")]
 pub use gpu::run_compress_gpu;
