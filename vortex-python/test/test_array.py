@@ -199,6 +199,7 @@ def test_chunked_struct_to_arrow_table_combine_chunks() -> None:
     assert table.column("x").to_pylist() == [1, 2, 3]
 
 
+@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pa.uuid() requires pyarrow >= 18")
 def test_chunked_uuid_extension_to_arrow_array_preserves_extension_type() -> None:
     u1 = uuid.UUID("12345678-1234-5678-1234-567812345678")
     u2 = uuid.UUID("87654321-4321-8765-4321-876543218765")

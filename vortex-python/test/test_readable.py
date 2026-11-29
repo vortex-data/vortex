@@ -222,6 +222,28 @@ def test_reader_keyboard_interrupt_propagates(path: Path) -> None:
         reader.close()
 
 
+def test_reader_stop_iteration_during_scan_does_not_truncate(path: Path) -> None:
+    class FailingAfterOpen(PReadFile):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.fail = False
+
+        def read_into(self, offset: int, buffer: memoryview) -> int:
+            if self.fail:
+                raise StopIteration("unexpected exhaustion")
+            return super().read_into(offset, buffer)
+
+    reader = FailingAfterOpen(path)
+    try:
+        vxf = vx.open_readable(reader, without_segment_cache=True)
+        reader.fail = True
+        with pytest.raises(RuntimeError, match="StopIteration") as exc_info:
+            list(vxf.scan())
+        assert isinstance(exc_info.value.__cause__, StopIteration)
+    finally:
+        reader.close()
+
+
 def test_retained_buffer_is_an_error(path: Path) -> None:
     kept: list[memoryview] = []
 

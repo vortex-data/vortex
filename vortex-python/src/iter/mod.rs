@@ -17,6 +17,7 @@ use pyo3::Bound;
 use pyo3::PyResult;
 use pyo3::Python;
 use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::PyStopIteration;
 use pyo3::prelude::*;
 use pyo3::types::PyIterator;
 use vortex::array::ArrayRef;
@@ -132,8 +133,8 @@ impl PyArrayIterator {
     }
 
     /// Returns the next chunk from the iterator.
-    fn __next__(&self, py: Python) -> PyVortexResult<Option<PyArrayRef>> {
-        py.detach(|| {
+    fn __next__(&self, py: Python) -> PyResult<Option<PyArrayRef>> {
+        let result: PyVortexResult<Option<PyArrayRef>> = py.detach(|| {
             let mut guard = self.lock_iter()?;
             Ok(guard
                 .guard
@@ -141,6 +142,18 @@ impl PyArrayIterator {
                 .and_then(|iter| iter.next())
                 .transpose()?
                 .map(PyArrayRef::from))
+        });
+        result.map_err(|err| {
+            let py_err = PyErr::from(err);
+            if py_err.is_instance_of::<PyStopIteration>(py) {
+                let wrapped = PyRuntimeError::new_err(format!(
+                    "ArrayIterator callback raised StopIteration: {py_err}"
+                ));
+                wrapped.set_cause(py, Some(py_err));
+                wrapped
+            } else {
+                py_err
+            }
         })
     }
 
