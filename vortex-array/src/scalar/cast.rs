@@ -59,10 +59,9 @@ impl Scalar {
             ));
         }
 
-        check_struct_cast_added_fields(self.dtype(), target_dtype)?;
-
         // Cast nulls after checking the extension dtype restrictions.
         if self.value().is_none() || matches!(self.dtype(), DType::Null) {
+            check_struct_cast_added_fields(self.dtype(), target_dtype)?;
             vortex_ensure!(
                 target_dtype.is_nullable(),
                 "Cannot cast null to {target_dtype}: target type is non-nullable"

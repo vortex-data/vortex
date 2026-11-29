@@ -213,11 +213,20 @@ impl<'a> ListScalar<'a> {
             )
         }
 
+        let elements = self
+            .elements
+            .ok_or_else(|| vortex_err!("nullness should be handled in Scalar::cast"))?;
+        if elements.is_empty() {
+            crate::scalar::check_struct_cast_added_fields(
+                self.element_dtype.as_ref(),
+                target_element_dtype,
+            )?;
+        }
+
         Scalar::try_new(
             dtype.clone(),
             Some(ScalarValue::Tuple(
-                self.elements
-                    .ok_or_else(|| vortex_err!("nullness should be handled in Scalar::cast"))?
+                elements
                     .iter()
                     .map(|element| {
                         // Recursively cast the elements of the list.

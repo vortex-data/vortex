@@ -165,6 +165,16 @@ impl<'a> MapScalar<'a> {
 
         let target_key = target.key_dtype();
         let target_value = target.value_dtype();
+        if entries.is_empty() {
+            crate::scalar::check_struct_cast_added_fields(
+                &self.map_dtype().key_dtype(),
+                &target_key,
+            )?;
+            crate::scalar::check_struct_cast_added_fields(
+                &self.map_dtype().value_dtype(),
+                &target_value,
+            )?;
+        }
         let entries = entries
             .iter()
             .map(|entry| {
