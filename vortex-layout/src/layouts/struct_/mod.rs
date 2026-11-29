@@ -7,6 +7,7 @@ pub mod writer;
 
 use std::sync::Arc;
 
+pub(super) use normalize::normalize_field;
 use reader::StructReader;
 use vortex_array::EmptyMetadata;
 use vortex_array::dtype::DType;

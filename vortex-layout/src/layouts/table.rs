@@ -293,7 +293,7 @@ impl LayoutStrategy for TableStrategy {
         let dtype = stream.dtype().clone();
 
         if dtype.is_struct() {
-            let stream = null_runs::coalesce_null_structs(stream);
+            let stream = null_runs::coalesce_null_structs(stream, session);
             return self
                 .struct_strategy()
                 .write_stream(ctx, segment_sink, stream, eof, session)
@@ -347,6 +347,7 @@ mod tests {
     use crate::LayoutStrategy;
     use crate::layouts::chunked::Chunked;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+    use crate::layouts::constant::ConstantStrategy;
     use crate::layouts::flat::Flat;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::list::List;
@@ -674,6 +675,50 @@ mod tests {
                 .map(|chunk| chunk.row_count())
                 .collect();
             assert_eq!(rows, [limit, limit - 1, 3]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn absent_struct_runs_preserve_constant_fields() -> VortexResult<()> {
+        let batch = |float, validity| {
+            StructArray::try_from_iter_with_validity(
+                [
+                    (
+                        "float",
+                        PrimitiveArray::from_option_iter([float; 4]).into_array(),
+                    ),
+                    ("required", ConstantArray::new(7i32, 4).into_array()),
+                ],
+                validity,
+            )
+            .map(IntoArray::into_array)
+        };
+        let present = batch(Some(0.0f64), Validity::AllValid)?;
+        let absent = batch(None, Validity::AllInvalid)?;
+        let input = ChunkedArray::from_iter([
+            present.clone(),
+            absent.clone(),
+            present.clone(),
+            absent.clone(),
+            absent,
+            present,
+        ]);
+
+        // Only a column with one value across every batch gets a single flat layout.
+        let chunked = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
+        let constant = ConstantStrategy::new(chunked.clone(), FlatLayoutStrategy::default());
+        let layout = write(
+            &TableStrategy::new(Arc::new(chunked), Arc::new(constant)),
+            input.into_array(),
+        )
+        .await?;
+        for slot in [1, 2] {
+            let field = layout.slot(slot)?.expect("struct field");
+            assert!(
+                field.is::<Flat>(),
+                "field {slot} lost its constant encoding"
+            );
         }
         Ok(())
     }
