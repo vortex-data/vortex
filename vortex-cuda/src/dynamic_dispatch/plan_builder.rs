@@ -70,6 +70,7 @@ use super::ScalarOp_ScalarOpCode_ALPRD;
 use super::ScalarParams;
 use super::ScalarParams_AlpRdParams;
 use super::SourceOp;
+use super::SourceOp_SourceOpCode_BITUNPACK;
 use super::pack_alprd_dictionary;
 use super::ptype_to_tag;
 use super::tag_to_ptype;
@@ -462,6 +463,17 @@ impl Stage {
                 .map(StageOp::packed_bytes)
                 .sum::<usize>()
     }
+
+    /// Sub-chunk element offset for `BITUNPACK` sources, or `None` for other source ops.
+    fn bitunpack_element_offset(&self) -> Option<u32> {
+        match self.source.op_code {
+            SourceOp_SourceOpCode_BITUNPACK => {
+                // SAFETY: `op_code == BITUNPACK` guarantees the `bitunpack` union variant is active.
+                Some(unsafe { self.source.params.bitunpack.element_offset % SMEM_TILE_SIZE })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Byte offset from the start of a CUDA block's dynamic shared memory.
@@ -521,15 +533,18 @@ static PLAN_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 ///
 /// Total = `smem_byte_cursor` + `SMEM_TILE_SIZE × output_elem_bytes`.
 ///
-/// Each input stage occupies `len × max(final_width, output_elem_bytes)`
+/// Each non-`BITUNPACK` input stage occupies `len × max(final_width, output_elem_bytes)`
 /// bytes, where `final_width` is the byte width of the last scalar op's
 /// `output_ptype` (or `source_ptype` if none). The `max` is necessary
 /// because `execute_input_stage<T>` writes `T`-wide elements even when
 /// the stage's logical type is narrower.
 ///
-/// `BITUNPACK` writes full FastLanes blocks (1024 elements) which may
-/// exceed `stage.len` by up to 1023 elements; this overflow is absorbed
-/// by the scratch region (`SMEM_TILE_SIZE` ≥ `FL_CHUNK_SIZE`).
+/// `BITUNPACK` input stages unpack full FastLanes blocks (`SMEM_TILE_SIZE` = 1024
+/// elements) covering `(element_offset % SMEM_TILE_SIZE) + len` elements, so they
+/// reserve `ceil(((element_offset % SMEM_TILE_SIZE) + len) / SMEM_TILE_SIZE) ×
+/// SMEM_TILE_SIZE × max(final_width, output_elem_bytes)` bytes, and downstream
+/// stages read starting at `smem_byte_offset + (element_offset % SMEM_TILE_SIZE) ×
+/// output_elem_bytes`.
 pub struct FusedPlan {
     /// Stages in kernel execution order; all but the last decode into
     /// shared memory, the last decodes into global memory.
@@ -638,12 +653,13 @@ impl FusedPlan {
 
     /// Dynamic shared memory bytes passed to the CUDA launch config.
     fn dynamic_shared_mem_bytes(&self) -> u32 {
-        self.smem_byte_cursor + SMEM_TILE_SIZE * self.output_elem_bytes
+        self.smem_byte_cursor
+            .saturating_add(SMEM_TILE_SIZE * self.output_elem_bytes)
     }
 
     /// Total shared memory (fixed + dynamic) for limit checking.
     fn total_shared_mem_bytes(&self) -> u32 {
-        Self::FIXED_SHARED_MEM_BYTES + self.dynamic_shared_mem_bytes()
+        Self::FIXED_SHARED_MEM_BYTES.saturating_add(self.dynamic_shared_mem_bytes())
     }
 
     /// Returns `true` if this plan's shared memory requirement exceeds
@@ -1188,10 +1204,11 @@ impl FusedPlan {
     }
 
     /// Add a stage that decodes fully into shared memory before the output
-    /// stage runs. Returns the shared memory byte offset where the data
-    /// starts. Allocates `len × max(final_width, output_elem_bytes)` bytes
-    /// so that narrower stages widened to `T` by `bitunpack_typed` never
-    /// overflow.
+    /// stage runs, returning the byte offset where its decoded elements start.
+    ///
+    /// `BITUNPACK` stages unpack full FastLanes chunks at `smem_byte_offset`
+    /// and shift `smem_out` past `element_offset % SMEM_TILE_SIZE`, so this
+    /// reserves all unpacked chunks and returns the shifted read offset.
     fn push_smem_stage(&mut self, spec: Stage, len: u32) -> u32 {
         let smem_byte_offset = self.smem_byte_cursor;
         // The kernel's execute_input_stage<T> always writes T-wide elements
@@ -1199,9 +1216,15 @@ impl FusedPlan {
         // output_elem_bytes per element — even if the stage's final ptype
         // is narrower. Otherwise the writes overflow into the next region.
         let stage_bytes = Self::smem_stage_bytes(&spec, len, self.output_elem_bytes);
+        let read_byte_offset =
+            spec.bitunpack_element_offset()
+                .map_or(smem_byte_offset, |element_offset| {
+                    smem_byte_offset
+                        .saturating_add(element_offset.saturating_mul(self.output_elem_bytes))
+                });
         self.stages.push((spec, smem_byte_offset, len));
-        self.smem_byte_cursor += stage_bytes;
-        smem_byte_offset
+        self.smem_byte_cursor = self.smem_byte_cursor.saturating_add(stage_bytes);
+        read_byte_offset
     }
 
     fn smem_stage_bytes(spec: &Stage, len: u32, output_elem_bytes: u32) -> u32 {
@@ -1211,7 +1234,18 @@ impl FusedPlan {
             .map(StageOp::output_ptype)
             .unwrap_or(spec.source_ptype);
         let final_elem_bytes = tag_to_ptype(final_ptype).byte_width() as u32;
-        len * final_elem_bytes.max(output_elem_bytes)
+        let elem_bytes = final_elem_bytes.max(output_elem_bytes);
+        let elem_count = match spec.bitunpack_element_offset() {
+            // `bitunpack_typed` writes full `SMEM_TILE_SIZE` (1024-element) FastLanes chunks
+            // covering both the leading `element_offset % SMEM_TILE_SIZE` prefix and `len`.
+            Some(element_offset) => u64::from(len)
+                .saturating_add(u64::from(element_offset))
+                .div_ceil(u64::from(SMEM_TILE_SIZE))
+                .saturating_mul(u64::from(SMEM_TILE_SIZE)),
+            None => u64::from(len),
+        };
+        let bytes = elem_count.saturating_mul(u64::from(elem_bytes));
+        u32::try_from(bytes).unwrap_or(u32::MAX)
     }
 }
 
@@ -1219,6 +1253,8 @@ impl FusedPlan {
 mod tests {
     use rstest::rstest;
     use vortex::array::IntoArray;
+    use vortex::array::VortexSessionExecute;
+    use vortex::array::arrays::DictArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::SliceArray;
     use vortex::array::builtins::ArrayBuiltins;
@@ -1229,6 +1265,8 @@ mod tests {
     use vortex::dtype::Nullability;
 
     use super::*;
+    use crate::dynamic_dispatch::ScalarOp_ScalarOpCode_DICT;
+    use crate::dynamic_dispatch::SourceOp_SourceOpCode_RUNEND;
 
     #[rstest]
     #[case::equal_steps(buffer![0u64, 512, 1024])]
@@ -1270,6 +1308,268 @@ mod tests {
         assert!(!is_dyn_dispatch_cast_compatible(&cast));
         assert!(matches!(
             DispatchPlan::new(&cast, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::Unfused
+        ));
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty_zero_offset(0, 0, 4, 0)]
+    #[case::single_elem_zero_offset(1, 0, 4, SMEM_TILE_SIZE * 4)]
+    #[case::empty_nonzero_offset(0, 5, 4, SMEM_TILE_SIZE * 4)]
+    #[case::exact_single_chunk_boundary(1, 1023, 4, SMEM_TILE_SIZE * 4)]
+    #[case::crosses_chunk_boundary(2, 1023, 4, 2 * SMEM_TILE_SIZE * 4)]
+    #[case::crosses_chunk_boundary_u64(600, 500, 8, 2 * SMEM_TILE_SIZE * 8)]
+    #[case::saturates_on_overflow(u32::MAX, 500, 8, u32::MAX)]
+    fn test_smem_stage_bytes_bitunpack(
+        #[case] len: u32,
+        #[case] element_offset: u16,
+        #[case] output_elem_bytes: u32,
+        #[case] expected_bytes: u32,
+    ) {
+        let stage = Stage::bitunpack(0, ptype_to_tag(PType::U16), 8, element_offset, None);
+        assert_eq!(
+            FusedPlan::smem_stage_bytes(&stage, len, output_elem_bytes),
+            expected_bytes
+        );
+    }
+
+    #[rstest]
+    #[case::single_chunk(300, 200, false, false, 1)]
+    #[case::crosses_chunk_boundary(600, 600, false, false, 2)]
+    #[case::crosses_chunk_boundary_with_patches(600, 600, true, false, 2)]
+    #[case::crosses_chunk_boundary_with_for(600, 600, false, true, 2)]
+    fn test_dict_sliced_bitpacked_values_smem_offsets_and_reservation(
+        #[case] slice_start: usize,
+        #[case] slice_len: usize,
+        #[case] with_patches: bool,
+        #[case] with_for: bool,
+        #[case] expected_chunks: u32,
+    ) -> VortexResult<()> {
+        let mut ctx = PLAN_SESSION.create_execution_ctx();
+        let total_len = slice_start + slice_len + 128;
+        let raw_values: Vec<u32> = (0..total_len)
+            .map(|i| {
+                if with_patches && i % 250 == 0 {
+                    100_000
+                } else {
+                    (i as u32) % 16
+                }
+            })
+            .collect();
+        let values_prim = PrimitiveArray::new(Buffer::from(raw_values), Validity::NonNullable);
+        let values_bp = BitPacked::encode(&values_prim.into_array(), 4, &mut ctx)?;
+        assert_eq!(values_bp.patches().is_some(), with_patches);
+
+        let sliced = SliceArray::new(values_bp.into_array(), slice_start..slice_start + slice_len)
+            .into_array();
+        let values = if with_for {
+            FoR::try_new(sliced, 100u32.into())?.into_array()
+        } else {
+            sliced
+        };
+        let codes = PrimitiveArray::from_iter((0..64u32).map(|i| i % slice_len as u32));
+        let dict = DictArray::try_new(codes.into_array(), values)?.into_array();
+
+        let DispatchPlan::Fused(plan) =
+            DispatchPlan::new(&dict, CudaDispatchMode::DynDispatchOnly)?
+        else {
+            vortex_bail!("expected Fused plan for Dict with sliced BitPacked values");
+        };
+
+        let elem_bytes = PType::U32.byte_width() as u32;
+        let expected_offset = (slice_start as u32) % SMEM_TILE_SIZE;
+        let expected_stage_bytes = expected_chunks * SMEM_TILE_SIZE * elem_bytes;
+
+        assert_eq!(plan.stages.len(), 2);
+        let (values_stage, values_smem_offset, values_len) = &plan.stages[0];
+        assert_eq!(*values_smem_offset, 0);
+        assert_eq!(*values_len, slice_len as u32);
+        assert_eq!(
+            values_stage.bitunpack_element_offset(),
+            Some(expected_offset)
+        );
+
+        let (output_stage, output_smem_offset, _) = &plan.stages[1];
+        assert_eq!(*output_smem_offset, expected_stage_bytes);
+        assert_eq!(plan.smem_byte_cursor, expected_stage_bytes);
+        assert_eq!(
+            plan.dynamic_shared_mem_bytes(),
+            expected_stage_bytes + SMEM_TILE_SIZE * elem_bytes
+        );
+
+        let Some(StageOp::Ready(dict_op)) = output_stage.scalar_ops.last() else {
+            vortex_bail!("expected DICT scalar op on output stage");
+        };
+        assert_eq!(dict_op.op_code, ScalarOp_ScalarOpCode_DICT);
+        // SAFETY: `op_code == DICT` guarantees the `dict` union variant is active.
+        let values_read_offset = unsafe { dict_op.params.dict.values_smem_byte_offset };
+        assert_eq!(values_read_offset, expected_offset * elem_bytes);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_runend_multi_input_stages_sliced_bitpacked_smem_layout() -> VortexResult<()> {
+        let mut ctx = PLAN_SESSION.create_execution_ctx();
+        let num_runs = 400usize;
+        let ends_slice_start = 700usize;
+        let values_slice_start = 250usize;
+
+        // Strictly increasing u16 ends (narrower than u32 output values) spanning two chunks
+        // once sliced at offset 700 with length 400 (700 + 400 = 1100 > 1024).
+        let all_ends: Vec<u16> = (1..=(ends_slice_start + num_runs + 64))
+            .map(|i| i as u16)
+            .collect();
+        let ends_bp = BitPacked::encode(
+            &PrimitiveArray::new(Buffer::from(all_ends), Validity::NonNullable).into_array(),
+            11,
+            &mut ctx,
+        )?;
+        let ends_sliced = SliceArray::new(
+            ends_bp.into_array(),
+            ends_slice_start..ends_slice_start + num_runs,
+        )
+        .into_array();
+
+        let all_values: Vec<u32> = (0..(values_slice_start + num_runs + 64))
+            .map(|i| (i as u32) % 32)
+            .collect();
+        let values_bp = BitPacked::encode(
+            &PrimitiveArray::new(Buffer::from(all_values), Validity::NonNullable).into_array(),
+            5,
+            &mut ctx,
+        )?;
+        let values_sliced = SliceArray::new(
+            values_bp.into_array(),
+            values_slice_start..values_slice_start + num_runs,
+        )
+        .into_array();
+
+        let re = RunEnd::new(ends_sliced, values_sliced, &mut ctx).into_array();
+
+        let DispatchPlan::Fused(plan) = DispatchPlan::new(&re, CudaDispatchMode::DynDispatchOnly)?
+        else {
+            vortex_bail!("expected Fused plan for RunEnd with sliced BitPacked ends and values");
+        };
+
+        let elem_bytes = PType::U32.byte_width() as u32;
+        let ends_reserved = 2 * SMEM_TILE_SIZE * elem_bytes;
+        let values_reserved = SMEM_TILE_SIZE * elem_bytes;
+
+        assert_eq!(plan.stages.len(), 3);
+        assert_eq!(plan.stages[0].1, 0);
+        assert_eq!(plan.stages[0].2, num_runs as u32);
+        assert_eq!(plan.stages[0].0.bitunpack_element_offset(), Some(700));
+
+        assert_eq!(plan.stages[1].1, ends_reserved);
+        assert_eq!(plan.stages[1].2, num_runs as u32);
+        assert_eq!(plan.stages[1].0.bitunpack_element_offset(), Some(250));
+
+        let (output_stage, output_smem_offset, _) = &plan.stages[2];
+        assert_eq!(*output_smem_offset, ends_reserved + values_reserved);
+        assert_eq!(plan.smem_byte_cursor, ends_reserved + values_reserved);
+        assert_eq!(
+            plan.dynamic_shared_mem_bytes(),
+            ends_reserved + values_reserved + SMEM_TILE_SIZE * elem_bytes
+        );
+
+        assert_eq!(output_stage.source.op_code, SourceOp_SourceOpCode_RUNEND);
+        // SAFETY: `op_code == RUNEND` guarantees the `runend` union variant is active.
+        let runend = unsafe { output_stage.source.params.runend };
+        assert_eq!(runend.ends_smem_byte_offset, 700 * elem_bytes);
+        assert_eq!(
+            runend.values_smem_byte_offset,
+            ends_reserved + 250 * elem_bytes
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_runend_load_then_sliced_bitpacked_smem_offset() -> VortexResult<()> {
+        let mut ctx = PLAN_SESSION.create_execution_ctx();
+        let num_runs = 10usize;
+        let values_slice_start = 333usize;
+
+        let ends = PrimitiveArray::from_iter((1..=num_runs as u32).map(|i| i * 10)).into_array();
+        let all_values: Vec<u32> = (0..(values_slice_start + num_runs + 16))
+            .map(|i| (i as u32) % 16)
+            .collect();
+        let values_bp = BitPacked::encode(
+            &PrimitiveArray::new(Buffer::from(all_values), Validity::NonNullable).into_array(),
+            4,
+            &mut ctx,
+        )?;
+        let values_sliced = SliceArray::new(
+            values_bp.into_array(),
+            values_slice_start..values_slice_start + num_runs,
+        )
+        .into_array();
+
+        let re = RunEnd::new(ends, values_sliced, &mut ctx).into_array();
+        let DispatchPlan::Fused(plan) = DispatchPlan::new(&re, CudaDispatchMode::DynDispatchOnly)?
+        else {
+            vortex_bail!("expected Fused plan for RunEnd with LOAD ends and sliced BP values");
+        };
+
+        let elem_bytes = PType::U32.byte_width() as u32;
+        let ends_reserved = num_runs as u32 * elem_bytes;
+        let values_reserved = SMEM_TILE_SIZE * elem_bytes;
+
+        assert_eq!(plan.stages[0].1, 0);
+        assert_eq!(plan.stages[1].1, ends_reserved);
+        assert_eq!(plan.stages[2].1, ends_reserved + values_reserved);
+
+        assert_eq!(
+            plan.stages[2].0.source.op_code,
+            SourceOp_SourceOpCode_RUNEND
+        );
+        // SAFETY: `op_code == RUNEND` guarantees the `runend` union variant is active.
+        let runend = unsafe { plan.stages[2].0.source.params.runend };
+        assert_eq!(runend.ends_smem_byte_offset, 0);
+        assert_eq!(
+            runend.values_smem_byte_offset,
+            ends_reserved + (values_slice_start as u32) * elem_bytes
+        );
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::u32_10_vs_11_chunks(PType::U32, 10_000, 500)]
+    #[case::u64_4_vs_5_chunks(PType::U64, 4_000, 500)]
+    fn test_sliced_bitpacked_input_stage_exceeds_shared_mem_limit(
+        #[case] ptype: PType,
+        #[case] slice_len: usize,
+        #[case] slice_offset: usize,
+    ) -> VortexResult<()> {
+        let mut ctx = PLAN_SESSION.create_execution_ctx();
+        let total_len = slice_offset + slice_len;
+        let values_prim = match ptype {
+            PType::U32 => PrimitiveArray::from_iter((0..total_len).map(|i| (i as u32) % 16)),
+            PType::U64 => PrimitiveArray::from_iter((0..total_len).map(|i| (i as u64) % 16)),
+            other => vortex_bail!("unexpected ptype {other}"),
+        };
+        let values_bp = BitPacked::encode(&values_prim.into_array(), 4, &mut ctx)?.into_array();
+        let codes = PrimitiveArray::from_iter([0u16, 1, 2, 3]).into_array();
+
+        // Unshifted slice fits within 48 KB shared memory.
+        let unshifted = SliceArray::new(values_bp.clone(), 0..slice_len).into_array();
+        let dict_unshifted = DictArray::try_new(codes.clone(), unshifted)?.into_array();
+        assert!(matches!(
+            DispatchPlan::new(&dict_unshifted, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::Fused(_)
+        ));
+
+        // Shifting by `slice_offset` pushes `(offset % 1024) + len` across an extra FastLanes
+        // chunk boundary, exceeding the 48 KB per-block shared memory limit.
+        let shifted =
+            SliceArray::new(values_bp, slice_offset..slice_offset + slice_len).into_array();
+        let dict_shifted = DictArray::try_new(codes, shifted)?.into_array();
+        assert!(matches!(
+            DispatchPlan::new(&dict_shifted, CudaDispatchMode::DynDispatchOnly)?,
             DispatchPlan::Unfused
         ));
 
