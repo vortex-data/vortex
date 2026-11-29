@@ -69,7 +69,6 @@ use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 
 use super::cache::CachedVortexMetadata;
-use super::cache::ObjectGeneration;
 use super::cache::is_cached_metadata_valid;
 use super::sink::VortexSink;
 use super::source::VortexSource;
@@ -551,12 +550,10 @@ impl FileFormat for VortexFormat {
                         .open_read(reader)
                         .await?;
 
-                    // Cache the metadata when the object has a reliable generation
-                    if ObjectGeneration::has_reliable_metadata(&object) {
-                        let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
-                        let entry = CachedFileMetadataEntry::new(object.clone(), cached_metadata);
-                        cache.put(&object.location, entry);
-                    }
+                    // Cache the metadata
+                    let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
+                    let entry = CachedFileMetadataEntry::new(object.clone(), cached_metadata);
+                    cache.put(&object.location, entry);
 
                     let inferred_schema = session.arrow().to_arrow_schema(vxf.dtype())?;
                     VortexResult::Ok((object.location, inferred_schema))
@@ -638,12 +635,10 @@ impl FileFormat for VortexFormat {
                             ))
                         })?;
 
-                    // Cache the metadata when the object has a reliable generation
-                    if ObjectGeneration::has_reliable_metadata(&object) {
-                        let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
-                        let entry = CachedFileMetadataEntry::new(object.clone(), file_metadata);
-                        file_metadata_cache.put(&object.location, entry);
-                    }
+                    // Cache the metadata
+                    let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
+                    let entry = CachedFileMetadataEntry::new(object.clone(), file_metadata);
+                    file_metadata_cache.put(&object.location, entry);
 
                     (
                         vxf.dtype().clone(),

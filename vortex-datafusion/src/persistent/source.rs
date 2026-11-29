@@ -209,17 +209,17 @@ pub struct VortexSource {
     df_metrics: ExecutionPlanMetricsSet,
     /// Shared layout readers keyed by path with their object generation so replacements overwrite
     /// stale entries while concurrent partitions of the same file generation share one reader.
-    layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
+    pub(crate) layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
     /// Shared V2 segment sources keyed by path with their object generation, alive only while a
     /// scan reads the file.
-    segment_sources: Arc<FileCache<Weak<dyn SegmentSource>>>,
-    scan_caches: Arc<FileCache<WeakScanCache>>,
+    pub(crate) segment_sources: Arc<FileCache<Weak<dyn SegmentSource>>>,
+    pub(crate) scan_caches: Arc<FileCache<WeakScanCache>>,
     /// The chunks in flight that the V2 scans of all partitions share: about four per core.
     chunk_budget: ChunkBudget,
     /// Shared full-file natural splits keyed by path with their object generation.
-    natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
+    pub(crate) natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
     /// Shared physical Arrow schemas of each file, keyed by path with their object generation.
-    file_schemas: Arc<FileCache<SchemaRef>>,
+    pub(crate) file_schemas: Arc<FileCache<SchemaRef>>,
     /// The Vortex expression of each dynamic filter of the predicate, keyed by the filter.
     dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
     expression_converter: Arc<dyn ExpressionConverter>,
