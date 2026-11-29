@@ -328,16 +328,11 @@ impl LayoutReaderFactory for VortexFileReaderFactory {
 mod tests {
     use std::fmt;
     use std::ops::Range;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
 
-    use futures::future::BoxFuture;
     use rstest::rstest;
     use vortex_array::IntoArray;
-    use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::Nullability;
     use vortex_array::stats::Precision;
-    use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_buffer::buffer;
@@ -353,138 +348,6 @@ mod tests {
     use super::*;
     use crate::WriteOptionsSessionExt;
 
-    struct MetadataFileSystem {
-        bytes: ByteBuffer,
-    }
-
-    impl fmt::Debug for MetadataFileSystem {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("MetadataFileSystem").finish()
-        }
-    }
-
-    #[async_trait]
-    impl FileSystem for MetadataFileSystem {
-        fn list(&self, _prefix: &str) -> stream::BoxStream<'_, VortexResult<FileListing>> {
-            stream::empty().boxed()
-        }
-
-        async fn head(&self, path: &str) -> VortexResult<Option<FileListing>> {
-            Ok((path == "metadata.vortex").then_some(FileListing {
-                path: path.to_string(),
-                size: Some(self.bytes.len() as u64),
-            }))
-        }
-
-        async fn open_read(&self, _path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
-            Ok(Arc::new(self.bytes.clone()))
-        }
-
-        async fn delete(&self, _path: &str) -> VortexResult<()> {
-            Ok(())
-        }
-    }
-
-    async fn assert_cached_footer_metadata_order(default_first: bool) -> VortexResult<()> {
-        let session = VortexSession::empty()
-            .with::<LayoutSession>()
-            .with::<RuntimeSession>()
-            .with::<MultiFileSession>();
-        crate::register_default_encodings(&session);
-        crate::enable_all_registered_array_encodings(&session);
-
-        let expected = ByteBuffer::copy_from(b"cached metadata");
-        let mut output = ByteBufferMut::empty();
-        session
-            .write_options()
-            .with_metadata_segment("key", expected.clone())
-            .write(&mut output, buffer![1u32].into_array().to_array_stream())
-            .await?;
-        let fs: FileSystemRef = Arc::new(MetadataFileSystem {
-            bytes: ByteBuffer::from(output),
-        });
-        let listing = FileListing {
-            path: "metadata.vortex".to_string(),
-            size: None,
-        };
-        let default_options = |options: VortexOpenOptions| options;
-        let metadata_options = |options: VortexOpenOptions| options.include_metadata();
-
-        if default_first {
-            let default = open_file(&fs, &listing, &session, &default_options).await?;
-            assert!(default.metadata_segment("key").is_none());
-            let included = open_file(&fs, &listing, &session, &metadata_options).await?;
-            assert_eq!(
-                included.metadata_segment("key").map(ByteBuffer::as_slice),
-                Some(expected.as_slice())
-            );
-        } else {
-            let included = open_file(&fs, &listing, &session, &metadata_options).await?;
-            assert_eq!(
-                included.metadata_segment("key").map(ByteBuffer::as_slice),
-                Some(expected.as_slice())
-            );
-            let default = open_file(&fs, &listing, &session, &default_options).await?;
-            assert!(default.metadata_segment("key").is_none());
-        }
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_cached_footer_default_then_metadata_is_order_independent() -> VortexResult<()> {
-        assert_cached_footer_metadata_order(true).await
-    }
-
-    #[tokio::test]
-    async fn test_cached_footer_metadata_then_default_is_order_independent() -> VortexResult<()> {
-        assert_cached_footer_metadata_order(false).await
-    }
-
-    /// Counts the bytes read through it.
-    #[derive(Clone)]
-    struct CountingRead {
-        inner: ByteBuffer,
-        bytes_read: Arc<AtomicUsize>,
-    }
-
-    impl VortexReadAt for CountingRead {
-        fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
-            self.inner.size()
-        }
-
-        fn read_at(
-            &self,
-            offset: u64,
-            length: usize,
-            alignment: Alignment,
-        ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
-            self.bytes_read.fetch_add(length, Ordering::Relaxed);
-            self.inner.read_at(offset, length, alignment)
-        }
-
-        fn concurrency(&self) -> usize {
-            self.inner.concurrency()
-        }
-    }
-
-    async fn written_file(
-        session: &VortexSession,
-        metadata: ByteBuffer,
-    ) -> VortexResult<VortexFile> {
-        let mut output = ByteBufferMut::empty();
-        session
-            .write_options()
-            .with_metadata_segment("key", metadata)
-            .write(&mut output, buffer![1u32].into_array().to_array_stream())
-            .await?;
-
-        session
-            .open_options()
-            .include_metadata()
-            .open_buffer(ByteBuffer::from(output))
-    }
-
     fn metadata_session() -> VortexSession {
         let session = VortexSession::empty()
             .with::<LayoutSession>()
@@ -495,18 +358,58 @@ mod tests {
         session
     }
 
-    #[tokio::test]
-    async fn test_entry_without_metadata_keeps_cached_metadata() -> VortexResult<()> {
-        let session = metadata_session();
-        let file = written_file(&session, ByteBuffer::copy_from(b"cached metadata")).await?;
+    async fn write_metadata_file(
+        session: &VortexSession,
+        metadata: ByteBuffer,
+    ) -> VortexResult<ByteBuffer> {
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_metadata_segment("key", metadata)
+            .write(&mut bytes, buffer![1u32].into_array().to_array_stream())
+            .await?;
+        Ok(bytes.freeze())
+    }
 
-        session.multi_file().put_file(
-            "file",
-            CachedFile {
-                footer: file.footer().clone(),
-                metadata: Some(Arc::clone(file.metadata())),
-            },
-        );
+    async fn open_cached_file(
+        session: &VortexSession,
+        bytes: ByteBuffer,
+        include_metadata: bool,
+    ) -> VortexResult<VortexFile> {
+        open_cached(session, Some("file"), Arc::new(bytes), None, &|opts| {
+            opts.with_include_metadata(include_metadata)
+        })
+        .await
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cached_metadata_respects_open_options(
+        #[values(false, true)] metadata_first: bool,
+    ) -> VortexResult<()> {
+        let session = metadata_session();
+        let expected = ByteBuffer::copy_from(b"cached metadata");
+        let bytes = write_metadata_file(&session, expected.clone()).await?;
+
+        for include in [metadata_first, !metadata_first] {
+            let file = open_cached_file(&session, bytes.clone(), include).await?;
+            assert_eq!(file.metadata_segment("key"), include.then_some(&expected));
+        }
+
+        // An empty source makes any attempt to reread the footer or metadata fail.
+        let cached = open_cached_file(&session, ByteBuffer::empty(), true).await?;
+        assert_eq!(cached.metadata_segment("key"), Some(&expected));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn footer_only_insert_keeps_cached_metadata() -> VortexResult<()> {
+        let session = metadata_session();
+        let expected = ByteBuffer::copy_from(b"cached metadata");
+        let bytes = write_metadata_file(&session, expected.clone()).await?;
+        let file = open_cached_file(&session, bytes, true).await?;
+
+        // A concurrent footer-only open can finish after the metadata open.
         session.multi_file().put_file(
             "file",
             CachedFile {
@@ -514,98 +417,20 @@ mod tests {
                 metadata: None,
             },
         );
-
-        let cached = session.multi_file().get_file("file");
-        assert_eq!(
-            cached.and_then(|cached| cached.metadata),
-            Some(Arc::clone(file.metadata()))
-        );
+        let cached = open_cached_file(&session, ByteBuffer::empty(), true).await?;
+        assert_eq!(cached.metadata_segment("key"), Some(&expected));
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_large_metadata_is_not_cached() -> VortexResult<()> {
+    async fn large_metadata_only_caches_the_footer() -> VortexResult<()> {
         let session = metadata_session();
-        let large = ByteBuffer::from(vec![0u8; 2 * 1024 * 1024]);
-        let file = written_file(&session, large).await?;
-
-        session.multi_file().put_file(
-            "file",
-            CachedFile {
-                footer: file.footer().clone(),
-                metadata: Some(Arc::clone(file.metadata())),
-            },
-        );
-
+        let expected = ByteBuffer::zeroed(2 * 1024 * 1024);
+        let bytes = write_metadata_file(&session, expected.clone()).await?;
+        let file = open_cached_file(&session, bytes, true).await?;
+        assert_eq!(file.metadata_segment("key"), Some(&expected));
         let cached = session.multi_file().get_file("file");
-        assert!(cached.is_some_and(|cached| cached.metadata.is_none()));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_cached_metadata_is_read_once() -> VortexResult<()> {
-        let session = VortexSession::empty()
-            .with::<LayoutSession>()
-            .with::<RuntimeSession>()
-            .with::<MultiFileSession>();
-        crate::register_default_encodings(&session);
-        crate::enable_all_registered_array_encodings(&session);
-
-        let expected = ByteBuffer::copy_from(b"cached metadata");
-        let mut output = ByteBufferMut::empty();
-        session
-            .write_options()
-            .with_metadata_segment("key", expected.clone())
-            .write(&mut output, buffer![1u32].into_array().to_array_stream())
-            .await?;
-        let bytes = ByteBuffer::from(output);
-        let bytes_read = Arc::new(AtomicUsize::new(0));
-        let reader = CountingRead {
-            inner: bytes.clone(),
-            bytes_read: Arc::clone(&bytes_read),
-        };
-        let size = Some(bytes.len() as u64);
-        let default_options = |options: VortexOpenOptions| options;
-        let metadata_options = |options: VortexOpenOptions| options.include_metadata();
-
-        // The first open caches the footer only, so the first metadata open must read the
-        // metadata segment.
-        open_cached(
-            &session,
-            Some("file"),
-            Arc::new(reader.clone()),
-            size,
-            &default_options,
-        )
-        .await?;
-        let first = open_cached(
-            &session,
-            Some("file"),
-            Arc::new(reader.clone()),
-            size,
-            &metadata_options,
-        )
-        .await?;
-        assert_eq!(
-            first.metadata_segment("key").map(ByteBuffer::as_slice),
-            Some(expected.as_slice())
-        );
-
-        let before = bytes_read.load(Ordering::Relaxed);
-        let second = open_cached(
-            &session,
-            Some("file"),
-            Arc::new(reader),
-            size,
-            &metadata_options,
-        )
-        .await?;
-        assert_eq!(
-            second.metadata_segment("key").map(ByteBuffer::as_slice),
-            Some(expected.as_slice())
-        );
-        assert_eq!(bytes_read.load(Ordering::Relaxed), before);
-
+        assert!(cached.is_some_and(|file| file.metadata.is_none()));
         Ok(())
     }
 
