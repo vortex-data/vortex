@@ -4,6 +4,7 @@
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
+use vortex_mask::MaskValuesRef;
 
 use super::cast::casts_non_null_values_losslessly;
 use crate::ArrayRef;
@@ -69,7 +70,7 @@ pub(super) fn select_codes(
         Mask::Values(mask) => {
             // A null code selects no value. Evaluate only the valid rows, then restore the gaps.
             let compact_codes = codes
-                .filter(Mask::Values(mask.clone()))?
+                .filter(Mask::Values(MaskValuesRef::clone(&mask)))?
                 .cast(codes.dtype().as_nonnullable())?;
             let selected = take_through_scalar_fns(values, &compact_codes)?;
             let mut positions = BufferMut::<u64>::zeroed_in(codes.len(), ctx.allocator().clone());
