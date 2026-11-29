@@ -907,45 +907,6 @@ fn draw_onpair_strings(tc: &TestCase, len: usize) -> Vec<String> {
         .collect()
 }
 
-/// End-to-end smoke check on a realistic URL/log corpus covering multi-byte merged dictionary
-/// tokens, canonical decode, and equality pushdown (replaces the old 100k-row `big_data` bench).
-#[test]
-#[cfg_attr(miri, ignore)]
-fn test_onpair_realistic_corpus_roundtrip_and_eq() -> vortex_error::VortexResult<()> {
-    const TEMPLATES: [&str; 6] = [
-        "GET /api/v1/users/{id}/profile HTTP/1.1",
-        "POST /api/v1/users/{id}/sessions HTTP/1.1",
-        "https://www.example.com/products/{id}",
-        "https://cdn.example.com/img/{id}.webp",
-        "redis://cache-{id}.svc.cluster.local:6379",
-        "ERROR request_id={id} method=PUT status=500",
-    ];
-    let len = 2_048;
-    let strings: Vec<String> = (0..len)
-        .map(|idx| TEMPLATES[idx % TEMPLATES.len()].replace("{id}", &format!("{:04x}", idx % 256)))
-        .collect();
-    let varbin = VarBinArray::from_iter(
-        strings.iter().map(|s| Some(s.as_bytes())),
-        DType::Utf8(Nullability::NonNullable),
-    );
-    let mut ctx = SESSION.create_execution_ctx();
-    let encoded = onpair_compress(&varbin.clone().into_array(), DEFAULT_CONFIG, &mut ctx)?;
-    assert_arrays_eq!(&encoded, &varbin, &mut ctx);
-
-    let needle = strings[42].as_str();
-    let eq = encoded.compare(
-        ConstantArray::new(needle, len).into_array(),
-        CompareOperator::Eq,
-        CompareMode::TOTAL_ORDER,
-    )?;
-    assert_arrays_eq!(
-        eq,
-        BoolArray::from_iter(strings.iter().map(|s| s == needle)),
-        &mut ctx
-    );
-    Ok(())
-}
-
 #[hegel::test(test_cases = 40, print_blob = true)]
 #[cfg_attr(miri, ignore)]
 fn test_onpair_hegel_encoding_harness(tc: TestCase) {

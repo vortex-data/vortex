@@ -267,7 +267,10 @@ mod tests {
         let owned_encoded = zigzag_encode(prim.as_view())
             .vortex_expect("zigzag_encode")
             .into_array();
-        assert_arrays_eq!(owned_encoded, &prim, &mut ctx);
+        let owned_decoded = owned_encoded
+            .execute::<PrimitiveArray>(&mut ctx)
+            .vortex_expect("owned zigzag decode");
+        assert_arrays_eq!(owned_decoded, &prim, &mut ctx);
 
         // Exercise shared Arc out-of-place decode, slicing, serde, compare, and chained ops.
         let encoded = zigzag_encode(prim.as_view())
