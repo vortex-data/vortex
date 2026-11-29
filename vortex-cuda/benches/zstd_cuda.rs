@@ -84,9 +84,9 @@ async fn execute_zstd_kernel(
     let start_event = ctx
         .new_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))
         .map_err(|e| vortex_err!("Failed to create start event: {:?}", e))?;
-    start_event
-        .record(stream)
-        .map_err(|e| vortex_err!("Failed to record start event: {:?}", e))?;
+    let end_event = ctx
+        .new_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))
+        .map_err(|e| vortex_err!("Failed to create end event: {:?}", e))?;
 
     let mut guards = CudaReadGuards::with_capacity(exec.device_frame_handles.len() + 8);
     for handle in &exec.device_frame_handles {
@@ -118,6 +118,10 @@ async fn execute_zstd_kernel(
         .map_err(|e| vortex_err!("Failed to access statuses: {e}"))?;
     guards.push(record_statuses);
 
+    start_event
+        .record(stream)
+        .map_err(|e| vortex_err!("Failed to record start event: {:?}", e))?;
+
     // Launch the kernel
     let launch = unsafe {
         nvcomp_zstd::decompress_async(
@@ -134,15 +138,15 @@ async fn execute_zstd_kernel(
         )
         .map_err(|e| vortex_err!("nvcomp decompress_async failed: {e}"))
     };
+    let end_record = launch.as_ref().ok().map(|()| {
+        end_event
+            .record(stream)
+            .map_err(|e| vortex_err!("Failed to record end event: {:?}", e))
+    });
     guards.finish_after(launch, "ZSTD buffer access")?;
-
-    let end_event = ctx
-        .new_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))
-        .map_err(|e| vortex_err!("Failed to create end event: {:?}", e))?;
-
-    end_event
-        .record(stream)
-        .map_err(|e| vortex_err!("Failed to record end event: {:?}", e))?;
+    if let Some(record_result) = end_record {
+        record_result?;
+    }
 
     let elapsed_ms = start_event
         .elapsed_ms(&end_event)

@@ -979,7 +979,7 @@ mod tests {
     }
 
     #[crate::test]
-    fn read_guard_orders_cross_stream_free_after_enqueued_work() -> VortexResult<()> {
+    fn test_read_guard_orders_cross_stream_free_after_enqueued_work() -> VortexResult<()> {
         let context = CudaContext::new_non_primary(0, 0).map_err(VortexError::external)?;
         let cuda_session = CudaSession::with_context(context).with_stream_pool_capacity(2);
         let session = VortexSession::empty().with_some(cuda_session);
@@ -1004,13 +1004,15 @@ mod tests {
             // `gate` is released.
             let gate = block_stream(&read_stream)?;
             guards.finish()?;
-            drop(buffer);
 
             let alloc_stream = alloc_ctx.stream().clone();
             let (started, starting) = channel();
             let (finished, completion) = channel();
             scope.spawn(move || {
                 started.send(()).unwrap();
+                // Drop inside the worker thread: without async memory pools, `free_raw`
+                // synchronizes `alloc_stream` directly inside `drop(buffer)`.
+                drop(buffer);
                 let sync_result = alloc_stream.synchronize();
                 let _ = finished.send(sync_result);
             });
