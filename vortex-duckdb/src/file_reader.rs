@@ -205,6 +205,7 @@ pub fn reader_bind(file: &OpenFileReader, result: &mut BindResultRef) -> VortexR
         has_non_optional_filter: AtomicBool::new(false),
         aggregates: vec![],
         no_footer_caches: false,
+        scan_v2: crate::scan_v2(),
     })
 }
 

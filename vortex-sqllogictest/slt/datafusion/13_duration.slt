@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Duration temporal extension dtype roundtrip and filter pushdown (#12047).
+
+include ../setup.slt.no
+
+query I
+COPY (
+    SELECT
+        id,
+        arrow_cast(secs, 'Duration(Second)') AS d_s,
+        arrow_cast(millis, 'Duration(Millisecond)') AS d_ms,
+        arrow_cast(micros, 'Duration(Microsecond)') AS d_us,
+        arrow_cast(nanos, 'Duration(Nanosecond)') AS d_ns
+    FROM (VALUES
+        (1, -5, -5000, -5000000, -5000000000),
+        (2, 0, 0, 0, 0),
+        (3, 42, 42500, 42500123, 42500123456),
+        (4, CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT))
+    ) AS t(id, secs, millis, micros, nanos)
+) TO '${WORK_DIR}/duration.vortex'
+STORED AS VORTEX;
+----
+4
+
+query IIIII
+SELECT
+    id,
+    arrow_cast(d_s, 'Int64'),
+    arrow_cast(d_ms, 'Int64'),
+    arrow_cast(d_us, 'Int64'),
+    arrow_cast(d_ns, 'Int64')
+FROM '${WORK_DIR}/duration.vortex'
+ORDER BY id;
+----
+1 -5 -5000 -5000000 -5000000000
+2 0 0 0 0
+3 42 42500 42500123 42500123456
+4 NULL NULL NULL NULL
+
+query I
+SELECT id FROM '${WORK_DIR}/duration.vortex'
+WHERE d_s = arrow_cast(42, 'Duration(Second)')
+ORDER BY id;
+----
+3
+
+query I
+SELECT id FROM '${WORK_DIR}/duration.vortex'
+WHERE d_ms > arrow_cast(0, 'Duration(Millisecond)')
+ORDER BY id;
+----
+3
+
+query I
+SELECT id FROM '${WORK_DIR}/duration.vortex'
+WHERE d_us <= arrow_cast(0, 'Duration(Microsecond)')
+ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM '${WORK_DIR}/duration.vortex'
+WHERE d_ns IS NULL
+ORDER BY id;
+----
+4
+
+query II
+SELECT
+    arrow_cast(MIN(d_s), 'Int64'),
+    arrow_cast(MAX(d_s), 'Int64')
+FROM '${WORK_DIR}/duration.vortex';
+----
+-5 42

@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# FixedSizeBinary SQL integration contract (#11980).
+# Plain Arrow FixedSizeBinary(N) write/read support in vortex-arrow is not yet wired up
+# (see #12238); verify that unsupported FixedSizeBinary writes fail cleanly instead of panicking
+# and that casting a Vortex binary column through FixedSizeBinary in filter/projection predicates
+# works under both scan_v1 and scan_v2.
+
+include ../setup.slt.no
+
+statement error Arrow data type not supported: FixedSizeBinary\(4\)
+COPY (
+    SELECT arrow_cast(X'deadbeef', 'FixedSizeBinary(4)') AS f4
+) TO '${WORK_DIR}/fixed_size_binary_unsupported.vortex'
+STORED AS VORTEX;
+
+query I
+COPY (
+    SELECT id, b
+    FROM (VALUES
+        (1, X'00000000'),
+        (2, X'deadbeef'),
+        (3, X'cafebabe'),
+        (4, CAST(NULL AS BYTEA))
+    ) AS t(id, b)
+) TO '${WORK_DIR}/binary_for_fsb.vortex'
+STORED AS VORTEX;
+----
+4
+
+# Filtering and projecting a Vortex binary column cast to FixedSizeBinary(4) must not panic
+# during predicate pushdown analysis and must preserve exact byte values.
+query IT
+SELECT id, encode(arrow_cast(arrow_cast(b, 'Binary'), 'FixedSizeBinary(4)'), 'hex')
+FROM '${WORK_DIR}/binary_for_fsb.vortex'
+WHERE arrow_cast(arrow_cast(b, 'Binary'), 'FixedSizeBinary(4)') = arrow_cast(X'deadbeef', 'FixedSizeBinary(4)')
+ORDER BY id;
+----
+2 deadbeef
+
+query I
+SELECT id
+FROM '${WORK_DIR}/binary_for_fsb.vortex'
+WHERE arrow_cast(arrow_cast(b, 'Binary'), 'FixedSizeBinary(4)') != arrow_cast(X'deadbeef', 'FixedSizeBinary(4)')
+ORDER BY id;
+----
+1
+3
+
+query I
+SELECT id
+FROM '${WORK_DIR}/binary_for_fsb.vortex'
+WHERE arrow_cast(arrow_cast(b, 'Binary'), 'FixedSizeBinary(4)') IS NULL
+ORDER BY id;
+----
+4

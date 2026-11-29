@@ -24,6 +24,7 @@ use sqllogictest::strict_column_validator;
 use vortex::VortexSessionDefault;
 use vortex::editions::CORE_2026_08_3;
 use vortex::editions::EditionSessionExt;
+use vortex::editions::UNSTABLE;
 use vortex::session::VortexSession;
 use vortex_datafusion::VortexFormatFactory;
 use vortex_datafusion::VortexTableOptions;
@@ -48,6 +49,19 @@ enum Mode {
     Complete,
 }
 
+/// Which Vortex scan executor to exercise for a trial.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanVersion {
+    V1,
+    V2,
+}
+
+impl ScanVersion {
+    fn is_v2(self) -> bool {
+        matches!(self, Self::V2)
+    }
+}
+
 /// Builds a multi-threaded Tokio runtime for one DataFusion test file.
 ///
 /// Each file gets its own runtime, so files stay isolated from each other. The
@@ -61,7 +75,12 @@ fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 }
 
 /// Runs or completes a single `.slt` file against DataFusion.
-fn drive_datafusion(path: &Path, work_dir: &Path, mode: Mode) -> anyhow::Result<()> {
+fn drive_datafusion(
+    path: &Path,
+    work_dir: &Path,
+    mode: Mode,
+    scan_version: ScanVersion,
+) -> anyhow::Result<()> {
     reset_dir(work_dir)?;
     let _guard = WorkDirGuard::new(work_dir.to_path_buf());
     // Windows get us backslashes slashes but Duckdb produces forward slashes
@@ -70,11 +89,14 @@ fn drive_datafusion(path: &Path, work_dir: &Path, mode: Mode) -> anyhow::Result<
     let rt = build_runtime()?;
     rt.block_on(async {
         // Keep EXPLAIN plans independent of the host's CPU count.
+        let mut options = VortexTableOptions::default();
+        options.scan_v2 = scan_version.is_v2();
         let config = SessionConfig::default()
             .with_target_partitions(4)
-            .with_option_extension(VortexTableOptions::default());
+            .with_option_extension(options);
         let vortex_session = VortexSession::default();
         vortex_session.enable_edition(CORE_2026_08_3)?;
+        vortex_session.enable_edition(UNSTABLE)?;
         let factory = Arc::new(VortexFormatFactory::new_with_session(vortex_session));
         let session_state_builder = SessionStateBuilder::new()
             .with_config(config)
@@ -108,7 +130,12 @@ fn drive_datafusion(path: &Path, work_dir: &Path, mode: Mode) -> anyhow::Result<
 }
 
 /// Runs or completes a single `.slt` file against DuckDB.
-fn drive_duckdb(path: &Path, work_dir: &Path, mode: Mode) -> anyhow::Result<()> {
+fn drive_duckdb(
+    path: &Path,
+    work_dir: &Path,
+    mode: Mode,
+    scan_version: ScanVersion,
+) -> anyhow::Result<()> {
     reset_dir(work_dir)?;
     let _guard = WorkDirGuard::new(work_dir.to_path_buf());
     // Windows get us backslashes slashes but Duckdb produces forward slashes
@@ -119,8 +146,10 @@ fn drive_duckdb(path: &Path, work_dir: &Path, mode: Mode) -> anyhow::Result<()> 
     // that complete its I/O and stalls forever (#9817). `AsyncDB::run` for DuckDB is synchronous
     // and no DuckDB `.slt` uses the `sleep` or `system` directives, so nothing here needs Tokio.
     futures::executor::block_on(async {
+        let scan_v2 = scan_version.is_v2();
         let mut runner = Runner::new(|| async {
-            DuckDB::try_new().map(|db| PathNormalizing::new(db, work_dir.clone()))
+            DuckDB::try_new_with_scan_v2(scan_v2)
+                .map(|db| PathNormalizing::new(db, work_dir.clone()))
         });
         runner.set_var(WORK_DIR_VAR.to_string(), work_dir.clone());
         runner.add_label("duckdb");
@@ -182,6 +211,13 @@ const GENERATED_DATASETS: &[(&str, &str)] = &[
     ("job", "job/data/cast_info"),
 ];
 
+/// Whether `path` belongs to one of the generated benchmark suites.
+fn is_generated_dataset(path: &Path) -> bool {
+    GENERATED_DATASETS
+        .iter()
+        .any(|(dir, _)| path.components().any(|c| c.as_os_str() == *dir))
+}
+
 /// Whether `path` belongs to a generated-data suite whose data is absent.
 fn missing_generated_data(path: &Path) -> bool {
     GENERATED_DATASETS.iter().any(|(dir, fixture)| {
@@ -190,6 +226,15 @@ fn missing_generated_data(path: &Path) -> bool {
                 .into_iter()
                 .all(|format| SLT_ROOT.join(format!("{fixture}.{format}")).exists())
     })
+}
+
+/// Whether `path` is a redundant `parquet.slt` benchmark suite on a pull request.
+///
+/// `parity.slt` already checks Parquet-vs-Vortex equivalence on PRs; full Parquet
+/// benchmark suites still run on `develop` pushes and locally.
+fn skip_parquet_suite_on_pr(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "parquet.slt")
+        && std::env::var("GITHUB_EVENT_NAME").as_deref() == Ok("pull_request")
 }
 
 /// Rewrites the expected output of each file in place, completing from a single
@@ -214,10 +259,20 @@ fn complete_files(args: &Arguments, files: &[PathBuf], slt_root: &Path) -> anyho
         // everything else (including files that also run on DuckDB).
         if path.components().any(|c| c.as_os_str() == "duckdb") {
             let test_name = format!("slt::duckdb::{name}");
-            drive_duckdb(path, &work_dir_for(&test_name), Mode::Complete)?;
+            drive_duckdb(
+                path,
+                &work_dir_for(&test_name),
+                Mode::Complete,
+                ScanVersion::V1,
+            )?;
         } else {
             let test_name = format!("slt::datafusion::{name}");
-            drive_datafusion(path, &work_dir_for(&test_name), Mode::Complete)?;
+            drive_datafusion(
+                path,
+                &work_dir_for(&test_name),
+                Mode::Complete,
+                ScanVersion::V1,
+            )?;
         }
         eprintln!("completed {name}");
     }
@@ -253,37 +308,50 @@ fn main() -> anyhow::Result<ExitCode> {
         let (run_datafusion, run_duckdb) = engines_for(&path);
         // Generated-data trials (TPC-H, TPC-DS, ClickBench, StatPopGen, JOB) are ignored (rather
         // than removed) when the data is absent, so `--list` and the run summary
-        // still account for them.
-        let ignored = missing_generated_data(&path);
+        // still account for them. Redundant `parquet.slt` suites are also ignored on PRs.
+        let ignored = missing_generated_data(&path) || skip_parquet_suite_on_pr(&path);
+        let scan_versions: &[ScanVersion] = if is_generated_dataset(&path) {
+            &[ScanVersion::V1]
+        } else {
+            &[ScanVersion::V1, ScanVersion::V2]
+        };
         let name = path
             .strip_prefix(SLT_ROOT.as_path())
             .unwrap_or(&path)
             .display()
             .to_string();
 
-        if run_datafusion {
-            let path = path.clone();
-            let test_name = format!("slt::datafusion::{name}");
-            let work_dir = work_dir_for(&test_name);
-            trials.push(
-                Trial::test(test_name, move || {
-                    drive_datafusion(&path, &work_dir, Mode::Run)
-                        .map_err(|e| Failed::from(e.to_string()))
-                })
-                .with_ignored_flag(ignored),
-            );
-        }
+        for &scan_version in scan_versions {
+            let prefix = match scan_version {
+                ScanVersion::V1 => "",
+                ScanVersion::V2 => "scan_v2::",
+            };
 
-        if run_duckdb {
-            let test_name = format!("slt::duckdb::{name}");
-            let work_dir = work_dir_for(&test_name);
-            trials.push(
-                Trial::test(test_name, move || {
-                    drive_duckdb(&path, &work_dir, Mode::Run)
-                        .map_err(|e| Failed::from(e.to_string()))
-                })
-                .with_ignored_flag(ignored),
-            );
+            if run_datafusion {
+                let path = path.clone();
+                let test_name = format!("slt::datafusion::{prefix}{name}");
+                let work_dir = work_dir_for(&test_name);
+                trials.push(
+                    Trial::test(test_name, move || {
+                        drive_datafusion(&path, &work_dir, Mode::Run, scan_version)
+                            .map_err(|e| Failed::from(e.to_string()))
+                    })
+                    .with_ignored_flag(ignored),
+                );
+            }
+
+            if run_duckdb {
+                let path = path.clone();
+                let test_name = format!("slt::duckdb::{prefix}{name}");
+                let work_dir = work_dir_for(&test_name);
+                trials.push(
+                    Trial::test(test_name, move || {
+                        drive_duckdb(&path, &work_dir, Mode::Run, scan_version)
+                            .map_err(|e| Failed::from(e.to_string()))
+                    })
+                    .with_ignored_flag(ignored),
+                );
+            }
         }
     }
 
