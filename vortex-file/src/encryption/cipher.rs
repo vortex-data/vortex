@@ -3,6 +3,7 @@
 
 //! Encryption, decryption and signing of individual segments.
 
+use std::fmt;
 use std::sync::Arc;
 
 use aes_gcm::AeadInOut;
@@ -67,6 +68,19 @@ impl SegmentRole<'_> {
                 aad.push(5);
                 aad.extend_from_slice(key.as_bytes());
             }
+        }
+    }
+}
+
+impl fmt::Display for SegmentRole<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SegmentRole::Data(index) => write!(f, "Data({index})"),
+            SegmentRole::DType => f.write_str("DType"),
+            SegmentRole::Layout => f.write_str("Layout"),
+            SegmentRole::Statistics => f.write_str("Statistics"),
+            SegmentRole::Footer(_) => f.write_str("Footer"),
+            SegmentRole::Metadata(key) => write!(f, "Metadata({key})"),
         }
     }
 }
@@ -225,7 +239,7 @@ impl SegmentCipher {
         let nonce_tag = self
             .aead
             .seal(&self.aad(role), out.as_mut_slice())
-            .map_err(|e| vortex_err!("Failed to encrypt {role:?} segment: {e}"))?;
+            .map_err(|e| vortex_err!("Failed to encrypt {role} segment: {e}"))?;
         out.extend_from_slice(&nonce_tag);
         Ok(out.freeze())
     }
@@ -243,7 +257,7 @@ impl SegmentCipher {
         let overhead = self.overhead();
         let Some(len) = encrypted.len().checked_sub(overhead) else {
             vortex_bail!(
-                "Encrypted {role:?} segment of {} bytes is shorter than the {overhead} bytes of \
+                "Encrypted {role} segment of {} bytes is shorter than the {overhead} bytes of \
                  encryption overhead",
                 encrypted.len()
             );
@@ -261,7 +275,7 @@ impl SegmentCipher {
             .open(&self.aad(role), plaintext.as_mut_slice(), &trailer)
             .map_err(|()| {
                 vortex_err!(
-                    "Failed to decrypt {role:?} segment: the key or AAD prefix is wrong, or the \
+                    "Failed to decrypt {role} segment: the key or AAD prefix is wrong, or the \
                      segment was modified"
                 )
             })?;
@@ -328,14 +342,20 @@ mod tests {
     fn rejects_other_file() -> VortexResult<()> {
         // Same key and key metadata, but a different file, and so different per-file AAD bytes.
         let encrypted = cipher(32)?.encrypt(
-            SegmentRole::Footer(b""),
+            SegmentRole::Footer(b"\x01\x02"),
             &[ByteBuffer::copy_from(b"footer")],
             Alignment::none(),
         )?;
+        let err = cipher(32)?
+            .decrypt(
+                SegmentRole::Footer(b"\x01\x02"),
+                encrypted,
+                Alignment::none(),
+            )
+            .unwrap_err();
         assert!(
-            cipher(32)?
-                .decrypt(SegmentRole::Footer(b""), encrypted, Alignment::none())
-                .is_err()
+            err.to_string().contains("Failed to decrypt Footer segment"),
+            "{err}"
         );
         Ok(())
     }
