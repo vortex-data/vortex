@@ -18,7 +18,7 @@ use crate::arrays::Bool;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::PiecewiseSequence;
-use crate::arrays::PrimitiveArray;
+use crate::arrays::Primitive;
 use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::dict::TakeExecute;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
@@ -66,7 +66,11 @@ impl TakeExecute for Bool {
             }
         }
 
-        let indices_values = indices.clone().execute::<PrimitiveArray>(ctx)?;
+        // Let Dict schedule lazy indices so their encoding can still execute the parent.
+        // A nested Primitive request here would hide that Dict from codes-side kernels.
+        let Some(indices_values) = indices.as_opt::<Primitive>() else {
+            return Ok(None);
+        };
         let buffer = match_each_integer_ptype!(indices_values.ptype(), |I| {
             take_bits(
                 array.bit_buffer_view(),
@@ -188,13 +192,46 @@ mod test {
     use crate::IntoArray as _;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
+    use crate::arrays::ChunkedArray;
     use crate::arrays::DictArray;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::dict::TakeExecute;
     use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
     use crate::compute::conformance::take::test_take_conformance;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
+    use crate::dtype::PType;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn take_defers_lazy_indices_to_dictionary_scheduler() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = BoolArray::from_iter([Some(false), None, Some(true)]);
+        let cast = buffer![2u8, 0, 1]
+            .into_array()
+            .cast(DType::Primitive(PType::U16, Nullability::NonNullable))?;
+        let chunked = ChunkedArray::try_new(
+            [buffer![2u16, 0].into_array(), buffer![1u16].into_array()],
+            DType::Primitive(PType::U16, Nullability::NonNullable),
+        )?
+        .into_array();
+        for indices in [cast, chunked] {
+            assert!(
+                <super::Bool as TakeExecute>::take(values.as_view(), &indices, &mut ctx)?
+                    .is_none()
+            );
+            let output = DictArray::try_new(indices, values.clone().into_array())?.into_array();
+            assert_arrays_eq!(
+                output,
+                BoolArray::from_iter([Some(true), Some(false), None]),
+                &mut ctx
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn take_nullable() {
