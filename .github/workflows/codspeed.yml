@@ -18,7 +18,13 @@ on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
   merge_group: { }
-  workflow_dispatch: { }
+  workflow_dispatch:
+    inputs:
+      run_cuda:
+        description: "Run CUDA benchmarks"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -46,7 +52,7 @@ jobs:
                     || steps.filter.outputs.bench == 'true')) }}
       run-cuda-benchmarks: >-
         ${{ github.event_name == 'push'
-            || github.event_name == 'workflow_dispatch'
+            || (github.event_name == 'workflow_dispatch' && inputs.run_cuda != false)
             || (github.event_name == 'pull_request' && steps.filter.outputs.cuda == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7

@@ -242,4 +242,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        run: gh workflow run codspeed.yml --ref "$HEAD_REF"
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          changed_files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[].filename')
+          run_cuda=false
+          if printf '%s\n' "$changed_files" | grep -qE '^(vortex-cuda/|\.github/workflows/codspeed\.yml$)'; then
+            run_cuda=true
+          fi
+          gh workflow run codspeed.yml --ref "$HEAD_REF" -f "run_cuda=$run_cuda"
