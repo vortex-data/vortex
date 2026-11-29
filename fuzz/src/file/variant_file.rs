@@ -36,6 +36,7 @@ use vortex_file::WriteStrategyBuilder;
 use crate::RUNTIME;
 use crate::SESSION;
 
+/// Pool of JSON payloads (and SQL `NULL`) sampled when building Variant chunks.
 pub const VARIANT_ROWS: &[Option<&str>] = &[
     None,
     Some("null"),
@@ -53,16 +54,25 @@ pub const VARIANT_ROWS: &[Option<&str>] = &[
     Some(r#"{"a":[],"b":{}}"#),
 ];
 
+/// One Variant chunk's shredding schema selector and row indices into [`VARIANT_ROWS`].
 #[derive(Debug, Clone)]
 pub struct VariantFileChunk {
+    /// Selects the shredded/unshredded Variant schema (modulo 8).
     pub schema: u8,
+    /// Indices into [`VARIANT_ROWS`]; must contain at least one row across the file.
     pub rows: Vec<u8>,
 }
 
+/// Fuzz input for a multi-chunk Parquet Variant file round-trip.
+///
+/// [`chunks`](Self::chunks) must produce at least one row in total.
 #[derive(Debug, Clone)]
 pub struct FuzzVariantFile {
+    /// Selects the file writer row block size.
     pub block: u8,
+    /// Chunks written into the Variant file.
     pub chunks: Vec<VariantFileChunk>,
+    /// Encodes the non-empty partial scan row range `(start, end)`.
     pub range: [u8; 2],
 }
 
@@ -86,6 +96,10 @@ impl<'a> Arbitrary<'a> for FuzzVariantFile {
     }
 }
 
+/// Writes `case.chunks` to a Vortex file and verifies full scan, partial row-range scan, and Arrow
+/// round-trip equivalence against Arrow's unshredded Variant decoding.
+///
+/// Returns an error if `case.chunks` contains no rows.
 pub fn run_variant_file_roundtrip(case: FuzzVariantFile) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let mut chunks = Vec::new();
@@ -152,6 +166,10 @@ pub fn run_variant_file_roundtrip(case: FuzzVariantFile) -> VortexResult<()> {
         .write(&mut bytes, input.to_array_iterator())?;
     let file = SESSION.open_options().open_buffer(bytes)?;
     let full = file.scan()?.into_array_iter(&*RUNTIME)?.read_all()?;
+    vortex_ensure!(
+        !expected.is_empty(),
+        "FuzzVariantFile must contain at least one row"
+    );
     let start = usize::from(case.range[0]) % expected.len();
     let end = start + 1 + usize::from(case.range[1]) % (expected.len() - start);
     let partial = file
