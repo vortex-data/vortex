@@ -57,11 +57,12 @@ impl CompressorPlugin for BtrBlocksCompressor {
 
 /// A layout writer that compresses chunks.
 ///
-/// The strategy counts each chunk that it compresses on the
-/// [backpressure](LayoutWriterContext::backpressure) of the write, and its compressed output as
-/// buffered until the child takes
-/// it. It records the uncompressed and compressed size of each chunk on the size scope, so that
-/// the bytes in the scope that wait for compression have a ratio.
+/// The strategy counts input bytes as pending during compression and compressed bytes as buffered
+/// until the child writer takes the chunk. It records each chunk's compression ratio on the
+/// [context's backpressure scope](LayoutWriterContext::backpressure) with
+/// [`Backpressure::record_ratio`], so the scope can estimate the compressed size of pending input.
+///
+/// [`Backpressure::record_ratio`]: vortex_io::Backpressure::record_ratio
 #[derive(Clone)]
 pub struct CompressingStrategy {
     child: Arc<dyn LayoutStrategy>,
