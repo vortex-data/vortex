@@ -12,7 +12,6 @@ use vortex::error::vortex_bail;
 use crate::array::vx_array;
 use crate::array::vx_validity;
 use crate::box_wrapper;
-use crate::error::catch_or;
 use crate::error::try_or_default;
 use crate::error::vx_error;
 use crate::string::vx_view;
@@ -36,25 +35,23 @@ pub unsafe extern "C" fn vx_struct_column_builder_new(
     validity: *const vx_validity,
     capacity: usize,
 ) -> *mut vx_struct_column_builder {
-    catch_or(ptr::null_mut(), || {
-        if validity.is_null() {
-            return ptr::null_mut();
-        }
-        let Ok(validity) = Validity::try_from(unsafe { &*validity }) else {
-            return ptr::null_mut();
-        };
-        let mut names = Vec::new();
-        let mut fields = Vec::new();
-        if names.try_reserve(capacity).is_err() || fields.try_reserve(capacity).is_err() {
-            return ptr::null_mut();
-        }
-        let builder = StructBuilder {
-            names,
-            fields,
-            validity,
-        };
-        vx_struct_column_builder::new(builder)
-    })
+    if validity.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(validity) = Validity::try_from(unsafe { &*validity }) else {
+        return ptr::null_mut();
+    };
+    let mut names = Vec::new();
+    let mut fields = Vec::new();
+    if names.try_reserve(capacity).is_err() || fields.try_reserve(capacity).is_err() {
+        return ptr::null_mut();
+    }
+    let builder = StructBuilder {
+        names,
+        fields,
+        validity,
+    };
+    vx_struct_column_builder::new(builder)
 }
 
 /// Add a named field to a struct array builder.

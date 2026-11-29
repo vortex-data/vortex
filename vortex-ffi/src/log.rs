@@ -7,8 +7,6 @@ use std::sync::atomic::Ordering;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 
-use crate::error::catch_or;
-
 static LOGGER_INIT: AtomicBool = AtomicBool::new(false);
 
 /// Convert a [`vx_log_level`] to a [`LevelFilter`].
@@ -45,21 +43,19 @@ pub enum vx_log_level {
 /// The logger will only be installed on the first call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_set_log_level(level: vx_log_level) {
-    catch_or((), || {
-        if !LOGGER_INIT.fetch_or(true, Ordering::SeqCst) {
-            let filter = EnvFilter::builder()
-                .with_default_directive(to_level_filter(level).into())
-                .parse_lossy("");
+    if !LOGGER_INIT.fetch_or(true, Ordering::SeqCst) {
+        let filter = EnvFilter::builder()
+            .with_default_directive(to_level_filter(level).into())
+            .parse_lossy("");
 
-            drop(
-                tracing_subscriber::fmt()
-                    .compact()
-                    .with_writer(std::io::stderr)
-                    .with_env_filter(filter)
-                    .try_init(),
-            );
-        }
-    });
+        drop(
+            tracing_subscriber::fmt()
+                .compact()
+                .with_writer(std::io::stderr)
+                .with_env_filter(filter)
+                .try_init(),
+        );
+    }
 }
 
 #[cfg(test)]

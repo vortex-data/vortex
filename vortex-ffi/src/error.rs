@@ -128,20 +128,6 @@ pub fn try_or<T>(
     }
 }
 
-/// Run `function` across an `extern "C"` boundary without unwinding.
-///
-/// If `function` panics, logs the panic message and returns `fallback`.
-#[inline]
-pub(crate) fn catch_or<T>(fallback: T, function: impl FnOnce() -> T) -> T {
-    match catch_unwind(AssertUnwindSafe(function)) {
-        Ok(value) => value,
-        Err(payload) => {
-            tracing::error!("{}", panic_message(payload.as_ref()));
-            fallback
-        }
-    }
-}
-
 /// Return a message view borrowed from `error`.
 ///
 /// # Safety
@@ -149,23 +135,19 @@ pub(crate) fn catch_or<T>(fallback: T, function: impl FnOnce() -> T) -> T {
 /// `error` must be a non-null, live `vx_error` handle and remain live while the view is used.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_error_message(error: *const vx_error) -> vx_view {
-    catch_or(vx_view::null(), || {
-        let Ok(error) = vx_error::try_as_ref(error) else {
-            return vx_view::null();
-        };
-        vx_view::from_str(&error.message)
-    })
+    let Ok(error) = vx_error::try_as_ref(error) else {
+        return vx_view::null();
+    };
+    vx_view::from_str(&error.message)
 }
 
 /// Return category code for "error".
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_error_get_code(error: *const vx_error) -> vx_error_code {
-    catch_or(vx_error_code::VX_ERROR_CODE_OTHER, || {
-        let Ok(error) = vx_error::try_as_ref(error) else {
-            return vx_error_code::VX_ERROR_CODE_OTHER;
-        };
-        error.code
-    })
+    let Ok(error) = vx_error::try_as_ref(error) else {
+        return vx_error_code::VX_ERROR_CODE_OTHER;
+    };
+    error.code
 }
 
 #[cfg(test)]

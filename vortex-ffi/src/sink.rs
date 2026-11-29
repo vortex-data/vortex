@@ -26,7 +26,6 @@ use vortex::layout::LayoutStrategy;
 use crate::RUNTIME;
 use crate::array::vx_array;
 use crate::dtype::vx_dtype;
-use crate::error::catch_or;
 use crate::error::try_or_default;
 use crate::error::vx_error;
 use crate::session::vx_session;
@@ -167,12 +166,10 @@ pub unsafe extern "C" fn vx_array_sink_close(
 /// Don't use sink after this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_sink_abort(sink: *mut vx_array_sink) {
-    catch_or((), || {
-        if sink.is_null() {
-            return;
-        }
-        drop(unsafe { Box::from_raw(sink) });
-    });
+    if sink.is_null() {
+        return;
+    }
+    drop(unsafe { Box::from_raw(sink) });
 }
 
 #[cfg(test)]

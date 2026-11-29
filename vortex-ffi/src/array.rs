@@ -28,18 +28,19 @@ use vortex::buffer::BitBuffer;
 use vortex::buffer::Buffer;
 use vortex::dtype::DType;
 use vortex::dtype::half::f16;
+use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_err;
+use vortex::error::vortex_panic;
 use vortex::expr::ArrayExprExt;
 use vortex_arrow::ArrowSessionExt;
 
 use crate::box_wrapper;
 use crate::dtype::vx_dtype;
 use crate::dtype::vx_dtype_variant;
-use crate::error::catch_or;
 use crate::error::try_or;
 use crate::error::try_or_default;
 use crate::error::vx_error;
@@ -125,11 +126,9 @@ pub unsafe fn vx_array_ref<'a>(array: *const vx_array) -> VortexResult<&'a Array
 /// As a particular example, a Null array is nullable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_is_nullable(array: *const vx_array) -> bool {
-    catch_or(false, || {
-        vx_array::try_as_ref(array)
-            .map(|array| array.dtype().is_nullable())
-            .unwrap_or(false)
-    })
+    vx_array::try_as_ref(array)
+        .map(|array| array.dtype().is_nullable())
+        .unwrap_or(false)
 }
 
 /// Check array's dtype against a variant.
@@ -145,12 +144,10 @@ pub unsafe extern "C" fn vx_array_has_dtype(
     array: *const vx_array,
     variant: vx_dtype_variant,
 ) -> bool {
-    catch_or(false, || {
-        vx_array::try_as_ref(array)
-            .ok()
-            .and_then(|array| vx_dtype_variant::try_from_dtype(array.dtype()))
-            .is_some_and(|other| other == variant)
-    })
+    vx_array::try_as_ref(array)
+        .ok()
+        .and_then(|array| vx_dtype_variant::try_from_dtype(array.dtype()))
+        .is_some_and(|other| other == variant)
 }
 
 /// Check whether array has a Primitive dtype with a specific ptype.
@@ -160,16 +157,14 @@ pub unsafe extern "C" fn vx_array_has_dtype(
 /// vx_array_free(array);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_is_primitive(array: *const vx_array, ptype: vx_ptype) -> bool {
-    catch_or(false, || {
-        let Ok(array) = vx_array::try_as_ref(array) else {
-            return false;
-        };
-        let ptype = ptype.into();
-        match array.dtype() {
-            DType::Primitive(other, _) => other == &ptype,
-            _ => false,
-        }
-    })
+    let Ok(array) = vx_array::try_as_ref(array) else {
+        return false;
+    };
+    let ptype = ptype.into();
+    match array.dtype() {
+        DType::Primitive(other, _) => other == &ptype,
+        _ => false,
+    }
 }
 
 /// Validity representation for arrays constructed through the C FFI.
@@ -253,22 +248,18 @@ pub unsafe extern "C" fn vx_array_get_validity(
 /// Get the length of the array.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_len(array: *const vx_array) -> usize {
-    catch_or(0, || {
-        vx_array::try_as_ref(array)
-            .map(|array| array.len())
-            .unwrap_or(0)
-    })
+    vx_array::try_as_ref(array)
+        .map(|array| array.len())
+        .unwrap_or(0)
 }
 
 /// Get array's dtype
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_dtype(array: *const vx_array) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        let Ok(array) = vx_array::try_as_ref(array) else {
-            return ptr::null();
-        };
-        vx_dtype::new(array.dtype().clone())
-    })
+    let Ok(array) = vx_array::try_as_ref(array) else {
+        return ptr::null();
+    };
+    vx_dtype::new(array.dtype().clone())
 }
 
 // Return a field for array at index.
@@ -345,20 +336,16 @@ pub unsafe extern "C" fn vx_array_invalid_count(
 /// Increase reference count on vx_array
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_clone(ptr: *const vx_array) -> *const vx_array {
-    catch_or(ptr::null(), || {
-        let Ok(array) = vx_array::try_as_ref(ptr) else {
-            return ptr::null();
-        };
-        vx_array::new(array.clone())
-    })
+    let Ok(array) = vx_array::try_as_ref(ptr) else {
+        return ptr::null();
+    };
+    vx_array::new(array.clone())
 }
 
 /// Create a new array with DTYPE_NULL dtype.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_new_null(len: usize) -> *const vx_array {
-    catch_or(ptr::null(), || {
-        vx_array::new(NullArray::new(len).into_array())
-    })
+    vx_array::new(NullArray::new(len).into_array())
 }
 
 /// SAFETY:
@@ -573,19 +560,18 @@ pub unsafe extern "C" fn vx_array_binary_at(
 /// Panics if "index" is out of bounds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_get_bool(array: *const vx_array, index: usize) -> bool {
-    catch_or(false, || {
-        let Ok(array) = vx_array::try_as_ref(array) else {
-            return false;
-        };
-        let Some(bool_array) = array.as_opt::<Bool>() else {
-            return false;
-        };
-        let bits = bool_array.to_bit_buffer();
-        if index >= bits.len() {
-            return false;
-        }
-        bits.value(index)
-    })
+    let array = vx_array::as_ref(array);
+    let bool_array = array
+        .as_opt::<Bool>()
+        .vortex_expect("vx_array_get_bool requires a canonical Bool array");
+    let bits = bool_array.to_bit_buffer();
+    if index >= bits.len() {
+        vortex_panic!(
+            "index {index} out of bounds for array of length {}",
+            bits.len()
+        );
+    }
+    bits.value(index)
 }
 
 /// Get array's element at position "index".

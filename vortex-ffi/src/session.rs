@@ -15,7 +15,6 @@ use vortex::session::VortexSession;
 
 use crate::RUNTIME;
 use crate::box_wrapper;
-use crate::error::catch_or;
 use crate::error::try_or;
 use crate::error::vx_error;
 use crate::string::vx_view;
@@ -40,18 +39,16 @@ pub fn vx_session_new_with(
 /// The caller is responsible for freeing the session with [`vx_session_free`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_session_new() -> *mut vx_session {
-    catch_or(ptr::null_mut(), || vx_session_new_with(|session| session))
+    vx_session_new_with(|session| session)
 }
 
 /// Clone a vx_session
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_session_clone(session: *const vx_session) -> *mut vx_session {
-    catch_or(ptr::null_mut(), || {
-        let Ok(session) = vx_session::try_as_ref(session) else {
-            return ptr::null_mut();
-        };
-        vx_session::new(session.clone())
-    })
+    let Ok(session) = vx_session::try_as_ref(session) else {
+        return ptr::null_mut();
+    };
+    vx_session::new(session.clone())
 }
 
 /// Enable a registered edition by its UTF-8 name. For core editions, use a `VX_EDITION_CORE_*`

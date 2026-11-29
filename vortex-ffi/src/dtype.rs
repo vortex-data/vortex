@@ -9,12 +9,12 @@ use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_schema::Schema;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
+use vortex::error::VortexExpect;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_panic;
 use vortex_arrow::ArrowSessionExt;
 
 use crate::box_wrapper;
-use crate::error::catch_or;
 use crate::error::try_or;
 use crate::error::try_or_default;
 use crate::error::vx_error;
@@ -91,26 +91,22 @@ impl From<&DType> for vx_dtype_variant {
 /// Increase reference count on vx_dtype
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_clone(ptr: *const vx_dtype) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        let Ok(dtype) = vx_dtype::try_as_ref(ptr) else {
-            return ptr::null();
-        };
-        vx_dtype::new(dtype.clone())
-    })
+    let Ok(dtype) = vx_dtype::try_as_ref(ptr) else {
+        return ptr::null();
+    };
+    vx_dtype::new(dtype.clone())
 }
 
 /// Create a new null data type.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_new_null() -> *const vx_dtype {
-    catch_or(ptr::null(), || vx_dtype::new(DType::Null))
+    vx_dtype::new(DType::Null)
 }
 
 /// Create a new boolean data type.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_new_bool(is_nullable: bool) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        vx_dtype::new(DType::Bool(is_nullable.into()))
-    })
+    vx_dtype::new(DType::Bool(is_nullable.into()))
 }
 
 /// Create a new primitive data type.
@@ -119,25 +115,19 @@ pub unsafe extern "C" fn vx_dtype_new_primitive(
     ptype: vx_ptype,
     is_nullable: bool,
 ) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        vx_dtype::new(DType::Primitive(ptype.into(), is_nullable.into()))
-    })
+    vx_dtype::new(DType::Primitive(ptype.into(), is_nullable.into()))
 }
 
 /// Create a new variable length UTF-8 data type.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_new_utf8(is_nullable: bool) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        vx_dtype::new(DType::Utf8(is_nullable.into()))
-    })
+    vx_dtype::new(DType::Utf8(is_nullable.into()))
 }
 
 /// Create a new variable length binary data type.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_new_binary(is_nullable: bool) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        vx_dtype::new(DType::Binary(is_nullable.into()))
-    })
+    vx_dtype::new(DType::Binary(is_nullable.into()))
 }
 
 /// Create a new list data type.
@@ -148,12 +138,10 @@ pub unsafe extern "C" fn vx_dtype_new_list(
     element: *const vx_dtype,
     is_nullable: bool,
 ) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        let Ok(element) = vx_dtype::try_into_box(element.cast_mut()) else {
-            return ptr::null();
-        };
-        vx_dtype::new(DType::List(Arc::new(*element), is_nullable.into()))
-    })
+    let Ok(element) = vx_dtype::try_into_box(element.cast_mut()) else {
+        return ptr::null();
+    };
+    vx_dtype::new(DType::List(Arc::new(*element), is_nullable.into()))
 }
 
 /// Create a new fixed-size list data type.
@@ -165,16 +153,14 @@ pub unsafe extern "C" fn vx_dtype_new_fixed_size_list(
     size: u32,
     is_nullable: bool,
 ) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        let Ok(element) = vx_dtype::try_into_box(element.cast_mut()) else {
-            return ptr::null();
-        };
-        vx_dtype::new(DType::FixedSizeList(
-            Arc::new(*element),
-            size,
-            is_nullable.into(),
-        ))
-    })
+    let Ok(element) = vx_dtype::try_into_box(element.cast_mut()) else {
+        return ptr::null();
+    };
+    vx_dtype::new(DType::FixedSizeList(
+        Arc::new(*element),
+        size,
+        is_nullable.into(),
+    ))
 }
 
 /// Create a new struct data type.
@@ -185,12 +171,10 @@ pub unsafe extern "C" fn vx_dtype_new_struct(
     struct_dtype: *mut vx_struct_fields,
     is_nullable: bool,
 ) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        let Ok(struct_dtype) = vx_struct_fields::try_into_box(struct_dtype) else {
-            return ptr::null();
-        };
-        vx_dtype::new(DType::Struct(*struct_dtype, is_nullable.into()))
-    })
+    let Ok(struct_dtype) = vx_struct_fields::try_into_box(struct_dtype) else {
+        return ptr::null();
+    };
+    vx_dtype::new(DType::Struct(*struct_dtype, is_nullable.into()))
 }
 
 /// Create a new decimal data type.
@@ -200,68 +184,50 @@ pub unsafe extern "C" fn vx_dtype_new_decimal(
     scale: i8,
     is_nullable: bool,
 ) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        let Ok(decimal) = DecimalDType::try_new(precision, scale) else {
-            return ptr::null();
-        };
-        vx_dtype::new(DType::Decimal(decimal, is_nullable.into()))
-    })
+    let Ok(decimal) = DecimalDType::try_new(precision, scale) else {
+        return ptr::null();
+    };
+    vx_dtype::new(DType::Decimal(decimal, is_nullable.into()))
 }
 
 /// Get the variant of a [`vx_dtype`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_get_variant(dtype: *const vx_dtype) -> vx_dtype_variant {
-    catch_or(vx_dtype_variant::DTYPE_NULL, || {
-        vx_dtype::try_as_ref(dtype)
-            .ok()
-            .and_then(vx_dtype_variant::try_from_dtype)
-            .unwrap_or(vx_dtype_variant::DTYPE_NULL)
-    })
+    vx_dtype::as_ref(dtype).into()
 }
 
 /// Return whether the given [`vx_dtype`] is nullable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_is_nullable(dtype: *const vx_dtype) -> bool {
-    catch_or(false, || {
-        vx_dtype::try_as_ref(dtype)
-            .map(DType::is_nullable)
-            .unwrap_or(false)
-    })
+    vx_dtype::try_as_ref(dtype)
+        .map(DType::is_nullable)
+        .unwrap_or(false)
 }
 
 /// Returns the [`vx_ptype`] of a primitive.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_primitive_ptype(dtype: *const vx_dtype) -> vx_ptype {
-    catch_or(vx_ptype::PTYPE_U8, || {
-        let Ok(DType::Primitive(ptype, _)) = vx_dtype::try_as_ref(dtype) else {
-            return vx_ptype::PTYPE_U8;
-        };
-        (*ptype).into()
-    })
+    vx_dtype::as_ref(dtype).as_ptype().into()
 }
 
 /// Returns the precision of a decimal.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_decimal_precision(dtype: *const vx_dtype) -> u8 {
-    catch_or(0, || {
-        vx_dtype::try_as_ref(dtype)
-            .ok()
-            .and_then(DType::as_decimal_opt)
-            .map(DecimalDType::precision)
-            .unwrap_or(0)
-    })
+    // TODO(joe): propagate this error up instead of expecting
+    vx_dtype::as_ref(dtype)
+        .as_decimal_opt()
+        .vortex_expect("not a decimal dtype")
+        .precision()
 }
 
 /// Returns the scale of a decimal.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_decimal_scale(dtype: *const vx_dtype) -> i8 {
-    catch_or(0, || {
-        vx_dtype::try_as_ref(dtype)
-            .ok()
-            .and_then(DType::as_decimal_opt)
-            .map(DecimalDType::scale)
-            .unwrap_or(0)
-    })
+    // TODO(joe): propagate this error up instead of expecting
+    vx_dtype::as_ref(dtype)
+        .as_decimal_opt()
+        .vortex_expect("not a decimal dtype")
+        .scale()
 }
 
 /// If "dtype" is DTYPE_STRUCT, return owned vx_struct_fields for this struct,
@@ -269,29 +235,25 @@ pub unsafe extern "C" fn vx_dtype_decimal_scale(dtype: *const vx_dtype) -> i8 {
 /// vx_struct_fields_free.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_struct_dtype(dtype: *const vx_dtype) -> *const vx_struct_fields {
-    catch_or(ptr::null(), || {
-        let Some(struct_dtype) = vx_dtype::try_as_ref(dtype)
-            .ok()
-            .and_then(DType::as_struct_fields_opt)
-        else {
-            return ptr::null();
-        };
-        vx_struct_fields::new(struct_dtype.clone())
-    })
+    let Some(struct_dtype) = vx_dtype::try_as_ref(dtype)
+        .ok()
+        .and_then(DType::as_struct_fields_opt)
+    else {
+        return ptr::null();
+    };
+    vx_struct_fields::new(struct_dtype.clone())
 }
 
 /// If "dtype" is DTYPE_LIST, return its element dtype, return NULL otherwise.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_list_element(dtype: *const vx_dtype) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        let Some(element_dtype) = vx_dtype::try_as_ref(dtype)
-            .ok()
-            .and_then(DType::as_list_element_opt)
-        else {
-            return ptr::null();
-        };
-        vx_dtype::new(element_dtype.as_ref().clone())
-    })
+    let Some(element_dtype) = vx_dtype::try_as_ref(dtype)
+        .ok()
+        .and_then(DType::as_list_element_opt)
+    else {
+        return ptr::null();
+    };
+    vx_dtype::new(element_dtype.as_ref().clone())
 }
 
 /// If "dtype" is DTYPE_FIXED_SIZE_LIST, return its element dtype, return NULL
@@ -300,24 +262,23 @@ pub unsafe extern "C" fn vx_dtype_list_element(dtype: *const vx_dtype) -> *const
 pub unsafe extern "C" fn vx_dtype_fixed_size_list_element(
     dtype: *const vx_dtype,
 ) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        let Some(element_dtype) = vx_dtype::try_as_ref(dtype)
-            .ok()
-            .and_then(DType::as_fixed_size_list_element_opt)
-        else {
-            return ptr::null();
-        };
-        vx_dtype::new(element_dtype.as_ref().clone())
-    })
+    let Some(element_dtype) = vx_dtype::try_as_ref(dtype)
+        .ok()
+        .and_then(DType::as_fixed_size_list_element_opt)
+    else {
+        return ptr::null();
+    };
+    vx_dtype::new(element_dtype.as_ref().clone())
 }
 
 /// Returns the size of a fixed-size list.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_fixed_size_list_size(dtype: *const vx_dtype) -> u32 {
-    catch_or(0, || match vx_dtype::try_as_ref(dtype) {
-        Ok(DType::FixedSizeList(_, size, _)) => *size,
-        _ => 0,
-    })
+    let dtype_ref = vx_dtype::as_ref(dtype);
+    match dtype_ref {
+        DType::FixedSizeList(_, size, _) => *size,
+        _ => vortex_panic!("not a fixed-size list dtype"),
+    }
 }
 
 /// Convert a dtype to ArrowSchema, resolving extension types through `session`'s Arrow
@@ -786,25 +747,10 @@ mod tests {
             assert!(vx_dtype_new_struct(ptr::null_mut(), false).is_null());
             assert!(vx_dtype_new_decimal(0, 0, false).is_null());
             assert!(vx_dtype_new_decimal(100, 0, false).is_null());
-            assert_eq!(
-                vx_dtype_get_variant(ptr::null()),
-                vx_dtype_variant::DTYPE_NULL
-            );
             assert!(!vx_dtype_is_nullable(ptr::null()));
-            assert_eq!(vx_dtype_primitive_ptype(ptr::null()), vx_ptype::PTYPE_U8);
-            assert_eq!(vx_dtype_decimal_precision(ptr::null()), 0);
-            assert_eq!(vx_dtype_decimal_scale(ptr::null()), 0);
             assert!(vx_dtype_struct_dtype(ptr::null()).is_null());
             assert!(vx_dtype_list_element(ptr::null()).is_null());
             assert!(vx_dtype_fixed_size_list_element(ptr::null()).is_null());
-            assert_eq!(vx_dtype_fixed_size_list_size(ptr::null()), 0);
-
-            let non_decimal = vx_dtype_new_bool(false);
-            assert_eq!(vx_dtype_primitive_ptype(non_decimal), vx_ptype::PTYPE_U8);
-            assert_eq!(vx_dtype_decimal_precision(non_decimal), 0);
-            assert_eq!(vx_dtype_decimal_scale(non_decimal), 0);
-            assert_eq!(vx_dtype_fixed_size_list_size(non_decimal), 0);
-            vx_dtype_free(non_decimal);
         }
     }
 

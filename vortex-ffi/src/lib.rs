@@ -146,11 +146,9 @@ macro_rules! box_wrapper {
             #[allow(rustdoc::private_intra_doc_links)]
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn [<$ffi_ident _free>](ptr: *const $ffi_ident) {
-                $crate::error::catch_or((), || {
-                    if !ptr.is_null() {
-                        std::mem::drop(unsafe { Box::from_raw(ptr.cast::<$T>().cast_mut()) })
-                    }
-                });
+                if !ptr.is_null() {
+                    std::mem::drop(unsafe { Box::from_raw(ptr.cast::<$T>().cast_mut()) })
+                }
             }
         }
     };
@@ -168,7 +166,7 @@ macro_rules! box_wrapper {
 /// count starts workers immediately; decreasing it signals excess workers to stop.
 #[unsafe(no_mangle)]
 pub extern "C" fn vx_runtime_set_worker_threads(worker_threads: usize) {
-    error::catch_or((), || POOL.set_workers(worker_threads));
+    POOL.set_workers(worker_threads);
 }
 
 /// Return the configured number of Vortex-owned background worker threads.
@@ -176,7 +174,7 @@ pub extern "C" fn vx_runtime_set_worker_threads(worker_threads: usize) {
 /// Zero means the runtime is entirely driven by host threads entering FFI calls.
 #[unsafe(no_mangle)]
 pub extern "C" fn vx_runtime_worker_count() -> usize {
-    error::catch_or(0, || POOL.worker_count())
+    POOL.worker_count()
 }
 
 /// Return the shared FFI runtime for layered FFI crates that drive Vortex streams produced through
@@ -335,10 +333,6 @@ mod tests {
             assert_eq!(vx_array_len(ptr::null()), 0);
             assert!(vx_array_dtype(ptr::null()).is_null());
             assert!(vx_array_clone(ptr::null()).is_null());
-            assert!(!vx_array_get_bool(ptr::null(), 0));
-            let null_arr = vx_array_new_null(1);
-            assert!(!vx_array_get_bool(null_arr, 0));
-            vx_array_free(null_arr);
 
             let invalid_validity = vx_validity {
                 r#type: vx_validity_type::VX_VALIDITY_ARRAY,
@@ -360,16 +354,6 @@ mod tests {
             assert!(vx_scalar_clone(ptr::null()).is_null());
             assert!(vx_scalar_dtype(ptr::null()).is_null());
             assert!(!vx_scalar_is_null(ptr::null()));
-            assert!(!vx_scalar_get_bool(ptr::null()));
-            assert_eq!(vx_scalar_get_i32(ptr::null()), 0);
-            assert_eq!(vx_scalar_get_f16_bits(ptr::null()), 0);
-            assert!(vx_scalar_get_utf8(ptr::null()).ptr.is_null());
-            assert!(vx_scalar_get_binary(ptr::null()).ptr.is_null());
-            assert_eq!(vx_scalar_get_decimal_i32(ptr::null()), 0);
-            let bool_scalar = vx_scalar_new_bool(true, false);
-            assert_eq!(vx_scalar_get_i32(bool_scalar), 0);
-            assert!(vx_scalar_get_utf8(bool_scalar).ptr.is_null());
-            vx_scalar_free(bool_scalar);
         }
     }
 

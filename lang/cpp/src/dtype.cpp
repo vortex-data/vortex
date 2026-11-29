@@ -174,7 +174,11 @@ DataType binary(bool nullable) {
     return Access::adopt<DataType>(vx_dtype_new_binary(nullable));
 }
 DataType decimal(uint8_t precision, int8_t scale, bool nullable) {
-    return Access::adopt<DataType>(vx_dtype_new_decimal(precision, scale, nullable));
+    const vx_dtype *dtype = vx_dtype_new_decimal(precision, scale, nullable);
+    if (dtype == nullptr) {
+        throw VortexException("invalid decimal precision or scale");
+    }
+    return Access::adopt<DataType>(dtype);
 }
 DataType list(DataType element, bool nullable) {
     return Access::adopt<DataType>(vx_dtype_new_list(Access::release(std::move(element)), nullable));

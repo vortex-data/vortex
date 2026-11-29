@@ -31,7 +31,6 @@ use vortex::session::VortexSession;
 use crate::RUNTIME;
 use crate::box_wrapper;
 use crate::dtype::vx_dtype;
-use crate::error::catch_or;
 use crate::error::try_or;
 use crate::error::vx_error;
 use crate::scan::vx_estimate;
@@ -194,23 +193,19 @@ pub unsafe extern "C" fn vx_data_source_new_buffer(
 /// Increase reference count on vx_data_source
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_data_source_clone(ptr: *const vx_data_source) -> *const vx_data_source {
-    catch_or(ptr::null(), || {
-        let Ok(ds) = vx_data_source::try_as_ref(ptr) else {
-            return ptr::null();
-        };
-        vx_data_source::new(ds.clone())
-    })
+    let Ok(ds) = vx_data_source::try_as_ref(ptr) else {
+        return ptr::null();
+    };
+    vx_data_source::new(ds.clone())
 }
 
 /// Return data source's dtype
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_data_source_dtype(ds: *const vx_data_source) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        let Ok(ds) = vx_data_source::try_as_ref(ds) else {
-            return ptr::null();
-        };
-        vx_dtype::new(ds.dtype().clone())
-    })
+    let Ok(ds) = vx_data_source::try_as_ref(ds) else {
+        return ptr::null();
+    };
+    vx_dtype::new(ds.dtype().clone())
 }
 
 /// Write data source's row count estimate into "row_count".
@@ -219,29 +214,27 @@ pub unsafe extern "C" fn vx_data_source_get_row_count(
     ds: *const vx_data_source,
     row_count: *mut vx_estimate,
 ) {
-    catch_or((), || {
-        if row_count.is_null() {
-            return;
+    if row_count.is_null() {
+        return;
+    }
+    let rc = unsafe { &mut *row_count };
+    let Ok(ds) = vx_data_source::try_as_ref(ds) else {
+        rc.r#type = vx_estimate_type::VX_ESTIMATE_UNKNOWN;
+        return;
+    };
+    match ds.row_count() {
+        Exact(rows) => {
+            rc.r#type = vx_estimate_type::VX_ESTIMATE_EXACT;
+            rc.estimate = rows;
         }
-        let rc = unsafe { &mut *row_count };
-        let Ok(ds) = vx_data_source::try_as_ref(ds) else {
+        Inexact(rows) => {
+            rc.r#type = vx_estimate_type::VX_ESTIMATE_INEXACT;
+            rc.estimate = rows;
+        }
+        Absent => {
             rc.r#type = vx_estimate_type::VX_ESTIMATE_UNKNOWN;
-            return;
-        };
-        match ds.row_count() {
-            Exact(rows) => {
-                rc.r#type = vx_estimate_type::VX_ESTIMATE_EXACT;
-                rc.estimate = rows;
-            }
-            Inexact(rows) => {
-                rc.r#type = vx_estimate_type::VX_ESTIMATE_INEXACT;
-                rc.estimate = rows;
-            }
-            Absent => {
-                rc.r#type = vx_estimate_type::VX_ESTIMATE_UNKNOWN;
-            }
         }
-    });
+    }
 }
 
 // Object store error: Generic LocalFileSystem error: Unable to convert

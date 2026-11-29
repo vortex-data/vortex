@@ -9,7 +9,6 @@ use vortex::dtype::StructFields;
 
 use crate::box_wrapper;
 use crate::dtype::vx_dtype;
-use crate::error::catch_or;
 use crate::error::try_or_default;
 use crate::error::vx_error;
 use crate::string::vx_view;
@@ -23,11 +22,9 @@ box_wrapper!(
 /// Return the number of fields in the struct dtype.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_struct_fields_nfields(fields: *const vx_struct_fields) -> u64 {
-    catch_or(0, || {
-        vx_struct_fields::try_as_ref(fields)
-            .map(|fields| fields.nfields() as u64)
-            .unwrap_or(0)
-    })
+    vx_struct_fields::try_as_ref(fields)
+        .map(|fields| fields.nfields() as u64)
+        .unwrap_or(0)
 }
 
 /// Return field name at a given index.
@@ -39,15 +36,13 @@ pub unsafe extern "C" fn vx_struct_fields_field_name(
     fields: *const vx_struct_fields,
     idx: usize,
 ) -> vx_view {
-    catch_or(vx_view::null(), || {
-        let Ok(struct_dtype) = vx_struct_fields::try_as_ref(fields) else {
-            return vx_view::null();
-        };
-        if idx >= struct_dtype.nfields() {
-            return vx_view::null();
-        }
-        vx_view::from_str(struct_dtype.names()[idx].inner())
-    })
+    let Ok(struct_dtype) = vx_struct_fields::try_as_ref(fields) else {
+        return vx_view::null();
+    };
+    if idx >= struct_dtype.nfields() {
+        return vx_view::null();
+    }
+    vx_view::from_str(struct_dtype.names()[idx].inner())
 }
 
 /// Return an owned dtype of the field at a given index.
@@ -57,20 +52,18 @@ pub unsafe extern "C" fn vx_struct_fields_field_dtype(
     fields: *const vx_struct_fields,
     idx: usize,
 ) -> *const vx_dtype {
-    catch_or(ptr::null(), || {
-        let Ok(struct_dtype) = vx_struct_fields::try_as_ref(fields) else {
-            return ptr::null();
-        };
+    let Ok(struct_dtype) = vx_struct_fields::try_as_ref(fields) else {
+        return ptr::null();
+    };
 
-        if idx >= struct_dtype.nfields() {
-            return ptr::null();
-        }
+    if idx >= struct_dtype.nfields() {
+        return ptr::null();
+    }
 
-        match struct_dtype.field_by_index(idx) {
-            Some(field_dtype) => vx_dtype::new(field_dtype),
-            None => ptr::null(),
-        }
-    })
+    match struct_dtype.field_by_index(idx) {
+        Some(field_dtype) => vx_dtype::new(field_dtype),
+        None => ptr::null(),
+    }
 }
 
 pub(crate) struct StructDTypeBuilder {
@@ -87,11 +80,9 @@ box_wrapper!(
 /// Create a new struct dtype builder.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_struct_fields_builder_new() -> *mut vx_struct_fields_builder {
-    catch_or(ptr::null_mut(), || {
-        vx_struct_fields_builder::new(StructDTypeBuilder {
-            names: Vec::new(),
-            fields: Vec::new(),
-        })
+    vx_struct_fields_builder::new(StructDTypeBuilder {
+        names: Vec::new(),
+        fields: Vec::new(),
     })
 }
 
@@ -123,12 +114,10 @@ pub unsafe extern "C" fn vx_struct_fields_builder_add_field(
 pub unsafe extern "C" fn vx_struct_fields_builder_finalize(
     builder: *mut vx_struct_fields_builder,
 ) -> *mut vx_struct_fields {
-    catch_or(ptr::null_mut(), || {
-        let Ok(builder) = vx_struct_fields_builder::try_into_box(builder) else {
-            return ptr::null_mut();
-        };
-        let StructDTypeBuilder { names, fields } = *builder;
-        let struct_dtype = StructFields::new(names.into(), fields);
-        vx_struct_fields::new(struct_dtype)
-    })
+    let Ok(builder) = vx_struct_fields_builder::try_into_box(builder) else {
+        return ptr::null_mut();
+    };
+    let StructDTypeBuilder { names, fields } = *builder;
+    let struct_dtype = StructFields::new(names.into(), fields);
+    vx_struct_fields::new(struct_dtype)
 }
