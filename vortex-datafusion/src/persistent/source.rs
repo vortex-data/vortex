@@ -58,6 +58,10 @@ use crate::persistent::pruning::FilePruningCache;
 use crate::persistent::reader::DefaultVortexReaderFactory;
 use crate::persistent::reader::VortexReaderFactory;
 
+// The default local object store opens a file per range. Allow wider gaps than a
+// reader with an open file handle to limit the number of opens during wide scans.
+const LOCAL_FILE_COALESCING: CoalesceConfig = CoalesceConfig::new(1 << 20, 4 << 20);
+
 /// File scan implementation for reading one or more `.vortex` files.
 ///
 /// `VortexSource` is the lower-level read component underneath
@@ -387,7 +391,7 @@ impl VortexSource {
         let vortex_reader_factory = self.vortex_reader_factory.clone().unwrap_or_else(|| {
             let mut factory = DefaultVortexReaderFactory::new(object_store);
             if base_config.object_store_url == ObjectStoreUrl::local_filesystem() {
-                factory = factory.with_coalesce_config(CoalesceConfig::file());
+                factory = factory.with_coalesce_config(LOCAL_FILE_COALESCING);
             }
             Arc::new(factory)
         });
@@ -812,7 +816,7 @@ mod tests {
         let source = VortexSource::new(schema, session);
         let file = PartitionedFile::new("part.vortex", 0);
         for (url, expected) in [
-            (ObjectStoreUrl::local_filesystem(), CoalesceConfig::file()),
+            (ObjectStoreUrl::local_filesystem(), LOCAL_FILE_COALESCING),
             (
                 ObjectStoreUrl::parse("s3://bucket")?,
                 CoalesceConfig::object_storage(),
