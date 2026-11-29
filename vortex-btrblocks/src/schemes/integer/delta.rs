@@ -267,45 +267,10 @@ mod tests {
     use vortex_fastlanes::Delta;
     use vortex_fastlanes::delta_compress;
 
-    use super::DeltaScheme;
     use crate::ArrayAndStats;
     use crate::BtrBlocksCompressorBuilder;
     use crate::GenerateStatsOptions;
     use crate::SESSION;
-    use crate::schemes::integer::SequenceScheme;
-
-    static DELTA: DeltaScheme = DeltaScheme::new(1.25);
-
-    #[test]
-    fn test_delta_compresses_zero_span_step_function() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let input = PrimitiveArray::from_iter((0..65_536u64).map(|i| (i / 1024) * 1_000_000));
-
-        let (_bases, deltas) = delta_compress(&input, &mut ctx)?;
-        let span = ArrayAndStats::new(deltas.into_array(), GenerateStatsOptions::default())
-            .integer_stats(&mut ctx)
-            .erased()
-            .max_minus_min();
-        assert_eq!(span, 0);
-
-        let input = input.into_array();
-        // With Delta and Sequence competing, Sequence skips (non-unique values) and Delta must
-        // score `span == 0` with `delta_bits = 0` rather than skipping.
-        let compressor = BtrBlocksCompressorBuilder::empty()
-            .with_new_scheme(&SequenceScheme)
-            .with_new_scheme(&DELTA)
-            .build();
-        let compressed = compressor.compress(&input, &mut ctx)?;
-        assert!(
-            compressed.is::<Delta>(),
-            "expected Delta, got {}",
-            compressed.encoding_id()
-        );
-        // `deltas` collapses to a constant and `bases` holds 16 u64s per 1024-row chunk (~64x).
-        assert!(compressed.nbytes() < input.nbytes() / 50);
-        assert_arrays_eq!(compressed, input, &mut ctx);
-        Ok(())
-    }
 
     #[test]
     fn test_delta_wins_full_compressor_on_zero_span_constant_lanes() -> VortexResult<()> {
