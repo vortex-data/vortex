@@ -46,6 +46,7 @@ use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use super::cache::FileCache;
+use super::cache::WeakFileCache;
 use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
 use crate::VortexTableOptions;
@@ -209,11 +210,11 @@ pub struct VortexSource {
     df_metrics: ExecutionPlanMetricsSet,
     /// Shared layout readers keyed by path with their object generation so replacements overwrite
     /// stale entries while concurrent partitions of the same file generation share one reader.
-    layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
+    layout_readers: Arc<WeakFileCache<Weak<dyn LayoutReader>>>,
     /// Shared V2 segment sources keyed by path with their object generation, alive only while a
     /// scan reads the file.
-    segment_sources: Arc<FileCache<Weak<dyn SegmentSource>>>,
-    scan_caches: Arc<FileCache<WeakScanCache>>,
+    segment_sources: Arc<WeakFileCache<Weak<dyn SegmentSource>>>,
+    scan_caches: Arc<WeakFileCache<WeakScanCache>>,
     /// The chunks in flight that the V2 scans of all partitions share: about four per core.
     chunk_budget: ChunkBudget,
     /// Shared full-file natural splits keyed by path with their object generation.

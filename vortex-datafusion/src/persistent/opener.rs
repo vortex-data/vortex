@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::convert::Infallible;
 use std::future::ready;
 use std::ops::Range;
 use std::sync::Arc;
@@ -87,6 +88,7 @@ use crate::metrics::PATH_LABEL;
 use crate::persistent::cache::CachedVortexMetadata;
 use crate::persistent::cache::FileCache;
 use crate::persistent::cache::ObjectGeneration;
+use crate::persistent::cache::WeakFileCache;
 use crate::persistent::cache::is_cached_metadata_valid;
 use crate::persistent::pruning::FilePruner;
 use crate::persistent::pruning::FilePruningCache;
@@ -126,16 +128,16 @@ pub(crate) struct VortexOpener {
     ///
     /// To save on the overhead of reparsing FlatBuffers and rebuilding the layout tree, we cache
     /// a file reader the first time we read a file generation.
-    pub layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
+    pub layout_readers: Arc<WeakFileCache<Weak<dyn LayoutReader>>>,
     /// Shared V2 segment sources keyed by path with their object generation.
     ///
     /// Partitions of one file read through one source, so a chunk straddling a partition
     /// boundary and the file's metadata segments are read once, as they are for V1 through the
     /// shared layout reader.
-    pub segment_sources: Arc<FileCache<Weak<dyn SegmentSource>>>,
+    pub segment_sources: Arc<WeakFileCache<Weak<dyn SegmentSource>>>,
     /// The V2 scan cache each open file's partitions share: its lowered layout, filter and
     /// projection plans, pruned zones and dictionary values, built once per file generation.
-    pub scan_caches: Arc<FileCache<WeakScanCache>>,
+    pub scan_caches: Arc<WeakFileCache<WeakScanCache>>,
     /// Shared V1 full-file natural splits keyed by path with their object generation.
     pub natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
     /// Shared physical Arrow schemas of each file, keyed by path with their object generation.
@@ -757,129 +759,91 @@ impl NaturalSplits {
     }
 }
 
+fn matches_weak_generation(stored: Option<&ObjectGeneration>, meta: &ObjectMeta) -> bool {
+    match stored {
+        Some(generation) => generation.matches_meta(meta),
+        None => !ObjectGeneration::has_reliable_metadata(meta),
+    }
+}
+
+/// Returns the live shared entry for `meta`'s generation, or registers a fresh one.
+///
+/// Entries with `None` generation are still shared across concurrent partitions of the same scan
+/// while a strong reference is alive, and expire once the scan's streams are dropped.
+fn shared_weak_entry<T, W, E>(
+    cache: &WeakFileCache<W>,
+    meta: &ObjectMeta,
+    upgrade: impl Fn(&W) -> Option<T>,
+    downgrade: impl Fn(&T) -> W,
+    create: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if let Some(entry) = cache.get(&meta.location)
+        && matches_weak_generation(entry.value().0.as_ref(), meta)
+        && let Some(shared) = upgrade(&entry.value().1)
+    {
+        return Ok(shared);
+    }
+
+    let generation = ObjectGeneration::from_object_meta(meta);
+    match cache.entry(meta.location.clone()) {
+        Entry::Occupied(mut entry) => {
+            if entry.get().0 == generation
+                && let Some(shared) = upgrade(&entry.get().1)
+            {
+                return Ok(shared);
+            }
+            let fresh = create()?;
+            entry.insert((generation, downgrade(&fresh)));
+            Ok(fresh)
+        }
+        Entry::Vacant(entry) => {
+            let fresh = create()?;
+            entry.insert((generation, downgrade(&fresh)));
+            Ok(fresh)
+        }
+    }
+}
+
 /// Returns the layout reader other partitions of `meta`'s generation are reading with, or
-/// registers a new one. Recomputes without caching when `meta` has no reliable generation.
+/// registers a new one.
 fn shared_layout_reader(
-    layout_readers: &FileCache<Weak<dyn LayoutReader>>,
+    layout_readers: &WeakFileCache<Weak<dyn LayoutReader>>,
     meta: &ObjectMeta,
     vxf: &VortexFile,
 ) -> DFResult<Arc<dyn LayoutReader>> {
-    let create_reader = || {
+    shared_weak_entry(layout_readers, meta, Weak::upgrade, Arc::downgrade, || {
+        tracing::trace!("creating layout reader for {}", meta.location);
         vxf.layout_reader()
             .map_err(|e| DataFusionError::Execution(format!("Failed to create layout reader: {e}")))
-    };
-    if !ObjectGeneration::has_reliable_metadata(meta) {
-        return create_reader();
-    }
-    if let Some(entry) = layout_readers.get(&meta.location)
-        && entry.value().0.matches_meta(meta)
-        && let Some(reader) = entry.value().1.upgrade()
-    {
-        tracing::trace!("reusing layout reader for {}", meta.location);
-        return Ok(reader);
-    }
-
-    let generation = ObjectGeneration::from_object_meta(meta)
-        .vortex_expect("reliable metadata already verified");
-    match layout_readers.entry(meta.location.clone()) {
-        Entry::Occupied(mut occupied_entry) => {
-            if occupied_entry.get().0 == generation
-                && let Some(reader) = occupied_entry.get().1.upgrade()
-            {
-                tracing::trace!("reusing layout reader for {}", occupied_entry.key());
-                Ok(reader)
-            } else {
-                tracing::trace!("creating layout reader for {}", occupied_entry.key());
-                let reader = create_reader()?;
-                occupied_entry.insert((generation, Arc::downgrade(&reader)));
-                Ok(reader)
-            }
-        }
-        Entry::Vacant(vacant_entry) => {
-            tracing::trace!("creating layout reader for {}", vacant_entry.key());
-            let reader = create_reader()?;
-            vacant_entry.insert((generation, Arc::downgrade(&reader)));
-            Ok(reader)
-        }
-    }
+    })
 }
 
 /// Returns the scan cache other partitions of `meta`'s generation are planning with, or registers
 /// a new one. A scan holds its cache until its stream ends, so the cache lives as long as one
-/// scan. Returns an uncached instance when `meta` has no reliable generation.
-fn shared_scan_cache(scan_caches: &FileCache<WeakScanCache>, meta: &ObjectMeta) -> ScanCache {
-    if !ObjectGeneration::has_reliable_metadata(meta) {
-        return ScanCache::default();
-    }
-    if let Some(entry) = scan_caches.get(&meta.location)
-        && entry.value().0.matches_meta(meta)
-        && let Some(shared) = entry.value().1.upgrade()
-    {
-        tracing::trace!("reusing scan cache for {}", meta.location);
-        return shared;
-    }
-
-    let generation = ObjectGeneration::from_object_meta(meta)
-        .vortex_expect("reliable metadata already verified");
-    match scan_caches.entry(meta.location.clone()) {
-        Entry::Occupied(mut entry) => {
-            if entry.get().0 == generation
-                && let Some(shared) = entry.get().1.upgrade()
-            {
-                tracing::trace!("reusing scan cache for {}", entry.key());
-                shared
-            } else {
-                let fresh = ScanCache::default();
-                entry.insert((generation, fresh.downgrade()));
-                fresh
-            }
-        }
-        Entry::Vacant(entry) => {
-            let fresh = ScanCache::default();
-            entry.insert((generation, fresh.downgrade()));
-            fresh
-        }
-    }
+/// scan.
+fn shared_scan_cache(scan_caches: &WeakFileCache<WeakScanCache>, meta: &ObjectMeta) -> ScanCache {
+    shared_weak_entry(
+        scan_caches,
+        meta,
+        WeakScanCache::upgrade,
+        ScanCache::downgrade,
+        || Ok::<_, Infallible>(ScanCache::default()),
+    )
+    .unwrap_or_else(|e| match e {})
 }
 
 /// Returns the segment source other partitions of `meta`'s generation are reading through, or
 /// registers `fresh` as that source. Like the layout readers, a source lives only as long as one
-/// scan. Returns `fresh` without caching when `meta` has no reliable generation.
+/// scan.
 fn shared_segment_source(
-    segment_sources: &FileCache<Weak<dyn SegmentSource>>,
+    segment_sources: &WeakFileCache<Weak<dyn SegmentSource>>,
     meta: &ObjectMeta,
     fresh: Arc<dyn SegmentSource>,
 ) -> Arc<dyn SegmentSource> {
-    if !ObjectGeneration::has_reliable_metadata(meta) {
-        return fresh;
-    }
-    if let Some(entry) = segment_sources.get(&meta.location)
-        && entry.value().0.matches_meta(meta)
-        && let Some(shared) = entry.value().1.upgrade()
-    {
-        tracing::trace!("reusing segment source for {}", meta.location);
-        return shared;
-    }
-
-    let generation = ObjectGeneration::from_object_meta(meta)
-        .vortex_expect("reliable metadata already verified");
-    match segment_sources.entry(meta.location.clone()) {
-        Entry::Occupied(mut entry) => {
-            if entry.get().0 == generation
-                && let Some(shared) = entry.get().1.upgrade()
-            {
-                tracing::trace!("reusing segment source for {}", entry.key());
-                shared
-            } else {
-                entry.insert((generation, Arc::downgrade(&fresh)));
-                fresh
-            }
-        }
-        Entry::Vacant(entry) => {
-            entry.insert((generation, Arc::downgrade(&fresh)));
-            fresh
-        }
-    }
+    shared_weak_entry(segment_sources, meta, Weak::upgrade, Arc::downgrade, || {
+        Ok::<_, Infallible>(fresh)
+    })
+    .unwrap_or_else(|e| match e {})
 }
 
 /// Return the cached [`NaturalSplits`] for `meta`'s generation, computing and caching them on
@@ -889,17 +853,15 @@ fn natural_splits_for_file<A: 'static + Send>(
     meta: &ObjectMeta,
     scan_builder: &ScanBuilder<A>,
 ) -> DFResult<Arc<NaturalSplits>> {
-    if !ObjectGeneration::has_reliable_metadata(meta) {
-        return compute_natural_splits(scan_builder, meta.size);
-    }
     if let Some(entry) = natural_splits.get(&meta.location)
         && entry.value().0.matches_meta(meta)
     {
         return Ok(Arc::clone(&entry.value().1));
     }
 
-    let generation = ObjectGeneration::from_object_meta(meta)
-        .vortex_expect("reliable metadata already verified");
+    let Some(generation) = ObjectGeneration::from_object_meta(meta) else {
+        return compute_natural_splits(scan_builder, meta.size);
+    };
     // Compute while holding the entry so concurrent partitions opening the same file wait
     // for the winner instead of all walking the layout tree; the redundant walks contend on
     // the lazily-initialized layout children and dominate the cost of the computation itself.
@@ -1000,6 +962,7 @@ mod tests {
     use datafusion::arrow::array::RecordBatch;
     use datafusion::arrow::array::StringArray;
     use datafusion::arrow::array::StructArray;
+    use datafusion::arrow::compute::sort;
     use datafusion::arrow::datatypes::DataType;
     use datafusion::arrow::datatypes::Schema;
     use datafusion::arrow::datatypes::UInt32Type;
@@ -1055,6 +1018,8 @@ mod tests {
     use vortex::scan::selection::Selection;
     use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
     use vortex::session::VortexSession;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::assert_arrays_eq;
 
     use super::*;
     use crate::VortexAccessPlan;
@@ -2727,20 +2692,19 @@ mod tests {
                 ctx.session.task_ctx(),
             )
             .await?;
-            let mut values = actual
-                .iter()
-                .flat_map(|rb| {
-                    rb.column(0)
-                        .as_any()
-                        .downcast_ref::<Int32Array>()
-                        .expect("Int32 column")
-                        .values()
-                        .iter()
-                        .copied()
-                })
-                .collect::<Vec<_>>();
-            values.sort_unstable();
-            assert_eq!(values, (0..rows).collect::<Vec<_>>());
+            let actual_batch = concat_batches(&batch.schema(), &actual)?;
+            let sorted_actual = sort(actual_batch.column(0), None)?;
+            let actual_array = SESSION
+                .arrow()
+                .from_arrow_array(sorted_actual, batch.schema().field(0))?;
+            let expected_array = SESSION
+                .arrow()
+                .from_arrow_array(Arc::clone(batch.column(0)), batch.schema().field(0))?;
+            assert_arrays_eq!(
+                actual_array,
+                expected_array,
+                &mut SESSION.create_execution_ctx()
+            );
         }
 
         Ok(())
@@ -2953,19 +2917,65 @@ mod tests {
         opener.scan_v2 = scan_v2;
 
         // `PartitionedFile::new` uses epoch `last_modified` with no `e_tag` or `version`.
+        // Long-lived caches are skipped, while per-scan weak caches still share across concurrent
+        // partitions of the same scan and expire once the streams drop.
         let first_size = write_arrow_to_vortex(Arc::clone(&object_store), file_path, first).await?;
-        let first_batches = opener
+        let stream_a = opener
             .open(PartitionedFile::new(file_path, first_size))?
-            .await?
-            .try_collect::<Vec<_>>()
             .await?;
+        let live_reader = (!scan_v2).then(|| {
+            opener
+                .layout_readers
+                .get(&path)
+                .expect("weak layout reader should be registered during scan")
+                .value()
+                .1
+                .upgrade()
+                .expect("layout reader should stay alive while stream is open")
+        });
+        let live_segment_source = scan_v2.then(|| {
+            opener
+                .segment_sources
+                .get(&path)
+                .expect("weak segment source should be registered during scan")
+                .value()
+                .1
+                .upgrade()
+                .expect("segment source should stay alive while stream is open")
+        });
+        let stream_b = opener
+            .open(PartitionedFile::new(file_path, first_size))?
+            .await?;
+        if let Some(reader) = live_reader {
+            let shared = opener
+                .layout_readers
+                .get(&path)
+                .expect("weak layout reader entry")
+                .value()
+                .1
+                .upgrade()
+                .expect("layout reader still alive");
+            assert!(Arc::ptr_eq(&reader, &shared));
+        }
+        if let Some(segment_source) = live_segment_source {
+            let shared = opener
+                .segment_sources
+                .get(&path)
+                .expect("weak segment source entry")
+                .value()
+                .1
+                .upgrade()
+                .expect("segment source still alive");
+            assert!(Arc::ptr_eq(&segment_source, &shared));
+        }
+
+        let first_batches = stream_a.try_collect::<Vec<_>>().await?;
+        let concurrent_batches = stream_b.try_collect::<Vec<_>>().await?;
         assert!(cache.get(&path).is_none());
         assert!(opener.file_schemas.is_empty());
         assert!(opener.natural_splits.is_empty());
-        assert!(opener.layout_readers.is_empty());
-        assert!(opener.segment_sources.is_empty());
-        assert!(opener.scan_caches.is_empty());
         assert_eq!(first_batches[0].column(1).null_count(), 2);
+        assert_eq!(concurrent_batches[0].column(1).null_count(), 2);
 
         let second_size =
             write_arrow_to_vortex(Arc::clone(&object_store), file_path, second).await?;

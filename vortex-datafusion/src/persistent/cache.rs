@@ -13,6 +13,11 @@ use vortex_utils::aliases::dash_map::DashMap;
 /// Per-file cache bounded to one entry per path, invalidated when [`ObjectGeneration`] changes.
 pub(crate) type FileCache<V> = DashMap<Path, (ObjectGeneration, V)>;
 
+/// Per-file weak cache bounded to one entry per path, invalidated when [`ObjectGeneration`]
+/// changes. Entries with `None` generation are shared only among concurrent partitions of the same
+/// scan while a strong reference is alive.
+pub(crate) type WeakFileCache<W> = DashMap<Path, (Option<ObjectGeneration>, W)>;
+
 /// Identifies a specific object generation for per-file caches on [`super::source::VortexSource`].
 ///
 /// Built from the non-path identity fields of [`ObjectMeta`]. Returns `None` when the metadata
@@ -29,18 +34,15 @@ pub(crate) struct ObjectGeneration {
 
 impl ObjectGeneration {
     /// Returns whether `meta` carries a reliable generation token (a non-empty `e_tag` or
-    /// `version`, or a non-epoch `last_modified` with non-zero `size`).
+    /// `version`).
     pub(crate) fn has_reliable_metadata(meta: &ObjectMeta) -> bool {
-        let last_modified_secs = meta.last_modified.timestamp();
-        let last_modified_nanos = meta.last_modified.timestamp_subsec_nanos();
         let has_etag = meta.e_tag.as_deref().is_some_and(|tag| !tag.is_empty());
         let has_version = meta
             .version
             .as_deref()
             .is_some_and(|version| !version.is_empty());
-        let has_last_modified = last_modified_secs != 0 || last_modified_nanos != 0;
 
-        has_etag || has_version || (has_last_modified && meta.size > 0)
+        has_etag || has_version
     }
 
     /// Extracts a cacheable generation key from `meta`, or `None` if `meta` has no reliable
@@ -172,7 +174,10 @@ mod tests {
     #[rstest]
     #[case::etag_only(meta("a.vortex", 0, 0, Some("\"1\""), None), true)]
     #[case::version_only(meta("a.vortex", 0, 0, None, Some("v1")), true)]
-    #[case::timestamp_and_size(meta("a.vortex", 128, 1_700_000_000, None, None), true)]
+    #[case::timestamp_and_size_without_token(
+        meta("a.vortex", 128, 1_700_000_000, None, None),
+        false
+    )]
     #[case::full_metadata(meta("a.vortex", 128, 1_700_000_000, Some("\"1\""), Some("v1")), true)]
     #[case::sentinel_zero_size(meta("a.vortex", 0, 0, None, None), false)]
     #[case::sentinel_epoch_with_size(meta("a.vortex", 128, 0, None, None), false)]
@@ -181,6 +186,10 @@ mod tests {
         false
     )]
     #[case::empty_etag_and_version_at_epoch(meta("a.vortex", 128, 0, Some(""), Some("")), false)]
+    #[case::empty_etag_and_version_with_timestamp(
+        meta("a.vortex", 128, 1_700_000_000, Some(""), Some("")),
+        false
+    )]
     fn test_object_generation_reliability(#[case] object: ObjectMeta, #[case] expected_some: bool) {
         assert_eq!(
             ObjectGeneration::has_reliable_metadata(&object),
@@ -242,5 +251,10 @@ mod tests {
         let unreliable_entry =
             CachedFileMetadataEntry::new(unreliable.clone(), Arc::new(DummyFileMetadata));
         assert!(!is_cached_metadata_valid(&unreliable_entry, &unreliable));
+
+        let mtime_only = meta("a.vortex", 128, 1_700_000_000, None, None);
+        let mtime_only_entry =
+            CachedFileMetadataEntry::new(mtime_only.clone(), Arc::new(DummyFileMetadata));
+        assert!(!is_cached_metadata_valid(&mtime_only_entry, &mtime_only));
     }
 }
