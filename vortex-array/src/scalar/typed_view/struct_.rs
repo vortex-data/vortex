@@ -883,6 +883,32 @@ mod tests {
                 .contains("CAST for struct only supports added nullable fields"),
             "{list_err}"
         );
+        // Non-null empty collections also reject added non-nullable struct fields consistently.
+        let empty_list = Scalar::list_empty(
+            Arc::new(DType::struct_(
+                [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
+                Nullability::NonNullable,
+            )),
+            Nullability::NonNullable,
+        );
+        let empty_scalar_err = empty_list.cast(&list_dst).unwrap_err();
+        let empty_const_err = ConstantArray::new(empty_list, 1)
+            .into_array()
+            .cast(list_dst)
+            .and_then(|a| a.execute::<Canonical>(&mut ctx))
+            .unwrap_err();
+        assert!(
+            empty_scalar_err
+                .to_string()
+                .contains("CAST for struct only supports added nullable fields"),
+            "{empty_scalar_err}"
+        );
+        assert!(
+            empty_const_err
+                .to_string()
+                .contains("CAST for struct only supports added nullable fields"),
+            "{empty_const_err}"
+        );
         Ok(())
     }
 
