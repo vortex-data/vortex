@@ -46,14 +46,6 @@ use crate::executor::CudaExecutionCtx;
 
 /// ZSTD kernel execution parameters prepared from a compressed array.
 pub struct ZstdKernelPrep {
-    /// Device pointer to array of pointers to compressed frames.
-    pub frame_ptrs_ptr: u64,
-    /// Device pointer to array of compressed frame sizes.
-    pub frame_sizes_ptr: u64,
-    /// Device pointer to array of expected uncompressed sizes.
-    pub output_sizes_ptr: u64,
-    /// Device pointer to array of pointers to output buffers.
-    pub output_ptrs_ptr: u64,
     /// Expected uncompressed size per frame on host.
     pub(crate) output_sizes: Vec<usize>,
     /// Number of frames to decompress.
@@ -151,17 +143,8 @@ pub async fn zstd_kernel_prepare(
     let device_statuses: CudaSlice<nvcompStatus_t> = ctx.device_alloc(num_frames)?;
     let nvcomp_temp_buffer: CudaSlice<u8> = ctx.device_alloc(nvcomp_temp_buffer_size)?;
 
-    let frame_ptrs_ptr = frame_ptrs_handle.cuda_device_address()?;
-    let frame_sizes_ptr = frame_sizes_handle.cuda_device_address()?;
-    let output_sizes_ptr = output_sizes_handle.cuda_device_address()?;
-    let output_ptrs_ptr = output_ptrs_handle.cuda_device_address()?;
-
-    // Return device pointers and handles to keep device memory alive
+    // Return handles to keep device memory alive
     Ok(ZstdKernelPrep {
-        frame_ptrs_ptr,
-        frame_sizes_ptr,
-        output_sizes_ptr,
-        output_ptrs_ptr,
         output_sizes,
         num_frames,
         nvcomp_temp_buffer_size,
