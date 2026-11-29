@@ -88,7 +88,7 @@ where
     // positions. load_device_patches additionally rejects patches without
     // chunk_offsets (required by the fused kernel's PatchesCursor).
     let device_patches = if let Some(patches) = array.patches() {
-        Some(load_device_patches(&patches, false, ctx).await?)
+        Some(load_device_patches(&patches, ctx).await?)
     } else {
         None
     };

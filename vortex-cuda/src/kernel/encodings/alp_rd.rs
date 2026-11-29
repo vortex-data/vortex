@@ -135,7 +135,7 @@ where
     let dictionary_len = u32::try_from(dictionary.len())?;
 
     let device_patches = match left_parts_patches {
-        Some(patches) => Some(load_device_patches(&patches, false, ctx).await?),
+        Some(patches) => Some(load_device_patches(&patches, ctx).await?),
         None => None,
     };
     let patches_arg = build_gpu_patches(device_patches.as_ref(), ctx.stream())?;
