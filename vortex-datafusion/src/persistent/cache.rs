@@ -13,16 +13,13 @@ use vortex_utils::aliases::dash_map::DashMap;
 /// Per-file cache bounded to one entry per path, invalidated when [`ObjectGeneration`] changes.
 pub(crate) type FileCache<V> = DashMap<Path, (ObjectGeneration, V)>;
 
-/// Per-file weak cache bounded to one entry per path, invalidated when [`ObjectGeneration`]
-/// changes. Entries with `None` generation are shared only among concurrent partitions of the same
-/// scan while a strong reference is alive.
-pub(crate) type WeakFileCache<W> = DashMap<Path, (Option<ObjectGeneration>, W)>;
-
 /// Identifies a specific object generation for per-file caches on [`super::source::VortexSource`].
 ///
-/// Built from the non-path identity fields of [`ObjectMeta`]. Returns `None` when the metadata
-/// lacks a reliable generation token so callers recompute instead of risking stale cache hits
-/// after same-path replacement.
+/// Built from the non-path identity fields of [`ObjectMeta`]. [`Self::from_object_meta`] returns
+/// `None` when the metadata lacks a reliable generation token (`e_tag` or `version`) so
+/// long-lived caches recompute instead of risking stale cache hits after same-path replacement.
+/// Weak caches use [`Self::from_meta_unverified`] so concurrent partitions still share live
+/// entries while still invalidating when `size` or `last_modified` changes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ObjectGeneration {
     size: u64,
@@ -45,20 +42,25 @@ impl ObjectGeneration {
         has_etag || has_version
     }
 
-    /// Extracts a cacheable generation key from `meta`, or `None` if `meta` has no reliable
-    /// generation.
-    pub(crate) fn from_object_meta(meta: &ObjectMeta) -> Option<Self> {
-        if !Self::has_reliable_metadata(meta) {
-            return None;
-        }
-
-        Some(Self {
+    /// Extracts all non-path identity fields from `meta` without checking for a reliable token.
+    ///
+    /// Used by weak caches so entries without an `e_tag`/`version` (such as
+    /// `PartitionedFile::new`) still share live readers across partitions while invalidating on
+    /// `size` or `last_modified` changes.
+    pub(crate) fn from_meta_unverified(meta: &ObjectMeta) -> Self {
+        Self {
             size: meta.size,
             last_modified_secs: meta.last_modified.timestamp(),
             last_modified_nanos: meta.last_modified.timestamp_subsec_nanos(),
             e_tag: meta.e_tag.clone(),
             version: meta.version.clone(),
-        })
+        }
+    }
+
+    /// Extracts a cacheable generation key from `meta`, or `None` if `meta` has no reliable
+    /// generation.
+    pub(crate) fn from_object_meta(meta: &ObjectMeta) -> Option<Self> {
+        Self::has_reliable_metadata(meta).then(|| Self::from_meta_unverified(meta))
     }
 
     /// Returns whether this cached generation matches `meta` without allocating.
