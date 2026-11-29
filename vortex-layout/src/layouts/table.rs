@@ -327,6 +327,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
@@ -352,6 +353,7 @@ mod tests {
     use crate::layouts::repartition::RepartitionStrategy;
     use crate::layouts::repartition::RepartitionWriterOptions;
     use crate::layouts::table::TableStrategy;
+    use crate::layouts::table::null_runs::MAX_NULL_RUN_ROWS;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
@@ -636,6 +638,43 @@ mod tests {
             ├── [0]: vortex.flat, dtype: i32, segment: 2
             └── [1]: vortex.flat, dtype: i32, segment: 3
         ");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn coalesces_absent_struct_batches_up_to_row_limit() -> VortexResult<()> {
+        let absent = |len| {
+            StructArray::try_from_iter_with_validity(
+                [("value", ConstantArray::new(0i32, len))],
+                Validity::AllInvalid,
+            )
+            .map(IntoArray::into_array)
+        };
+        let almost_full = absent(MAX_NULL_RUN_ROWS - 1)?;
+        let input = ChunkedArray::from_iter([
+            almost_full.clone(),
+            absent(1)?,
+            almost_full,
+            absent(2)?,
+            absent(1)?,
+        ]);
+
+        // A chunked writer records one flat layout per batch it receives.
+        let chunked: Arc<dyn LayoutStrategy> =
+            Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+        let strategy = TableStrategy::new(Arc::clone(&chunked), chunked);
+        let layout = write(&strategy, input.into_array()).await?;
+        let columns = layout.children()?;
+        assert_eq!(columns.len(), 2);
+        let limit = MAX_NULL_RUN_ROWS as u64;
+        for column in columns {
+            let rows: Vec<_> = column
+                .children()?
+                .iter()
+                .map(|chunk| chunk.row_count())
+                .collect();
+            assert_eq!(rows, [limit, limit - 1, 3]);
+        }
         Ok(())
     }
 

@@ -19,7 +19,7 @@ use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
 // Bound the rows a downstream writer might materialize at once, even for an all-null stream.
-const MAX_NULL_RUN_ROWS: usize = 1024 * 1024;
+pub(super) const MAX_NULL_RUN_ROWS: usize = 1024 * 1024;
 
 // Keep nested structs valid behind a missing parent. Their validity then compresses to a
 // constant when the same descendants are always present in visible rows.
