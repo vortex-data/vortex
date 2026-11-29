@@ -45,6 +45,9 @@ use crate::optimizer::kernels::ExecuteParentFn;
 use crate::optimizer::kernels::KernelSession;
 use crate::optimizer::kernels::execute_parent_key;
 use crate::session::ArraySession;
+use crate::stats::Precision;
+use crate::stats::Stat;
+use crate::stats::StatsProviderExt;
 use crate::validity::Validity;
 
 assert_impl_all!(ExecutionCtx: Send, Sync);
@@ -482,7 +485,7 @@ impl ExecuteParentKernel<ReadyChild> for ForbiddenBuilderParentKernel {
 }
 
 #[test]
-fn stack_execute_parent_skips_when_parent_builder_is_active() -> VortexResult<()> {
+fn test_stack_execute_parent_skips_when_parent_builder_is_active() -> VortexResult<()> {
     let called = Arc::new(AtomicBool::new(false));
     let session = VortexSession::empty().with::<ArraySession>();
     session.kernels().register_execute_parent_kernel(
@@ -630,7 +633,7 @@ impl ExecuteParentKernel<ReadyChild> for InspectSlotParentKernel {
     None,
     PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)])
 )]
-fn stack_execute_parent_reattaches_slot_before_kernel(
+fn test_stack_execute_parent_reattaches_slot_before_kernel(
     #[case] rewrite_to: Option<PrimitiveArray>,
     #[case] expected: PrimitiveArray,
 ) -> VortexResult<()> {
@@ -659,11 +662,18 @@ fn stack_execute_parent_reattaches_slot_before_kernel(
         smallvec![Some(child)],
     ))?
     .into_array();
+    parent
+        .statistics()
+        .set(Stat::NullCount, Precision::exact(1u64));
 
     let output = parent.execute::<PrimitiveArray>(&mut ctx)?;
     assert!(
         called.load(Ordering::SeqCst),
         "stack_execute_parent kernel should have been invoked"
+    );
+    assert_eq!(
+        output.statistics().get_as::<u64>(Stat::NullCount),
+        Precision::exact(1u64)
     );
     assert_arrays_eq!(output, expected, &mut ctx);
     Ok(())
