@@ -29,9 +29,17 @@ struct Slot {
     polled: AtomicBool,
     /// Whether the completer was dropped without completing the read.
     abandoned: AtomicBool,
-    wakers: Mutex<Vec<Option<Waker>>>,
+    wakers: Mutex<Wakers>,
     /// Increments each time `wakers` is emptied.
     generation: AtomicU64,
+}
+
+/// The wakers of the waiters parked on a read. A dropped waiter leaves its index free for the
+/// next waiter, so the list holds at most as many entries as there have been waiters at once.
+#[derive(Default)]
+struct Wakers {
+    list: Vec<Option<Waker>>,
+    free: Vec<usize>,
 }
 
 impl Slot {
@@ -42,7 +50,7 @@ impl Slot {
             self.generation.fetch_add(1, Ordering::Release);
             std::mem::take(&mut *wakers)
         };
-        for waker in wakers.into_iter().flatten() {
+        for waker in wakers.list.into_iter().flatten() {
             waker.wake();
         }
     }
@@ -146,7 +154,7 @@ impl SharedRead {
             hooks: Mutex::new(hooks),
             polled: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
-            wakers: Mutex::new(Vec::new()),
+            wakers: Mutex::new(Wakers::default()),
             generation: AtomicU64::new(0),
         });
         let completer = Completer {
@@ -183,8 +191,6 @@ impl SharedRead {
             hooks.polled();
         }
         self.park(cx.waker());
-        // The completer sets the result, or marks the read abandoned, before it empties the list,
-        // so a waiter that registered too late sees it here.
         if let Some(result) = self.slot.result.get() {
             return Poll::Ready(result.clone());
         }
@@ -217,16 +223,28 @@ impl SharedRead {
         }
 
         let mut wakers = self.slot.wakers.lock();
+        // The completer publishes the result, or marks the read abandoned, before it empties the
+        // list, so checking here under the lock means a waker is never added to a list that has
+        // already been emptied for the last time.
+        if self.slot.result.get().is_some() || self.slot.abandoned.load(Ordering::Acquire) {
+            return;
+        }
         let generation = self.slot.generation.load(Ordering::Relaxed);
         let index = match &self.parked {
             Some(parked) if parked.generation == generation => {
-                wakers[parked.index] = Some(waker.clone());
+                wakers.list[parked.index] = Some(waker.clone());
                 parked.index
             }
-            _ => {
-                wakers.push(Some(waker.clone()));
-                wakers.len() - 1
-            }
+            _ => match wakers.free.pop() {
+                Some(index) => {
+                    wakers.list[index] = Some(waker.clone());
+                    index
+                }
+                None => {
+                    wakers.list.push(Some(waker.clone()));
+                    wakers.list.len() - 1
+                }
+            },
         };
         drop(wakers);
         self.parked = Some(Parked {
@@ -245,7 +263,8 @@ impl Drop for SharedRead {
         if let Some(parked) = &self.parked {
             let mut wakers = self.slot.wakers.lock();
             if parked.generation == self.slot.generation.load(Ordering::Relaxed) {
-                wakers[parked.index] = None;
+                wakers.list[parked.index] = None;
+                wakers.free.push(parked.index);
             }
         }
     }
@@ -277,7 +296,9 @@ impl Future for SharedRead {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
     use std::task::Context;
+    use std::task::Wake;
 
     use futures::FutureExt;
     use futures::executor::block_on;
@@ -290,32 +311,59 @@ mod tests {
         BufferHandle::new_host(ByteBuffer::from(vec![byte; 4]))
     }
 
+    #[derive(Default)]
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     #[test]
-    fn completion_reaches_every_waiter() -> VortexResult<()> {
+    fn completion_wakes_every_waiter() -> VortexResult<()> {
         let (shared, completer) = SharedRead::new(None);
-        let mut waiters = (0..16).map(|_| shared.clone()).collect::<Vec<_>>();
-        for waiter in &mut waiters {
+        let mut waiters = (0..16)
+            .map(|_| (shared.clone(), Arc::new(CountingWaker::default())))
+            .collect::<Vec<_>>();
+        for (waiter, count) in &mut waiters {
+            let waker = Waker::from(Arc::clone(count));
             assert!(
                 waiter
+                    .poll_unpin(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        completer.complete(Ok(buffer(7)));
+        for (waiter, count) in &mut waiters {
+            assert_eq!(count.0.load(Ordering::Relaxed), 1);
+            let Poll::Ready(result) = waiter.poll_unpin(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("a woken waiter is ready");
+            };
+            assert_eq!(result?.unwrap_host(), ByteBuffer::from(vec![7; 4]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_waiters_free_their_wakers() {
+        let (shared, _completer) = SharedRead::new(None);
+        let mut long_lived = shared.clone();
+        assert!(
+            long_lived
+                .poll_unpin(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        for _ in 0..8 {
+            let mut short_lived = shared.clone();
+            assert!(
+                short_lived
                     .poll_unpin(&mut Context::from_waker(Waker::noop()))
                     .is_pending()
             );
         }
-        let threads = waiters
-            .into_iter()
-            .map(|waiter| std::thread::spawn(move || block_on(waiter)))
-            .collect::<Vec<_>>();
-        completer.complete(Ok(buffer(7)));
-        for thread in threads {
-            assert_eq!(
-                thread
-                    .join()
-                    .map_err(|_| vortex_err!("waiter panicked"))??
-                    .unwrap_host(),
-                ByteBuffer::from(vec![7; 4])
-            );
-        }
-        Ok(())
+        assert_eq!(shared.slot.wakers.lock().list.len(), 2);
     }
 
     #[test]
