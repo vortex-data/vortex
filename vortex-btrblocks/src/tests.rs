@@ -376,19 +376,21 @@ fn random_byte_lists(rows: usize, is_valid: impl Fn(usize) -> bool) -> ArrayRef 
 }
 
 #[rstest]
-#[case::mostly_null(|row| row % 20 == 0, true)]
-#[case::half_null(|row| row % 2 == 0, true)]
+#[case::mostly_null(8_000, |row| row % 20 == 0, true)]
+#[case::very_sparse(100_000, |row| row % 20_000 == 1_234, true)]
+#[case::half_null(8_000, |row| row % 2 == 0, true)]
 // Dropping one row in twenty saves less than storing the valid rows' positions costs.
-#[case::few_nulls(|row| row % 20 != 0, false)]
-#[case::all_valid(|_| true, false)]
+#[case::few_nulls(8_000, |row| row % 20 != 0, false)]
+#[case::all_valid(8_000, |_| true, false)]
 fn test_fixed_size_list_drops_null_rows(
+    #[case] rows: usize,
     #[case] is_valid: fn(usize) -> bool,
     #[case] sparse: bool,
 ) -> VortexResult<()> {
     let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .unrestricted()
         .build();
-    let input = random_byte_lists(8_000, is_valid);
+    let input = random_byte_lists(rows, is_valid);
     let compressed = assert_roundtrip(&compressor, &input)?;
     assert_eq!(
         compressed.is::<Sparse>(),

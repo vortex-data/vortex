@@ -38,6 +38,7 @@ use super::CascadingCompressor;
 use super::constant;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
+use crate::scheme::EstimateScore;
 use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
@@ -590,6 +591,21 @@ impl CascadingCompressor {
             exec_ctx,
         )?;
         Ok(ExtensionArray::new(ext_array.ext_dtype().clone(), compressed_storage).into_array())
+    }
+
+    /// Estimates `scheme`'s compression ratio by compressing the shared sample of `data`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sampling or compressing the sample fails.
+    pub fn estimate_with_sample(
+        &self,
+        scheme: &dyn Scheme,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<EstimateScore> {
+        super::estimate_compression_ratio_with_sampling(self, scheme, data, compress_ctx, exec_ctx)
     }
 
     /// Compresses `data` with `scheme`: runs its [`encode`](Scheme::encode) and compresses the
