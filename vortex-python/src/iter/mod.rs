@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::thread;
 use std::thread::ThreadId;
 
-use arrow_array::RecordBatch;
 use arrow_array::RecordBatchIterator;
 use arrow_array::RecordBatchReader;
 use arrow_array::cast::AsArray;
@@ -37,6 +36,7 @@ use crate::arrays::ArrowExport;
 use crate::arrays::PyArrayRef;
 use crate::arrays::arrow_target_field;
 use crate::arrow::IntoPyArrow;
+use crate::arrow::struct_array_to_record_batch;
 use crate::dtype::PyDType;
 use crate::error::PyVortexResult;
 use crate::install_module;
@@ -203,6 +203,7 @@ impl PyArrayIterator {
             ))
         });
 
+        let batch_schema = Arc::clone(&schema);
         let record_batch_reader: Box<dyn RecordBatchReader + Send> =
             Box::new(RecordBatchIterator::new(
                 iter.map(move |chunk| {
@@ -210,7 +211,11 @@ impl PyArrayIterator {
                     chunk?.execute_arrow(Some(&target), &mut session().create_execution_ctx())
                 })
                 .map(|chunk| chunk.map_err(|e| ArrowError::ExternalError(Box::new(e))))
-                .map(|array| array.map(|a| RecordBatch::from(a.as_struct().clone()))),
+                .map(move |array| {
+                    array.and_then(|a| {
+                        struct_array_to_record_batch(a.as_struct(), Some(Arc::clone(&batch_schema)))
+                    })
+                }),
                 schema,
             ));
 

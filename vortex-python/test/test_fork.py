@@ -3,10 +3,10 @@
 
 """The Vortex runtime must be rebuilt in forked children, or every read there hangs.
 
-Every scenario in `child_scenarios.py` runs against each `multiprocessing` start method available
-on the platform. `fork` is the hazard being guarded against; `spawn` and `forkserver` start their
-children from a fresh interpreter, so they mainly prove that the pickling those methods require
-(Expr, Array, VortexFile) still works and that a child built from scratch reads just as well.
+Every scenario in `child_scenarios.py` runs under `fork`, which is the hazard being guarded
+against. `spawn` and `forkserver` start their children from a fresh interpreter, so they run one
+representative smoke scenario each to prove pickling (`Expr`, `VortexFile`) and fresh-child reads
+keep working without spawning redundant subprocesses for every fork scenario.
 
 Each combination runs in a **fresh interpreter** that imports nothing but Vortex, and only then
 creates children. That keeps the tests measuring Vortex's own behaviour: several third-party
@@ -29,15 +29,17 @@ import pytest
 
 import vortex as vx
 
-from .child_scenarios import ROWS, SCENARIOS
+from .child_scenarios import FORK, FORKSERVER, ROWS, SCENARIOS, SPAWN
 
 TIMEOUT_SECONDS = 120
 SCRIPT = Path(__file__).with_name("child_scenarios.py")
 AVAILABLE_START_METHODS = frozenset(multiprocessing.get_all_start_methods())
 
-
-SCENARIO_CASES: list[tuple[str, str]] = [
-    (name, start_method) for name in sorted(SCENARIOS) for start_method in SCENARIOS[name].start_methods
+# All scenarios exercise fork safety; spawn and forkserver need only one smoke check each.
+NON_FORK_SMOKE_SCENARIO = "pool_map_with_pickled_expr"
+SCENARIO_CASES: list[tuple[str, str]] = [(name, FORK) for name in sorted(SCENARIOS)] + [
+    (NON_FORK_SMOKE_SCENARIO, SPAWN),
+    (NON_FORK_SMOKE_SCENARIO, FORKSERVER),
 ]
 
 

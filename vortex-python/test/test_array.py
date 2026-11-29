@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 import decimal
+import uuid
 
 import pyarrow as pa
 import pytest
@@ -196,3 +197,54 @@ def test_chunked_struct_to_arrow_table_combine_chunks() -> None:
     table = arr.to_arrow_table(combine_chunks=True)
     assert table.column("x").num_chunks == 1
     assert table.column("x").to_pylist() == [1, 2, 3]
+
+
+def test_chunked_uuid_extension_to_arrow_array_preserves_extension_type() -> None:
+    u1 = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    u2 = uuid.UUID("87654321-4321-8765-4321-876543218765")
+    # Import through pa.table so Arrow Field extension metadata produces vortex.uuid chunks.
+    t1 = vortex.array(pa.table({"u": pa.array([u1.bytes], type=pa.uuid())}))
+    t2 = vortex.array(pa.table({"u": pa.array([u2.bytes, None], type=pa.uuid())}))
+    assert isinstance(t1, vortex.ChunkedArray)
+    assert isinstance(t2, vortex.ChunkedArray)
+    s1, s2 = t1.chunks()[0], t2.chunks()[0]
+    assert isinstance(s1, vortex.StructArray)
+    assert isinstance(s2, vortex.StructArray)
+    chunked = vortex.ChunkedArray.from_chunks([s1.field("u"), s2.field("u")])
+
+    exported = chunked.to_arrow_array()
+    assert isinstance(exported, pa.ChunkedArray)
+    assert exported.type == pa.uuid()
+    assert exported.num_chunks == 2
+    assert exported.to_pylist() == [u1, u2, None]
+
+    expected_combined = pa.array([u1.bytes, u2.bytes, None], type=pa.uuid())
+    combined = chunked.to_arrow_array(combine_chunks=True)
+    assert isinstance(combined, pa.ExtensionArray)
+    assert combined.type == pa.uuid()
+    assert combined == expected_combined
+
+    empty = vortex.ChunkedArray.from_chunks([], dtype=chunked.dtype).to_arrow_array()
+    assert isinstance(empty, pa.ChunkedArray)
+    assert empty.type == pa.uuid()
+    assert len(empty) == 0
+
+
+def test_nullable_struct_array_iterator_to_arrow_raises_value_error() -> None:
+    arr = vortex.array(pa.array([{"x": 1}, None]))
+    it = vortex.ArrayIterator.from_iter(arr.dtype, iter([arr]))
+    with pytest.raises(ValueError, match="Cannot convert nullable StructArray to RecordBatch"):
+        it.to_arrow().read_all()
+
+
+@pytest.mark.parametrize("exc_type", [KeyboardInterrupt, OSError, EOFError])
+def test_array_iterator_preserves_python_exceptions(exc_type: type[BaseException]) -> None:
+    batch = vortex.array(pa.array([1, 2, 3]))
+
+    def failing():
+        yield batch
+        raise exc_type("boom")
+
+    it = vortex.ArrayIterator.from_iter(batch.dtype, iter(failing()))
+    with pytest.raises(exc_type, match="boom"):
+        it.read_all()

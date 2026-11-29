@@ -11,6 +11,7 @@ use std::ffi::CStr;
 use std::ptr::addr_of;
 use std::sync::Arc;
 
+use arrow_array::Array;
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchIterator;
 use arrow_array::RecordBatchOptions;
@@ -231,6 +232,26 @@ impl ToPyArrow for ArrayData {
     }
 }
 
+/// Export an Arrow [`ArrayData`] to pyarrow using an explicit [`Field`] schema so field-level
+/// metadata such as `ARROW:extension:name` and `ARROW:extension:metadata` is preserved.
+pub(crate) fn array_data_with_field_to_pyarrow(
+    data: &ArrayData,
+    field: &Field,
+    py: Python,
+) -> PyResult<Py<PyAny>> {
+    let array = FFI_ArrowArray::new(data);
+    let schema = FFI_ArrowSchema::try_from(field).map_err(to_py_err)?;
+
+    let array = array_class(py)?.call_method1(
+        intern!(py, "_import_from_c"),
+        (
+            addr_of!(array) as Py_uintptr_t,
+            addr_of!(schema) as Py_uintptr_t,
+        ),
+    )?;
+    Ok(array.unbind())
+}
+
 impl<'py> FromPyArrow<'_, 'py> for RecordBatch {
     fn from_pyarrow(value: &Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         let py = value.py();
@@ -282,14 +303,32 @@ impl<'py> FromPyArrow<'_, 'py> for RecordBatch {
         // the output schema with the schema from the capsule.
         let schema = Arc::new(Schema::try_from(schema_ptr).map_err(to_py_err)?);
         let (_fields, columns, nulls) = array.into_parts();
-        assert_eq!(
-            nulls.map(|n| n.null_count()).unwrap_or_default(),
-            0,
-            "Cannot convert nullable StructArray to RecordBatch, see StructArray documentation"
-        );
+        if nulls.is_some_and(|n| n.null_count() > 0) {
+            return Err(PyValueError::new_err(
+                "Cannot convert nullable StructArray to RecordBatch, see StructArray documentation",
+            ));
+        }
 
         RecordBatch::try_new_with_options(schema, columns, &options).map_err(to_py_err)
     }
+}
+
+/// Convert a [`StructArray`] to a [`RecordBatch`] without panicking on top-level struct nulls.
+pub(crate) fn struct_array_to_record_batch(
+    array: &StructArray,
+    schema: Option<Arc<Schema>>,
+) -> Result<RecordBatch, ArrowError> {
+    let row_count = array.len();
+    let (fields, columns, nulls) = array.clone().into_parts();
+    if nulls.is_some_and(|n| n.null_count() > 0) {
+        return Err(ArrowError::InvalidArgumentError(
+            "Cannot convert nullable StructArray to RecordBatch, see StructArray documentation"
+                .to_string(),
+        ));
+    }
+    let schema = schema.unwrap_or_else(|| Arc::new(Schema::new(fields)));
+    let options = RecordBatchOptions::default().with_row_count(Some(row_count));
+    RecordBatch::try_new_with_options(schema, columns, &options)
 }
 
 impl ToPyArrow for RecordBatch {

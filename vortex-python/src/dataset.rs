@@ -60,6 +60,7 @@ use vortex_arrow::ExecuteArrowExt;
 use crate::arrays::PyArrayRef;
 use crate::arrow::IntoPyArrow;
 use crate::arrow::ToPyArrow;
+use crate::arrow::struct_array_to_record_batch;
 use crate::current_runtime;
 use crate::error::PyVortexResult;
 use crate::expr::PyExpr;
@@ -543,7 +544,7 @@ fn take_rows(
 
 fn to_record_batch(chunk: ArrayRef, target: &Field) -> VortexResult<RecordBatch> {
     let arrow = chunk.execute_arrow(Some(target), &mut session().create_execution_ctx())?;
-    Ok(RecordBatch::from(arrow.as_struct().clone()))
+    Ok(struct_array_to_record_batch(arrow.as_struct(), None)?)
 }
 
 #[pymethods]

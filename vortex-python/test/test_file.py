@@ -496,7 +496,7 @@ def test_write_failure_after_first_poll_keeps_consumed_stream_semantics(tmp_path
     dest1 = str(tmp_path / "first.vortex")
     dest2 = str(tmp_path / "retry.vortex")
 
-    with pytest.raises(RuntimeError, match="producer failed"):
+    with pytest.raises(ValueError, match="producer failed"):
         vx.io.write(it, dest1)
 
     assert calls == [1, 2]
