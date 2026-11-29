@@ -34,12 +34,17 @@ pub struct LayoutWriterContext {
 impl LayoutWriterContext {
     /// Creates a context for a layout write with a fresh [`Backpressure`].
     pub fn new(array_ctx: ArrayContext) -> Self {
+        Self::with_backpressure(array_ctx, Backpressure::new())
+    }
+
+    /// Creates a context that shares byte accounting with the file writer.
+    pub fn with_backpressure(array_ctx: ArrayContext, backpressure: Backpressure) -> Self {
         Self {
             array_ctx,
             allowed_aggregates: None,
             allowed_layouts: None,
             nullable_ancestor: false,
-            backpressure: Backpressure::new(),
+            backpressure,
         }
     }
 
@@ -100,13 +105,6 @@ impl LayoutWriterContext {
     /// Returns the array serialization context.
     pub fn array_ctx(&self) -> &ArrayContext {
         &self.array_ctx
-    }
-
-    /// Replaces the byte accounting of this write, so callers can observe the counts from outside
-    /// the strategy tree.
-    pub fn with_backpressure(mut self, backpressure: Backpressure) -> Self {
-        self.backpressure = backpressure;
-        self
     }
 
     /// Returns a context in which the pending bytes count in a new child scope of the current

@@ -7,6 +7,9 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 
+use crate::CountingVortexWrite;
+use crate::VortexWrite;
+
 /// The compression ratio to use before a write measures one.
 ///
 /// A ratio of one assumes that the data does not compress. Thus, a size estimate made before the
@@ -39,7 +42,7 @@ pub struct Backpressure {
 /// The counts of one write.
 #[derive(Debug)]
 struct WriteState {
-    written: AtomicU64,
+    written: Arc<AtomicU64>,
     buffered: AtomicU64,
     scopes: Mutex<Vec<Arc<Scope>>>,
     overall: Ratio,
@@ -100,7 +103,7 @@ impl Backpressure {
 
         Self {
             write: Arc::new(WriteState {
-                written: AtomicU64::new(0),
+                written: Arc::default(),
                 buffered: AtomicU64::new(0),
                 scopes: Mutex::new(vec![Arc::clone(&scope)]),
                 overall: Ratio::default(),
@@ -196,9 +199,9 @@ impl Backpressure {
             .saturating_add(self.estimated_pending_bytes())
     }
 
-    /// Records that the write gave `bytes` to the output.
-    pub fn record_written(&self, bytes: u64) {
-        self.write.written.fetch_add(bytes, Ordering::Relaxed);
+    /// Wraps the output sink so each successful write contributes to [`Self::written_bytes`].
+    pub fn track_output<W: VortexWrite>(&self, sink: W) -> impl VortexWrite + use<W> {
+        CountingVortexWrite::with_counter(sink, Arc::clone(&self.write.written))
     }
 
     /// Records that `uncompressed` bytes of the data in this scope compressed to `compressed`
@@ -275,16 +278,20 @@ impl Drop for BackpressureReservation {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
 
-    #[test]
-    fn each_state_has_its_own_count() {
+    #[tokio::test]
+    async fn each_state_has_its_own_count() -> std::io::Result<()> {
         let backpressure = Backpressure::new();
         let observer = backpressure.clone();
 
         let pending = backpressure.reserve_pending(16);
         let buffered = backpressure.reserve_buffered(32);
-        backpressure.record_written(64);
+        let mut buffer = [0; 64];
+        let mut output = backpressure.track_output(Cursor::new(&mut buffer[..]));
+        output.write_all([0; 64]).await?;
         assert_eq!(pending.bytes(), 16);
         assert_eq!(observer.pending_bytes(), 16);
         assert_eq!(observer.buffered_bytes(), 32);
@@ -293,7 +300,9 @@ mod tests {
         assert_eq!(observer.estimated_size(), 16 + 32 + 64);
 
         drop((pending, buffered));
+        assert!(output.write_all([0]).await.is_err());
         assert_eq!(observer.estimated_size(), 64);
+        Ok(())
     }
 
     #[test]

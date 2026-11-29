@@ -16,6 +16,7 @@ use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use futures::future::Fuse;
 use futures::future::ready;
+use futures::io::Cursor;
 use futures::pin_mut;
 use futures::select;
 use itertools::Itertools;
@@ -335,7 +336,7 @@ impl VortexWriteOptions {
 
     async fn write_internal<W: VortexWrite + Unpin>(
         self,
-        mut write: W,
+        write: W,
         stream: SendableArrayStream,
     ) -> VortexResult<WriteSummary> {
         validate_metadata_segments(&self.metadata)?;
@@ -344,7 +345,7 @@ impl VortexWriteOptions {
         // The array context is built here, rather than when the options were constructed, so that
         // encodings registered on the session in between are still eligible for the file.
         let array_ctx = new_array_context(&self.session, enforce_editions);
-        let ctx = LayoutWriterContext::new(array_ctx).with_backpressure(self.backpressure.clone());
+        let ctx = LayoutWriterContext::with_backpressure(array_ctx, self.backpressure.clone());
         let ctx = if enforce_editions {
             ctx.with_allowed_aggregates(edition_filter(&self.session, ComponentKind::Aggregate))
                 .with_allowed_layouts(edition_filter(&self.session, ComponentKind::Layout))
@@ -402,17 +403,16 @@ impl VortexWriteOptions {
             &ctx,
         )?;
 
-        // First, write the magic bytes.
+        // File offsets are local to this sink. Backpressure exposes progress to observers.
+        let mut write = Cursor::new(self.backpressure.track_output(write));
         write.write_all(ByteBuffer::copy_from(MAGIC_BYTES)).await?;
-        let mut position = MAGIC_BYTES.len() as u64;
-        self.backpressure.record_written(position);
 
         // Create a channel to send buffers from the segment sink to the output stream.
         let (send, recv_stream) = bounded(1);
 
         let segments = Arc::new(BufferedSegmentSink::new(
             send,
-            position,
+            write.position(),
             self.backpressure.clone(),
         ));
 
@@ -438,10 +438,7 @@ impl VortexWriteOptions {
         while let Some(segment_buffer) = recv_stream.next().await {
             let (buffer, reservation) = segment_buffer.into_parts();
             if !buffer.is_empty() {
-                let len = buffer.len() as u64;
-                position += len;
                 write.write_all(buffer).await?;
-                self.backpressure.record_written(len);
             }
 
             // The bytes are in the bytes written now, so they stop counting as buffered.
@@ -483,7 +480,7 @@ impl VortexWriteOptions {
             .into_serializer(&self.session)
             .with_layout_context(new_layout_context(&self.session, enforce_editions))
             .with_metadata_segments(metadata)
-            .with_offset(position)
+            .with_offset(write.position())
             .with_exclude_dtype(self.exclude_dtype)
             .serialize_with_metadata()?;
         footer = footer
@@ -491,17 +488,14 @@ impl VortexWriteOptions {
             .with_approx_byte_size(approx_byte_size);
 
         for buffer in footer_buffers {
-            let len = buffer.len() as u64;
-            position += len;
             write.write_all(buffer).await?;
-            self.backpressure.record_written(len);
         }
 
         write.flush().await?;
 
         Ok(WriteSummary {
             footer,
-            size: position,
+            size: write.position(),
         })
     }
 

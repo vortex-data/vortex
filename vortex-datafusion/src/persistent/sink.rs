@@ -33,7 +33,6 @@ use object_store::ObjectStore;
 use object_store::path::Path;
 use tokio_stream::wrappers::ReceiverStream;
 use vortex::array::stream::ArrayStreamAdapter;
-use vortex::file::CountingVortexWrite;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteSummary;
 use vortex::io::VortexWrite;
@@ -124,7 +123,7 @@ struct WrittenFile {
     /// untracked `BytesMut` tail buffer of at least 16 MiB capacity) until the full input stream
     /// is consumed, so a `COPY` that rolls over into many files holds memory and upload handles
     /// proportional to the total number of output files rather than just active writers.
-    writer: CountingVortexWrite<ObjectStoreWrite>,
+    writer: ObjectStoreWrite,
 }
 
 #[async_trait]
@@ -162,14 +161,12 @@ impl FileSink for VortexSink {
             let import_schema = Arc::clone(&writer_schema);
             let dtype = dtype.clone();
             file_write_tasks.spawn(async move {
-                let object_writer = ObjectStoreWrite::new(object_store, &file.path)
+                let mut object_writer = ObjectStoreWrite::new(object_store, &file.path)
                     .await
                     .map_err(|e| exec_datafusion_err!("Failed to create ObjectStoreWrite: {e}"))?;
-                let mut object_writer = CountingVortexWrite::new(object_writer);
-                let bytes_written = object_writer.counter();
 
                 let write_options = session.write_options();
-                let buffered_bytes = write_options.backpressure();
+                let backpressure = write_options.backpressure();
 
                 let file_size = Arc::clone(&file.size);
                 let stream = ReceiverStream::new(rx).map(move |rb| {
@@ -177,7 +174,7 @@ impl FileSink for VortexSink {
                     // new file once it reaches `soft_max_bytes_per_output_file`. Bytes held by the
                     // layout strategies count too, since they are written only when flushed.
                     file_size.store(
-                        bytes_written.load(Ordering::Relaxed) + buffered_bytes.buffered_bytes(),
+                        backpressure.written_bytes() + backpressure.buffered_bytes(),
                         Ordering::Relaxed,
                     );
                     arrow_session
