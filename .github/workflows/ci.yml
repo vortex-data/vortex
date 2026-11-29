@@ -6,12 +6,13 @@ name: Linters and Tests
 # - `workflow_dispatch`: groups by branch and queues if run on develop.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' && github.event_name != 'merge_group' }}
 on:
   push:
     branches: [develop]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
+  merge_group: { }
   workflow_dispatch: { }
 
 permissions:
@@ -38,7 +39,6 @@ jobs:
 
   lightweight-checks:
     name: "Formatting, Python lint and script tests"
-    if: github.event.pull_request.draft != true
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner=amd64-ci-small/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=lightweight-checks', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
@@ -120,7 +120,7 @@ jobs:
 
   python-test:
     name: "Python (test)"
-    if: github.event.pull_request.draft != true
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner=amd64-ci-large/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=python-test', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
@@ -168,7 +168,7 @@ jobs:
     name: "Rust (docs)"
     needs: duckdb-mirror
     # The PR-only mirror is a skipped ancestor on develop; override implicit success().
-    if: github.event.pull_request.draft != true && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group' && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
@@ -223,20 +223,14 @@ jobs:
           fi
 
   build-rust:
-    name: "Rust build (${{matrix.config.name}})"
-    if: github.event.pull_request.draft != true
+    # Kept non-matrix so a job-level skip reports the exact required check name on merge_group.
+    name: "Rust build (default features)"
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner={1}/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag={2}', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), matrix.config.runner, matrix.config.name)
+          && format('runs-on={0}/runner=amd64-ci-large/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-build-default-features', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
           || 'ubuntu-latest' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        config:
-          - name: "default features"
-            runner: amd64-ci-large
-            args: "--all-targets"
     steps:
       - parallel:
           - uses: runs-on/action@v2
@@ -251,7 +245,7 @@ jobs:
       # time and sccache cannot cache links; the test jobs link the workspace already.
       - uses: ./.github/actions/check-rebuild
         with:
-          command: "cargo hack check --profile ci --locked ${{matrix.config.args}} --ignore-private"
+          command: "cargo hack check --profile ci --locked --all-targets --ignore-private"
       - name: "Make sure no files changed after build"
         run: |
           git status --porcelain
@@ -262,7 +256,7 @@ jobs:
   rust-lint:
     name: "Rust (lint)"
     needs: duckdb-mirror
-    if: github.event.pull_request.draft != true && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
+    if: "!cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')"
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
@@ -289,7 +283,12 @@ jobs:
           - name: Rustc check (release)
             id: check-release
             continue-on-error: true
-            run: RUSTFLAGS="-D warnings" cargo check --locked --all-features --all-targets --release
+            env:
+              # Append to target-scoped flags instead of setting RUSTFLAGS, which would drop
+              # -fuse-ld=mold and .cargo/config.toml's force-frame-pointers and split sccache.
+              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "${{ env.CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS }} -D warnings"
+              CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "${{ env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS }} -D warnings"
+            run: cargo check --locked --all-features --all-targets --release
           - name: Rust Lint - Clippy All Features
             id: clippy-all
             continue-on-error: true
@@ -331,7 +330,7 @@ jobs:
   rust-test-linux-arm64:
     name: "Rust tests (linux-arm64)"
     needs: duckdb-mirror
-    if: github.event.pull_request.draft != true && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
+    if: "!cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')"
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
@@ -361,7 +360,7 @@ jobs:
 
   java-changes:
     name: "Detect Java changes"
-    if: github.event.pull_request.draft != true
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -388,7 +387,7 @@ jobs:
 
   java-tests:
     name: "Java (checks)"
-    if: github.event.pull_request.draft != true
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=java', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
@@ -421,7 +420,7 @@ jobs:
     name: "Java (${{ matrix.name }})"
     needs: [java-changes]
     if: >-
-      github.event.pull_request.draft != true && !cancelled() &&
+      github.event.pull_request.draft != true && github.event_name != 'merge_group' && !cancelled() &&
       needs.java-changes.outputs.spark-compat == 'true'
     strategy:
       fail-fast: false
@@ -461,7 +460,9 @@ jobs:
     name: "Java"
     needs: [java-changes, java-tests, java-spark-compat]
     # always(): a cancelled run must fail this check, not skip it (a skipped check passes).
-    if: always()
+    # Skip on draft PRs and merge_group so they stay on the 3-VM fast loop; job-level skip
+    # reports `skipped` for "Java" and satisfies ruleset 2474110.
+    if: always() && github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -478,7 +479,7 @@ jobs:
   license-check-and-audit-check:
     # The name is a required status check on develop; keep it unchanged.
     name: License Check and Audit Check (bans licenses sources)
-    if: github.event.pull_request.draft != true
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -506,7 +507,7 @@ jobs:
   sqllogic-test:
     name: "SQL logic tests"
     needs: duckdb-mirror
-    if: github.event.pull_request.draft != true && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group' && !cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner=amd64-ci-sql-logic-test/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=sql-logic-test', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
@@ -554,7 +555,7 @@ jobs:
 
   c-cxx-generated:
     name: "Generated sources, C/C++ API and CMake integration"
-    if: github.event.pull_request.draft != true
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     # Leave room for cold, per-build-tree Cargo artifacts, including sanitized std.
     timeout-minutes: 30
     runs-on: >-
@@ -583,8 +584,10 @@ jobs:
                 --component rust-src,rustfmt,clippy,llvm-tools-preview
           - name: Install Ninja for CMake integration tests
             run: |
-              sudo apt-get update
-              sudo apt-get install -y ninja-build
+              if ! command -v ninja >/dev/null; then
+                sudo apt-get update
+                sudo apt-get install -y ninja-build
+              fi
 
       - parallel:
           - name: "regenerate the FlatBuffers and Protocol Buffers bindings"
@@ -592,18 +595,13 @@ jobs:
             run: |
               cargo run --profile ci -p xtask -- generate-flatbuffers
               cargo run --profile ci -p xtask -- generate-proto
-          - name: "regenerate FFI header and test the C API"
+          - name: "regenerate FFI header"
             env:
-              # Nightly regenerates cinclude/vortex.h with cbindgen during the build.
+              # Nightly regenerates cinclude/vortex.h with cbindgen in build.rs; the unified
+              # sanitizer build below skips cbindgen under -Zsanitizer=address.
               RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY_TOOLCHAIN }}
-            run: |
-              cmake -S vortex-ffi -B "${RUNNER_TEMP}/ffi-c-build" \
-                -DCMAKE_LINKER_TYPE=MOLD \
-                -DBUILD_SHARED_LIBS=ON \
-                -DVORTEX_CARGO_PROFILE=ci \
-                -DVORTEX_BUILD_TESTS=ON
-              cmake --build "${RUNNER_TEMP}/ffi-c-build" --parallel "$(nproc)"
-              ctest --test-dir "${RUNNER_TEMP}/ffi-c-build" --parallel "$(nproc)" --output-on-failure
+              CARGO_TARGET_DIR: ${{ runner.temp }}/ffi-header-target
+            run: cargo check --profile ci --locked -p vortex-ffi --lib
           # Populate the registry cache for the lockfile-selected offline fixtures.
           - name: Fetch Cargo dependencies for offline fixtures
             run: cargo fetch --locked
@@ -647,21 +645,21 @@ jobs:
             | xargs -I{} -n1 flatc -I fbs.head --conform-includes fbs.develop --conform fbs.develop/{} fbs.head/{}
 
       - parallel:
-          - name: Build C++ tests and examples (asan)
+          - name: Build C and C++ tests and examples (asan, ubsan)
             if: "!cancelled()"
             env:
               RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY_TOOLCHAIN }}
               # symbolizing error backtrace on debug .so is slow
               RUST_LIB_BACKTRACE: 0
             run: |
-              cmake -S lang/cpp -B build \
+              cmake -S . -B build \
                 -DCMAKE_BUILD_TYPE=Debug \
                 -DCMAKE_LINKER_TYPE=MOLD \
                 -DVORTEX_CARGO_PROFILE=ci \
                 -DBUILD_SHARED_LIBS=ON \
                 -DCMAKE_C_COMPILER=clang \
                 -DCMAKE_CXX_COMPILER=clang++ \
-                -DVORTEX_SANITIZER=asan \
+                -DVORTEX_SANITIZER=asan,ubsan \
                 -DVORTEX_SANITIZE_RUST_STD=ON \
                 -DVORTEX_BUILD_TESTS=ON \
                 -DVORTEX_BUILD_EXAMPLES=ON
@@ -672,20 +670,22 @@ jobs:
               # These tests assert on the compiler wrappers they observe.
               unset RUSTC_WRAPPER CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER
               python3 -m unittest discover -s vortex-ffi/cmake/tests -v
-      - name: Show C++ API compiler cache statistics
+      - name: Show C/C++ API compiler cache statistics
         if: "!cancelled() && github.repository == 'vortex-data/vortex'"
         run: sccache --show-stats
-      - name: Run C++ tests
+      - name: Run C and C++ tests
         if: "!cancelled()"
         env:
           RUST_LIB_BACKTRACE: 0
-        run: ctest --test-dir build --output-on-failure
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: ctest --test-dir build --parallel "$(nproc)" --output-on-failure
       - name: Run C++ examples
         if: "!cancelled()"
         env:
           RUST_LIB_BACKTRACE: 0
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          cd build/examples
+          cd build/cpp/examples
           ./writer people0.vortex
           ./writer people1.vortex
           ./writer me.vortex
@@ -698,7 +698,7 @@ jobs:
   integration-smoke:
     name: "Integration smoke tests (btrblocks golden, WASM, DuckDB S3)"
     needs: duckdb-mirror
-    if: github.event.pull_request.draft != true && !cancelled()
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group' && !cancelled()
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=integration-smoke', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
@@ -765,9 +765,11 @@ jobs:
           - run: wasmer run ./target/wasm32-wasip1/ci/wasm-test.wasm
             if: "!cancelled()"
             working-directory: ./wasm-test
-          - run: RUSTFLAGS='--cfg getrandom_backend="unsupported"' cargo build --profile ci --target wasm32-unknown-unknown
+          - run: cargo build --profile ci --target wasm32-unknown-unknown
             if: "!cancelled()"
             working-directory: ./wasm-test
+            env:
+              CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: "--cfg getrandom_backend=\"unsupported\""
       - name: "Check wasm32-unknown-unknown does not need wasm-bindgen"
         # Pure wasm hosts (e.g. wasmtime) cannot provide wasm-bindgen's JS imports.
         if: "!cancelled()"
@@ -783,12 +785,18 @@ jobs:
         uses: ./.github/actions/check-rebuild
         with:
           command: >-
-            RUSTFLAGS='-A warnings --cfg getrandom_backend="unsupported"'
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='-A warnings --cfg getrandom_backend="unsupported"'
             cargo hack check --profile ci --locked --ignore-private --target wasm32-unknown-unknown
             --exclude vortex --exclude vortex-cuda --exclude vortex-cub --exclude vortex-nvcomp
             --exclude vortex-datafusion --exclude vortex-duckdb --exclude vortex-tui --exclude vortex-zstd
             --exclude vortex-test-e2e-cuda --exclude vortex-python-cuda --exclude vortex-sqllogictest
             --exclude vortex-parquet-variant
+      - name: "Check vortex-web-wasm and vortex-fuzz for WASM"
+        if: "!cancelled()"
+        run: |
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="unsupported"' \
+            cargo check --profile ci --locked --target wasm32-unknown-unknown -p vortex-web-wasm
+          cargo check --profile ci --locked --target wasm32-wasip1 -p vortex-fuzz --no-default-features --features wasmfuzz
       - name: "Make sure no files changed after build"
         if: "!cancelled()"
         run: |
