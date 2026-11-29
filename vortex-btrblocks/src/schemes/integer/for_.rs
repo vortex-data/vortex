@@ -42,6 +42,7 @@ use vortex_fastlanes::for_v2_id;
 
 use super::BitPackingScheme;
 use super::RunEndScheme;
+use super::SparseScheme;
 use super::runend::RUN_END_THRESHOLD;
 use crate::ArrayAndStats;
 use crate::CascadingCompressor;
@@ -51,24 +52,29 @@ use crate::Encoded;
 use crate::Scheme;
 use crate::SchemeExt;
 use crate::schemes::boolean::BoolRunEndScheme;
+use crate::schemes::boolean::BoolSparseScheme;
+use crate::schemes::fixed_size_list::FixedSizeListSparseScheme;
+use crate::schemes::float::NullDominatedSparseScheme as FloatSparseScheme;
+use crate::schemes::string::NullDominatedSparseScheme as StringSparseScheme;
 
 /// Number of whole 1,024-element FastLanes blocks sampled when evaluating blocked `FoR.v2`.
 const ESTIMATE_BLOCKS: u32 = 8;
 
-/// Minimum relative savings (5%) for blocked `FoR.v2` over `min(BitPacked.v1, FoR.v1)`.
-const MIN_V2_RELATIVE_SAVINGS: f64 = 0.05;
+/// Default minimum relative byte savings (5%) for blocked `FoR.v2` over
+/// `min(BitPacked.v1, FoR.v1, RunEnd)`, checked both before and after the patch-density penalty.
+/// Because `baseline_penalized <= before_nbytes`, clearing 5% relative savings also guarantees a
+/// penalized compression ratio of at least `1 / (1 - 0.05) = 1.0526x`.
+const DEFAULT_MIN_V2_RELATIVE_SAVINGS: f64 = 0.05;
 
-/// Minimum absolute savings (0.4 bits/value) for blocked `FoR.v2` over `min(BitPacked.v1, FoR.v1)`.
-const MIN_V2_BITS_SAVED: f64 = 0.4;
+/// Default minimum absolute savings (0.4 bits/value) for blocked `FoR.v2` over
+/// `min(BitPacked.v1, FoR.v1, RunEnd)`. Every genuine `>= 1`-bit FastLanes bit-width reduction
+/// saves at least 0.75 bits/value after outlier patches, so 0.4 bits/value suppresses same-width
+/// patch-churn false positives without rejecting width reductions.
+const DEFAULT_MIN_V2_BITS_SAVED: f64 = 0.4;
 
-/// Minimum compression ratio (after patch-density penalty) for blocked `FoR.v2`.
-const MIN_V2_COMPRESSION_RATIO: f64 = 1.05;
-
-/// Access-cost factor penalizing blocked `FoR.v2` on 1-byte integers.
-const EIGHT_BIT_ACCESS_COST_FACTOR: f64 = 1.12;
-
-/// Nonlinear patch-density penalty weight (bits) ported from PR #9544.
-const PATCH_DENSITY_COST_BITS: u64 = 320;
+/// Default quadratic patch-density penalty weight (`ceil(patch_count^2 * bits / (len * 8))` bytes),
+/// rejecting high-patch blocks whose patch-application cost outweighs narrow residual packing.
+const DEFAULT_PATCH_DENSITY_COST_BITS: u64 = 320;
 
 /// Number of aligned FastLanes chunks sampled when estimating V1 FoR compression.
 const SAMPLE_CHUNKS: u32 = 4;
@@ -96,11 +102,15 @@ pub(crate) static FOR_V2: FoRScheme = FoRScheme::v2();
 /// the compressor, so this scheme declares the child's serialized IDs as its own. Excluding the
 /// BitPacking scheme does not stop FoR from bit-packing; disallowing `fastlanes.bitpacked` does.
 ///
-/// The default uses v1. [`refine`](Scheme::refine) picks v2 references when `fastlanes.for.v2`
-/// is allowed.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+/// The default uses v1. [`refine`](Scheme::refine) upgrades v1 to default v2 when
+/// `fastlanes.for.v2` is allowed, preserves custom v2 thresholds on configured v2 instances, and
+/// downgrades v2 back to v1 when `fastlanes.for.v2` is disallowed.
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub struct FoRScheme {
     mode: FoRSchemeMode,
+    min_relative_savings: f64,
+    min_bits_saved: f64,
+    patch_density_cost_bits: u64,
 }
 
 impl FoRScheme {
@@ -108,6 +118,9 @@ impl FoRScheme {
     pub const fn v1() -> Self {
         Self {
             mode: FoRSchemeMode::V1,
+            min_relative_savings: DEFAULT_MIN_V2_RELATIVE_SAVINGS,
+            min_bits_saved: DEFAULT_MIN_V2_BITS_SAVED,
+            patch_density_cost_bits: DEFAULT_PATCH_DENSITY_COST_BITS,
         }
     }
 
@@ -115,7 +128,43 @@ impl FoRScheme {
     pub const fn v2() -> Self {
         Self {
             mode: FoRSchemeMode::V2,
+            min_relative_savings: DEFAULT_MIN_V2_RELATIVE_SAVINGS,
+            min_bits_saved: DEFAULT_MIN_V2_BITS_SAVED,
+            patch_density_cost_bits: DEFAULT_PATCH_DENSITY_COST_BITS,
         }
+    }
+
+    /// Configures the quadratic patch-density penalty weight (`bits`) for blocked `FoR.v2`
+    /// selection (`FoRScheme::v2()` uses `320`).
+    ///
+    /// Enables v2 mode; [`Scheme::refine`] still downgrades to single-reference v1 whenever
+    /// `fastlanes.for.v2` is disallowed.
+    pub const fn with_patch_density_cost_bits(mut self, bits: u64) -> Self {
+        self.mode = FoRSchemeMode::V2;
+        self.patch_density_cost_bits = bits;
+        self
+    }
+
+    /// Configures the minimum relative byte savings (`ratio`) required for blocked `FoR.v2` over
+    /// `min(BitPacked.v1, FoR.v1, RunEnd)` (`FoRScheme::v2()` uses `0.05`).
+    ///
+    /// Enables v2 mode; [`Scheme::refine`] still downgrades to single-reference v1 whenever
+    /// `fastlanes.for.v2` is disallowed.
+    pub const fn with_min_relative_savings(mut self, ratio: f64) -> Self {
+        self.mode = FoRSchemeMode::V2;
+        self.min_relative_savings = ratio;
+        self
+    }
+
+    /// Configures the minimum absolute savings (`bits` per value) required for blocked `FoR.v2`
+    /// over `min(BitPacked.v1, FoR.v1, RunEnd)` (`FoRScheme::v2()` uses `0.4`).
+    ///
+    /// Enables v2 mode; [`Scheme::refine`] still downgrades to single-reference v1 whenever
+    /// `fastlanes.for.v2` is disallowed.
+    pub const fn with_min_bits_saved(mut self, bits: f64) -> Self {
+        self.mode = FoRSchemeMode::V2;
+        self.min_bits_saved = bits;
+        self
     }
 }
 
@@ -145,7 +194,11 @@ impl Scheme for FoRScheme {
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
         if allowed(&for_v2_id()) {
-            &FOR_V2
+            if self.mode == FoRSchemeMode::V2 {
+                self
+            } else {
+                &FOR_V2
+            }
         } else {
             &FOR_V1
         }
@@ -194,14 +247,15 @@ impl Scheme for FoRScheme {
         let v1_eligible = v1_fast_eligible(data, exec_ctx);
 
         // Single-reference mode, exhausted cascade depth (where blocked references could not be
-        // compressed as a child), nested 16x64 samples, single-block arrays, and RunEnd ends
-        // (where random binary search probes regress severely under per-chunk indirection) stay
-        // strictly on single-reference FoR.v1.
+        // compressed as a child), nested 16x64 samples, single-block arrays, and binary-searched
+        // position arrays (`RunEnd.ends` and `Sparse.indices`, where random `scalar_at` binary
+        // search probes regress under per-chunk reference indirection) stay on single-reference
+        // FoR.v1.
         let v1_only = self.mode == FoRSchemeMode::V1
             || compress_ctx.finished_cascading()
             || compress_ctx.is_sample()
             || data.array_len() <= FL_CHUNK_SIZE
-            || is_runend_ends(&compress_ctx);
+            || is_binary_searched_positions(&compress_ctx);
 
         if v1_only && !v1_eligible {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
@@ -220,9 +274,11 @@ impl Scheme for FoRScheme {
                 }
 
                 let v2_est = cached_v2_estimate(scheme, compressor, data, &compress_ctx, exec_ctx)?;
-                data.get_or_insert_with(|| FoRUseV2Cache(OnceLock::new()))
+                let use_v2 = v2_est.is_some_and(|v2| v1_est.is_none_or(|v1| v2 >= v1));
+                let _ = data
+                    .get_or_insert_with(|| FoRUseV2Cache(OnceLock::new()))
                     .0
-                    .get_or_init(|| v2_est.is_some_and(|v2| v1_est.is_none_or(|v1| v2 >= v1)));
+                    .set((scheme, use_v2));
                 // Never underbid FoR.v1 on ties: reporting `max(v1_est, v2_est)` ensures FoR
                 // does not lose to Dict/RunEnd when v2 fails its margin and falls back to v1.
                 let verdict = match (v1_est, v2_est) {
@@ -249,13 +305,12 @@ impl Scheme for FoRScheme {
             && !compress_ctx.finished_cascading()
             && !compress_ctx.is_sample()
             && data.array_len() > FL_CHUNK_SIZE
-            && !is_runend_ends(compress_ctx)
+            && !is_binary_searched_positions(compress_ctx)
             && data
                 .get_or_insert_with(|| FoRUseV2Cache(OnceLock::new()))
                 .0
                 .get()
-                .copied()
-                .unwrap_or(false);
+                .is_some_and(|&(cached_scheme, use_v2)| cached_scheme == *self && use_v2);
 
         let for_array = if use_v2 {
             FoR::encode_chunked(primitive, exec_ctx)?
@@ -317,11 +372,18 @@ impl Scheme for FoRScheme {
     }
 }
 
-/// Returns true when compressing the `ends` child of a RunEnd array, where binary search
-/// `scalar_at` probes would incur extra per-block reference lookups under `FoR.v2`.
-fn is_runend_ends(compress_ctx: &CompressorContext) -> bool {
+/// Returns true when compressing `RunEnd.ends` or `Sparse.indices`, where `scalar_at` binary
+/// searches the monotonically increasing positions and would incur per-probe blocked-reference
+/// lookups under `FoR.v2`.
+fn is_binary_searched_positions(compress_ctx: &CompressorContext) -> bool {
     compress_ctx.cascade_history().iter().any(|&(id, child)| {
-        (id == RunEndScheme.id() && child == 1) || (id == BoolRunEndScheme.id() && child == 0)
+        (id == RunEndScheme.id() && child == 1)
+            || (id == BoolRunEndScheme.id() && child == 0)
+            || (id == SparseScheme.id() && child == 1)
+            || (id == FloatSparseScheme.id() && child == FloatSparseScheme.num_children() - 1)
+            || (id == StringSparseScheme.id() && child == 1)
+            || (id == BoolSparseScheme.id() && child == 0)
+            || (id == FixedSizeListSparseScheme.id() && child == 1)
     })
 }
 
@@ -339,7 +401,7 @@ fn delegate_to_cascade(scheme: &dyn Scheme, data: &ArrayAndStats) -> Encoded {
 }
 
 /// Cached decision on whether `encode` should use blocked `FoR.v2` (set during estimation).
-struct FoRUseV2Cache(OnceLock<bool>);
+struct FoRUseV2Cache(OnceLock<(FoRScheme, bool)>);
 
 /// Fast-skip eligibility check for single-reference `FoR.v1` using global stats.
 fn v1_fast_eligible(data: &ArrayAndStats, exec_ctx: &mut ExecutionCtx) -> bool {
@@ -440,8 +502,8 @@ fn v1_sample_compression_ratio(
 }
 
 /// Nonlinear patch-density penalty in bytes: quadratic in patch count to discourage high-patch
-/// blocked encodings that inflate random-access and take cost.
-fn patch_density_cost_bytes(len: usize, patch_count: usize) -> u64 {
+/// blocked encodings that inflate decode, filter, and random-access cost.
+fn patch_density_cost_bytes(len: usize, patch_count: usize, cost_bits: u64) -> u64 {
     if len == 0 {
         return 0;
     }
@@ -449,7 +511,7 @@ fn patch_density_cost_bytes(len: usize, patch_count: usize) -> u64 {
     let len = u64::try_from(len).unwrap_or(u64::MAX);
     patch_count
         .saturating_mul(patch_count)
-        .saturating_mul(PATCH_DENSITY_COST_BITS)
+        .saturating_mul(cost_bits)
         .div_ceil(len.saturating_mul(8))
 }
 
@@ -470,14 +532,20 @@ fn has_zero_width_residuals(packed: &ArrayRef) -> bool {
             .is_some_and(|bp| bp.bit_width() == 0 && bp.patches().is_none())
 }
 
-fn beats_v2_margin(candidate: u64, baseline: u64, sample_len: usize) -> bool {
+fn beats_v2_margin(
+    candidate: u64,
+    baseline: u64,
+    sample_len: usize,
+    min_relative_savings: f64,
+    min_bits_saved: f64,
+) -> bool {
     if candidate >= baseline || baseline == 0 || sample_len == 0 {
         return false;
     }
     let saved = (baseline - candidate) as f64;
     let rel_savings = saved / baseline as f64;
     let bits_saved = (saved * 8.0) / sample_len as f64;
-    rel_savings >= MIN_V2_RELATIVE_SAVINGS && bits_saved >= MIN_V2_BITS_SAVED
+    rel_savings >= min_relative_savings && bits_saved >= min_bits_saved
 }
 
 /// Returns true when signed `residuals` contain any negative non-null value.
@@ -534,9 +602,9 @@ fn try_bitpack_residuals(
         .map(Some)
 }
 
-/// Cached result of [`evaluate_v2_on_sample`] stored in [`ArrayAndStats`] so [`FoRScheme::compress`]
+/// Cached result of [`evaluate_v2_on_sample`] stored in [`ArrayAndStats`] so [`FoRScheme::encode`]
 /// reuses the decision computed during [`FoRScheme::expected_compression_ratio`].
-struct FoRV2EstimateCache(OnceLock<Option<f64>>);
+struct FoRV2EstimateCache(OnceLock<(FoRScheme, Option<f64>)>);
 
 fn cached_v2_estimate(
     scheme: FoRScheme,
@@ -546,16 +614,18 @@ fn cached_v2_estimate(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<f64>> {
     let cache = data.get_or_insert_with(|| FoRV2EstimateCache(OnceLock::new()));
-    if let Some(&cached) = cache.0.get() {
-        return Ok(cached);
+    if let Some(&(cached_scheme, cached_est)) = cache.0.get()
+        && cached_scheme == scheme
+    {
+        return Ok(cached_est);
     }
     let est = evaluate_v2_on_sample(scheme, compressor, data, compress_ctx, exec_ctx)?;
-    let _ = cache.0.set(est);
+    let _ = cache.0.set((scheme, est));
     Ok(est)
 }
 
-/// Evaluates blocked `FoR.v2` against `min(BitPacked.v1, FoR.v1)` on up to 8 aligned
-/// 1,024-element blocks, returning the adjusted compression ratio when `FoR.v2` clears all
+/// Evaluates blocked `FoR.v2` against `min(BitPacked.v1, FoR.v1, RunEnd)` on up to 8 aligned
+/// 1,024-element blocks, returning the penalized compression ratio when `FoR.v2` clears all
 /// guardrails.
 fn evaluate_v2_on_sample(
     scheme: FoRScheme,
@@ -572,7 +642,6 @@ fn evaluate_v2_on_sample(
     if sample_len <= FL_CHUNK_SIZE || before_nbytes == 0 {
         return Ok(None);
     }
-    let byte_width = sample.ptype().byte_width();
 
     let for_v2 = FoR::encode_chunked(sample.clone(), exec_ctx)?;
     let FoRReferences::Blocked(references) = for_v2.references() else {
@@ -602,8 +671,10 @@ fn evaluate_v2_on_sample(
         compressor.compress_child(references, compress_ctx, scheme.id(), 0, exec_ctx)?;
     let for_v2_compressed = FoR::try_new_chunked(packed_v2, compressed_refs, for_v2.offset())?;
 
+    let cost_bits = scheme.patch_density_cost_bits;
     let v2_raw = for_v2_compressed.nbytes();
-    let v2_penalized = v2_raw.saturating_add(patch_density_cost_bytes(sample_len, v2_patches));
+    let v2_penalized =
+        v2_raw.saturating_add(patch_density_cost_bytes(sample_len, v2_patches, cost_bits));
 
     // Compute exact baseline `min(BitPacked.v1, FoR.v1, RunEnd)` on the same aligned sample.
     let sample_data = ArrayAndStats::new(
@@ -628,6 +699,7 @@ fn evaluate_v2_on_sample(
         let bp_penalized = bp_raw.saturating_add(patch_density_cost_bytes(
             sample_len,
             extract_patch_count(&bp),
+            cost_bits,
         ));
         baseline_raw = baseline_raw.min(bp_raw);
         baseline_penalized = baseline_penalized.min(bp_penalized);
@@ -652,7 +724,7 @@ fn evaluate_v2_on_sample(
             };
             let v1_raw = for_v1_compressed.nbytes();
             let v1_penalized =
-                v1_raw.saturating_add(patch_density_cost_bytes(sample_len, v1_patches));
+                v1_raw.saturating_add(patch_density_cost_bytes(sample_len, v1_patches, cost_bits));
             baseline_raw = baseline_raw.min(v1_raw);
             baseline_penalized = baseline_penalized.min(v1_penalized);
         }
@@ -681,23 +753,24 @@ fn evaluate_v2_on_sample(
         baseline_penalized = baseline_penalized.min(runend_nbytes);
     }
 
-    if !beats_v2_margin(v2_raw, baseline_raw, sample_len)
-        || !beats_v2_margin(v2_penalized, baseline_penalized, sample_len)
-    {
+    if !beats_v2_margin(
+        v2_raw,
+        baseline_raw,
+        sample_len,
+        scheme.min_relative_savings,
+        scheme.min_bits_saved,
+    ) || !beats_v2_margin(
+        v2_penalized,
+        baseline_penalized,
+        sample_len,
+        scheme.min_relative_savings,
+        scheme.min_bits_saved,
+    ) {
         return Ok(None);
     }
 
     let ratio = before_nbytes as f64 / v2_penalized as f64;
-    if ratio < MIN_V2_COMPRESSION_RATIO {
-        return Ok(None);
-    }
-
-    let adjusted = if byte_width == 1 {
-        ratio / EIGHT_BIT_ACCESS_COST_FACTOR
-    } else {
-        ratio
-    };
-    Ok(Some(adjusted))
+    Ok((ratio > 1.0).then_some(ratio))
 }
 
 #[cfg(test)]

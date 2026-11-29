@@ -15,6 +15,7 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::serde::SerializeOptions;
@@ -26,11 +27,15 @@ use vortex_btrblocks::CompressionSession;
 use vortex_btrblocks::CompressorContext;
 use vortex_btrblocks::Encoded;
 use vortex_btrblocks::Scheme;
+use vortex_btrblocks::SchemeExt as _;
+use vortex_btrblocks::schemes::boolean::BoolSparseScheme;
+use vortex_btrblocks::schemes::float::NullDominatedSparseScheme as FloatSparseScheme;
 use vortex_btrblocks::schemes::integer::BitPackingScheme;
 use vortex_btrblocks::schemes::integer::FoRScheme;
 use vortex_btrblocks::schemes::integer::IntDictScheme;
 use vortex_btrblocks::schemes::integer::RunEndScheme;
 use vortex_btrblocks::schemes::integer::SequenceScheme;
+use vortex_btrblocks::schemes::integer::SparseScheme as IntSparseScheme;
 use vortex_buffer::ByteBufferMut;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::EstimateVerdict;
@@ -43,22 +48,33 @@ use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_edition::declarations::unstable::UNSTABLE;
 use vortex_error::VortexResult;
 use vortex_fastlanes::FoR;
+use vortex_fastlanes::FoRArraySlotsExt;
 use vortex_fastlanes::for_v1_id;
 use vortex_fastlanes::for_v2_id;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
+use vortex_sparse::Sparse;
+use vortex_sparse::SparseExt as _;
 
 fn has_blocked_for(ids: &[ArrayId]) -> bool {
     ids.contains(&for_v2_id())
 }
 
 static FOR_V1: FoRScheme = FoRScheme::v1();
+static STRICT_REL_FOR: FoRScheme = FoRScheme::v2().with_min_relative_savings(0.50);
+static STRICT_BITS_FOR: FoRScheme = FoRScheme::v2().with_min_bits_saved(8.0);
+static STRICT_PATCH_FOR: FoRScheme = FoRScheme::v2().with_patch_density_cost_bits(100_000);
+static EAGER_FOR_V2: FoRScheme = FoRScheme::v1()
+    .with_min_relative_savings(0.01)
+    .with_min_bits_saved(0.05)
+    .with_patch_density_cost_bits(0);
 
 /// Registers the fastlanes encodings, and enables no editions.
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty().with::<CompressionSession>();
     vortex_fastlanes::initialize(&session);
     vortex_sequence::initialize(&session);
+    vortex_sparse::initialize(&session);
     session
 });
 
@@ -83,6 +99,7 @@ static CORE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .enable_edition(CORE_2026_08_3)
         .expect("core edition is registered");
     vortex_fastlanes::initialize(&session);
+    vortex_sparse::initialize(&session);
     session
 });
 
@@ -109,6 +126,7 @@ static UNSTABLE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .enable_edition(UNSTABLE)
         .expect("unstable edition is registered");
     vortex_fastlanes::initialize(&session);
+    vortex_sparse::initialize(&session);
     session
 });
 
@@ -462,5 +480,181 @@ fn test_v2_rejects_all_constant_block_sample() -> VortexResult<()> {
         &nullable_array,
     )?;
     assert!(!has_blocked_for(&nullable_ids));
+    Ok(())
+}
+
+/// `Sparse.indices` is excluded from `FoR.v2` (binary-searched positions), while `Sparse.values`
+/// remains eligible for `FoR.v2` when non-fill values drift across blocks.
+#[test]
+fn sparse_indices_excludes_for_v2_while_values_allow_for_v2() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let len = 131_072u32;
+    let is_patch = |i: u32| i >= 20 && (i / 20) % 7 == (i % 20);
+
+    // Standalone jittered positions (6,552 > 1,024 elements) DO select FoR.v2, confirming that
+    // only the `Sparse.indices` cascade rule suppresses FoR.v2 below.
+    let raw_positions = PrimitiveArray::from_iter((0..len).filter(|&i| is_patch(i))).into_array();
+    let standalone_ids =
+        compress_roundtrip(for_only().with_new_scheme(&SequenceScheme), &raw_positions)?;
+    assert!(has_blocked_for(&standalone_ids));
+
+    // Clustered non-zero values: neither `indices` nor `values` uses FoR.v2.
+    let mut patch_ord = 0i64;
+    let clustered_sparse = PrimitiveArray::from_iter((0..len).map(|i| {
+        if is_patch(i) {
+            let v = 1_000_000 + (patch_ord % 16);
+            patch_ord += 1;
+            v
+        } else {
+            0
+        }
+    }))
+    .into_array();
+    let int_sparse_builder = for_only()
+        .with_new_scheme(&IntSparseScheme)
+        .with_new_scheme(&SequenceScheme);
+    let clustered_ids = compress_roundtrip(int_sparse_builder.clone(), &clustered_sparse)?;
+    assert!(!has_blocked_for(&clustered_ids));
+
+    // Drifting non-zero values: `Sparse.values` uses FoR.v2 while `Sparse.indices` stays off v2.
+    let mut patch_ord = 0i64;
+    let drifting_sparse = PrimitiveArray::from_iter((0..len).map(|i| {
+        if is_patch(i) {
+            let v = 1_000_000_000 + (patch_ord / 1024) * 1_000_000 + (patch_ord % 16);
+            patch_ord += 1;
+            v
+        } else {
+            0
+        }
+    }))
+    .into_array();
+    let compressed = int_sparse_builder
+        .build()
+        .compress(&drifting_sparse, &mut ctx)?;
+    assert_arrays_eq!(drifting_sparse, compressed, &mut ctx);
+    let sparse = compressed.as_::<Sparse>();
+    assert!(
+        !sparse.patches().indices().is::<FoR>()
+            || sparse
+                .patches()
+                .indices()
+                .as_::<FoR>()
+                .blocked_references()
+                .is_none(),
+        "Sparse.indices must not use FoR.v2"
+    );
+    assert!(
+        sparse.patches().values().is::<FoR>()
+            && sparse
+                .patches()
+                .values()
+                .as_::<FoR>()
+                .blocked_references()
+                .is_some(),
+        "Sparse.values should still select FoR.v2 when drifting"
+    );
+
+    // Float null-dominated Sparse and BoolSparse also exclude FoR.v2 on their `indices` child.
+    let float_sparse =
+        PrimitiveArray::from_option_iter((0..len).map(|i| is_patch(i).then_some(i as f64 * 0.25)))
+            .into_array();
+    let float_ids = compress_roundtrip(
+        for_only()
+            .with_new_scheme(&FloatSparseScheme)
+            .with_new_scheme(&SequenceScheme),
+        &float_sparse,
+    )?;
+    assert!(!has_blocked_for(&float_ids));
+
+    let bool_sparse = BoolArray::from_iter((0..len).map(is_patch)).into_array();
+    let bool_ids = compress_roundtrip(
+        for_only()
+            .with_new_scheme(&BoolSparseScheme)
+            .with_new_scheme(&SequenceScheme),
+        &bool_sparse,
+    )?;
+    assert!(!has_blocked_for(&bool_ids));
+    Ok(())
+}
+
+#[test]
+fn custom_v2_thresholds_survive_refine_and_downgrade_in_core() -> VortexResult<()> {
+    // Global span requires 18 bits (~200_000), local block span requires 12 bits (~4_000), saving
+    // ~6 bits/value (~33% relative savings over FoR.v1). Default FoR.v2 (5% / 0.4 bits) selects
+    // v2, while stricter `min_relative_savings` (50%) or `min_bits_saved` (8.0) keeps FoR.v1.
+    let moderate_drift = PrimitiveArray::from_iter(
+        (0..8192u32).map(|i| 1_000_000 + (i / 1024) * 25_000 + ((i * 37) % 3_500)),
+    )
+    .into_array();
+    assert!(has_blocked_for(&compress_roundtrip(
+        for_only(),
+        &moderate_drift
+    )?));
+    assert!(!has_blocked_for(&compress_roundtrip(
+        BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&STRICT_REL_FOR)
+            .with_new_scheme(&BitPackingScheme),
+        &moderate_drift,
+    )?));
+    assert!(!has_blocked_for(&compress_roundtrip(
+        BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&STRICT_BITS_FOR)
+            .with_new_scheme(&BitPackingScheme),
+        &moderate_drift,
+    )?));
+
+    // Drifting blocks with ~1.6% local outliers (`i % 64 == 0`): FoR.v1 packs unpatched at 19 bits
+    // (~19.5 KB), while FoR.v2 packs to 6 bits + 128 patches (~7.7 KB raw). Default penalty (320 ->
+    // +80 B) selects FoR.v2, whereas a stricter `patch_density_cost_bits` (100_000 -> +25 KB)
+    // rejects FoR.v2 due to patch density.
+    let patched_drift = PrimitiveArray::from_iter((0..8192u32).map(|i| {
+        let base = 1_000_000 + (i / 1024) * 50_000;
+        if i % 64 == 0 {
+            base + 40_000
+        } else {
+            base + (i % 64)
+        }
+    }))
+    .into_array();
+    assert!(has_blocked_for(&compress_roundtrip(
+        for_only(),
+        &patched_drift
+    )?));
+    assert!(!has_blocked_for(&compress_roundtrip(
+        BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&STRICT_PATCH_FOR)
+            .with_new_scheme(&BitPackingScheme),
+        &patched_drift,
+    )?));
+
+    // Even an eager custom v2 config downgrades to single-reference FoR.v1 when `fastlanes.for.v2`
+    // is disallowed by the session's editions (`CORE_SESSION`).
+    let core_ids = compress_roundtrip(
+        BtrBlocksCompressorBuilder::from_session(&CORE_SESSION)
+            .exclude_schemes([FOR_V1.id()])
+            .with_new_scheme(&EAGER_FOR_V2),
+        &drifting(),
+    )?;
+    assert!(core_ids.contains(&for_v1_id()));
+    assert!(!has_blocked_for(&core_ids));
+
+    // And `FoRScheme::v1().with_*` enables v2 when `fastlanes.for.v2` is allowed: 30-bit local
+    // span vs 31-bit global span saves ~3.0% (< 5% default, >= 1% eager).
+    let marginal_drift = PrimitiveArray::from_iter((0..8192u64).map(|i| {
+        (1u64 << 40)
+            + (i / 1024) * (1u64 << 27)
+            + ((i.wrapping_mul(2_654_435_761)) & ((1 << 30) - 1))
+    }))
+    .into_array();
+    assert!(!has_blocked_for(&compress_roundtrip(
+        for_only(),
+        &marginal_drift
+    )?));
+    assert!(has_blocked_for(&compress_roundtrip(
+        BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&EAGER_FOR_V2)
+            .with_new_scheme(&BitPackingScheme),
+        &marginal_drift,
+    )?));
     Ok(())
 }
