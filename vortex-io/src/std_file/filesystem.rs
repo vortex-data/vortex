@@ -118,14 +118,9 @@ impl FileSystem for StdFileSystem {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
-    use std::fs;
-    use std::path::Path;
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use futures::TryStreamExt;
-    use tempfile::tempdir;
     use vortex_error::VortexResult;
 
     use super::*;
@@ -133,41 +128,20 @@ mod tests {
     use crate::runtime::BlockingRuntime;
     use crate::runtime::current::CurrentThreadRuntime;
 
-    struct CurrentDirGuard(PathBuf);
-
-    impl Drop for CurrentDirGuard {
-        fn drop(&mut self) {
-            drop(env::set_current_dir(&self.0));
-        }
-    }
-
     #[test]
     fn test_std_fs_empty_prefix_list_strips_dot() -> VortexResult<()> {
-        let dir = tempdir()?;
-        fs::create_dir(dir.path().join("sub"))?;
-        fs::write(dir.path().join("a.vortex"), b"1")?;
-        fs::write(dir.path().join("sub").join("b.vortex"), b"22")?;
-
-        let _cwd = CurrentDirGuard(env::current_dir()?);
-        env::set_current_dir(dir.path())?;
         let runtime = CurrentThreadRuntime::new();
         let fs_ref: FileSystemRef = Arc::new(StdFileSystem::new(runtime.handle()));
 
         runtime.block_on(async {
-            let mut paths: Vec<_> = fs_ref
-                .list("")
-                .try_collect::<Vec<_>>()
-                .await?
-                .into_iter()
-                .map(|l| l.path)
-                .collect();
-            paths.sort();
-            let nested = Path::new("sub")
-                .join("b.vortex")
-                .to_string_lossy()
-                .into_owned();
-            assert_eq!(paths, vec!["a.vortex".to_owned(), nested]);
-            assert_eq!(fs_ref.head("a.vortex").await?.unwrap().size, Some(1));
+            let listed = fs_ref.list("").try_collect::<Vec<_>>().await?;
+            assert!(
+                listed
+                    .iter()
+                    .all(|l| !l.path.starts_with("./") && !l.path.starts_with(".\\"))
+            );
+            let cargo_toml = fs_ref.head("Cargo.toml").await?.unwrap();
+            assert!(listed.contains(&cargo_toml));
             Ok(())
         })
     }

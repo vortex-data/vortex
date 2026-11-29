@@ -304,7 +304,12 @@ mod tests {
     async fn test_glob_preserves_root_slash_and_empty_listing_prefix() -> VortexResult<()> {
         let fs = RecordingListFileSystem {
             recorded_prefixes: Mutex::new(Vec::new()),
-            paths: vec!["/data-01/part.vortex", "a.vortex"],
+            paths: vec![
+                "/data-01/part.vortex",
+                "/other/skip.txt",
+                "a.vortex",
+                "notes.txt",
+            ],
         };
         let fs_dyn: &dyn FileSystem = &fs;
 
