@@ -130,6 +130,9 @@ impl Scalar {
 
     /// Returns a view of the scalar as a struct scalar if it has a struct type.
     pub fn as_struct_opt(&self) -> Option<StructScalar<'_>> {
+        if !self.dtype().is_struct() {
+            return None;
+        }
         StructScalar::try_new(self.dtype(), self.value()).ok()
     }
 
@@ -235,6 +238,9 @@ impl Scalar {
 
     /// Returns a view of the scalar as a variant scalar if it has a variant type.
     pub fn as_variant_opt(&self) -> Option<VariantScalar<'_>> {
+        if !self.dtype().is_variant() {
+            return None;
+        }
         VariantScalar::try_new(self.dtype(), self.value()).ok()
     }
 }
