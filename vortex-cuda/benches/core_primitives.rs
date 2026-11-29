@@ -19,7 +19,6 @@ use mimalloc::MiMalloc;
 use vortex_cuda_driver::CudaContext;
 use vortex_cuda_driver::CudaSlice;
 use vortex_cuda_driver::CudaStream;
-use vortex_cuda_driver::DriverError;
 use vortex_cuda_driver::SyncOnDrop;
 use vortex_cuda_driver::device;
 use vortex_cuda_driver::mem_pool;
