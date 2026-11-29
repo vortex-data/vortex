@@ -320,6 +320,7 @@ impl CascadingCompressor {
                 // `FixedSizeListDenseScheme` so only the winner runs on the full column.
                 if let Selection::Compressed(compressed) = self.choose_and_compress(
                     Canonical::FixedSizeList(fsl_array.clone()),
+                    Some(&FixedSizeListDenseScheme),
                     compress_ctx.clone(),
                     exec_ctx,
                 )? {
@@ -333,6 +334,7 @@ impl CascadingCompressor {
                 // `ExtensionStorageScheme` so only the winner runs on the full column.
                 if let Selection::Compressed(compressed) = self.choose_and_compress(
                     Canonical::Extension(ext_array.clone()),
+                    Some(&ExtensionStorageScheme),
                     compress_ctx.clone(),
                     exec_ctx,
                 )? {
@@ -388,7 +390,7 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        match self.choose_and_compress(leaf, compress_ctx.clone(), exec_ctx)? {
+        match self.choose_and_compress(leaf, None, compress_ctx.clone(), exec_ctx)? {
             Selection::Compressed(compressed) => Ok(compressed),
             Selection::Unchanged(array, null_count) => {
                 let canonical = array.execute::<Canonical>(exec_ctx)?;
@@ -409,9 +411,8 @@ impl CascadingCompressor {
     /// [`compress_encoded`](Self::compress_encoded).
     ///
     /// If a winner is found and its compressed output is actually smaller than the exact
-    /// uncompressed size—or the winner is one of the built-in container defaults
-    /// (`FixedSizeListDenseScheme` or `ExtensionStorageScheme`), which are always accepted—that
-    /// output is returned as [`Selection::Compressed`]. Otherwise, the original array is returned
+    /// uncompressed size—or the winner is `default_scheme`, which is always accepted—that output
+    /// is returned as [`Selection::Compressed`]. Otherwise, the original array is returned
     /// as [`Selection::Unchanged`], and the caller decides whether it is a valid result: it is for
     /// leaf arrays, but not for arrays like extensions whose children have yet to be compressed.
     ///
@@ -424,6 +425,7 @@ impl CascadingCompressor {
     fn choose_and_compress(
         &self,
         canonical: Canonical,
+        default_scheme: Option<&'static dyn Scheme>,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Selection> {
@@ -433,10 +435,8 @@ impl CascadingCompressor {
             .copied()
             .filter(|s| s.matches(&canonical) && !self.is_excluded(*s, &compress_ctx))
             .collect();
-        match canonical {
-            Canonical::FixedSizeList(_) => eligible_schemes.push(&FixedSizeListDenseScheme),
-            Canonical::Extension(_) => eligible_schemes.push(&ExtensionStorageScheme),
-            _ => {}
+        if let Some(default) = default_scheme {
+            eligible_schemes.push(default);
         }
 
         let array: ArrayRef = canonical.into();
@@ -534,8 +534,7 @@ impl CascadingCompressor {
         let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
 
         let accepted = after_nbytes < before_nbytes
-            || winner.id() == FixedSizeListDenseScheme.id()
-            || winner.id() == ExtensionStorageScheme.id();
+            || default_scheme.is_some_and(|default| winner.id() == default.id());
 
         trace::record_winner_compress_result(
             after_nbytes,
