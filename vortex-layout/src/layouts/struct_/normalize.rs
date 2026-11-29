@@ -5,47 +5,55 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::RecursiveCanonical;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
+use vortex_functions::builtins::ArrayFunctions;
 use vortex_mask::Mask;
 
-/// Remove nulls hidden by ancestor structs without changing the enclosing struct's values.
-/// Rebuilding arrays also discards child statistics that the newly valid rows would invalidate.
-pub(super) fn normalize_struct_children(
+/// Removes redundant validity beneath null struct rows before writing a field on its own.
+pub(super) fn normalize_field(
     array: ArrayRef,
     visible: &Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    // A nested struct with no hidden rows can wait until its own writer splits it into fields.
+    if visible.all_true() || array.is::<Constant>() {
+        return Ok(array);
+    }
+
     if array.dtype().is_struct() {
         let array = array.execute::<StructArray>(ctx)?;
-        let validity = array.as_ref().validity()?.execute_mask(array.len(), ctx)?;
+        let validity = array.struct_validity().execute_mask(array.len(), ctx)?;
         let child_visible = visible & &validity;
         let fields = array
             .iter_unmasked_fields()
-            .map(|field| normalize_struct_children(field.clone(), &child_visible, ctx))
+            .map(|field| normalize_field(field.clone(), &child_visible, ctx))
             .collect::<VortexResult<Vec<_>>>()?;
-        let validity = Validity::from_mask(validity | &!visible, array.dtype().nullability());
+        // A uniform result on the visible rows needs no mixed bitmap on disk.
+        let validity = if child_visible.true_count() == visible.true_count() {
+            array.dtype().nullability().into()
+        } else if child_visible.all_false() {
+            Validity::AllInvalid
+        } else {
+            Validity::from_mask(validity | &!visible, array.dtype().nullability())
+        };
         return Ok(
             StructArray::try_new(array.names().clone(), fields, array.len(), validity)?
                 .into_array(),
         );
     }
 
-    if visible.all_true() || !array.dtype().is_nullable() {
+    if !array.dtype().is_nullable() {
         return Ok(array);
     }
 
-    // Only leaves whose default can be selected without changing their physical layout are
-    // normalized. Selecting into a list canonicalizes it to a `ListView`, which compresses and
-    // decodes far worse than the incoming list, so lists keep their nulls. Union and variant
-    // children have no cheap default and are also left unchanged.
+    // Selecting into lists can change their physical encoding and materialize their elements.
     if !matches!(
         array.dtype(),
         DType::Bool(_)
@@ -57,11 +65,11 @@ pub(super) fn normalize_struct_children(
         return Ok(array);
     }
 
-    // Null Arrow values can contain arbitrary views or list offsets. Select a real default
-    // value on hidden rows instead of making that physical data observable to compression.
-    let default = Scalar::default_value(&array.dtype().with_nullability(Nullability::NonNullable))
-        .cast(array.dtype())?;
-    let defaults = ConstantArray::new(default, array.len()).into_array();
+    // Hidden Arrow values can contain arbitrary bytes. Give them a common, valid value.
+    let defaults = ConstantArray::new(Scalar::zero_value(array.dtype()), array.len()).into_array();
+    if visible.all_false() {
+        return Ok(defaults);
+    }
     // Zip leaves its validity as a lazy zip over the input validities. Execute it too, so writers
     // receive a materialized bitmap instead of re-evaluating, or failing to serialize, the zip.
     Ok(visible
@@ -77,6 +85,7 @@ pub(super) fn normalize_struct_children(
 mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::Constant;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::struct_::StructArrayExt;
@@ -87,7 +96,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
 
-    use super::normalize_struct_children;
+    use super::normalize_field;
     use crate::test::SESSION;
 
     #[test]
@@ -103,21 +112,19 @@ mod tests {
             [("value", child.into_array())],
             Validity::from(BitBuffer::from_iter([true, false, true, true, true, false])),
         )?;
+        let parent_validity = Validity::from_iter([true, false, true, false, true, false]);
+        let visible = parent_validity.execute_mask(inner.len(), &mut ctx)?;
         let input = StructArray::try_from_iter_with_validity(
-            [("inner", inner.into_array())],
-            Validity::from(BitBuffer::from_iter([
-                true, false, true, false, true, false,
-            ])),
-        )?
-        .into_array();
-        let normalized = normalize_struct_children(input.clone(), &Mask::new_true(6), &mut ctx)?;
-        assert_arrays_eq!(&normalized, &input, &mut ctx);
-
-        let outer = normalized.execute::<StructArray>(&mut ctx)?;
-        let inner = outer
-            .unmasked_field(0)
-            .clone()
+            [("inner", inner.clone().into_array())],
+            parent_validity.clone(),
+        )?;
+        let inner = normalize_field(inner.into_array(), &visible, &mut ctx)?
             .execute::<StructArray>(&mut ctx)?;
+        let normalized = StructArray::try_from_iter_with_validity(
+            [("inner", inner.clone().into_array())],
+            parent_validity,
+        )?;
+        assert_arrays_eq!(normalized, input, &mut ctx);
         assert!(
             inner
                 .as_ref()
@@ -135,6 +142,17 @@ mod tests {
         ])
         .into_array();
         assert_arrays_eq!(inner.unmasked_field(0), &expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn fully_hidden_leaf_is_a_constant_with_the_original_dtype() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = PrimitiveArray::from_option_iter([Some(7i32), None]).into_array();
+        let result = normalize_field(input, &Mask::new_false(2), &mut ctx)?;
+        assert!(result.is::<Constant>());
+        let expected = PrimitiveArray::from_option_iter([Some(0i32), Some(0)]);
+        assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
     }
 }
