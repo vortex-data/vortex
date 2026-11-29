@@ -940,6 +940,8 @@ const vx_dtype *vx_dtype_new_struct(vx_struct_fields *struct_dtype, bool is_null
 
 /**
  * Create a new decimal data type.
+ *
+ * Returns NULL if `precision` or `scale` is invalid.
  */
 const vx_dtype *vx_dtype_new_decimal(uint8_t precision, int8_t scale, bool is_nullable);
 

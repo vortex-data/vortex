@@ -178,6 +178,8 @@ pub unsafe extern "C" fn vx_dtype_new_struct(
 }
 
 /// Create a new decimal data type.
+///
+/// Returns NULL if `precision` or `scale` is invalid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_dtype_new_decimal(
     precision: u8,
