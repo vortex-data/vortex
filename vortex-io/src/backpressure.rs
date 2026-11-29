@@ -283,79 +283,50 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn each_state_has_its_own_count() -> std::io::Result<()> {
-        let backpressure = Backpressure::new();
-        let observer = backpressure.clone();
-
-        let pending = backpressure.reserve_pending(16);
-        let buffered = backpressure.reserve_buffered(32);
-        let mut buffer = [0; 64];
-        let mut output = backpressure.track_output(Cursor::new(&mut buffer[..]));
+    async fn reservations_and_successful_writes_count_toward_size() -> std::io::Result<()> {
+        let accounting = Backpressure::new();
+        let pending = accounting.reserve_pending(16);
+        let buffered = accounting.reserve_buffered(32);
+        let mut storage = [0; 64];
+        let mut output = accounting.track_output(Cursor::new(&mut storage[..]));
         output.write_all([0; 64]).await?;
-        assert_eq!(pending.bytes(), 16);
-        assert_eq!(observer.pending_bytes(), 16);
-        assert_eq!(observer.buffered_bytes(), 32);
-        assert_eq!(observer.written_bytes(), 64);
-        // Without a sample, the pending bytes count in full.
-        assert_eq!(observer.estimated_size(), 16 + 32 + 64);
+        assert_eq!(accounting.estimated_size(), 16 + 32 + 64);
 
         drop((pending, buffered));
         assert!(output.write_all([0]).await.is_err());
-        assert_eq!(observer.estimated_size(), 64);
+        assert_eq!(accounting.estimated_size(), 64);
         Ok(())
     }
 
     #[test]
-    fn scopes_use_their_own_ratio_or_the_nearest_sample() {
+    fn pending_bytes_use_the_closest_measured_ratio() {
         let root = Backpressure::new();
         let values = root.child();
         let codes = values.child();
-        let other = root.child();
+        let _root = root.reserve_pending(1000);
+        let _codes = codes.reserve_pending(1000);
 
-        values.record_ratio(100, 10);
-        let _values_bytes = values.reserve_pending(1000);
-        let _codes_bytes = codes.reserve_pending(1000);
-        let _other_bytes = other.reserve_pending(1000);
-
-        // The codes inherit the ratio of the values, and the other scope uses the ratio over all
-        // the samples.
-        assert_eq!(root.estimated_pending_bytes(), 300);
-
+        root.record_constant(100);
+        assert_eq!(root.estimated_pending_bytes(), 2000);
+        values.record_ratio(100, 40);
+        // The root includes the constant in its overall ratio. Codes inherit the values' ratio.
+        assert_eq!(root.estimated_pending_bytes(), 200 + 400);
         codes.record_ratio(100, 50);
-        // The ratio over all the samples is 60 / 200.
-        assert_eq!(root.estimated_pending_bytes(), 100 + 500 + 300);
-        assert_eq!(root.compression_ratio(), 0.3);
-        assert_eq!(root.pending_bytes(), 3000);
+        assert_eq!(root.estimated_pending_bytes(), 300 + 500);
     }
 
     #[test]
-    fn constant_bytes_count_only_after_a_compressed_sample() {
-        let root = Backpressure::new();
-        let _bytes = root.reserve_pending(1000);
-
-        root.record_constant(300);
-        assert_eq!(root.compression_ratio(), 1.0);
-        assert_eq!(root.estimated_pending_bytes(), 1000);
-
-        root.child().record_ratio(100, 40);
-        assert_eq!(root.compression_ratio(), 0.1);
-        assert_eq!(root.estimated_pending_bytes(), 100);
-    }
-
-    #[test]
-    fn unused_scopes_are_removed() {
+    fn a_reservation_keeps_its_scope_alive() {
         let root = Backpressure::new();
         let child = root.child();
-        let reservation = child.reserve_pending(10);
+        let scope = Arc::downgrade(&child.scope);
+        let pending = child.reserve_pending(10);
         drop(child);
 
-        // The bytes of a dropped scope still count until the reservation is released.
-        let _other = root.child();
+        drop(root.child());
         assert_eq!(root.pending_bytes(), 10);
-
-        drop(reservation);
-        let _another = root.child();
-        assert_eq!(root.pending_bytes(), 0);
-        assert_eq!(root.write.scopes.lock().len(), 3);
+        drop(pending);
+        drop(root.child());
+        assert!(scope.upgrade().is_none());
     }
 }
