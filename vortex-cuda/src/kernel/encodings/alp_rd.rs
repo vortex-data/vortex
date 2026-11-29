@@ -30,6 +30,7 @@ use vortex_cuda_driver::PushKernelArg;
 
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
+use crate::CudaReadGuards;
 use crate::dynamic_dispatch::pack_alprd_dictionary;
 use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
@@ -117,10 +118,6 @@ where
         }
         _ => None,
     };
-    let validity_ptr = match &device_validity {
-        Some((bits, _)) => bits.cuda_device_ptr(ctx.stream())?,
-        None => 0,
-    };
     let validity_offset = device_validity
         .as_ref()
         .map_or(0, |(_, offset)| *offset as u64);
@@ -138,7 +135,6 @@ where
         Some(patches) => Some(load_device_patches(&patches, ctx).await?),
         None => None,
     };
-    let patches_arg = build_gpu_patches(device_patches.as_ref(), ctx.stream())?;
 
     // Patch positions count from the 1024-row chunk the slice starts in, so the kernel decodes
     // chunk-aligned rows and the first `slice_shift` rows are trimmed off below.
@@ -162,10 +158,18 @@ where
         shared_mem_bytes: 0,
     };
 
+    let stream = ctx.stream().clone();
+    let mut guards = CudaReadGuards::new();
+    let validity_ptr = match &device_validity {
+        Some((bits, _)) => guards.track_read(bits, &stream)?,
+        None => 0,
+    };
+    let patches_arg = build_gpu_patches(device_patches.as_ref(), &stream, &mut guards)?;
+
     let right_bit_width = u32::from(array.right_bit_width());
     let array_len_u64 = array_len as u64;
     let slice_shift_u32 = u32::try_from(slice_shift)?;
-    ctx.launch_kernel_config(&cuda_function, config, array_len, |args| {
+    let launch_result = ctx.launch_kernel_config(&cuda_function, config, array_len, |args| {
         args.arg(&left_view)
             .arg(&right_view)
             .arg(&mut output_slice)
@@ -178,10 +182,8 @@ where
             .arg(&validity_offset)
             .arg(&mut invalid_code)
             .arg(&patches_arg);
-    })?;
-
-    // Synchronize so the device patches and validity stay alive for the kernel.
-    ctx.synchronize_stream()?;
+    });
+    guards.finish_after(launch_result, "ALP-RD validity and patch buffers")?;
     drop(device_patches);
     drop(device_validity);
 

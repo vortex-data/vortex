@@ -19,12 +19,12 @@ use vortex::encodings::zstd::ZstdDataParts;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
+use vortex_cuda::CudaReadGuards;
 use vortex_cuda::CudaSession;
 use vortex_cuda::ZstdKernelPrep;
 use vortex_cuda::nvcomp::zstd as nvcomp_zstd;
 use vortex_cuda::zstd_kernel_prepare;
 use vortex_cuda_driver::DevicePtrMut;
-use vortex_cuda_driver::SyncOnDrop;
 use vortex_cuda_driver::sys::CUevent_flags;
 use vortex_cuda_macros::cuda_available;
 use vortex_cuda_macros::cuda_not_available;
@@ -88,52 +88,53 @@ async fn execute_zstd_kernel(
         .record(stream)
         .map_err(|e| vortex_err!("Failed to record start event: {:?}", e))?;
 
+    let mut guards = CudaReadGuards::with_capacity(exec.device_frame_handles.len() + 8);
+    for handle in &exec.device_frame_handles {
+        guards.track_read(handle, stream)?;
+    }
+    let frame_ptrs_ptr = guards.track_read(&exec.frame_ptrs_handle, stream)?;
+    let frame_sizes_ptr = guards.track_read(&exec.frame_sizes_handle, stream)?;
+    let output_sizes_ptr = guards.track_read(&exec.output_sizes_handle, stream)?;
+    let output_ptrs_ptr = guards.track_read(&exec.output_ptrs_handle, stream)?;
+
     let (_device_output_ptr, record_device_output) = exec
         .device_output
         .device_ptr_mut(stream)
         .map_err(|e| vortex_err!("Failed to access output: {e}"))?;
+    guards.push(record_device_output);
     let (device_actual_sizes_ptr, record_actual_sizes) = exec
         .device_actual_sizes
         .device_ptr_mut(stream)
         .map_err(|e| vortex_err!("Failed to access actual sizes: {e}"))?;
+    guards.push(record_actual_sizes);
     let (nvcomp_temp_buffer_ptr, record_temp) = exec
         .nvcomp_temp_buffer
         .device_ptr_mut(stream)
         .map_err(|e| vortex_err!("Failed to access temporary buffer: {e}"))?;
+    guards.push(record_temp);
     let (device_statuses_ptr, record_statuses) = exec
         .device_statuses
         .device_ptr_mut(stream)
         .map_err(|e| vortex_err!("Failed to access statuses: {e}"))?;
+    guards.push(record_statuses);
 
     // Launch the kernel
     let launch = unsafe {
         nvcomp_zstd::decompress_async(
-            exec.frame_ptrs_ptr as _,
-            exec.frame_sizes_ptr as _,
-            exec.output_sizes_ptr as _,
+            frame_ptrs_ptr as _,
+            frame_sizes_ptr as _,
+            output_sizes_ptr as _,
             device_actual_sizes_ptr as _,
             exec.num_frames,
             nvcomp_temp_buffer_ptr as _,
             exec.nvcomp_temp_buffer_size,
-            exec.output_ptrs_ptr as _,
+            output_ptrs_ptr as _,
             device_statuses_ptr as _,
             stream.cu_stream().cast(),
         )
+        .map_err(|e| vortex_err!("nvcomp decompress_async failed: {e}"))
     };
-    let completion = SyncOnDrop::finish_all([
-        record_device_output,
-        record_actual_sizes,
-        record_temp,
-        record_statuses,
-    ]);
-    launch
-        .inspect_err(|_| {
-            if let Err(error) = &completion {
-                tracing::error!(%error, "Failed to track ZSTD buffer access after launch failure");
-            }
-        })
-        .map_err(|e| vortex_err!("nvcomp decompress_async failed: {e}"))?;
-    completion.map_err(|e| vortex_err!("Failed to track ZSTD buffer access: {e}"))?;
+    guards.finish_after(launch, "ZSTD buffer access")?;
 
     let end_event = ctx
         .new_event(Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC))

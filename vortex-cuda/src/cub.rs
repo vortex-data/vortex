@@ -16,8 +16,8 @@ use vortex_cuda_driver::DevicePtr;
 use vortex_cuda_driver::DevicePtrMut;
 use vortex_cuda_driver::SyncOnDrop;
 
-use crate::CudaBufferExt;
 use crate::CudaExecutionCtx;
+use crate::CudaReadGuards;
 
 /// Regenerate the OnPair decode kernel's per-batch output offsets in one
 /// fused sweep (see `cub/kernels/onpair.cu`): the per-batch decoded-size
@@ -43,20 +43,24 @@ pub(crate) fn onpair_batch_offsets(
 
     let mut temp = ctx.device_alloc::<u8>(temp_bytes.max(1))?;
     let mut chunk_offsets = ctx.device_alloc::<u64>(num_batches + 1)?;
-    let codes_ptr = codes.cuda_device_ptr(ctx.stream())?;
-    let lens_ptr = lens.cuda_device_ptr(ctx.stream())?;
     let total_tokens = u64::try_from(num_tokens)?;
     let stream = ctx.stream();
     let stream_ptr = stream.cu_stream() as cudaStream_t;
+    let mut guards = CudaReadGuards::with_capacity(5);
+    let codes_ptr = guards.track_read(codes, stream)?;
+    let lens_ptr = guards.track_read(lens, stream)?;
     let (status_ptr, record_status) = status
         .device_ptr_mut(stream)
         .map_err(|err| vortex_err!("CUB onpair status pointer: {err}"))?;
+    guards.push(record_status);
     let (offsets_ptr, record_offsets) = chunk_offsets
         .device_ptr_mut(stream)
         .map_err(|err| vortex_err!("CUB onpair offsets pointer: {err}"))?;
+    guards.push(record_offsets);
     let (temp_ptr, record_temp) = temp
         .device_ptr_mut(stream)
         .map_err(|err| vortex_err!("CUB onpair temporary buffer pointer: {err}"))?;
+    guards.push(record_temp);
 
     let launch_result = ctx.launch_external(num_tokens, || unsafe {
         onpair::batch_offsets(
@@ -74,14 +78,7 @@ pub(crate) fn onpair_batch_offsets(
         )
         .map_err(|err| vortex_err!("CUB onpair_batch_offsets failed: {err}"))
     });
-    let finish_result = SyncOnDrop::finish_all([record_status, record_offsets, record_temp])
-        .map_err(|err| vortex_err!("CUB onpair buffer tracking: {err}"));
-    launch_result.inspect_err(|_| {
-        if let Err(error) = &finish_result {
-            tracing::error!(%error, "Failed to track CUB onpair buffers after launch failure");
-        }
-    })?;
-    finish_result?;
+    guards.finish_after(launch_result, "CUB onpair buffers")?;
 
     Ok(chunk_offsets)
 }
@@ -263,6 +260,68 @@ mod tests {
         let (offsets, status) = batch_offsets_roundtrip(codes, lens).await?;
         assert_eq!(status, 1);
         assert_eq!(offsets, vec![0, 256, 256 + 71 * 2]);
+        Ok(())
+    }
+
+    /// Codes and dictionary lengths allocated on one stream remain valid while
+    /// `onpair_batch_offsets` reads them on a different stream, even when dropped immediately
+    /// after launch.
+    #[crate::test]
+    async fn test_onpair_batch_offsets_cross_stream() -> VortexResult<()> {
+        let context = vortex_cuda_driver::CudaContext::new(0)
+            .map_err(|err| vortex_err!("failed to create CUDA context: {err}"))?;
+        let cuda_session = CudaSession::with_context(context).with_stream_pool_capacity(2);
+        let session = vortex::session::VortexSession::empty().with_some(cuda_session);
+        let alloc_ctx = CudaSession::create_execution_ctx(&session)?;
+        let mut launch_ctx = CudaSession::create_execution_ctx(&session)?;
+        assert_ne!(
+            alloc_ctx.stream().cu_stream(),
+            launch_ctx.stream().cu_stream()
+        );
+
+        let lens: Vec<u8> = (1..=16u8).cycle().take(64).collect();
+        let codes: Vec<u16> = (0..4096u32)
+            .map(|i| u16::try_from(i * 13 % 64).vortex_expect("bounded by dictionary size"))
+            .collect();
+        let expected = host_reference(&codes, &lens);
+
+        let codes_dev = alloc_ctx.copy_to_device(&codes)?;
+        let lens_dev = alloc_ctx.copy_to_device(&lens)?;
+        let mut status = launch_ctx.device_alloc::<u32>(1)?;
+        launch_ctx
+            .stream()
+            .memset_zeros(&mut status)
+            .map_err(|e| vortex_err!("Failed to zero status flag: {e}"))?;
+
+        let offsets = onpair_batch_offsets(
+            &codes_dev,
+            u32::try_from(size_of::<u16>())?,
+            &lens_dev,
+            u32::try_from(lens.len())?,
+            codes.len(),
+            codes.len().div_ceil(128),
+            &mut status,
+            &mut launch_ctx,
+        )?;
+        // Drop source handles immediately so `alloc_ctx.stream()` enqueues their frees while
+        // `launch_ctx.stream()` may still be executing `onpair_batch_offsets`.
+        drop(codes_dev);
+        drop(lens_dev);
+        alloc_ctx
+            .stream()
+            .synchronize()
+            .map_err(|e| vortex_err!("Failed to synchronize allocation stream: {e}"))?;
+
+        let offsets = launch_ctx
+            .stream()
+            .clone_dtoh(&offsets)
+            .map_err(|e| vortex_err!("Failed to copy offsets to host: {e}"))?;
+        let status = launch_ctx
+            .stream()
+            .clone_dtoh(&status)
+            .map_err(|e| vortex_err!("Failed to copy status to host: {e}"))?;
+        assert_eq!(status[0], 0);
+        assert_eq!(offsets, expected);
         Ok(())
     }
 }
