@@ -5,8 +5,11 @@
 
 use std::sync::Arc;
 
+use arrow_array::Array;
+use arrow_array::LargeStringArray;
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchOptions;
+use arrow_array::StringArray;
 use arrow_array::cast::AsArray;
 use arrow_array::make_array;
 use arrow_buffer::NullBuffer;
@@ -116,20 +119,8 @@ pub(crate) fn array_to_record_batch(
         let columns = match nulls.filter(|n| n.null_count() > 0) {
             Some(struct_nulls) => columns
                 .into_iter()
-                .map(|col| {
-                    if matches!(col.data_type(), DataType::Null) {
-                        return col;
-                    }
-                    let merged = NullBuffer::union(Some(&struct_nulls), col.nulls());
-                    // SAFETY: `col` is already a valid Arrow array from `execute_arrow` with the
-                    // same length as `struct_nulls`, and `merged` only restricts validity without
-                    // unmasking any previously null slot. Skipping re-validation also preserves
-                    // Vortex `VarBinArray` exports that may hold non-UTF-8 bytes in null slots.
-                    let data =
-                        unsafe { col.to_data().into_builder().nulls(merged).build_unchecked() };
-                    make_array(data)
-                })
-                .collect(),
+                .map(|col| merge_column_nulls(col, &struct_nulls))
+                .collect::<VortexResult<Vec<_>>>()?,
             None => columns,
         };
         let options = RecordBatchOptions::default().with_row_count(Some(row_count));
@@ -143,12 +134,53 @@ pub(crate) fn array_to_record_batch(
     }
 }
 
+fn merge_column_nulls(
+    col: arrow_array::ArrayRef,
+    struct_nulls: &NullBuffer,
+) -> VortexResult<arrow_array::ArrayRef> {
+    if matches!(col.data_type(), DataType::Null) {
+        return Ok(col);
+    }
+    let merged = NullBuffer::union(Some(struct_nulls), col.nulls());
+    match col.data_type() {
+        DataType::LargeUtf8 => {
+            let strings = col.as_string::<i64>();
+            let rebuilt: LargeStringArray = (0..strings.len())
+                .map(|i| {
+                    merged
+                        .as_ref()
+                        .is_none_or(|n| n.is_valid(i))
+                        .then(|| strings.value(i))
+                })
+                .collect();
+            Ok(Arc::new(rebuilt))
+        }
+        DataType::Utf8 => {
+            let strings = col.as_string::<i32>();
+            let rebuilt: StringArray = (0..strings.len())
+                .map(|i| {
+                    merged
+                        .as_ref()
+                        .is_none_or(|n| n.is_valid(i))
+                        .then(|| strings.value(i))
+                })
+                .collect();
+            Ok(Arc::new(rebuilt))
+        }
+        _ => {
+            let data = col.to_data().into_builder().nulls(merged).build()?;
+            Ok(make_array(data))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use arrow_array::Array;
     use arrow_array::cast::AsArray;
+    use arrow_ipc::reader::StreamReader;
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::DataType;
     use arrow_schema::Field;
@@ -382,7 +414,15 @@ mod tests {
 
         let schema = Arc::new(dtype_to_schema(&session, &dtype, "value")?);
         let batch = array_to_record_batch(&session, struct_array, &dtype, &schema)?;
-        let col = batch.column(0).as_string::<i64>();
+        let mut ipc_buf = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut ipc_buf, &schema)?;
+            writer.write(&batch)?;
+            writer.finish()?;
+        }
+        let mut reader = StreamReader::try_new(std::io::Cursor::new(ipc_buf), None)?;
+        let decoded = reader.next().transpose()?.expect("expected one batch");
+        let col = decoded.column(0).as_string::<i64>();
         assert_eq!(col.len(), 3);
         assert!(col.is_valid(0));
         assert_eq!(col.value(0), "a");
