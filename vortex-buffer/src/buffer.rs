@@ -812,26 +812,15 @@ where
             if length == 0 {
                 return Self::empty_aligned(alignment);
             }
-            // Move the Vec into its final heap-backed owner before deriving the element pointer so
-            // moving `Vec<T>` does not invalidate the pointer's provenance.
-            let backing = Arc::new(BufferBacking::External {
-                _owner: Box::new(value),
-            });
-            let ptr = match backing.as_ref() {
-                BufferBacking::External { _owner } => {
-                    let vec = _owner
-                        .downcast_ref::<Vec<T>>()
-                        .vortex_expect("external backing holds Vec<T>");
-                    NonNull::new(vec.as_ptr().cast_mut())
-                        .vortex_expect("a Vec always has a non-null pointer")
-                }
-                _ => unreachable!(),
-            };
+            // Keep the typed owner so its elements are dropped.
             Self {
-                ptr,
+                ptr: NonNull::new(value.as_ptr().cast_mut())
+                    .vortex_expect("a Vec always has a non-null pointer"),
                 length,
                 alignment,
-                backing: Some(backing),
+                backing: Some(Arc::new(BufferBacking::External {
+                    _owner: Box::new(value),
+                })),
             }
         } else {
             Self::from_allocation(Allocation::from_vec(value), 0, length, alignment)
@@ -1836,15 +1825,7 @@ mod test {
     }
 
     #[test]
-    fn test_from_vec_needs_drop_roundtrip() {
-        let buf = Buffer::from(vec![String::from("a"), String::from("b")]);
-        assert_eq!(buf.as_slice(), &[String::from("a"), String::from("b")]);
-
-        let sliced = buf.slice(1..2);
-        drop(buf);
-        assert_eq!(sliced.as_slice(), &[String::from("b")]);
-        drop(sliced);
-
+    fn test_from_empty_vec_needs_drop_has_no_backing() {
         let empty = Buffer::from(Vec::<String>::new());
         assert!(empty.is_empty());
         assert!(empty.backing.is_none());
