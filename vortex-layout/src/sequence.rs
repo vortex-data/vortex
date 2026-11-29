@@ -367,12 +367,11 @@ mod tests {
 
     use futures::FutureExt;
     use parking_lot::Mutex;
-    use vortex_error::VortexResult;
 
     use super::SequenceId;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn collapse_orders_concurrent_descendants_after_cancelled_waits() -> VortexResult<()> {
+    async fn collapse_orders_concurrent_descendants_after_cancelled_waits() {
         let mut root = SequenceId::root();
         let granted = Arc::new(Mutex::new(Vec::new()));
         let mut tasks = Vec::new();
@@ -401,10 +400,9 @@ mod tests {
             .await
             .expect("all descendants must release the final position");
         for task in tasks {
-            task.await?;
+            task.await.expect("branch task must complete");
         }
         let expected: Vec<_> = (0..64).flat_map(|i| [(i, 0), (i, 1)]).collect();
         assert_eq!(*granted.lock(), expected);
-        Ok(())
     }
 }
