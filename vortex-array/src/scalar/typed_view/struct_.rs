@@ -218,7 +218,7 @@ impl<'a> StructScalar<'a> {
         let own_st = self.struct_fields();
 
         let Some(fs) = self.fields else {
-            check_struct_cast_added_fields(own_st, st)?;
+            check_struct_cast_added_fields(self.dtype(), dtype)?;
             return Scalar::try_new(dtype.clone(), None);
         };
 
@@ -325,47 +325,49 @@ pub(crate) fn map_struct_cast_fields(
         .collect()
 }
 
-/// Recursively checks that any target struct field absent from `source` is nullable, matching
+/// Recursively checks that any target struct field absent from `source` (including inside
+/// nested structs, lists, fixed-size lists, and maps) is nullable, matching
 /// [`struct_cast_fields`](crate::arrays::struct_::compute::cast::struct_cast_fields).
-pub(crate) fn check_struct_cast_added_fields(
-    source: &StructFields,
-    target: &StructFields,
-) -> VortexResult<()> {
-    if source.names() == target.names() {
-        for (src_dtype, target_dtype) in source.fields().zip(target.fields()) {
-            if let (Some(src_child), Some(target_child)) = (
-                src_dtype.as_struct_fields_opt(),
-                target_dtype.as_struct_fields_opt(),
-            ) {
-                check_struct_cast_added_fields(src_child, target_child)?;
-            }
-        }
-        return Ok(());
-    }
-
-    for (src_idx, target_dtype) in map_struct_cast_fields(source, target)
-        .into_iter()
-        .zip(target.fields())
-    {
-        match src_idx {
-            None => {
-                vortex_ensure!(
-                    target_dtype.is_nullable(),
-                    "CAST for struct only supports added nullable fields"
-                );
-            }
-            Some(i) => {
-                let src_dtype = source
-                    .field_by_index(i)
-                    .vortex_expect("valid source field index");
-                if let (Some(src_child), Some(target_child)) = (
-                    src_dtype.as_struct_fields_opt(),
-                    target_dtype.as_struct_fields_opt(),
-                ) {
-                    check_struct_cast_added_fields(src_child, target_child)?;
+pub(crate) fn check_struct_cast_added_fields(source: &DType, target: &DType) -> VortexResult<()> {
+    match (source, target) {
+        (DType::Struct(src_fields, _), DType::Struct(target_fields, _)) => {
+            if src_fields.names() == target_fields.names() {
+                for (src_dtype, target_dtype) in src_fields.fields().zip(target_fields.fields()) {
+                    check_struct_cast_added_fields(&src_dtype, &target_dtype)?;
+                }
+            } else {
+                for (src_idx, target_dtype) in map_struct_cast_fields(src_fields, target_fields)
+                    .into_iter()
+                    .zip(target_fields.fields())
+                {
+                    match src_idx {
+                        None => {
+                            vortex_ensure!(
+                                target_dtype.is_nullable(),
+                                "CAST for struct only supports added nullable fields"
+                            );
+                        }
+                        Some(i) => {
+                            let src_dtype = src_fields
+                                .field_by_index(i)
+                                .vortex_expect("valid source field index");
+                            check_struct_cast_added_fields(&src_dtype, &target_dtype)?;
+                        }
+                    }
                 }
             }
         }
+        (DType::List(src_elem, _), DType::List(dst_elem, _))
+        | (DType::FixedSizeList(src_elem, ..), DType::FixedSizeList(dst_elem, ..))
+        | (DType::List(src_elem, _), DType::FixedSizeList(dst_elem, ..))
+        | (DType::FixedSizeList(src_elem, ..), DType::List(dst_elem, ..)) => {
+            check_struct_cast_added_fields(src_elem, dst_elem)?;
+        }
+        (DType::Map(src_map, _), DType::Map(dst_map, _)) => {
+            check_struct_cast_added_fields(&src_map.key_dtype(), &dst_map.key_dtype())?;
+            check_struct_cast_added_fields(&src_map.value_dtype(), &dst_map.value_dtype())?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -424,6 +426,7 @@ impl Scalar {
 #[cfg(test)]
 mod tests {
     use std::hash::DefaultHasher;
+    use std::sync::Arc;
 
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
@@ -823,16 +826,11 @@ mod tests {
                 .contains("CAST for struct only supports added nullable fields"),
             "{scalar_err}"
         );
+        // ConstantArray::cast propagates the added-field error directly without materializing.
         let const_err = ConstantArray::new(nested_null.clone(), 1)
             .into_array()
             .cast(nested_dst_dtype.clone())
             .and_then(|a| a.execute::<Canonical>(&mut ctx))
-            .and_then(|c| {
-                c.into_struct()
-                    .unmasked_field(0)
-                    .clone()
-                    .execute::<Canonical>(&mut ctx)
-            })
             .unwrap_err();
         let mat_err = ConstantArray::new(nested_null, 1)
             .into_array()
@@ -858,6 +856,32 @@ mod tests {
                 .to_string()
                 .contains("CAST for struct only supports added nullable fields"),
             "{mat_err}"
+        );
+
+        // Container-nested structs (e.g. List<Struct>) are also validated on null scalars.
+        let list_src = Scalar::null(DType::List(
+            Arc::new(DType::struct_(
+                [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
+                Nullability::NonNullable,
+            )),
+            Nullability::Nullable,
+        ));
+        let list_dst = DType::List(
+            Arc::new(DType::struct_(
+                [
+                    ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
+                    ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
+                ],
+                Nullability::NonNullable,
+            )),
+            Nullability::Nullable,
+        );
+        let list_err = list_src.cast(&list_dst).unwrap_err();
+        assert!(
+            list_err
+                .to_string()
+                .contains("CAST for struct only supports added nullable fields"),
+            "{list_err}"
         );
         Ok(())
     }

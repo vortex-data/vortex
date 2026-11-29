@@ -9,10 +9,12 @@ use crate::array::ArrayView;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::dtype::DType;
+use crate::scalar::check_struct_cast_added_fields;
 use crate::scalar_fn::builtin::cast::CastReduce;
 
 impl CastReduce for Constant {
     fn cast(array: ArrayView<'_, Constant>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+        check_struct_cast_added_fields(array.dtype(), dtype)?;
         match array.scalar().cast(dtype) {
             Ok(scalar) => Ok(Some(ConstantArray::new(scalar, array.len()).into_array())),
             Err(_) => Ok(None),
