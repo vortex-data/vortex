@@ -12,6 +12,7 @@ use hegel::HealthCheck;
 use hegel::TestCase;
 use hegel::generators as gs;
 use vortex::functions::like::Like;
+use vortex::functions::like::LikeKernel;
 use vortex::functions::like::LikeOptions;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -27,12 +28,14 @@ use vortex_array::arrays::arbitrary::ArbitraryWith;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexExpect;
 use vortex_error::vortex_panic;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use vortex_expr::arbitrary::filter_expr;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use vortex_expr::arbitrary::projection_expr;
+use vortex_fsst::FSST;
 use vortex_fsst::fsst_compress;
 use vortex_fsst::fsst_train_compressor;
 
@@ -130,6 +133,17 @@ fn test_wire_safety_smoke(tc: TestCase) {
     run_wire_safety(case);
 }
 
+fn escape_like_literal(s: &str) -> String {
+    let mut escaped = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 #[hegel::test(
     test_cases = 50,
     print_blob = true,
@@ -137,23 +151,35 @@ fn test_wire_safety_smoke(tc: TestCase) {
 )]
 fn hegel_fsst_like(tc: TestCase) {
     const VALUE_ALPHABET: &[u8] = b"abcdef%_\\";
-    const PATTERN_ATOMS: &[&str] = &["a", "b", "c", "d", "e", "f", "%", "_", r"\%", r"\_", r"\\"];
+    const LITERAL_ATOMS: &[&str] = &["a", "b", "c", "d", "e", "f", r"\%", r"\_", r"\\"];
+    const MAX_PREFIX_DFA_BYTES: usize = 253;
+    const MAX_CONTAINS_DFA_BYTES: usize = 254;
 
     let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(32));
     let nullable = tc.draw(gs::booleans());
     let use_varbin_view = tc.draw(gs::booleans());
-    // Occasionally draw longer strings and needles to exercise the 253/254-byte matcher boundary.
+    // Occasionally plant >=260-byte rows and draw needles across the 253/254-byte DFA limits.
     let long_needle = tc.draw(gs::booleans());
     let max_str_len = if long_needle { 260 } else { 48 };
 
+    let start = tc.draw(gs::integers::<usize>().max_value(len));
+    let end = tc.draw(gs::integers::<usize>().min_value(start).max_value(len));
+    let planted_idx = (long_needle && start < end)
+        .then(|| tc.draw(gs::integers::<usize>().min_value(start).max_value(end - 1)));
+
     let mut strings: Vec<Option<String>> = Vec::with_capacity(len);
-    for _ in 0..len {
-        let is_valid = !nullable || tc.draw(gs::booleans());
+    for idx in 0..len {
+        let is_planted = planted_idx == Some(idx);
+        let is_valid = is_planted || !nullable || tc.draw(gs::booleans());
         if !is_valid {
             strings.push(None);
             continue;
         }
-        let raw = tc.draw(gs::binary().max_size(max_str_len));
+        let raw = if is_planted {
+            tc.draw(gs::binary().min_size(260).max_size(272))
+        } else {
+            tc.draw(gs::binary().max_size(max_str_len))
+        };
         let value = raw
             .into_iter()
             .map(|b| VALUE_ALPHABET[usize::from(b) % VALUE_ALPHABET.len()] as char)
@@ -175,30 +201,114 @@ fn hegel_fsst_like(tc: TestCase) {
         .vortex_expect("FSST compression on valid Utf8 array must succeed")
         .into_array();
 
-    let start = tc.draw(gs::integers::<usize>().max_value(len));
-    let end = tc.draw(gs::integers::<usize>().min_value(start).max_value(len));
     let sliced_canonical = canonical
         .slice(start..end)
         .vortex_expect("valid canonical slice");
     let sliced_compressed = compressed
         .slice(start..end)
         .vortex_expect("valid FSST slice");
+    let optimized_compressed = sliced_compressed
+        .optimize_ctx(&SESSION)
+        .vortex_expect("optimizing sliced FSST array must succeed");
 
-    let max_atoms = if long_needle { 254 } else { 24 };
-    let atom_bytes = tc.draw(gs::binary().max_size(max_atoms));
-    let core: String = atom_bytes
-        .into_iter()
-        .map(|b| PATTERN_ATOMS[usize::from(b) % PATTERN_ATOMS.len()])
-        .collect();
-    let pattern = match tc.draw(gs::integers::<u8>().max_value(3)) {
-        0 => format!("{core}%"),
-        1 => format!("%{core}%"),
-        2 => format!("%{core}"),
-        _ => core,
+    let draw_literals = |count: usize| -> String {
+        tc.draw(gs::binary().min_size(count).max_size(count))
+            .into_iter()
+            .map(|b| LITERAL_ATOMS[usize::from(b) % LITERAL_ATOMS.len()])
+            .collect()
     };
-    let opts = LikeOptions {
-        negated: tc.draw(gs::booleans()),
-        case_insensitive: tc.draw(gs::booleans()),
+
+    let negated = tc.draw(gs::booleans());
+    let test_pushdown = tc.draw(gs::integers::<u8>().max_value(3)) != 0;
+    let (pattern, opts, expect_pushdown) = if test_pushdown {
+        let is_contains = tc.draw(gs::booleans());
+        let needle_len = if long_needle {
+            tc.draw(gs::integers::<usize>().min_value(252).max_value(255))
+        } else {
+            tc.draw(gs::integers::<usize>().max_value(24))
+        };
+
+        let matching_rows: Vec<&str> = strings[start..end]
+            .iter()
+            .filter_map(|s| s.as_deref())
+            .filter(|s| s.len() >= needle_len)
+            .collect();
+        let core = if !matching_rows.is_empty() && tc.draw(gs::booleans()) {
+            let row =
+                matching_rows[tc.draw(gs::integers::<usize>().max_value(matching_rows.len() - 1))];
+            let offset = if is_contains && row.len() > needle_len {
+                tc.draw(gs::integers::<usize>().max_value(row.len() - needle_len))
+            } else {
+                0
+            };
+            escape_like_literal(&row[offset..offset + needle_len])
+        } else {
+            draw_literals(needle_len)
+        };
+
+        let (pattern, limit) = if is_contains {
+            (format!("%{core}%"), MAX_CONTAINS_DFA_BYTES)
+        } else {
+            (format!("{core}%"), MAX_PREFIX_DFA_BYTES)
+        };
+        (
+            pattern,
+            LikeOptions {
+                negated,
+                case_insensitive: false,
+            },
+            needle_len <= limit,
+        )
+    } else {
+        let fallback_kind = tc.draw(gs::integers::<u8>().max_value(3));
+        let (pattern, case_insensitive) = match fallback_kind {
+            0 => {
+                // Unescaped `_` or internal `%` forces fallback.
+                let left_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
+                let right_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
+                let wildcard = if tc.draw(gs::booleans()) { "_" } else { "%" };
+                let core = format!(
+                    "{}{wildcard}{}",
+                    draw_literals(left_len),
+                    draw_literals(right_len)
+                );
+                let pattern = if tc.draw(gs::booleans()) {
+                    format!("%{core}%")
+                } else {
+                    format!("{core}%")
+                };
+                (pattern, false)
+            }
+            1 => {
+                // Suffix `%{core}` with non-empty literal core forces fallback.
+                let core_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(24));
+                (format!("%{}", draw_literals(core_len)), false)
+            }
+            2 => {
+                // Exact match `{core}` without trailing `%` forces fallback.
+                let core_len = tc.draw(gs::integers::<usize>().max_value(24));
+                (draw_literals(core_len), false)
+            }
+            _ => {
+                // Case-insensitive LIKE forces fallback even on prefix/contains shapes.
+                let core_len = tc.draw(gs::integers::<usize>().max_value(24));
+                let core = draw_literals(core_len);
+                let pattern = if tc.draw(gs::booleans()) {
+                    format!("%{core}%")
+                } else {
+                    format!("{core}%")
+                };
+                (pattern, true)
+            }
+        };
+        (
+            pattern,
+            LikeOptions {
+                negated,
+                case_insensitive,
+            },
+            false,
+        )
     };
 
     let slice_len = end - start;
@@ -206,6 +316,28 @@ fn hegel_fsst_like(tc: TestCase) {
     let expected = Like::try_new(sliced_canonical, pattern_array.clone(), opts)
         .vortex_expect("canonical Like construction")
         .into_array();
+
+    if slice_len > 0 {
+        let fsst_view = optimized_compressed
+            .as_opt::<FSST>()
+            .vortex_expect("optimized non-empty sliced FSST array must remain FSST");
+        let direct = <FSST as LikeKernel>::like(fsst_view, &pattern_array, opts, &mut ctx)
+            .vortex_expect("FSST LikeKernel must not error on valid pattern");
+        if expect_pushdown {
+            let kernel_out = direct.unwrap_or_else(|| {
+                vortex_panic!(
+                    "expected FSST LikeKernel pushdown for pattern={pattern:?} opts={opts:?}"
+                )
+            });
+            assert_arrays_eq!(kernel_out, &expected, &mut ctx);
+        } else {
+            assert!(
+                direct.is_none(),
+                "expected FSST LikeKernel fallback for pattern={pattern:?} opts={opts:?}"
+            );
+        }
+    }
+
     let actual = Like::try_new(sliced_compressed, pattern_array, opts)
         .vortex_expect("FSST Like construction")
         .into_array();
