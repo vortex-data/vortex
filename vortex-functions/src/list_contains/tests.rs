@@ -989,7 +989,13 @@ fn test_integer_set_haystack_regimes() -> VortexResult<()> {
     assert_integer_membership((0..32i64).map(|i| i * 2000).collect())?;
     // Sparse Sorted binary search (small, large, unsigned across i64 sign bit, and full i64 span).
     assert_integer_membership(vec![-(1i64 << 40), 1, 1 << 40])?;
-    assert_integer_membership(vec![u64::MAX, 0, 1u64 << 40])?;
+    assert_integer_membership(vec![
+        u64::MAX,
+        0,
+        1u64 << 40,
+        i64::MAX as u64,
+        (i64::MAX as u64) + 1,
+    ])?;
     assert_integer_membership((0..100u64).map(|v| v << 30).collect())?;
     assert_integer_membership(vec![i64::MIN, i64::MAX])
 }
