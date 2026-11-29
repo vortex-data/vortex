@@ -8,6 +8,8 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchOptions;
 use arrow_array::cast::AsArray;
+use arrow_array::make_array;
+use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::FieldRef;
@@ -15,9 +17,7 @@ use arrow_schema::Schema;
 use vortex::array::ArrayRef;
 use vortex::array::VortexSessionExecute;
 use vortex::array::dtype::DType;
-use vortex::array::dtype::Nullability;
 use vortex::error::VortexResult;
-use vortex::error::vortex_ensure;
 use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
@@ -38,59 +38,50 @@ pub(crate) fn downgrade_arrow_type(dt: DataType) -> DataType {
         DataType::Utf8View => DataType::LargeUtf8,
         DataType::BinaryView => DataType::LargeBinary,
         DataType::Struct(fields) => DataType::Struct(fields.iter().map(downgrade_field).collect()),
-        DataType::List(field) | DataType::ListView(field) => {
-            DataType::List(downgrade_field(&field))
-        }
-        DataType::LargeList(field) | DataType::LargeListView(field) => {
-            DataType::LargeList(downgrade_field(&field))
-        }
+        DataType::List(field) => DataType::List(downgrade_field(&field)),
+        DataType::LargeList(field) => DataType::LargeList(downgrade_field(&field)),
         DataType::FixedSizeList(field, size) => {
             DataType::FixedSizeList(downgrade_field(&field), size)
-        }
-        DataType::Dictionary(key, value) => {
-            DataType::Dictionary(key, Box::new(downgrade_arrow_type(*value)))
         }
         DataType::Map(entries, keys_sorted) => {
             DataType::Map(downgrade_field(&entries), keys_sorted)
         }
-        DataType::RunEndEncoded(run_ends, values) => {
-            DataType::RunEndEncoded(run_ends, downgrade_field(&values))
-        }
-        DataType::Union(fields, mode) => DataType::Union(
-            fields
-                .iter()
-                .map(|(tag, field)| (tag, downgrade_field(field)))
-                .collect(),
-            mode,
-        ),
         other => other,
     }
 }
 
-/// Returns whether `dtype` should be flattened into top-level `RecordBatch` columns.
-///
-/// Arrow `RecordBatch` has no top-level null bitmap, so nullable structs stay wrapped as a single
-/// struct column to preserve top-level nulls without panicking.
-fn is_unwrapped_struct(dtype: &DType) -> bool {
-    matches!(dtype, DType::Struct(_, Nullability::NonNullable))
-}
-
 /// Create an Arrow Schema from a Vortex DType, with view types downgraded.
+///
+/// Top-level `DType::Struct` values are flattened into columns; when the struct itself is
+/// nullable, each top-level field is marked nullable so top-level struct nulls can be merged
+/// into every child column when building a `RecordBatch`.
 pub(crate) fn dtype_to_schema(
     session: &VortexSession,
     dtype: &DType,
     default_name: &str,
 ) -> VortexResult<Schema> {
-    let schema = if is_unwrapped_struct(dtype) {
-        session.arrow().to_arrow_schema(dtype)?
-    } else {
-        Schema::new(vec![session.arrow().to_arrow_field(default_name, dtype)?])
+    let (schema, force_nullable) = match dtype {
+        DType::Struct(_, nullability) => (
+            session.arrow().to_arrow_schema(dtype)?,
+            nullability.is_nullable(),
+        ),
+        other => (
+            Schema::new(vec![session.arrow().to_arrow_field(default_name, other)?]),
+            false,
+        ),
     };
     Ok(Schema::new_with_metadata(
         schema
             .fields()
             .iter()
-            .map(downgrade_field)
+            .map(|field| {
+                let downgraded = downgrade_field(field);
+                if force_nullable && !downgraded.is_nullable() {
+                    Arc::new(downgraded.as_ref().clone().with_nullable(true))
+                } else {
+                    downgraded
+                }
+            })
             .collect::<Vec<_>>(),
         schema.metadata().clone(),
     ))
@@ -105,21 +96,30 @@ pub(crate) fn array_to_record_batch(
     dtype: &DType,
     schema: &Arc<Schema>,
 ) -> VortexResult<RecordBatch> {
-    let data_type = if is_unwrapped_struct(dtype) {
-        DataType::Struct(schema.fields().clone())
-    } else {
-        schema.field(0).data_type().clone()
+    let data_type = match dtype {
+        DType::Struct(..) => DataType::Struct(schema.fields().clone()),
+        _ => schema.field(0).data_type().clone(),
     };
     let target = Field::new("", data_type, array.dtype().is_nullable());
     let mut ctx = session.create_execution_ctx();
     let arrow = array.execute_arrow(Some(&target), &mut ctx)?;
-    if is_unwrapped_struct(dtype) {
+    if matches!(dtype, DType::Struct(..)) {
         let row_count = arrow.len();
         let (_fields, columns, nulls) = arrow.as_struct().clone().into_parts();
-        vortex_ensure!(
-            nulls.is_none_or(|n| n.null_count() == 0),
-            "non-nullable struct unexpectedly produced top-level nulls"
-        );
+        let columns = match nulls.filter(|n| n.null_count() > 0) {
+            Some(struct_nulls) => columns
+                .into_iter()
+                .map(|col| {
+                    if matches!(col.data_type(), DataType::Null) {
+                        return Ok(col);
+                    }
+                    let merged = NullBuffer::union(Some(&struct_nulls), col.nulls());
+                    let data = col.to_data().into_builder().nulls(merged).build()?;
+                    Ok(make_array(data))
+                })
+                .collect::<VortexResult<Vec<_>>>()?,
+            None => columns,
+        };
         let options = RecordBatchOptions::default().with_row_count(Some(row_count));
         Ok(RecordBatch::try_new_with_options(
             Arc::clone(schema),
@@ -141,12 +141,11 @@ mod tests {
     use arrow_schema::DataType;
     use arrow_schema::Field;
     use arrow_schema::Fields;
-    use arrow_schema::UnionFields;
-    use arrow_schema::UnionMode;
     use vortex::VortexSessionDefault;
     use vortex::array::IntoArray;
     use vortex::array::arrays::FixedSizeListArray;
     use vortex::array::arrays::ListViewArray;
+    use vortex::array::arrays::NullArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
     use vortex::array::arrays::VarBinViewArray;
@@ -163,23 +162,16 @@ mod tests {
         let item_bin = Arc::new(Field::new("item", DataType::BinaryView, false));
 
         assert_eq!(
-            downgrade_arrow_type(DataType::FixedSizeList(Arc::clone(&item_utf8), 3)),
-            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::LargeUtf8, true)), 3)
-        );
-        assert_eq!(
-            downgrade_arrow_type(DataType::Dictionary(
-                Box::new(DataType::Int32),
-                Box::new(DataType::Utf8View),
-            )),
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::LargeUtf8))
-        );
-        assert_eq!(
-            downgrade_arrow_type(DataType::ListView(Arc::clone(&item_utf8))),
+            downgrade_arrow_type(DataType::List(Arc::clone(&item_utf8))),
             DataType::List(Arc::new(Field::new("item", DataType::LargeUtf8, true)))
         );
         assert_eq!(
-            downgrade_arrow_type(DataType::LargeListView(Arc::clone(&item_bin))),
+            downgrade_arrow_type(DataType::LargeList(Arc::clone(&item_bin))),
             DataType::LargeList(Arc::new(Field::new("item", DataType::LargeBinary, false)))
+        );
+        assert_eq!(
+            downgrade_arrow_type(DataType::FixedSizeList(Arc::clone(&item_utf8), 3)),
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::LargeUtf8, true)), 3)
         );
 
         let map_entries = Arc::new(Field::new(
@@ -204,73 +196,101 @@ mod tests {
                 true,
             )
         );
-
-        let run_ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
-        let values = Arc::new(Field::new("values", DataType::Utf8View, true));
-        assert_eq!(
-            downgrade_arrow_type(DataType::RunEndEncoded(Arc::clone(&run_ends), values)),
-            DataType::RunEndEncoded(
-                run_ends,
-                Arc::new(Field::new("values", DataType::LargeUtf8, true)),
-            )
-        );
-
-        let union_fields = UnionFields::try_new(
-            vec![0, 1],
-            vec![
-                Field::new("a", DataType::Utf8View, true),
-                Field::new("b", DataType::Int64, false),
-            ],
-        )
-        .unwrap();
-        let expected_union_fields = UnionFields::try_new(
-            vec![0, 1],
-            vec![
-                Field::new("a", DataType::LargeUtf8, true),
-                Field::new("b", DataType::Int64, false),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            downgrade_arrow_type(DataType::Union(union_fields, UnionMode::Dense)),
-            DataType::Union(expected_union_fields, UnionMode::Dense)
-        );
     }
 
     #[test]
-    fn test_array_to_record_batch_handles_nullable_struct_with_nulls() -> VortexResult<()> {
+    fn test_array_to_record_batch_flattens_nullable_struct_with_nulls() -> VortexResult<()> {
         let session = VortexSession::default();
-        let a = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
-        let b = VarBinViewArray::from_iter_str(["x", "y", "z"]).into_array();
+        let ints = PrimitiveArray::from_iter([1i32, 2, 3, 4]).into_array();
+        let strs = VarBinViewArray::from_iter_nullable_str([Some("x"), Some("y"), None, Some("w")])
+            .into_array();
+        let nulls = NullArray::new(4).into_array();
         let struct_array = StructArray::try_new(
-            ["a", "b"].into(),
-            vec![a, b],
-            3,
-            Validity::from_iter([true, false, true]),
+            ["a", "b", "c"].into(),
+            vec![ints, strs, nulls],
+            4,
+            Validity::from_iter([true, false, true, true]),
         )?
         .into_array();
         let dtype = struct_array.dtype().clone();
 
         let schema = Arc::new(dtype_to_schema(&session, &dtype, "value")?);
-        assert_eq!(schema.fields().len(), 1);
-        assert_eq!(schema.field(0).name(), "value");
+        assert_eq!(schema.fields().len(), 3);
+        assert_eq!(schema.field(0).name(), "a");
         assert!(schema.field(0).is_nullable());
+        assert_eq!(schema.field(1).name(), "b");
+        assert!(schema.field(1).is_nullable());
+        assert_eq!(schema.field(1).data_type(), &DataType::LargeUtf8);
+        assert_eq!(schema.field(2).name(), "c");
+        assert!(schema.field(2).is_nullable());
 
         let batch = array_to_record_batch(&session, struct_array, &dtype, &schema)?;
-        assert_eq!(batch.num_rows(), 3);
-        assert_eq!(batch.num_columns(), 1);
-        let col = batch.column(0).as_struct();
-        assert_eq!(col.null_count(), 1);
-        assert!(col.is_valid(0));
-        assert!(col.is_null(1));
-        assert!(col.is_valid(2));
-        assert_eq!(col.column(1).data_type(), &DataType::LargeUtf8);
+        assert_eq!(batch.num_rows(), 4);
+        assert_eq!(batch.num_columns(), 3);
+
+        let col_a = batch
+            .column(0)
+            .as_primitive::<arrow_array::types::Int32Type>();
+        assert_eq!(col_a.null_count(), 1);
+        assert!(col_a.is_valid(0));
+        assert!(col_a.is_null(1));
+        assert!(col_a.is_valid(2));
+        assert!(col_a.is_valid(3));
+
+        let col_b = batch.column(1).as_string::<i64>();
+        assert_eq!(col_b.null_count(), 2);
+        assert!(col_b.is_valid(0));
+        assert!(col_b.is_null(1));
+        assert!(col_b.is_null(2));
+        assert!(col_b.is_valid(3));
+
+        assert_eq!(batch.column(2).data_type(), &DataType::Null);
+        assert_eq!(batch.column(2).logical_null_count(), 4);
 
         let mut ipc_buf = Vec::new();
         let mut writer = StreamWriter::try_new(&mut ipc_buf, &schema)?;
         writer.write(&batch)?;
         writer.finish()?;
         assert!(!ipc_buf.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_to_record_batch_flattens_sliced_nullable_struct() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let a = PrimitiveArray::from_iter([10i32, 20, 30, 40]).into_array();
+        let b = VarBinViewArray::from_iter_str(["a", "b", "c", "d"]).into_array();
+        let struct_array = StructArray::try_new(
+            ["a", "b"].into(),
+            vec![a, b],
+            4,
+            Validity::from_iter([true, true, false, true]),
+        )?
+        .into_array();
+        let sliced = struct_array.slice(1..4)?;
+        let dtype = sliced.dtype().clone();
+
+        let schema = Arc::new(dtype_to_schema(&session, &dtype, "value")?);
+        let batch = array_to_record_batch(&session, sliced, &dtype, &schema)?;
+        assert_eq!(batch.num_rows(), 3);
+        assert_eq!(batch.num_columns(), 2);
+
+        let col_a = batch
+            .column(0)
+            .as_primitive::<arrow_array::types::Int32Type>();
+        assert!(col_a.is_valid(0));
+        assert_eq!(col_a.value(0), 20);
+        assert!(col_a.is_null(1));
+        assert!(col_a.is_valid(2));
+        assert_eq!(col_a.value(2), 40);
+
+        let col_b = batch.column(1).as_string::<i64>();
+        assert!(col_b.is_valid(0));
+        assert_eq!(col_b.value(0), "b");
+        assert!(col_b.is_null(1));
+        assert!(col_b.is_valid(2));
+        assert_eq!(col_b.value(2), "d");
+
         Ok(())
     }
 
