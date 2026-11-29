@@ -425,21 +425,18 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::two_values(2, 60.0, 64.0)]
-    #[case::four_values(4, 30.0, 32.0)]
-    fn power_of_two_cardinality_does_not_overestimate_code_width(
-        #[case] distinct: i64,
-        #[case] min_ratio: f64,
-        #[case] max_ratio: f64,
-    ) {
+    #[test]
+    fn power_of_two_cardinality_does_not_overestimate_code_width() {
         let len = 4096usize;
-        let array = PrimitiveArray::from_iter((0..len).map(|i| (i as i64 % distinct) * 1_000_000));
-        let ratio = estimate_ratio(array, CompressorContext::new());
-        assert!(
-            ratio > min_ratio && ratio < max_ratio,
-            "expected ratio in ({min_ratio}, {max_ratio}), got {ratio}"
-        );
+        for (distinct, min_ratio, max_ratio) in [(2i64, 60.0, 64.0), (4i64, 30.0, 32.0)] {
+            let array =
+                PrimitiveArray::from_iter((0..len).map(|i| (i as i64 % distinct) * 1_000_000));
+            let ratio = estimate_ratio(array, CompressorContext::new());
+            assert!(
+                ratio > min_ratio && ratio < max_ratio,
+                "distinct={distinct}: expected ratio in ({min_ratio}, {max_ratio}), got {ratio}"
+            );
+        }
     }
 
     #[test]
@@ -544,31 +541,23 @@ mod tests {
     }
 
     #[test]
-    fn finished_cascading_uses_uncompressed_narrowed_codes_and_values() {
-        let len = 4096usize;
-        let array = PrimitiveArray::from_iter((0..len).map(|i| (i % 2) as i64 * 1_000_000));
-        let mut ctx = CompressorContext::new();
-        for _ in 0..MAX_CASCADE {
-            ctx = ctx.descend_with_scheme(IntDictScheme.id(), 0);
-        }
-        assert!(ctx.finished_cascading());
-
-        // Without cascading, codes stay u8 (8 bpv) and values stay i64 (2 * 64 bits), so ratio ~8x.
-        let ratio = estimate_ratio(array, ctx);
-        assert!(
-            ratio > 7.0 && ratio < 8.5,
-            "expected ~8x ratio when cascading is exhausted, got {ratio}"
-        );
-    }
-
-    #[test]
-    fn test_expected_compression_ratio_one_cascade_level_left() {
+    fn test_expected_compression_ratio_cascade_budget() {
         let len = 4096usize;
         let mut one_left = CompressorContext::new();
         for _ in 0..(MAX_CASCADE - 1) {
             one_left = one_left.descend_with_scheme(IntDictScheme.id(), 0);
         }
         assert_eq!(one_left.allowed_cascading(), 1);
+
+        let exhausted = one_left.clone().descend_with_scheme(IntDictScheme.id(), 0);
+        assert!(exhausted.finished_cascading());
+        // Without cascading, codes stay u8 (8 bpv) and values stay i64 (2 * 64 bits), so ratio ~8x.
+        let binary = PrimitiveArray::from_iter((0..len).map(|i| (i % 2) as i64 * 1_000_000));
+        let exhausted_ratio = estimate_ratio(binary, exhausted);
+        assert!(
+            exhausted_ratio > 7.0 && exhausted_ratio < 8.5,
+            "expected ~8x ratio when cascading is exhausted, got {exhausted_ratio}"
+        );
 
         // Non-negative values: FoR is unavailable, but direct BitPacking (20-bit) still applies.
         let pos: Vec<i64> = (0..len).map(|i| 1_000_000 + (i % 1024) as i64).collect();

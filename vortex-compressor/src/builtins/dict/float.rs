@@ -508,21 +508,17 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::two_values(2, 60.0, 64.0)]
-    #[case::four_values(4, 30.0, 32.0)]
-    #[case::eight_values(8, 20.0, 22.0)]
-    fn test_analytical_ratio_handles_power_of_two_cardinalities(
-        #[case] distinct: usize,
-        #[case] min_ratio: f64,
-        #[case] max_ratio: f64,
-    ) {
-        let array = PrimitiveArray::from_iter((0..4096).map(|i| (i % distinct) as f64 * 1.25));
-        let ratio = estimate_ratio(array, CompressorContext::new());
-        assert!(
-            ratio > min_ratio && ratio < max_ratio,
-            "expected ratio in ({min_ratio}, {max_ratio}), got {ratio}"
-        );
+    #[test]
+    fn test_analytical_ratio_handles_power_of_two_cardinalities() {
+        for (distinct, min_ratio, max_ratio) in [(2, 60.0, 64.0), (4, 30.0, 32.0), (8, 20.0, 22.0)]
+        {
+            let array = PrimitiveArray::from_iter((0..4096).map(|i| (i % distinct) as f64 * 1.25));
+            let ratio = estimate_ratio(array, CompressorContext::new());
+            assert!(
+                ratio > min_ratio && ratio < max_ratio,
+                "distinct={distinct}: expected ratio in ({min_ratio}, {max_ratio}), got {ratio}"
+            );
+        }
     }
 
     #[test]

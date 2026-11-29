@@ -321,32 +321,28 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::two_values(2, 120.0, 128.0)]
-    #[case::four_values(4, 60.0, 64.0)]
-    fn power_of_two_cardinality_does_not_overestimate_code_width(
-        #[case] distinct: usize,
-        #[case] min_ratio: f64,
-        #[case] max_ratio: f64,
-    ) {
+    #[test]
+    fn power_of_two_cardinality_does_not_overestimate_code_width() {
         let mut ctx = SESSION.create_execution_ctx();
-        let array = decimal(
-            (0..4096).map(|i| ((i % distinct) as i128) << 100),
-            Validity::NonNullable,
-        )
-        .into_array();
-        let data = ArrayAndStats::new(array, DecimalDictScheme.stats_options());
-        let ratio = match DecimalDictScheme.expected_compression_ratio(
-            &data,
-            CompressorContext::new(),
-            &mut ctx,
-        ) {
-            CompressionEstimate::Verdict(EstimateVerdict::Ratio(ratio)) => ratio,
-            other => panic!("expected Ratio verdict, got {other:?}"),
-        };
-        assert!(
-            ratio > min_ratio && ratio < max_ratio,
-            "expected ratio in ({min_ratio}, {max_ratio}), got {ratio}"
-        );
+        for (distinct, min_ratio, max_ratio) in [(2, 120.0, 128.0), (4, 60.0, 64.0)] {
+            let array = decimal(
+                (0..4096).map(|i| ((i % distinct) as i128) << 100),
+                Validity::NonNullable,
+            )
+            .into_array();
+            let data = ArrayAndStats::new(array, DecimalDictScheme.stats_options());
+            let ratio = match DecimalDictScheme.expected_compression_ratio(
+                &data,
+                CompressorContext::new(),
+                &mut ctx,
+            ) {
+                CompressionEstimate::Verdict(EstimateVerdict::Ratio(ratio)) => ratio,
+                other => panic!("expected Ratio verdict, got {other:?}"),
+            };
+            assert!(
+                ratio > min_ratio && ratio < max_ratio,
+                "distinct={distinct}: expected ratio in ({min_ratio}, {max_ratio}), got {ratio}"
+            );
+        }
     }
 }

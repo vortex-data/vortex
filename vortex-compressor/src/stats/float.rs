@@ -16,7 +16,6 @@ use vortex_array::dtype::half::f16;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
-use vortex_mask::AllOr;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use super::GenerateStatsOptions;
@@ -216,29 +215,6 @@ where
         });
     }
 
-    let buffer = array.to_buffer::<T>();
-    let slice = buffer.as_slice();
-
-    // Fast path when all values are valid and distinct counts are not requested:
-    // avoids per-chunk closure/mask dispatch and keeps loads 16-byte aligned.
-    if !count_distinct_values && matches!(validity.bit_buffer(), AllOr::All) {
-        let mut prev = slice[0];
-        let mut equal_pairs: u64 = 0;
-        for &value in slice {
-            equal_pairs += u64::from(value.is_eq(prev));
-            prev = value;
-        }
-        // `slice[0].is_eq(slice[0])` is always true, so subtract 1.
-        let runs = u32::try_from(slice.len() as u64 + 1 - equal_pairs)?;
-        return Ok(FloatStats {
-            null_count,
-            value_count,
-            average_run_length: value_count / runs,
-            run_count: runs,
-            erased: TypedStats::<T> { distinct: None }.into(),
-        });
-    }
-
     let mut distinct_values = if count_distinct_values {
         HashMap::with_capacity_and_hasher(array.len() / 2, FxBuildHasher)
     } else {
@@ -246,6 +222,8 @@ where
     };
 
     let mut runs: u32 = 1;
+    let buffer = array.to_buffer::<T>();
+    let slice = buffer.as_slice();
     let head_idx = validity
         .first()
         .vortex_expect("All null masks have been handled before");
@@ -263,7 +241,7 @@ where
                     *distinct_values.entry(NativeValue(value)).or_insert(0) += 1;
                 }
             }
-            runs += count_transitions(prev, chunk);
+            runs += u32::from(count_transitions(&prev, chunk));
             prev = chunk[63];
         }
         // Gather valid values into a compact prefix so their transitions are counted
@@ -283,7 +261,7 @@ where
                     *distinct_values.entry(NativeValue(value)).or_insert(0) += 1;
                 }
             }
-            runs += count_transitions(prev, gathered);
+            runs += u32::from(count_transitions(&prev, gathered));
             prev = gathered[n - 1];
         }
     });
