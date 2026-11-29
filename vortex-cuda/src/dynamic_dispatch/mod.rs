@@ -3667,7 +3667,7 @@ mod tests {
                 if with_patches && i % 250 == 0 {
                     100_000
                 } else {
-                    (i as u32) % 16
+                    (i as u32) % 13
                 }
             })
             .collect();
@@ -3715,7 +3715,7 @@ mod tests {
                 if i % 200 == 0 {
                     100_000
                 } else {
-                    (i as u32) % 16
+                    (i as u32) % 13
                 }
             })
             .collect();
