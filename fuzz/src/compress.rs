@@ -12,14 +12,10 @@ use std::ops::Range;
 
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
-use vortex_array::ArrayEq;
 use vortex_array::ArrayRef;
-use vortex_array::EqMode;
-use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::arbitrary::ArbitraryArray;
 use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
@@ -35,6 +31,7 @@ use vortex_mask::Mask;
 
 use crate::FUZZ_ARRAY_MAX_LEN;
 use crate::SESSION;
+use crate::array::assert_array_eq;
 use crate::error::Backtrace;
 use crate::error::VortexFuzzError;
 use crate::error::VortexFuzzResult;
@@ -162,66 +159,6 @@ fn arbitrary_btrblocks_input(u: &mut Unstructured<'_>) -> arbitrary::Result<Arra
     .0)
 }
 
-#[expect(clippy::result_large_err)]
-fn assert_arrays_equivalent(
-    expected: &ArrayRef,
-    actual: &ArrayRef,
-    step: usize,
-    ctx: &mut ExecutionCtx,
-) -> VortexFuzzResult<()> {
-    if expected.dtype() != actual.dtype() {
-        return Err(VortexFuzzError::DTypeMismatch(
-            expected.clone(),
-            actual.clone(),
-            step,
-            Backtrace::capture(),
-        ));
-    }
-
-    if expected.len() != actual.len() {
-        return Err(VortexFuzzError::LengthMismatch(
-            expected.len(),
-            actual.len(),
-            expected.clone(),
-            actual.clone(),
-            step,
-            Backtrace::capture(),
-        ));
-    }
-
-    if actual.array_eq(expected, EqMode::Value) {
-        return Ok(());
-    }
-
-    let equal = all_non_distinct(actual, expected, ctx)
-        .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
-    if equal {
-        return Ok(());
-    }
-
-    for idx in 0..expected.len() {
-        let expected_scalar = expected
-            .execute_scalar(idx, ctx)
-            .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
-        let actual_scalar = actual
-            .execute_scalar(idx, ctx)
-            .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
-        if expected_scalar != actual_scalar {
-            return Err(VortexFuzzError::ArrayNotEqual(
-                expected_scalar,
-                actual_scalar,
-                idx,
-                expected.clone(),
-                actual.clone(),
-                step,
-                Backtrace::capture(),
-            ));
-        }
-    }
-
-    Ok(())
-}
-
 /// Run the compressed encoding canonicalization and BtrBlocks round-trip fuzzer.
 ///
 /// Returns:
@@ -326,7 +263,7 @@ pub fn run_compress_roundtrip(fuzz: FuzzCompressRoundtrip) -> VortexFuzzResult<b
                 .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
                 .0
                 .into_array();
-            assert_arrays_equivalent(&reference, &canonical, 0, &mut ctx)?;
+            assert_array_eq(&reference, &canonical, 0, &mut ctx)?;
             (compressed, reference)
         }
     };
@@ -344,7 +281,7 @@ pub fn run_compress_roundtrip(fuzz: FuzzCompressRoundtrip) -> VortexFuzzResult<b
         .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
         .0
         .into_array();
-    assert_arrays_equivalent(&expected_slice, &actual_slice, 1, &mut ctx)?;
+    assert_array_eq(&expected_slice, &actual_slice, 1, &mut ctx)?;
 
     // Step 2: take equivalence.
     let indices = PrimitiveArray::from_iter(take_indices).into_array();
@@ -360,7 +297,7 @@ pub fn run_compress_roundtrip(fuzz: FuzzCompressRoundtrip) -> VortexFuzzResult<b
         .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
         .0
         .into_array();
-    assert_arrays_equivalent(&expected_take, &actual_take, 2, &mut ctx)?;
+    assert_array_eq(&expected_take, &actual_take, 2, &mut ctx)?;
 
     // Step 3: filter equivalence.
     let expected_filter = reference
@@ -375,7 +312,7 @@ pub fn run_compress_roundtrip(fuzz: FuzzCompressRoundtrip) -> VortexFuzzResult<b
         .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
         .0
         .into_array();
-    assert_arrays_equivalent(&expected_filter, &actual_filter, 3, &mut ctx)?;
+    assert_array_eq(&expected_filter, &actual_filter, 3, &mut ctx)?;
 
     Ok(true)
 }
