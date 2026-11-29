@@ -478,11 +478,13 @@ impl SparseData {
 
     /// Encode given array as a SparseArray.
     ///
-    /// Optionally provided fill value will be respected if the array is less than 90% null.
-    /// Without one, the fill is the valid value that fills more than half of the valid positions if
-    /// there is one, and some valid value otherwise. That requires a boolean, primitive, decimal,
-    /// UTF-8 or binary array. A string array whose dominant value is too long to inline in a view
-    /// is returned as it is.
+    /// An explicit null fill always uses the null-fill layout (storing only valid rows as patches)
+    /// when the array has at least one null. Any other explicit fill value is respected when the
+    /// array is at most 90% null; arrays that are more than 90% null always use a null fill.
+    /// Without an explicit fill, the fill is the valid value that fills more than half of the
+    /// valid positions if there is one, and some valid value otherwise. That requires a boolean,
+    /// primitive, decimal, UTF-8 or binary array. A string array whose dominant value is too long
+    /// to inline in a view is returned as it is.
     pub fn encode(
         array: &ArrayRef,
         fill_value: Option<Scalar>,
@@ -507,7 +509,7 @@ impl SparseData {
         } else if (fill_value.as_ref().is_some_and(Scalar::is_null) && !mask.all_true())
             || mask.false_count() as f64 > (0.9 * mask.len() as f64)
         {
-            // Array is dominated by NULL but has non-NULL values
+            // Array uses a null fill and has both nulls and non-null values.
             // The values are stored as they are, so their validity must not stay a lazy filter
             // over the input's bitmap, which may itself be compressed.
             let non_null_values = array
@@ -517,12 +519,12 @@ impl SparseData {
                 .into_array();
             let non_null_indices = match mask.indices() {
                 AllOr::All => {
-                    // We already know that the mask is 90%+ false
-                    unreachable!("Mask is mostly null")
+                    // We already checked that the mask has at least one null.
+                    unreachable!("Mask has at least one null")
                 }
                 AllOr::None => {
-                    // we know there are some non-NULL values
-                    unreachable!("Mask is mostly null but not all null")
+                    // We already checked that the mask is not all null.
+                    unreachable!("Mask has at least one valid value")
                 }
                 AllOr::Some(values) => collect_null_fill_indices(values),
             };
