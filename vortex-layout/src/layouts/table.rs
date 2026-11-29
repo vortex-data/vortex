@@ -12,6 +12,8 @@
 //! The dispatcher also owns field-path overrides, letting callers force a specific leaf field —
 //! at any depth — onto a custom strategy.
 
+mod null_runs;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -291,6 +293,7 @@ impl LayoutStrategy for TableStrategy {
         let dtype = stream.dtype().clone();
 
         if dtype.is_struct() {
+            let stream = null_runs::coalesce_null_structs(stream);
             return self
                 .struct_strategy()
                 .write_stream(ctx, segment_sink, stream, eof, session)

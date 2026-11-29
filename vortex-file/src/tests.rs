@@ -2454,6 +2454,39 @@ async fn write_read_roundtrip(array: ArrayRef) -> VortexResult<ArrayRef> {
         .await
 }
 
+#[tokio::test]
+async fn sparse_nested_struct_runs_roundtrip() -> VortexResult<()> {
+    // Hidden rows contain physical values, and visible groups have both child and leaf nulls.
+    let leaf = PrimitiveArray::from_option_iter([Some(23i32), None, Some(47)]);
+    let inner = StructArray::try_from_iter_with_validity(
+        [
+            ("value", leaf.into_array()),
+            ("required", buffer![1i32, 2, 3].into_array()),
+        ],
+        Validity::from_iter([true, true, false]),
+    )?
+    .into_array();
+    let chunk = |validity| {
+        StructArray::try_from_iter_with_validity([("inner", inner.clone())], validity)
+            .map(IntoArray::into_array)
+    };
+    let absent = chunk(Validity::AllInvalid)?;
+    let visible = chunk(Validity::from_iter([true, true, true]))?;
+    let input = ChunkedArray::from_iter([
+        absent.clone(),
+        absent.clone(),
+        visible.clone(),
+        absent.clone(),
+        visible,
+        absent.clone(),
+        absent,
+    ])
+    .into_array();
+    let actual = write_read_roundtrip(input.clone()).await?;
+    assert_arrays_eq!(actual, input, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
 /// A `list<list<i32>>` column round-trips through the `TableStrategy` dispatcher, exercising list
 /// decomposition recursing into itself (the outer list's `elements` are themselves lists).
 #[tokio::test]
