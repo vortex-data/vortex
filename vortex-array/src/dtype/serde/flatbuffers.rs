@@ -790,6 +790,9 @@ mod test {
 
         let deserialized = DType::try_from(view).unwrap();
         assert_eq!(dtype, deserialized);
+
+        let verified = DType::from_flatbuffer(FlatBuffer::from(bytes), &SESSION).unwrap();
+        assert_eq!(dtype, verified);
     }
 
     #[test]
