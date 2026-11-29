@@ -19,6 +19,7 @@ use vortex_utils::iter::ReduceBalancedIterExt;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::aggregate_fn::AggregateFnRef;
 use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
@@ -207,6 +208,11 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     /// [`ScalarFnExecutionResult::execute_input`] to ask the scheduler to execute that input until
     /// it matches a [`Matcher`]. The scheduler then calls `execute_step` again with the executed
     /// input in its place, so deep trees of scalar functions run without recursion.
+    ///
+    /// [`ScalarFnExecutionResult::aggregate_input`] instead requests a cached native Max or
+    /// MinMax proof on the unchanged input. The outer executor owns that aggregate operation;
+    /// this vtable does not execute it. The current native accumulator can execute children
+    /// synchronously internally, so an aggregate request is not a bounded child-work yield.
     ///
     /// Only request an input that does not already match, otherwise execution cannot make
     /// progress and fails.
@@ -634,6 +640,9 @@ pub enum ScalarFnExecutionStep {
     /// Execute the input at this index until the predicate matches, then call
     /// [`ScalarFnVTable::execute_step`] again.
     ExecuteInput(usize, DonePredicate),
+    /// Ask the outer executor to compute and cache a native Max or MinMax on this input,
+    /// then resume with the same logical input. See [`ScalarFnExecutionResult::aggregate_input`].
+    AggregateInput(usize, AggregateFnRef),
 }
 
 impl ScalarFnExecutionResult {
@@ -646,6 +655,16 @@ impl ScalarFnExecutionResult {
     /// [`ScalarFnVTable::execute_step`] again.
     pub fn execute_input<M: Matcher>(input_idx: usize) -> Self {
         Self(ScalarFnExecutionStep::ExecuteInput(input_idx, M::matches))
+    }
+
+    /// Ask the outer executor to compute/cache an aggregate on the original input, then
+    /// call `execute_step` again without replacing or canonicalizing that input.
+    ///
+    /// Currently supports NaN-skipping Max and MinMax with a non-NULL extremum. Unsupported
+    /// functions/options/types and results that cannot populate the standard stat cache error
+    /// explicitly. Callers must inspect the cached proof before requesting it again.
+    pub fn aggregate_input(input_idx: usize, aggregate: AggregateFnRef) -> Self {
+        Self(ScalarFnExecutionStep::AggregateInput(input_idx, aggregate))
     }
 
     /// Returns the requested step.
@@ -666,6 +685,11 @@ impl Debug for ScalarFnExecutionResult {
             ScalarFnExecutionStep::ExecuteInput(idx, _) => {
                 f.debug_tuple("ExecuteInput").field(idx).finish()
             }
+            ScalarFnExecutionStep::AggregateInput(idx, aggregate) => f
+                .debug_tuple("AggregateInput")
+                .field(idx)
+                .field(aggregate)
+                .finish(),
         }
     }
 }

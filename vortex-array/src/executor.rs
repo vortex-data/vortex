@@ -6,7 +6,8 @@
 //! The single-step [`Executable`] implementation for [`ArrayRef`] tries `reduce`,
 //! `reduce_parent`, `execute_parent`, then `execute` once. The matcher-driven
 //! [`ArrayRef::execute_until`] loop interprets [`ExecutionStep::ExecuteSlot`],
-//! [`ExecutionStep::AppendChild`], and [`ExecutionStep::Done`] using an explicit stack plus an
+//! [`ExecutionStep::AggregateSlot`], [`ExecutionStep::AppendChild`], and [`ExecutionStep::Done`]
+//! using an explicit stack plus an
 //! optional builder, so encodings can advance without recursive descent.
 //!
 //! See <https://docs.vortex.dev/developer-guide/internals/execution> for the full execution
@@ -34,6 +35,7 @@ use vortex_session::VortexSession;
 use crate::AnyCanonical;
 use crate::ArrayRef;
 use crate::IntoArray;
+use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::aggregate_fn::session::AggregateKernels;
 use crate::array::ArrayId;
@@ -58,6 +60,10 @@ use crate::optimizer::kernels::execute_parent_marker_key;
 use crate::optimizer::optimize_with_kernels;
 use crate::stats::ArrayStats;
 use crate::trace_op;
+
+// Shared only by the outer executor and scalar request validation. Aggregate computation stays
+// outside array/scalar execute vtables.
+pub(crate) mod aggregate_request;
 
 /// Configuration for array and aggregate execution, stored in a [`VortexSession`].
 ///
@@ -446,6 +452,13 @@ impl ArrayRef {
                     )?;
                     child_rewritten = false;
                 }
+                ExecutionStep::AggregateSlot(i, aggregate) => {
+                    aggregate_request::fulfill_slot(&array, i, &aggregate, ctx)?;
+                    // Only the original child's stats changed; its representation and the
+                    // suspended parent/child relationship stay intact.
+                    current_array = array;
+                    child_rewritten = false;
+                }
                 ExecutionStep::AppendChild(i) => {
                     if current_builder.is_none() {
                         trace_op!(record_builder_start(&array));
@@ -793,6 +806,10 @@ impl Drop for ExecutionCtx {
 /// fully decodes the array into that builder before returning. Callers should be aware that a
 /// single `.execute::<ArrayRef>(ctx)` call may perform O(n_children * decode_cost) work when
 /// `AppendChild` is returned.
+///
+/// [`ExecutionStep::AggregateSlot`] also runs a complete native aggregate operation in this
+/// call. It preserves the input representation/cache owner, but the existing accumulator may
+/// synchronously execute children internally; aggregate work is not bounded to one child step.
 impl Executable for ArrayRef {
     fn execute(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
         trace_op!(record_single_step_start(&array));
@@ -854,6 +871,10 @@ impl Executable for ArrayRef {
                 // SAFETY: execution of a child slot produces a logically equivalent array in a
                 // different physical representation, preserving parent values and statistics.
                 unsafe { array.with_slot(i, executed_child) }
+            }
+            ExecutionStep::AggregateSlot(i, aggregate) => {
+                aggregate_request::fulfill_slot(&array, i, &aggregate, ctx)?;
+                Ok(array)
             }
             ExecutionStep::AppendChild(_) => {
                 // Single-step: build the entire parent via the builder path.
@@ -1075,6 +1096,11 @@ pub type DonePredicate = fn(&ArrayRef) -> bool;
 ///   encoding does a bounded amount of work per step while the loop tracks the parent-child
 ///   relationship explicitly.
 ///
+/// - [`AggregateSlot`](ExecutionStep::AggregateSlot): The encoding requests cached native Max
+///   or MinMax stats on an unchanged child. The outer executor runs that native aggregate
+///   operation, whose accumulator may synchronously execute children internally, and resumes
+///   the parent. This does not imply fully yielding aggregation or Boolean saturation.
+///
 /// - [`AppendChild`](ExecutionStep::AppendChild): The encoding needs one child executed to
 ///   canonical form and then appended into a builder owned by the current activation. The
 ///   scheduler detaches that child, lazily creates `current_builder` if needed, appends the
@@ -1116,6 +1142,12 @@ pub enum ExecutionStep {
     /// may perform substantially more work than a single `ExecuteSlot` step.
     AppendChild(usize),
 
+    /// Compute/cache a supported native Max or MinMax on this original child, then resume
+    /// this parent with that same child. The outer executor owns the operation. The current
+    /// native accumulator may synchronously execute children; this is not a per-chunk yield.
+    /// Unsupported or uncacheable requests return an error rather than retry indefinitely.
+    AggregateSlot(usize, AggregateFnRef),
+
     /// Execution is complete. If no builder is active, the array in the accompanying
     /// [`ExecutionResult`] is the result. Otherwise, the scheduler finalizes the active
     /// builder and uses that finished array instead.
@@ -1132,6 +1164,11 @@ impl fmt::Debug for ExecutionStep {
                 f.debug_tuple("ExecuteSpine").field(idx).finish()
             }
             ExecutionStep::AppendChild(idx) => f.debug_tuple("AppendChild").field(idx).finish(),
+            ExecutionStep::AggregateSlot(idx, aggregate) => f
+                .debug_tuple("AggregateSlot")
+                .field(idx)
+                .field(aggregate)
+                .finish(),
             ExecutionStep::Done => write!(f, "Done"),
         }
     }
@@ -1200,6 +1237,20 @@ impl ExecutionResult {
         Self {
             array,
             step: ExecutionStep::ExecuteSlot(slot_idx, done),
+        }
+    }
+
+    /// Request a cached native Max or MinMax proof on a child without replacing its logical
+    /// input. The outer executor computes it and resumes this parent. Inspect the standard
+    /// stats before requesting again; NULL/unsupported results error explicitly.
+    pub fn aggregate_slot(
+        array: impl IntoArray,
+        slot_idx: usize,
+        aggregate: AggregateFnRef,
+    ) -> Self {
+        Self {
+            array: array.into_array(),
+            step: ExecutionStep::AggregateSlot(slot_idx, aggregate),
         }
     }
 

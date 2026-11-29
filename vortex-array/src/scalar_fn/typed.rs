@@ -27,6 +27,7 @@ use crate::IntoArray;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
+use crate::executor::aggregate_request;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ArrayReduceNode;
 use crate::scalar_fn::ChildName;
@@ -187,6 +188,17 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
                 let array = ScalarFnArray::try_new_with_len(scalar_fn, inputs, args.row_count())?;
                 Ok(array.into_array())
             }
+            ScalarFnExecutionStep::AggregateInput(_, _) => {
+                // Expose a lazy ScalarFnArray so its array-step adapter can forward the request
+                // to the outer executor. Never run the aggregate inside scalar dispatch.
+                let inputs = (0..args.num_inputs())
+                    .map(|i| args.get(i))
+                    .collect::<VortexResult<Vec<_>>>()?;
+                let scalar_fn =
+                    TypedScalarFnInstance::new(self.vtable.clone(), self.options.clone()).erased();
+                ScalarFnArray::try_new_with_len(scalar_fn, inputs, args.row_count())
+                    .map(IntoArray::into_array)
+            }
         }
     }
 
@@ -211,6 +223,17 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
                     "Scalar function {} requested execution of input {idx}, which is already done",
                     self.vtable.id(),
                 );
+            }
+            ScalarFnExecutionStep::AggregateInput(idx, aggregate) => {
+                vortex_ensure!(
+                    *idx < args.num_inputs(),
+                    "Scalar function {} requested aggregate input {idx}, but has {} inputs",
+                    self.vtable.id(),
+                    args.num_inputs(),
+                );
+                // Stats may be published concurrently after the function chose this step.
+                // Validate the request here; the outer executor reuses a winning cache entry.
+                aggregate_request::validate(&args.get(*idx)?, aggregate)?;
             }
         }
         Ok(result)

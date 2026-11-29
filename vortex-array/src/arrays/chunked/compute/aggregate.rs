@@ -6,10 +6,17 @@ use vortex_error::VortexResult;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::aggregate_fn::AggregateFnRef;
+use crate::aggregate_fn::fns::max::Max;
+use crate::aggregate_fn::fns::min_max::MinMax;
 use crate::aggregate_fn::kernels::DynAggregateKernel;
 use crate::arrays::Chunked;
 use crate::arrays::chunked::ChunkedArrayExt;
+use crate::dtype::DType;
+use crate::dtype::Nullability;
 use crate::scalar::Scalar;
+use crate::stats::Precision;
+use crate::stats::Stat;
+use crate::stats::StatsProviderExt;
 
 #[derive(Debug)]
 pub struct ChunkedArrayAggregate;
@@ -25,6 +32,12 @@ impl DynAggregateKernel for ChunkedArrayAggregate {
             return Ok(None);
         };
 
+        // A later cached Boolean witness may settle an extremum even when an earlier child
+        // is still lazy. Inspect direct child metadata before the normal ordered accumulation.
+        if let Some(partial) = cached_bool_partial(aggregate_fn, batch)? {
+            return Ok(Some(partial));
+        }
+
         let mut acc = aggregate_fn.accumulator(chunked.dtype())?;
         // Skip empty chunks: they contribute no elements.
         for chunk in chunked.non_empty_chunks() {
@@ -33,6 +46,88 @@ impl DynAggregateKernel for ChunkedArrayAggregate {
         // Return the partial (not finalized) result, since the outer accumulator
         // will merge this partial scalar into its own state.
         Ok(Some(acc.flush()?))
+    }
+}
+
+// Read only direct current-child stats/constants. No recursive aggregate/execute or payload scan.
+fn cached_bool_bound(array: &ArrayRef, minimum: bool) -> Option<bool> {
+    if *array.dtype() != DType::Bool(Nullability::NonNullable) || array.is_empty() {
+        return None;
+    }
+    let stat = if minimum { Stat::Min } else { Stat::Max };
+    if let Precision::Exact(value) = array.statistics().get_as::<bool>(stat) {
+        return Some(value);
+    }
+    if let Precision::Exact(count) = array.statistics().get_as::<usize>(Stat::Sum) {
+        return Some(if minimum {
+            count == array.len()
+        } else {
+            count != 0
+        });
+    }
+    let opposite = if minimum { Stat::Max } else { Stat::Min };
+    if let Precision::Exact(value) = array.statistics().get_as::<bool>(opposite)
+        && value == !minimum
+    {
+        return Some(value);
+    }
+    array
+        .as_constant()
+        .and_then(|value| value.as_bool().value())
+}
+
+fn cached_bool_partial(
+    aggregate: &AggregateFnRef,
+    batch: &ArrayRef,
+) -> VortexResult<Option<Scalar>> {
+    if *batch.dtype() != DType::Bool(Nullability::NonNullable) || batch.is_empty() {
+        return Ok(None);
+    }
+    let maximum_only = aggregate.is::<Max>();
+    if !maximum_only && !aggregate.is::<MinMax>() {
+        return Ok(None);
+    }
+    let chunks = batch.as_::<Chunked>();
+    let mut seen = false;
+    let mut minimum = Some(true);
+    let mut maximum = Some(false);
+    for child in chunks.non_empty_chunks() {
+        seen = true;
+        if !maximum_only {
+            minimum = match (minimum, cached_bool_bound(child, true)) {
+                (_, Some(false)) | (Some(false), _) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+        }
+        maximum = match (maximum, cached_bool_bound(child, false)) {
+            (_, Some(true)) | (Some(true), _) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
+        if maximum == Some(true) && (maximum_only || minimum == Some(false)) {
+            break;
+        }
+    }
+    if !seen {
+        return Ok(None);
+    }
+    let Some(dtype) = aggregate.state_dtype(batch.dtype()) else {
+        return Ok(None);
+    };
+    if maximum_only {
+        Ok(maximum.map(|value| Scalar::bool(value, dtype.nullability())))
+    } else if let (Some(minimum), Some(maximum)) = (minimum, maximum) {
+        Ok(Some(Scalar::struct_(
+            dtype,
+            [
+                Scalar::bool(minimum, Nullability::NonNullable),
+                Scalar::bool(maximum, Nullability::NonNullable),
+            ],
+        )))
+    } else {
+        // The metadata did not settle both extrema. Keep the existing native fallback intact.
+        Ok(None)
     }
 }
 

@@ -157,6 +157,9 @@ impl VTable for ScalarFn {
             ScalarFnExecutionStep::ExecuteInput(idx, done) => Ok(
                 ExecutionResult::execute_slot_until(array.into_array(), idx, done),
             ),
+            ScalarFnExecutionStep::AggregateInput(idx, aggregate) => {
+                Ok(ExecutionResult::aggregate_slot(array, idx, aggregate))
+            }
         }
     }
 
