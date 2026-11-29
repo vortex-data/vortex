@@ -117,6 +117,8 @@ pub unsafe extern "C" fn vx_expression_literal(
 /// vx_array_apply if the child expression doesn't have a specified field.
 ///
 /// Returns a DTYPE_STRUCT array with selected fields.
+/// Returns NULL if `child` is NULL, `names` is NULL with `len > 0`, or any field name is not
+/// valid UTF-8.
 ///
 /// Example:
 ///

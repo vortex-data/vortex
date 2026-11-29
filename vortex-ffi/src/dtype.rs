@@ -322,8 +322,8 @@ pub unsafe extern "C" fn vx_dtype_from_arrow_schema(
 ) -> *const vx_dtype {
     try_or_default(err, || {
         vortex_ensure!(!schema.is_null(), "null arrow schema");
-        let session = vx_session::try_as_ref(session)?;
         let ffi_schema = unsafe { ptr::replace(schema, FFI_ArrowSchema::empty()) };
+        let session = vx_session::try_as_ref(session)?;
         let arrow_schema = Schema::try_from(&ffi_schema)?;
         drop(ffi_schema);
         Ok(vx_dtype::new(
@@ -738,6 +738,16 @@ mod tests {
             vx_dtype_free(dtype);
             vx_session_free(session);
         }
+
+        // Verify schema is still consumed and released when session is null.
+        let mut ffi_schema = FFI_ArrowSchema::try_from(&arrow_schema).unwrap();
+        let mut error = ptr::null_mut();
+        let dtype =
+            unsafe { vx_dtype_from_arrow_schema(ptr::null(), &raw mut ffi_schema, &raw mut error) };
+        assert!(dtype.is_null());
+        assert!(!error.is_null());
+        assert!(ffi_schema.release().is_none());
+        unsafe { vx_error_free(error) };
     }
 
     #[test]

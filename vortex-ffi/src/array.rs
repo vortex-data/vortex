@@ -479,11 +479,13 @@ pub unsafe extern "C" fn vx_array_from_arrow(
     error_out: *mut *mut vx_error,
 ) -> *const vx_array {
     try_or_default(error_out, || {
-        vortex_ensure!(!array.is_null(), "null arrow array");
-        vortex_ensure!(!schema.is_null(), "null arrow schema");
+        let ffi_array =
+            (!array.is_null()).then(|| unsafe { ptr::replace(array, FFI_ArrowArray::empty()) });
+        let ffi_schema =
+            (!schema.is_null()).then(|| unsafe { ptr::replace(schema, FFI_ArrowSchema::empty()) });
+        let ffi_array = ffi_array.ok_or_else(|| vortex_err!("null arrow array"))?;
+        let ffi_schema = ffi_schema.ok_or_else(|| vortex_err!("null arrow schema"))?;
         let session = vx_session::try_as_ref(session)?;
-        let ffi_array = unsafe { ptr::replace(array, FFI_ArrowArray::empty()) };
-        let ffi_schema = unsafe { ptr::replace(schema, FFI_ArrowSchema::empty()) };
         let array_data = unsafe { from_ffi(ffi_array, &ffi_schema) }?;
         let field = Field::try_from(&ffi_schema)?.with_nullable(nullable);
         drop(ffi_schema);
@@ -1125,6 +1127,55 @@ mod tests {
             vx_array_free(vx);
             vx_session_free(session);
         }
+
+        // Verify array and schema are consumed and released on null session or mixed-null errors.
+        let (mut ffi_array, mut ffi_schema) = to_ffi(&data).unwrap();
+        let mut error = ptr::null_mut();
+        let vx = unsafe {
+            vx_array_from_arrow(
+                ptr::null(),
+                &raw mut ffi_array,
+                &raw mut ffi_schema,
+                false,
+                &raw mut error,
+            )
+        };
+        assert!(vx.is_null());
+        assert!(!error.is_null());
+        assert!(ffi_array.is_released());
+        assert!(ffi_schema.release().is_none());
+        unsafe { vx_error_free(error) };
+
+        let (mut ffi_array, mut ffi_schema) = to_ffi(&data).unwrap();
+        let mut error = ptr::null_mut();
+        let vx = unsafe {
+            vx_array_from_arrow(
+                ptr::null(),
+                &raw mut ffi_array,
+                ptr::null_mut(),
+                false,
+                &raw mut error,
+            )
+        };
+        assert!(vx.is_null());
+        assert!(!error.is_null());
+        assert!(ffi_array.is_released());
+        unsafe { vx_error_free(error) };
+
+        let mut error = ptr::null_mut();
+        let vx = unsafe {
+            vx_array_from_arrow(
+                ptr::null(),
+                ptr::null_mut(),
+                &raw mut ffi_schema,
+                false,
+                &raw mut error,
+            )
+        };
+        assert!(vx.is_null());
+        assert!(!error.is_null());
+        assert!(ffi_schema.release().is_none());
+        unsafe { vx_error_free(error) };
     }
 
     #[test]

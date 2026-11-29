@@ -1104,6 +1104,8 @@ vx_expression *vx_expression_literal(const vx_scalar *scalar, vx_error **err);
  * vx_array_apply if the child expression doesn't have a specified field.
  *
  * Returns a DTYPE_STRUCT array with selected fields.
+ * Returns NULL if `child` is NULL, `names` is NULL with `len > 0`, or any field name is not
+ * valid UTF-8.
  *
  * Example:
  *
