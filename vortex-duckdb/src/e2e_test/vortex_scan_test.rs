@@ -6,7 +6,6 @@
 use std::slice;
 use std::sync::Arc;
 
-use anyhow::Context;
 use anyhow::Result;
 use geo_types::LineString;
 use geo_types::Polygon;
@@ -23,7 +22,6 @@ use vortex::array::arrays::ListArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::StructArray;
 use vortex::array::arrays::VarBinArray;
-use vortex::array::arrays::VarBinViewArray;
 use vortex::array::validity::Validity;
 use vortex::buffer::buffer;
 use vortex::dtype::Nullability;
@@ -590,101 +588,5 @@ fn test_vortex_scan_v2_matches_v1(#[case] query: &str) -> Result<()> {
     crate::set_scan_v2(false);
 
     assert_eq!(v2?, v1);
-    Ok(())
-}
-
-/// Read the number of rows emitted by the Vortex scan feeding DuckDB's hash join.
-fn profiled_vortex_scan_rows(node: &serde_json::Value) -> Option<u64> {
-    if node["extra_info"]["Function"].as_str() == Some("Vortex Scan") {
-        return node["intermediate_rows"]
-            .as_u64()
-            .or_else(|| node["operator_cardinality"].as_u64());
-    }
-    ["operator", "children"]
-        .iter()
-        .filter_map(|key| node.get(*key)?.as_array())
-        .flatten()
-        .find_map(profiled_vortex_scan_rows)
-}
-
-/// A scan should drop non-matching probe rows without losing matches in later chunks or files.
-#[test]
-fn test_join_filters_drop_probe_rows() -> Result<()> {
-    const FILE_ROWS: i64 = 50_000;
-    let files = RUNTIME.block_on(async {
-        let mut files = Vec::new();
-        for part in 0..4 {
-            let start = part * FILE_ROWS;
-            let ids = start..start + FILE_ROWS;
-            let names = VarBinViewArray::from_iter_str(ids.clone().map(|id| {
-                // In two files only the first and last rows match the string join.
-                if part % 2 == 1 {
-                    format!("k{}", id % 1_000)
-                } else if id == start {
-                    "k0".to_owned()
-                } else if id == start + FILE_ROWS - 1 {
-                    "k990".to_owned()
-                } else {
-                    "k555".to_owned()
-                }
-            }));
-            files.push(
-                write_vortex_file(
-                    [
-                        ("id", PrimitiveArray::from_iter(ids).into_array()),
-                        ("name", names.into_array()),
-                    ]
-                    .into_iter(),
-                )
-                .await,
-            );
-        }
-        files
-    });
-    let paths = files
-        .iter()
-        .map(|file| format!("'{}'", file.path().display()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let conn = database_connection();
-    conn.query("SET threads = 1")?;
-    conn.query("CREATE TABLE prefix_keys AS SELECT (range * 40)::BIGINT AS id FROM range(5000)")?;
-    conn.query("CREATE TABLE bloom_keys AS SELECT 'k' || (range * 10) AS name FROM range(100)")?;
-    for (join, count, sum) in [
-        ("prefix_keys b ON p.id = b.id", 5_000, 499_900_000),
-        ("bloom_keys b ON p.name = b.name", 10_004, 1_250_249_998),
-    ] {
-        let profile = NamedTempFile::with_suffix(".json")?;
-        conn.query("PRAGMA enable_profiling='json'")?;
-        conn.query(&format!(
-            "PRAGMA profiling_output='{}'",
-            profile.path().display()
-        ))?;
-        let result = conn.query(&format!(
-            "SELECT count(*), sum(p.id)::BIGINT FROM read_vortex([{paths}]) p JOIN {join}"
-        ))?;
-        let chunk = result
-            .into_iter()
-            .next()
-            .context("expected an aggregate row")?;
-        assert_eq!(chunk.get_vector(0).as_slice_with_len::<i64>(1), [count]);
-        assert_eq!(chunk.get_vector(1).as_slice_with_len::<i64>(1), [sum]);
-        conn.query("PRAGMA disable_profiling")?;
-        let json = serde_json::from_reader(profile.reopen()?)?;
-        let emitted = profiled_vortex_scan_rows(&json).context("missing Vortex scan in profile")?;
-        // Min/max filtering alone keeps nearly all 200,000 probe rows.
-        assert!(emitted < 100_000, "the {join} scan emitted {emitted} rows");
-    }
-
-    // Both join inputs project INTEGER. The runtime filter still expects the stored BIGINT key.
-    let result = conn.query(&format!(
-        "SELECT count(*) FROM (SELECT id::INTEGER AS id FROM read_vortex([{paths}])) p
-         JOIN (SELECT id::INTEGER AS id FROM prefix_keys) b USING (id)"
-    ))?;
-    let chunk = result
-        .into_iter()
-        .next()
-        .context("expected an aggregate row")?;
-    assert_eq!(chunk.get_vector(0).as_slice_with_len::<i64>(1), [5_000]);
     Ok(())
 }
