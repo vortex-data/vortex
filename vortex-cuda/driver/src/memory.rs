@@ -809,18 +809,29 @@ fn access<'a>(
     Ok(SyncOnDrop::new(access, owner, stream, kind))
 }
 
-/// Keeps the device memory traits implemented only here: copies trust their lengths and access
-/// tracking for memory safety.
+/// Seals the device memory traits so copies can trust their lengths and access tracking.
 mod sealed {
-    pub trait Sealed {}
+    // Bind the seal to the allocation's element type while keeping the supertrait non-generic
+    // for downstream coherence. See https://github.com/rust-lang/rust/issues/165474.
+    pub trait Sealed {
+        type DeviceSliceElement;
+    }
 }
 
-impl<T> sealed::Sealed for CudaSlice<T> {}
-impl<T> sealed::Sealed for CudaView<'_, T> {}
-impl<T> sealed::Sealed for CudaViewMut<'_, T> {}
+impl<T> sealed::Sealed for CudaSlice<T> {
+    type DeviceSliceElement = T;
+}
+
+impl<T> sealed::Sealed for CudaView<'_, T> {
+    type DeviceSliceElement = T;
+}
+
+impl<T> sealed::Sealed for CudaViewMut<'_, T> {
+    type DeviceSliceElement = T;
+}
 
 /// Device memory with a length and an allocation stream.
-pub trait DeviceSlice<T>: sealed::Sealed {
+pub trait DeviceSlice<T>: sealed::Sealed<DeviceSliceElement = T> {
     /// The number of elements.
     fn len(&self) -> usize;
 
@@ -1001,7 +1012,13 @@ impl<'a, T> CudaViewMut<'a, T> {
 }
 
 /// Host memory that copies can read from or write into.
-pub trait HostSlice<T> {
+///
+/// # Safety
+///
+/// For each returned slice, the guard must ensure that copies enqueued on `stream` before the
+/// guard finishes or drops can no longer access the slice once the guard releases the borrow.
+/// For example, the guard must wait for copies of page-locked memory to complete.
+pub unsafe trait HostSlice<T> {
     /// The number of elements.
     fn len(&self) -> usize;
 
@@ -1066,7 +1083,9 @@ fn borrowed<'a, T>(slice: &[T], stream: &'a CudaStream) -> Result<SyncOnDrop<'a>
     })
 }
 
-impl<T> HostSlice<T> for [T] {
+// SAFETY: `borrowed` waits for copies of page-locked memory. CUDA stages pageable copies
+// without retaining the slice.
+unsafe impl<T> HostSlice<T> for [T] {
     fn len(&self) -> usize {
         <[T]>::len(self)
     }
@@ -1087,7 +1106,8 @@ impl<T> HostSlice<T> for [T] {
     }
 }
 
-impl<T, const N: usize> HostSlice<T> for [T; N] {
+// SAFETY: `borrowed` protects the slice for the duration of the copy.
+unsafe impl<T, const N: usize> HostSlice<T> for [T; N] {
     fn len(&self) -> usize {
         N
     }
@@ -1108,7 +1128,8 @@ impl<T, const N: usize> HostSlice<T> for [T; N] {
     }
 }
 
-impl<T> HostSlice<T> for Vec<T> {
+// SAFETY: `borrowed` protects the slice for the duration of the copy.
+unsafe impl<T> HostSlice<T> for Vec<T> {
     fn len(&self) -> usize {
         Vec::len(self)
     }
@@ -1180,9 +1201,13 @@ impl CudaStream {
         self: &Arc<Self>,
         source: &Source,
     ) -> Result<CudaSlice<T>, DriverError> {
+        // SAFETY: The slice is used only by the copy below, enqueued on this stream.
+        let (source, record_source) = unsafe { source.stream_synced_slice(self) }?;
         // SAFETY: Fully written by the copy below.
         let mut target = unsafe { self.alloc(source.len()) }?;
-        self.memcpy_htod(source, &mut target)?;
+        // SAFETY: The guard keeps the source borrowed until the copy no longer reads it.
+        let result = unsafe { self.memcpy_htod_async(source, &mut target) };
+        Self::finish_host_upload(result, record_source)?;
         Ok(target)
     }
 
@@ -1204,6 +1229,14 @@ impl CudaStream {
         let (source, record_source) = unsafe { source.stream_synced_slice(self) }?;
         // SAFETY: The guard keeps the source borrowed until the copy no longer reads it.
         let result = unsafe { self.memcpy_htod_async(source, target) };
+        Self::finish_host_upload(result, record_source)
+    }
+
+    /// Finishes the host guard and preserves the copy error if both operations fail.
+    fn finish_host_upload(
+        result: Result<(), DriverError>,
+        record_source: SyncOnDrop<'_>,
+    ) -> Result<(), DriverError> {
         let finished = record_source.finish();
         result.inspect_err(|_| {
             if let Err(error) = finished {

@@ -180,7 +180,8 @@ fn events_are_pooled() -> Result<(), DriverError> {
 /// A host slice whose acquisition fails before a copy can be enqueued.
 struct FailedHostSlice(DriverError);
 
-impl HostSlice<u32> for FailedHostSlice {
+// SAFETY: Neither method returns a slice that could be copied.
+unsafe impl HostSlice<u32> for FailedHostSlice {
     fn len(&self) -> usize {
         4
     }
@@ -231,26 +232,32 @@ fn rejects_access_from_another_context() -> Result<(), DriverError> {
     Ok(())
 }
 
-/// Reports fewer elements than the slice it copies.
-struct ShortHostSlice([u32; 4]);
+/// Reports a length independent of the slice it copies.
+struct MismatchedHostSlice {
+    elements: [u32; 4],
+    reported_len: usize,
+}
 
-impl HostSlice<u32> for ShortHostSlice {
+// SAFETY: Both methods return the array implementation's slice and its corresponding guard.
+unsafe impl HostSlice<u32> for MismatchedHostSlice {
     fn len(&self) -> usize {
-        1
+        self.reported_len
     }
 
     unsafe fn stream_synced_slice<'a>(
         &'a self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> Result<(&'a [u32], SyncOnDrop<'a>), DriverError> {
-        Ok((&self.0, SyncOnDrop::none()))
+        // SAFETY: The caller must use the slice only for work enqueued before the guard drops.
+        unsafe { self.elements.stream_synced_slice(stream) }
     }
 
     unsafe fn stream_synced_mut_slice<'a>(
         &'a mut self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> Result<(&'a mut [u32], SyncOnDrop<'a>), DriverError> {
-        Ok((&mut self.0, SyncOnDrop::none()))
+        // SAFETY: The caller must use the slice only for work enqueued before the guard drops.
+        unsafe { self.elements.stream_synced_mut_slice(stream) }
     }
 }
 
@@ -260,13 +267,31 @@ fn host_copies_check_copied_slices() -> Result<(), DriverError> {
     let Some((_context, stream, _)) = streams() else {
         return Ok(());
     };
-    let mut host = ShortHostSlice([7; 4]);
+    let mut host = MismatchedHostSlice {
+        elements: [7; 4],
+        reported_len: 1,
+    };
     let mut device = stream.alloc_zeros::<u32>(1)?;
     let upload =
         std::panic::catch_unwind(AssertUnwindSafe(|| stream.memcpy_htod(&host, &mut device)));
     assert!(upload.is_err());
     stream.memcpy_dtoh(&device, &mut host)?;
-    assert_eq!(host.0, [0, 7, 7, 7]);
+    assert_eq!(host.elements, [0, 7, 7, 7]);
+    Ok(())
+}
+
+#[test]
+fn clone_htod_allocates_the_copied_slice_length() -> Result<(), DriverError> {
+    let Some((_context, stream, _)) = streams() else {
+        return Ok(());
+    };
+    let host = MismatchedHostSlice {
+        elements: [7; 4],
+        reported_len: 8,
+    };
+    let device = stream.clone_htod(&host)?;
+    assert_eq!(device.len(), host.elements.len());
+    assert_eq!(stream.clone_dtoh(&device)?, host.elements);
     Ok(())
 }
 
