@@ -116,11 +116,6 @@ pub(crate) async fn load_device_patches(
         (co_canonical.buffer_handle().clone(), ptype, len)
     };
 
-    let indices_base = read_first_chunk_offset(&chunk_offsets, chunk_offset_ptype, n_chunks)
-        .await?
-        .checked_add(offset_within_chunk)
-        .ok_or_else(|| vortex_err!("patch indices_base overflow"))?;
-
     // Load indices - must be converted to u32 for GPU use
     let indices = patches
         .indices()
@@ -171,7 +166,7 @@ pub(crate) async fn load_device_patches(
         offset_within_chunk,
         num_patches,
         n_chunks,
-        indices_base: Some(indices_base),
+        indices_base: None,
     })
 }
 
@@ -231,7 +226,7 @@ pub(crate) async fn load_patches_to_gpu(
     let mut device_patches = load_device_patches(patches, ctx).await?;
 
     if let Some(patch_range) = patch_range {
-        slice_device_patches(patch_range, &mut device_patches);
+        slice_device_patches(patch_range, &mut device_patches).await?;
     }
 
     let (gpu_buf, ptr) = build_gpu_patches(&device_patches, ctx)?;
@@ -244,7 +239,10 @@ pub(crate) async fn load_patches_to_gpu(
     Ok((ptr, vec![chunk_offsets, indices, values, gpu_buf]))
 }
 
-pub(crate) fn slice_device_patches(patch_range: Range<usize>, device_patches: &mut DevicePatches) {
+pub(crate) async fn slice_device_patches(
+    patch_range: Range<usize>,
+    device_patches: &mut DevicePatches,
+) -> VortexResult<()> {
     let base_offset = device_patches.offset;
     let offset = base_offset.saturating_add(patch_range.start);
 
@@ -254,7 +252,8 @@ pub(crate) fn slice_device_patches(patch_range: Range<usize>, device_patches: &m
         device_patches.num_patches = 0;
         device_patches.offset = offset;
         device_patches.offset_within_chunk = 0;
-        return;
+        device_patches.indices_base = Some(0);
+        return Ok(());
     }
 
     let chunk_relative_offset = base_offset % PATCH_CHUNK_SIZE;
@@ -264,6 +263,19 @@ pub(crate) fn slice_device_patches(patch_range: Range<usize>, device_patches: &m
         .div_ceil(PATCH_CHUNK_SIZE);
     let end = chunk_end.saturating_add(1).min(device_patches.n_chunks);
     if start < end {
+        if device_patches.indices_base.is_none() {
+            let first_chunk_offset = read_first_chunk_offset(
+                &device_patches.chunk_offsets,
+                device_patches.chunk_offset_ptype,
+                device_patches.n_chunks,
+            )
+            .await?;
+            let indices_base = first_chunk_offset
+                .checked_add(device_patches.offset_within_chunk)
+                .ok_or_else(|| vortex_err!("patch indices_base overflow"))?;
+            device_patches.indices_base = Some(indices_base);
+        }
+
         let width = device_patches.chunk_offset_ptype.byte_width();
         device_patches.chunk_offsets = device_patches
             .chunk_offsets
@@ -273,14 +285,16 @@ pub(crate) fn slice_device_patches(patch_range: Range<usize>, device_patches: &m
         device_patches.chunk_offsets = device_patches.chunk_offsets.slice(0..0);
         device_patches.n_chunks = 0;
         device_patches.num_patches = 0;
+        device_patches.indices_base = Some(0);
     }
 
-    // Keep indices/values unsliced and preserve `indices_base` captured at load time.
-    // This is a conservative chunk-aligned patch view for lookup-style consumers:
-    // patches outside `patch_range` may be scanned, but their indices cannot match
+    // Keep indices/values unsliced and preserve `indices_base` derived from the pre-slice
+    // first chunk offset. This is a conservative chunk-aligned patch view for lookup-style
+    // consumers: patches outside `patch_range` may be scanned, but their indices cannot match
     // positions inside the range.
     device_patches.offset = offset;
     device_patches.offset_within_chunk = 0;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -387,7 +401,7 @@ mod tests {
     #[case::same_chunk_1_nonzero_base_and_within(1200..4500, 400..1500, false, 1600, 4, vec![3, 6, 8])]
     #[case::cross_chunk_host(1200..4500, 1000..2200, false, 2200, 4, vec![6, 8, 9])]
     #[case::cross_chunk_device_chunk_offsets(1200..4500, 1000..2200, true, 2200, 4, vec![6, 8, 9])]
-    #[case::empty_slice(1200..4500, 400..400, false, 1600, 4, vec![])]
+    #[case::empty_slice(1200..4500, 400..400, false, 1600, 0, vec![])]
     #[crate::test]
     async fn test_slice_device_patches_cpu_sliced(
         #[case] range1: Range<usize>,
@@ -433,7 +447,7 @@ mod tests {
         };
 
         let mut device_patches = load_device_patches(&patches_to_load, &mut cuda_ctx).await?;
-        slice_device_patches(range2.clone(), &mut device_patches);
+        slice_device_patches(range2.clone(), &mut device_patches).await?;
 
         let chunk_offsets =
             Buffer::<u32>::from_byte_buffer(device_patches.chunk_offsets.to_host().await);
@@ -470,9 +484,9 @@ mod tests {
             unsafe { Patches::new_unchecked(2900, 100, indices, values, Some(device_co), Some(1)) };
 
         let mut device_patches = load_device_patches(&patches, &mut cuda_ctx).await?;
-        assert_eq!(device_patches.indices_base, Some(6));
+        assert_eq!(device_patches.indices_base, None);
 
-        slice_device_patches(1000..2000, &mut device_patches);
+        slice_device_patches(1000..2000, &mut device_patches).await?;
         let chunk_offsets =
             Buffer::<u32>::from_byte_buffer(device_patches.chunk_offsets.to_host().await);
         assert_eq!(chunk_offsets.as_slice(), &[8u32, 11]);
@@ -512,7 +526,7 @@ mod tests {
         )?;
 
         let mut device_patches = load_device_patches(&patches, &mut cuda_ctx).await?;
-        slice_device_patches(range, &mut device_patches);
+        slice_device_patches(range, &mut device_patches).await?;
 
         let chunk_offsets =
             Buffer::<u32>::from_byte_buffer(device_patches.chunk_offsets.to_host().await);
@@ -557,7 +571,7 @@ mod tests {
         )?;
 
         let mut device_patches = load_device_patches(&patches, &mut cuda_ctx).await?;
-        slice_device_patches(1024..3000, &mut device_patches);
+        slice_device_patches(1024..3000, &mut device_patches).await?;
 
         let actual = PrimitiveArray::from_buffer_handle(
             BufferHandle::new_host(device_patches.chunk_offsets.to_host().await),
