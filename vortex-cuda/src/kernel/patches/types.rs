@@ -463,11 +463,11 @@ mod tests {
         .into_array();
 
         // Device-resident chunk_offsets with offset < PATCH_CHUNK_SIZE and nonzero base.
-        // SAFETY: `indices` is strictly sorted within `[offset, offset + array_len)` and matches
-        // `values` in length; `device_co` is a non-nullable monotonic u32 chunk_offsets array
-        // spanning the 3 chunks of `[100, 3100)` with `offset_within_chunk = 1`.
+        // SAFETY: `indices` is strictly sorted within `[100, 3000)` and matches `values` in
+        // length; `device_co` is a non-nullable monotonic u32 chunk_offsets array spanning the 3
+        // chunks of `[100, 3000)` with `offset_within_chunk = 1`.
         let patches =
-            unsafe { Patches::new_unchecked(3000, 100, indices, values, Some(device_co), Some(1)) };
+            unsafe { Patches::new_unchecked(2900, 100, indices, values, Some(device_co), Some(1)) };
 
         let mut device_patches = load_device_patches(&patches, &mut cuda_ctx).await?;
         assert_eq!(device_patches.indices_base, Some(6));
