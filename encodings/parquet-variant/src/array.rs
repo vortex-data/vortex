@@ -20,14 +20,17 @@ use vortex_array::arrays::List;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
+#[cfg(test)]
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
+#[cfg(test)]
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::list_from_list_view;
 use vortex_array::arrays::struct_::StructArrayExt;
+#[cfg(test)]
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
@@ -52,6 +55,7 @@ use vortex_error::vortex_err;
 
 use crate::ParquetVariant;
 use crate::ParquetVariantArray;
+#[cfg(test)]
 use crate::arrow::prepare_variant_for_export;
 
 #[array_slots(ParquetVariant)]
@@ -383,6 +387,7 @@ fn inferred_shredded_field_validity(
 /// `forward` then `inverse` is structure-preserving for the shapes canonicalization produces.
 /// A Parquet wrapper shell with only a `value` column becomes a nested unshredded Variant in the
 /// forward transform, and this changes it back to a `value`-only shell.
+#[cfg(test)]
 pub(crate) fn parquet_typed_value_from_logical_shredded(
     shredded: ArrayRef,
     ctx: &mut ExecutionCtx,
@@ -433,6 +438,7 @@ pub(crate) fn parquet_typed_value_from_logical_shredded(
 /// representation, the inverse of [`logical_shredded_from_parquet_field`].
 ///
 /// A nested Variant with no shredded tree gives a shell with only a `value` column.
+#[cfg(test)]
 fn parquet_shredded_field_from_logical(
     logical_field: ArrayRef,
     ctx: &mut ExecutionCtx,

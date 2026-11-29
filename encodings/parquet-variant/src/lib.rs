@@ -35,6 +35,7 @@ mod extract;
 mod json_to_variant_tests;
 mod kernel;
 mod operations;
+mod prepare;
 mod validity;
 mod vtable;
 
@@ -44,6 +45,7 @@ pub use array::ParquetVariantArrayExt;
 pub use array::ParquetVariantArraySlotsExt;
 pub use array::ParquetVariantSlots;
 pub use array::ParquetVariantSlotsView;
+pub use prepare::prepare_variant_for_arrow;
 use vortex_array::session::ArraySessionExt;
 use vortex_arrow::ArrowSessionExt;
 pub use vortex_json::JsonToVariant;

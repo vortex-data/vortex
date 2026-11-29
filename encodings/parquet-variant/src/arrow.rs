@@ -22,23 +22,16 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::Chunked;
-use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::List;
-use vortex_array::arrays::Masked;
 use vortex_array::arrays::Struct;
-use vortex_array::arrays::Variant;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
-use vortex_array::arrays::masked::MaskedArrayExt;
-use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
-use vortex_array::matcher::Matcher;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_arrow::ArrowExport;
@@ -60,8 +53,6 @@ use vortex_session::registry::Id;
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
 use crate::ParquetVariantArraySlotsExt;
-use crate::array::parquet_typed_value_from_logical_shredded;
-use crate::builder::StorageBuilder;
 
 /// Arrow canonical extension name for Parquet Variant storage.
 const PARQUET_VARIANT_ARROW_EXTENSION_NAME: &str = "arrow.parquet.variant";
@@ -139,25 +130,8 @@ pub(crate) fn export_unshredded_storage_to_target<T: ParquetVariantArrayExt>(
     export_storage_to_target(&unshredded_parquet, target_fields, options, ctx)
 }
 
-/// Stop before canonicalization hides constant, masked, and chunked storage behind a Variant
-/// wrapper.
-struct ParquetVariantExportable;
-
-impl Matcher for ParquetVariantExportable {
-    type Match<'a> = &'a ArrayRef;
-
-    fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
-        (array.is_empty()
-            || array.is::<ParquetVariant>()
-            || array.is::<Constant>()
-            || array.is::<Masked>()
-            || is_non_empty_chunked(array))
-        .then_some(array)
-    }
-}
-
 /// An empty `ChunkedArray` has no chunk storage to export, so it is left to canonicalize.
-fn is_non_empty_chunked(array: &ArrayRef) -> bool {
+pub(crate) fn is_non_empty_chunked(array: &ArrayRef) -> bool {
     array
         .as_opt::<Chunked>()
         .is_some_and(|chunked| chunked.nchunks() > 0)
@@ -170,95 +144,13 @@ pub(crate) fn prepare_variant_for_export(
     typed_value: Option<ArrayRef>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let array = array.execute_until::<ParquetVariantExportable>(ctx)?;
-
-    if let Some(variant) = array.as_opt::<Variant>() {
-        let typed_value = match variant.shredded() {
-            Some(shredded) => {
-                vortex_ensure!(
-                    typed_value.is_none(),
-                    "multiple levels of Variant shredding are unsupported during Arrow export"
-                );
-                Some(parquet_typed_value_from_logical_shredded(
-                    shredded.clone(),
-                    ctx,
-                )?)
-            }
-            None => typed_value,
-        };
-
-        return prepare_variant_for_export(variant.core_storage().clone(), typed_value, ctx);
-    }
-
-    if array.is::<ParquetVariant>() {
-        return attach_typed_value(array, typed_value);
-    }
-
-    // Empty storage, such as the empty chunked storage of an empty canonical Variant, has no
-    // chunk to take Parquet Variant children from.
-    if array.is_empty() {
-        return empty_variant_storage(array.dtype(), typed_value);
-    }
-
-    if is_non_empty_chunked(&array) {
-        return prepare_chunked_variant_for_export(&array, typed_value, ctx);
-    }
-
-    // `MaskedArray` children have no nulls, so the mask alone is the validity of the result.
-    if let Some(masked) = array.as_opt::<Masked>() {
-        let child = prepare_variant_for_export(masked.child().clone(), typed_value, ctx)?;
-        let storage = child.as_::<ParquetVariant>();
-
-        return ParquetVariant::try_new(
-            masked.masked_validity(),
-            storage.metadata().clone(),
-            storage.value().cloned(),
-            storage.typed_value().cloned(),
-        )
-        .map(IntoArray::into_array);
-    }
-
-    if let Some(constant) = array.as_opt::<Constant>() {
-        let scalar = constant.scalar();
-        if scalar.is_null() || scalar.as_variant().is_variant_null() == Some(true) {
-            return constant_null_variant_storage(scalar, array.len(), typed_value);
-        }
-
-        vortex_bail!("cannot export non-null constant Variant to Arrow");
-    }
-
-    vortex_bail!("cannot export Variant without ParquetVariant core storage")
+    crate::prepare::with_typed_value(array, typed_value)?.execute_until::<ParquetVariant>(ctx)
 }
 
-/// Prepares every chunk of the `ChunkedArray` `array`, then concatenates their storage into one
-/// Parquet Variant array.
-///
-/// A chunked Variant whose chunks are not all plain Parquet Variant storage, such as a constant
-/// run beside stored values, canonicalizes to a Variant over chunked storage again, so executing
-/// it never reaches Parquet Variant storage.
-fn prepare_chunked_variant_for_export(
-    array: &ArrayRef,
+pub(crate) fn attach_typed_value(
+    storage: ArrayRef,
     typed_value: Option<ArrayRef>,
-    ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let chunked = array.as_::<Chunked>();
-
-    let mut offset = 0;
-    let mut storage = StorageBuilder::new(array.dtype());
-    for chunk in chunked.iter_chunks() {
-        let end = offset + chunk.len();
-        let typed_value = typed_value
-            .as_ref()
-            .map(|typed_value| typed_value.slice(offset..end))
-            .transpose()?;
-        let chunk = prepare_variant_for_export(chunk.clone(), typed_value, ctx)?;
-        storage.append(chunk.as_::<ParquetVariant>())?;
-        offset = end;
-    }
-    storage.finish_storage()
-}
-
-fn attach_typed_value(storage: ArrayRef, typed_value: Option<ArrayRef>) -> VortexResult<ArrayRef> {
     let Some(typed_value) = typed_value else {
         return Ok(storage);
     };
@@ -278,7 +170,10 @@ fn attach_typed_value(storage: ArrayRef, typed_value: Option<ArrayRef>) -> Vorte
     .map(IntoArray::into_array)
 }
 
-fn empty_variant_storage(dtype: &DType, typed_value: Option<ArrayRef>) -> VortexResult<ArrayRef> {
+pub(crate) fn empty_variant_storage(
+    dtype: &DType,
+    typed_value: Option<ArrayRef>,
+) -> VortexResult<ArrayRef> {
     let empty_binary = || Canonical::empty(&DType::Binary(Nullability::NonNullable)).into_array();
     ParquetVariant::try_new(
         Validity::from(dtype.nullability()),
@@ -289,7 +184,7 @@ fn empty_variant_storage(dtype: &DType, typed_value: Option<ArrayRef>) -> Vortex
     .map(IntoArray::into_array)
 }
 
-fn constant_null_variant_storage(
+pub(crate) fn constant_null_variant_storage(
     scalar: &Scalar,
     len: usize,
     typed_value: Option<ArrayRef>,
@@ -332,8 +227,8 @@ fn constant_null_variant_storage(
     .map(IntoArray::into_array)
 }
 
-// Walk the encodings, not the dtype: `parquet_typed_value_from_logical_shredded` adds field
-// wrappers only under `List` and `Struct` encodings, and passes other encodings through as
+// Walk physical encodings: storage preparation adds field wrappers only under `List` and
+// `Struct` encodings, and passes other encodings through as
 // leaves. Only object names belong in metadata; residual field bytes require their original
 // metadata dictionary.
 fn collect_shredded_field_names(
@@ -1200,5 +1095,114 @@ mod tests {
         let actual = session.arrow().from_arrow_array(exported, &field)?;
 
         assert_variant_scalars_eq(&actual, &expected, &session)
+    }
+    #[rstest]
+    fn lazy_shredded_object_has_observable_work_inside_terminal_export(
+        session: VortexSession,
+    ) -> VortexResult<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vortex_array::arrays::variant::VariantArraySlotsExt;
+        use vortex_array::arrays::{ScalarFnArray, Struct, Variant};
+        use vortex_array::dtype::PType;
+        use vortex_array::matcher::Matcher;
+        use vortex_array::scalar_fn::{
+            Arity, ChildName, ExecutionArgs, ScalarFnExecutionResult, ScalarFnId, ScalarFnVTable,
+            ScalarFnVTableExt,
+        };
+        use vortex_array::{Canonical, ExecutionCtx};
+        use vortex_functions::variant_get::VariantPath;
+        static STEPS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone)]
+        struct ObservedObject;
+        impl ScalarFnVTable for ObservedObject {
+            type Options = usize;
+            fn id(&self) -> ScalarFnId {
+                {
+                    static ID: vortex_session::registry::CachedId = vortex_session::registry::CachedId::new("vortex.test_observed_variant_export_object");
+                    *ID
+                }
+            }
+            fn arity(&self, _: &usize) -> Arity {
+                Arity::Exact(1)
+            }
+            fn child_name(&self, _: &usize, _: usize) -> ChildName {
+                "object".into()
+            }
+            fn return_dtype(&self, _: &usize, inputs: &[DType]) -> VortexResult<DType> {
+                Ok(inputs[0].clone())
+            }
+            fn execute(
+                &self,
+                _: &usize,
+                _: &dyn ExecutionArgs,
+                _: &mut ExecutionCtx,
+            ) -> VortexResult<ArrayRef> {
+                panic!("test operation uses scheduler steps")
+            }
+            fn execute_step(
+                &self,
+                _: &usize,
+                args: &dyn ExecutionArgs,
+                _: &mut ExecutionCtx,
+            ) -> VortexResult<ScalarFnExecutionResult> {
+                if !args.input_matches(0, Struct::matches)? {
+                    return Ok(ScalarFnExecutionResult::execute_input::<Struct>(0));
+                }
+                STEPS.fetch_add(1, Ordering::Relaxed);
+                Ok(ScalarFnExecutionResult::done(args.get(0)?))
+            }
+        }
+        let json_field = Field::new("json", DataType::Utf8, false)
+            .with_metadata([("ARROW:extension:name".to_string(), "arrow.json".to_string())]);
+        let json = session.arrow().from_arrow_array(
+            Arc::new(arrow_array::StringArray::from(vec![
+                "{\"a\":1}",
+                "{\"a\":2}",
+            ])),
+            &json_field,
+        )?;
+        let spec = crate::ShreddingSpec::try_new([(
+            VariantPath::field("a"),
+            DType::Primitive(PType::I64, Nullability::Nullable),
+        )])?;
+        let mut ctx = session.create_execution_ctx();
+        let parsed = ScalarFnArray::try_new(
+            crate::JsonToVariant.bind(crate::JsonToVariantOptions::new(spec)),
+            vec![json],
+        )?
+        .into_array()
+        .execute::<Canonical>(&mut ctx)?
+        .into_array();
+        let expected = export_variant(&session, parsed.clone())?;
+        let parsed = parsed.as_::<Variant>();
+        let observed = ScalarFnArray::try_new(
+            ObservedObject.bind(0),
+            vec![parsed.shredded().unwrap().clone()],
+        )?
+        .into_array();
+        let input =
+            VariantArray::try_new(parsed.core_storage().clone(), Some(observed))?.into_array();
+        STEPS.store(0, Ordering::Relaxed);
+        // The source is already canonical Variant; no external preparation has executed its
+        // opaque shredded-object child. The plugin privately requests Struct during export.
+        assert!(input.is::<Variant>());
+        assert_eq!(STEPS.load(Ordering::Relaxed), 0);
+        let actual = export_variant(&session, input.clone())?;
+        assert!(STEPS.load(Ordering::Relaxed) > 0);
+        assert_eq!(actual.inner().to_data(), expected.inner().to_data());
+        STEPS.store(0, Ordering::Relaxed);
+        let mut prepare_ctx = session.create_execution_ctx();
+        let prepared = crate::prepare_variant_for_arrow(input)?
+            .execute_until::<ParquetVariant>(&mut prepare_ctx)?;
+        let preparation_steps = STEPS.load(Ordering::Relaxed);
+        assert!(preparation_steps > 0);
+        let actual = export_variant(&session, prepared.into_array())?;
+        assert_eq!(
+            STEPS.load(Ordering::Relaxed),
+            preparation_steps,
+            "terminal export must not execute the original opaque shredded object"
+        );
+        assert_eq!(actual.inner().to_data(), expected.inner().to_data());
+        Ok(())
     }
 }
