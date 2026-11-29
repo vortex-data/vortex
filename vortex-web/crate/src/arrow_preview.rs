@@ -96,11 +96,18 @@ pub(crate) fn array_to_record_batch(
     dtype: &DType,
     schema: &Arc<Schema>,
 ) -> VortexResult<RecordBatch> {
-    let data_type = match dtype {
-        DType::Struct(..) => DataType::Struct(schema.fields().clone()),
-        _ => schema.field(0).data_type().clone(),
+    let target = match dtype {
+        DType::Struct(..) => Field::new(
+            "",
+            DataType::Struct(schema.fields().clone()),
+            array.dtype().is_nullable(),
+        ),
+        _ => schema
+            .field(0)
+            .as_ref()
+            .clone()
+            .with_nullable(array.dtype().is_nullable()),
     };
-    let target = Field::new("", data_type, array.dtype().is_nullable());
     let mut ctx = session.create_execution_ctx();
     let arrow = array.execute_arrow(Some(&target), &mut ctx)?;
     if matches!(dtype, DType::Struct(..)) {
@@ -111,13 +118,18 @@ pub(crate) fn array_to_record_batch(
                 .into_iter()
                 .map(|col| {
                     if matches!(col.data_type(), DataType::Null) {
-                        return Ok(col);
+                        return col;
                     }
                     let merged = NullBuffer::union(Some(&struct_nulls), col.nulls());
-                    let data = col.to_data().into_builder().nulls(merged).build()?;
-                    Ok(make_array(data))
+                    // SAFETY: `col` is already a valid Arrow array from `execute_arrow` with the
+                    // same length as `struct_nulls`, and `merged` only restricts validity without
+                    // unmasking any previously null slot. Skipping re-validation also preserves
+                    // Vortex `VarBinArray` exports that may hold non-UTF-8 bytes in null slots.
+                    let data =
+                        unsafe { col.to_data().into_builder().nulls(merged).build_unchecked() };
+                    make_array(data)
                 })
-                .collect::<VortexResult<Vec<_>>>()?,
+                .collect(),
             None => columns,
         };
         let options = RecordBatchOptions::default().with_row_count(Some(row_count));
@@ -143,14 +155,21 @@ mod tests {
     use arrow_schema::Fields;
     use vortex::VortexSessionDefault;
     use vortex::array::IntoArray;
+    use vortex::array::arrays::ExtensionArray;
     use vortex::array::arrays::FixedSizeListArray;
     use vortex::array::arrays::ListViewArray;
     use vortex::array::arrays::NullArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
+    use vortex::array::arrays::VarBinArray;
     use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::dtype::Nullability;
+    use vortex::array::dtype::extension::ExtDType;
     use vortex::array::validity::Validity;
+    use vortex::buffer::ByteBuffer;
     use vortex::buffer::buffer;
+    use vortex::encodings::uuid::Uuid;
+    use vortex::encodings::uuid::UuidMetadata;
     use vortex::error::VortexResult;
     use vortex::session::VortexSession;
 
@@ -335,6 +354,72 @@ mod tests {
         let batch = array_to_record_batch(&session, root, &dtype, &schema)?;
         assert_eq!(batch.num_rows(), 2);
         assert_eq!(batch.num_columns(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_to_record_batch_handles_varbin_invalid_utf8_in_null_slot() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let offsets = PrimitiveArray::from_iter([0u32, 1, 2, 3]).into_array();
+        let bytes = ByteBuffer::from(vec![b'a', 0xff, b'b']);
+        let mut ctx = session.create_execution_ctx();
+        let strings = VarBinArray::try_new(
+            offsets,
+            bytes,
+            DType::Utf8(Nullability::Nullable),
+            Validity::from_iter([true, false, true]),
+            &mut ctx,
+        )?
+        .into_array();
+        let struct_array = StructArray::try_new(
+            ["s"].into(),
+            vec![strings],
+            3,
+            Validity::from_iter([true, true, false]),
+        )?
+        .into_array();
+        let dtype = struct_array.dtype().clone();
+
+        let schema = Arc::new(dtype_to_schema(&session, &dtype, "value")?);
+        let batch = array_to_record_batch(&session, struct_array, &dtype, &schema)?;
+        let col = batch.column(0).as_string::<i64>();
+        assert_eq!(col.len(), 3);
+        assert!(col.is_valid(0));
+        assert_eq!(col.value(0), "a");
+        assert!(col.is_null(1));
+        assert!(col.is_null(2));
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_to_record_batch_preserves_direct_extension_metadata() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let uuid_dtype =
+            ExtDType::<Uuid>::try_new(UuidMetadata::default(), Nullability::NonNullable)?.erased();
+        let storage = FixedSizeListArray::try_new(
+            PrimitiveArray::from_iter([0u8; 16]).into_array(),
+            16,
+            Validity::NonNullable,
+            1,
+        )?
+        .into_array();
+        let array = ExtensionArray::try_new(uuid_dtype, storage)?.into_array();
+        let dtype = array.dtype().clone();
+
+        let schema = Arc::new(dtype_to_schema(&session, &dtype, "value")?);
+        assert_eq!(
+            schema
+                .field(0)
+                .metadata()
+                .get("ARROW:extension:name")
+                .map(String::as_str),
+            Some("arrow.uuid")
+        );
+
+        let batch = array_to_record_batch(&session, array, &dtype, &schema)?;
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(batch.num_columns(), 1);
+        assert_eq!(batch.column(0).data_type(), &DataType::FixedSizeBinary(16));
         Ok(())
     }
 }
