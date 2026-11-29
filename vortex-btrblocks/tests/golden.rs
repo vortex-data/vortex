@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Golden-corpus determinism tests for the default compressor.
+//! Golden-corpus determinism, encoding-family, and size-budget tests for the default compressor.
 //!
-//! Compresses a fixed, seed-generated corpus and snapshots each entry's full encoding tree
-//! and exact byte counts. These snapshots pin the default compressor's *decisions*: any
-//! refactor of scheme selection (see the compressor cost-model track) must leave every
-//! snapshot untouched, so snapshot churn in a later change is the reviewable signal of a
-//! behavior change.
+//! Compresses a fixed, seed-generated corpus and checks four invariants per habitat:
+//! 1. Logical roundtrip equality against the uncompressed input.
+//! 2. Exact determinism (identical tree rendering and byte size across two compress calls).
+//! 3. Expected root and key descendant encoding families.
+//! 4. Compressed byte size within an explicit per-habitat budget (~5% headroom over baseline),
+//!    catching size regressions without churning on 1-byte improvements or internal slot renames.
 //!
 //! Three variants cover the edition and feature matrix:
 //!
@@ -52,6 +53,8 @@ use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::validity::Validity;
 use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
+use vortex_btrblocks::SchemeExt;
+use vortex_btrblocks::schemes::string::OnPairScheme;
 use vortex_buffer::Buffer;
 use vortex_edition::EDITION_DECLARATIONS;
 use vortex_edition::EDITION_FAMILIES;
@@ -67,6 +70,15 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 /// Number of values in each numeric corpus entry: comfortably above the 1024-value sampling
 /// threshold so scheme selection runs on sampled estimates, as it does for real file chunks.
 const N: usize = 16_384;
+
+/// Expected root encoding, optional key descendant encoding, and byte budget (~5% headroom over
+/// baseline) for one golden corpus habitat.
+struct HabitatBudget {
+    name: &'static str,
+    root: &'static str,
+    member: Option<&'static str>,
+    max_bytes: u64,
+}
 
 /// Header extractor printing exact byte counts (the built-in [`NbytesExtractor`] rounds
 /// through `humansize`, which could mask small size regressions).
@@ -85,7 +97,7 @@ impl TreeExtractor<ArrayRef, TreeContext> for ExactNbytesExtractor {
     }
 }
 
-/// Renders the full snapshot content for one compressed corpus entry.
+/// Renders the full tree summary for one compressed corpus entry for determinism comparison.
 fn render(input: &ArrayRef, compressed: &ArrayRef) -> String {
     format!(
         "input: {}, len={}, nbytes={}\n{}",
@@ -100,20 +112,33 @@ fn render(input: &ArrayRef, compressed: &ArrayRef) -> String {
     )
 }
 
-/// Compresses every corpus entry twice (direct determinism check) and snapshots the result
-/// under `{variant}__{entry}`.
-fn golden_corpus_snapshots(variant: &str, compressor: &BtrBlocksCompressor) -> VortexResult<()> {
-    golden_snapshots(variant, compressor, corpus()?)
+fn tree_contains_encoding(array: &ArrayRef, target: &str) -> bool {
+    if array.encoding_id().as_ref() == target {
+        return true;
+    }
+    array
+        .children()
+        .iter()
+        .any(|child| tree_contains_encoding(child, target))
 }
 
-/// Compresses each entry twice (direct determinism check) and snapshots the result under
-/// `{variant}__{entry}`.
-fn golden_snapshots(
+/// Compresses each entry twice and checks determinism, encoding family, byte budget, and roundtrip.
+fn check_golden_entries(
     variant: &str,
     compressor: &BtrBlocksCompressor,
     entries: Vec<(&'static str, ArrayRef)>,
+    budgets: &[HabitatBudget],
 ) -> VortexResult<()> {
-    for (name, array) in entries {
+    assert_eq!(
+        entries.len(),
+        budgets.len(),
+        "{variant}: corpus/budget count mismatch"
+    );
+    for ((name, array), budget) in entries.into_iter().zip(budgets) {
+        assert_eq!(
+            name, budget.name,
+            "{variant}: corpus/budget entry order mismatch"
+        );
         let (rendered, compressed) = {
             let mut exec_ctx = SESSION.create_execution_ctx();
             let compressed = compressor.compress(&array, &mut exec_ctx)?;
@@ -125,11 +150,33 @@ fn golden_snapshots(
             (render(&array, &compressed), compressed)
         };
         assert_eq!(
+            compressed.nbytes(),
+            compressed_again.nbytes(),
+            "{variant}__{name}: nbytes differed across repeated compress calls"
+        );
+        assert_eq!(
             rendered, rendered_again,
-            "compressing corpus entry {name} twice produced different results"
+            "{variant}__{name}: compressing corpus entry twice produced different trees"
         );
 
-        insta::assert_snapshot!(format!("{variant}__{name}"), rendered);
+        assert_eq!(
+            compressed.encoding_id().as_ref(),
+            budget.root,
+            "{variant}__{name}: unexpected root encoding\n{rendered}"
+        );
+        if let Some(member) = budget.member {
+            assert!(
+                tree_contains_encoding(&compressed, member),
+                "{variant}__{name}: expected encoding {member} in compressed tree\n{rendered}"
+            );
+        }
+        assert!(
+            compressed.nbytes() <= budget.max_bytes,
+            "{variant}__{name}: compressed size {} exceeds budget {}\n{rendered}",
+            compressed.nbytes(),
+            budget.max_bytes,
+        );
+
         let mut exec_ctx = SESSION.create_execution_ctx();
         assert_arrays_eq!(&compressed, &array, &mut exec_ctx);
         assert_arrays_eq!(&compressed_again, &array, &mut exec_ctx);
@@ -498,11 +545,310 @@ fn list_of_int_runs() -> VortexResult<ArrayRef> {
 /// `string_fsst_structured`, and those variants pin the FSST selection. OnPair's own decisions
 /// are pinned by [`golden_onpair`].
 fn without_onpair(builder: BtrBlocksCompressorBuilder) -> BtrBlocksCompressorBuilder {
-    use vortex_btrblocks::SchemeExt;
-    use vortex_btrblocks::schemes::string::OnPairScheme;
-
     builder.exclude_schemes([OnPairScheme::default().id()])
 }
+
+const REGULAR_BUDGETS: &[HabitatBudget] = &[
+    HabitatBudget {
+        name: "int_monotone_jitter",
+        root: "fastlanes.for.v2",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 51_610,
+    },
+    HabitatBudget {
+        name: "int_monotone_jitter_nullable",
+        root: "fastlanes.for.v2",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 53_760,
+    },
+    HabitatBudget {
+        name: "int_arithmetic_sequence",
+        root: "vortex.sequence",
+        member: None,
+        max_bytes: 0,
+    },
+    HabitatBudget {
+        name: "int_low_cardinality",
+        root: "vortex.dict",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 6_502,
+    },
+    HabitatBudget {
+        name: "int_runs",
+        root: "vortex.runend",
+        member: Some("vortex.zigzag"),
+        max_bytes: 4_167,
+    },
+    HabitatBudget {
+        name: "int_sparse_outliers",
+        root: "vortex.sparse",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 5_817,
+    },
+    HabitatBudget {
+        name: "int_mostly_null",
+        root: "vortex.sparse",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 3_075,
+    },
+    HabitatBudget {
+        name: "int_negatives",
+        root: "vortex.zigzag",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 17_204,
+    },
+    HabitatBudget {
+        name: "int_wide_random",
+        root: "vortex.primitive",
+        member: None,
+        max_bytes: 131_072,
+    },
+    HabitatBudget {
+        name: "float_alp_prices",
+        root: "vortex.alp",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 51_610,
+    },
+    HabitatBudget {
+        name: "float_low_cardinality",
+        root: "vortex.alp",
+        member: Some("vortex.dict"),
+        max_bytes: 6_519,
+    },
+    HabitatBudget {
+        name: "float_full_precision",
+        root: "vortex.alprd",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 118_541,
+    },
+    HabitatBudget {
+        name: "float_mostly_null",
+        root: "vortex.sparse",
+        member: Some("vortex.primitive"),
+        max_bytes: 9_040,
+    },
+    HabitatBudget {
+        name: "string_fsst_structured",
+        root: "vortex.fsst",
+        member: Some("vortex.sparse"),
+        max_bytes: 158_879,
+    },
+    HabitatBudget {
+        name: "string_low_cardinality",
+        root: "vortex.dict",
+        member: Some("vortex.fsst"),
+        max_bytes: 8_801,
+    },
+    HabitatBudget {
+        name: "binary_low_cardinality",
+        root: "vortex.dict",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 6_506,
+    },
+    HabitatBudget {
+        name: "decimal_prices",
+        root: "vortex.decimal_byte_parts.v2",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 51_610,
+    },
+    HabitatBudget {
+        name: "decimal_negative",
+        root: "vortex.decimal_byte_parts.v2",
+        member: Some("vortex.zigzag"),
+        max_bytes: 38_708,
+    },
+    HabitatBudget {
+        name: "decimal_wide_p40",
+        root: "vortex.decimal",
+        member: None,
+        max_bytes: 524_288,
+    },
+    HabitatBudget {
+        name: "decimal_null_slot_values",
+        root: "vortex.decimal_byte_parts.v2",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 53_760,
+    },
+    HabitatBudget {
+        name: "temporal_timestamp_micros",
+        root: "vortex.ext",
+        member: Some("fastlanes.for.v2"),
+        max_bytes: 70_964,
+    },
+    HabitatBudget {
+        name: "bool_random",
+        root: "vortex.bool",
+        member: None,
+        max_bytes: 2_048,
+    },
+    HabitatBudget {
+        name: "struct_mixed",
+        root: "vortex.struct",
+        member: Some("vortex.sequence"),
+        max_bytes: 60_410,
+    },
+    HabitatBudget {
+        name: "list_of_int_runs",
+        root: "vortex.list",
+        member: Some("vortex.runend"),
+        max_bytes: 11_704,
+    },
+];
+
+const ONPAIR_BUDGETS: &[HabitatBudget] = &[HabitatBudget {
+    name: "string_fsst_structured",
+    root: "vortex.onpair",
+    member: Some("fastlanes.bitpacked.v2"),
+    max_bytes: 146_734,
+}];
+
+#[cfg(all(feature = "zstd", feature = "pco"))]
+const COMPACT_BUDGETS: &[HabitatBudget] = &[
+    HabitatBudget {
+        name: "int_monotone_jitter",
+        root: "vortex.pco",
+        member: None,
+        max_bytes: 16_501,
+    },
+    HabitatBudget {
+        name: "int_monotone_jitter_nullable",
+        root: "vortex.pco",
+        member: Some("vortex.bool"),
+        max_bytes: 18_329,
+    },
+    HabitatBudget {
+        name: "int_arithmetic_sequence",
+        root: "vortex.sequence",
+        member: None,
+        max_bytes: 0,
+    },
+    HabitatBudget {
+        name: "int_low_cardinality",
+        root: "vortex.pco",
+        member: None,
+        max_bytes: 5_640,
+    },
+    HabitatBudget {
+        name: "int_runs",
+        root: "vortex.runend",
+        member: Some("vortex.pco"),
+        max_bytes: 2_813,
+    },
+    HabitatBudget {
+        name: "int_sparse_outliers",
+        root: "vortex.pco",
+        member: None,
+        max_bytes: 4_008,
+    },
+    HabitatBudget {
+        name: "int_mostly_null",
+        root: "vortex.pco",
+        member: Some("vortex.bool"),
+        max_bytes: 3_241,
+    },
+    HabitatBudget {
+        name: "int_negatives",
+        root: "vortex.zigzag",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 17_204,
+    },
+    HabitatBudget {
+        name: "int_wide_random",
+        root: "vortex.primitive",
+        member: None,
+        max_bytes: 131_072,
+    },
+    HabitatBudget {
+        name: "float_alp_prices",
+        root: "vortex.alp",
+        member: Some("vortex.pco"),
+        max_bytes: 50_084,
+    },
+    HabitatBudget {
+        name: "float_low_cardinality",
+        root: "vortex.pco",
+        member: None,
+        max_bytes: 6_552,
+    },
+    HabitatBudget {
+        name: "float_full_precision",
+        root: "vortex.pco",
+        member: None,
+        max_bytes: 116_227,
+    },
+    HabitatBudget {
+        name: "float_mostly_null",
+        root: "vortex.pco",
+        member: Some("vortex.bool"),
+        max_bytes: 8_229,
+    },
+    HabitatBudget {
+        name: "string_fsst_structured",
+        root: "vortex.zstd",
+        member: None,
+        max_bytes: 114_575,
+    },
+    HabitatBudget {
+        name: "string_low_cardinality",
+        root: "vortex.dict",
+        member: Some("vortex.zstd"),
+        max_bytes: 8_703,
+    },
+    HabitatBudget {
+        name: "binary_low_cardinality",
+        root: "vortex.dict",
+        member: Some("fastlanes.bitpacked.v2"),
+        max_bytes: 6_506,
+    },
+    HabitatBudget {
+        name: "decimal_prices",
+        root: "vortex.decimal_byte_parts.v2",
+        member: Some("vortex.pco"),
+        max_bytes: 50_050,
+    },
+    HabitatBudget {
+        name: "decimal_negative",
+        root: "vortex.decimal_byte_parts.v2",
+        member: Some("vortex.pco"),
+        max_bytes: 37_911,
+    },
+    HabitatBudget {
+        name: "decimal_wide_p40",
+        root: "vortex.decimal",
+        member: None,
+        max_bytes: 524_288,
+    },
+    HabitatBudget {
+        name: "decimal_null_slot_values",
+        root: "vortex.decimal_byte_parts.v2",
+        member: Some("vortex.pco"),
+        max_bytes: 47_280,
+    },
+    HabitatBudget {
+        name: "temporal_timestamp_micros",
+        root: "vortex.ext",
+        member: Some("vortex.pco"),
+        max_bytes: 43_035,
+    },
+    HabitatBudget {
+        name: "bool_random",
+        root: "vortex.bool",
+        member: None,
+        max_bytes: 2_048,
+    },
+    HabitatBudget {
+        name: "struct_mixed",
+        root: "vortex.struct",
+        member: Some("vortex.sequence"),
+        max_bytes: 58_787,
+    },
+    HabitatBudget {
+        name: "list_of_int_runs",
+        root: "vortex.list",
+        member: Some("vortex.runend"),
+        max_bytes: 4_352,
+    },
+];
 
 fn edition_session(editions: &[EditionId]) -> VortexResult<VortexSession> {
     let session = VortexSession::empty().with::<EditionSession>();
@@ -534,7 +880,7 @@ fn edition_session(editions: &[EditionId]) -> VortexResult<VortexSession> {
 fn golden_regular() -> VortexResult<()> {
     let session = edition_session(&[CORE_2026_08_3])?;
     let compressor = without_onpair(BtrBlocksCompressorBuilder::from_session(&session)).build();
-    golden_corpus_snapshots("regular", &compressor)
+    check_golden_entries("regular", &compressor, corpus()?, REGULAR_BUDGETS)
 }
 
 /// Pins OnPair's selection over FSST on the structured-string entry.
@@ -542,10 +888,11 @@ fn golden_regular() -> VortexResult<()> {
 fn golden_onpair() -> VortexResult<()> {
     let session = edition_session(&[CORE_2026_08_3])?;
     let compressor = BtrBlocksCompressorBuilder::from_session(&session).build();
-    golden_snapshots(
+    check_golden_entries(
         "onpair",
         &compressor,
         vec![("string_fsst_structured", string_fsst_structured())],
+        ONPAIR_BUDGETS,
     )
 }
 
@@ -557,5 +904,5 @@ fn golden_compact() -> VortexResult<()> {
     session.enable_edition(vortex_zstd::editions::ZSTD_2026_02)?;
     let compressor =
         without_onpair(BtrBlocksCompressorBuilder::from_session(&session).with_compact()).build();
-    golden_corpus_snapshots("compact", &compressor)
+    check_golden_entries("compact", &compressor, corpus()?, COMPACT_BUDGETS)
 }

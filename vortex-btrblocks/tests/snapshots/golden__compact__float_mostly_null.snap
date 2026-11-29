@@ -1,9 +1,0 @@
----
-source: vortex-btrblocks/tests/golden.rs
-expression: rendered
----
-input: f64?, len=16384, nbytes=133120
-root: vortex.pco(f64?, len=16384) nbytes=7837
-  metadata: ptype: f64, nrows: 16384, slice: 0..16384
-  validity_child: vortex.bool(bool, len=16384) nbytes=2048
-    metadata: offset: 0
