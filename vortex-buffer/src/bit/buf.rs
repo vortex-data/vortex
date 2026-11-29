@@ -982,9 +982,9 @@ mod tests {
         #[case] expected: Option<usize>,
     ) {
         let backing = BitBuffer::from_iter(
-            std::iter::repeat_n(true, offset)
+            repeat_n(true, offset)
                 .chain((0..len).map(|index| Some(index) == expected))
-                .chain(std::iter::repeat_n(true, 7)),
+                .chain(repeat_n(true, 7)),
         );
         let buffer = BitBuffer::new_with_offset(backing.inner().clone(), len, offset);
 
@@ -1325,14 +1325,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "unequal bit lengths")]
     fn owned_and_rejects_unequal_lengths() {
-        let _ = BitBuffer::new_set(7) & BitBuffer::new_set(8);
+        drop(BitBuffer::new_set(7) & BitBuffer::new_set(8));
     }
 
     #[test]
     #[should_panic(expected = "unequal bit lengths")]
     fn owned_or_rejects_unequal_lengths() {
         let left = BitBuffer::new_set(16);
-        let _ = left.slice(..8) | BitBuffer::new_set(7);
+        drop(left.slice(..8) | BitBuffer::new_set(7));
     }
 
     #[rstest]
