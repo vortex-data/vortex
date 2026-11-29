@@ -545,8 +545,8 @@ jobs:
             env:
               VORTEX_SLT_PROFILE: ci
               VORTEX_SLT_SKIP_PARITY: "1"
-      # Skip redundant parquet.slt benchmark suites on PRs (`parity.slt` already checks
-      # Parquet-vs-Vortex equivalence); full suites still run on `develop` and locally.
+      # Skip Parquet-only benchmark suites on PRs (Vortex suites still run; full Parquet suites
+      # run on `develop` and locally).
       - name: Run sqllogictest tests
         run: |
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then

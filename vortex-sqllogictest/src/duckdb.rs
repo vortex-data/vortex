@@ -51,6 +51,7 @@ impl DuckDB {
         Self::try_new_with_scan_v2(false)
     }
 
+    /// Opens an in-memory DuckDB instance with the Vortex extension and the given Scan V2 setting.
     pub fn try_new_with_scan_v2(scan_v2: bool) -> Result<Self, DuckDBTestError> {
         let db = Database::open_in_memory()?;
         db.register_vortex_scan_replacement()?;

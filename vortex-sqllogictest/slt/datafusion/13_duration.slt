@@ -24,6 +24,17 @@ STORED AS VORTEX;
 ----
 4
 
+query TTTT
+SELECT
+    arrow_typeof(d_s),
+    arrow_typeof(d_ms),
+    arrow_typeof(d_us),
+    arrow_typeof(d_ns)
+FROM '${WORK_DIR}/duration.vortex'
+LIMIT 1;
+----
+Duration(s) Duration(ms) Duration(µs) Duration(ns)
+
 query IIIII
 SELECT
     id,

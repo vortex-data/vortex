@@ -15,7 +15,7 @@ COPY (
     SELECT
         i,
         CASE
-            WHEN i < 10 THEN CAST(-0.0 AS DOUBLE)
+            WHEN i < 10 THEN CAST('-0.0' AS DOUBLE)
             WHEN i < 8192 THEN CAST(-5.0 AS DOUBLE)
             WHEN i < 8202 THEN CAST(0.0 AS DOUBLE)
             WHEN i < 16384 THEN CAST(5.0 AS DOUBLE)
@@ -25,7 +25,7 @@ COPY (
             ELSE CAST('NaN' AS DOUBLE)
         END AS d,
         CASE
-            WHEN i < 10 THEN CAST(-0.0 AS FLOAT)
+            WHEN i < 10 THEN CAST('-0.0' AS FLOAT)
             WHEN i < 8192 THEN CAST(-5.0 AS FLOAT)
             WHEN i < 8202 THEN CAST(0.0 AS FLOAT)
             WHEN i < 16384 THEN CAST(5.0 AS FLOAT)
@@ -48,7 +48,7 @@ WHERE d = 0.0;
 query II
 SELECT COUNT(*), SUM(CASE WHEN i < 8192 THEN 1 ELSE 0 END)
 FROM '${WORK_DIR}/float_order_zones.vortex'
-WHERE d = -0.0;
+WHERE d = CAST('-0.0' AS DOUBLE);
 ----
 20 10
 
