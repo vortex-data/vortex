@@ -644,6 +644,7 @@ impl FileSource for VortexSource {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
     use arrow_schema::DataType;
     use arrow_schema::Field;
     use arrow_schema::Schema;
@@ -664,6 +665,7 @@ mod tests {
     use datafusion_physical_plan::metrics::Count;
     use object_store::memory::InMemory;
     use vortex::VortexSessionDefault;
+    use vortex::io::session::RuntimeSessionExt;
 
     use super::*;
     use crate::convert::exprs::ProcessedProjection;
@@ -800,6 +802,35 @@ mod tests {
             }
         }
         assert!(!source.ordered);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_reader_uses_the_store_coalescing_limits() -> anyhow::Result<()> {
+        let session = VortexSession::default().with_tokio();
+        let schema = TableSchema::from(Arc::new(Schema::empty()));
+        let source = VortexSource::new(schema, session);
+        let file = PartitionedFile::new("part.vortex", 0);
+        for (url, expected) in [
+            (ObjectStoreUrl::local_filesystem(), CoalesceConfig::file()),
+            (
+                ObjectStoreUrl::parse("s3://bucket")?,
+                CoalesceConfig::object_storage(),
+            ),
+        ] {
+            let config = FileScanConfigBuilder::new(url, Arc::new(source.clone())).build();
+            let opener = source.create_vortex_opener(Arc::new(InMemory::new()), &config, 0)?;
+            let reader = opener
+                .vortex_reader_factory
+                .create_reader(&file, &opener.session)?;
+            let actual = reader
+                .coalesce_config()
+                .context("default reader has no coalescing limits")?;
+            assert_eq!(
+                (actual.distance, actual.max_size),
+                (expected.distance, expected.max_size)
+            );
+        }
         Ok(())
     }
 

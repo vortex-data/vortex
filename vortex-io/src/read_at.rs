@@ -67,10 +67,10 @@ impl CoalesceConfig {
         Self::new(8 * 1024, 8 * 1024) // 8KB
     }
 
-    /// Configuration appropriate for local filesystem access.
+    /// Coalescing limits for buffered local file reads.
     pub const fn file() -> Self {
-        // Local reads can afford more requests without copying large gaps between segments.
-        Self::new(8 * 1024, 4 << 20) // 8KB distance, 4MB max
+        // Skip large gaps while allowing adjacent segments to share a read of up to 4 MiB.
+        Self::new(8 * 1024, 4 << 20)
     }
 
     /// Configuration appropriate for object storage (S3, GCS, etc.).
