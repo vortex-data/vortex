@@ -11653,6 +11653,7 @@ dependencies = [
  "prost 0.14.4",
  "reqwest 0.13.5",
  "rstest",
+ "serde_json",
  "static_assertions",
  "tempfile",
  "tracing",

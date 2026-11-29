@@ -60,6 +60,7 @@ divan = { workspace = true }
 geo-types = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-duckdb = { path = ".", features = ["static-extensions"] }

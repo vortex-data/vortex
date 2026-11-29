@@ -10,6 +10,7 @@
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
@@ -194,6 +195,25 @@ VortexReaderInterface::InitializeGlobalState(ClientContext &context,
     }
 
     auto result = make_uniq<VortexGlobalState>();
+    if (input.filters && !duckdb_reader_is_aggregate(ffi_bind)) {
+        vector<bool> projected(column_ids.size(), projection_ids_count == 0);
+        for (idx_t i = 0; i < projection_ids_count; ++i) {
+            projected[projection_ids[i]] = true;
+        }
+        for (idx_t i = 0; i < column_ids.size(); ++i) {
+            const auto field = column_ids[i];
+            // Projection::new omits virtual columns except file_row_number.
+            if (IsVirtualColumn(field) && field != MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
+                continue;
+            }
+            optional_idx original;
+            if (projected[i] && !IsVirtualColumn(field) && !input.column_indexes[i].HasChildren() &&
+                !duckdb_reader_has_projection_expression(ffi_bind, field)) {
+                original = field;
+            }
+            result->join_filter_columns.push_back(original);
+        }
+    }
     result->ffi_bind_data = ffi_bind;
     result->ffi_global_state = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_global_state));
     return result;
@@ -268,16 +288,21 @@ bool VortexBaseReader::TryInitializeScan(ClientContext &,
 
 /// Collects the selectivity-optional filters of `expr`, at its root or under an AND. A hash join
 /// pushes its bloom and prefix range filters into the scan as these.
-static void CollectJoinFilters(const Expression &expr, vector<unique_ptr<Expression>> &out) {
+static void
+CollectJoinFilters(const Expression &expr, const LogicalType &type, vector<unique_ptr<Expression>> &out) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
         expr.Cast<BoundFunctionExpression>().Function().GetName() ==
             SelectivityOptionalFilterScalarFun::NAME) {
-        out.push_back(expr.Copy());
+        const auto &args = expr.Cast<BoundFunctionExpression>().GetChildren();
+        if (args.size() == 1 && args[0]->GetExpressionClass() == ExpressionClass::BOUND_REF &&
+            args[0]->Cast<BoundReferenceExpression>().Index() == 0 && args[0]->GetReturnType() == type) {
+            out.push_back(expr.Copy());
+        }
         return;
     }
     if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
         for (const auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
-            CollectJoinFilters(*child, out);
+            CollectJoinFilters(*child, type, out);
         }
     }
 }
@@ -288,15 +313,25 @@ static void CollectJoinFilters(const Expression &expr, vector<unique_ptr<Express
 /// such as a bloom or prefix range filter. Evaluating these on each chunk, as DuckDB's Parquet
 /// reader does, drops rows the join would discard. A filter Vortex already applied keeps every
 /// row, so DuckDB pauses it.
-static vector<VortexJoinFilter> InitializeJoinFilters(ClientContext &context, const BaseFileReader &reader) {
+static vector<VortexJoinFilter> InitializeJoinFilters(ClientContext &context,
+                                                      const BaseFileReader &reader,
+                                                      const vector<optional_idx> &exported) {
     vector<VortexJoinFilter> result;
     if (!reader.filters) {
         return result;
     }
     for (const auto &entry : *reader.filters) {
         const idx_t column = entry.GetIndex().GetIndex();
-        // The column needs a cast before the filter applies, which this reader does not run.
-        if (reader.expression_map.find(entry.GetIndex()) != reader.expression_map.end()) {
+        // DuckDB keys filters by file-local scan position. Vortex exports the global projection.
+        // Only use the slot when both refer to the very same unmodified storage field.
+        if (column >= exported.size() || !exported[column].IsValid() ||
+            column >= reader.column_indexes.size()) {
+            continue;
+        }
+        const auto field = exported[column].GetIndex();
+        const auto &local = reader.column_indexes[column];
+        if (local.GetPrimaryIndex() != field || local.HasChildren() || reader.cast_map.count(field) ||
+            reader.expression_map.count(entry.GetIndex())) {
             continue;
         }
         const auto &filter = entry.Filter();
@@ -308,7 +343,11 @@ static vector<VortexJoinFilter> InitializeJoinFilters(ClientContext &context, co
             continue;
         }
         vector<unique_ptr<Expression>> join_filters;
-        CollectJoinFilters(*expression_filter.expr, join_filters);
+        const auto &type = reader.columns[field].type;
+        if (local.HasType() && local.GetScanType() != type) {
+            continue;
+        }
+        CollectJoinFilters(*expression_filter.expr, type, join_filters);
         if (join_filters.empty()) {
             continue;
         }
@@ -362,9 +401,10 @@ AsyncResult VortexBaseReader::Scan(ClientContext &context,
     VortexGlobalState &global = global_state.Cast<VortexGlobalState>();
     VortexLocalState &local = local_state.Cast<VortexLocalState>();
 
-    if (local.join_filters_reader != this) {
-        local.join_filters = InitializeJoinFilters(context, *this);
-        local.join_filters_reader = this;
+    if (!global.join_filter_columns.empty() &&
+        (!file_list_idx.IsValid() || local.join_filters_file != file_list_idx)) {
+        local.join_filters = InitializeJoinFilters(context, *this, global.join_filter_columns);
+        local.join_filters_file = file_list_idx;
     }
 
     duckdb_vx_error error = nullptr;
@@ -376,7 +416,9 @@ AsyncResult VortexBaseReader::Scan(ClientContext &context,
     if (error) {
         throw InvalidInputException(IntoErrString(error));
     }
-    ApplyJoinFilters(local.join_filters, chunk);
+    if (!local.join_filters.empty() && has_more_data) {
+        ApplyJoinFilters(local.join_filters, chunk);
+    }
     return has_more_data ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
 }
 

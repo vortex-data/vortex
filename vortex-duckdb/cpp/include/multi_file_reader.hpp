@@ -33,6 +33,8 @@ struct VortexGlobalState final : GlobalTableFunctionState {
     VortexGlobalState() = default;
     ~VortexGlobalState() override = default;
 
+    /// Original storage column at each Vortex output slot. Invalid for computed and filter-only slots.
+    vector<optional_idx> join_filter_columns;
     const void *ffi_bind_data = nullptr; // needed for local state partial accumulation
     unique_ptr<CData> ffi_global_state;
 };
@@ -49,8 +51,8 @@ struct VortexJoinFilter {
 struct VortexLocalState final : LocalTableFunctionState {
     VortexLocalState() = default;
     unique_ptr<CData> ffi_local_state;
-    /// The reader `join_filters` were built for.
-    const BaseFileReader *join_filters_reader = nullptr;
+    /// The file whose column mapping these filters use. A destroyed reader address can be reused.
+    optional_idx join_filters_file;
     /// Per thread, since a selectivity-optional filter keeps its own selectivity statistics.
     vector<VortexJoinFilter> join_filters;
 };
