@@ -167,6 +167,8 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     ///
     /// Each rule says: "when I cascade through child Y, do not use scheme X anywhere in that
     /// subtree." Only meaningful for schemes that register children with [`Child::new`].
+    /// Structural container boundaries (such as structs, lists, list views, and maps) start a
+    /// fresh root context for their children, offsets, and sizes, so exclusions do not cross them.
     fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
         Vec::new()
     }
@@ -191,6 +193,25 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// The default is `0`, which charges the sample for every byte it produced.
     fn fixed_nbytes(&self, _compressed: &ArrayRef) -> u64 {
         0
+    }
+
+    /// Number of independent fixed-cost chunks the scheme writes for `data`, used to scale
+    /// [`Scheme::fixed_nbytes`] from the sample to the full array.
+    ///
+    /// Defaults to `1` (a single fixed table paid once for the whole array). Schemes whose fixed
+    /// metadata repeats per chunk of valid values (such as Pco's per-chunk tANS tables) return
+    /// their physical chunk count from `data`'s validity so the estimator scales the sample's
+    /// average per-chunk fixed overhead by physical chunks rather than logical rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if computing the chunk count (such as counting valid values) fails.
+    fn fixed_nbytes_chunks(
+        &self,
+        _data: &ArrayAndStats,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        Ok(1)
     }
 
     /// Cheaply estimate the compression ratio for this scheme on the given array.

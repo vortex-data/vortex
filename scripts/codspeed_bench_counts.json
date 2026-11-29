@@ -8,6 +8,7 @@
     "write_compression": 3
   },
   "vortex-alp": {
+    "alp_chain_decode": 1,
     "alp_compress": 36,
     "alp_fsl_take": 2,
     "alp_rd_take_chunked": 4,
@@ -16,8 +17,9 @@
   "vortex-array": {
     "aggregate_grouped": 18,
     "aggregate_max": 15,
-    "aggregate_sum": 14,
+    "aggregate_sum": 15,
     "binary_ops": 7,
+    "block_program": 3,
     "cast_decimal": 8,
     "cast_primitive": 7,
     "chunk_array_builder": 31,
@@ -74,7 +76,7 @@
     "widen_decimal": 9
   },
   "vortex-arrow": {
-    "to_arrow": 135
+    "to_arrow": 137
   },
   "vortex-buffer": {
     "allocation": 35,
@@ -97,6 +99,7 @@
     "lane_kernels": 7
   },
   "vortex-datetime-parts": {
+    "date_time_parts_decode": 1,
     "split_temporal": 6
   },
   "vortex-decimal-byte-parts": {
@@ -127,6 +130,7 @@
     "delta_decode": 6,
     "for_decode": 0,
     "for_encode": 0,
+    "for_stack_decode": 1,
     "patched_search": 6,
     "rle_decode": 0
   },
@@ -156,6 +160,7 @@
   "vortex-layout": {
     "aggregate_partial_merge": 3,
     "bloom_filter": 8,
+    "list_read": 3,
     "pipeline_scan": 9,
     "zone_map_prune": 15
   },
@@ -169,6 +174,7 @@
     "decode": 9
   },
   "vortex-parquet-variant": {
+    "parquet_variant_extract": 4,
     "parquet_variant_probe": 12
   },
   "vortex-pco": {

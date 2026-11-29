@@ -19,7 +19,6 @@ use datafusion_common::Result as DFResult;
 use datafusion_common::ScalarValue;
 use datafusion_common::exec_datafusion_err;
 use datafusion_common::format::DEFAULT_FORMAT_OPTIONS;
-use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::Transformed as DFTransformed;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::Operator as DFOperator;
@@ -56,9 +55,10 @@ use vortex::expr::binary;
 use vortex::expr::byte_length;
 use vortex::expr::cast;
 use vortex::expr::change_time_unit;
+use vortex::expr::compare_with_mode;
 use vortex::expr::ext_storage;
 use vortex::expr::get_item;
-use vortex::expr::in_list_of;
+use vortex::expr::in_list_of_with_mode;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
 use vortex::expr::list_length;
@@ -74,22 +74,42 @@ use vortex::expr::strpos;
 use vortex::expr::traversal::NodeExt;
 use vortex::expr::traversal::Transformed;
 use vortex::expr::var;
+use vortex::expr::variant_get;
 use vortex::extension::datetime::TemporalRounding;
 use vortex::extension::datetime::Timestamp;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
+use vortex::functions::variant_get::VariantPath;
+use vortex::functions::variant_get::VariantPathElement;
 use vortex::layout::layouts::row_idx;
 use vortex::scalar::NumericOperator;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::builtin::get_item::GetItem;
+use vortex::scalar_fn::builtin::literal::Literal;
 use vortex::scalar_fn::builtin::operators::BinaryOperator;
 use vortex::scalar_fn::builtin::operators::BooleanOperator;
+use vortex::scalar_fn::builtin::operators::CompareMode;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
+use vortex::scalar_fn::builtin::operators::FloatOrder;
 use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
 
 use crate::row_index::RowIndex;
+
+/// The comparison semantics of DataFusion: `-0.0 = +0.0`, and other floats compare by their bits.
+const DATAFUSION_MODE: CompareMode = CompareMode::new(FloatOrder::ZerosEqual);
+/// Name of the Variant extraction function of datafusion-variant.
+const TRY_VARIANT_GET: &str = "try_variant_get";
+
+/// Returns whether Vortex's `variant_get` converts a Variant value to `dtype` as Arrow's Variant
+/// conversion does, which datafusion-variant uses. Nested targets stay in DataFusion.
+fn converts_as_arrow(dtype: &DType) -> bool {
+    matches!(
+        dtype,
+        DType::Bool(_) | DType::Primitive(..) | DType::Decimal(..) | DType::Utf8(_)
+    )
+}
 
 /// Result of splitting a projection into Vortex expressions and leftover DataFusion projections.
 pub struct ProcessedProjection {
@@ -423,6 +443,8 @@ impl DefaultExpressionConverter {
             let boolean_operator = matches!(operator, BinaryOperator::Boolean(_));
             let left_type = binary_expr.left().data_type(schema)?;
             let right_type = binary_expr.right().data_type(schema)?;
+            let bitwise_floats = compares_float_bits(&left_type, &right_type)?;
+
             if boolean_operator {
                 if left_type != DataType::Boolean || right_type != DataType::Boolean {
                     return Err(exec_datafusion_err!(
@@ -457,7 +479,23 @@ impl DefaultExpressionConverter {
             {
                 return Err(Unconverted::Unsupported);
             }
-            return Ok(binary(operator, left, right));
+            if bitwise_floats && let BinaryOperator::Compare(operator) = operator {
+                let dtype = converted_dtype(&left, input_dtype)?;
+                let constant = right
+                    .as_opt::<Literal>()
+                    .or_else(|| left.as_opt::<Literal>());
+
+                if !DATAFUSION_MODE.agrees_with_total_order(operator, &dtype, constant) {
+                    return Err(Unconverted::Unsupported);
+                }
+            }
+
+            return Ok(match operator {
+                BinaryOperator::Compare(operator) => {
+                    compare_with_mode(operator, DATAFUSION_MODE, left, right)
+                }
+                operator => binary(operator, left, right),
+            });
         }
 
         if let Some(col_expr) = expr.downcast_ref::<df_expr::Column>() {
@@ -730,28 +768,19 @@ impl DefaultExpressionConverter {
                     .ok_or(Unconverted::Unsupported)
             })
             .collect::<Conversion<Vec<_>>>()?;
-        let signed_zero_partners = literals
-            .iter()
-            .filter_map(|literal| {
-                let partner = signed_zero_partner(literal.value())?;
-                Some(literal.return_field(schema).map(|field| {
-                    df_expr::Literal::new_with_metadata(
-                        partner,
-                        Some(FieldMetadata::new_from_field(&field)),
-                    )
-                }))
-            })
-            .collect::<DFResult<Vec<_>>>()?;
         let elements = literals
             .into_iter()
-            .chain(signed_zero_partners)
             .unique()
             .map(|literal| self.import_literal_for_operand(&literal, &value_field, schema))
             .collect::<Conversion<Vec<_>>>()?;
 
+        // DataFusion's `IN` makes `-0.0` equal to `+0.0` and otherwise compares the bits of
+        // floats, so a `NaN` matches only the same `NaN`. That is `FloatOrder::ZerosEqual`, the
+        // order of `DATAFUSION_MODE`.
+        //
         // An element of another type than the value declines the pushdown: no implicit casts.
-        let membership =
-            in_list_of(value, value_dtype, elements).map_err(|_| Unconverted::Unsupported)?;
+        let membership = in_list_of_with_mode(value, value_dtype, elements, DATAFUSION_MODE)
+            .map_err(|_| Unconverted::Unsupported)?;
         Ok(if in_list.negated() {
             not(membership)
         } else {
@@ -832,6 +861,10 @@ impl DefaultExpressionConverter {
 
         if ScalarFunctionExpr::try_downcast_func::<ArraySum>(scalar_fn).is_some() {
             return self.convert_array_sum(scalar_fn, schema, input_dtype);
+        }
+
+        if scalar_fn.name() == TRY_VARIANT_GET {
+            return self.convert_variant_get(scalar_fn, schema, input_dtype);
         }
 
         let (input, length): (_, fn(Expression) -> Expression) =
@@ -951,6 +984,66 @@ impl DefaultExpressionConverter {
         Ok(read)
     }
 
+    /// Converts `try_variant_get(variant, path, type)` to the Vortex `variant_get`, so that the
+    /// scan reads a shredded path from its typed column instead of materializing the whole Variant.
+    ///
+    /// The function is matched by name, because it is not part of DataFusion: it has the contract
+    /// of [datafusion-variant], where `try_variant_get` returns null for a missing path or a value
+    /// that does not cast to the requested type (`CastOptions { safe: true }`), matching Vortex's
+    /// `variant_get` extraction. `variant_get` raises an error on failed casts (`safe: false`) and
+    /// is left in DataFusion.
+    ///
+    /// Only a path of plain object fields (`$.field(.field)*`) converts, and only to a type that
+    /// [`converts_as_arrow`] accepts. The type is the return type of the call: the type its third
+    /// argument names, or the target of a `TRY_CAST` that datafusion-variant rewrote to the form
+    /// with two arguments.
+    ///
+    /// [datafusion-variant]: https://github.com/datafusion-contrib/datafusion-variant
+    fn convert_variant_get(
+        &self,
+        scalar_fn: &ScalarFunctionExpr,
+        schema: &Schema,
+        input_dtype: &DType,
+    ) -> Conversion<Expression> {
+        let ([input, path] | [input, path, _]) = scalar_fn.args() else {
+            return Err(Unconverted::Unsupported);
+        };
+        let Some(Some(path)) = path
+            .downcast_ref::<df_expr::Literal>()
+            .map(|literal| literal.value().try_as_str().flatten())
+        else {
+            return Err(Unconverted::Unsupported);
+        };
+        let Some(fields) = path.strip_prefix("$.") else {
+            return Err(Unconverted::Unsupported);
+        };
+        let is_field = |field: &str| {
+            !field.is_empty() && field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        if !fields.split('.').all(is_field) {
+            return Err(Unconverted::Unsupported);
+        }
+        let path = fields
+            .split('.')
+            .map(VariantPathElement::field)
+            .collect::<VariantPath>();
+
+        let input = self.convert_expr(input, schema, input_dtype)?;
+        if !converted_dtype(&input, input_dtype)?.is_variant() {
+            return Err(Unconverted::Unsupported);
+        }
+        // The return field keeps the extension metadata of a Variant type hint, which the return
+        // type drops.
+        let return_dtype = self
+            .arrow_dtype(scalar_fn.return_field(schema)?.as_ref())?
+            .as_nullable();
+        if !converts_as_arrow(&return_dtype) {
+            return Err(Unconverted::Unsupported);
+        }
+
+        Ok(variant_get(input, path, Some(return_dtype)))
+    }
+
     /// Converts `array_sum` to `list_sum`.
     ///
     /// DataFusion casts the list to `List<Float64>`, then adds each list's valid elements in
@@ -1053,26 +1146,6 @@ impl ExpressionConverter for DefaultExpressionConverter {
             Err(Unconverted::Unsupported) => Ok(None),
             Err(Unconverted::Failed(error)) => Err(error),
         }
-    }
-}
-
-/// The other signed zero, for a float zero.
-///
-/// DataFusion's `IN` treats `0.0` and `-0.0` as equal but otherwise compares floats by their bits,
-/// so a NaN matches only the same NaN. Vortex's set lookup compares bits, so a converted list holds
-/// both zeros whenever DataFusion's list holds either.
-fn signed_zero_partner(value: &ScalarValue) -> Option<ScalarValue> {
-    match value {
-        ScalarValue::Float16(Some(zero)) if zero.to_f32() == 0.0 => {
-            Some(ScalarValue::Float16(Some(-*zero)))
-        }
-        ScalarValue::Float32(Some(zero)) if *zero == 0.0 => {
-            Some(ScalarValue::Float32(Some(-*zero)))
-        }
-        ScalarValue::Float64(Some(zero)) if *zero == 0.0 => {
-            Some(ScalarValue::Float64(Some(-*zero)))
-        }
-        _ => None,
     }
 }
 
@@ -1280,6 +1353,33 @@ fn try_operator_from_df(value: &DFOperator) -> Option<BinaryOperator> {
         | DFOperator::QuestionAnd
         | DFOperator::QuestionPipe
         | DFOperator::Colon => None,
+    }
+}
+
+/// Returns whether DataFusion compares the bits of the floats in operands of these types.
+///
+/// DataFusion replaces `-0.0` with `+0.0` in float arrays and scalars, then compares in total
+/// order. This is [`DATAFUSION_MODE`]. DataFusion does not replace the zeros in the values of a
+/// dictionary or of a run-end encoded array, so it compares the bits of two such operands. A
+/// comparison in [`DATAFUSION_MODE`] gives the same result only for a constant that is not a
+/// zero. A comparison of one such operand with a plain float has no Vortex mode, and stays in
+/// DataFusion.
+fn compares_float_bits(left: &DataType, right: &DataType) -> Conversion<bool> {
+    fn is_encoded_float(data_type: &DataType, encoded: bool) -> bool {
+        match data_type {
+            DataType::Dictionary(_, values) => is_encoded_float(values, true),
+            DataType::RunEndEncoded(_, values) => is_encoded_float(values.data_type(), true),
+            other => encoded && other.is_floating(),
+        }
+    }
+
+    match (
+        is_encoded_float(left, false),
+        is_encoded_float(right, false),
+    ) {
+        (false, false) => Ok(false),
+        (true, true) => Ok(true),
+        (true, false) | (false, true) => Err(Unconverted::Unsupported),
     }
 }
 
