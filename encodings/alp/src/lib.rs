@@ -135,6 +135,46 @@ pub fn initialize(session: &VortexSession) {
 }
 
 #[cfg(test)]
+pub(crate) fn dirty_null_values_f32() -> Vec<f32> {
+    let mut values = vec![
+        f32::NAN,
+        f32::from_bits(0xdead_beef),
+        1e30_f32,
+        -1e30_f32,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1e-30_f32,
+        f32::from_bits(1),
+        1.234_567_f32,
+    ];
+    for prefix in 0u32..16 {
+        values.push(f32::from_bits((0x2000 + prefix * 0x0333) << 16 | 0x5a5a));
+    }
+    values
+}
+
+#[cfg(test)]
+pub(crate) fn dirty_null_values_f64() -> Vec<f64> {
+    let mut values = vec![
+        f64::NAN,
+        f64::from_bits(0xdead_beef_cafe_babe),
+        1e300_f64,
+        -1e300_f64,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        1e-300_f64,
+        f64::from_bits(1),
+        1.234_567_89_f64,
+    ];
+    for prefix in 0u64..16 {
+        values.push(f64::from_bits(
+            (0x2000 + prefix * 0x0333) << 48 | 0x0000_5a5a_1234_5678,
+        ));
+    }
+    values
+}
+
+#[cfg(test)]
 mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;

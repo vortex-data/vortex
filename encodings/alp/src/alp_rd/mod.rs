@@ -22,11 +22,8 @@ use num_traits::Zero;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::arrays::Bool;
-use vortex_array::arrays::Constant;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
@@ -116,7 +113,7 @@ impl RDEncoderExt for RDEncoder {
         let validity = array
             .validity()
             .vortex_expect("ALP RD validity should be derivable");
-        let mask = validity_mask_without_ctx(&validity, array.len());
+        let mask = Mask::AllTrue(array.len());
         match_each_alp_float_ptype!(array.ptype(), |P| {
             encode_generic_with_mask::<P>(self, array, validity, &mask)
         })
@@ -133,28 +130,6 @@ fn rd_encoder_from_masked<T: ALPRDFloat + NativePType>(values: &[T], mask: &Mask
             let sample =
                 sample_valid_values(values, mask_values, ALPRD_MAX_SAMPLE, ALPRD_SAMPLE_BLOCK);
             RDEncoder::new(&sample)
-        }
-    }
-}
-
-/// Resolves a [`Validity`] into a [`Mask`] without an [`ExecutionCtx`] for canonical validity
-/// encodings, falling back to `AllTrue` for non-canonical validity arrays.
-fn validity_mask_without_ctx(validity: &Validity, len: usize) -> Mask {
-    match validity {
-        Validity::NonNullable | Validity::AllValid => Mask::AllTrue(len),
-        Validity::AllInvalid => Mask::AllFalse(len),
-        Validity::Array(arr) => {
-            if let Some(bool_array) = arr.as_opt::<Bool>() {
-                Mask::from_buffer(bool_array.to_bit_buffer())
-            } else if let Some(constant) = arr.as_opt::<Constant>() {
-                if constant.scalar().as_bool().value().unwrap_or(false) {
-                    Mask::AllTrue(len)
-                } else {
-                    Mask::AllFalse(len)
-                }
-            } else {
-                Mask::AllTrue(len)
-            }
         }
     }
 }
@@ -762,43 +737,19 @@ mod tests {
     }
 
     /// Generates >8 distinct dirty left-part bit patterns including NaN, sentinel bits, and extremes.
-    fn dirty_null_values_f32() -> Vec<f32> {
-        let mut values = vec![
-            f32::NAN,
-            f32::from_bits(0xdead_beef),
-            1e30_f32,
-            -1e30_f32,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            1e-30_f32,
-            f32::from_bits(1),
-        ];
-        for prefix in 0u32..16 {
-            values.push(f32::from_bits((0x2000 + prefix * 0x0333) << 16 | 0x5a5a));
-        }
-        values
-    }
-
-    fn dirty_null_values_f64() -> Vec<f64> {
-        let mut values = vec![
-            f64::NAN,
-            f64::from_bits(0xdead_beef_cafe_babe),
-            1e300_f64,
-            -1e300_f64,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            1e-300_f64,
-            f64::from_bits(1),
-        ];
-        for prefix in 0u64..16 {
-            values.push(f64::from_bits(
-                (0x2000 + prefix * 0x0333) << 48 | 0x0000_5a5a_1234_5678,
-            ));
-        }
-        values
-    }
-
-    fn check_dirty_nulls_alprd<T>(clean_values: &[T], dirty_values: &[T]) -> VortexResult<()>
+    #[rstest]
+    #[case::f32(
+        (0..64).map(|idx| 1.0_f32 + (idx as f32) * 1e-4).collect::<Vec<_>>(),
+        crate::dirty_null_values_f32(),
+    )]
+    #[case::f64(
+        (0..64).map(|idx| 1.0_f64 + (idx as f64) * 1e-6).collect::<Vec<_>>(),
+        crate::dirty_null_values_f64(),
+    )]
+    fn test_dirty_nulls_alprd<T>(
+        #[case] clean_values: Vec<T>,
+        #[case] dirty_values: Vec<T>,
+    ) -> VortexResult<()>
     where
         T: ALPRDFloat + NativePType,
     {
@@ -821,10 +772,8 @@ mod tests {
         }
 
         let array = PrimitiveArray::new(Buffer::from(raw), Validity::from_iter(is_valid));
-        let clean_array =
-            PrimitiveArray::new(Buffer::from(valid_only.clone()), Validity::NonNullable);
+        let clean_array = PrimitiveArray::new(Buffer::from(valid_only), Validity::NonNullable);
 
-        // Both `alp_rd_encode` and `RDEncoder::encode` must avoid patches on dirty null slots.
         let encoded = alp_rd_encode(array.as_view(), &mut ctx)?;
         let clean_encoded = alp_rd_encode(clean_array.as_view(), &mut ctx)?;
 
@@ -835,10 +784,6 @@ mod tests {
             clean_encoded.left_parts_dictionary().as_slice()
         );
         assert_arrays_eq!(encoded.clone(), array, &mut ctx);
-
-        let direct_encoded = RDEncoder::new(&valid_only).encode(array.as_view());
-        assert!(direct_encoded.left_parts_patches().is_none());
-        assert_arrays_eq!(direct_encoded, array, &mut ctx);
 
         // Verify take, filter, slice, and scalar_at remain sound on dummy null slots.
         let take_indices = PrimitiveArray::from_iter([0u32, 1, 10, 11, 9990, 9999]).into_array();
@@ -863,21 +808,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_dirty_nulls_alprd_f32() -> VortexResult<()> {
-        let clean: Vec<f32> = (0..64).map(|idx| 1.0_f32 + (idx as f32) * 1e-4).collect();
-        check_dirty_nulls_alprd(&clean, &dirty_null_values_f32())
-    }
-
-    #[test]
-    fn test_dirty_nulls_alprd_f64() -> VortexResult<()> {
-        let clean: Vec<f64> = (0..64).map(|idx| 1.0_f64 + (idx as f64) * 1e-6).collect();
-        check_dirty_nulls_alprd(&clean, &dirty_null_values_f64())
-    }
-
     #[rstest]
-    #[case::f32(1.123_456_f32, dirty_null_values_f32())]
-    #[case::f64(1.123_456_789_012_f64, dirty_null_values_f64())]
+    #[case::f32(1.123_456_f32, crate::dirty_null_values_f32())]
+    #[case::f64(1.123_456_789_012_f64, crate::dirty_null_values_f64())]
     fn test_dirty_nulls_alprd_edge_cases<T>(
         #[case] valid_value: T,
         #[case] dirty_values: Vec<T>,

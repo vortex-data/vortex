@@ -1014,36 +1014,13 @@ mod tests {
         assert_arrays_eq!(sliced_alp, expected, &mut SESSION.create_execution_ctx());
     }
 
-    fn dirty_null_values_f32() -> [f32; 8] {
-        [
-            f32::NAN,
-            f32::from_bits(0xdead_beef),
-            1e30_f32,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::from_bits(1),
-            -1e30_f32,
-            1.234_567_f32,
-        ]
-    }
-
-    fn dirty_null_values_f64() -> [f64; 8] {
-        [
-            f64::NAN,
-            f64::from_bits(0xdead_beef_cafe_babe),
-            1e300_f64,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::from_bits(1),
-            -1e300_f64,
-            1.234_567_89_f64,
-        ]
-    }
-
-    fn check_dirty_nulls_alp<T>(
-        clean_values: &[T],
-        dirty_values: &[T],
-        valid_exception: T,
+    #[rstest]
+    #[case::f32(&[1.25_f32, 2.50, 3.75, 4.00], crate::dirty_null_values_f32(), PI_F32)]
+    #[case::f64(&[1.25_f64, 2.50, 3.75, 4.00], crate::dirty_null_values_f64(), PI)]
+    fn test_dirty_nulls_alp<T>(
+        #[case] clean_values: &[T],
+        #[case] dirty_values: Vec<T>,
+        #[case] valid_exception: T,
     ) -> VortexResult<()>
     where
         T: ALPFloat + NativePType,
@@ -1126,23 +1103,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_dirty_nulls_alp_f32() -> VortexResult<()> {
-        check_dirty_nulls_alp(
-            &[1.25_f32, 2.50, 3.75, 4.00],
-            &dirty_null_values_f32(),
-            PI_F32,
-        )
-    }
-
-    #[test]
-    fn test_dirty_nulls_alp_f64() -> VortexResult<()> {
-        check_dirty_nulls_alp(&[1.25_f64, 2.50, 3.75, 4.00], &dirty_null_values_f64(), PI)
-    }
-
     #[rstest]
-    #[case::f32(1.25_f32, f32::INFINITY, dirty_null_values_f32().to_vec())]
-    #[case::f64(1.25_f64, f64::INFINITY, dirty_null_values_f64().to_vec())]
+    #[case::f32(1.25_f32, f32::INFINITY, crate::dirty_null_values_f32())]
+    #[case::f64(1.25_f64, f64::INFINITY, crate::dirty_null_values_f64())]
     fn test_dirty_nulls_alp_edge_cases<T>(
         #[case] valid_value: T,
         #[case] valid_exception: T,
