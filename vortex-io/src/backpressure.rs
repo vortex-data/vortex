@@ -285,6 +285,7 @@ impl Drop for BackpressureReservation {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::Barrier;
 
     use super::*;
 
@@ -358,23 +359,30 @@ mod tests {
         let root = Backpressure::new();
         let child = root.child();
         let _pending = child.reserve_pending(1000);
+        let start = Barrier::new(2);
 
         std::thread::scope(|scope| {
             let recorder = child.clone();
+            let start = &start;
             scope.spawn(move || {
-                for _ in 0..2_000 {
+                start.wait();
+                for _ in 0..10_000 {
                     recorder.record_ratio(100, 40);
                 }
             });
 
-            for _ in 0..2_000 {
+            start.wait();
+            for _ in 0..10_000 {
                 let estimate = root.estimated_pending_bytes();
                 assert!(
                     estimate == 1000 || estimate == 400,
                     "unexpected torn estimate: {estimate}"
                 );
                 let ratio = root.compression_ratio();
-                assert!(ratio > 0.0, "unexpected torn zero ratio: {ratio}");
+                assert!(
+                    ratio == 1.0 || (ratio - 0.4).abs() < 1e-12,
+                    "unexpected torn ratio: {ratio}"
+                );
             }
         });
 
