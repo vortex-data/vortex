@@ -141,7 +141,13 @@ mod tests {
                     .all(|l| !l.path.starts_with("./") && !l.path.starts_with(".\\"))
             );
             let cargo_toml = fs_ref.head("Cargo.toml").await?.unwrap();
+            let nested = Path::new("src")
+                .join("lib.rs")
+                .to_string_lossy()
+                .into_owned();
+            let lib_rs = fs_ref.head(&nested).await?.unwrap();
             assert!(listed.contains(&cargo_toml));
+            assert!(listed.contains(&lib_rs));
             Ok(())
         })
     }
