@@ -625,3 +625,20 @@ fn list_different_lengths_same_flattened_elements() -> VortexResult<()> {
     assert_matches_baseline(&ooo_lhs, &ooo_rhs)?;
     Ok(())
 }
+
+#[test]
+fn long_array_mismatch_at_last_row() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let base: Vec<i32> = (0..1000).collect();
+    let mut diff = base.clone();
+    diff[999] = -1;
+
+    let lhs = PrimitiveArray::from_iter(base.clone()).into_array();
+    let eq_rhs = PrimitiveArray::from_iter(base).into_array();
+    let ne_rhs = PrimitiveArray::from_iter(diff).into_array();
+
+    assert!(all_non_distinct(&lhs, &eq_rhs, &mut ctx)?);
+    assert!(!all_non_distinct(&lhs, &ne_rhs, &mut ctx)?);
+    assert_matches_baseline(&lhs, &ne_rhs)?;
+    Ok(())
+}

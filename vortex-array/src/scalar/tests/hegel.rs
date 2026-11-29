@@ -591,7 +591,7 @@ fn hegel_scalar_cast_matches_constant_array_cast(tc: TestCase) {
                 .to_string()
                 .contains("CAST for struct only supports added nullable fields");
             let is_known_exception = !is_added_nonnull_field_err
-                && (contains_empty_collection_or_null(&scalar)
+                && (has_empty_collection_or_null_in_cast(&scalar, &target)
                     || contains_known_canonical_cast_gap(scalar.dtype(), &target));
             assert!(
                 is_known_exception,
@@ -604,27 +604,47 @@ fn hegel_scalar_cast_matches_constant_array_cast(tc: TestCase) {
     }
 }
 
-fn contains_empty_collection_or_null(scalar: &Scalar) -> bool {
+fn has_empty_collection_or_null_in_cast(scalar: &Scalar, target: &DType) -> bool {
     if scalar.is_null() {
         return true;
     }
-    match scalar.dtype() {
-        DType::List(..) | DType::FixedSizeList(..) => {
+    match (scalar.dtype(), target) {
+        (DType::List(..) | DType::FixedSizeList(..), DType::List(elem_target, _))
+        | (DType::List(..) | DType::FixedSizeList(..), DType::FixedSizeList(elem_target, ..)) => {
             let list = scalar.as_list();
             list.is_empty()
-                || list
-                    .elements()
-                    .is_some_and(|elems| elems.iter().any(contains_empty_collection_or_null))
+                || list.elements().is_some_and(|elems| {
+                    elems
+                        .iter()
+                        .any(|elem| has_empty_collection_or_null_in_cast(elem, elem_target))
+                })
         }
-        DType::Struct(..) => scalar
-            .as_struct()
-            .fields_iter()
-            .is_some_and(|mut fields| fields.any(|f| contains_empty_collection_or_null(&f))),
-        DType::Map(..) => {
+        (DType::Struct(src_fields, _), DType::Struct(dst_fields, _)) => {
+            let st = scalar.as_struct();
+            if src_fields.names() == dst_fields.names() {
+                st.fields_iter().is_some_and(|fields| {
+                    fields
+                        .zip(dst_fields.fields())
+                        .any(|(f, dst_dt)| has_empty_collection_or_null_in_cast(&f, &dst_dt))
+                })
+            } else {
+                crate::scalar::map_struct_cast_fields(src_fields, dst_fields)
+                    .into_iter()
+                    .zip(dst_fields.fields())
+                    .any(|(src_idx, dst_dt)| {
+                        src_idx.is_some_and(|i| {
+                            st.field_by_idx(i)
+                                .is_some_and(|f| has_empty_collection_or_null_in_cast(&f, &dst_dt))
+                        })
+                    })
+            }
+        }
+        (DType::Map(..), DType::Map(dst_map, _)) => {
             let map = scalar.as_map();
             map.is_empty()
                 || map.entries().any(|(k, v)| {
-                    contains_empty_collection_or_null(&k) || contains_empty_collection_or_null(&v)
+                    has_empty_collection_or_null_in_cast(&k, &dst_map.key_dtype())
+                        || has_empty_collection_or_null_in_cast(&v, &dst_map.value_dtype())
                 })
         }
         _ => false,
@@ -635,21 +655,30 @@ fn contains_known_canonical_cast_gap(source: &DType, target: &DType) -> bool {
     match (source, target) {
         (DType::FixedSizeList(..), DType::List(..))
         | (DType::List(..), DType::FixedSizeList(..))
-        | (DType::Decimal(..), DType::Primitive(..))
+        | (DType::Decimal(..), DType::Primitive(PType::F16 | PType::F32, _))
         | (DType::Primitive(..), DType::Decimal(..)) => true,
         (DType::List(a, _), DType::List(b, _))
         | (DType::FixedSizeList(a, ..), DType::FixedSizeList(b, ..)) => {
             contains_known_canonical_cast_gap(a, b)
         }
         (DType::Struct(a, _), DType::Struct(b, _)) => {
-            b.names().iter().zip(b.fields()).any(|(name, tb)| {
-                a.find(name).is_some_and(|i| {
-                    contains_known_canonical_cast_gap(
-                        &a.field_by_index(i).vortex_expect("valid field"),
-                        &tb,
-                    )
-                })
-            })
+            if a.names() == b.names() {
+                a.fields()
+                    .zip(b.fields())
+                    .any(|(ta, tb)| contains_known_canonical_cast_gap(&ta, &tb))
+            } else {
+                crate::scalar::map_struct_cast_fields(a, b)
+                    .into_iter()
+                    .zip(b.fields())
+                    .any(|(src_idx, tb)| {
+                        src_idx.is_some_and(|i| {
+                            contains_known_canonical_cast_gap(
+                                &a.field_by_index(i).vortex_expect("valid field"),
+                                &tb,
+                            )
+                        })
+                    })
+            }
         }
         (DType::Map(a, _), DType::Map(b, _)) => {
             contains_known_canonical_cast_gap(&a.key_dtype(), &b.key_dtype())
