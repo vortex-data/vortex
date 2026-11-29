@@ -37,6 +37,7 @@ use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::VecExecutionArgs;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
@@ -684,6 +685,7 @@ fn selected_rows_do_not_execute_erroring_branches_or_later_conditions() -> Vorte
         .compare(
             ConstantArray::new(0i32, 4).into_array(),
             CompareOperator::Gt,
+            CompareMode::TOTAL_ORDER,
         )?;
     let result = CaseWhen.execute(
         &CaseWhenOptions {
@@ -740,6 +742,7 @@ fn fallible_branch_over_dictionary_runs_only_on_selected_rows(
     let condition = dict.compare(
         ConstantArray::new(0i32, 6).into_array(),
         CompareOperator::NotEq,
+        CompareMode::TOTAL_ORDER,
     )?;
     let division = ConstantArray::new(12i32, 6)
         .into_array()
@@ -966,4 +969,25 @@ fn test_simplify_negative_guards_keep_case_when(#[case] expr: Expression) -> Vor
 )]
 fn test_fmt_sql(#[case] expr: Expression, #[case] expected: &str) {
     assert_eq!(expr.to_string(), expected);
+}
+
+#[rstest]
+#[case::single_with_else(1, true, &["when_0", "then_0", "else"])]
+#[case::single_no_else(1, false, &["when_0", "then_0"])]
+#[case::nary_with_else(3, true, &["when_0", "then_0", "when_1", "then_1", "when_2", "then_2", "else"])]
+#[case::nary_no_else(3, false, &["when_0", "then_0", "when_1", "then_1", "when_2", "then_2"])]
+fn test_child_names_and_arity(
+    #[case] num_when_then_pairs: u32,
+    #[case] has_else: bool,
+    #[case] expected_names: &[&str],
+) {
+    let options = CaseWhenOptions {
+        num_when_then_pairs,
+        has_else,
+    };
+    assert_eq!(CaseWhen.arity(&options), Arity::Exact(expected_names.len()));
+    let names: Vec<String> = (0..expected_names.len())
+        .map(|i| CaseWhen.child_name(&options, i).to_string())
+        .collect();
+    assert_eq!(names, expected_names);
 }
