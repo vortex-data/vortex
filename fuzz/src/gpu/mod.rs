@@ -45,7 +45,6 @@ use vortex_cuda::CanonicalCudaExt;
 use vortex_cuda::CudaSession;
 #[cfg(feature = "cuda")]
 use vortex_cuda::executor::CudaArrayExt;
-#[cfg(feature = "cuda")]
 use vortex_error::VortexExpect;
 #[cfg(feature = "cuda")]
 use vortex_error::vortex_err;
@@ -147,37 +146,46 @@ impl<'a> Arbitrary<'a> for FuzzCompressGpu {
 }
 
 fn generate_gpu_array(u: &mut Unstructured<'_>, kind: GpuEncodingKind) -> Result<ArrayRef> {
+    let len = arbitrary_gpu_len(u)?;
+    generate_gpu_array_with_len(u, kind, len)
+}
+
+fn generate_gpu_array_with_len(
+    u: &mut Unstructured<'_>,
+    kind: GpuEncodingKind,
+    len: usize,
+) -> Result<ArrayRef> {
     let mut ctx = SESSION.create_execution_ctx();
     match kind {
         GpuEncodingKind::Dict => {
             let dtype = arbitrary_gpu_primitive_dtype(u)?;
-            Ok(ArbitraryDictArray::with_dtype(u, &dtype, None)?
+            Ok(ArbitraryDictArray::with_dtype(u, &dtype, Some(len))?
                 .0
                 .into_array())
         }
-        GpuEncodingKind::DictGarbageNullCodes => arbitrary_dict_with_garbage_null_codes(u),
+        GpuEncodingKind::DictGarbageNullCodes => arbitrary_dict_with_garbage_null_codes(u, len),
         GpuEncodingKind::BtrBlocksCuda => {
-            let source = arbitrary_gpu_source_array(u)?;
+            let source = arbitrary_gpu_source_array(u, len)?;
             let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
                 .only_cuda_compatible()
                 .build();
-            compressor
+            Ok(compressor
                 .compress(&source, &mut ctx)
-                .map_err(|_| arbitrary::Error::IncorrectFormat)
+                .vortex_expect("BtrBlocksCuda compression on valid source must succeed"))
         }
         GpuEncodingKind::Fsst => {
             let nullability: Nullability = u.arbitrary()?;
-            let source = arbitrary_compressible_strings(u, DType::Utf8(nullability))?;
+            let source = arbitrary_compressible_strings(u, DType::Utf8(nullability), len)?;
             let compressor = BtrBlocksCompressorBuilder::empty()
+                .only_cuda_compatible()
                 .with_new_scheme(&FSSTScheme)
                 .build();
-            compressor
+            Ok(compressor
                 .compress(&source, &mut ctx)
-                .map_err(|_| arbitrary::Error::IncorrectFormat)
+                .vortex_expect("FSST compression on valid source must succeed"))
         }
         GpuEncodingKind::BitPacked => {
-            let len = arbitrary_gpu_len(u)?;
-            let len_u32 = u32::try_from(len).map_err(|_| arbitrary::Error::IncorrectFormat)?;
+            let len_u32 = u32::try_from(len).vortex_expect("GPU fuzz length fits in u32");
             let validity = arbitrary_gpu_validity(u, len)?;
             let max_val = u.int_in_range(1u32..=255)?;
             let stride = u.int_in_range(1u32..=37)?;
@@ -187,15 +195,15 @@ fn generate_gpu_array(u: &mut Unstructured<'_>, kind: GpuEncodingKind) -> Result
             )
             .into_array();
             let compressor = BtrBlocksCompressorBuilder::empty()
+                .only_cuda_compatible()
                 .with_new_scheme(&BITPACKING_V1)
                 .build();
-            compressor
+            Ok(compressor
                 .compress(&source, &mut ctx)
-                .map_err(|_| arbitrary::Error::IncorrectFormat)
+                .vortex_expect("BitPacked compression on valid source must succeed"))
         }
         GpuEncodingKind::FoR => {
-            let len = arbitrary_gpu_len(u)?;
-            let len_i32 = i32::try_from(len).map_err(|_| arbitrary::Error::IncorrectFormat)?;
+            let len_i32 = i32::try_from(len).vortex_expect("GPU fuzz length fits in i32");
             let validity = arbitrary_gpu_validity(u, len)?;
             let base: i32 = u.int_in_range(-100_000..=1_000_000)?;
             let span: i32 = u.int_in_range(1..=255)?;
@@ -205,16 +213,16 @@ fn generate_gpu_array(u: &mut Unstructured<'_>, kind: GpuEncodingKind) -> Result
             )
             .into_array();
             let compressor = BtrBlocksCompressorBuilder::empty()
+                .only_cuda_compatible()
                 .with_new_scheme(&FOR_V1)
                 .with_new_scheme(&BITPACKING_V1)
                 .build();
-            compressor
+            Ok(compressor
                 .compress(&source, &mut ctx)
-                .map_err(|_| arbitrary::Error::IncorrectFormat)
+                .vortex_expect("FoR compression on valid source must succeed"))
         }
         GpuEncodingKind::ZigZag => {
-            let len = arbitrary_gpu_len(u)?;
-            let len_i32 = i32::try_from(len).map_err(|_| arbitrary::Error::IncorrectFormat)?;
+            let len_i32 = i32::try_from(len).vortex_expect("GPU fuzz length fits in i32");
             let validity = arbitrary_gpu_validity(u, len)?;
             let span: i32 = u.int_in_range(2..=64)?;
             let source = PrimitiveArray::new(
@@ -223,15 +231,15 @@ fn generate_gpu_array(u: &mut Unstructured<'_>, kind: GpuEncodingKind) -> Result
             )
             .into_array();
             let compressor = BtrBlocksCompressorBuilder::empty()
+                .only_cuda_compatible()
                 .with_new_scheme(&ZigZagScheme)
                 .with_new_scheme(&BITPACKING_V1)
                 .build();
-            compressor
+            Ok(compressor
                 .compress(&source, &mut ctx)
-                .map_err(|_| arbitrary::Error::IncorrectFormat)
+                .vortex_expect("ZigZag compression on valid source must succeed"))
         }
         GpuEncodingKind::Alp => {
-            let len = arbitrary_gpu_len(u)?;
             let validity = arbitrary_gpu_validity(u, len)?;
             let scale = match u.int_in_range(0..=2)? {
                 0 => 10.0,
@@ -244,33 +252,33 @@ fn generate_gpu_array(u: &mut Unstructured<'_>, kind: GpuEncodingKind) -> Result
             )
             .into_array();
             let compressor = BtrBlocksCompressorBuilder::empty()
+                .only_cuda_compatible()
                 .with_new_scheme(&ALPScheme)
                 .with_new_scheme(&BITPACKING_V1)
                 .build();
-            compressor
+            Ok(compressor
                 .compress(&source, &mut ctx)
-                .map_err(|_| arbitrary::Error::IncorrectFormat)
+                .vortex_expect("ALP compression on valid source must succeed"))
         }
         GpuEncodingKind::AlpRd => {
-            let len = arbitrary_gpu_len(u)?;
             let validity = arbitrary_gpu_validity(u, len)?;
             let base: f64 = u.int_in_range(1..=100)? as f64;
             let source = PrimitiveArray::new(
-                Buffer::from_iter((0..len).map(|i| (base + (i as f64) * 0.123_456_789).sqrt())),
+                Buffer::from_iter((0..len).map(|i| (base + (i as f64) * 0.000_123_456_789).sqrt())),
                 validity,
             )
             .into_array();
             let compressor = BtrBlocksCompressorBuilder::empty()
+                .only_cuda_compatible()
                 .with_new_scheme(&ALPRDScheme)
                 .with_new_scheme(&BITPACKING_V1)
                 .build();
-            compressor
+            Ok(compressor
                 .compress(&source, &mut ctx)
-                .map_err(|_| arbitrary::Error::IncorrectFormat)
+                .vortex_expect("ALP-RD compression on valid source must succeed"))
         }
         GpuEncodingKind::RunEnd => {
-            let len = arbitrary_gpu_len(u)?;
-            let len_i32 = i32::try_from(len).map_err(|_| arbitrary::Error::IncorrectFormat)?;
+            let len_i32 = i32::try_from(len).vortex_expect("GPU fuzz length fits in i32");
             let validity = arbitrary_gpu_validity(u, len)?;
             let run_len = u.int_in_range(2i32..=64)?;
             let source = PrimitiveArray::new(
@@ -279,15 +287,15 @@ fn generate_gpu_array(u: &mut Unstructured<'_>, kind: GpuEncodingKind) -> Result
             )
             .into_array();
             let compressor = BtrBlocksCompressorBuilder::empty()
+                .only_cuda_compatible()
                 .with_new_scheme(&RunEndScheme)
                 .with_new_scheme(&BITPACKING_V1)
                 .build();
-            compressor
+            Ok(compressor
                 .compress(&source, &mut ctx)
-                .map_err(|_| arbitrary::Error::IncorrectFormat)
+                .vortex_expect("RunEnd compression on valid source must succeed"))
         }
         GpuEncodingKind::Sequence => {
-            let len = arbitrary_gpu_len(u)?;
             let base: i64 = u.int_in_range(-10_000..=10_000)?;
             let step: i64 = u.int_in_range(1..=16)?;
             let source = PrimitiveArray::new(
@@ -296,15 +304,15 @@ fn generate_gpu_array(u: &mut Unstructured<'_>, kind: GpuEncodingKind) -> Result
             )
             .into_array();
             let compressor = BtrBlocksCompressorBuilder::empty()
+                .only_cuda_compatible()
                 .with_new_scheme(&SequenceScheme)
                 .build();
-            compressor
+            Ok(compressor
                 .compress(&source, &mut ctx)
-                .map_err(|_| arbitrary::Error::IncorrectFormat)
+                .vortex_expect("Sequence compression on valid source must succeed"))
         }
         GpuEncodingKind::Delta => {
-            let len = arbitrary_gpu_len(u)?;
-            let len_u32 = u32::try_from(len).map_err(|_| arbitrary::Error::IncorrectFormat)?;
+            let len_u32 = u32::try_from(len).vortex_expect("GPU fuzz length fits in u32");
             let validity = arbitrary_gpu_validity(u, len)?;
             let base: u32 = u.int_in_range(0..=100_000)?;
             let mut current = base;
@@ -317,27 +325,28 @@ fn generate_gpu_array(u: &mut Unstructured<'_>, kind: GpuEncodingKind) -> Result
                 .collect();
             let source = PrimitiveArray::new(Buffer::from(values), validity).into_array();
             let compressor = BtrBlocksCompressorBuilder::empty()
+                .only_cuda_compatible()
                 .with_new_scheme(&DELTA)
                 .with_new_scheme(&BITPACKING_V1)
                 .build();
-            compressor
+            Ok(compressor
                 .compress(&source, &mut ctx)
-                .map_err(|_| arbitrary::Error::IncorrectFormat)
+                .vortex_expect("Delta compression on valid source must succeed"))
         }
         #[cfg(feature = "zstd")]
         GpuEncodingKind::Zstd => {
             let nullability: Nullability = u.arbitrary()?;
-            let source = arbitrary_compressible_strings(u, DType::Binary(nullability))?;
-            let mut builder = BtrBlocksCompressorBuilder::empty();
+            let source = arbitrary_compressible_strings(u, DType::Binary(nullability), len)?;
+            let mut builder = BtrBlocksCompressorBuilder::empty().only_cuda_compatible();
             builder = if u.arbitrary()? {
                 builder.with_new_scheme(&binary::ZstdScheme)
             } else {
                 builder.with_new_scheme(&binary::ZstdBuffersScheme)
             };
-            builder
+            Ok(builder
                 .build()
                 .compress(&source, &mut ctx)
-                .map_err(|_| arbitrary::Error::IncorrectFormat)
+                .vortex_expect("Zstd compression on valid source must succeed"))
         }
     }
 }
@@ -349,9 +358,9 @@ fn maybe_slice(u: &mut Unstructured<'_>, array: ArrayRef) -> Result<ArrayRef> {
     let len = array.len();
     let start = u.int_in_range(0..=len)?;
     let end = u.int_in_range(start..=len)?;
-    array
+    Ok(array
         .slice(start..end)
-        .map_err(|_| arbitrary::Error::IncorrectFormat)
+        .vortex_expect("GPU fuzzer slice on valid range must succeed"))
 }
 
 fn arbitrary_gpu_len(u: &mut Unstructured<'_>) -> Result<usize> {
@@ -376,8 +385,11 @@ fn arbitrary_gpu_validity(u: &mut Unstructured<'_>, len: usize) -> Result<Validi
     ))
 }
 
-fn arbitrary_compressible_strings(u: &mut Unstructured<'_>, dtype: DType) -> Result<ArrayRef> {
-    let len = arbitrary_gpu_len(u)?;
+fn arbitrary_compressible_strings(
+    u: &mut Unstructured<'_>,
+    dtype: DType,
+    len: usize,
+) -> Result<ArrayRef> {
     let nullable = dtype.is_nullable();
     let pattern: u64 = u.arbitrary()?;
     let prefix = match u.int_in_range(0..=2)? {
@@ -396,16 +408,15 @@ fn arbitrary_compressible_strings(u: &mut Unstructured<'_>, dtype: DType) -> Res
     Ok(array)
 }
 
-fn arbitrary_gpu_source_array(u: &mut Unstructured<'_>) -> Result<ArrayRef> {
+fn arbitrary_gpu_source_array(u: &mut Unstructured<'_>, len: usize) -> Result<ArrayRef> {
     let dtype = if u.arbitrary()? {
         arbitrary_gpu_string_dtype(u)?
     } else {
         arbitrary_gpu_primitive_dtype(u)?
     };
     if matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
-        return arbitrary_compressible_strings(u, dtype);
+        return arbitrary_compressible_strings(u, dtype, len);
     }
-    let len = arbitrary_gpu_len(u)?;
     Ok(ArbitraryArray::arbitrary_with_config(
         u,
         &ArbitraryArrayConfig {
@@ -428,7 +439,10 @@ fn arbitrary_gpu_string_dtype(u: &mut Unstructured<'_>) -> Result<DType> {
 
 /// Generate a dictionary whose codes are in range at valid positions and arbitrary, including far
 /// outside the dictionary, at null positions.
-fn arbitrary_dict_with_garbage_null_codes(u: &mut Unstructured<'_>) -> Result<ArrayRef> {
+fn arbitrary_dict_with_garbage_null_codes(
+    u: &mut Unstructured<'_>,
+    len: usize,
+) -> Result<ArrayRef> {
     let dtype = if u.arbitrary()? {
         arbitrary_gpu_string_dtype(u)?
     } else {
@@ -443,10 +457,9 @@ fn arbitrary_dict_with_garbage_null_codes(u: &mut Unstructured<'_>) -> Result<Ar
         },
     )?
     .0;
-    let len = arbitrary_gpu_len(u)?;
     let pattern: u64 = u.arbitrary()?;
     let valid: Vec<bool> = (0..len).map(|i| (pattern >> (i % 64)) & 1 != 0).collect();
-    let values_len = u32::try_from(values_len).map_err(|_| arbitrary::Error::IncorrectFormat)?;
+    let values_len = u32::try_from(values_len).vortex_expect("values_len fits in u32");
     let validity: Validity = valid.iter().copied().collect();
     let codes = match u.int_in_range(0..=2)? {
         0 => PrimitiveArray::new(
@@ -463,7 +476,7 @@ fn arbitrary_dict_with_garbage_null_codes(u: &mut Unstructured<'_>) -> Result<Ar
         ),
     };
     let dict = DictArray::try_new(codes.into_array(), values)
-        .map_err(|_| arbitrary::Error::IncorrectFormat)?;
+        .vortex_expect("DictArray with garbage null codes must be valid");
     Ok(dict.into_array())
 }
 
@@ -609,47 +622,100 @@ pub async fn run_compress_gpu(fuzz: FuzzCompressGpu) -> VortexFuzzResult<bool> {
 #[cfg(test)]
 mod tests {
     use arbitrary::Unstructured;
+    use vortex::encodings::fastlanes::BitPacked;
+    use vortex::encodings::fastlanes::BitPackedArrayExt;
+    use vortex::encodings::fastlanes::FoR;
+    use vortex::encodings::fastlanes::FoRArrayExt;
+    use vortex::encodings::fastlanes::FoRReferences;
     use vortex_array::Canonical;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::assert_arrays_eq;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
 
     use super::*;
 
+    fn assert_cuda_compatible_tree(array: &ArrayRef, context: &str) {
+        if let Some(bitpacked) = array.as_opt::<BitPacked>() {
+            assert!(
+                bitpacked.bit_widths().is_global(),
+                "CUDA requires global bit width for {context}:\n{}",
+                array.display_tree(),
+            );
+        }
+        if let Some(for_arr) = array.as_opt::<FoR>() {
+            assert!(
+                matches!(for_arr.references(), FoRReferences::Global(_)),
+                "CUDA requires global reference for {context}:\n{}",
+                array.display_tree(),
+            );
+        }
+        for child in array.children() {
+            assert_cuda_compatible_tree(&child, context);
+        }
+    }
+
     #[test]
     fn gpu_generator_covers_all_encodings_across_tile_boundaries() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let kinds = [
-            GpuEncodingKind::Dict,
-            GpuEncodingKind::DictGarbageNullCodes,
-            GpuEncodingKind::BtrBlocksCuda,
-            GpuEncodingKind::Fsst,
-            GpuEncodingKind::BitPacked,
-            GpuEncodingKind::FoR,
-            GpuEncodingKind::ZigZag,
-            GpuEncodingKind::Alp,
-            GpuEncodingKind::AlpRd,
-            GpuEncodingKind::RunEnd,
-            GpuEncodingKind::Sequence,
-            GpuEncodingKind::Delta,
+            (GpuEncodingKind::Dict, Some(&["vortex.dict"][..])),
+            (
+                GpuEncodingKind::DictGarbageNullCodes,
+                Some(&["vortex.dict"][..]),
+            ),
+            (GpuEncodingKind::BtrBlocksCuda, None),
+            (GpuEncodingKind::Fsst, Some(&["vortex.fsst"][..])),
+            (
+                GpuEncodingKind::BitPacked,
+                Some(&["fastlanes.bitpacked.v2"][..]),
+            ),
+            (GpuEncodingKind::FoR, Some(&["fastlanes.for.v2"][..])),
+            (GpuEncodingKind::ZigZag, Some(&["vortex.zigzag"][..])),
+            (GpuEncodingKind::Alp, Some(&["vortex.alp"][..])),
+            (GpuEncodingKind::AlpRd, Some(&["vortex.alprd"][..])),
+            (GpuEncodingKind::RunEnd, Some(&["vortex.runend"][..])),
+            (GpuEncodingKind::Sequence, Some(&["vortex.sequence"][..])),
+            (GpuEncodingKind::Delta, Some(&["fastlanes.delta"][..])),
             #[cfg(feature = "zstd")]
-            GpuEncodingKind::Zstd,
+            (
+                GpuEncodingKind::Zstd,
+                Some(&["vortex.zstd", "vortex.zstd_buffers"][..]),
+            ),
         ];
 
-        for (idx, kind) in kinds.into_iter().enumerate() {
-            // Seed with boundary-selecting entropy (selects 1025/2049/4096 tile boundaries).
-            let mut seed = [0x5Au8; 256];
-            seed[0] = u8::try_from(idx)?.wrapping_mul(17);
-            seed[1] = 1; // use boundary length
-            seed[2] = 12; // 2048
-            let mut u = Unstructured::new(&seed);
-            let array = generate_gpu_array(&mut u, kind)
-                .map_err(|err| vortex_err!("gpu generator failed for {kind:?}: {err}"))?;
-            let sliced = maybe_slice(&mut u, array)
-                .map_err(|err| vortex_err!("gpu slice failed for {kind:?}: {err}"))?;
-            let canonical = sliced.clone().execute::<Canonical>(&mut ctx)?;
-            assert_eq!(canonical.len(), sliced.len());
-            assert_eq!(canonical.dtype(), sliced.dtype());
+        for &len in &[0usize, 1, 1023, 1024, 1025, 2048, 2049, 4096] {
+            for (idx, &(kind, expected_ids)) in kinds.iter().enumerate() {
+                let mut seed = [0x5Au8; 256];
+                seed[0] = 0; // non-nullable so RunEnd runs are not split by alternating nulls
+                seed[1] = u8::try_from(idx)?.wrapping_mul(17);
+                let mut u = Unstructured::new(&seed);
+                let array = generate_gpu_array_with_len(&mut u, kind, len).map_err(|err| {
+                    vortex_err!("gpu generator failed for {kind:?} len={len}: {err}")
+                })?;
+                assert_eq!(array.len(), len, "length mismatch for {kind:?}");
+                assert_cuda_compatible_tree(&array, &format!("{kind:?} len={len}"));
+                if len >= 1024
+                    && len.is_multiple_of(1024)
+                    && let Some(expected) = expected_ids
+                {
+                    let id = array.encoding_id();
+                    assert!(
+                        expected.contains(&id.as_ref()),
+                        "expected {expected:?} for {kind:?} len={len}, got {id}:\n{}",
+                        array.display_tree(),
+                    );
+                }
+
+                let canonical = array.clone().execute::<Canonical>(&mut ctx)?.into_array();
+                if len > 1 {
+                    let start = len / 3;
+                    let end = (len * 2) / 3;
+                    let sliced = array.slice(start..end)?;
+                    let expected_slice = canonical.slice(start..end)?;
+                    assert_arrays_eq!(sliced, expected_slice, &mut ctx);
+                }
+            }
         }
         Ok(())
     }
