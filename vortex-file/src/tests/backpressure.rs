@@ -136,7 +136,10 @@ async fn estimate_stays_stable_and_finishes_at_file_size() -> VortexResult<()> {
     assert!(largest > 0, "expected a compression sample");
     let estimate = writer.estimated_size();
     let size = writer.finish().await?.size();
-    assert!(estimate.abs_diff(size) <= size / 5, "estimate {estimate}, size {size}");
+    assert!(
+        estimate.abs_diff(size) <= size / 5,
+        "estimate {estimate}, size {size}"
+    );
     assert_eq!(backpressure.pending_bytes(), 0);
     assert_eq!(backpressure.buffered_bytes(), 0);
     assert_eq!(backpressure.estimated_size(), buf.len() as u64);
@@ -203,6 +206,9 @@ async fn estimated_size_tracks_compressed_output(
 
     let estimate = writer.estimated_size();
     let size = writer.finish().await?.size();
-    assert!(estimate.abs_diff(size) <= size / 5, "estimate {estimate}, size {size}");
+    assert!(
+        estimate.abs_diff(size) <= size / 5,
+        "estimate {estimate}, size {size}"
+    );
     Ok(())
 }
