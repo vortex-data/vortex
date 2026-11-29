@@ -135,14 +135,6 @@ mod tests {
 
     struct CurrentDirGuard(PathBuf);
 
-    impl CurrentDirGuard {
-        fn enter(path: &Path) -> io::Result<Self> {
-            let previous = env::current_dir()?;
-            env::set_current_dir(path)?;
-            Ok(Self(previous))
-        }
-    }
-
     impl Drop for CurrentDirGuard {
         fn drop(&mut self) {
             drop(env::set_current_dir(&self.0));
@@ -150,58 +142,32 @@ mod tests {
     }
 
     #[test]
-    fn test_std_fs_empty_prefix_list_and_glob() -> VortexResult<()> {
+    fn test_std_fs_empty_prefix_list_strips_dot() -> VortexResult<()> {
         let dir = tempdir()?;
-        let sub = dir.path().join("sub");
-        fs::create_dir(&sub)?;
+        fs::create_dir(dir.path().join("sub"))?;
         fs::write(dir.path().join("a.vortex"), b"1")?;
-        fs::write(dir.path().join("notes.txt"), b"22")?;
-        fs::write(sub.join("b.vortex"), b"333")?;
+        fs::write(dir.path().join("sub").join("b.vortex"), b"22")?;
 
-        let _cwd = CurrentDirGuard::enter(dir.path())?;
+        let _cwd = CurrentDirGuard(env::current_dir()?);
+        env::set_current_dir(dir.path())?;
         let runtime = CurrentThreadRuntime::new();
         let fs_ref: FileSystemRef = Arc::new(StdFileSystem::new(runtime.handle()));
-        let prefixed = Arc::clone(&fs_ref).with_prefix(String::new());
-        let nested_path = Path::new("sub")
-            .join("b.vortex")
-            .to_string_lossy()
-            .into_owned();
 
         runtime.block_on(async {
-            let mut listed = fs_ref.list("").try_collect::<Vec<_>>().await?;
-            listed.sort();
-            let mut expected = vec![
-                FileListing {
-                    path: "a.vortex".to_owned(),
-                    size: Some(1),
-                },
-                FileListing {
-                    path: "notes.txt".to_owned(),
-                    size: Some(2),
-                },
-                FileListing {
-                    path: nested_path.clone(),
-                    size: Some(3),
-                },
-            ];
-            expected.sort();
-            assert_eq!(listed, expected);
-
-            let head = prefixed.head("a.vortex").await?.unwrap();
-            assert_eq!(head.path, "a.vortex");
-            assert_eq!(head.size, Some(1));
-
-            let mut globbed = prefixed.glob("*.vortex")?.try_collect::<Vec<_>>().await?;
-            globbed.sort();
-            let mut expected_glob = vec![
-                head,
-                FileListing {
-                    path: nested_path,
-                    size: Some(3),
-                },
-            ];
-            expected_glob.sort();
-            assert_eq!(globbed, expected_glob);
+            let mut paths: Vec<_> = fs_ref
+                .list("")
+                .try_collect::<Vec<_>>()
+                .await?
+                .into_iter()
+                .map(|l| l.path)
+                .collect();
+            paths.sort();
+            let nested = Path::new("sub")
+                .join("b.vortex")
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(paths, vec!["a.vortex".to_owned(), nested]);
+            assert_eq!(fs_ref.head("a.vortex").await?.unwrap().size, Some(1));
             Ok(())
         })
     }

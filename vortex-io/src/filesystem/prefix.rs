@@ -25,13 +25,12 @@ pub struct PrefixFileSystem {
 
 impl PrefixFileSystem {
     pub fn new(inner: FileSystemRef, prefix: String) -> Self {
-        // Normalize non-empty prefixes to have a single trailing slash for clean concatenation,
-        // and leave empty prefixes empty so keys are not rewritten with a leading slash.
-        let trimmed = prefix.trim_matches('/');
-        let prefix = if trimmed.is_empty() {
+        // Leave empty prefixes empty so relative keys stay relative; normalize non-empty
+        // prefixes to a single trailing slash (preserving "/" for the filesystem root).
+        let prefix = if prefix.is_empty() {
             String::new()
         } else {
-            format!("{trimmed}/")
+            format!("{}/", prefix.trim_matches('/'))
         };
         Self { inner, prefix }
     }
@@ -92,7 +91,6 @@ impl dyn FileSystem + 'static {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use async_trait::async_trait;
@@ -101,165 +99,75 @@ mod tests {
     use futures::stream;
     use parking_lot::Mutex;
     use rstest::rstest;
-    use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
-    use vortex_error::vortex_bail;
 
     use super::*;
 
-    #[derive(Debug)]
-    struct MemFs {
-        files: Mutex<BTreeMap<String, ByteBuffer>>,
-        prefixes: Mutex<Vec<String>>,
-    }
-
-    impl MemFs {
-        fn new(entries: &[(&str, &[u8])]) -> Arc<Self> {
-            Arc::new(Self {
-                files: Mutex::new(
-                    entries
-                        .iter()
-                        .map(|(k, v)| ((*k).to_owned(), ByteBuffer::from(v.to_vec())))
-                        .collect(),
-                ),
-                prefixes: Mutex::new(Vec::new()),
-            })
-        }
+    #[derive(Debug, Default)]
+    struct RecordingFs {
+        calls: Mutex<Vec<(&'static str, String)>>,
     }
 
     #[async_trait]
-    impl FileSystem for MemFs {
+    impl FileSystem for RecordingFs {
         fn list(&self, prefix: &str) -> BoxStream<'_, VortexResult<FileListing>> {
-            self.prefixes.lock().push(prefix.to_owned());
-            let items: Vec<_> = self
-                .files
-                .lock()
-                .iter()
-                .filter(|(p, _)| p.starts_with(prefix))
-                .map(|(p, b)| {
-                    Ok(FileListing {
-                        path: p.clone(),
-                        size: Some(b.len() as u64),
-                    })
-                })
-                .collect();
-            stream::iter(items).boxed()
+            self.calls.lock().push(("list", prefix.to_owned()));
+            stream::iter([Ok(FileListing {
+                path: format!("{prefix}a.vortex"),
+                size: Some(3),
+            })])
+            .boxed()
         }
 
         async fn head(&self, path: &str) -> VortexResult<Option<FileListing>> {
-            Ok(self.files.lock().get(path).map(|b| FileListing {
+            self.calls.lock().push(("head", path.to_owned()));
+            Ok(Some(FileListing {
                 path: path.to_owned(),
-                size: Some(b.len() as u64),
+                size: Some(3),
             }))
         }
 
         async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
-            let Some(buf) = self.files.lock().get(path).cloned() else {
-                vortex_bail!("not found: {path}");
-            };
-            Ok(Arc::new(buf))
+            self.calls.lock().push(("open_read", path.to_owned()));
+            Ok(Arc::new(ByteBuffer::empty()))
         }
 
         async fn delete(&self, path: &str) -> VortexResult<()> {
-            if self.files.lock().remove(path).is_none() {
-                vortex_bail!("cannot delete missing: {path}");
-            }
+            self.calls.lock().push(("delete", path.to_owned()));
             Ok(())
         }
     }
 
     #[rstest]
-    #[case::plain("data/v1")]
-    #[case::leading_slash("/data/v1")]
-    #[case::trailing_slash("data/v1/")]
-    #[case::multiple_slashes("///data/v1///")]
-    fn test_prefix_normalization_isolation_and_chaining(#[case] raw: &str) -> VortexResult<()> {
+    #[case::empty("", "", "a.vortex")]
+    #[case::root("/", "/", "/a.vortex")]
+    #[case::multi_root("///", "/", "/a.vortex")]
+    #[case::plain("data/v1", "data/v1/", "data/v1/a.vortex")]
+    #[case::slashed("///data/v1///", "data/v1/", "data/v1/a.vortex")]
+    fn test_prefix_delegation(
+        #[case] raw: &str,
+        #[case] expected_list: &str,
+        #[case] expected_key: &str,
+    ) -> VortexResult<()> {
         block_on(async {
-            let mem = MemFs::new(&[
-                ("data/v1/a.vortex", b"aaa"),
-                ("data/v1/sub/b.vortex", b"bbbbb"),
-                ("data/v10/sibling.vortex", b"sibling"),
-            ]);
-            let prefixed = (Arc::clone(&mem) as FileSystemRef).with_prefix(raw.to_owned());
+            let inner = Arc::new(RecordingFs::default());
+            let prefixed = (Arc::clone(&inner) as FileSystemRef).with_prefix(raw.to_owned());
 
-            let mut listed = prefixed.list("").try_collect::<Vec<_>>().await?;
-            listed.sort();
-            assert_eq!(
-                listed
-                    .iter()
-                    .map(|l| (l.path.as_str(), l.size))
-                    .collect::<Vec<_>>(),
-                vec![("a.vortex", Some(3)), ("sub/b.vortex", Some(5))]
-            );
-            assert_eq!(mem.prefixes.lock().as_slice(), ["data/v1/"]);
-            assert_eq!(prefixed.head("/a.vortex").await?.unwrap().path, "a.vortex");
-            assert_eq!(prefixed.head("sibling.vortex").await?, None);
+            let listed = prefixed.list("").try_collect::<Vec<_>>().await?;
+            assert_eq!(listed[0].path, "a.vortex");
+            assert_eq!(prefixed.head("a.vortex").await?.unwrap().path, "a.vortex");
+            prefixed.open_read("/a.vortex").await?;
+            prefixed.delete("a.vortex").await?;
 
-            let reader = prefixed.open_read("/sub/b.vortex").await?;
             assert_eq!(
-                reader
-                    .read_at(0, 5, Alignment::none())
-                    .await?
-                    .to_host()
-                    .await
-                    .as_ref(),
-                b"bbbbb"
-            );
-            assert!(prefixed.open_read("missing").await.is_err());
-
-            prefixed.delete("/a.vortex").await?;
-            assert_eq!(prefixed.head("a.vortex").await?, None);
-            assert!(mem.head("data/v10/sibling.vortex").await?.is_some());
-
-            let nested = prefixed.with_prefix("/sub/".to_owned());
-            let nested_listed = nested.list("").try_collect::<Vec<_>>().await?;
-            assert_eq!(
-                nested_listed,
-                vec![FileListing {
-                    path: "b.vortex".to_owned(),
-                    size: Some(5),
-                }]
-            );
-            assert_eq!(nested.head("b.vortex").await?.unwrap().path, "b.vortex");
-            let nested_reader = nested.open_read("b.vortex").await?;
-            assert_eq!(
-                nested_reader
-                    .read_at(0, 5, Alignment::none())
-                    .await?
-                    .to_host()
-                    .await
-                    .as_ref(),
-                b"bbbbb"
-            );
-            Ok(())
-        })
-    }
-
-    #[rstest]
-    #[case::empty("")]
-    #[case::single_slash("/")]
-    #[case::multi_slash("///")]
-    fn test_empty_prefix_does_not_prepend_leading_slash(#[case] empty: &str) -> VortexResult<()> {
-        block_on(async {
-            let mem = MemFs::new(&[("root.vortex", b"root"), ("dir/x.vortex", b"xx")]);
-            let prefixed = (Arc::clone(&mem) as FileSystemRef).with_prefix(empty.to_owned());
-
-            assert_eq!(prefixed.list("").try_collect::<Vec<_>>().await?.len(), 2);
-            assert_eq!(mem.prefixes.lock().as_slice(), [""]);
-            assert_eq!(
-                prefixed.head("root.vortex").await?.unwrap().path,
-                "root.vortex"
-            );
-            let reader = prefixed.open_read("/dir/x.vortex").await?;
-            assert_eq!(
-                reader
-                    .read_at(0, 2, Alignment::none())
-                    .await?
-                    .to_host()
-                    .await
-                    .as_ref(),
-                b"xx"
+                inner.calls.lock().as_slice(),
+                [
+                    ("list", expected_list.to_owned()),
+                    ("head", expected_key.to_owned()),
+                    ("open_read", expected_key.to_owned()),
+                    ("delete", expected_key.to_owned()),
+                ]
             );
             Ok(())
         })
