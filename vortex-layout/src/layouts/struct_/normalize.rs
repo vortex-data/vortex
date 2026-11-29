@@ -65,6 +65,15 @@ pub(super) fn normalize_field(
         return Ok(array);
     }
 
+    if array.dtype().is_int() {
+        // The integer compressor can store just the non-null values. Keep that option when
+        // every hidden row is already null, including in chunks with no visible rows.
+        let valid = array.validity()?.execute_mask(array.len(), ctx)?;
+        if valid.bitand_not(visible).all_false() {
+            return Ok(array);
+        }
+    }
+
     // Hidden Arrow values can contain arbitrary bytes. Give them a common, valid value.
     let defaults = ConstantArray::new(Scalar::zero_value(array.dtype()), array.len()).into_array();
     if visible.all_false() {
@@ -142,6 +151,16 @@ mod tests {
         ])
         .into_array();
         assert_arrays_eq!(inner.unmasked_field(0), &expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_integer_nulls_when_every_hidden_row_is_already_null() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = PrimitiveArray::from_option_iter([Some(7i32), None, None]).into_array();
+        let visible = Mask::from_iter([true, false, true]);
+        let result = normalize_field(input.clone(), &visible, &mut ctx)?;
+        assert_arrays_eq!(result, input, &mut ctx);
         Ok(())
     }
 
