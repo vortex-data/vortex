@@ -36,7 +36,7 @@ public final class Scan implements Iterator<Partition>, AutoCloseable {
     private boolean closed;
 
     private Scan(Session session, long pointer) {
-        if (pointer == 0) {
+        if (pointer <= 0) {
             throw new IllegalArgumentException("invalid scan pointer");
         }
         this.session = session;
@@ -69,6 +69,7 @@ public final class Scan implements Iterator<Partition>, AutoCloseable {
             NativeScan.arrowSchema(session.nativePointer(), pointer, schema.memoryAddress());
             return Data.importSchema(allocator, schema, null);
         } finally {
+            Reference.reachabilityFence(session);
             Reference.reachabilityFence(this);
         }
     }
@@ -83,11 +84,15 @@ public final class Scan implements Iterator<Partition>, AutoCloseable {
         if (closed) {
             throw new IllegalStateException("scan is closed");
         }
-        if (!primed) {
-            nextPartitionPointer.set(NativeScan.nextPartition(pointer));
-            primed = true;
+        try {
+            if (!primed) {
+                nextPartitionPointer.set(NativeScan.nextPartition(pointer));
+                primed = true;
+            }
+            return nextPartitionPointer.get() > 0;
+        } finally {
+            Reference.reachabilityFence(this);
         }
-        return nextPartitionPointer.get() != 0;
     }
 
     /**

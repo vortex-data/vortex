@@ -45,6 +45,7 @@ use vortex::dtype::half::f16;
 use vortex::encodings::uuid::Uuid;
 use vortex::encodings::uuid::UuidMetadata;
 use vortex::error::VortexResult;
+use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::expr::Expression;
 use vortex::expr::ScalarFnExprExt;
@@ -105,10 +106,11 @@ fn into_raw(expr: Expression) -> jlong {
     Box::into_raw(Box::new(expr)) as jlong
 }
 
-/// SAFETY: pointer must originate from [`into_raw`] and not yet be freed.
-unsafe fn expr_ref<'a>(ptr: jlong) -> &'a Expression {
-    debug_assert!(ptr != 0, "null expression pointer");
-    unsafe { &*(ptr as *const Expression) }
+/// SAFETY: pointer must originate from [`into_raw`] and not yet be freed (or `<= 0`, which is
+/// rejected with an error).
+pub(crate) unsafe fn expr_ref<'a>(ptr: jlong) -> VortexResult<&'a Expression> {
+    vortex_ensure!(ptr > 0, "invalid expression pointer");
+    Ok(unsafe { &*(ptr as *const Expression) })
 }
 
 fn parse_op(op: jbyte) -> Result<BinaryOperator, JNIError> {
@@ -166,7 +168,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_free(
     _class: JClass,
     pointer: jlong,
 ) {
-    if pointer == 0 {
+    if pointer <= 0 {
         return;
     }
     // SAFETY: pointer was created via `into_raw` above.
@@ -199,7 +201,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_getItem(
     try_or_throw(&mut env, |env| {
         let field: String = name.try_to_string(env)?;
         let field: FieldName = Arc::<str>::from(field.as_str()).into();
-        let child = unsafe { expr_ref(child) }.clone();
+        let child = unsafe { expr_ref(child) }?.clone();
         Ok(into_raw(get_item(field, child)))
     })
 }
@@ -220,7 +222,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_select(
             let name: String = s.try_to_string(env)?;
             fields.push(Arc::<str>::from(name.as_str()).into());
         }
-        let child = unsafe { expr_ref(child) }.clone();
+        let child = unsafe { expr_ref(child) }?.clone();
         Ok(into_raw(select(fields, child)))
     })
 }
@@ -246,7 +248,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_pack(
             let expr_ptr = *expressions.get(idx).ok_or_else(|| -> JNIError {
                 vortex_err!("missing pack expression child").into()
             })?;
-            let expr = unsafe { expr_ref(expr_ptr) }.clone();
+            let expr = unsafe { expr_ref(expr_ptr) }?.clone();
 
             elements.push((name, expr));
         }
@@ -306,10 +308,9 @@ fn collect_operands(
     operands: &JLongArray,
 ) -> Result<Vec<Expression>, JNIError> {
     let ptrs = unsafe { operands.get_elements(env, ReleaseMode::NoCopyBack) }?;
-    Ok(ptrs
-        .iter()
-        .map(|ptr| unsafe { expr_ref(*ptr) }.clone())
-        .collect())
+    ptrs.iter()
+        .map(|ptr| Ok(unsafe { expr_ref(*ptr) }?.clone()))
+        .collect()
 }
 
 #[unsafe(no_mangle)]
@@ -322,8 +323,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_binary(
 ) -> jlong {
     try_or_throw(&mut env, |_| {
         let operator = parse_op(op)?;
-        let lhs = unsafe { expr_ref(lhs) }.clone();
-        let rhs = unsafe { expr_ref(rhs) }.clone();
+        let lhs = unsafe { expr_ref(lhs) }?.clone();
+        let rhs = unsafe { expr_ref(rhs) }?.clone();
         Ok(into_raw(binary(operator, lhs, rhs)))
     })
 }
@@ -342,8 +343,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_compare(
             throw_runtime!("operator code {op} is not a comparison operator");
         };
         let mode = parse_compare_mode(float_order)?;
-        let lhs = unsafe { expr_ref(lhs) }.clone();
-        let rhs = unsafe { expr_ref(rhs) }.clone();
+        let lhs = unsafe { expr_ref(lhs) }?.clone();
+        let rhs = unsafe { expr_ref(rhs) }?.clone();
         Ok(into_raw(compare_with_mode(operator, mode, lhs, rhs)))
     })
 }
@@ -380,64 +381,74 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_spatial(
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeExpression_not(
-    _env: EnvUnowned,
+    mut env: EnvUnowned,
     _class: JClass,
     child: jlong,
 ) -> jlong {
-    let child = unsafe { expr_ref(child) }.clone();
-    into_raw(not(child))
+    try_or_throw(&mut env, |_| {
+        let child = unsafe { expr_ref(child) }?.clone();
+        Ok(into_raw(not(child)))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeExpression_isNull(
-    _env: EnvUnowned,
+    mut env: EnvUnowned,
     _class: JClass,
     child: jlong,
 ) -> jlong {
-    let child = unsafe { expr_ref(child) }.clone();
-    into_raw(is_null(child))
+    try_or_throw(&mut env, |_| {
+        let child = unsafe { expr_ref(child) }?.clone();
+        Ok(into_raw(is_null(child)))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeExpression_isNotNull(
-    _env: EnvUnowned,
+    mut env: EnvUnowned,
     _class: JClass,
     child: jlong,
 ) -> jlong {
-    let child = unsafe { expr_ref(child) }.clone();
-    into_raw(is_not_null(child))
+    try_or_throw(&mut env, |_| {
+        let child = unsafe { expr_ref(child) }?.clone();
+        Ok(into_raw(is_not_null(child)))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeExpression_mask(
-    _env: EnvUnowned,
+    mut env: EnvUnowned,
     _class: JClass,
     child: jlong,
     mask_expr: jlong,
 ) -> jlong {
-    let child = unsafe { expr_ref(child) }.clone();
-    let mask_expr = unsafe { expr_ref(mask_expr) }.clone();
-    into_raw(mask(child, mask_expr))
+    try_or_throw(&mut env, |_| {
+        let child = unsafe { expr_ref(child) }?.clone();
+        let mask_expr = unsafe { expr_ref(mask_expr) }?.clone();
+        Ok(into_raw(mask(child, mask_expr)))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeExpression_like(
-    _env: EnvUnowned,
+    mut env: EnvUnowned,
     _class: JClass,
     child: jlong,
     pattern: jlong,
     negated: jboolean,
     case_insensitive: jboolean,
 ) -> jlong {
-    let child = unsafe { expr_ref(child) }.clone();
-    let pattern = unsafe { expr_ref(pattern) }.clone();
-    into_raw(Like.new_expr(
-        LikeOptions {
-            negated,
-            case_insensitive,
-        },
-        [child, pattern],
-    ))
+    try_or_throw(&mut env, |_| {
+        let child = unsafe { expr_ref(child) }?.clone();
+        let pattern = unsafe { expr_ref(pattern) }?.clone();
+        Ok(into_raw(Like.new_expr(
+            LikeOptions {
+                negated,
+                case_insensitive,
+            },
+            [child, pattern],
+        )))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -451,9 +462,9 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_between(
     upper_strict: jboolean,
 ) -> jlong {
     try_or_throw(&mut env, |_| {
-        let value = unsafe { expr_ref(value) }.clone();
-        let lower = unsafe { expr_ref(lower) }.clone();
-        let upper = unsafe { expr_ref(upper) }.clone();
+        let value = unsafe { expr_ref(value) }?.clone();
+        let lower = unsafe { expr_ref(lower) }?.clone();
+        let upper = unsafe { expr_ref(upper) }?.clone();
         Ok(into_raw(between(
             value,
             lower,
@@ -497,8 +508,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_listContains(
 ) -> jlong {
     try_or_throw(&mut env, |_| {
         let compare_mode = parse_compare_mode(float_order)?;
-        let list = unsafe { expr_ref(list) }.clone();
-        let needle = unsafe { expr_ref(needle) }.clone();
+        let list = unsafe { expr_ref(list) }?.clone();
+        let needle = unsafe { expr_ref(needle) }?.clone();
 
         Ok(into_raw(list_contains_opts(
             list,
@@ -877,7 +888,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalUuid(
 ///
 /// SAFETY: `ptr` must satisfy the contract of [`expr_ref`].
 unsafe fn literal_scalar<'a>(ptr: jlong, role: &str) -> Result<&'a Scalar, JNIError> {
-    let expr = unsafe { expr_ref(ptr) };
+    let expr = unsafe { expr_ref(ptr) }?;
     expr.as_opt::<Literal>()
         .ok_or_else(|| vortex_err!("{role} must be a literal expression, got {expr}").into())
 }
@@ -1274,7 +1285,14 @@ mod tests {
 
     use super::bulk_list_element;
     use super::decimal_value_from_be_bytes;
+    use super::expr_ref;
     use crate::errors::JNIError;
+
+    #[test]
+    fn test_expr_ref_rejects_null_and_negative_pointers() {
+        assert!(unsafe { expr_ref(0) }.is_err());
+        assert!(unsafe { expr_ref(-1) }.is_err());
+    }
 
     /// A bulk value for a temporal element is a count of its unit, which is the storage value.
     #[rstest]

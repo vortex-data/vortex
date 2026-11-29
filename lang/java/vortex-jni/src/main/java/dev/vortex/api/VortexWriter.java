@@ -9,6 +9,7 @@ import dev.vortex.jni.NativeBuffers;
 import dev.vortex.jni.NativeWriter;
 import java.io.IOException;
 import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -49,7 +50,7 @@ public final class VortexWriter implements AutoCloseable {
     private double finalCompressionRatio = 1.0;
 
     private VortexWriter(long pointer, Schema arrowSchema) {
-        if (pointer == 0) {
+        if (pointer <= 0) {
             throw new IllegalArgumentException("invalid writer pointer");
         }
         this.pointer = pointer;
@@ -192,6 +193,7 @@ public final class VortexWriter implements AutoCloseable {
                 }
                 return new VortexWriter(pointer, arrowSchema);
             } finally {
+                Reference.reachabilityFence(session);
                 // Native code takes and releases the schema. If it failed before it took the schema, release it here.
                 if (ffi.snapshot().release != 0) {
                     ffi.release();
