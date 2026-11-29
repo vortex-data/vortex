@@ -958,7 +958,14 @@ fn test_onpair_hegel_encoding_harness(tc: TestCase) {
 #[cfg_attr(miri, ignore)]
 fn test_onpair_dict_dense_repeated_takes(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
-    let raw_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(48));
+    // Draw >= 1024 values (MIN_GATHER_LEN) most of the time so OnPair's specialized TakeExecute
+    // kernel (both `take_referenced` for dense repeated takes and `take_token_runs`) is exercised.
+    let large = tc.draw(gs::integers::<u8>().max_value(3)) != 0;
+    let raw_len = if large {
+        tc.draw(gs::integers::<usize>().min_value(1024).max_value(1152))
+    } else {
+        tc.draw(gs::integers::<usize>().min_value(1).max_value(48))
+    };
     let val_nullability = if tc.draw(gs::booleans()) {
         Nullability::Nullable
     } else {
@@ -968,7 +975,18 @@ fn test_onpair_dict_dense_repeated_takes(tc: TestCase) {
     let val_mask = val_validity
         .execute_mask(raw_len, &mut ctx)
         .vortex_expect("values mask");
-    let strings = draw_onpair_strings(&tc, raw_len);
+    let pool_len = raw_len.min(32);
+    let pool = draw_onpair_strings(&tc, pool_len);
+    let strings: Vec<String> = (0..raw_len)
+        .map(|i| {
+            let base = &pool[i % pool_len];
+            if i < pool_len {
+                base.clone()
+            } else {
+                format!("{base}_{i:04x}")
+            }
+        })
+        .collect();
     let canonical_raw = VarBinViewArray::from_iter(
         strings
             .iter()
@@ -981,10 +999,12 @@ fn test_onpair_dict_dense_repeated_takes(tc: TestCase) {
         onpair_compress(&canonical_raw, DEFAULT_CONFIG, &mut ctx).vortex_expect("onpair_compress");
 
     let (encoded_vals, canonical_vals) = if raw_len > 1 && tc.draw(gs::booleans()) {
-        let start = tc.draw(gs::integers::<usize>().max_value(raw_len - 1));
+        let min_slice = if large { 1024 } else { 1 };
+        let max_start = raw_len - min_slice;
+        let start = tc.draw(gs::integers::<usize>().max_value(max_start));
         let end = tc.draw(
             gs::integers::<usize>()
-                .min_value(start + 1)
+                .min_value(start + min_slice)
                 .max_value(raw_len),
         );
         (
@@ -1002,25 +1022,39 @@ fn test_onpair_dict_dense_repeated_takes(tc: TestCase) {
     };
 
     let vals_len = canonical_vals.len();
-    // Draw more codes than distinct values so take paths exercise heavy code repetition.
-    let codes_len = tc.draw(gs::integers::<usize>().max_value(160));
-    let raw_codes: Vec<u16> = if codes_len == 0 {
-        Vec::new()
-    } else {
-        let max_code = u16::try_from(vals_len - 1).vortex_expect("fits u16");
+    // Draw dense repeated codes (>= vals_len / 4 when large) so take_referenced is hit.
+    let codes_len = if large {
         tc.draw(
-            gs::vecs(gs::integers::<u16>().max_value(max_code))
-                .min_size(codes_len)
-                .max_size(codes_len),
+            gs::integers::<usize>()
+                .min_value(vals_len / 4)
+                .max_value(vals_len + 128),
         )
+    } else {
+        tc.draw(gs::integers::<usize>().max_value(160))
     };
+    let code_width = tc.draw(gs::integers::<u8>().max_value(3));
+    let max_code = if code_width == 0 {
+        u16::try_from((vals_len - 1).min(usize::from(u8::MAX))).vortex_expect("fits u16")
+    } else {
+        u16::try_from(vals_len - 1).vortex_expect("fits u16")
+    };
+    // Pick a small set of hot indices to guarantee heavy repetition while keeping draws small.
+    let hot_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(16));
+    let hot_indices: Vec<u16> = tc.draw(
+        gs::vecs(gs::integers::<u16>().max_value(max_code))
+            .min_size(hot_count)
+            .max_size(hot_count),
+    );
+    let raw_codes: Vec<u16> = (0..codes_len)
+        .map(|i| hot_indices[(i.wrapping_mul(7).wrapping_add(i / hot_count)) % hot_count])
+        .collect();
     let codes_nullability = if tc.draw(gs::booleans()) {
         Nullability::Nullable
     } else {
         Nullability::NonNullable
     };
     let codes_validity = draw_validity_for(&tc, codes_nullability, codes_len);
-    let codes = match tc.draw(gs::integers::<u8>().max_value(3)) {
+    let codes = match code_width {
         0 => PrimitiveArray::new(
             Buffer::from_iter(
                 raw_codes
@@ -1043,10 +1077,22 @@ fn test_onpair_dict_dense_repeated_takes(tc: TestCase) {
         .into_array(),
     };
 
-    let dict = DictArray::try_new(codes.clone(), encoded_vals)
+    let expected = canonical_vals
+        .take(codes.clone())
+        .vortex_expect("canonical take");
+
+    // Directly exercise OnPair's TakeExecute kernel on the >= 1024-row specialized path.
+    if vals_len >= 1024
+        && let Some(onpair_view) = encoded_vals.as_opt::<OnPair>()
+        && let Some(taken) = <OnPair as TakeExecute>::take(onpair_view, &codes, &mut ctx)
+            .vortex_expect("onpair take kernel")
+    {
+        assert_arrays_eq!(taken, &expected, &mut ctx);
+    }
+
+    let dict = DictArray::try_new(codes, encoded_vals)
         .vortex_expect("dict onpair")
         .into_array();
-    let expected = canonical_vals.take(codes).vortex_expect("canonical take");
 
     let (dict, expected) = if codes_len > 0 && tc.draw(gs::booleans()) {
         let a = tc.draw(gs::integers::<usize>().max_value(codes_len));

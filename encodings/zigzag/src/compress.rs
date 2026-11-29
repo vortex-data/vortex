@@ -264,12 +264,24 @@ mod tests {
         };
 
         // Exercise owned in-place decode (#12048) on a uniquely owned encoded buffer.
-        let owned_encoded = zigzag_encode(prim.as_view())
-            .vortex_expect("zigzag_encode")
-            .into_array();
+        let owned_encoded = zigzag_encode(prim.as_view()).vortex_expect("zigzag_encode");
+        let encoded_ptr = owned_encoded
+            .encoded()
+            .as_::<Primitive>()
+            .buffer_handle()
+            .to_host_sync()
+            .as_ptr() as usize;
         let owned_decoded = owned_encoded
+            .into_array()
             .execute::<PrimitiveArray>(&mut ctx)
             .vortex_expect("owned zigzag decode");
+        if !prim.is_empty() {
+            assert_eq!(
+                owned_decoded.buffer_handle().to_host_sync().as_ptr() as usize,
+                encoded_ptr,
+                "uniquely owned ZigZagArray should decode in place"
+            );
+        }
         assert_arrays_eq!(owned_decoded, &prim, &mut ctx);
 
         // Exercise shared Arc out-of-place decode, slicing, serde, compare, and chained ops.

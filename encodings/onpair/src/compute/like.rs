@@ -380,7 +380,8 @@ mod tests {
         // Pick a literal slice from an actual row (crossing token boundaries), an escaped
         // metacharacter sequence, or a ~254-byte boundary substring.
         let sample_row = &rows[tc.draw(gs::integers::<usize>().max_value(len - 1))];
-        let pattern_str = match tc.draw(gs::integers::<u8>().max_value(6)) {
+        let pattern_branch = tc.draw(gs::integers::<u8>().max_value(6));
+        let pattern_str = match pattern_branch {
             0 => "%".to_owned(),
             1 => {
                 // Substring crossing arbitrary char boundaries of a corpus row.
@@ -436,12 +437,12 @@ mod tests {
         } else {
             Nullability::NonNullable
         };
-        let pat_scalar = if pat_nullability == Nullability::Nullable
-            && tc.draw(gs::integers::<u8>().max_value(5)) == 0
-        {
+        let is_null_pat = pat_nullability == Nullability::Nullable
+            && tc.draw(gs::integers::<u8>().max_value(5)) == 0;
+        let pat_scalar = if is_null_pat {
             Scalar::null(DType::Utf8(Nullability::Nullable))
         } else {
-            Scalar::utf8(pattern_str, pat_nullability)
+            Scalar::utf8(pattern_str.clone(), pat_nullability)
         };
         let pat_arr = ConstantArray::new(pat_scalar, encoded.len()).into_array();
         let options = LikeOptions {
@@ -462,12 +463,39 @@ mod tests {
             &mut ctx
         );
 
-        if let Some(onpair_view) = encoded.as_opt::<OnPair>()
-            && let Some(kernel_out) =
-                <OnPair as LikeKernel>::like(onpair_view, &pat_arr, options, &mut ctx)
-                    .vortex_expect("like kernel")
-        {
-            assert_arrays_eq!(kernel_out, expected, &mut ctx);
+        if let Some(onpair_view) = encoded.as_opt::<OnPair>() {
+            let kernel_out = <OnPair as LikeKernel>::like(onpair_view, &pat_arr, options, &mut ctx)
+                .vortex_expect("like kernel");
+            if !options.case_insensitive && !is_null_pat {
+                match Pattern::parse(pattern_str.as_bytes()) {
+                    Some(Pattern::Any | Pattern::Equals(_) | Pattern::StartsWith(_)) => {
+                        let kernel_out = kernel_out
+                            .vortex_expect("OnPair LikeKernel should push down parsed pattern");
+                        assert_arrays_eq!(kernel_out, &expected, &mut ctx);
+                    }
+                    Some(Pattern::Contains(lit))
+                        if pattern_branch == 2
+                            && include_long
+                            && !lit.is_empty()
+                            && lit.len() <= 254 =>
+                    {
+                        let kernel_out = kernel_out.vortex_expect(
+                            "OnPair LikeKernel should push down <= 254-byte ContainsScan",
+                        );
+                        assert_arrays_eq!(kernel_out, &expected, &mut ctx);
+                    }
+                    Some(Pattern::Contains(_)) => {
+                        if let Some(kernel_out) = kernel_out {
+                            assert_arrays_eq!(kernel_out, &expected, &mut ctx);
+                        }
+                    }
+                    None => {
+                        assert!(kernel_out.is_none());
+                    }
+                }
+            } else if let Some(kernel_out) = kernel_out {
+                assert_arrays_eq!(kernel_out, &expected, &mut ctx);
+            }
         }
     }
 }
