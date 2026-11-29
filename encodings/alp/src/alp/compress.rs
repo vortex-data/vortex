@@ -301,6 +301,13 @@ where
     let validity = values.validity()?;
     let validity_mask = validity.execute_mask(len, ctx)?;
 
+    if matches!(validity_mask, Mask::AllFalse(_)) {
+        let exponents = exponents.unwrap_or(Exponents { e: 0, f: 0 });
+        let encoded_array =
+            PrimitiveArray::new(Buffer::<T::ALPInt>::zeroed(len), validity).into_array();
+        return Ok((exponents, encoded_array, None));
+    }
+
     // Encode straight into a Vortex buffer, so that the encoded array owns its values rather than
     // adopting a `Vec` allocated by the encoder.
     let mut encoded = BufferMut::<T::ALPInt>::with_capacity(len);
@@ -313,12 +320,7 @@ where
     let mut chunk_offsets = Vec::with_capacity(len.div_ceil(ENCODE_CHUNK_SIZE));
 
     let exponents = match validity_mask {
-        Mask::AllFalse(_) => {
-            let exponents = exponents.unwrap_or(Exponents { e: 0, f: 0 });
-            let encoded_array =
-                PrimitiveArray::new(Buffer::<T::ALPInt>::zeroed(len), validity).into_array();
-            return Ok((exponents, encoded_array, None));
-        }
+        Mask::AllFalse(_) => unreachable!("handled above"),
         Mask::AllTrue(_) => encode_into::<T>(
             values_slice,
             exponents,
