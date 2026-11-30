@@ -156,7 +156,9 @@ impl ScanBuilder {
         })
     }
 
-    fn prepare_as(self, source: SourceId) -> VortexResult<PreparedScan> {
+    /// Prepares the scan as the source `source`, such as one a planner opened mid-plan, whose
+    /// service must then serve the scan's segment reads.
+    pub fn prepare_as(self, source: SourceId) -> VortexResult<PreparedScan> {
         let file = self.file;
         let cache = file.cache.unwrap_or_default();
         let root = match cache.root() {

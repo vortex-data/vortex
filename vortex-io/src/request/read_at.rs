@@ -3,7 +3,6 @@
 
 //! A non-blocking IO service over any [`VortexReadAt`].
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -54,7 +53,6 @@ impl IoService for ReadAtIoService {
         Arc::new(ReadAtSession {
             read: Arc::clone(&self.read),
             reads: Mutex::default(),
-            ready: Mutex::default(),
             released: Mutex::default(),
         })
     }
@@ -63,7 +61,6 @@ impl IoService for ReadAtIoService {
 struct ReadAtSession {
     read: Arc<dyn VortexReadAt>,
     reads: Mutex<FuturesUnordered<BoxFuture<'static, Completion>>>,
-    ready: Mutex<VecDeque<Completion>>,
     /// Owners that retired with reads in flight, whose completions are dropped.
     released: Mutex<HashSet<IoOwnerId>>,
 }
@@ -71,9 +68,6 @@ struct ReadAtSession {
 impl ReadAtSession {
     /// Polls in-flight reads with `cx`, returning the first completion of a live owner.
     fn poll_reads(&self, cx: &mut Context<'_>) -> Poll<Option<Completion>> {
-        if let Some(completion) = self.ready.lock().pop_front() {
-            return Poll::Ready(Some(completion));
-        }
         let mut reads = self.reads.lock();
         loop {
             match reads.poll_next_unpin(cx) {
@@ -150,14 +144,12 @@ impl IoSource for ReadAtSession {
     }
 
     fn release(&self, owner: IoOwnerId) {
-        self.ready.lock().retain(|c| c.owner != owner);
         if !self.reads.lock().is_empty() {
             self.released.lock().insert(owner);
         }
     }
 
     fn clear(&self) {
-        self.ready.lock().clear();
         *self.reads.lock() = FuturesUnordered::new();
         self.released.lock().clear();
     }
