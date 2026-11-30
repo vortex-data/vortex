@@ -57,6 +57,26 @@ use crate::codec::PivcoBlockOffset;
 use crate::pow2_bin::MAX_SYMS;
 use crate::pow2_bin::encode_pow2_bin;
 use crate::pow2_bin::sym_max_value;
+use crate::simd::MERGE_OVERREAD;
+use crate::simd::X86_MERGE_SHUF0;
+use crate::simd::X86_MERGE_SHUF1;
+use crate::simd::merge_cst_cst;
+use crate::simd::merge_cst_cst_scalar;
+use crate::simd::merge_cst_vec;
+use crate::simd::merge_cst_vec_in_place;
+use crate::simd::merge_cst_vec_scalar;
+use crate::simd::merge_vec_cst;
+use crate::simd::merge_vec_cst_in_place;
+use crate::simd::merge_vec_cst_scalar;
+use crate::simd::merge_vec_vec;
+use crate::simd::merge_vec_vec_in_place_left;
+use crate::simd::merge_vec_vec_in_place_right;
+use crate::simd::merge_vec_vec_scalar;
+use crate::simd::pack_flat_codes;
+use crate::simd::popcount_bits;
+use crate::simd::popcount_bits_scalar;
+use crate::simd::unpack_flat_codes;
+use crate::simd::unpack_flat_codes_scalar;
 use crate::tree::EMPTY_TREE_BYTES;
 use crate::tree::PivcoTree;
 
@@ -1467,4 +1487,209 @@ fn test_deserialize_rejects_non_canonical_non_empty_offsets_and_trailing_bytes()
     );
 
     Ok(())
+}
+
+#[test]
+fn test_simd_decode_merges_and_popcount_match_scalar() {
+    #[derive(Clone, Copy)]
+    enum Pattern {
+        AllZero,
+        AllOne,
+        AltAA,
+        Alt55,
+        SkewLow,
+        SkewHigh,
+        Uniform,
+    }
+
+    let make_bm = |len: usize, pat: Pattern, seed: u64| -> Vec<u8> {
+        let nbytes = len.div_ceil(8);
+        let mut rng = StdRng::seed_from_u64(seed);
+        match pat {
+            Pattern::AllZero => vec![0u8; nbytes],
+            Pattern::AllOne => vec![0xFFu8; nbytes],
+            Pattern::AltAA => vec![0xAAu8; nbytes],
+            Pattern::Alt55 => vec![0x55u8; nbytes],
+            Pattern::SkewLow | Pattern::SkewHigh => {
+                let mut bm = vec![0u8; nbytes];
+                let thresh = if matches!(pat, Pattern::SkewLow) {
+                    5u8
+                } else {
+                    95u8
+                };
+                for i in 0..len {
+                    if rng.random_range(0..100u8) < thresh {
+                        bm[i >> 3] |= 1u8 << (i & 7);
+                    }
+                }
+                bm
+            }
+            Pattern::Uniform => (0..nbytes).map(|_| rng.random::<u8>()).collect(),
+        }
+    };
+
+    let lengths = [
+        0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 513, 1_024,
+    ];
+    let patterns = [
+        Pattern::AllZero,
+        Pattern::AllOne,
+        Pattern::AltAA,
+        Pattern::Alt55,
+        Pattern::SkewLow,
+        Pattern::SkewHigh,
+        Pattern::Uniform,
+    ];
+
+    for (pat_i, pat) in patterns.into_iter().enumerate() {
+        for slack in [MERGE_OVERREAD, 0] {
+            for &k in &lengths {
+                let bm = make_bm(k, pat, 0xD00D_0000 + (pat_i as u64) * 997 + k as u64);
+                let pop_simd = popcount_bits(&bm, k);
+                let pop_scalar = popcount_bits_scalar(&bm, k);
+                assert_eq!(pop_simd, pop_scalar);
+
+                let k_right = pop_scalar;
+                let k_left = k - k_right;
+                let mut left = vec![0u8; k_left + slack];
+                let mut right = vec![0u8; k_right + slack];
+                for (i, b) in left[..k_left].iter_mut().enumerate() {
+                    *b = ((i * 7 + 3) % 149) as u8;
+                }
+                for (i, b) in right[..k_right].iter_mut().enumerate() {
+                    *b = ((i * 11 + 5) % 149) as u8;
+                }
+
+                // 1. vec_vec disjoint + in-place left + in-place right
+                let mut expected_vv = vec![0u8; k];
+                let mut actual_vv = vec![0u8; k];
+                merge_vec_vec_scalar(&bm, k, &left, &right, &mut expected_vv);
+                merge_vec_vec(&bm, k, &left, &right, &mut actual_vv);
+                assert_eq!(actual_vv, expected_vv);
+
+                let mut ip_left = vec![0u8; k + slack];
+                ip_left[k_right..k].copy_from_slice(&left[..k_left]);
+                // SAFETY: `k_right == popcount_bits(&bm, k)` and `ip_left.len() >= k`.
+                unsafe { merge_vec_vec_in_place_left(&bm, k, k_right, &right, &mut ip_left) };
+                assert_eq!(&ip_left[..k], &expected_vv[..]);
+
+                let mut ip_right = vec![0u8; k + slack];
+                ip_right[k_left..k].copy_from_slice(&right[..k_right]);
+                // SAFETY: `k_left == k - popcount_bits(&bm, k)` and `ip_right.len() >= k`.
+                unsafe { merge_vec_vec_in_place_right(&bm, k, &left, k_left, &mut ip_right) };
+                assert_eq!(&ip_right[..k], &expected_vv[..]);
+
+                // 2. cst_vec disjoint + in-place
+                let mut expected_cv = vec![0u8; k];
+                let mut actual_cv = vec![0u8; k];
+                merge_cst_vec_scalar(&bm, k, 42, &right, &mut expected_cv);
+                merge_cst_vec(&bm, k, 42, &right, &mut actual_cv);
+                assert_eq!(actual_cv, expected_cv);
+
+                let mut ip_cv = vec![0u8; k + slack];
+                ip_cv[k_left..k].copy_from_slice(&right[..k_right]);
+                // SAFETY: `k_left == k - popcount_bits(&bm, k)`.
+                unsafe { merge_cst_vec_in_place(&bm, k, 42, k_left, &mut ip_cv) };
+                assert_eq!(&ip_cv[..k], &expected_cv[..]);
+
+                // 3. vec_cst disjoint + in-place
+                let mut expected_vc = vec![0u8; k];
+                let mut actual_vc = vec![0u8; k];
+                merge_vec_cst_scalar(&bm, k, &left, 99, &mut expected_vc);
+                merge_vec_cst(&bm, k, &left, 99, &mut actual_vc);
+                assert_eq!(actual_vc, expected_vc);
+
+                let mut ip_vc = vec![0u8; k + slack];
+                ip_vc[k_right..k].copy_from_slice(&left[..k_left]);
+                // SAFETY: `k_right == popcount_bits(&bm, k)`.
+                unsafe { merge_vec_cst_in_place(&bm, k, k_right, 99, &mut ip_vc) };
+                assert_eq!(&ip_vc[..k], &expected_vc[..]);
+
+                // 4. cst_cst
+                let mut expected_cc = vec![0u8; k];
+                let mut actual_cc = vec![0u8; k];
+                merge_cst_cst_scalar(&bm, k, 17, 131, &mut expected_cc);
+                merge_cst_cst(&bm, k, 17, 131, &mut actual_cc);
+                assert_eq!(actual_cc, expected_cc);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_simd_unpack_flat_codes_match_scalar() {
+    let mut rng = StdRng::seed_from_u64(0xF1A7_51D0);
+    let lengths = [
+        0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 127, 128, 257,
+    ];
+    for depth in 2u8..=6 {
+        let cardinality = 1usize << depth;
+        let mut c2s = [0u8; 64];
+        for (i, slot) in c2s.iter_mut().take(cardinality).enumerate() {
+            *slot = ((i * 2 + 11) % MAX_SYMS) as u8;
+        }
+        for &n in &lengths {
+            let ranks: Vec<u8> = (0..n)
+                .map(|_| 5 + rng.random_range(0..cardinality as u8))
+                .collect();
+            let mut packed = Vec::new();
+            pack_flat_codes(depth, &ranks, 5, &mut packed);
+
+            let mut expected = vec![0u8; n];
+            let mut actual = vec![0u8; n];
+            unpack_flat_codes_scalar(depth, n, &packed, &c2s, &mut expected);
+            unpack_flat_codes(depth, n, &packed, &c2s, &mut actual);
+            assert_eq!(actual, expected, "depth={depth}, n={n}");
+        }
+    }
+}
+
+#[test]
+fn test_x86_merge_pshufb_tables_exhaustive_16bit() {
+    let left: [u8; 16] = std::array::from_fn(|i| 10 + i as u8);
+    let right: [u8; 16] = std::array::from_fn(|i| 100 + i as u8);
+
+    for mask in 0u32..=0xFFFF {
+        let lo = (mask & 0xFF) as usize;
+        let hi = (mask >> 8) as usize;
+        let shuf0 = X86_MERGE_SHUF0.0[lo];
+        let shuf1 = X86_MERGE_SHUF1.0[hi];
+
+        let mut merged = [0u8; 16];
+        for i in 0..8 {
+            merged[i] = shuf0[i];
+            merged[i + 8] = shuf0[i + 8].wrapping_add(shuf1[i]);
+        }
+
+        let mut actual = [0u8; 16];
+        for i in 0..16 {
+            let idx_r = merged[i];
+            let idx_l = merged[i] ^ 0xFF;
+            let vr = if (idx_r & 0x80) != 0 {
+                0
+            } else {
+                right[(idx_r & 0x0F) as usize]
+            };
+            let vl = if (idx_l & 0x80) != 0 {
+                0
+            } else {
+                left[(idx_l & 0x0F) as usize]
+            };
+            actual[i] = vr | vl;
+        }
+
+        let mut expected = [0u8; 16];
+        let mut lc = 0usize;
+        let mut rc = 0usize;
+        for (i, slot) in expected.iter_mut().enumerate() {
+            if ((mask >> i) & 1) != 0 {
+                *slot = right[rc];
+                rc += 1;
+            } else {
+                *slot = left[lc];
+                lc += 1;
+            }
+        }
+        assert_eq!(actual, expected, "mask={mask:#06x}");
+    }
 }
