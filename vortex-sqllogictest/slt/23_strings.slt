@@ -1,36 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ./setup.slt.no
-
 query I
-COPY (SELECT * FROM (VALUES ('Hello'), ('Hi'), ('Hey')) AS t(str)) TO '${WORK_DIR}/strings.vortex';
+COPY (SELECT * FROM (VALUES ('Hello'), ('Hi'), ('Hey')) AS t(str))
+TO '${TMP_FILE}';
 ----
 3
 
 query T
-SELECT string_agg(str, ',') FROM '${WORK_DIR}/strings.vortex';
+SELECT string_agg(str, ',') FROM '${TMP_FILE}';
 ----
 Hello,Hi,Hey
 
 query T
-SELECT string_agg(str, ',') FROM '${WORK_DIR}/strings.vortex' WHERE str LIKE '%He%';
+SELECT string_agg(str, ',') FROM '${TMP_FILE}' WHERE str LIKE '%He%';
 ----
 Hello,Hey
 
 query T
-SELECT string_agg(str, ',') FROM '${WORK_DIR}/strings.vortex' WHERE contains(str, 'e');
-----
-Hello,Hey
-
-onlyif duckdb
-query T
-SELECT string_agg(str, ',') FROM '${WORK_DIR}/strings.vortex' WHERE prefix(str, 'He');
+SELECT string_agg(str, ',') FROM '${TMP_FILE}' WHERE contains(str, 'e');
 ----
 Hello,Hey
 
 onlyif duckdb
 query T
-SELECT string_agg(str, ',') FROM '${WORK_DIR}/strings.vortex' WHERE suffix(str, 'lo');
+SELECT string_agg(str, ',') FROM '${TMP_FILE}' WHERE prefix(str, 'He');
+----
+Hello,Hey
+
+onlyif duckdb
+query T
+SELECT string_agg(str, ',') FROM '${TMP_FILE}' WHERE suffix(str, 'lo');
 ----
 Hello

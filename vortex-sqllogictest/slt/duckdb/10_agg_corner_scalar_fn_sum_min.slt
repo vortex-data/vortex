@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # aggregate over a scalar fn pushed into the scan
 
 statement ok
@@ -12,7 +10,7 @@ statement ok
 INSERT INTO t5 VALUES ('aa'), ('b');
 
 statement ok
-COPY t5 TO '${WORK_DIR}/c5.vortex';
+COPY t5 TO '${TMP_FILE}';
 
 query I
 SELECT sum(strlen(s)) FROM t5;
@@ -22,17 +20,17 @@ SELECT sum(strlen(s)) FROM t5;
 # sum over strlen is not pushed as an aggregate, but strlen
 # is pushed
 query TT
-EXPLAIN SELECT sum(strlen(s)) FROM '${WORK_DIR}/c5.vortex';
+EXPLAIN SELECT sum(strlen(s)) FROM '${TMP_FILE}';
 ----
 <REGEX>:.*Ungrouped Aggregate.*
 
 query TT
-EXPLAIN (FORMAT json) SELECT sum(strlen(s)) FROM '${WORK_DIR}/c5.vortex';
+EXPLAIN (FORMAT json) SELECT sum(strlen(s)) FROM '${TMP_FILE}';
 ----
 <REGEX>:SELECT projections
 
 query I
-SELECT sum(strlen(s)) FROM '${WORK_DIR}/c5.vortex';
+SELECT sum(strlen(s)) FROM '${TMP_FILE}';
 ----
 3
 
@@ -43,11 +41,11 @@ SELECT min(strlen(s)) FROM t5;
 
 # min over strlen is pushed down
 query TT
-EXPLAIN SELECT min(strlen(s)) FROM '${WORK_DIR}/c5.vortex';
+EXPLAIN SELECT min(strlen(s)) FROM '${TMP_FILE}';
 ----
 <!REGEX>:.*Ungrouped Aggregate.*
 
 query I
-SELECT min(strlen(s)) FROM '${WORK_DIR}/c5.vortex';
+SELECT min(strlen(s)) FROM '${TMP_FILE}';
 ----
 1

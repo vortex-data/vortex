@@ -584,4 +584,50 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn fixed_size_binary_cast_to_binary() -> VortexResult<()> {
+        let scalar = Scalar::fixed_size_binary(vec![1u8, 2, 3], Nullability::NonNullable);
+        let cast = scalar.cast(&DType::Binary(Nullability::Nullable))?;
+        assert_eq!(cast, Scalar::binary(vec![1u8, 2, 3], Nullability::Nullable));
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_size_binary_cast_from_binary_with_matching_length() -> VortexResult<()> {
+        let scalar = Scalar::binary(vec![1u8, 2, 3], Nullability::NonNullable);
+        let cast = scalar.cast(&DType::FixedSizeBinary(3, Nullability::NonNullable))?;
+        assert_eq!(
+            cast,
+            Scalar::fixed_size_binary(vec![1u8, 2, 3], Nullability::NonNullable)
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::binary_wrong_length(Scalar::binary(vec![1u8, 2], Nullability::NonNullable), DType::FixedSizeBinary(3, Nullability::NonNullable))]
+    #[case::other_width(Scalar::fixed_size_binary(vec![1u8, 2], Nullability::NonNullable), DType::FixedSizeBinary(3, Nullability::NonNullable))]
+    #[case::utf8(
+        Scalar::fixed_size_binary(vec![b'a'], Nullability::NonNullable),
+        DType::Utf8(Nullability::NonNullable)
+    )]
+    fn fixed_size_binary_cast_rejects(#[case] scalar: Scalar, #[case] target: DType) {
+        assert!(scalar.cast(&target).is_err());
+    }
+
+    #[test]
+    fn fixed_size_binary_cast_null() -> VortexResult<()> {
+        let scalar = Scalar::null(DType::FixedSizeBinary(2, Nullability::Nullable));
+        assert!(
+            scalar
+                .cast(&DType::Binary(Nullability::Nullable))?
+                .is_null()
+        );
+        assert!(
+            scalar
+                .cast(&DType::FixedSizeBinary(2, Nullability::NonNullable))
+                .is_err()
+        );
+        Ok(())
+    }
 }
