@@ -11,8 +11,13 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
 use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
+use parquet_variant::ObjectBuilder;
+use parquet_variant::ParentState;
+use parquet_variant::ReadOnlyMetadataBuilder;
+use parquet_variant::ValueBuilder;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant::VariantBuilder;
+use parquet_variant::VariantMetadata;
 use parquet_variant_compute::GetOptions;
 use parquet_variant_compute::VariantArray as ArrowVariantArray;
 use parquet_variant_compute::unshred_variant;
@@ -27,6 +32,8 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::List;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::Struct;
+use vortex_array::arrays::StructArray as VortexStructArray;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
@@ -54,6 +61,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_functions::builtins::ArrayFunctions;
+use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
 use vortex_session::registry::Id;
 
@@ -320,13 +328,244 @@ fn attach_typed_value(
         storage
     };
     let storage = storage.as_::<ParquetVariant>();
+    let (value, typed_value) = lift_shadowed_residual_fields(
+        storage.metadata(),
+        storage.value().cloned(),
+        typed_value,
+        ctx,
+    )?;
     ParquetVariant::try_new(
         ParquetVariantArrayExt::parquet_variant_validity(&storage),
         storage.metadata().clone(),
-        storage.value().cloned(),
+        value,
         Some(typed_value),
     )
     .map(IntoArray::into_array)
+}
+
+/// Moves the fields of residual objects that `typed_value` also shreds out of `value`.
+///
+/// The Parquet shredding spec forbids a residual object from holding a shredded field, and
+/// `unshred_variant` rejects one. A Vortex Variant can hold one: `VariantBuilder` gives appended
+/// chunks the union of their shredded fields, so a chunk's residual can keep a field that only
+/// another chunk shredded, while that field is missing from the shared object in the chunk's rows.
+///
+/// The rows keep the values that Vortex reads. A shredded field missing from a row takes the
+/// residual field, which moves into the `value` of the field's wrapper. Otherwise the shredded
+/// field takes precedence and the residual field is dropped, except that a residual object merges
+/// into a shredded object whose wrapper has no `value`.
+fn lift_shadowed_residual_fields(
+    metadata: &ArrayRef,
+    value: Option<ArrayRef>,
+    typed_value: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<(Option<ArrayRef>, ArrayRef)> {
+    let Some(value) = value else {
+        return Ok((None, typed_value));
+    };
+    if !typed_value.dtype().is_struct() {
+        return Ok((Some(value), typed_value));
+    }
+
+    let len = value.len();
+    let object = typed_value.clone().execute::<VortexStructArray>(ctx)?;
+    let object_valid = object.struct_validity().execute_mask(len, ctx)?;
+    let residual = value.clone().execute::<VarBinViewArray>(ctx)?;
+    let residual_valid = residual.validity()?.execute_mask(len, ctx)?;
+    let row_metadata = metadata.clone().execute::<VarBinViewArray>(ctx)?;
+
+    let names = object.names();
+    let mut wrappers: Vec<Option<ShreddedFieldWrapper>> = names.iter().map(|_| None).collect();
+    let mut rewritten = Vec::new();
+    for row in 0..len {
+        if !residual_valid.value(row) || !object_valid.value(row) {
+            continue;
+        }
+        let metadata_bytes = row_metadata.bytes_at(row);
+        let value_bytes = residual.bytes_at(row);
+        let PqVariant::Object(residual_object) = PqVariant::try_new(&metadata_bytes, &value_bytes)?
+        else {
+            continue;
+        };
+        let fields = residual_object
+            .iter_try()
+            .map(|field| {
+                let (name, field) = field?;
+                let index = names.iter().position(|shredded| shredded.as_ref() == name);
+                Ok((name, field, index))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        if fields.iter().all(|(_, _, index)| index.is_none()) {
+            continue;
+        }
+
+        let mut metadata_builder = ReadOnlyMetadataBuilder::new(&residual_object.metadata);
+        let mut value_builder = ValueBuilder::new();
+        let mut kept = ObjectBuilder::new(
+            ParentState::variant(&mut value_builder, &mut metadata_builder),
+            false,
+        );
+        for (name, field, index) in fields {
+            let Some(index) = index else {
+                kept.try_insert_bytes(name, field)?;
+                continue;
+            };
+            let wrapper = match &mut wrappers[index] {
+                Some(wrapper) => wrapper,
+                slot => slot.insert(ShreddedFieldWrapper::new(
+                    object.unmasked_field(index),
+                    ctx,
+                )?),
+            };
+            if wrapper.takes_residual(row, &field) {
+                let bytes = variant_bytes(&residual_object.metadata, field);
+                wrapper.lifted.push((row, bytes));
+            }
+        }
+        kept.finish();
+        rewritten.push((row, value_builder.into_inner()));
+    }
+
+    if rewritten.is_empty() {
+        return Ok((Some(value), typed_value));
+    }
+
+    let nullability = value.dtype().nullability();
+    let value = overlay_binary(
+        Some((&residual, &residual_valid)),
+        len,
+        nullability,
+        rewritten,
+    );
+    let mut fields = object.iter_unmasked_fields().cloned().collect::<Vec<_>>();
+    for (field, wrapper) in fields.iter_mut().zip(wrappers) {
+        if let Some(wrapper) = wrapper
+            && !wrapper.lifted.is_empty()
+        {
+            *field = wrapper.finish(metadata, ctx)?;
+        }
+    }
+    let typed_value =
+        VortexStructArray::try_new(object.names().clone(), fields, len, object.validity()?)?
+            .into_array();
+    Ok((Some(value), typed_value))
+}
+
+/// The wrapper (`{value?, typed_value?}`) of one shredded object field, with the residual
+/// fields that move into its `value`.
+struct ShreddedFieldWrapper {
+    wrapper: VortexStructArray,
+    /// The wrapper's `value` and its validity, if it has one.
+    value: Option<(VarBinViewArray, Mask)>,
+    /// The validity of the wrapper's `typed_value`, and whether it is a shredded object.
+    typed_value: Option<(Mask, bool)>,
+    /// The rows and Variant bytes of residual fields that move into the wrapper's `value`.
+    lifted: Vec<(usize, Vec<u8>)>,
+}
+
+impl ShreddedFieldWrapper {
+    fn new(wrapper: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        let wrapper = wrapper.clone().execute::<VortexStructArray>(ctx)?;
+        let len = wrapper.len();
+        let value = wrapper
+            .unmasked_field_by_name_opt("value")
+            .map(|value| {
+                let value = value.clone().execute::<VarBinViewArray>(ctx)?;
+                let valid = value.validity()?.execute_mask(len, ctx)?;
+                VortexResult::Ok((value, valid))
+            })
+            .transpose()?;
+        let typed_value = wrapper
+            .unmasked_field_by_name_opt("typed_value")
+            .map(|typed| {
+                let valid = typed.validity()?.execute_mask(len, ctx)?;
+                VortexResult::Ok((valid, typed.dtype().is_struct()))
+            })
+            .transpose()?;
+        Ok(Self {
+            wrapper,
+            value,
+            typed_value,
+            lifted: Vec::new(),
+        })
+    }
+
+    /// Whether the residual `field` of `row` moves into this wrapper, rather than being dropped
+    /// for the shredded value. This follows how a Vortex Variant reads the row.
+    fn takes_residual(&self, row: usize, field: &PqVariant<'_, '_>) -> bool {
+        let typed = self
+            .typed_value
+            .as_ref()
+            .is_some_and(|(valid, _)| valid.value(row));
+        match &self.value {
+            // A wrapper with a `value` is a partially shredded Variant, which is read whole.
+            Some((_, valid)) => !valid.value(row) && !typed,
+            None => {
+                !typed
+                    || (matches!(field, PqVariant::Object(_))
+                        && self
+                            .typed_value
+                            .as_ref()
+                            .is_some_and(|(_, is_object)| *is_object))
+            }
+        }
+    }
+
+    /// Rebuilds the wrapper with the lifted residual fields in its `value`.
+    fn finish(self, metadata: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let len = self.wrapper.len();
+        let existing = self.value.as_ref().map(|(value, valid)| (value, valid));
+        let value = overlay_binary(existing, len, Nullability::Nullable, self.lifted);
+        let typed_value = self
+            .wrapper
+            .unmasked_field_by_name_opt("typed_value")
+            .cloned();
+        // A lifted object can shadow fields of a shredded object under it.
+        let (value, typed_value) = match typed_value {
+            Some(typed) => {
+                let (value, typed) =
+                    lift_shadowed_residual_fields(metadata, Some(value), typed, ctx)?;
+                (value, Some(typed))
+            }
+            None => (Some(value), None),
+        };
+        let fields = value
+            .map(|value| ("value", value))
+            .into_iter()
+            .chain(typed_value.map(|typed| ("typed_value", typed)));
+        VortexStructArray::try_from_iter_with_validity(fields, self.wrapper.validity()?)
+            .map(IntoArray::into_array)
+    }
+}
+
+/// Encodes `variant` against the `metadata` it was read with.
+fn variant_bytes(metadata: &VariantMetadata<'_>, variant: PqVariant<'_, '_>) -> Vec<u8> {
+    let mut metadata_builder = ReadOnlyMetadataBuilder::new(metadata);
+    let mut value_builder = ValueBuilder::new();
+    ValueBuilder::append_variant_bytes(
+        ParentState::variant(&mut value_builder, &mut metadata_builder),
+        variant,
+    );
+    value_builder.into_inner()
+}
+
+/// Replaces the rows of `existing`, or of an all-null binary array, by `rows`, in row order.
+fn overlay_binary(
+    existing: Option<(&VarBinViewArray, &Mask)>,
+    len: usize,
+    nullability: Nullability,
+    rows: Vec<(usize, Vec<u8>)>,
+) -> ArrayRef {
+    let mut rows = rows.into_iter().peekable();
+    let values = (0..len).map(|row| {
+        if let Some((_, bytes)) = rows.next_if(|(index, _)| *index == row) {
+            return Some(bytes);
+        }
+        existing
+            .filter(|(_, valid)| valid.value(row))
+            .map(|(existing, _)| existing.bytes_at(row).to_vec())
+    });
+    VarBinViewArray::from_iter(values, DType::Binary(nullability)).into_array()
 }
 
 fn empty_variant_storage(dtype: &DType, typed_value: Option<ArrayRef>) -> VortexResult<ArrayRef> {

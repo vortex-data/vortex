@@ -673,6 +673,11 @@ mod tests {
         ),
         None,
     )]
+    #[case::residual_field_shredded_elsewhere(
+        shredded_chunk(&[Some(r#"{"a":{"x":7,"y":"z"}}"#)], "b", &DataType::Boolean),
+        shredded_chunk(&[Some("{}")], "a.x", &DataType::Int64),
+        Some(8),
+    )]
     #[case::top_level(
         shredded_chunk(&[Some("3")], "", &DataType::Int32),
         shredded_chunk(&[Some(r#""hello""#); 2], "", &DataType::Utf8),
