@@ -3,8 +3,8 @@
 
 //! Casts from fixed-size binary arrays.
 //!
-//! A fixed-size binary array can change its nullability. Casting to another byte width is not
-//! supported.
+//! A fixed-size binary array can change its nullability or become a variable-width binary array.
+//! Casting to another byte width is not supported.
 
 use vortex_error::VortexResult;
 
@@ -15,7 +15,10 @@ use crate::array::ArrayView;
 use crate::arrays::FixedSizeBinary;
 use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
+use crate::builders::ArrayBuilder;
+use crate::builders::VarBinViewBuilder;
 use crate::dtype::DType;
+use crate::kernel::SupportsFn;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
 use crate::validity::Validity;
@@ -53,6 +56,10 @@ impl CastReduce for FixedSizeBinary {
 }
 
 impl CastKernel for FixedSizeBinary {
+    fn supports(_supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
+        source.eq_ignore_nullability(target) || matches!(target, DType::Binary(_))
+    }
+
     fn cast(
         array: ArrayView<'_, FixedSizeBinary>,
         dtype: &DType,
@@ -67,6 +74,28 @@ impl CastKernel for FixedSizeBinary {
                         .validity()?
                         .cast_nullability(*nullability, array.len(), ctx)?;
                 with_validity(array, validity).map(Some)
+            }
+            DType::Binary(nullability) => {
+                let validity =
+                    array
+                        .validity()?
+                        .cast_nullability(*nullability, array.len(), ctx)?;
+                let mask = validity.execute_mask(array.len(), ctx)?;
+                let mut builder = VarBinViewBuilder::with_capacity_in(
+                    dtype.clone(),
+                    array.len(),
+                    ctx.allocator().clone(),
+                );
+                let values = array.values();
+                let width = array.byte_width() as usize;
+                for index in 0..array.len() {
+                    if mask.value(index) {
+                        builder.append_value(&values[index * width..(index + 1) * width]);
+                    } else {
+                        builder.append_null();
+                    }
+                }
+                Ok(Some(builder.finish()))
             }
             _ => Ok(None),
         }

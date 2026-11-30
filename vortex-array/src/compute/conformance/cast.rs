@@ -71,8 +71,19 @@ pub fn test_cast_conformance(array: &ArrayRef, ctx: &mut ExecutionCtx) {
             | PType::I64 => test_cast_to_integral_types(array, ctx),
             PType::F16 | PType::F32 | PType::F64 => test_cast_from_floating_point_types(array, ctx),
         },
+        DType::FixedSizeBinary(..) => test_cast_fixed_size_binary_to_binary(array, ctx),
         _ => {}
     }
+}
+
+/// Every fixed-size binary value is also a binary value, so the cast must agree with
+/// [`Scalar::cast`] on each row.
+fn test_cast_fixed_size_binary_to_binary(array: &ArrayRef, ctx: &mut ExecutionCtx) {
+    let target = DType::Binary(array.dtype().nullability());
+    let expected = expected_cast_array(array, &target, ctx);
+    let result = cast_and_execute(array, target, ctx)
+        .vortex_expect("cast should succeed in conformance test");
+    assert_arrays_eq!(result, expected, ctx);
 }
 
 fn test_cast_identity(array: &ArrayRef, ctx: &mut ExecutionCtx) {
