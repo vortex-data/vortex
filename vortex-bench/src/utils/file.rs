@@ -37,8 +37,10 @@ fn check_data_generation_allowed(data_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Reserves a private per-attempt directory under `target/` and removes it on drop.
+/// Reserves a private per-attempt directory next to the destination and removes it on drop.
 ///
+/// Placing the temporary directory in the destination's parent keeps the final `fs::rename` on
+/// the same filesystem (atomic and free of `EXDEV` cross-device errors).
 /// Using a dedicated directory instead of a bare temp file prevents a queued blocking
 /// `File::create` from recreating a leaked file after an async future is dropped, since the
 /// missing parent directory makes the late create fail with `NotFound`. Note that this only holds
@@ -51,10 +53,8 @@ struct TempPathGuard {
 }
 
 impl TempPathGuard {
-    fn new() -> Result<Self> {
-        let dir = workspace_root()
-            .join("target")
-            .join(format!("download_{}", uuid::Uuid::new_v4()));
+    fn in_dir(parent: &Path) -> Result<Self> {
+        let dir = parent.join(format!(".tmp_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).context("Failed to create temp directory")?;
         let path = dir.join("payload.file");
         Ok(Self { dir, path })
@@ -62,6 +62,13 @@ impl TempPathGuard {
 
     fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
 }
 
@@ -88,11 +95,9 @@ pub fn idempotent<T, P: IdempotentPath + ?Sized>(
     let data_path = path.to_data_path();
     if !data_path.exists() {
         check_data_generation_allowed(&data_path)?;
-        // Ensure parent directory exists
-        if let Some(parent) = data_path.parent() {
-            fs::create_dir_all(parent).context("Failed to create parent directories")?;
-        }
-        let temp_path = TempPathGuard::new()?;
+        let parent = parent_dir(&data_path);
+        fs::create_dir_all(parent).context("Failed to create parent directories")?;
+        let temp_path = TempPathGuard::in_dir(parent)?;
         f(temp_path.path())?;
         fs::rename(temp_path.path(), &data_path).context("Failed to rename temp file")?;
     }
@@ -108,11 +113,9 @@ where
     let data_path = path.to_data_path();
     if !data_path.exists() {
         check_data_generation_allowed(&data_path)?;
-        // Ensure parent directory exists
-        if let Some(parent) = data_path.parent() {
-            fs::create_dir_all(parent).context("Failed to create parent directories")?;
-        }
-        let temp_path = TempPathGuard::new()?;
+        let parent = parent_dir(&data_path);
+        fs::create_dir_all(parent).context("Failed to create parent directories")?;
+        let temp_path = TempPathGuard::in_dir(parent)?;
         f(temp_path.path().to_path_buf()).await?;
         fs::rename(temp_path.path(), &data_path).context("Failed to rename temp file")?;
     }
@@ -139,10 +142,9 @@ pub fn workspace_root() -> PathBuf {
         .expect("Can't find workspace root")
 }
 
-pub fn temp_download_filepath() -> PathBuf {
-    workspace_root()
-        .join("target")
-        .join(format!("download_{}.file", uuid::Uuid::new_v4()))
+/// Returns a unique temporary file path in `parent` without creating or reserving the file.
+pub fn temp_download_filepath(parent: &Path) -> PathBuf {
+    parent.join(format!(".tmp_download_{}.file", uuid::Uuid::new_v4()))
 }
 
 impl IdempotentPath for &str {
@@ -262,16 +264,33 @@ mod tests {
     use anyhow::bail;
     use parking_lot::Mutex;
     use tempfile::TempDir;
-    use tempfile::tempdir_in;
+    use tempfile::tempdir;
 
     use super::idempotent;
     use super::idempotent_async;
-    use super::workspace_root;
 
     fn test_tempdir() -> Result<TempDir> {
-        let target_dir = workspace_root().join("target");
-        fs::create_dir_all(&target_dir)?;
-        Ok(tempdir_in(target_dir)?)
+        Ok(tempdir()?)
+    }
+
+    #[test]
+    fn idempotent_creates_temp_file_in_destination_parent() -> Result<()> {
+        let dir = test_tempdir()?;
+        let final_path = dir.path().join("output.parquet");
+
+        idempotent(&final_path, |temp_path| -> Result<()> {
+            assert!(
+                temp_path.starts_with(dir.path()),
+                "expected temp path {} under destination parent {}",
+                temp_path.display(),
+                dir.path().display(),
+            );
+            fs::write(temp_path, b"ok")?;
+            Ok(())
+        })?;
+
+        assert_eq!(fs::read(&final_path)?, b"ok");
+        Ok(())
     }
 
     #[test]
