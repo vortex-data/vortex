@@ -32,6 +32,7 @@ use crate::IntoArray;
 use crate::VTable;
 use crate::aggregate_fn::fns::sum::sum;
 use crate::array::ArrayData;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayId;
 use crate::array::ArrayInner;
 use crate::array::ArraySlots;
@@ -227,6 +228,13 @@ impl ArrayRef {
     #[inline]
     pub fn encoding_id(&self) -> ArrayId {
         self.0.encoding_id
+    }
+
+    /// Returns the array's vtable and data, without its children, as an [`ArrayDataRef`].
+    ///
+    /// This copies the encoding's data.
+    pub fn array_data(&self) -> ArrayDataRef {
+        self.0.data.array_data()
     }
 
     /// Performs a constant-time slice of the array.
