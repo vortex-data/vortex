@@ -22,6 +22,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
+use vortex_array::install::Encoding;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::patches::Patches;
 use vortex_array::patches::PatchesData;
@@ -37,7 +38,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_panic;
-use vortex_session::VortexSession;
 
 use crate::BitPackedArrayExt;
 use crate::BitPackedArraySlotsExt;
@@ -64,9 +64,9 @@ mod validity;
 /// A [`BitPacked`]-encoded Vortex array.
 pub type BitPackedArray = Array<BitPacked>;
 
-pub(crate) fn initialize(session: &VortexSession) {
-    kernels::initialize(session);
-    rules::register_parent_rules(session);
+/// Adds the rules and kernels that [`BitPacked`] provides as the child of other parents.
+pub(crate) fn register(encoding: Encoding<BitPacked>) -> Encoding<BitPacked> {
+    rules::register(kernels::register(encoding))
 }
 
 impl ArrayHash for BitPackedData {

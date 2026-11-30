@@ -5,7 +5,7 @@
 //! call.
 //!
 //! An encoding's serde plugin lives in the [`ArraySession`](crate::session::ArraySession), its
-//! rules, kernels and support declarations in the
+//! rules and kernels in the
 //! [`KernelSession`](crate::optimizer::kernels::KernelSession), and its aggregate kernels in the
 //! [`AggregateFnSession`](crate::aggregate_fn::session::AggregateFnSession). [`Encoding`] and
 //! [`Function`] collect them, and [`InstallExt::install`] registers them all:
@@ -18,11 +18,12 @@
 //!         .reduce_parent(Slice, const { &SliceReduceAdaptor(BitPacked) })
 //!         .aggregate(IsConstant, &BitPackedIsConstantKernel),
 //! );
-//! session.install(Function::new(Cast).support(TemporalCastSupport));
+//! session.install(Function::new(Cast));
 //! ```
 //!
-//! Installing an encoding or a function also registers what it declares it supports, so a
-//! [`VTable::supports`] or [`ScalarFnVTable::supports`] cannot be left out of the registry.
+//! An encoding's rules and kernels also answer which child dtypes their parent supports, so
+//! installing them is all it takes for
+//! [`ArrayKernels::supports`](crate::optimizer::kernels::ArrayKernels::supports) to see them.
 
 use vortex_session::SessionExt;
 use vortex_session::VortexSession;
@@ -39,7 +40,6 @@ use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::session::ScalarFnSessionExt;
 use crate::session::ArraySessionExt;
-use crate::support::DeclareSupport;
 
 /// Something that registers itself in a session's registries.
 pub trait Install {
@@ -59,29 +59,19 @@ impl<S: SessionExt> InstallExt for S {}
 
 type Step = Box<dyn FnOnce(&VortexSession)>;
 
-/// The registrations of one encoding `V`: its serde plugin, its support declaration, and the
-/// rules and kernels it provides as the child of other parents.
+/// The registrations of one encoding `V`: its serde plugin, the rules and kernels it provides as
+/// the child of other parents, and its aggregate kernels.
+///
+/// A crate can also add rules or kernels to an encoding it does not own, such as a plugin's
+/// kernel for its own scalar function, by leaving out the plugin.
 pub struct Encoding<V: VTable> {
     vtable: V,
     steps: Vec<Step>,
 }
 
 impl<V: VTable> Encoding<V> {
-    /// Registrations for an encoding this crate owns. Installing it also registers
-    /// [`VTable::supports`] of `vtable`.
+    /// Registrations for the encoding `vtable`, empty until the builder methods add to them.
     pub fn new(vtable: V) -> Self {
-        let mut this = Self::extend(vtable);
-        let support = this.vtable.clone();
-        this.steps.push(Box::new(move |session| {
-            session.kernels().register_array_support(support);
-        }));
-        this
-    }
-
-    /// Registrations that add rules or kernels to an encoding another crate owns, such as a
-    /// plugin's kernel for its own scalar function. Its support declaration is not registered
-    /// again.
-    pub fn extend(vtable: V) -> Self {
         Self {
             vtable,
             steps: Vec::new(),
@@ -96,8 +86,7 @@ impl<V: VTable> Encoding<V> {
     }
 
     /// Registers `kernel` to execute `parent` when it holds a child of this encoding. `parent` is
-    /// a scalar function, such as `Cast`, or a parent encoding, such as `Filter`. The kernel's
-    /// support declaration is registered with it.
+    /// a scalar function, such as `Cast`, or a parent encoding, such as `Filter`.
     pub fn execute_parent<P, Kind, K>(mut self, parent: P, kernel: K) -> Self
     where
         P: ReduceParent<Kind> + 'static,
@@ -130,16 +119,6 @@ impl<V: VTable> Encoding<V> {
         self
     }
 
-    /// Registers another support declaration for this encoding, beyond its own
-    /// [`VTable::supports`].
-    pub fn support<D: DeclareSupport>(mut self, declaration: D) -> Self {
-        let parent = self.vtable.id();
-        self.steps.push(Box::new(move |session| {
-            session.kernels().register_support(parent, declaration);
-        }));
-        self
-    }
-
     /// Registers `kernel` to compute the aggregate `aggregate` over arrays of this encoding.
     pub fn aggregate<A: AggregateFnVTable>(
         mut self,
@@ -165,39 +144,18 @@ impl<V: VTable> Install for Encoding<V> {
     }
 }
 
-/// The registrations of one scalar function: its vtable and its support declarations.
-pub struct Function<F: ScalarFnVTable> {
-    scalar_fn: F,
-    support: Vec<Box<dyn FnOnce(&VortexSession)>>,
-}
+/// The registrations of one scalar function.
+pub struct Function<F: ScalarFnVTable>(F);
 
 impl<F: ScalarFnVTable> Function<F> {
-    /// Registrations for `scalar_fn`. Installing it registers the function and its
-    /// [`ScalarFnVTable::supports`].
+    /// Registrations for `scalar_fn`.
     pub fn new(scalar_fn: F) -> Self {
-        Self {
-            scalar_fn,
-            support: Vec::new(),
-        }
-    }
-
-    /// Registers another support declaration for this function, beyond its own
-    /// [`ScalarFnVTable::supports`], such as the temporal casts for `Cast`.
-    pub fn support<D: DeclareSupport>(mut self, declaration: D) -> Self {
-        let parent = self.scalar_fn.id();
-        self.support.push(Box::new(move |session| {
-            session.kernels().register_support(parent, declaration);
-        }));
-        self
+        Self(scalar_fn)
     }
 }
 
 impl<F: ScalarFnVTable> Install for Function<F> {
     fn install(self, session: &VortexSession) {
-        session.scalar_fns().register(self.scalar_fn.clone());
-        session.kernels().register_scalar_fn_support(self.scalar_fn);
-        for step in self.support {
-            step(session);
-        }
+        session.scalar_fns().register(self.0);
     }
 }

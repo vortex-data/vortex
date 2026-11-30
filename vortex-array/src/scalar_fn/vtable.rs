@@ -156,17 +156,15 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     /// violated.
     fn return_dtype(&self, options: &Self::Options, args: &[DType]) -> VortexResult<DType>;
 
-    /// Returns whether [`execute`](Self::execute) handles arguments of these dtypes.
+    /// Returns whether [`execute`](Self::execute) handles arguments of these dtypes itself,
+    /// without a rule or kernel registered for this function.
     ///
-    /// A [`ScalarFnArray`] is an array whose metadata is these options, so this is the scalar
-    /// function's counterpart of [`VTable::supports`](crate::array::VTable::supports). Register
-    /// it with
-    /// [`ArrayKernels::register_scalar_fn_support`](crate::optimizer::kernels::ArrayKernels::register_scalar_fn_support);
-    /// see [`crate::support`]. Failures that depend on values do not make dtypes unsupported.
-    /// Returns `None` when the function says nothing about these dtypes, for example because the
-    /// kernels of its canonical inputs declare them.
-    fn supports(&self, _options: &Self::Options, _args: &[DType]) -> Option<bool> {
-        None
+    /// The full answer is
+    /// [`ArrayKernels::supports_scalar_fn`](crate::optimizer::kernels::ArrayKernels::supports_scalar_fn):
+    /// this, or any rule or kernel registered for this function on the canonical encoding of
+    /// `args[0]`. Failures that depend on values do not make dtypes unsupported.
+    fn supports(&self, _options: &Self::Options, _args: &[DType]) -> bool {
+        false
     }
 
     /// Bind whatever in the options depends on the argument dtypes, such as the body of a

@@ -18,6 +18,8 @@ pub(crate) mod compute;
 mod plugin;
 mod vtable;
 
+use vortex_array::install::Encoding;
+
 pub(crate) use plugin::BitPackedPatchedPlugin;
 pub use plugin::BitPackedPlugin;
 pub use plugin::bitpacked_v1_id;
@@ -25,6 +27,7 @@ pub use plugin::bitpacked_v2_id;
 pub use vtable::BitPacked;
 pub use vtable::BitPackedArray;
 
-pub(crate) fn initialize(session: &vortex_session::VortexSession) {
-    vtable::initialize(session);
+/// Adds the rules and kernels that [`BitPacked`] provides as the child of other parents.
+pub(crate) fn register(encoding: Encoding<BitPacked>) -> Encoding<BitPacked> {
+    vtable::register(encoding)
 }

@@ -59,32 +59,31 @@ use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::patched::use_experimental_patches;
+use vortex_array::install::Encoding;
+use vortex_array::install::InstallExt;
 use vortex_array::session::ArraySessionExt;
 use vortex_session::VortexSession;
 
 /// Initialize fastlanes encodings in the given session.
 pub fn initialize(session: &VortexSession) {
+    let bitpacked = Encoding::new(BitPacked).aggregate(IsConstant, &BitPackedIsConstantKernel);
     // If we're using the experimental Patched encoding, register a shim
     // for BitPacked with interior patches decode as Patched array.
-    if use_experimental_patches() {
-        session.arrays().register(BitPackedPatchedPlugin);
+    let bitpacked = if use_experimental_patches() {
+        bitpacked.plugin(BitPackedPatchedPlugin)
     } else {
-        session.arrays().register(BitPackedPlugin);
-    }
+        bitpacked.plugin(BitPackedPlugin)
+    };
+    session.install(bitpacking::register(bitpacked));
+
     session.arrays().register(Delta);
     session.arrays().register(FoRPlugin);
     session.arrays().register(RLE);
-    bitpacking::initialize(session);
     delta::initialize(session);
     for_::initialize(session);
     rle::initialize(session);
 
     // Register the encoding-specific aggregate kernels.
-    session.aggregate_fns().register_aggregate_kernel(
-        BitPacked.id(),
-        Some(IsConstant.id()),
-        &BitPackedIsConstantKernel,
-    );
     session.aggregate_fns().register_aggregate_kernel(
         Delta.id(),
         Some(IsConstant.id()),

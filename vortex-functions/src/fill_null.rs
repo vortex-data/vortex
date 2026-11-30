@@ -35,10 +35,10 @@ use crate::zip::Zip;
 
 /// Registers `Zip`-backed [`FillNull`] kernels for nested canonical encodings.
 pub(crate) fn initialize(session: &VortexSession) {
-    session.install(Encoding::extend(Struct).execute_parent(FillNull, StructFillNullKernel));
-    session.install(Encoding::extend(ListView).execute_parent(FillNull, ZipFillNullKernel));
-    session.install(Encoding::extend(FixedSizeList).execute_parent(FillNull, ZipFillNullKernel));
-    session.install(Encoding::extend(Map).execute_parent(FillNull, ZipFillNullKernel));
+    session.install(Encoding::new(Struct).execute_parent(FillNull, StructFillNullKernel));
+    session.install(Encoding::new(ListView).execute_parent(FillNull, ZipFillNullKernel));
+    session.install(Encoding::new(FixedSizeList).execute_parent(FillNull, ZipFillNullKernel));
+    session.install(Encoding::new(Map).execute_parent(FillNull, ZipFillNullKernel));
 }
 
 /// Fills null struct rows with the fields of a struct scalar.

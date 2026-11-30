@@ -99,15 +99,10 @@ pub trait VTable: 'static + Clone + Sized + Send + Sync + Debug {
     /// one per slot, in slot order.
     ///
     /// This is the dtype-only part of [`validate`](Self::validate) and `execute`: it answers
-    /// before any child exists, for example while planning. Register it with
-    /// [`ArrayKernels::register_array_support`](crate::optimizer::kernels::ArrayKernels::register_array_support);
-    /// see [`crate::support`].
-    ///
-    /// Failures that depend on values, such as overflow or a null written to a non-nullable
-    /// dtype, do not make a dtype unsupported. Returns `None` when the encoding does not declare
-    /// its support.
-    fn supports(&self, _data: &Self::TypedArrayData, _children: &[DType]) -> Option<bool> {
-        None
+    /// before any child exists, for example while planning. Failures that depend on values, such
+    /// as overflow or a null written to a non-nullable dtype, do not make a dtype unsupported.
+    fn supports(&self, _data: &Self::TypedArrayData, _children: &[DType]) -> bool {
+        false
     }
 
     /// Returns the number of top-level buffers in the array.

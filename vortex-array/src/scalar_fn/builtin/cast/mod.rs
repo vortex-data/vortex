@@ -199,14 +199,14 @@ impl ScalarFnVTable for Cast {
         Ok(dtype.clone())
     }
 
-    fn supports(&self, target: &DType, args: &[DType]) -> Option<bool> {
-        // Casting to the same dtype is a no-op for every dtype. Every other cast is declared by
-        // whoever executes it: the `CastKernel` of the source's canonical encoding, the temporal
-        // casts, or a plugin that registers its own declaration for `Cast`.
-        let [source] = args else {
-            return None;
-        };
-        (source == target).then_some(true)
+    fn supports(&self, target: &DType, args: &[DType]) -> bool {
+        // What `execute` handles itself: the identity cast and the temporal casts. Every other
+        // cast is handled, and declared, by the cast rules and kernels of the source's canonical
+        // encoding.
+        match args {
+            [source] => source == target || TemporalCast::classify(source, target).is_some(),
+            _ => false,
+        }
     }
 
     fn execute(

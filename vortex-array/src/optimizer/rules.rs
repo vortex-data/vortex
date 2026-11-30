@@ -20,6 +20,7 @@
 //! each `(parent, child)` pair they apply to. The optimizer evaluates both in a fixpoint loop until
 //! no more rules apply.
 
+use std::any::Any;
 use std::fmt::Debug;
 
 use vortex_error::VortexResult;
@@ -27,6 +28,7 @@ use vortex_error::VortexResult;
 use crate::ArrayRef;
 use crate::array::ArrayView;
 use crate::array::VTable;
+use crate::dtype::DType;
 use crate::matcher::Matcher;
 use crate::trace_op;
 
@@ -65,6 +67,16 @@ pub trait ArrayParentReduceRule<V: VTable>: Debug + Send + Sync + 'static {
         parent: <Self::Parent as Matcher>::Match<'_>,
         child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>>;
+
+    /// Returns whether this rule rewrites a parent with this `metadata` for children of these
+    /// dtypes, one per slot. `metadata` is the parent's `TypedArrayData`, or for a scalar function
+    /// its options.
+    ///
+    /// See [`ExecuteParentKernel::supports`](crate::kernel::ExecuteParentKernel::supports): only
+    /// a rule on the canonical encoding of `children[0]` is asked.
+    fn supports(&self, _metadata: &dyn Any, _children: &[DType]) -> bool {
+        false
+    }
 }
 
 /// A collection of [`ArrayReduceRule`]s registered for a specific encoding.
