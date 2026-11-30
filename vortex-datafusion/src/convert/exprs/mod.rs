@@ -37,7 +37,6 @@ use vortex_arrow::ArrowSessionExt;
 
 use self::convertible::ConvertibleCtx;
 use self::convertible::MustConvert;
-use self::convertible::Scoped;
 use self::convertible::Unsupported;
 use self::convertible::default_convert_recursive;
 use self::convertible::must;
@@ -280,25 +279,7 @@ impl DefaultExpressionConverter {
         let columns = collect_columns(expr);
         let mut column_indices = Vec::with_capacity(columns.len());
         for column in columns {
-            let field = schema
-                .fields()
-                .get(column.index())
-                .ok_or_else(|| {
-                    exec_datafusion_err!(
-                        "Column {}@{} is out of bounds",
-                        column.name(),
-                        column.index()
-                    )
-                })
-                .map_err(Err)?;
-            if field.name() != column.name() {
-                return Err(Err(exec_datafusion_err!(
-                    "Column {}@{} refers to field {}",
-                    column.name(),
-                    column.index(),
-                    field.name()
-                )));
-            }
+            column_field(&column, schema).map_err(Err)?;
             column_indices.push(column.index());
         }
         column_indices.sort_unstable();
@@ -359,16 +340,17 @@ pub(crate) fn is_infallible(expr: &Expression) -> bool {
         && expr.children().iter().all(is_infallible)
 }
 
+fn column_field<'a>(column: &df_expr::Column, schema: &'a Schema) -> DFResult<&'a Field> {
+    schema
+        .fields()
+        .get(column.index())
+        .map(Arc::as_ref)
+        .ok_or_else(|| exec_datafusion_err!("Column {column} is out of bounds"))
+}
+
 fn convert_tree(expr: &Arc<dyn PhysicalExpr>, ctx: &ConvertibleCtx<'_>) -> MustConvert<Expression> {
-    must(default_convert_recursive(expr, ctx, |child| match child {
-        Scoped::Same(expr) => convert_tree(expr, ctx),
-        Scoped::With(expr, scope) => convert_tree(
-            expr,
-            &ConvertibleCtx {
-                scope: Some(&scope),
-                ..*ctx
-            },
-        ),
+    must(default_convert_recursive(expr, ctx, |child| {
+        child.with_context(ctx, convert_tree)
     }))
 }
 

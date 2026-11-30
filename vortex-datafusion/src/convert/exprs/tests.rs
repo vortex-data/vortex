@@ -3184,15 +3184,38 @@ fn test_malformed_get_field_returns_error(
     Ok(())
 }
 
-#[test]
-fn test_column_identity_validation_skips_dynamic_filters() -> DFResult<()> {
+#[rstest]
+#[case::distinct_fields("b", Some(get_item("b", root())))]
+#[case::duplicate_fields("a", None)]
+fn test_column_conversion_uses_schema_index(
+    #[case] indexed_field: &str,
+    #[case] expected: Option<Expression>,
+) -> DFResult<()> {
     let schema = Schema::new(vec![
         Field::new("a", DataType::Int32, true),
-        Field::new("b", DataType::Int32, true),
+        Field::new(indexed_field, DataType::Int32, true),
     ]);
     let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 1));
+    let session = VortexSession::default();
+    assert_eq!(
+        convert_with_subset(&expr, &Ctx::new(&schema, &session))?,
+        expected
+    );
+    assert_eq!(
+        DefaultExpressionConverter::new(session).try_convert(&expr, &schema)?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn test_column_bounds_validation_skips_dynamic_filters() -> DFResult<()> {
+    let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 1));
+    let session = VortexSession::default();
+    assert!(convert_with_subset(&expr, &Ctx::new(&schema, &session)).is_err());
     assert!(
-        DefaultExpressionConverter::default()
+        DefaultExpressionConverter::new(session)
             .try_convert(&expr, &schema)
             .is_err()
     );
@@ -4028,16 +4051,8 @@ fn convert_with_custom_coalesce(
     visited: &mut Vec<String>,
 ) -> DFResult<Option<Expression>> {
     visited.push(expr.to_string());
-    if let Some(converted) = try_convert_with(expr, ctx, |child| match child {
-        Scoped::Same(expr) => convert_with_custom_coalesce(expr, ctx, visited),
-        Scoped::With(expr, scope) => convert_with_custom_coalesce(
-            expr,
-            &Ctx {
-                scope: Some(&scope),
-                ..*ctx
-            },
-            visited,
-        ),
+    if let Some(converted) = try_convert_with(expr, ctx, |child| {
+        child.with_context(ctx, |expr, ctx| convert_with_custom_coalesce(expr, ctx, visited))
     })? {
         return Ok(Some(converted));
     }
@@ -4178,11 +4193,13 @@ fn test_one_step_imports_in_list_literals_before_traversal() -> anyhow::Result<(
 }
 
 #[rstest]
-#[case::positive(vec![0.0])]
-#[case::negative(vec![-0.0])]
-#[case::both(vec![-0.0, 0.0])]
+#[case::positive(vec![0.0], true)]
+#[case::negative(vec![-0.0], true)]
+#[case::both(vec![-0.0, 0.0], true)]
+#[case::inherits_metadata(vec![0.0], false)]
 fn test_one_step_in_list_custom_literals_preserve_signed_zero(
     #[case] zeros: Vec<f64>,
+    #[case] literal_has_metadata: bool,
     #[values(false, true)] negated: bool,
 ) -> anyhow::Result<()> {
     let session = VortexSession::default();
@@ -4201,7 +4218,7 @@ fn test_one_step_in_list_custom_literals_preserve_signed_zero(
             .map(|zero| {
                 Arc::new(df_expr::Literal::new_with_metadata(
                     ScalarValue::Float64(Some(*zero)),
-                    Some(FieldMetadata::new_from_field(&field)),
+                    literal_has_metadata.then(|| FieldMetadata::new_from_field(&field)),
                 )) as _
             })
             .collect(),
@@ -4215,19 +4232,21 @@ fn test_one_step_in_list_custom_literals_preserve_signed_zero(
     );
 
     let mut visited = 0;
-    let converted = try_convert_with(&expr, &Ctx::new(&schema, &session), |child| {
-        let Scoped::Same(child) = child else {
-            panic!("Expected an input in the current scope");
-        };
-        visited += 1;
-        if let Some(literal) = child.downcast_ref::<df_expr::Literal>() {
-            let ScalarValue::Float64(value) = literal.value() else {
-                panic!("Expected a float literal");
-            };
-            Ok(Some(lit(*value)))
-        } else {
-            Ok(Some(get_item("a", root())))
-        }
+    let ctx = Ctx::new(&schema, &session);
+    let converted = try_convert_with(&expr, &ctx, |child| {
+        child.with_context(&ctx, |child, child_ctx| {
+            visited += 1;
+            if let Some(literal) = child.downcast_ref::<df_expr::Literal>() {
+                assert_eq!(child_ctx.literal_operand, Some(&field));
+                let ScalarValue::Float64(value) = literal.value() else {
+                    panic!("Expected a float literal");
+                };
+                Ok(Some(lit(*value)))
+            } else {
+                assert!(child_ctx.literal_operand.is_none());
+                Ok(Some(get_item("a", root())))
+            }
+        })
     })?
     .ok_or_else(|| exec_datafusion_err!("Expected custom IN-list conversion"))?;
     assert_eq!(visited, zeros.len() + 1);
@@ -4465,21 +4484,11 @@ fn test_array_transform_selects_child_scopes(
         &schema,
     )?;
     let mut visited = Vec::new();
-    let mut recur = |child| match child {
-        Scoped::Same(expr) => {
-            visited.push((expr, ctx.scope.cloned()));
-            convert_tree(expr, &ctx)
-        }
-        Scoped::With(expr, scope) => {
-            visited.push((expr, Some(scope.clone())));
-            convert_tree(
-                expr,
-                &Ctx {
-                    scope: Some(&scope),
-                    ..ctx
-                },
-            )
-        }
+    let mut recur = |child| {
+        Scoped::with_context(child, &ctx, |expr, child_ctx| {
+            visited.push((expr, child_ctx.scope.cloned()));
+            convert_tree(expr, child_ctx)
+        })
     };
     let result = if boxed {
         let (children, constructible) =

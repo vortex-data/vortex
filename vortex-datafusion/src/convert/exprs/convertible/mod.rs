@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use arrow_schema::Field;
+use arrow_schema::FieldRef;
 use arrow_schema::Schema;
 use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
 use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
@@ -99,6 +100,35 @@ pub enum Scoped<'a> {
     Same(&'a PhysicalExprRef),
     /// Convert with these lambda parameters as the native root, replacing the enclosing scope.
     With(&'a PhysicalExprRef, StructFields),
+    /// Convert a literal with the field of the operand it is compared with.
+    WithLiteralOperand(&'a PhysicalExprRef, FieldRef),
+}
+
+impl<'a> Scoped<'a> {
+    /// Call `convert` with the selected expression and its conversion context.
+    pub fn with_context<T>(
+        self,
+        ctx: &ConvertibleCtx<'_>,
+        convert: impl FnOnce(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> T,
+    ) -> T {
+        match self {
+            Self::Same(expr) => convert(expr, ctx),
+            Self::With(expr, scope) => convert(
+                expr,
+                &ConvertibleCtx {
+                    scope: Some(&scope),
+                    ..*ctx
+                },
+            ),
+            Self::WithLiteralOperand(expr, field) => convert(
+                expr,
+                &ConvertibleCtx {
+                    literal_operand: Some(field.as_ref()),
+                    ..*ctx
+                },
+            ),
+        }
+    }
 }
 
 /// Shared inputs for matching and constructing a native expression.
@@ -110,6 +140,8 @@ pub struct ConvertibleCtx<'a> {
     pub session: &'a VortexSession,
     /// Lambda parameters read by the native root, or `None` for scan input columns.
     pub scope: Option<&'a StructFields>,
+    /// Operand field whose extension metadata a literal can inherit.
+    pub literal_operand: Option<&'a Field>,
 }
 
 impl<'a> ConvertibleCtx<'a> {
@@ -119,6 +151,7 @@ impl<'a> ConvertibleCtx<'a> {
             schema,
             session,
             scope: None,
+            literal_operand: None,
         }
     }
 
@@ -139,6 +172,7 @@ impl<'a> ConvertibleCtx<'a> {
             schema,
             session,
             scope,
+            ..
         } = *self;
         if let Some(name) = expr.as_opt::<GetItem>()
             && expr.child(0).is_root()

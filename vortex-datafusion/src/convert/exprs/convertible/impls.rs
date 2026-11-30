@@ -33,6 +33,7 @@ use datafusion_physical_plan::expressions as df_expr;
 use itertools::Itertools;
 use vortex::aggregate_fn::NumericalAggregateOpts;
 use vortex::dtype::DType;
+use vortex::dtype::FieldName;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex::dtype::StructFields;
@@ -91,6 +92,7 @@ use super::MustConvert;
 use super::Scoped;
 use super::Unsupported;
 use super::may;
+use crate::convert::exprs::column_field;
 use crate::convert::exprs::is_infallible;
 use crate::row_index::RowIndex;
 
@@ -348,11 +350,11 @@ fn recognize_literal(
 }
 
 /// Convert a DataFusion column reference.
-pub struct ConvertColumn<'a> {
-    name: &'a str,
+pub struct ConvertColumn {
+    name: FieldName,
 }
 
-impl<'a> ConvertibleFixedArity<'a> for ConvertColumn<'a> {
+impl<'a> ConvertibleFixedArity<'a> for ConvertColumn {
     type DF = df_expr::Column;
     type Children = [Expression; 0];
 
@@ -360,8 +362,12 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertColumn<'a> {
         if ctx.scope.is_some() {
             return Err(Ok(Unsupported));
         }
-        // FIXME(DK): this should resolve by index into the schema
-        let name = expr.name();
+        let field = column_field(expr, ctx.schema).map_err(Err)?;
+        // DataFusion selects by index. A Vortex field lookup picks the first matching name.
+        if ctx.schema.index_of(field.name()).ok() != Some(expr.index()) {
+            return Err(Ok(Unsupported));
+        }
+        let name = FieldName::from(field.name().as_str());
         Ok((Vec::new(), Self { name }))
     }
 
@@ -407,8 +413,13 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLiteral {
     type Children = [Expression; 0];
 
     fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
-        let field = expr.return_field(ctx.schema).map_err(Err)?;
-        let scalar = ctx.import_literal(expr, &field)?;
+        let scalar = match ctx.literal_operand {
+            Some(field) => ctx.import_literal_for_operand(expr, field)?,
+            None => {
+                let field = expr.return_field(ctx.schema).map_err(Err)?;
+                ctx.import_literal(expr, &field)?
+            }
+        };
         Ok((Vec::new(), Self { scalar }))
     }
 
@@ -719,7 +730,11 @@ impl<'a> Convertible<'a> for ConvertInList {
         let elements = match elements {
             Ok(elements) => Some(elements),
             Err(Ok(Unsupported)) => {
-                children.extend(expr.list().iter().map(Scoped::Same));
+                children.extend(
+                    expr.list()
+                        .iter()
+                        .map(|literal| Scoped::WithLiteralOperand(literal, Arc::clone(&field))),
+                );
                 None
             }
             Err(Err(err)) => return Err(Err(err)),
