@@ -1026,11 +1026,35 @@ impl<'a, T> CudaViewMut<'a, T> {
 
 /// Host memory that copies can read from or write into.
 ///
+/// Implementations must opt in with `unsafe impl`.
+///
+/// ```compile_fail,E0200
+/// # use vortex_cuda_driver::{CudaStream, DriverError, HostSlice, SyncOnDrop};
+/// # struct HostBuffer;
+/// impl HostSlice<u8> for HostBuffer {
+/// #     fn len(&self) -> usize { 0 }
+/// #
+/// #     unsafe fn stream_synced_slice<'a>(
+/// #         &'a self,
+/// #         stream: &'a CudaStream,
+/// #     ) -> Result<(&'a [u8], SyncOnDrop<'a>), DriverError> {
+/// #         unimplemented!()
+/// #     }
+/// #
+/// #     unsafe fn stream_synced_mut_slice<'a>(
+/// #         &'a mut self,
+/// #         stream: &'a CudaStream,
+/// #     ) -> Result<(&'a mut [u8], SyncOnDrop<'a>), DriverError> {
+/// #         unimplemented!()
+/// #     }
+/// }
+/// ```
+///
 /// # Safety
 ///
-/// Once the guard returned with a slice finishes or drops, CUDA work enqueued on `stream`
-/// through that slice must no longer access it. For page-locked memory, return a guard that
-/// waits for the copy to finish before the caller can reuse or free the memory.
+/// Once the guard returned with a slice has finished or been dropped, copies enqueued on
+/// `stream` through that slice must no longer access it. For page-locked memory, return a guard
+/// that waits for the copy to finish before the caller can reuse or free the memory.
 pub unsafe trait HostSlice<T> {
     /// The number of elements.
     fn len(&self) -> usize;
@@ -1046,7 +1070,8 @@ pub unsafe trait HostSlice<T> {
     ///
     /// # Safety
     ///
-    /// The slice may be used only by work enqueued on `stream` before the guard drops.
+    /// The slice may be used only by copies enqueued on `stream` before the guard finishes or
+    /// drops.
     unsafe fn stream_synced_slice<'a>(
         &'a self,
         stream: &'a CudaStream,
