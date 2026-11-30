@@ -24,7 +24,6 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 pub(crate) use builder::AggregateStatsAccumulator;
-pub(crate) use builder::zone_pieces;
 pub(crate) use legacy_builder::LegacyStatsAccumulator;
 pub(crate) use legacy_builder::legacy_stat_values;
 use prost::Message;

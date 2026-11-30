@@ -43,7 +43,6 @@ use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::legacy_stat_values;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
-use crate::layouts::zoned::zone_pieces;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -158,19 +157,18 @@ impl LayoutStrategy for ZonedStrategy {
         // this write would record. An aggregate the context forbids fails the write, like a
         // forbidden array or layout: dropping it silently would leave a file that prunes worse
         // than the caller asked for, with nothing in the output saying so.
-        let aggregate_fns = zone_map.aggregate_fns();
-        for aggregate_fn in aggregate_fns.iter() {
+        for aggregate_fn in zone_map.aggregate_fns().iter() {
             if !ctx.allows_aggregate(&aggregate_fn.id()) {
                 vortex_bail!("Aggregate {} not permitted by ctx", aggregate_fn.id());
             }
         }
-        let zone_map = Arc::new(Mutex::new(zone_map));
 
         // The chunks need not line up with the zones: each chunk is aggregated in pieces that
         // end at the zone boundaries inside it, and the pieces of a zone are merged. A chunk is
         // passed on only once its pieces are aggregated, so a chunk that is one piece has the
         // statistics that the aggregates cache on it before the data child reads it.
         let compute_session = session.clone();
+        let chunk_zone_map = zone_map.clone();
         let mut chunk_start = 0;
         let stream = stream
             .map(move |item| {
@@ -179,33 +177,28 @@ impl LayoutStrategy for ZonedStrategy {
                 if let Ok((_, chunk)) = &item {
                     chunk_start += chunk.len();
                 }
-                let aggregate_fns = Arc::clone(&aggregate_fns);
+                let zone_map = chunk_zone_map.clone();
                 let session = compute_session.clone();
                 session.handle().spawn_cpu(move || {
                     let (sequence_id, chunk) = item?;
-                    let pieces = zone_pieces(
+                    let aggregates = zone_map.aggregate_chunk(
                         &chunk,
                         start,
-                        block_size,
-                        &aggregate_fns,
                         &mut session.create_execution_ctx(),
                     )?;
-                    Ok::<_, VortexError>((sequence_id, chunk, pieces))
+                    Ok::<_, VortexError>((sequence_id, chunk, aggregates))
                 })
             })
             .buffered(self.options.concurrency.get());
 
         // Accumulate zone stats in stream order so the auxiliary table stays aligned with the
         // data child.
-        let zone_map2 = Arc::clone(&zone_map);
+        let merge_zone_map = zone_map.clone();
         let stream = SequentialStreamAdapter::new(
             dtype,
             stream.map(move |item| {
-                let (sequence_id, chunk, pieces) = item?;
-                let mut zone_map = zone_map2.lock();
-                for piece in pieces {
-                    zone_map.push_piece(piece)?;
-                }
+                let (sequence_id, chunk, aggregates) = item?;
+                merge_zone_map.merge(aggregates)?;
                 Ok((sequence_id, chunk))
             }),
         )
@@ -225,7 +218,7 @@ impl LayoutStrategy for ZonedStrategy {
             .await?;
 
         let mut exec_ctx = session.create_execution_ctx();
-        let Some((zone_table, aggregate_fns)) = zone_map.lock().as_array(&mut exec_ctx)? else {
+        let Some((zone_table, aggregate_fns)) = zone_map.as_array(&mut exec_ctx)? else {
             // If we have no stats (e.g. the DType doesn't support them), then we just return the
             // child layout.
             return Ok(data_layout);
