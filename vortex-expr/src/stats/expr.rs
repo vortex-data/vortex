@@ -351,7 +351,7 @@ mod tests {
         all_non_null(root()),
         None,
     )]
-    fn stat_expr_derives_null_predicates_from_null_count(
+    fn test_stat_expr_derives_null_predicates_from_null_count(
         #[case] array: ArrayRef,
         #[case] stat_value: Precision<ScalarValue>,
         #[case] expr: Expression,

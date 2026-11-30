@@ -718,7 +718,10 @@ fn stat_expr_for(e: Expression, s: Stat) -> Expression {
 #[rstest]
 #[case::with_nan([1.0_f32, f32::NAN], false)]
 #[case::finite([1.0_f32, 2.0_f32], true)]
-fn chained_float_cast_nan_guard(#[case] vals: [f32; 2], #[case] finite: bool) -> VortexResult<()> {
+fn test_chained_float_cast_nan_guard(
+    #[case] vals: [f32; 2],
+    #[case] finite: bool,
+) -> VortexResult<()> {
     let full = StatMask::FULL;
     let chained = cast(
         cast(col("f"), prim(PType::I32, NonNullable)),
@@ -768,7 +771,7 @@ fn chained_float_cast_nan_guard(#[case] vals: [f32; 2], #[case] finite: bool) ->
     regression_between_opts(),
 ))]
 #[case::list_contains_ext(fn_expr::list_contains(lit(ext_f64_list()), col("e_f")))]
-fn float_extension_declines_pruning(#[case] expr: Expression) -> VortexResult<()> {
+fn test_float_extension_declines_pruning(#[case] expr: Expression) -> VortexResult<()> {
     let zone = regression_zone()?;
     let b = expr.bind(zone.dtype())?;
     check_soundness(&b, &zone, StatMask::FULL)?;
@@ -791,7 +794,7 @@ fn float_extension_declines_pruning(#[case] expr: Expression) -> VortexResult<()
 #[case::empty_list_contains(fn_expr::list_contains(lit(empty_date_list()), col("e_d")))]
 #[case::prepared_set_list_contains(prepared_set_date_contains(10))]
 #[case::lower_gt(total_cmp(CompareOperator::Gt, fn_expr::lower(col("s")), lit("z")))]
-fn non_float_extension_and_functions_falsify(#[case] expr: Expression) -> VortexResult<()> {
+fn test_non_float_extension_and_functions_falsify(#[case] expr: Expression) -> VortexResult<()> {
     let zone = regression_zone()?;
     let b = expr.bind(zone.dtype())?;
     assert!(eval_proof(
@@ -812,7 +815,7 @@ fn non_float_extension_and_functions_falsify(#[case] expr: Expression) -> Vortex
     regression_between_opts(),
 ))]
 #[case::lower_gte(total_cmp(CompareOperator::Gte, fn_expr::lower(col("s")), lit("a")))]
-fn non_float_extension_and_functions_satisfy(#[case] expr: Expression) -> VortexResult<()> {
+fn test_non_float_extension_and_functions_satisfy(#[case] expr: Expression) -> VortexResult<()> {
     let zone = regression_zone()?;
     let b = expr.bind(zone.dtype())?;
     assert!(eval_proof(
@@ -824,7 +827,7 @@ fn non_float_extension_and_functions_satisfy(#[case] expr: Expression) -> Vortex
 }
 
 #[test]
-fn rewrites_large_list_contains_to_bounds() -> VortexResult<()> {
+fn test_rewrites_list_contains_and_between_shapes() -> VortexResult<()> {
     let scope = structural_scope();
     let elems = (0..20)
         .rev()
@@ -846,6 +849,48 @@ fn rewrites_large_list_contains_to_bounds() -> VortexResult<()> {
                     stat_expr_for(col("a"), Stat::Min),
                     lit(Scalar::from(Some(19i32))),
                 ),
+            )
+            .bind(&scope)?
+        )
+    );
+    let small_list = Scalar::list(
+        Arc::new(prim(PType::I32, NonNullable)),
+        vec![Scalar::from(1i32), Scalar::from(2i32)],
+        NonNullable,
+    );
+    assert_eq!(
+        fn_expr::list_contains(lit(small_list), col("a"))
+            .bind(&scope)?
+            .falsify(&SESSION)?,
+        Some(
+            vortex_expr::and(
+                vortex_expr::or(
+                    vortex_expr::lt(stat_expr_for(col("a"), Stat::Max), lit(1i32)),
+                    vortex_expr::gt(stat_expr_for(col("a"), Stat::Min), lit(1i32)),
+                ),
+                vortex_expr::or(
+                    vortex_expr::lt(stat_expr_for(col("a"), Stat::Max), lit(2i32)),
+                    vortex_expr::gt(stat_expr_for(col("a"), Stat::Min), lit(2i32)),
+                ),
+            )
+            .bind(&scope)?
+        )
+    );
+    let between_expr = fn_expr::between(
+        col("a"),
+        lit(10i32),
+        lit(50i32),
+        BetweenOptions {
+            lower_strict: StrictComparison::NonStrict,
+            upper_strict: StrictComparison::Strict,
+        },
+    );
+    assert_eq!(
+        between_expr.bind(&scope)?.falsify(&SESSION)?,
+        Some(
+            vortex_expr::or(
+                vortex_expr::gt(lit(10i32), stat_expr_for(col("a"), Stat::Max)),
+                vortex_expr::gt_eq(stat_expr_for(col("a"), Stat::Min), lit(50i32)),
             )
             .bind(&scope)?
         )
@@ -891,7 +936,7 @@ fn rewrites_large_list_contains_to_bounds() -> VortexResult<()> {
     fn_expr::like(col("s"), lit(Scalar::null(DType::Utf8(Nullable)))),
     None
 )]
-fn rewrites_like_falsifier(
+fn test_rewrites_like_falsifier(
     #[case] expr: Expression,
     #[case] expected: Option<Expression>,
 ) -> VortexResult<()> {
@@ -902,7 +947,7 @@ fn rewrites_like_falsifier(
 }
 
 #[test]
-fn rewrites_is_nan_falsifier_and_satisfier() -> VortexResult<()> {
+fn test_rewrites_is_nan_falsifier_and_satisfier() -> VortexResult<()> {
     let scope = structural_scope();
     let (nf, rc) = (get_item("x", col("n")), RowCount.new_expr(EmptyOptions, []));
     assert_eq!(
@@ -943,7 +988,7 @@ fn rewrites_is_nan_falsifier_and_satisfier() -> VortexResult<()> {
 }
 
 #[test]
-fn rewrites_dynamic_comparison_int_and_extension() -> VortexResult<()> {
+fn test_rewrites_dynamic_comparison_int_and_extension() -> VortexResult<()> {
     let scope = structural_scope();
     let dyn_gt = fn_expr::dynamic(
         CompareOperator::Gt,
@@ -982,7 +1027,7 @@ fn rewrites_dynamic_comparison_int_and_extension() -> VortexResult<()> {
 #[case::lte(CompareOperator::Lte, true)]
 #[case::eq(CompareOperator::Eq, false)]
 #[case::not_eq(CompareOperator::NotEq, false)]
-fn rewrites_dynamic_comparison_float_ops(
+fn test_rewrites_dynamic_comparison_float_ops(
     #[case] op: CompareOperator,
     #[case] expects_falsifier: bool,
 ) -> VortexResult<()> {

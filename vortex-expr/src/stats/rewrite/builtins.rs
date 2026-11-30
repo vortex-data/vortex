@@ -676,18 +676,49 @@ mod tests {
     }
 
     #[rstest]
-    #[case::gt(CompareOperator::Gt, Some(gt(stat(col("a"), Stat::Min), lit(10))))]
-    #[case::gte(CompareOperator::Gte, Some(gt_eq(stat(col("a"), Stat::Min), lit(10))))]
-    #[case::lt(CompareOperator::Lt, Some(lt(stat(col("a"), Stat::Max), lit(10))))]
-    #[case::lte(CompareOperator::Lte, Some(lt_eq(stat(col("a"), Stat::Max), lit(10))))]
-    #[case::eq(CompareOperator::Eq, None)]
-    #[case::not_eq(CompareOperator::NotEq, None)]
-    fn rewrites_comparison_falsifier_and_satisfier(
+    #[case::gt(
+        CompareOperator::Gt,
+        lt_eq(stat(col("a"), Stat::Max), lit(10)),
+        Some(gt(stat(col("a"), Stat::Min), lit(10)))
+    )]
+    #[case::gte(
+        CompareOperator::Gte,
+        lt(stat(col("a"), Stat::Max), lit(10)),
+        Some(gt_eq(stat(col("a"), Stat::Min), lit(10)))
+    )]
+    #[case::lt(
+        CompareOperator::Lt,
+        gt_eq(stat(col("a"), Stat::Min), lit(10)),
+        Some(lt(stat(col("a"), Stat::Max), lit(10)))
+    )]
+    #[case::lte(
+        CompareOperator::Lte,
+        gt(stat(col("a"), Stat::Min), lit(10)),
+        Some(lt_eq(stat(col("a"), Stat::Max), lit(10)))
+    )]
+    #[case::eq(
+        CompareOperator::Eq,
+        or(
+            gt(stat(col("a"), Stat::Min), lit(10)),
+            gt(lit(10), stat(col("a"), Stat::Max)),
+        ),
+        None
+    )]
+    #[case::not_eq(
+        CompareOperator::NotEq,
+        and(
+            eq(stat(col("a"), Stat::Min), lit(10)),
+            eq(stat(col("a"), Stat::Max), lit(10)),
+        ),
+        None
+    )]
+    fn test_rewrites_comparison_falsifier_and_satisfier(
         #[case] op: CompareOperator,
+        #[case] expected_falsify: Expression,
         #[case] expected_sat_value: Option<Expression>,
     ) -> VortexResult<()> {
         let cmp_i = compare_with_mode(op, CompareMode::TOTAL_ORDER, col("a"), lit(10));
-        assert!(falsify(&cmp_i)?.is_some());
+        assert_eq!(falsify(&cmp_i)?, bind_opt(Some(expected_falsify))?);
         assert!(
             falsify(&compare_with_mode(
                 op,
@@ -705,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn comparison_falsifier_keeps_compare_mode() -> VortexResult<()> {
+    fn test_comparison_falsifier_keeps_compare_mode() -> VortexResult<()> {
         let mode = CompareMode::new(FloatOrder::Canonical);
         assert_eq!(
             falsify(&compare_with_mode(
@@ -739,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_boolean_null_and_cast_shapes() -> VortexResult<()> {
+    fn test_rewrites_boolean_null_and_cast_shapes() -> VortexResult<()> {
         assert_eq!(
             falsify(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
             bind_opt(Some(or(
@@ -754,17 +785,42 @@ mod tests {
                 gt_eq(stat(col("a"), Stat::Min), lit(50)),
             )))?
         );
-        assert!(falsify(&or(gt(col("a"), lit(10)), eq(col("a"), col("a"))))?.is_some());
+        assert_eq!(
+            falsify(&or(gt(col("a"), lit(10)), eq(col("a"), col("a"))))?,
+            bind_opt(Some(and(
+                lt_eq(stat(col("a"), Stat::Max), lit(10)),
+                or(
+                    gt(stat(col("a"), Stat::Min), stat(col("a"), Stat::Max)),
+                    gt(stat(col("a"), Stat::Min), stat(col("a"), Stat::Max)),
+                ),
+            )))?
+        );
         assert_eq!(
             falsify(&or(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
             None
         );
-        assert!(satisfy(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?.is_some());
+        let sat_gt10 = cmp_satisfier(
+            stat(col("a"), Stat::NullCount),
+            lit(0u64),
+            gt(stat(col("a"), Stat::Min), lit(10)),
+        );
+        let sat_lt50 = cmp_satisfier(
+            stat(col("a"), Stat::NullCount),
+            lit(0u64),
+            lt(stat(col("a"), Stat::Max), lit(50)),
+        );
+        assert_eq!(
+            satisfy(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
+            bind_opt(Some(and(sat_gt10.clone(), sat_lt50)))?
+        );
         assert_eq!(
             satisfy(&and(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
             None
         );
-        assert!(satisfy(&or(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?.is_some());
+        assert_eq!(
+            satisfy(&or(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
+            bind_opt(Some(sat_gt10))?
+        );
         assert_eq!(falsify(&lit(true))?, bind_opt(Some(lit(false)))?);
         assert_eq!(satisfy(&lit(true))?, bind_opt(Some(lit(true)))?);
 
@@ -818,7 +874,7 @@ mod tests {
     #[case::nested_ext_f64_nan(nested_f64(f64::NAN, NonNullable), false, None, None)]
     #[case::nested_ext_f64_finite(nested_f64(1.0, NonNullable), true, None, None)]
     #[case::struct_scalar(struct_scalar(), false, None, None)]
-    fn derives_literal_stats(
+    fn test_derives_literal_stats(
         #[case] scalar: Scalar,
         #[case] expect_min_max: bool,
         #[case] expect_nan_count: Option<u64>,
