@@ -13,8 +13,8 @@ import java.util.Map;
 import java.util.Optional;
 import org.apache.spark.sql.catalyst.expressions.SpecializedGetters;
 import org.apache.spark.sql.types.DataType;
-import org.apache.spark.sql.types.VariantType$;
 import org.apache.spark.sql.types.VariantType;
+import org.apache.spark.sql.types.VariantType$;
 import org.apache.spark.unsafe.types.VariantVal;
 
 /**
@@ -53,7 +53,9 @@ public final class SparkVariants {
                 new Field("metadata", FieldType.notNullable(new ArrowType.Binary()), null),
                 new Field("value", FieldType.notNullable(new ArrowType.Binary()), null));
         return new Field(
-                name, new FieldType(nullable, new ArrowType.Struct(), null, Map.of(EXTENSION_KEY, EXTENSION)), children);
+                name,
+                new FieldType(nullable, new ArrowType.Struct(), null, Map.of(EXTENSION_KEY, EXTENSION)),
+                children);
     }
 
     /** Writes the variant at {@code ordinal} of {@code row} into row {@code index} of {@code vector}. */

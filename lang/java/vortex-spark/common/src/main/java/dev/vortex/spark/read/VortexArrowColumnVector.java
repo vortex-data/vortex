@@ -22,6 +22,8 @@ import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Decimal;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.types.ArrayType;
+import org.apache.spark.sql.types.MapType;
 import org.apache.spark.sql.vectorized.ColumnVector;
 import org.apache.spark.sql.vectorized.ColumnarArray;
 import org.apache.spark.sql.vectorized.ColumnarMap;
@@ -288,7 +290,11 @@ public class VortexArrowColumnVector extends ColumnVector {
      * @throws UnsupportedOperationException if the vector type is not supported
      */
     public VortexArrowColumnVector(ValueVector vector) {
-        this(ArrowUtils.fromArrowField(vector.getField()));
+        this(vector, ArrowUtils.fromArrowField(vector.getField()));
+    }
+
+    VortexArrowColumnVector(ValueVector vector, DataType readType) {
+        this(readType);
         initAccessor(vector);
     }
 
@@ -357,24 +363,25 @@ public class VortexArrowColumnVector extends ColumnVector {
             accessor = new VortexArrowColumnVector.TimestampAccessor(timeStampVector);
         } else if (vector instanceof MapVector mapVector) {
             // MapVector extends ListVector, so this check must come first.
-            accessor = new VortexArrowColumnVector.MapAccessor(mapVector);
+            accessor = new VortexArrowColumnVector.MapAccessor(mapVector, (MapType) dataType());
         } else if (vector instanceof ListVector listVector) {
-            accessor = new VortexArrowColumnVector.ArrayAccessor(listVector);
+            accessor = new VortexArrowColumnVector.ArrayAccessor(listVector, (ArrayType) dataType());
         } else if (vector instanceof ListViewVector listViewVector) {
-            accessor = new VortexArrowColumnVector.ListViewAccessor(listViewVector);
+            accessor = new VortexArrowColumnVector.ListViewAccessor(listViewVector, (ArrayType) dataType());
         } else if (vector instanceof StructVector structVector) {
             accessor = new VortexArrowColumnVector.StructAccessor(structVector);
 
-            if (SparkVariants.isVariant(structVector.getField())) {
+            if (SparkVariants.isVariant(dataType())) {
                 // Spark reads a variant's value from child 0 and its metadata from child 1.
                 childColumns = new VortexArrowColumnVector[] {
                     new VortexArrowColumnVector(structVector.getChild("value")),
                     new VortexArrowColumnVector(structVector.getChild("metadata")),
                 };
             } else {
-                childColumns = new VortexArrowColumnVector[structVector.size()];
+                StructType struct = (StructType) dataType();
+                childColumns = new VortexArrowColumnVector[struct.size()];
                 for (int i = 0; i < childColumns.length; ++i) {
-                    childColumns[i] = new VortexArrowColumnVector(structVector.getVectorById(i));
+                    childColumns[i] = new VortexArrowColumnVector(structVector.getVectorById(i), struct.fields()[i].dataType());
                 }
             }
         } else if (vector instanceof NullVector nullVector) {
@@ -879,10 +886,10 @@ public class VortexArrowColumnVector extends ColumnVector {
         private final ListVector accessor;
         private final VortexArrowColumnVector arrayData;
 
-        ArrayAccessor(ListVector vector) {
+        ArrayAccessor(ListVector vector, ArrayType type) {
             super(vector);
             this.accessor = vector;
-            this.arrayData = new VortexArrowColumnVector(vector.getDataVector());
+            this.arrayData = new VortexArrowColumnVector(vector.getDataVector(), type.elementType());
         }
 
         @Override
@@ -899,10 +906,10 @@ public class VortexArrowColumnVector extends ColumnVector {
         private final ListViewVector accessor;
         private final VortexArrowColumnVector arrayData;
 
-        ListViewAccessor(ListViewVector vector) {
+        ListViewAccessor(ListViewVector vector, ArrayType type) {
             super(vector);
             this.accessor = vector;
-            this.arrayData = new VortexArrowColumnVector(vector.getDataVector());
+            this.arrayData = new VortexArrowColumnVector(vector.getDataVector(), type.elementType());
         }
 
         @Override
@@ -934,12 +941,12 @@ public class VortexArrowColumnVector extends ColumnVector {
         private final VortexArrowColumnVector keys;
         private final VortexArrowColumnVector values;
 
-        MapAccessor(MapVector vector) {
+        MapAccessor(MapVector vector, MapType type) {
             super(vector);
             this.accessor = vector;
             StructVector entries = (StructVector) vector.getDataVector();
-            this.keys = new VortexArrowColumnVector(entries.getChild(MapVector.KEY_NAME));
-            this.values = new VortexArrowColumnVector(entries.getChild(MapVector.VALUE_NAME));
+            this.keys = new VortexArrowColumnVector(entries.getChild(MapVector.KEY_NAME), type.keyType());
+            this.values = new VortexArrowColumnVector(entries.getChild(MapVector.VALUE_NAME), type.valueType());
         }
 
         @Override
