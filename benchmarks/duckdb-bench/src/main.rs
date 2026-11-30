@@ -15,7 +15,7 @@ use vortex_bench::Engine;
 use vortex_bench::Format;
 use vortex_bench::Opt;
 use vortex_bench::Opts;
-use vortex_bench::conversions::convert_parquet_directory_to_vortex;
+use vortex_bench::conversions::convert_benchmark_to_vortex;
 use vortex_bench::create_benchmark;
 use vortex_bench::create_output_writer;
 use vortex_bench::display::DisplayFormat;
@@ -156,16 +156,18 @@ fn main() -> anyhow::Result<()> {
             for format in args.formats.iter().copied() {
                 match format {
                     Format::OnDiskVortex => {
-                        convert_parquet_directory_to_vortex(
+                        convert_benchmark_to_vortex(
                             &base_path,
                             CompactionStrategy::Default,
+                            &benchmark.dataset(),
                         )
                         .await?;
                     }
                     Format::VortexCompact => {
-                        convert_parquet_directory_to_vortex(
+                        convert_benchmark_to_vortex(
                             &base_path,
                             CompactionStrategy::Compact,
+                            &benchmark.dataset(),
                         )
                         .await?;
                     }

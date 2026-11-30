@@ -27,7 +27,7 @@ Two options select the dataset:
 | `none` | None |
 | `partial` | `kind`, `did`, `time_us` |
 | `query-fields` | The above plus `commit.collection`, `commit.operation` |
-| `inferred` (default) | None in the Parquet file. The Vortex writer shreds what the documents have in common |
+| `inferred` (default) | None in the Parquet file. JSONBench infers a schema for the Vortex file from its first nonempty batch |
 
 Every option value has its own data directory, `data/jsonbench/<N>m-<shredding>`. The source
 files are shared, in `data/jsonbench/json`.
@@ -59,34 +59,18 @@ Vortex Variant to a DuckDB `VARIANT`. The `duckdb` format needs a `duckdb` CLI w
 
 ## Performance
 
-DataFusion hoists each `try_variant_get` call into a projection above the scan, and the Vortex
-scan absorbs it: `vortex-datafusion` converts the call to the Vortex `variant_get`
-expression, in projections and in filters. Parquet has no such pushdown, so DataFusion reads
-the whole Variant column and extracts from it.
+JSONBench enables the unstable `vortex.variant` layout. A complete shredded path can be read
+from its typed column. If any row in a layout run has a residual value for that path, the
+reader also consults the core Variant storage.
 
-A shredded Variant is written as a struct layout of its core storage and its shredded child.
-The struct is written like any other, so each shredded field is a column of its own, with its
-own encoding and statistics. The struct layout reads the Variant as the pack of its columns,
-so a scan that extracts a shredded path reads that column and nothing else: Q0 on
-`query-fields` reads 0.5 MB of the 126 MB file, as dictionary codes over 15 strings. The
-format, `vortex.variant`, is unstable. This suite enables it through an edition of its own,
-and other writers do not use it.
+With `inferred`, JSONBench writes unshredded Parquet and samples up to 1,024 rows from the
+first nonempty Vortex input batch per file. It selects at most 64 consistently typed fields
+present in at least 1% of valid sampled rows, up to four levels deep. It applies that schema
+to subsequent batches using Arrow's Variant shredder. Integers share an Int64 typed column.
+Incompatible values and unsampled fields remain available in the residual Variant.
 
-An unshredded Variant value is an opaque binary blob that the lightweight encodings cannot
-compress. The default Vortex preset therefore compresses the binary storage of a Variant with
-zstd, as Vortex Compact does, which keeps the unshredded file level with zstd Parquet.
-
-With `inferred`, the Parquet file is the unshredded one, and the Vortex writer chooses what
-to shred. It samples the first chunk of the column, and shreds every object field, up to four
-objects deep, that holds values of one type in each sampled row that has it: strings,
-booleans, integers or doubles. A value moves into a typed column only if it has the type of
-the column, and a row that does not fit keeps its value in the binary Variant, so the file
-holds the same documents. Here that shreds every field the queries read, `time_us` as a
-64-bit integer, without being told which.
-
-**Note**: the `inferred` results below were measured with the Arrow shredder of
-`parquet-variant-compute` 59, which casts a value into a typed column when the cast succeeds.
-The writer now shreds by exact type. They need to be measured again.
+The timings, file sizes and profiling observations below were collected on the earlier
+Variant implementation. They have not been rerun on the current layout.
 
 Query time of Vortex relative to Parquet, on one million rows with DataFusion on four cores
 and the V2 scan (lower is better):
@@ -127,9 +111,8 @@ the way past it, which is what `inferred` does.
 
 What is left:
 
-1. **Shredding on write is this suite's default, not the writer's.** `inferred` enables it
-   through the suite's unstable edition. The schema comes from the first chunk alone, and the
-   shredding runs on the writer's thread.
+1. JSONBench chooses its inferred schema once per file, so fields first seen in later chunks
+   remain in the residual storage.
 2. **Extractions the in-place reader does not cover.** A path through a list, a value that
    needs a cast, and a target other than a string or a 64-bit integer go through the general
    kernel, at Parquet's speed.
