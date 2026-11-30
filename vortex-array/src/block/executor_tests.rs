@@ -245,6 +245,8 @@ enum TestOpKind {
     AddOne,
     /// Returns its child, asking for it with a plain `ExecuteSlot`, so it never fuses.
     Pass,
+    /// Adds one, asking for its child as a spine but building no block op, as DateTimeParts can.
+    AddOneWithoutOp,
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +257,7 @@ impl Display for TestOpData {
         f.write_str(match self.0 {
             TestOpKind::AddOne => "add-one",
             TestOpKind::Pass => "pass",
+            TestOpKind::AddOneWithoutOp => "add-one-without-op",
         })
     }
 }
@@ -352,7 +355,7 @@ impl VTable for TestOp {
     ) -> VortexResult<Option<Box<dyn BlockOp>>> {
         Ok(match array.data().0 {
             TestOpKind::AddOne => Some(Box::new(AddOne)),
-            TestOpKind::Pass => None,
+            TestOpKind::Pass | TestOpKind::AddOneWithoutOp => None,
         })
     }
 }
@@ -1108,6 +1111,18 @@ fn fuse_standalone_declines_unless_chained_or_direct_output() -> VortexResult<()
     )?;
     assert!(fills.lock().is_empty());
     assert!(!standalone_trace.contains("fuse "), "{standalone_trace}");
+
+    // A grandparent that asks for a spine but builds no op does not chain.
+    let (unchained_leaf, fills) = counter(3, 3000, 0);
+    let unchained_trace = fused_eq(
+        op(
+            TestOpKind::AddOneWithoutOp,
+            hook_op(declining, unchained_leaf),
+        ),
+        expected_counter(3, 3000, 8, None, &[]),
+    )?;
+    assert!(fills.lock().is_empty());
+    assert!(!unchained_trace.contains("fuse "), "{unchained_trace}");
 
     let (chained_leaf, _) = counter(3, 3000, 0);
     let chained_trace = fused_eq(
