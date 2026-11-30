@@ -2368,6 +2368,26 @@ fn test_encoded_comparison_matches_datafusion(
     assert_encoded_comparison_matches(value_type, encoding)
 }
 
+/// Exercises the remaining integer, float, temporal, and binary value types across plain and
+/// dictionary encodings.
+#[rstest]
+fn test_encoded_comparison_additional_types(
+    #[values(
+        DataType::Int16,
+        DataType::Int64,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::Float32,
+        DataType::Date64,
+        DataType::LargeBinary
+    )]
+    value_type: DataType,
+    #[values("plain", "dictionary")] encoding: &str,
+) -> anyhow::Result<()> {
+    assert_encoded_comparison_matches(value_type, encoding)
+}
+
 /// Exercises the remaining REE run-end integer widths (`Int16` and `Int64`) without repeating
 /// every value type across all three widths.
 #[rstest]
