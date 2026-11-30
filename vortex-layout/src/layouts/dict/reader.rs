@@ -165,25 +165,38 @@ impl DictReader {
     }
 }
 
+/// Returns whether evaluating the function at `node` on every dictionary value gives the same rows
+/// as evaluating it on each row.
+///
+/// The values include entries that no selected row uses, so the function must not fail on any of
+/// them. A null code makes a null row without reading a value, so with nullable codes the function
+/// must also keep a null input null. A lossless, null-safe `cast` cannot fail, although its
+/// signature does not promise that.
+fn is_safe_on_values(node: &BoundExpression, nullable_codes: bool) -> bool {
+    let Some(scalar_fn) = node.as_scalar() else {
+        return true;
+    };
+    let signature = scalar_fn.signature();
+    if nullable_codes && !signature.is_strict() {
+        return false;
+    }
+    if signature.is_infallible() {
+        return true;
+    }
+    if !scalar_fn.is::<Cast>() {
+        return false;
+    }
+
+    let from = node.children()[0].dtype();
+    let to = node.dtype();
+    let null_safe = to.is_nullable() || !from.is_nullable();
+    null_safe && casts_non_null_values_losslessly(from, to)
+}
+
 fn can_eval_filter_on_values(expr: &BoundExpression, nullable_codes: bool) -> bool {
     let mut can_push = true;
     pre_order_visit_down(expr, |node: &BoundExpression| {
-        can_push &= node.as_scalar().is_none_or(|scalar_fn| {
-            let signature = scalar_fn.signature();
-            if nullable_codes && !signature.is_strict() {
-                return false;
-            }
-            if signature.is_infallible() {
-                return true;
-            }
-            if !scalar_fn.is::<Cast>() {
-                return false;
-            }
-            let from = node.children()[0].dtype();
-            let to = node.dtype();
-            let null_safe = to.is_nullable() || !from.is_nullable();
-            null_safe && casts_non_null_values_losslessly(from, to)
-        });
+        can_push &= is_safe_on_values(node, nullable_codes);
         Ok(if can_push {
             TraversalOrder::Continue
         } else {
@@ -204,26 +217,30 @@ const PUSHDOWN_ANNOTATION: &str = "";
 /// right is the optional inner part that we want to apply to array before
 /// canonicalizing.
 ///
-/// We want to push to the array only if the expression has a negative cost, is infallible, and is
-/// strict. Strictness ensures dictionary null codes still force a null result after pushdown.
+/// We push a subexpression to the array only when it reads the root, its top function has a
+/// negative cost, and every function in it passes [`is_safe_on_values`]. A check of the top
+/// function alone would let a function below it fail on a value that no selected row uses.
 fn split_expression_for_pushdown(
     expr: &BoundExpression,
+    nullable_codes: bool,
 ) -> VortexResult<(BoundExpression, Option<BoundExpression>)> {
-    let references_root =
-        label_bound_tree(expr, BoundExpression::is_root, |acc, &child| acc | child);
+    // Label each subexpression with whether it reads the root and whether every function in it is
+    // safe to evaluate on every value.
+    let labels = label_bound_tree(
+        expr,
+        |node| (node.is_root(), is_safe_on_values(node, nullable_codes)),
+        |(references_root, safe), &(child_references_root, child_safe)| {
+            (references_root | child_references_root, safe & child_safe)
+        },
+    );
     let annotations = direct_bound_annotations(expr, |expr: &BoundExpression| {
         let Some(scalar_fn) = expr.as_scalar() else {
             return vec![];
         };
-        let signature = scalar_fn.signature();
-        if signature.is_infallible()
-            && signature.is_strict()
-            && is_negative_cost(scalar_fn.id())
-            && references_root
-                .get(&ExactBoundExpr(expr.clone()))
-                .copied()
-                .unwrap_or(true)
-        {
+        let pushable = labels
+            .get(&ExactBoundExpr(expr.clone()))
+            .is_some_and(|&(references_root, safe)| references_root && safe);
+        if pushable && is_negative_cost(scalar_fn.id()) {
             vec![PUSHDOWN_ANNOTATION]
         } else {
             vec![]
@@ -351,14 +368,14 @@ impl LayoutReader for DictReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<BoxFuture<'static, VortexResult<ArrayRef>>> {
-        // TODO: fix up expr partitioning with fallibility and strictness annotations
         let codes_root = root().bind(self.codes.dtype())?;
         let codes_eval = self
             .codes
             .projection_evaluation(row_range, &codes_root, mask)
             .map_err(|err| err.with_context("While evaluating projection on codes"))?;
 
-        let (expr_outer, expr_inner) = split_expression_for_pushdown(expr)?;
+        let (expr_outer, expr_inner) =
+            split_expression_for_pushdown(expr, self.codes.dtype().is_nullable())?;
 
         let values_eval = if let Some(inner) = expr_inner {
             // "outer" takes a struct field with PUSHDOWN_ANNOTATION name, so
@@ -448,6 +465,9 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::extension::datetime::TemporalRounding;
+    use vortex_array::extension::datetime::TimeUnit;
+    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::scalar::NumericOperator;
     use vortex_array::session::ArraySession;
     use vortex_array::validity::Validity;
@@ -462,6 +482,7 @@ mod tests {
     use vortex_expr::bound::pack as bound_pack;
     use vortex_expr::cast;
     use vortex_expr::eq;
+    use vortex_expr::fill_null;
     use vortex_expr::get_item;
     use vortex_expr::gt;
     use vortex_expr::is_not_null;
@@ -470,6 +491,8 @@ mod tests {
     use vortex_expr::pack;
     use vortex_expr::root;
     use vortex_functions::expr::byte_length;
+    use vortex_functions::expr::change_time_unit;
+    use vortex_functions::expr::ext_storage;
     use vortex_functions::expr::is_null;
     use vortex_functions::expr::like;
     use vortex_io::runtime::Handle;
@@ -872,12 +895,13 @@ mod tests {
         Ok(())
     }
 
+    /// Splits `expr` bound to `dtype` for a dictionary with nullable codes, the strictest case.
     fn split_bound(
         expr: Expression,
         dtype: &DType,
     ) -> VortexResult<(BoundExpression, Option<BoundExpression>)> {
         let bound = expr.bind(dtype)?;
-        split_expression_for_pushdown(&bound)
+        split_expression_for_pushdown(&bound, true)
     }
 
     fn pushed_scope(inner: &BoundExpression) -> DType {
@@ -931,6 +955,41 @@ mod tests {
         let (outer, inner) = split_bound(expr.clone(), &dtype).unwrap();
         assert_eq!(outer, expr.bind(&dtype).unwrap());
         assert_eq!(inner, None);
+    }
+
+    /// A negative-cost function over a child that is unsafe to evaluate on every value stays
+    /// above the dictionary.
+    #[rstest]
+    #[case::fallible_child(
+        // An exact unit change fails on a timestamp that is not whole seconds.
+        ext_storage(change_time_unit(root(), TimeUnit::Seconds, TemporalRounding::Exact)),
+        DType::Extension(Timestamp::new(TimeUnit::Nanoseconds, Nullability::Nullable).erased()),
+    )]
+    #[case::non_strict_child(
+        // `fill_null` gives a null code a value, which a pushed-down result would lose.
+        byte_length(fill_null(root(), lit("x"))),
+        DType::Utf8(Nullability::Nullable),
+    )]
+    fn split_expr_keeps_unsafe_subtree(
+        #[case] expr: Expression,
+        #[case] dtype: DType,
+    ) -> VortexResult<()> {
+        let (outer, inner) = split_bound(expr.clone(), &dtype)?;
+        assert_eq!(outer, expr.bind(&dtype)?);
+        assert_eq!(inner, None);
+        Ok(())
+    }
+
+    #[test]
+    fn split_expr_pushes_lossless_cast_with_non_nullable_codes() -> VortexResult<()> {
+        // A cast that only widens nullability cannot fail, and no code is null.
+        let expr = byte_length(cast(root(), DType::Utf8(Nullability::Nullable)));
+        let dtype = DType::Utf8(Nullability::NonNullable);
+        let (outer, inner) = split_expression_for_pushdown(&expr.bind(&dtype)?, false)?;
+        let expected_inner = pushed_inner([expr]).bind(&dtype)?;
+        assert_eq!(outer, pushed_ref(0).bind(&pushed_scope(&expected_inner))?);
+        assert_eq!(inner, Some(expected_inner));
+        Ok(())
     }
 
     struct FailOnceSegmentSource {
@@ -1201,6 +1260,35 @@ mod tests {
                 .filter_evaluation(&(0..4), &predicate, MaskFuture::ready(input_mask.clone()))?
                 .await?;
             assert_eq!(masked_result, input_mask);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_dict_reader_projection_skips_unreferenced_fallible_values() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let mut ctx = session.create_execution_ctx();
+            let segments = Arc::new(TestSegments::default());
+            let values =
+                write_flat_layout(buffer![0i32, 1, 2].into_array(), &segments, &session).await?;
+            let codes =
+                write_flat_layout(buffer![0u8, 1, 2, 1].into_array(), &segments, &session).await?;
+            let layout =
+                DictLayout::new_with_all_values_referenced(values, codes, true).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+
+            // `get_item` alone could run on the values, but the division below it cannot.
+            let quotient = numeric(NumericOperator::Div, lit(12i32), root());
+            let expr = get_item("q", pack([("q", quotient)], Nullability::NonNullable))
+                .bind(reader.dtype())?;
+
+            // Range 1..4 only references values 1 and 2, so the unused 0 must not trigger div-by-0.
+            let projected = reader
+                .projection_evaluation(&(1..4), &expr, MaskFuture::new_true(3))?
+                .await?;
+            assert_arrays_eq!(projected, buffer![12i32, 6, 12].into_array(), &mut ctx);
             Ok(())
         })
     }
