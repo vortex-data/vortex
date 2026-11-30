@@ -31,6 +31,7 @@ use crate::arrays::fixed_size_binary::FixedSizeBinarySlots;
 use crate::arrays::fixed_width::vtable as fixed_width;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
+use crate::builders::FixedSizeBinaryBuilder;
 use crate::dtype::DType;
 use crate::hash::ArrayEq;
 use crate::hash::ArrayHash;
@@ -150,16 +151,17 @@ impl VTable for FixedSizeBinary {
     }
 
     fn append_to_builder(
-        _array: ArrayView<'_, Self>,
+        array: ArrayView<'_, Self>,
         builder: &mut dyn ArrayBuilder,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        // NB: The default implementation executes the array to canonical form and appends the
-        // result, which calls this method again for a canonical array.
-        vortex_bail!(
-            "FixedSizeBinary arrays have no array builder yet, got a builder for {}",
-            builder.dtype()
-        )
+        let Some(builder) = builder
+            .as_any_mut()
+            .downcast_mut::<FixedSizeBinaryBuilder>()
+        else {
+            vortex_bail!("append_to_builder for FixedSizeBinary requires a FixedSizeBinaryBuilder");
+        };
+        builder.append_fixed_size_binary_array(array, ctx)
     }
 }
 
