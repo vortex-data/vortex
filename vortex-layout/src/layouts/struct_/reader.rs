@@ -703,6 +703,7 @@ mod tests {
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::assert_nth_scalar;
@@ -1881,8 +1882,7 @@ mod tests {
         .into_array())
     }
 
-    fn nested_validity_reader(root_nullable: bool) -> VortexResult<LayoutReaderRef> {
-        let array = nested_validity_array(root_nullable)?;
+    fn write_flat_table(array: ArrayRef) -> VortexResult<LayoutReaderRef> {
         let ctx = ArrayContext::empty();
         let segments = Arc::new(TestSegments::default());
         let (ptr, eof) = SequenceId::root().split();
@@ -1908,14 +1908,14 @@ mod tests {
         expr: Expression,
         mask: Mask,
     ) -> VortexResult<ArrayRef> {
-        let reader = nested_validity_reader(root_nullable)?;
+        let reader = write_flat_table(nested_validity_array(root_nullable)?)?;
         let expr = expr.bind(reader.dtype())?;
         let future = reader.projection_evaluation(&(0..6), &expr, MaskFuture::ready(mask))?;
         block_on(move |_| future)
     }
 
     fn nested_validity_filter(root_nullable: bool, expr: Expression) -> VortexResult<Mask> {
-        let reader = nested_validity_reader(root_nullable)?;
+        let reader = write_flat_table(nested_validity_array(root_nullable)?)?;
         let expr = expr.bind(reader.dtype())?;
         let future = reader.filter_evaluation(&(0..6), &expr, MaskFuture::new_true(6))?;
         block_on(move |_| future)
@@ -1923,6 +1923,44 @@ mod tests {
 
     fn a_b() -> Expression {
         get_item("b", col("a"))
+    }
+
+    #[test]
+    fn test_normalized_nullable_leaves_roundtrip() -> VortexResult<()> {
+        // Rows 0 and 1 hold real values behind null structs. Rows 2 and 3 have a null in
+        // just one leaf, so both leaves still need their own validity after normalization.
+        let numbers = PrimitiveArray::from_option_iter([Some(10i32), Some(20), None, Some(40)]);
+        let text = VarBinViewArray::from_iter_nullable_str([
+            Some("hidden by root"),
+            Some("hidden by s"),
+            Some("visible string"),
+            None,
+        ]);
+        let nested = StructArray::try_from_iter_with_validity(
+            [("n", numbers.into_array()), ("text", text.into_array())],
+            Validity::from_iter([false, false, true, true]),
+        )?;
+        let input = StructArray::try_from_iter_with_validity(
+            [("s", nested.into_array())],
+            Validity::from_iter([false, true, true, true]),
+        )?
+        .into_array();
+        let reader = write_flat_table(input.clone())?;
+
+        let numbers = PrimitiveArray::from_option_iter([None, None, None, Some(40i32)]);
+        let text =
+            VarBinViewArray::from_iter_nullable_str([None, None, Some("visible string"), None]);
+        let mut ctx = SESSION.create_execution_ctx();
+        for (expr, expected) in [
+            (root(), input),
+            (get_item("n", col("s")), numbers.into_array()),
+            (get_item("text", col("s")), text.into_array()),
+        ] {
+            let expr = expr.bind(reader.dtype())?;
+            let read = reader.projection_evaluation(&(0..4), &expr, MaskFuture::new_true(4))?;
+            assert_arrays_eq!(block_on(move |_| read)?, expected, &mut ctx);
+        }
+        Ok(())
     }
 
     #[rstest]

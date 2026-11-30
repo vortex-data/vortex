@@ -33,28 +33,19 @@ use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 use vortex::mask::AllOr;
 use vortex_cuda_driver::CudaSlice;
-use vortex_cuda_driver::DevicePtr;
 use vortex_cuda_driver::DevicePtrMut;
-use vortex_cuda_driver::SyncOnDrop;
 use vortex_nvcomp::sys::nvcompStatus_t;
 use vortex_nvcomp::zstd as nvcomp_zstd;
 
 use super::zstd_buffers::validate_decompress_results;
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
+use crate::CudaReadGuards;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
 
 /// ZSTD kernel execution parameters prepared from a compressed array.
 pub struct ZstdKernelPrep {
-    /// Device pointer to array of pointers to compressed frames.
-    pub frame_ptrs_ptr: u64,
-    /// Device pointer to array of compressed frame sizes.
-    pub frame_sizes_ptr: u64,
-    /// Device pointer to array of expected uncompressed sizes.
-    pub output_sizes_ptr: u64,
-    /// Device pointer to array of pointers to output buffers.
-    pub output_ptrs_ptr: u64,
     /// Expected uncompressed size per frame on host.
     pub(crate) output_sizes: Vec<usize>,
     /// Number of frames to decompress.
@@ -121,11 +112,10 @@ pub async fn zstd_kernel_prepare(
     // Allocate contiguous output buffer for all decompressed data.
     let device_output = ctx.device_alloc::<u8>(output_size_total)?;
 
-    // Device pointers for all compressed frames.
-    let stream = ctx.stream();
+    // Device addresses for all compressed frames. Reads are ordered and tracked at launch time.
     let frame_ptrs = device_frame_handles
         .iter()
-        .map(|handle| handle.cuda_device_ptr(stream))
+        .map(CudaBufferExt::cuda_device_address)
         .collect::<VortexResult<Vec<_>>>()?;
 
     // Build output_ptrs from output base pointer + offsets.
@@ -153,17 +143,8 @@ pub async fn zstd_kernel_prepare(
     let device_statuses: CudaSlice<nvcompStatus_t> = ctx.device_alloc(num_frames)?;
     let nvcomp_temp_buffer: CudaSlice<u8> = ctx.device_alloc(nvcomp_temp_buffer_size)?;
 
-    let frame_ptrs_ptr = frame_ptrs_handle.cuda_device_ptr(stream)?;
-    let frame_sizes_ptr = frame_sizes_handle.cuda_device_ptr(stream)?;
-    let output_sizes_ptr = output_sizes_handle.cuda_device_ptr(stream)?;
-    let output_ptrs_ptr = output_ptrs_handle.cuda_device_ptr(stream)?;
-
-    // Return device pointers and handles to keep device memory alive
+    // Return handles to keep device memory alive
     Ok(ZstdKernelPrep {
-        frame_ptrs_ptr,
-        frame_sizes_ptr,
-        output_sizes_ptr,
-        output_ptrs_ptr,
         output_sizes,
         num_frames,
         nvcomp_temp_buffer_size,
@@ -255,36 +236,15 @@ async fn decode_zstd(array: ZstdArray, ctx: &mut CudaExecutionCtx) -> VortexResu
     let mut exec = zstd_kernel_prepare(frames, &metadata, ctx).await?;
 
     let stream = ctx.stream();
-    let frame_views = exec
-        .device_frame_handles
-        .iter()
-        .map(|handle| handle.cuda_view::<u8>())
-        .collect::<VortexResult<Vec<_>>>()?;
-    let mut frame_ptr_records = Vec::with_capacity(frame_views.len());
-    for view in &frame_views {
-        let (_frame_ptr, record_frame_ptr) = view
-            .device_ptr(stream)
-            .map_err(|e| vortex_err!("nvcomp frame pointer: {e}"))?;
-        frame_ptr_records.push(record_frame_ptr);
+    let mut guards = CudaReadGuards::with_capacity(exec.device_frame_handles.len() + 8);
+    for handle in &exec.device_frame_handles {
+        guards.track_read(handle, stream)?;
     }
 
-    let frame_ptrs_view = exec.frame_ptrs_handle.cuda_view::<u64>()?;
-    let frame_sizes_view = exec.frame_sizes_handle.cuda_view::<usize>()?;
-    let output_sizes_view = exec.output_sizes_handle.cuda_view::<usize>()?;
-    let output_ptrs_view = exec.output_ptrs_handle.cuda_view::<u64>()?;
-
-    let (frame_ptrs_ptr, record_frame_ptrs) = frame_ptrs_view
-        .device_ptr(stream)
-        .map_err(|e| vortex_err!("nvcomp frame pointers pointer: {e}"))?;
-    let (frame_sizes_ptr, record_frame_sizes) = frame_sizes_view
-        .device_ptr(stream)
-        .map_err(|e| vortex_err!("nvcomp frame sizes pointer: {e}"))?;
-    let (output_sizes_ptr, record_output_sizes) = output_sizes_view
-        .device_ptr(stream)
-        .map_err(|e| vortex_err!("nvcomp output sizes pointer: {e}"))?;
-    let (output_ptrs_ptr, record_output_ptrs) = output_ptrs_view
-        .device_ptr(stream)
-        .map_err(|e| vortex_err!("nvcomp output pointers pointer: {e}"))?;
+    let frame_ptrs_ptr = guards.track_read(&exec.frame_ptrs_handle, stream)?;
+    let frame_sizes_ptr = guards.track_read(&exec.frame_sizes_handle, stream)?;
+    let output_sizes_ptr = guards.track_read(&exec.output_sizes_handle, stream)?;
+    let output_ptrs_ptr = guards.track_read(&exec.output_ptrs_handle, stream)?;
 
     // Track writes to the output allocation at the actual enqueue point.
     // This guard intentionally outlives the pointer-metadata construction above.
@@ -292,18 +252,22 @@ async fn decode_zstd(array: ZstdArray, ctx: &mut CudaExecutionCtx) -> VortexResu
         .device_output
         .device_ptr_mut(stream)
         .map_err(|e| vortex_err!("nvcomp output pointer: {e}"))?;
+    guards.push(record_device_output);
     let (device_actual_sizes_ptr, record_actual_sizes) = exec
         .device_actual_sizes
         .device_ptr_mut(stream)
         .map_err(|e| vortex_err!("nvcomp actual sizes pointer: {e}"))?;
+    guards.push(record_actual_sizes);
     let (nvcomp_temp_buffer_ptr, record_temp) = exec
         .nvcomp_temp_buffer
         .device_ptr_mut(stream)
         .map_err(|e| vortex_err!("nvcomp temporary buffer pointer: {e}"))?;
+    guards.push(record_temp);
     let (device_statuses_ptr, record_statuses) = exec
         .device_statuses
         .device_ptr_mut(stream)
         .map_err(|e| vortex_err!("nvcomp statuses pointer: {e}"))?;
+    guards.push(record_statuses);
 
     let launch_result = ctx.launch_external(n_rows, || {
         // SAFETY: zstd_kernel_prepare makes sure to return valid kernel params.
@@ -323,24 +287,7 @@ async fn decode_zstd(array: ZstdArray, ctx: &mut CudaExecutionCtx) -> VortexResu
             .map_err(|e| vortex_err!("nvcomp decompress_async failed: {}", e))
         }
     });
-    let finish_result = SyncOnDrop::finish_all(frame_ptr_records.into_iter().chain([
-        record_frame_ptrs,
-        record_frame_sizes,
-        record_output_sizes,
-        record_output_ptrs,
-        record_device_output,
-        record_actual_sizes,
-        record_temp,
-        record_statuses,
-    ]))
-    .map_err(|e| vortex_err!("nvcomp decompression buffer tracking: {e}"));
-    drop(frame_views);
-    launch_result.inspect_err(|_| {
-        if let Err(error) = &finish_result {
-            tracing::error!(%error, "Failed to track nvcomp decompression buffers after launch failure");
-        }
-    })?;
-    finish_result?;
+    guards.finish_after(launch_result, "nvcomp decompression buffers")?;
 
     validate_decompress_results(
         &exec.output_sizes,
