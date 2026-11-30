@@ -4,8 +4,6 @@
 # aggregate pushdown with reordered columns, count(*) between real
 # aggregates, and two aggregate scans in one query
 
-include ../setup.slt.no
-
 statement ok
 CREATE TABLE tp(a INTEGER, b INTEGER, c INTEGER);
 
@@ -13,7 +11,7 @@ statement ok
 INSERT INTO tp VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300), (1, 10, 100);
 
 statement ok
-COPY tp TO '${WORK_DIR}/cp.vortex';
+COPY tp TO '${TMP_FILE}';
 
 query II
 SELECT max(c), min(a) FROM tp;
@@ -21,7 +19,7 @@ SELECT max(c), min(a) FROM tp;
 300 1
 
 query II
-SELECT max(c), min(a) FROM '${WORK_DIR}/cp.vortex';
+SELECT max(c), min(a) FROM '${TMP_FILE}';
 ----
 300 1
 
@@ -31,15 +29,15 @@ SELECT min(c), count(*), max(a) FROM tp;
 100 4 3
 
 query III
-SELECT min(c), count(*), max(a) FROM '${WORK_DIR}/cp.vortex';
+SELECT min(c), count(*), max(a) FROM '${TMP_FILE}';
 ----
 100 4 3
 
-query I
-SELECT sum(a) FROM '${WORK_DIR}/cp.vortex' UNION ALL SELECT min(c) FROM '${WORK_DIR}/cp.vortex' ORDER BY 1;
+query I rowsort
+SELECT sum(a) FROM '${TMP_FILE}' UNION ALL SELECT min(c) FROM '${TMP_FILE}';
 ----
-7
 100
+7
 
 # DISTINCT and FILTER clauses must not be pushed down
 
@@ -49,6 +47,6 @@ SELECT sum(DISTINCT a), count(a) FILTER (WHERE a > 1) FROM tp;
 6 2
 
 query II
-SELECT sum(DISTINCT a), count(a) FILTER (WHERE a > 1) FROM '${WORK_DIR}/cp.vortex';
+SELECT sum(DISTINCT a), count(a) FILTER (WHERE a > 1) FROM '${TMP_FILE}';
 ----
 6 2

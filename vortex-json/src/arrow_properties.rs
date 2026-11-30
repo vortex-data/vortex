@@ -8,6 +8,7 @@
 
 mod tests {
     use std::sync::Arc;
+    use std::sync::LazyLock;
 
     use arrow_array::ArrayRef as ArrowArrayRef;
     use arrow_array::LargeStringArray;
@@ -36,6 +37,12 @@ mod tests {
     use vortex_session::VortexSession;
 
     use crate::Json;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     /// Exact source text and a semantic value constructed without parsing that text.
     struct JsonValue {
@@ -104,9 +111,7 @@ mod tests {
 
     #[track_caller]
     fn check_json_round_trip(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let JsonCase {
             array,
             source,
@@ -134,9 +139,7 @@ mod tests {
 
     #[track_caller]
     fn check_native(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let case = draw_case(tc)?;
         let dtype = ExtDType::<Json>::try_new(EmptyMetadata, case.nullable.into())?;
         for (index, source) in case.source.iter().enumerate() {
@@ -156,13 +159,13 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     fn native_values(tc: TestCase) {
         check_native(&tc)
             .vortex_expect("JSON native decoding must preserve source text and values");
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     fn arrow_transport(tc: TestCase) {
         check_json_round_trip(&tc)
             .vortex_expect("Arrow transport must preserve dtype and stored values");

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-#![expect(clippy::tests_outside_test_module)]
-
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -32,9 +30,7 @@ use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
-mod common;
-
-use common::enable_all_registered_array_encodings;
+use crate::common::enable_all_registered_array_encodings;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty()
