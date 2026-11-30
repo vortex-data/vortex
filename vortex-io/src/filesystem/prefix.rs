@@ -25,8 +25,13 @@ pub struct PrefixFileSystem {
 
 impl PrefixFileSystem {
     pub fn new(inner: FileSystemRef, prefix: String) -> Self {
-        // Normalize to always have a trailing slash for clean concatenation.
-        let prefix = format!("{}/", prefix.trim_matches('/'));
+        // Leave empty prefixes empty so relative keys stay relative; normalize non-empty
+        // prefixes to a single trailing slash (preserving "/" for the filesystem root).
+        let prefix = if prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", prefix.trim_matches('/'))
+        };
         Self { inner, prefix }
     }
 }
@@ -81,5 +86,90 @@ impl dyn FileSystem + 'static {
     /// Create a new filesystem that applies the given prefix to all operations on this filesystem.
     pub fn with_prefix(self: Arc<Self>, prefix: String) -> FileSystemRef {
         Arc::new(PrefixFileSystem::new(self, prefix))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use futures::TryStreamExt;
+    use futures::executor::block_on;
+    use futures::stream;
+    use parking_lot::Mutex;
+    use rstest::rstest;
+    use vortex_buffer::ByteBuffer;
+    use vortex_error::VortexResult;
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct RecordingFs {
+        calls: Mutex<Vec<(&'static str, String)>>,
+    }
+
+    #[async_trait]
+    impl FileSystem for RecordingFs {
+        fn list(&self, prefix: &str) -> BoxStream<'_, VortexResult<FileListing>> {
+            self.calls.lock().push(("list", prefix.to_owned()));
+            stream::iter([Ok(FileListing {
+                path: format!("{prefix}a.vortex"),
+                size: Some(3),
+            })])
+            .boxed()
+        }
+
+        async fn head(&self, path: &str) -> VortexResult<Option<FileListing>> {
+            self.calls.lock().push(("head", path.to_owned()));
+            Ok(Some(FileListing {
+                path: path.to_owned(),
+                size: Some(3),
+            }))
+        }
+
+        async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
+            self.calls.lock().push(("open_read", path.to_owned()));
+            Ok(Arc::new(ByteBuffer::empty()))
+        }
+
+        async fn delete(&self, path: &str) -> VortexResult<()> {
+            self.calls.lock().push(("delete", path.to_owned()));
+            Ok(())
+        }
+    }
+
+    #[rstest]
+    #[case::empty("", "", "a.vortex")]
+    #[case::root("/", "/", "/a.vortex")]
+    #[case::multi_root("///", "/", "/a.vortex")]
+    #[case::plain("data/v1", "data/v1/", "data/v1/a.vortex")]
+    #[case::slashed("///data/v1///", "data/v1/", "data/v1/a.vortex")]
+    fn test_prefix_delegation(
+        #[case] raw: &str,
+        #[case] expected_list: &str,
+        #[case] expected_key: &str,
+    ) -> VortexResult<()> {
+        block_on(async {
+            let inner = Arc::new(RecordingFs::default());
+            let prefixed = (Arc::clone(&inner) as FileSystemRef).with_prefix(raw.to_owned());
+
+            let listed = prefixed.list("").try_collect::<Vec<_>>().await?;
+            assert_eq!(listed[0].path, "a.vortex");
+            assert_eq!(prefixed.head("a.vortex").await?.unwrap().path, "a.vortex");
+            prefixed.open_read("/a.vortex").await?;
+            prefixed.delete("a.vortex").await?;
+
+            assert_eq!(
+                inner.calls.lock().as_slice(),
+                [
+                    ("list", expected_list.to_owned()),
+                    ("head", expected_key.to_owned()),
+                    ("open_read", expected_key.to_owned()),
+                    ("delete", expected_key.to_owned()),
+                ]
+            );
+            Ok(())
+        })
     }
 }
