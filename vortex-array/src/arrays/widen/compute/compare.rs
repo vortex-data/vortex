@@ -44,13 +44,14 @@ impl CompareKernel for Widen {
             return Ok(None);
         };
         let values = lhs.values();
-        if values.dtype().is_float() {
-            return compare_float_constant(lhs, constant, operator);
-        }
         let Some(fits) = constant_fits_values(constant, values.dtype()) else {
             return Ok(None);
         };
         if !fits {
+            if values.dtype().is_float() {
+                // Non-exact float constants can lie between representable values, so decline.
+                return Ok(None);
+            }
             return compare_out_of_range(lhs, constant, operator, ctx).map(Some);
         }
 
@@ -100,26 +101,6 @@ fn compare_narrow_values(
 
     lhs_values
         .compare(rhs_values, operator, CompareMode::TOTAL_ORDER)
-        .map(Some)
-}
-
-/// Compares a floating-point `Widen` against a non-null floating-point constant.
-///
-/// Pushes the comparison down to the narrow child when the non-NaN constant is represented
-/// bit-for-bit in the child type. In-between constants and NaNs decline to canonical execution.
-fn compare_float_constant(
-    lhs: ArrayView<'_, Widen>,
-    constant: &Scalar,
-    operator: CompareOperator,
-) -> VortexResult<Option<ArrayRef>> {
-    let values = lhs.values();
-    if constant_fits_values(constant, values.dtype()) != Some(true) {
-        return Ok(None);
-    }
-
-    let constant = constant_in_values_dtype(constant, values, lhs.len())?;
-    values
-        .compare(constant, operator, CompareMode::TOTAL_ORDER)
         .map(Some)
 }
 
