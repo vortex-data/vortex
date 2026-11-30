@@ -36,7 +36,6 @@ use vortex_arrow::ArrowSessionExt;
 
 use self::convertible::ConversionRule;
 use self::convertible::ConvertibleCtx;
-use self::convertible::Scoped;
 use self::convertible::default_convert_recursive;
 use crate::row_index::RowIndex;
 
@@ -303,7 +302,7 @@ impl DefaultExpressionConverter {
         ctx: &ConvertibleCtx<'_>,
     ) -> DFResult<Option<Expression>> {
         let recur =
-            |child: Scoped<'_>| child.with_context(ctx, |expr, ctx| self.convert_tree(expr, ctx));
+            |expr: &Arc<dyn PhysicalExpr>, ctx: &ConvertibleCtx<'_>| self.convert_tree(expr, ctx);
         if let Some(converted) = default_convert_recursive(expr, ctx, recur)? {
             return Ok(Some(converted));
         }

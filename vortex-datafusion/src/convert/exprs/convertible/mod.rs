@@ -61,19 +61,6 @@ pub(super) use impls::supported_data_types;
 #[cfg(test)]
 pub(super) use impls::try_operator_from_df;
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Unsupported;
-
-pub(super) type MustConvert<T> = Result<T, Result<Unsupported, DataFusionError>>;
-
-fn optional<T>(result: MustConvert<T>) -> DFResult<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(Ok(Unsupported)) => Ok(None),
-        Err(Err(error)) => Err(error),
-    }
-}
-
 /// A selected expression child and the scope in which it should be converted.
 #[derive(Debug)]
 pub enum Scoped<'a> {
@@ -86,28 +73,25 @@ pub enum Scoped<'a> {
 }
 
 impl<'a> Scoped<'a> {
-    /// Call `convert` with the selected expression and its conversion context.
-    pub fn with_context<T>(
-        &self,
-        ctx: &ConvertibleCtx<'_>,
-        convert: impl FnOnce(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> T,
-    ) -> T {
+    /// The selected DataFusion expression.
+    pub fn expr(&self) -> &'a PhysicalExprRef {
         match self {
-            Self::Same(expr) => convert(expr, ctx),
-            Self::With(expr, scope) => convert(
-                expr,
-                &ConvertibleCtx {
-                    scope: Some(scope),
-                    ..*ctx
-                },
-            ),
-            Self::WithLiteralOperand(expr, field) => convert(
-                expr,
-                &ConvertibleCtx {
-                    literal_operand: Some(field.as_ref()),
-                    ..*ctx
-                },
-            ),
+            Self::Same(expr) | Self::With(expr, _) | Self::WithLiteralOperand(expr, _) => expr,
+        }
+    }
+
+    /// Derive the context for this child from the parent's context.
+    pub fn context<'ctx>(&'ctx self, parent: &ConvertibleCtx<'ctx>) -> ConvertibleCtx<'ctx> {
+        match self {
+            Self::Same(_) => *parent,
+            Self::With(_, scope) => ConvertibleCtx {
+                scope: Some(scope),
+                ..*parent
+            },
+            Self::WithLiteralOperand(_, field) => ConvertibleCtx {
+                literal_operand: Some(field.as_ref()),
+                ..*parent
+            },
         }
     }
 }
@@ -138,14 +122,7 @@ impl<'a> ConvertibleCtx<'a> {
 
     /// Resolve an Arrow field through the session registry; unknown types are unsupported.
     pub fn arrow_dtype(&self, field: &Field) -> DFResult<Option<DType>> {
-        optional(self.require_arrow_dtype(field))
-    }
-
-    fn require_arrow_dtype(&self, field: &Field) -> MustConvert<DType> {
-        self.session
-            .arrow()
-            .from_arrow_field(field)
-            .map_err(|_| Ok(Unsupported))
+        Ok(self.session.arrow().from_arrow_field(field).ok())
     }
 
     /// Determine a converted expression's dtype in the current input or lambda scope.
@@ -153,10 +130,6 @@ impl<'a> ConvertibleCtx<'a> {
     /// Resolve only the input fields read by the converted expression. Resolving a whole Arrow
     /// schema here would reject otherwise supported expressions because of unrelated fields.
     pub fn node_dtype(&self, expr: &Expression) -> DFResult<Option<DType>> {
-        optional(self.require_node_dtype(expr))
-    }
-
-    fn require_node_dtype(&self, expr: &Expression) -> MustConvert<DType> {
         let ConvertibleCtx {
             schema,
             session,
@@ -167,31 +140,34 @@ impl<'a> ConvertibleCtx<'a> {
             && expr.child(0).is_root()
         {
             if let Some(params) = scope {
-                return params.field(name).ok_or(Ok(Unsupported));
+                return Ok(params.field(name));
             }
-            let field = schema
-                .field_with_name(name.as_ref())
-                .map_err(|_| Ok(Unsupported))?;
-            return self.require_arrow_dtype(field);
+            let Ok(field) = schema.field_with_name(name.as_ref()) else {
+                return Ok(None);
+            };
+            return self.arrow_dtype(field);
         }
         match expr {
             Expression::Root => match scope {
-                Some(params) => Ok(DType::Struct(params.clone(), Nullability::NonNullable)),
-                None => session
-                    .arrow()
-                    .from_arrow_schema(schema)
-                    .map_err(|_| Ok(Unsupported)),
+                Some(params) => Ok(Some(DType::Struct(
+                    params.clone(),
+                    Nullability::NonNullable,
+                ))),
+                None => Ok(session.arrow().from_arrow_schema(schema).ok()),
             },
-            Expression::Variable(_) => Err(Ok(Unsupported)),
+            Expression::Variable(_) => Ok(None),
             Expression::Scalar {
                 scalar_fn,
                 children,
             } => {
-                let dtypes = children
+                let Some(dtypes) = children
                     .iter()
-                    .map(|child| self.require_node_dtype(child))
-                    .collect::<MustConvert<Vec<_>>>()?;
-                scalar_fn.return_dtype(&dtypes).map_err(|_| Ok(Unsupported))
+                    .map(|child| self.node_dtype(child))
+                    .collect::<DFResult<Option<Vec<_>>>>()?
+                else {
+                    return Ok(None);
+                };
+                Ok(scalar_fn.return_dtype(&dtypes).ok())
             }
         }
     }
@@ -207,17 +183,9 @@ impl<'a> ConvertibleCtx<'a> {
         literal: &df_expr::Literal,
         operand_field: &Field,
     ) -> DFResult<Option<Scalar>> {
-        optional(self.require_literal_for_operand(literal, operand_field))
-    }
-
-    fn require_literal_for_operand(
-        &self,
-        literal: &df_expr::Literal,
-        operand_field: &Field,
-    ) -> MustConvert<Scalar> {
-        let field = literal.return_field(self.schema).map_err(Err)?;
+        let field = literal.return_field(self.schema)?;
         if field.extension_type_name().is_some() || operand_field.extension_type_name().is_none() {
-            return self.require_literal(literal, &field);
+            return self.import_literal(literal, &field);
         }
 
         let mut field = field.as_ref().clone();
@@ -228,7 +196,7 @@ impl<'a> ConvertibleCtx<'a> {
             }
         }
 
-        self.require_literal(literal, &field)
+        self.import_literal(literal, &field)
     }
 
     /// Imports one scalar through the session's Arrow plugins, preserving `field`'s metadata.
@@ -244,44 +212,45 @@ impl<'a> ConvertibleCtx<'a> {
         literal: &df_expr::Literal,
         field: &Field,
     ) -> DFResult<Option<Scalar>> {
-        optional(self.require_literal(literal, field))
-    }
-
-    fn require_literal(&self, literal: &df_expr::Literal, field: &Field) -> MustConvert<Scalar> {
-        let array = literal.value().to_array().map_err(Err)?;
+        let array = literal.value().to_array()?;
         if array.len() != 1 {
-            return Err(Err(exec_datafusion_err!(
+            return Err(exec_datafusion_err!(
                 "Literal must contain exactly one value, got {}",
                 array.len()
-            )));
+            ));
+        }
+        if self.arrow_dtype(field)?.is_none() {
+            return Ok(None);
         }
 
-        self.require_arrow_dtype(field)?;
-
         let mut ctx = self.session.create_execution_ctx();
-        let imported = self
+        let Ok(imported) = self
             .session
             .arrow()
             .from_arrow_array(Arc::clone(&array), field)
-            .map_err(|_| Ok(Unsupported))?;
+        else {
+            return Ok(None);
+        };
 
         if field.extension_type_name().is_some()
             || !self.session.arrow().imports_without_plugins(field)
         {
-            let exported = imported
-                .clone()
-                .execute_arrow(Some(field), &mut ctx)
-                .map_err(|_| Ok(Unsupported))?;
+            let Ok(exported) = imported.clone().execute_arrow(Some(field), &mut ctx) else {
+                return Ok(None);
+            };
             if exported.to_data() != array.to_data() {
-                return Err(Ok(Unsupported));
+                return Ok(None);
             }
         }
 
-        imported.execute_scalar(0, &mut ctx).map_err(|error| {
-            Err(DataFusionError::External(Box::new(error.with_context(
-                format!("Failed to convert literal {literal}"),
-            ))))
-        })
+        imported
+            .execute_scalar(0, &mut ctx)
+            .map(Some)
+            .map_err(|error| {
+                DataFusionError::External(Box::new(
+                    error.with_context(format!("Failed to convert literal {literal}")),
+                ))
+            })
     }
 }
 
@@ -336,12 +305,12 @@ impl<'a> ConversionStep<'a> {
     pub(super) fn convert_recursive(
         self,
         ctx: &ConvertibleCtx<'_>,
-        recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
+        recur: impl FnMut(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
     ) -> DFResult<Option<Expression>> {
-        let Some(children) = convert_children(self.children, recur)? else {
+        let Some(children) = convert_children(&self.children, ctx, recur)? else {
             return Ok(None);
         };
-        (self.finish)(children, ctx)
+        self.finish(children, ctx)
     }
 }
 
@@ -423,11 +392,11 @@ pub trait Convertible<'a> {
         ctx: &ConvertibleCtx<'_>,
     ) -> DFResult<Option<ConversionStep<'a>>>;
 
-    /// Convert this node with a callback for its selected children.
+    /// Convert this node, passing each selected child and its context to `recur`.
     fn convert_recursive(
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
-        recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
+        recur: impl FnMut(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
     ) -> DFResult<Option<Expression>> {
         let Some(step) = Self::recognize(expr, ctx)? else {
             return Ok(None);
@@ -444,7 +413,7 @@ impl<'a, T: BuiltInConverter<'a>> Convertible<'a> for T {
         Ok(
             recognize_builtin::<Self>(expr, ctx)?.map(|(children, state)| {
                 ConversionStep::new(children, move |children, ctx| {
-                    optional(state.construct(children, ctx))
+                    state.construct(children, ctx)
                 })
             }),
         )
@@ -453,23 +422,27 @@ impl<'a, T: BuiltInConverter<'a>> Convertible<'a> for T {
     fn convert_recursive(
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
-        recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
+        recur: impl FnMut(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
     ) -> DFResult<Option<Expression>> {
         let Some((children, state)) = recognize_builtin::<Self>(expr, ctx)? else {
             return Ok(None);
         };
-        let Some(children) = convert_children(children, recur)? else {
+        let Some(children) = convert_children(&children, ctx, recur)? else {
             return Ok(None);
         };
-        optional(state.construct(children, ctx))
+        state.construct(children, ctx)
     }
 }
 
 fn convert_children<'a>(
-    children: Vec<Scoped<'a>>,
-    recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
+    children: &[Scoped<'a>],
+    ctx: &ConvertibleCtx<'_>,
+    mut recur: impl FnMut(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
 ) -> DFResult<Option<Vec<Expression>>> {
-    children.into_iter().map(recur).collect()
+    children
+        .iter()
+        .map(|child| recur(child.expr(), &child.context(ctx)))
+        .collect()
 }
 
 fn recognize_builtin<'a, T: BuiltInConverter<'a>>(
@@ -479,7 +452,7 @@ fn recognize_builtin<'a, T: BuiltInConverter<'a>>(
     let Some(expr) = expr.downcast_ref::<T::DF>() else {
         return Ok(None);
     };
-    optional(T::convert(expr, ctx))
+    T::convert(expr, ctx)
 }
 
 trait BuiltInConverter<'a>: Sized + 'a {
@@ -488,13 +461,13 @@ trait BuiltInConverter<'a>: Sized + 'a {
     fn convert(
         expr: &'a Self::DF,
         ctx: &ConvertibleCtx<'_>,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)>;
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>>;
 
     fn construct(
         self,
         children: Vec<Expression>,
         ctx: &ConvertibleCtx<'_>,
-    ) -> MustConvert<Expression>;
+    ) -> DFResult<Option<Expression>>;
 }
 
 /// Typed construction for fixed-arity converters, adapted to [`Convertible`] below.
@@ -508,14 +481,14 @@ trait ConvertibleFixedArity<'a>: Sized {
     fn convert_fixed(
         expr: &'a Self::DF,
         ctx: &ConvertibleCtx<'_>,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)>;
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>>;
 
     /// Construct from the fixed-size array, using the supplied context.
     fn construct_fixed(
         self,
         children: Self::Children,
         ctx: &ConvertibleCtx<'_>,
-    ) -> MustConvert<Expression>;
+    ) -> DFResult<Option<Expression>>;
 }
 
 impl<'a, T: ConvertibleFixedArity<'a> + 'a> BuiltInConverter<'a> for T {
@@ -524,7 +497,7 @@ impl<'a, T: ConvertibleFixedArity<'a> + 'a> BuiltInConverter<'a> for T {
     fn convert(
         expr: &'a <Self as BuiltInConverter<'a>>::DF,
         ctx: &ConvertibleCtx<'_>,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         <T as ConvertibleFixedArity<'a>>::convert_fixed(expr, ctx)
     }
 
@@ -532,12 +505,10 @@ impl<'a, T: ConvertibleFixedArity<'a> + 'a> BuiltInConverter<'a> for T {
         self,
         children: Vec<Expression>,
         ctx: &ConvertibleCtx<'_>,
-    ) -> MustConvert<Expression> {
+    ) -> DFResult<Option<Expression>> {
         let count = children.len();
         let children = T::Children::try_from(children).map_err(|_| {
-            Err(exec_datafusion_err!(
-                "Cannot construct expression from {count} converted children"
-            ))
+            exec_datafusion_err!("Cannot construct expression from {count} converted children")
         })?;
         <T as ConvertibleFixedArity<'a>>::construct_fixed(self, children, ctx)
     }

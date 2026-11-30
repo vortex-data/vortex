@@ -88,11 +88,8 @@ use super::ConversionStep;
 use super::Convertible;
 use super::ConvertibleCtx;
 use super::ConvertibleFixedArity;
-use super::MustConvert;
 use super::Scoped;
-use super::Unsupported;
 use super::convert_children;
-use super::optional;
 use super::recognize_builtin;
 use crate::convert::exprs::column_field;
 use crate::convert::exprs::is_infallible;
@@ -166,17 +163,18 @@ pub fn default_convert<'a>(
 /// Convert a node with the built-in rules and the caller's recursion.
 ///
 /// Inputs borrow from `expr`, and construction state stays on the stack.
+/// Each child is passed to `recur` with its own context.
 pub fn default_convert_recursive<'a>(
     expr: &'a PhysicalExprRef,
     ctx: &Ctx<'_>,
-    mut recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
+    mut recur: impl FnMut(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
 ) -> DFResult<Option<Expression>> {
     macro_rules! dispatch {
         ($($rule:ident,)*) => {
             $(
                 if let Some((children, state)) = recognize_builtin::<$rule>(expr, ctx)? {
-                    return match convert_children(children, &mut recur)? {
-                        Some(children) => optional(state.construct(children, ctx)),
+                    return match convert_children(&children, ctx, &mut recur)? {
+                        Some(children) => state.construct(children, ctx),
                         None => Ok(None),
                     };
                 }
@@ -194,12 +192,12 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertRowIndex {
     type DF = RowIndex;
     type Children = [Expression; 0];
 
-    fn convert_fixed(_expr: &'a Self::DF, _ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
-        Ok((Vec::new(), Self))
+    fn convert_fixed(_expr: &'a Self::DF, _ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        Ok(Some((Vec::new(), Self)))
     }
 
-    fn construct_fixed(self, []: [Expression; 0], _ctx: &Ctx) -> MustConvert<Expression> {
-        Ok(row_idx::row_idx())
+    fn construct_fixed(self, []: [Expression; 0], _ctx: &Ctx) -> DFResult<Option<Expression>> {
+        Ok(Some(row_idx::row_idx()))
     }
 }
 
@@ -214,22 +212,26 @@ pub struct ConvertBinary {
 impl<'a> BuiltInConverter<'a> for ConvertBinary {
     type DF = df_expr::BinaryExpr;
 
-    fn convert(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
-        let operator = try_operator_from_df(expr.op())?;
-        let left_type = expr.left().data_type(ctx.schema).map_err(Err)?;
-        let right_type = expr.right().data_type(ctx.schema).map_err(Err)?;
-        let bitwise_floats = compares_float_bits(&left_type, &right_type)?;
+    fn convert(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        let Some(operator) = try_operator_from_df(expr.op()) else {
+            return Ok(None);
+        };
+        let left_type = expr.left().data_type(ctx.schema)?;
+        let right_type = expr.right().data_type(ctx.schema)?;
+        let Some(bitwise_floats) = compares_float_bits(&left_type, &right_type) else {
+            return Ok(None);
+        };
 
         if matches!(operator, BinaryOperator::Boolean(_))
             && !(left_type == DataType::Boolean && right_type == DataType::Boolean)
         {
-            return Err(Err(exec_datafusion_err!(
+            return Err(exec_datafusion_err!(
                 "Boolean operator requires Boolean operands: {expr}"
-            )));
+            ));
         }
 
         if !supported_data_types(&left_type) || !supported_data_types(&right_type) {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
 
         if !matches!(operator, BinaryOperator::Compare(_)) {
@@ -240,11 +242,11 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
                 left: None,
                 right: None,
             };
-            return Ok((children, convertible));
+            return Ok(Some((children, convertible)));
         }
 
-        let left_lit = recognize_literal(expr.left(), expr.right(), ctx.schema).map_err(Err)?;
-        let right_lit = recognize_literal(expr.right(), expr.left(), ctx.schema).map_err(Err)?;
+        let left_lit = recognize_literal(expr.left(), expr.right(), ctx.schema)?;
+        let right_lit = recognize_literal(expr.right(), expr.left(), ctx.schema)?;
         let (children, left, right) = match (left_lit, right_lit) {
             (Some(_), Some(_)) => {
                 vortex_panic!("Both binary operands cannot inherit extension metadata")
@@ -264,10 +266,10 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
             left,
             right,
         };
-        Ok((children, convertible))
+        Ok(Some((children, convertible)))
     }
 
-    fn construct(self, children: Vec<Expression>, ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct(self, children: Vec<Expression>, ctx: &Ctx) -> DFResult<Option<Expression>> {
         let Self {
             operator,
             bitwise_floats,
@@ -279,28 +281,34 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
         let (left, right) = match (left, right) {
             (None, None) => {
                 let Ok([left, right]) = <[_; 2]>::try_from(children) else {
-                    return Err(Err(exec_datafusion_err!(
+                    return Err(exec_datafusion_err!(
                         "Wrong number of converted binary operands: {n}"
-                    )));
+                    ));
                 };
                 (left, right)
             }
             (None, Some(right)) => {
                 let Ok([left]) = <[_; 1]>::try_from(children) else {
-                    return Err(Err(exec_datafusion_err!(
+                    return Err(exec_datafusion_err!(
                         "Wrong number of converted binary operands: {n}"
-                    )));
+                    ));
                 };
-                let right = lit(ctx.require_literal_for_operand(&right.0, &right.1)?);
+                let Some(right) = ctx.import_literal_for_operand(&right.0, &right.1)? else {
+                    return Ok(None);
+                };
+                let right = lit(right);
                 (left, right)
             }
             (Some(left), None) => {
                 let Ok([right]) = <[_; 1]>::try_from(children) else {
-                    return Err(Err(exec_datafusion_err!(
+                    return Err(exec_datafusion_err!(
                         "Wrong number of converted binary operands: {n}"
-                    )));
+                    ));
                 };
-                let left = lit(ctx.require_literal_for_operand(&left.0, &left.1)?);
+                let Some(left) = ctx.import_literal_for_operand(&left.0, &left.1)? else {
+                    return Ok(None);
+                };
+                let left = lit(left);
                 (left, right)
             }
             (Some(_), Some(_)) => {
@@ -312,27 +320,32 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
         if matches!(operator, BinaryOperator::Boolean(_))
             && !(is_infallible(&left) && is_infallible(&right))
         {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
-        let dtype = ctx.require_node_dtype(&left)?;
-        if !dtype.eq_ignore_nullability(&ctx.require_node_dtype(&right)?) {
-            return Err(Ok(Unsupported));
+        let Some(dtype) = ctx.node_dtype(&left)? else {
+            return Ok(None);
+        };
+        let Some(right_dtype) = ctx.node_dtype(&right)? else {
+            return Ok(None);
+        };
+        if !dtype.eq_ignore_nullability(&right_dtype) {
+            return Ok(None);
         }
 
-        Ok(match operator {
+        Ok(Some(match operator {
             BinaryOperator::Compare(operator) => {
                 if bitwise_floats {
                     let constant = right
                         .as_opt::<Literal>()
                         .or_else(|| left.as_opt::<Literal>());
                     if !DATAFUSION_MODE.agrees_with_total_order(operator, &dtype, constant) {
-                        return Err(Ok(Unsupported));
+                        return Ok(None);
                     }
                 }
                 compare_with_mode(operator, DATAFUSION_MODE, left, right)
             }
             operator => binary(operator, left, right),
-        })
+        }))
     }
 }
 
@@ -365,22 +378,25 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertColumn {
     type DF = df_expr::Column;
     type Children = [Expression; 0];
 
-    fn convert_fixed(expr: &'a df_expr::Column, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    fn convert_fixed(
+        expr: &'a df_expr::Column,
+        ctx: &Ctx,
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         if ctx.scope.is_some() {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
-        let field = column_field(expr, ctx.schema).map_err(Err)?;
+        let field = column_field(expr, ctx.schema)?;
         // DataFusion selects by index. A Vortex field lookup picks the first matching name.
         if ctx.schema.index_of(field.name()).ok() != Some(expr.index()) {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         let name = FieldName::from(field.name().as_str());
-        Ok((Vec::new(), Self { name }))
+        Ok(Some((Vec::new(), Self { name })))
     }
 
-    fn construct_fixed(self, []: [Expression; 0], _ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct_fixed(self, []: [Expression; 0], _ctx: &Ctx) -> DFResult<Option<Expression>> {
         let Self { name } = self;
-        Ok(get_item(name, root()))
+        Ok(Some(get_item(name, root())))
     }
 }
 
@@ -393,20 +409,20 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLambdaVariable<'a> {
     type DF = df_expr::LambdaVariable;
     type Children = [Expression; 0];
 
-    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         let Some(params) = ctx.scope else {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         };
         if params.find(expr.name()).is_none() {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         let name = expr.name();
-        Ok((Vec::new(), Self { name }))
+        Ok(Some((Vec::new(), Self { name })))
     }
 
-    fn construct_fixed(self, []: [Expression; 0], _ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct_fixed(self, []: [Expression; 0], _ctx: &Ctx) -> DFResult<Option<Expression>> {
         let Self { name } = self;
-        Ok(get_item(name, root()))
+        Ok(Some(get_item(name, root())))
     }
 }
 
@@ -419,20 +435,20 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLiteral {
     type DF = df_expr::Literal;
     type Children = [Expression; 0];
 
-    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         let scalar = match ctx.literal_operand {
-            Some(field) => ctx.require_literal_for_operand(expr, field)?,
+            Some(field) => ctx.import_literal_for_operand(expr, field)?,
             None => {
-                let field = expr.return_field(ctx.schema).map_err(Err)?;
-                ctx.require_literal(expr, &field)?
+                let field = expr.return_field(ctx.schema)?;
+                ctx.import_literal(expr, &field)?
             }
         };
-        Ok((Vec::new(), Self { scalar }))
+        Ok(scalar.map(|scalar| (Vec::new(), Self { scalar })))
     }
 
-    fn construct_fixed(self, []: [Expression; 0], _ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct_fixed(self, []: [Expression; 0], _ctx: &Ctx) -> DFResult<Option<Expression>> {
         let Self { scalar } = self;
-        Ok(lit(scalar))
+        Ok(Some(lit(scalar)))
     }
 }
 
@@ -459,59 +475,67 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertCast {
     fn convert_fixed(
         expr: &'a df_expr::CastExpr,
         ctx: &Ctx,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
-        let pushdown = classify_cast(expr, ctx.schema)?;
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        let Some(pushdown) = classify_cast(expr, ctx.schema)? else {
+            return Ok(None);
+        };
         // DataFusion casts preserve input nulls even when the target field is declared
         // non-nullable. Match the expression's runtime nullability rather than narrowing
         // to the target field's metadata.
-        let dtype = ctx
-            .require_arrow_dtype(expr.target_field())?
-            .with_nullability(Nullability::from(expr.nullable(ctx.schema).map_err(Err)?));
-        Ok((vec![Scoped::Same(expr.expr())], Self { pushdown, dtype }))
+        let Some(dtype) = ctx.arrow_dtype(expr.target_field())? else {
+            return Ok(None);
+        };
+        let dtype = dtype.with_nullability(Nullability::from(expr.nullable(ctx.schema)?));
+        Ok(Some((
+            vec![Scoped::Same(expr.expr())],
+            Self { pushdown, dtype },
+        )))
     }
 
-    fn construct_fixed(self, [child]: [Expression; 1], ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct_fixed(self, [child]: [Expression; 1], ctx: &Ctx) -> DFResult<Option<Expression>> {
         let Self { pushdown, dtype } = self;
-        let child_dtype = ctx.require_node_dtype(&child)?;
+        let Some(child_dtype) = ctx.node_dtype(&child)? else {
+            return Ok(None);
+        };
         let dtype_already_matches = child_dtype.eq_ignore_nullability(&dtype);
         match pushdown {
             // Matching Arrow types do not imply matching Vortex dtypes, e.g. for extensions.
-            CastPushdown::Drop if dtype_already_matches => Ok(child),
-            CastPushdown::Drop => Err(Ok(Unsupported)),
+            CastPushdown::Drop if dtype_already_matches => Ok(Some(child)),
+            CastPushdown::Drop => Ok(None),
             CastPushdown::Keep => {
                 let either_is_extension = child_dtype.is_extension() || dtype.is_extension();
                 // Matching storage types do not imply matching extension semantics.
                 if either_is_extension && !dtype_already_matches {
-                    return Err(Ok(Unsupported));
+                    return Ok(None);
                 }
-                Ok(cast(child, dtype))
+                Ok(Some(cast(child, dtype)))
             }
-            CastPushdown::FromTimestamp => convert_timestamp_cast(child, &child_dtype, &dtype),
+            CastPushdown::FromTimestamp => Ok(convert_timestamp_cast(child, &child_dtype, &dtype)),
         }
     }
 }
 
 /// Classifies a cast for pushdown; unsupported casts stay in DataFusion.
-fn classify_cast(cast: &df_expr::CastExpr, schema: &Schema) -> MustConvert<CastPushdown> {
+fn classify_cast(cast: &df_expr::CastExpr, schema: &Schema) -> DFResult<Option<CastPushdown>> {
     let options = cast.cast_options();
     if options.safe || options.format_options != DEFAULT_FORMAT_OPTIONS {
-        return Err(Ok(Unsupported));
+        return Ok(None);
     }
-    let source = cast.expr().data_type(schema).map_err(Err)?;
+    let source = cast.expr().data_type(schema)?;
     let target = cast.cast_type();
     // A timestamp cast to the same type takes `classify_cast_types`, which drops it.
     if matches!(source, DataType::Timestamp(..))
         && matches!(target, DataType::Int64 | DataType::Timestamp(..))
         && source != *target
     {
-        return Ok(CastPushdown::FromTimestamp);
+        return Ok(Some(CastPushdown::FromTimestamp));
     }
-    classify_cast_types(&source, target)
+    Ok(classify_cast_types(&source, target))
 }
 
-fn classify_cast_types(source: &DataType, target: &DataType) -> MustConvert<CastPushdown> {
+fn classify_cast_types(source: &DataType, target: &DataType) -> Option<CastPushdown> {
     use DataType::*;
-    Ok(match (source, target) {
+    Some(match (source, target) {
         _ if source == target => CastPushdown::Drop,
         // Views preserve narrow-offset strings without concatenating their values.
         (Utf8, Utf8View) => CastPushdown::Drop,
@@ -551,7 +575,7 @@ fn classify_cast_types(source: &DataType, target: &DataType) -> MustConvert<Cast
         {
             classify_cast_types(from.data_type(), to.data_type())?
         }
-        _ => return Err(Ok(Unsupported)),
+        _ => return None,
     })
 }
 
@@ -566,37 +590,29 @@ fn convert_timestamp_cast(
     child: Expression,
     child_dtype: &DType,
     cast_dtype: &DType,
-) -> MustConvert<Expression> {
-    let Some(source) = child_dtype
-        .as_extension_opt()
-        .and_then(|ext| ext.metadata_opt::<Timestamp>())
-    else {
-        return Err(Ok(Unsupported));
-    };
+) -> Option<Expression> {
+    let source = child_dtype
+        .as_extension_opt()?
+        .metadata_opt::<Timestamp>()?;
 
     // Arrow's cast to `Int64` returns the stored count without scaling it.
     if matches!(cast_dtype, DType::Primitive(PType::I64, _)) {
-        return Ok(ext_storage(child));
+        return Some(ext_storage(child));
     }
 
-    let Some(target) = cast_dtype
-        .as_extension_opt()
-        .and_then(|ext| ext.metadata_opt::<Timestamp>())
-    else {
-        return Err(Ok(Unsupported));
-    };
+    let target = cast_dtype.as_extension_opt()?.metadata_opt::<Timestamp>()?;
 
     // Arrow truncates the count toward zero when it casts to a coarser unit in the same zone. The
     // Vortex `TimeUnit` orders units from `Nanoseconds` to `Days`, so a coarser unit is greater.
     if source.tz == target.tz && target.unit > source.unit {
-        return Ok(change_time_unit(
+        return Some(change_time_unit(
             child,
             target.unit,
             TemporalRounding::TowardZero,
         ));
     }
 
-    Err(Ok(Unsupported))
+    None
 }
 
 /// Convert a Boolean negation.
@@ -606,17 +622,17 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertNot {
     type DF = df_expr::NotExpr;
     type Children = [Expression; 1];
 
-    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
-        if expr.arg().data_type(ctx.schema).map_err(Err)? != DataType::Boolean {
-            return Err(Err(exec_datafusion_err!(
+    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        if expr.arg().data_type(ctx.schema)? != DataType::Boolean {
+            return Err(exec_datafusion_err!(
                 "NOT requires a Boolean operand: {expr}"
-            )));
+            ));
         }
-        Ok((vec![Scoped::Same(expr.arg())], Self))
+        Ok(Some((vec![Scoped::Same(expr.arg())], Self)))
     }
 
-    fn construct_fixed(self, [arg]: [Expression; 1], _ctx: &Ctx) -> MustConvert<Expression> {
-        Ok(not(arg))
+    fn construct_fixed(self, [arg]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
+        Ok(Some(not(arg)))
     }
 }
 
@@ -627,12 +643,12 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertIsNull {
     type DF = df_expr::IsNullExpr;
     type Children = [Expression; 1];
 
-    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
-        Ok((vec![Scoped::Same(expr.arg())], Self))
+    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        Ok(Some((vec![Scoped::Same(expr.arg())], Self)))
     }
 
-    fn construct_fixed(self, [arg]: [Expression; 1], _ctx: &Ctx) -> MustConvert<Expression> {
-        Ok(is_null(arg))
+    fn construct_fixed(self, [arg]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
+        Ok(Some(is_null(arg)))
     }
 }
 
@@ -643,12 +659,12 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertIsNotNull {
     type DF = df_expr::IsNotNullExpr;
     type Children = [Expression; 1];
 
-    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
-        Ok((vec![Scoped::Same(expr.arg())], Self))
+    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        Ok(Some((vec![Scoped::Same(expr.arg())], Self)))
     }
 
-    fn construct_fixed(self, [arg]: [Expression; 1], _ctx: &Ctx) -> MustConvert<Expression> {
-        Ok(is_not_null(arg))
+    fn construct_fixed(self, [arg]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
+        Ok(Some(is_not_null(arg)))
     }
 }
 
@@ -661,26 +677,27 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLike {
     type DF = df_expr::LikeExpr;
     type Children = [Expression; 2];
 
-    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         let options = LikeOptions {
             negated: expr.negated(),
             case_insensitive: expr.case_insensitive(),
         };
-        Ok((
+        Ok(Some((
             vec![Scoped::Same(expr.expr()), Scoped::Same(expr.pattern())],
             Self { options },
-        ))
+        )))
     }
 
     fn construct_fixed(
         self,
         [child, pattern]: [Expression; 2],
         ctx: &Ctx,
-    ) -> MustConvert<Expression> {
+    ) -> DFResult<Option<Expression>> {
         let Self { options } = self;
-        ensure_string(&child, ctx)?;
-        ensure_string(&pattern, ctx)?;
-        Ok(Like.new_expr(options, [child, pattern]))
+        if !is_string(&child, ctx)? || !is_string(&pattern, ctx)? {
+            return Ok(None);
+        }
+        Ok(Some(Like.new_expr(options, [child, pattern])))
     }
 }
 
@@ -694,10 +711,10 @@ pub struct ConvertInList {
 impl<'a> BuiltInConverter<'a> for ConvertInList {
     type DF = df_expr::InListExpr;
 
-    fn convert(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
-        let value_type = expr.expr().data_type(ctx.schema).map_err(Err)?;
+    fn convert(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        let value_type = expr.expr().data_type(ctx.schema)?;
         if expr.is_empty() || !supported_data_types(&value_type) {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
 
         let literals = expr
@@ -710,40 +727,35 @@ impl<'a> BuiltInConverter<'a> for ConvertInList {
         if literals.clone().any(|literal| {
             literal.is_none_or(|literal| run_end_encoded && literal.value().is_null())
         }) {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
-        let field = expr.expr().return_field(ctx.schema).map_err(Err)?;
+        let field = expr.expr().return_field(ctx.schema)?;
 
         // The needle provides extension metadata that DataFusion often omits from its literals.
         // A hash join filter can repeat build-side keys, so import each distinct literal once.
         let elements = literals
             .flatten()
             .unique()
-            .map(|literal| ctx.require_literal_for_operand(literal, &field))
-            .collect::<MustConvert<Vec<_>>>();
+            .map(|literal| ctx.import_literal_for_operand(literal, &field))
+            .collect::<DFResult<Option<Vec<_>>>>()?;
 
         let mut children = vec![Scoped::Same(expr.expr())];
-        let elements = match elements {
-            Ok(elements) => Some(elements),
-            Err(Ok(Unsupported)) => {
-                children.extend(
-                    expr.list()
-                        .iter()
-                        .map(|literal| Scoped::WithLiteralOperand(literal, Arc::clone(&field))),
-                );
-                None
-            }
-            Err(Err(err)) => return Err(Err(err)),
-        };
+        if elements.is_none() {
+            children.extend(
+                expr.list()
+                    .iter()
+                    .map(|literal| Scoped::WithLiteralOperand(literal, Arc::clone(&field))),
+            );
+        }
         let convertible = Self {
             negated: expr.negated(),
             elements,
             n_children: children.len(),
         };
-        Ok((children, convertible))
+        Ok(Some((children, convertible)))
     }
 
-    fn construct(self, children: Vec<Expression>, ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct(self, children: Vec<Expression>, ctx: &Ctx) -> DFResult<Option<Expression>> {
         let Self {
             negated,
             elements,
@@ -752,17 +764,19 @@ impl<'a> BuiltInConverter<'a> for ConvertInList {
 
         let n = children.len();
         if n_children != n {
-            return Err(Err(exec_datafusion_err!(
+            return Err(exec_datafusion_err!(
                 "Expected {n_children} converted children, found {n}"
-            )));
+            ));
         }
 
         let mut children = children.into_iter();
         let value = children.next().vortex_expect("checked length above");
         if !is_infallible(&value) {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
-        let value_dtype = ctx.require_node_dtype(&value)?;
+        let Some(value_dtype) = ctx.node_dtype(&value)? else {
+            return Ok(None);
+        };
 
         let elements = if let Some(literals) = elements {
             literals
@@ -771,14 +785,16 @@ impl<'a> BuiltInConverter<'a> for ConvertInList {
                 .map(|expr| expr.as_opt::<Literal>().cloned())
                 .collect::<Option<Vec<_>>>();
             let Some(literals) = literals else {
-                return Err(Ok(Unsupported));
+                return Ok(None);
             };
             literals
         };
         // DataFusion's IN treats the two signed zeros as equal and otherwise compares float bits.
-        let membership = in_list_of_with_mode(value, value_dtype, elements, DATAFUSION_MODE)
-            .map_err(|_| Ok(Unsupported))?;
-        Ok(if negated { not(membership) } else { membership })
+        let Ok(membership) = in_list_of_with_mode(value, value_dtype, elements, DATAFUSION_MODE)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(if negated { not(membership) } else { membership }))
     }
 }
 
@@ -795,60 +811,67 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertGetField<'a> {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         ctx: &Ctx,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         if !expr.fun().inner().is::<GetFieldFunc>() {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         // DataFusion flattens nested field access into one call with multiple path arguments:
         // `outer.inner.leaf` can arrive as `get_field(outer, "inner", "leaf")`.
         let [source, paths @ ..] = expr.args() else {
-            return Err(Err(exec_datafusion_err!(
+            return Err(exec_datafusion_err!(
                 "get_field requires a source and field path"
-            )));
+            ));
         };
         if paths.is_empty() {
-            return Err(Err(exec_datafusion_err!("get_field requires a field path")));
+            return Err(exec_datafusion_err!("get_field requires a field path"));
         }
         // Keep the Arrow field of each step, because its metadata decides how Vortex exports it.
-        let mut field = source.return_field(ctx.schema).map_err(Err)?;
+        let mut field = source.return_field(ctx.schema)?;
         let mut steps = Vec::with_capacity(paths.len());
         for path in paths {
             let Some(name) = path
                 .downcast_ref::<df_expr::Literal>()
                 .and_then(|literal| literal.value().try_as_str().flatten())
             else {
-                return Err(Err(exec_datafusion_err!(
+                return Err(exec_datafusion_err!(
                     "get_field path must be a non-null string literal"
-                )));
+                ));
             };
             let DataType::Struct(fields) = field.data_type() else {
-                return Err(Ok(Unsupported));
+                return Ok(None);
             };
             let Some((_, child_field)) = fields.find(name) else {
-                return Err(Err(exec_datafusion_err!(
+                return Err(exec_datafusion_err!(
                     "get_field references missing field {name}"
-                )));
+                ));
             };
             let child_field = Arc::clone(child_field);
             steps.push((field, name));
             field = child_field;
         }
-        Ok((vec![Scoped::Same(source)], Self { steps, field }))
+        Ok(Some((vec![Scoped::Same(source)], Self { steps, field })))
     }
 
-    fn construct_fixed(self, [mut source]: [Expression; 1], ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct_fixed(
+        self,
+        [mut source]: [Expression; 1],
+        ctx: &Ctx,
+    ) -> DFResult<Option<Expression>> {
         let Self { steps, field } = self;
         let mut reads_extension_storage = false;
         for (parent_field, name) in steps {
             // Check the Vortex dtype instead of the Arrow extension name, because the session
             // imports an unknown extension name as a plain struct that `get_item` reads directly.
-            if let DType::Extension(ext_dtype) = ctx.require_node_dtype(&source)? {
+            let Some(dtype) = ctx.node_dtype(&source)? else {
+                return Ok(None);
+            };
+            if let DType::Extension(ext_dtype) = dtype {
                 if !ctx
                     .session
                     .arrow()
                     .exports_extension_storage(&ext_dtype, &parent_field)
                 {
-                    return Err(Ok(Unsupported));
+                    return Ok(None);
                 }
                 source = ext_storage(source);
                 reads_extension_storage = true;
@@ -859,9 +882,9 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertGetField<'a> {
         // Plugin exporters can encode equal values differently, so an extension-storage read
         // stays in DataFusion when the selected field needs a plugin exporter.
         if reads_extension_storage && !ctx.session.arrow().exports_without_plugins(&field) {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
-        Ok(source)
+        Ok(Some(source))
     }
 }
 
@@ -879,41 +902,50 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertTryVariantGet<'a> {
     type DF = ScalarFunctionExpr;
     type Children = [Expression; 1];
 
-    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         if expr.name() != TRY_VARIANT_GET {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         let ([input, path] | [input, path, _]) = expr.args() else {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         };
         let Some(fields) = path
             .downcast_ref::<df_expr::Literal>()
             .and_then(|literal| literal.value().try_as_str().flatten())
             .and_then(|path| path.strip_prefix("$."))
         else {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         };
         let is_field = |field: &str| {
             !field.is_empty() && field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         };
         if !fields.split('.').all(is_field) {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         let path = fields.split('.').map(VariantPathElement::field).collect();
-        Ok((vec![Scoped::Same(input)], Self { expr, path }))
+        Ok(Some((vec![Scoped::Same(input)], Self { expr, path })))
     }
 
-    fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> MustConvert<Expression> {
-        if !ctx.require_node_dtype(&input)?.is_variant() {
-            return Err(Ok(Unsupported));
+    fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> DFResult<Option<Expression>> {
+        if !ctx
+            .node_dtype(&input)?
+            .is_some_and(|dtype| dtype.is_variant())
+        {
+            return Ok(None);
         }
         // The return field keeps extension metadata, including metadata from a Variant type hint.
-        let field = self.expr.return_field(ctx.schema).map_err(Err)?;
-        let dtype = ctx.require_arrow_dtype(&field)?.as_nullable();
+        let field = self.expr.return_field(ctx.schema)?;
+        let Some(dtype) = ctx.arrow_dtype(&field)? else {
+            return Ok(None);
+        };
         if !converts_as_arrow(&dtype) {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
-        Ok(variant_get(input, self.path, Some(dtype)))
+        Ok(Some(variant_get(
+            input,
+            self.path,
+            Some(dtype.as_nullable()),
+        )))
     }
 }
 
@@ -929,31 +961,33 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertOctetLength {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         ctx: &Ctx,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         if !expr.fun().inner().is::<OctetLengthFunc>() {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         let [input] = expr.args() else {
-            return Err(Err(exec_datafusion_err!(
+            return Err(exec_datafusion_err!(
                 "octet_length requires exactly one argument"
-            )));
+            ));
         };
-        let data_type = input.data_type(ctx.schema).map_err(Err)?;
+        let data_type = input.data_type(ctx.schema)?;
         let data_type = match &data_type {
             DataType::Dictionary(_, value) => value.as_ref(),
             data_type => data_type,
         };
         if !data_type.is_binary() && !data_type.is_string() {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
-        let dtype =
-            ctx.require_arrow_dtype(&Field::new("", expr.return_type().clone(), expr.nullable()))?;
-        Ok((vec![Scoped::Same(input)], Self { dtype }))
+        let field = Field::new("", expr.return_type().clone(), expr.nullable());
+        let Some(dtype) = ctx.arrow_dtype(&field)? else {
+            return Ok(None);
+        };
+        Ok(Some((vec![Scoped::Same(input)], Self { dtype })))
     }
 
-    fn construct_fixed(self, [input]: [Expression; 1], _ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct_fixed(self, [input]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
         let Self { dtype } = self;
-        Ok(cast(byte_length(input), dtype))
+        Ok(Some(cast(byte_length(input), dtype)))
     }
 }
 
@@ -969,26 +1003,30 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArrayLength {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         ctx: &Ctx,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         if !expr.fun().inner().is::<ArrayLength>() {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
-        let input = array_length_input(expr)?;
-        let input_dtype = input.data_type(ctx.schema).map_err(Err)?;
+        let Some(input) = array_length_input(expr)? else {
+            return Ok(None);
+        };
+        let input_dtype = input.data_type(ctx.schema)?;
         if !matches!(
             input_dtype,
             DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
         ) {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
-        let dtype =
-            ctx.require_arrow_dtype(&Field::new("", expr.return_type().clone(), expr.nullable()))?;
-        Ok((vec![Scoped::Same(input)], Self { dtype }))
+        let field = Field::new("", expr.return_type().clone(), expr.nullable());
+        let Some(dtype) = ctx.arrow_dtype(&field)? else {
+            return Ok(None);
+        };
+        Ok(Some((vec![Scoped::Same(input)], Self { dtype })))
     }
 
-    fn construct_fixed(self, [input]: [Expression; 1], _ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct_fixed(self, [input]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
         let Self { dtype } = self;
-        Ok(cast(list_length(input), dtype))
+        Ok(Some(cast(list_length(input), dtype)))
     }
 }
 
@@ -1002,21 +1040,21 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLower {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         if !expr.fun().inner().is::<LowerFunc>() {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         let [input] = expr.args() else {
-            return Err(Err(exec_datafusion_err!(
-                "lower requires exactly one argument"
-            )));
+            return Err(exec_datafusion_err!("lower requires exactly one argument"));
         };
-        Ok((vec![Scoped::Same(input)], Self))
+        Ok(Some((vec![Scoped::Same(input)], Self)))
     }
 
-    fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> MustConvert<Expression> {
-        ensure_string(&input, ctx)?;
-        Ok(lower(input))
+    fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> DFResult<Option<Expression>> {
+        if !is_string(&input, ctx)? {
+            return Ok(None);
+        }
+        Ok(Some(lower(input)))
     }
 }
 
@@ -1032,41 +1070,47 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertStrpos {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         if !expr.fun().inner().is::<StrposFunc>() {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         let [input, search] = expr.args() else {
-            return Err(Err(exec_datafusion_err!(
+            return Err(exec_datafusion_err!(
                 "strpos requires exactly two arguments"
-            )));
+            ));
         };
         let narrow = match expr.return_type() {
             DataType::Int32 => true,
             DataType::Int64 => false,
-            _ => return Err(Ok(Unsupported)),
+            _ => return Ok(None),
         };
-        Ok((
+        Ok(Some((
             vec![Scoped::Same(input), Scoped::Same(search)],
             Self { narrow },
-        ))
+        )))
     }
 
     fn construct_fixed(
         self,
         [input, search]: [Expression; 2],
         ctx: &Ctx,
-    ) -> MustConvert<Expression> {
+    ) -> DFResult<Option<Expression>> {
         let Self { narrow } = self;
-        ensure_string(&input, ctx)?;
-        ensure_string(&search, ctx)?;
+        if !is_string(&input, ctx)? || !is_string(&search, ctx)? {
+            return Ok(None);
+        }
         let position = strpos(input, search);
         if narrow {
             // DataFusion only returns Int32 for strings with 32-bit offsets, whose positions fit.
-            let nullable = ctx.require_node_dtype(&position)?.nullability();
-            Ok(cast(position, DType::Primitive(PType::I32, nullable)))
+            let Some(dtype) = ctx.node_dtype(&position)? else {
+                return Ok(None);
+            };
+            Ok(Some(cast(
+                position,
+                DType::Primitive(PType::I32, dtype.nullability()),
+            )))
         } else {
-            Ok(position)
+            Ok(Some(position))
         }
     }
 }
@@ -1074,34 +1118,38 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertStrpos {
 fn convert_like_pattern<'a, F: ScalarUDFImpl>(
     expr: &'a ScalarFunctionExpr,
     make_pattern: impl FnOnce(&str) -> String,
-) -> MustConvert<(Vec<Scoped<'a>>, String)> {
+) -> DFResult<Option<(Vec<Scoped<'a>>, String)>> {
     if !expr.fun().inner().is::<F>() {
-        return Err(Ok(Unsupported));
+        return Ok(None);
     }
     let [input, needle] = expr.args() else {
-        return Err(Err(exec_datafusion_err!(
+        return Err(exec_datafusion_err!(
             "{} requires exactly two arguments",
             expr.name()
-        )));
+        ));
     };
     // Only a literal needle becomes a LIKE pattern that encodings and stats can use.
     let Some(Some(needle)) = needle
         .downcast_ref::<df_expr::Literal>()
         .and_then(|literal| literal.value().try_as_str())
     else {
-        return Err(Ok(Unsupported));
+        return Ok(None);
     };
     let pattern = make_pattern(&escape_like(needle));
-    Ok((vec![Scoped::Same(input)], pattern))
+    Ok(Some((vec![Scoped::Same(input)], pattern)))
 }
 
 fn construct_like_pattern(
     pattern: String,
     input: Expression,
     ctx: &Ctx,
-) -> MustConvert<Expression> {
-    ensure_string(&input, ctx)?;
-    Ok(Like.new_expr(LikeOptions::default(), [input, lit(pattern)]))
+) -> DFResult<Option<Expression>> {
+    if !is_string(&input, ctx)? {
+        return Ok(None);
+    }
+    Ok(Some(
+        Like.new_expr(LikeOptions::default(), [input, lit(pattern)]),
+    ))
 }
 
 /// Convert contains with a literal needle to a native LIKE expression.
@@ -1116,13 +1164,16 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertContains {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
-        let (children, pattern) =
-            convert_like_pattern::<ContainsFunc>(expr, |needle| format!("%{needle}%"))?;
-        Ok((children, Self { pattern }))
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        let Some((children, pattern)) =
+            convert_like_pattern::<ContainsFunc>(expr, |needle| format!("%{needle}%"))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((children, Self { pattern })))
     }
 
-    fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> DFResult<Option<Expression>> {
         construct_like_pattern(self.pattern, input, ctx)
     }
 }
@@ -1139,13 +1190,16 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertStartsWith {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
-        let (children, pattern) =
-            convert_like_pattern::<StartsWithFunc>(expr, |needle| format!("{needle}%"))?;
-        Ok((children, Self { pattern }))
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        let Some((children, pattern)) =
+            convert_like_pattern::<StartsWithFunc>(expr, |needle| format!("{needle}%"))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((children, Self { pattern })))
     }
 
-    fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> DFResult<Option<Expression>> {
         construct_like_pattern(self.pattern, input, ctx)
     }
 }
@@ -1162,13 +1216,16 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertEndsWith {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
-        let (children, pattern) =
-            convert_like_pattern::<EndsWithFunc>(expr, |needle| format!("%{needle}"))?;
-        Ok((children, Self { pattern }))
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        let Some((children, pattern)) =
+            convert_like_pattern::<EndsWithFunc>(expr, |needle| format!("%{needle}"))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((children, Self { pattern })))
     }
 
-    fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> DFResult<Option<Expression>> {
         construct_like_pattern(self.pattern, input, ctx)
     }
 }
@@ -1187,20 +1244,23 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArraySum {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         if !expr.fun().inner().is::<ArraySum>() {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         let [input] = expr.args() else {
-            return Err(Err(exec_datafusion_err!(
+            return Err(exec_datafusion_err!(
                 "array_sum requires exactly one argument"
-            )));
+            ));
         };
-        Ok((vec![Scoped::Same(input)], Self))
+        Ok(Some((vec![Scoped::Same(input)], Self)))
     }
 
-    fn construct_fixed(self, [input]: [Expression; 1], _ctx: &Ctx) -> MustConvert<Expression> {
-        Ok(list_sum_opts(input, NumericalAggregateOpts::include_nans()))
+    fn construct_fixed(self, [input]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
+        Ok(Some(list_sum_opts(
+            input,
+            NumericalAggregateOpts::include_nans(),
+        )))
     }
 }
 
@@ -1214,47 +1274,51 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArrayTransform<'a> {
     type DF = HigherOrderFunctionExpr;
     type Children = [Expression; 2];
 
-    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         let function_impl: &dyn std::any::Any = expr.fun().inner().as_ref();
         if !function_impl.is::<ArrayTransform>() {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         let [list, lambda] = expr.args() else {
-            return Err(Err(exec_datafusion_err!(
+            return Err(exec_datafusion_err!(
                 "array_transform requires a list and a lambda"
-            )));
+            ));
         };
         let Some(lambda) = lambda.downcast_ref::<df_expr::LambdaExpr>() else {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         };
         let [param] = lambda.params() else {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         };
-        let field = list.return_field(ctx.schema).map_err(Err)?;
-        let DType::List(element, _) = ctx.require_arrow_dtype(&field)? else {
-            return Err(Ok(Unsupported));
+        let field = list.return_field(ctx.schema)?;
+        let Some(DType::List(element, _)) = ctx.arrow_dtype(&field)? else {
+            return Ok(None);
         };
         let element_dtype = element.as_ref().clone();
         let scope = StructFields::from_iter([(param.as_str(), element_dtype.clone())]);
-        Ok((
+        Ok(Some((
             vec![Scoped::Same(list), Scoped::With(lambda.body(), scope)],
             Self {
                 param,
                 element_dtype,
             },
-        ))
+        )))
     }
 
-    fn construct_fixed(self, [list, body]: [Expression; 2], ctx: &Ctx) -> MustConvert<Expression> {
-        let DType::List(element, _) = ctx.require_node_dtype(&list)? else {
-            return Err(Ok(Unsupported));
+    fn construct_fixed(
+        self,
+        [list, body]: [Expression; 2],
+        ctx: &Ctx,
+    ) -> DFResult<Option<Expression>> {
+        let Some(DType::List(element, _)) = ctx.node_dtype(&list)? else {
+            return Ok(None);
         };
         // The caller may substitute the list, but the body was converted in the selected scope.
         if !element.eq_ignore_nullability(&self.element_dtype) {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         // Within a lambda, `$.x` names its parameter; the native lambda reads it as `@x`.
-        let body = body
+        let Ok(body) = body
             .transform_down(|node| {
                 if let Some(name) = node.as_opt::<GetItem>()
                     && node.child(0).is_root()
@@ -1264,9 +1328,13 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArrayTransform<'a> {
                 Ok(Transformed::no(node))
             })
             .map(Transformed::into_inner)
-            .map_err(|_| Ok(Unsupported))?;
-        let lambda = Lambda::new([self.param], body).map_err(|_| Ok(Unsupported))?;
-        Ok(list_transform(list, lambda))
+        else {
+            return Ok(None);
+        };
+        let Ok(lambda) = Lambda::new([self.param], body) else {
+            return Ok(None);
+        };
+        Ok(Some(list_transform(list, lambda)))
     }
 }
 
@@ -1279,46 +1347,46 @@ pub struct ConvertCase {
 impl<'a> BuiltInConverter<'a> for ConvertCase {
     type DF = df_expr::CaseExpr;
 
-    fn convert(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
+    fn convert(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
         if expr.expr().is_some() {
-            return Err(Ok(Unsupported));
+            return Ok(None);
         }
         let num_pairs = expr.when_then_expr().len();
         let mut children = Vec::with_capacity(num_pairs * 2 + 1);
         for (condition, value) in expr.when_then_expr() {
-            if condition.data_type(ctx.schema).map_err(Err)? != DataType::Boolean {
-                return Err(Err(exec_datafusion_err!("CASE WHEN must be Boolean")));
+            if condition.data_type(ctx.schema)? != DataType::Boolean {
+                return Err(exec_datafusion_err!("CASE WHEN must be Boolean"));
             }
             children.extend([Scoped::Same(condition), Scoped::Same(value)]);
         }
         children.extend(expr.else_expr().into_iter().map(Scoped::Same));
         let n_children = children.len();
-        Ok((
+        Ok(Some((
             children,
             Self {
                 num_pairs,
                 n_children,
             },
-        ))
+        )))
     }
 
-    fn construct(self, children: Vec<Expression>, _ctx: &Ctx) -> MustConvert<Expression> {
+    fn construct(self, children: Vec<Expression>, _ctx: &Ctx) -> DFResult<Option<Expression>> {
         let Self {
             num_pairs,
             n_children,
         } = self;
         let n = children.len();
         if n != n_children {
-            return Err(Err(exec_datafusion_err!(
+            return Err(exec_datafusion_err!(
                 "Expected {n_children} converted children, found {n}"
-            )));
+            ));
         }
         let mut children = children.into_iter();
         let pairs = children.by_ref().take(num_pairs * 2).tuples().collect_vec();
         let otherwise = children.next();
         // CASE evaluates conditions on remaining rows and values only on selected rows,
         // so fallible children retain DataFusion's short-circuit behavior.
-        Ok(nested_case_when(pairs, otherwise))
+        Ok(Some(nested_case_when(pairs, otherwise)))
     }
 }
 
@@ -1334,29 +1402,26 @@ fn escape_like(literal: &str) -> String {
     escaped
 }
 
-fn ensure_string(expr: &Expression, ctx: &Ctx) -> MustConvert<()> {
-    if !ctx.require_node_dtype(expr)?.is_utf8() {
-        return Err(Ok(Unsupported));
-    }
-    Ok(())
+fn is_string(expr: &Expression, ctx: &Ctx) -> DFResult<bool> {
+    Ok(ctx.node_dtype(expr)?.is_some_and(|dtype| dtype.is_utf8()))
 }
 
 pub(in crate::convert::exprs) fn try_operator_from_df(
     value: &DFOperator,
-) -> MustConvert<BinaryOperator> {
+) -> Option<BinaryOperator> {
     match value {
-        DFOperator::Eq => Ok(BinaryOperator::Compare(CompareOperator::Eq)),
-        DFOperator::NotEq => Ok(BinaryOperator::Compare(CompareOperator::NotEq)),
-        DFOperator::Lt => Ok(BinaryOperator::Compare(CompareOperator::Lt)),
-        DFOperator::LtEq => Ok(BinaryOperator::Compare(CompareOperator::Lte)),
-        DFOperator::Gt => Ok(BinaryOperator::Compare(CompareOperator::Gt)),
-        DFOperator::GtEq => Ok(BinaryOperator::Compare(CompareOperator::Gte)),
-        DFOperator::And => Ok(BinaryOperator::Boolean(BooleanOperator::And)),
-        DFOperator::Or => Ok(BinaryOperator::Boolean(BooleanOperator::Or)),
-        DFOperator::Plus => Ok(BinaryOperator::Numeric(NumericOperator::Add)),
-        DFOperator::Minus => Ok(BinaryOperator::Numeric(NumericOperator::Sub)),
-        DFOperator::Multiply => Ok(BinaryOperator::Numeric(NumericOperator::Mul)),
-        DFOperator::Divide => Ok(BinaryOperator::Numeric(NumericOperator::Div)),
+        DFOperator::Eq => Some(BinaryOperator::Compare(CompareOperator::Eq)),
+        DFOperator::NotEq => Some(BinaryOperator::Compare(CompareOperator::NotEq)),
+        DFOperator::Lt => Some(BinaryOperator::Compare(CompareOperator::Lt)),
+        DFOperator::LtEq => Some(BinaryOperator::Compare(CompareOperator::Lte)),
+        DFOperator::Gt => Some(BinaryOperator::Compare(CompareOperator::Gt)),
+        DFOperator::GtEq => Some(BinaryOperator::Compare(CompareOperator::Gte)),
+        DFOperator::And => Some(BinaryOperator::Boolean(BooleanOperator::And)),
+        DFOperator::Or => Some(BinaryOperator::Boolean(BooleanOperator::Or)),
+        DFOperator::Plus => Some(BinaryOperator::Numeric(NumericOperator::Add)),
+        DFOperator::Minus => Some(BinaryOperator::Numeric(NumericOperator::Sub)),
+        DFOperator::Multiply => Some(BinaryOperator::Numeric(NumericOperator::Mul)),
+        DFOperator::Divide => Some(BinaryOperator::Numeric(NumericOperator::Div)),
         DFOperator::IsDistinctFrom
         | DFOperator::IsNotDistinctFrom
         | DFOperator::RegexMatch
@@ -1387,7 +1452,7 @@ pub(in crate::convert::exprs) fn try_operator_from_df(
         | DFOperator::Question
         | DFOperator::QuestionAnd
         | DFOperator::QuestionPipe
-        | DFOperator::Colon => Err(Ok(Unsupported)),
+        | DFOperator::Colon => None,
     }
 }
 
@@ -1399,7 +1464,7 @@ pub(in crate::convert::exprs) fn try_operator_from_df(
 /// comparison in [`DATAFUSION_MODE`] gives the same result only for a constant that is not a
 /// zero. A comparison of one such operand with a plain float has no Vortex mode, and stays in
 /// DataFusion.
-fn compares_float_bits(left: &DataType, right: &DataType) -> MustConvert<bool> {
+fn compares_float_bits(left: &DataType, right: &DataType) -> Option<bool> {
     fn is_encoded_float(data_type: &DataType, encoded: bool) -> bool {
         match data_type {
             DataType::Dictionary(_, values) => is_encoded_float(values, true),
@@ -1412,9 +1477,9 @@ fn compares_float_bits(left: &DataType, right: &DataType) -> MustConvert<bool> {
         is_encoded_float(left, false),
         is_encoded_float(right, false),
     ) {
-        (false, false) => Ok(false),
-        (true, true) => Ok(true),
-        (true, false) | (false, true) => Err(Ok(Unsupported)),
+        (false, false) => Some(false),
+        (true, true) => Some(true),
+        (true, false) | (false, true) => None,
     }
 }
 
@@ -1454,19 +1519,19 @@ pub(in crate::convert::exprs) fn supported_data_types(dt: &DataType) -> bool {
 /// Returns the list argument of an `array_length` call that can be rewritten to `list_length`:
 /// the single-argument form `array_length(arr)` or the equivalent explicit first dimension
 /// `array_length(arr, 1)`. Other dimensions are unsupported (`None`); other arities are errors.
-fn array_length_input(scalar_fn: &ScalarFunctionExpr) -> MustConvert<&PhysicalExprRef> {
+fn array_length_input(scalar_fn: &ScalarFunctionExpr) -> DFResult<Option<&PhysicalExprRef>> {
     match scalar_fn.args() {
-        [input] => Ok(input),
+        [input] => Ok(Some(input)),
         [input, dimension]
             if dimension
                 .downcast_ref::<df_expr::Literal>()
                 .is_some_and(|literal| matches!(literal.value(), ScalarValue::Int64(Some(1)))) =>
         {
-            Ok(input)
+            Ok(Some(input))
         }
-        [_, _] => Err(Ok(Unsupported)),
-        _ => Err(Err(exec_datafusion_err!(
+        [_, _] => Ok(None),
+        _ => Err(exec_datafusion_err!(
             "array_length requires one or two arguments"
-        ))),
+        )),
     }
 }

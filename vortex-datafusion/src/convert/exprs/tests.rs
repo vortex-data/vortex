@@ -131,7 +131,6 @@ use vortex_arrow::ArrowImport;
 use vortex_arrow::ArrowImportVTable;
 use vortex_arrow::ArrowSession;
 
-use super::convertible::Unsupported;
 use super::convertible::supported_data_types;
 use super::convertible::try_operator_from_df;
 use super::*;
@@ -756,7 +755,7 @@ fn test_operator_conversion_supported(
     #[case] df_op: DFOperator,
     #[case] expected_vortex_op: BinaryOperator,
 ) {
-    assert_eq!(try_operator_from_df(&df_op).unwrap(), expected_vortex_op);
+    assert_eq!(try_operator_from_df(&df_op), Some(expected_vortex_op));
 }
 
 #[rstest]
@@ -765,7 +764,7 @@ fn test_operator_conversion_supported(
 #[case::regex_match(DFOperator::RegexMatch)]
 #[case::like_match(DFOperator::LikeMatch)]
 fn test_operator_conversion_unsupported(#[case] df_op: DFOperator) {
-    assert!(matches!(try_operator_from_df(&df_op), Err(Ok(Unsupported))));
+    assert!(try_operator_from_df(&df_op).is_none());
 }
 
 #[test]
@@ -4047,10 +4046,8 @@ fn convert_with_custom_coalesce(
     visited: &mut Vec<String>,
 ) -> DFResult<Option<Expression>> {
     visited.push(expr.to_string());
-    if let Some(converted) = default_convert_recursive(expr, ctx, |child| {
-        child.with_context(ctx, |expr, ctx| {
-            convert_with_custom_coalesce(expr, ctx, visited)
-        })
+    if let Some(converted) = default_convert_recursive(expr, ctx, |expr, ctx| {
+        convert_with_custom_coalesce(expr, ctx, visited)
     })? {
         return Ok(Some(converted));
     }
@@ -4086,7 +4083,7 @@ fn test_one_step_custom_child_under_native_parents() -> anyhow::Result<()> {
     let converter = DefaultExpressionConverter::new(session.clone());
     assert!(converter.try_convert(&expr, &schema)?.is_none());
     assert!(
-        default_convert_recursive(&custom, &Ctx::new(&schema, &session), |_| {
+        default_convert_recursive(&custom, &Ctx::new(&schema, &session), |_, _| {
             Err(exec_datafusion_err!("Unsupported nodes must not recurse"))
         })?
         .is_none()
@@ -4193,13 +4190,13 @@ fn test_one_step_selects_function_inputs(
     let session = VortexSession::default();
     let converter = DefaultExpressionConverter::new(session.clone());
     let mut selected = Vec::new();
-    let converted = default_convert_recursive(&expr, &Ctx::new(&schema, &session), |child| {
-        let Scoped::Same(child) = child else {
-            panic!("Expected an input in the current scope");
-        };
-        selected.push(child);
-        Ok(Some(get_item("a", root())))
-    })?;
+    let converted =
+        default_convert_recursive(&expr, &Ctx::new(&schema, &session), |child, child_ctx| {
+            assert!(child_ctx.scope.is_none());
+            assert!(child_ctx.literal_operand.is_none());
+            selected.push(child);
+            Ok(Some(get_item("a", root())))
+        })?;
     assert_eq!(selected.len(), 1);
     assert!(Arc::ptr_eq(selected[0], &source));
     assert_eq!(converted, converter.try_convert(&expr, &schema)?);
@@ -4218,13 +4215,13 @@ fn test_one_step_imports_in_list_literals_before_traversal() -> anyhow::Result<(
     let session = VortexSession::default();
     let converter = DefaultExpressionConverter::new(session.clone());
     let mut selected = Vec::new();
-    let converted = default_convert_recursive(&expr, &Ctx::new(&schema, &session), |child| {
-        let Scoped::Same(child) = child else {
-            panic!("Expected an input in the current scope");
-        };
-        selected.push(child);
-        Ok(Some(convert(Arc::clone(child), &schema)?))
-    })?;
+    let converted =
+        default_convert_recursive(&expr, &Ctx::new(&schema, &session), |child, child_ctx| {
+            assert!(child_ctx.scope.is_none());
+            assert!(child_ctx.literal_operand.is_none());
+            selected.push(child);
+            Ok(Some(convert(Arc::clone(child), &schema)?))
+        })?;
     assert_eq!(selected.len(), 1);
     let original_children = expr.children();
     for (selected, original) in selected.iter().zip(original_children) {
@@ -4275,20 +4272,18 @@ fn test_one_step_in_list_custom_literals_preserve_signed_zero(
 
     let mut visited = 0;
     let ctx = Ctx::new(&schema, &session);
-    let converted = default_convert_recursive(&expr, &ctx, |child| {
-        child.with_context(&ctx, |child, child_ctx| {
-            visited += 1;
-            if let Some(literal) = child.downcast_ref::<df_expr::Literal>() {
-                assert_eq!(child_ctx.literal_operand, Some(&field));
-                let ScalarValue::Float64(value) = literal.value() else {
-                    panic!("Expected a float literal");
-                };
-                Ok(Some(lit(*value)))
-            } else {
-                assert!(child_ctx.literal_operand.is_none());
-                Ok(Some(get_item("a", root())))
-            }
-        })
+    let converted = default_convert_recursive(&expr, &ctx, |child, child_ctx| {
+        visited += 1;
+        if let Some(literal) = child.downcast_ref::<df_expr::Literal>() {
+            assert_eq!(child_ctx.literal_operand, Some(&field));
+            let ScalarValue::Float64(value) = literal.value() else {
+                panic!("Expected a float literal");
+            };
+            Ok(Some(lit(*value)))
+        } else {
+            assert!(child_ctx.literal_operand.is_none());
+            Ok(Some(get_item("a", root())))
+        }
     })?
     .ok_or_else(|| exec_datafusion_err!("Expected custom IN-list conversion"))?;
     assert_eq!(visited, zeros.len() + 1);
@@ -4323,8 +4318,10 @@ fn test_one_step_constructor_declines_fallible_children(
     let fallible = is_null(Numeric.new_expr(NumericOperator::Div, [lit(1i32), lit(0i32)]));
     let mut children = [get_item("a", root()), fallible].into_iter();
     assert!(
-        default_convert_recursive(&expr, &Ctx::new(&schema, &session), |_| Ok(children.next()))?
-            .is_none()
+        default_convert_recursive(&expr, &Ctx::new(&schema, &session), |_, _| Ok(
+            children.next()
+        ))?
+        .is_none()
     );
     Ok(())
 }
@@ -4365,13 +4362,13 @@ fn test_one_step_case_child_order(#[values(false, true)] with_else: bool) -> any
     }
     let mut children = children.into_iter();
     let mut selected = Vec::new();
-    let converted = default_convert_recursive(&expr, &Ctx::new(&schema, &session), |child| {
-        let Scoped::Same(child) = child else {
-            panic!("Expected an input in the current scope");
-        };
-        selected.push(child);
-        Ok(children.next())
-    })?;
+    let converted =
+        default_convert_recursive(&expr, &Ctx::new(&schema, &session), |child, child_ctx| {
+            assert!(child_ctx.scope.is_none());
+            assert!(child_ctx.literal_operand.is_none());
+            selected.push(child);
+            Ok(children.next())
+        })?;
     assert_eq!(selected.len(), if with_else { 3 } else { 2 });
     assert!(Arc::ptr_eq(selected[0], &condition));
     assert!(Arc::ptr_eq(selected[1], &value));
@@ -4437,19 +4434,13 @@ fn convert_with_subset(
     expr: &Arc<dyn PhysicalExpr>,
     ctx: &Ctx<'_>,
 ) -> DFResult<Option<Expression>> {
-    let mut recur = |child| {
-        let Scoped::Same(expr) = child else {
-            return Ok(None);
-        };
-        convert_with_subset(expr, ctx)
-    };
-    if let Some(converted) = ConvertNot::convert_recursive(expr, ctx, &mut recur)? {
+    if let Some(converted) = ConvertNot::convert_recursive(expr, ctx, convert_with_subset)? {
         return Ok(Some(converted));
     }
-    if let Some(converted) = ConvertIsNull::convert_recursive(expr, ctx, &mut recur)? {
+    if let Some(converted) = ConvertIsNull::convert_recursive(expr, ctx, convert_with_subset)? {
         return Ok(Some(converted));
     }
-    ConvertColumn::convert_recursive(expr, ctx, recur)
+    ConvertColumn::convert_recursive(expr, ctx, convert_with_subset)
 }
 
 #[test]
@@ -4514,11 +4505,9 @@ fn test_array_transform_selects_child_scopes(
     )?;
     let converter = DefaultExpressionConverter::new(session.clone());
     let mut visited = Vec::new();
-    let mut recur = |child: &Scoped<'_>| {
-        child.with_context(&ctx, |expr, child_ctx| {
-            visited.push((Arc::clone(expr), child_ctx.scope.cloned()));
-            converter.convert_tree(expr, child_ctx)
-        })
+    let mut recur = |expr: &Arc<dyn PhysicalExpr>, child_ctx: &Ctx<'_>| {
+        visited.push((Arc::clone(expr), child_ctx.scope.cloned()));
+        converter.convert_tree(expr, child_ctx)
     };
     let converted = if boxed {
         let step = default_convert(&expr, &ctx)?.expect("Expected array transform converter");
@@ -4529,12 +4518,12 @@ fn test_array_transform_selects_child_scopes(
         let children = step
             .children()
             .iter()
-            .map(&mut recur)
+            .map(|child| recur(child.expr(), &child.context(&ctx)))
             .collect::<DFResult<Option<Vec<_>>>>()?
             .expect("Expected both children to convert");
         step.finish(children, &ctx)?
     } else {
-        ConvertArrayTransform::convert_recursive(&expr, &ctx, |child| recur(&child))?
+        ConvertArrayTransform::convert_recursive(&expr, &ctx, recur)?
     };
     assert_eq!(converted, converter.try_convert(&expr, &schema)?);
     assert_eq!(visited.len(), 2);
