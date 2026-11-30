@@ -235,20 +235,30 @@ jobs:
       github.event.pull_request.draft != true &&
       github.event.pull_request.head.repo.full_name == 'vortex-data/vortex' &&
       (github.event.label.name == 'changelog/performance'
-       || github.event.label.name == 'bench/codspeed')
+       || github.event.label.name == 'action/bench-codspeed')
     steps:
+      - uses: actions-ecosystem/action-remove-labels@2ce5d41b4b6aa8503e285553f75ed56e0a40bae0  # v1
+        if: github.event.label.name == 'action/bench-codspeed'
+        with:
+          labels: action/bench-codspeed
+          fail_on_error: true
       - name: Dispatch codspeed.yml on PR head branch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LABEL_NAME: ${{ github.event.label.name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          changed_files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[] | (.filename, (.previous_filename // empty))')
           run_cuda=false
-          if printf '%s\n' "$changed_files" | grep -qE '^(vortex-cuda/|\.github/workflows/codspeed\.yml$)'; then
+          if [ "$LABEL_NAME" = "action/bench-codspeed" ]; then
             run_cuda=true
+          else
+            changed_files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[] | (.filename, (.previous_filename // empty))')
+            if printf '%s\n' "$changed_files" | grep -qE '^(vortex-cuda/|\.github/workflows/codspeed\.yml$)'; then
+              run_cuda=true
+            fi
           fi
           workflow_src=$(gh api "repos/$GH_REPO/contents/.github/workflows/codspeed.yml?ref=$HEAD_SHA" -H "Accept: application/vnd.github.raw")
           if printf '%s\n' "$workflow_src" | grep -qE '^[[:space:]]*run_cuda:'; then

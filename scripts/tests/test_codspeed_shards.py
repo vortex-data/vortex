@@ -269,3 +269,121 @@ def test_durations_use_the_median_of_complete_runs(tmp_path: Path):
         )
         logs.append(log)
     assert shards.durations_from_logs(logs) == {"vortex-datetime-parts": {"split_temporal": 4.0}}
+
+
+def test_proxy_and_special_packages_reference_real_workspace_members():
+    workspace_packages = {pkg for _, pkg in shards.discover_workspace_packages()}
+    simulated = shards.simulated_packages()
+    assert set(shards.PROXY_BENCH_PACKAGES) <= workspace_packages
+    assert {target for targets in shards.PROXY_BENCH_PACKAGES.values() for target in targets} <= simulated
+    assert shards.PYTHON_BENCH_PACKAGES <= workspace_packages
+    assert shards.CUDA_BENCH_PACKAGES <= workspace_packages
+
+
+def test_selective_pr_list_offsets_runs_touched_crates_metal_and_cuda():
+    changed = [
+        "vortex-array/src/arrays/list/array.rs",
+        "vortex-array/src/arrays/list/compute/filter.rs",
+        "vortex-array/src/arrays/list/tests.rs",
+        "vortex-arrow/src/executor/list.rs",
+        "vortex-cuda/kernels/src/list.cu",
+        "vortex-duckdb/src/exporter/list.rs",
+        "vortex-functions/src/list_length.rs",
+        "vortex-layout/src/layouts/list/reader.rs",
+    ]
+    outputs = shards.plan_workflow(mode="selective", changed_paths=changed)
+    by_slot = json.loads(outputs["shards"])
+    planned_packages = set().union(*(_packages(s) for s in by_slot.values()))
+    assert planned_packages == {"vortex-array", "vortex-arrow", "vortex-functions", "vortex-layout"}
+    assert outputs["run-cpu-features"] == "true"
+    assert "-p vortex-array" in outputs["cpu-build-args"]
+    assert "-p vortex-fastlanes" not in outputs["cpu-build-args"]
+    assert outputs["run-cuda"] == "true"
+    assert outputs["run-python"] == "false"
+
+
+def test_selective_ignores_test_only_and_doc_paths():
+    changed = [
+        "README.md",
+        "AGENTS.md",
+        "Cargo.lock",
+        "docs/index.rst",
+        "fuzz/fuzz_targets/file_io.rs",
+        "vortex-sqllogictest/slt/datafusion/15_predicates_and_pushdown.slt",
+        "vortex-array/src/arrays/list/tests.rs",
+        "vortex-array/src/builders/tests/mod.rs",
+        "vortex-array/tests/integration.rs",
+        "vortex-arrow/src/test_harness/temporal.rs",
+        "encodings/alp/src/alp/compute/prop_tests.rs",
+        "vortex-spatial/src/extension/arrow_properties.rs",
+        "vortex-python/tests/test_array.py",
+        "vortex-python/python/vortex/_lib/arrays.pyi",
+    ]
+    outputs = shards.plan_workflow(mode="selective", changed_paths=changed)
+    assert json.loads(outputs["active"]) == []
+    assert json.loads(outputs["shards"]) == {}
+    assert outputs["run-cpu-features"] == "false"
+    assert outputs["cpu-build-args"] == ""
+    assert outputs["run-python"] == "false"
+    assert outputs["run-cuda"] == "false"
+
+
+def test_selective_keeps_benchmark_sources_and_packs_small_crates_into_one_shard():
+    changed = [
+        "vortex-python/benchmark/test_scan.py",
+        "encodings/alp/benches/alp_compress.rs",
+    ]
+    outputs = shards.plan_workflow(mode="selective", changed_paths=changed)
+    assert json.loads(outputs["active"]) == [1]
+    by_slot = json.loads(outputs["shards"])
+    assert _packages(by_slot["1"]) == {"vortex-alp"}
+    assert outputs["run-python"] == "true"
+    assert outputs["run-cpu-features"] == "false"
+    assert outputs["run-cuda"] == "false"
+
+
+def test_selective_proxy_packages_expand_to_umbrella_and_python_scan():
+    changed = [
+        "encodings/zstd/src/lib.rs",
+        "vortex-scan/src/lib.rs",
+    ]
+    outputs = shards.plan_workflow(mode="selective", changed_paths=changed)
+    by_slot = json.loads(outputs["shards"])
+    planned_packages = set().union(*(_packages(s) for s in by_slot.values()))
+    assert planned_packages == {"vortex", "vortex-file", "vortex-layout"}
+    assert outputs["run-python"] == "true"
+    assert outputs["run-cpu-features"] == "false"
+    assert outputs["run-cuda"] == "false"
+
+
+def test_selective_upgrades_to_full_suite_on_codspeed_infra_changes():
+    workflow_outputs = shards.plan_workflow(mode="selective", changed_paths=[".github/workflows/codspeed.yml"])
+    assert len(json.loads(workflow_outputs["active"])) == shards.MAX_SHARDS
+    assert workflow_outputs["run-python"] == "true"
+    assert workflow_outputs["run-cpu-features"] == "true"
+    assert workflow_outputs["run-cuda"] == "true"
+
+    script_outputs = shards.plan_workflow(mode="selective", changed_paths=["scripts/codspeed_shards.py"])
+    assert len(json.loads(script_outputs["active"])) == shards.MAX_SHARDS
+    assert script_outputs["run-python"] == "true"
+    assert script_outputs["run-cpu-features"] == "true"
+    assert script_outputs["run-cuda"] == "false"
+
+
+def test_full_and_full_cpu_modes():
+    full = shards.plan_workflow(mode="full")
+    assert len(json.loads(full["active"])) == shards.MAX_SHARDS
+    assert full["run-python"] == "true"
+    assert full["run-cpu-features"] == "true"
+    assert full["run-cuda"] == "true"
+
+    no_cuda = shards.plan_workflow(mode="full", enable_cuda=False)
+    assert no_cuda["run-cuda"] == "false"
+
+    perf_cpu_only = shards.plan_workflow(mode="full-cpu", changed_paths=["vortex-array/src/lib.rs"])
+    assert len(json.loads(perf_cpu_only["active"])) == shards.MAX_SHARDS
+    assert perf_cpu_only["run-cpu-features"] == "true"
+    assert perf_cpu_only["run-cuda"] == "false"
+
+    perf_with_cuda = shards.plan_workflow(mode="full-cpu", changed_paths=["vortex-cuda/src/lib.rs"])
+    assert perf_with_cuda["run-cuda"] == "true"

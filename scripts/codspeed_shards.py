@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-"""Plan the CodSpeed simulation shards.
+"""Plan CodSpeed benchmark jobs and simulation shards.
 
 CodSpeed rejects an upload with too many benchmarks and recommends fewer than 1,000 per upload, so
 the simulation benchmarks are split into shards of at most `CAP` benchmarks each. Use the available
-slots to balance recorded target runtimes, including setup inside each benchmark binary. The plan
-reads manifests, benchmark counts, and durations, so it needs no Rust toolchain.
+slots to balance recorded target runtimes, including setup inside each benchmark binary. On pull
+requests without a full-suite label, `plan --mode selective --changed-files <file>` scopes
+simulation shards, bare-metal `#[cpu_features]` targets, Python benchmarks, and CUDA benchmarks to
+the crates with non-test changes. The plan reads manifests, benchmark counts, and durations, so it
+needs no Rust toolchain.
 
-    python3 scripts/codspeed_shards.py plan >> "$GITHUB_OUTPUT"
+    python3 scripts/codspeed_shards.py plan [--mode MODE] [--changed-files FILE] >> "$GITHUB_OUTPUT"
     python3 scripts/codspeed_shards.py counts job-log.txt [...] > scripts/codspeed_bench_counts.json
     python3 scripts/codspeed_shards.py durations --source <run-url> --commit <sha> job-log.txt [...]
 
@@ -27,6 +30,7 @@ import re
 import statistics
 import sys
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TypedDict
 
@@ -47,6 +51,11 @@ DEFAULT_COUNT = 100
 # A new target starts with a five-second estimate until simulation logs record its runtime.
 DEFAULT_SECONDS = 5.0
 
+# On selective PR runs, stop splitting into additional shards once a pool's average estimated
+# execution time per shard is at or below this threshold, avoiding extra VM boot and build overhead
+# for small single-crate changes.
+MIN_SELECTIVE_SHARD_SECONDS = 60.0
+
 # Every workspace package with `[[bench]]` targets runs in simulation, except these. Each entry gives
 # the reason, so that a new benchmark package is measured by default instead of skipped silently.
 EXCLUDED_PACKAGES: dict[str, str] = {
@@ -63,6 +72,87 @@ PACKAGE_FEATURES: dict[str, tuple[str, ...]] = {
     "vortex-layout": ("_test-harness",),
     "vortex-spatial": ("_test-harness",),
 }
+
+# Production crates without their own CodSpeed simulation `[[bench]]` targets whose hot paths are
+# exercised by downstream/umbrella benchmark crates.
+PROXY_BENCH_PACKAGES: dict[str, tuple[str, ...]] = {
+    "vortex-array-macros": ("vortex-array",),
+    "vortex-btrblocks": ("vortex", "vortex-compressor"),
+    "vortex-edition": ("vortex",),
+    "vortex-error": ("vortex-array", "vortex"),
+    "vortex-io": ("vortex-file", "vortex-layout"),
+    "vortex-ipc": ("vortex",),
+    "vortex-json": ("vortex",),
+    "vortex-scan": ("vortex-file", "vortex-layout"),
+    "vortex-session": ("vortex-array", "vortex"),
+    "vortex-utils": ("vortex-array", "vortex"),
+    "vortex-uuid": ("vortex",),
+    "vortex-zigzag": ("vortex",),
+    "vortex-zstd": ("vortex",),
+}
+
+# Workspace packages whose non-test changes trigger the Python or CUDA CodSpeed jobs.
+PYTHON_BENCH_PACKAGES = frozenset({"vortex-python", "vortex-python-abi", "vortex-scan"})
+CUDA_BENCH_PACKAGES = frozenset(
+    {
+        "vortex-cuda",
+        "vortex-cub",
+        "vortex-cuda-driver",
+        "vortex-cuda-ffi",
+        "vortex-cuda-macros",
+        "vortex-nvcomp",
+    }
+)
+
+# Shared benchmark infrastructure paths that upgrade a selective PR run to the full CPU/Python suite.
+FULL_SUITE_EXACT_PATHS = frozenset(
+    {
+        ".github/workflows/codspeed.yml",
+        ".github/workflows/pr-bench-dispatch.yml",
+        "rust-toolchain.toml",
+        "scripts/bench-taskset.sh",
+        "scripts/codspeed_shards.py",
+        "scripts/setup-benchmark.sh",
+    }
+)
+FULL_SUITE_PREFIXES = ("benchmarks/bench-support/",)
+CUDA_INFRA_PATHS = frozenset({".github/workflows/codspeed.yml"})
+
+# Top-level directories and dedicated test filenames that never alter benchmarked code.
+IGNORED_TOP_LEVEL_PREFIXES = (
+    ".agents/",
+    ".config/",
+    "docs/",
+    "fuzz/",
+    "lang/",
+    "vortex-sqllogictest/",
+    "xtask/",
+)
+IGNORED_ROOT_FILES = frozenset(
+    {
+        ".clang-format",
+        ".gitignore",
+        ".yamllint.yaml",
+        "Cargo.lock",
+        "REUSE.toml",
+        "_typos.toml",
+    }
+)
+IGNORED_SUFFIXES = (".md", ".pyi", ".rst", ".slt")
+IGNORED_TEST_FILENAMES = frozenset(
+    {
+        "arrow_properties.rs",
+        "golden.rs",
+        "prop_tests.rs",
+        "soundness_tests.rs",
+        "test.rs",
+        "test_utils.rs",
+        "tests.rs",
+    }
+)
+IGNORED_TEST_SEGMENTS = frozenset({"test_harness", "tests"})
+
+CPU_FEATURES_ATTR = "#[vortex_bench_support::cpu_features"
 
 # vortex-array targets measured without allocator time: deferred allocator cleanup dominates them.
 # CodSpeed only compares a benchmark against a base measured with the same setting, so these must
@@ -88,6 +178,23 @@ Shard = TypedDict(
 def excludes_allocations(target: Target) -> bool:
     package, name = target
     return package == "vortex-array" and name.startswith(EXCLUDE_ALLOCATIONS_PREFIXES)
+
+
+def discover_workspace_packages(root: Path = REPO_ROOT) -> list[tuple[str, str]]:
+    """Return `(relative_dir, package_name)` for every workspace member, longest path prefix first."""
+    members = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]
+    entries: list[tuple[str, str]] = []
+    for member in members:
+        for manifest_dir in sorted(root.glob(member)):
+            manifest_path = manifest_dir / "Cargo.toml"
+            if not manifest_path.is_file():
+                continue
+            manifest = tomllib.loads(manifest_path.read_text())
+            package = manifest.get("package", {}).get("name")
+            if package:
+                rel_dir = manifest_dir.relative_to(root).as_posix()
+                entries.append((rel_dir, package))
+    return sorted(entries, key=lambda item: (-len(item[0]), item[0]))
 
 
 def discover_targets(root: Path = REPO_ROOT) -> list[Target]:
@@ -125,9 +232,88 @@ def discover_targets(root: Path = REPO_ROOT) -> list[Target]:
     return simulated
 
 
-def simulated_packages() -> set[str]:
+def discover_cpu_feature_targets(root: Path = REPO_ROOT) -> list[Target]:
+    """Return `(package, bench_name)` for every `[[bench]]` carrying `#[cpu_features]`."""
+    members = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]
+    tagged: list[Target] = []
+    for member in members:
+        for manifest_dir in sorted(root.glob(member)):
+            manifest_path = manifest_dir / "Cargo.toml"
+            if not manifest_path.is_file():
+                continue
+            manifest = tomllib.loads(manifest_path.read_text())
+            package = manifest.get("package", {}).get("name")
+            for bench in manifest.get("bench", []):
+                src_path = manifest_dir / bench.get("path", f"benches/{bench['name']}.rs")
+                if src_path.is_file() and CPU_FEATURES_ATTR in src_path.read_text():
+                    tagged.append((package, bench["name"]))
+    return sorted(tagged)
+
+
+def cpu_feature_build_args(targets: Iterable[Target]) -> str:
+    """Format `-p <package> ... --bench <bench> ...` for `cargo codspeed build -m walltime`."""
+    selected = sorted(targets)
+    if not selected:
+        return ""
+    packages = [f"-p {name}" for name in sorted({package for package, _ in selected})]
+    benches = [f"--bench {name}" for name in sorted({bench for _, bench in selected})]
+    return " ".join(packages + benches)
+
+
+def simulated_packages(root: Path = REPO_ROOT) -> set[str]:
     """Return the packages whose targets `discover_targets` returns."""
-    return {package for package, _ in discover_targets()}
+    return {package for package, _ in discover_targets(root)}
+
+
+def _normalize_rel_path(raw_path: str) -> str:
+    path = raw_path.strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path.removeprefix("./")
+    return path.lstrip("/")
+
+
+def is_non_benchmark_path(raw_path: str) -> bool:
+    """Return True when `raw_path` is a test, doc, or metadata file that cannot affect benchmarks."""
+    path = _normalize_rel_path(raw_path)
+    if not path:
+        return True
+    if path.startswith(("vortex-python/benchmark/", "benchmarks/")) or "/benches/" in f"/{path}":
+        return False
+    if path in IGNORED_ROOT_FILES or path.startswith(("LICENSE", *IGNORED_TOP_LEVEL_PREFIXES)):
+        return True
+    if path.endswith(IGNORED_SUFFIXES):
+        return True
+    parts = path.split("/")
+    filename = parts[-1]
+    if filename in IGNORED_TEST_FILENAMES:
+        return True
+    if any(segment in IGNORED_TEST_SEGMENTS for segment in parts[:-1]):
+        return True
+    return False
+
+
+def is_full_suite_path(raw_path: str) -> bool:
+    path = _normalize_rel_path(raw_path)
+    return path in FULL_SUITE_EXACT_PATHS or path.startswith(FULL_SUITE_PREFIXES)
+
+
+def is_cuda_infra_path(raw_path: str) -> bool:
+    return _normalize_rel_path(raw_path) in CUDA_INFRA_PATHS
+
+
+def touched_workspace_packages(changed_paths: Iterable[str], root: Path = REPO_ROOT) -> set[str]:
+    """Map changed repository paths to workspace packages, ignoring test-only and doc files."""
+    workspace_packages = discover_workspace_packages(root)
+    touched: set[str] = set()
+    for raw_path in changed_paths:
+        path = _normalize_rel_path(raw_path)
+        if not path or is_non_benchmark_path(path):
+            continue
+        for rel_dir, package in workspace_packages:
+            if path == rel_dir or path.startswith(f"{rel_dir}/"):
+                touched.add(package)
+                break
+    return touched
 
 
 def load_counts(path: Path = COUNTS_PATH) -> dict[Target, int]:
@@ -145,6 +331,7 @@ def plan(
     cap: int = CAP,
     durations: dict[Target, float] | None = None,
     max_shards: int = MAX_SHARDS,
+    min_shard_seconds: float = 0.0,
 ) -> list[Shard]:
     """Balance target runtimes across available slots, with at most `cap` benchmarks per shard.
 
@@ -166,7 +353,12 @@ def plan(
     if sum(slots.values()) > max_shards:
         raise SystemExit(f"benchmark counts require more than {max_shards} shard slots")
     while sum(slots.values()) < max_shards:
-        candidates = [exclude for exclude in sorted(pools) if slots[exclude] < len(pools[exclude])]
+        candidates = [
+            exclude
+            for exclude in sorted(pools)
+            if slots[exclude] < len(pools[exclude])
+            and sum(seconds[t] for t in pools[exclude]) / slots[exclude] > min_shard_seconds
+        ]
         if not candidates:
             break
         exclude = max(candidates, key=lambda mode: sum(seconds[t] for t in pools[mode]) / slots[mode])
@@ -223,6 +415,83 @@ def github_outputs(shards: list[Shard]) -> dict[str, str]:
     }
 
 
+def _target_counts_and_durations(
+    targets: Iterable[Target],
+    known: dict[Target, int],
+    durations: dict[Target, float],
+    warn_missing: bool = False,
+) -> dict[Target, int]:
+    counts: dict[Target, int] = {}
+    for target in targets:
+        if warn_missing and target not in known:
+            print(
+                f"::warning::{target[0]}::{target[1]} is missing from {COUNTS_PATH.name}; assuming "
+                f"{DEFAULT_COUNT} benchmarks. Regenerate the counts with `codspeed_shards.py counts`.",
+                file=sys.stderr,
+            )
+        counts[target] = known.get(target, DEFAULT_COUNT)
+        if warn_missing and target not in durations:
+            print(
+                f"::warning::{target[0]}::{target[1]} is missing from {DURATIONS_PATH.name}; "
+                f"assuming {DEFAULT_SECONDS}s. Regenerate durations from simulation job logs.",
+                file=sys.stderr,
+            )
+    return counts
+
+
+def plan_workflow(
+    mode: str = "full",
+    changed_paths: Iterable[str] = (),
+    enable_cuda: bool = True,
+    root: Path = REPO_ROOT,
+    counts_path: Path = COUNTS_PATH,
+    durations_path: Path = DURATIONS_PATH,
+) -> dict[str, str]:
+    """Compute all `plan-codspeed` outputs across simulation, CPU walltime, Python, and CUDA."""
+    paths = [p for p in changed_paths if p.strip()]
+    known = load_counts(counts_path)
+    durations = load_durations(durations_path)
+    all_sim_targets = discover_targets(root)
+    all_cpu_targets = discover_cpu_feature_targets(root)
+    if not all_cpu_targets:
+        raise SystemExit("no benchmark carries `#[cpu_features]`; CPU walltime job has nothing to measure")
+
+    touched = touched_workspace_packages(paths, root) if mode != "full" else set()
+    cuda_touched = bool(touched & CUDA_BENCH_PACKAGES) or any(is_cuda_infra_path(p) for p in paths)
+    full_cpu_suite = mode in ("full", "full-cpu") or any(is_full_suite_path(p) for p in paths)
+
+    if full_cpu_suite:
+        counts = _target_counts_and_durations(all_sim_targets, known, durations, warn_missing=True)
+        shards = plan(counts, durations=durations)
+        cpu_targets = all_cpu_targets
+        run_python = True
+        run_cuda = enable_cuda if mode == "full" else (enable_cuda and cuda_touched)
+    else:
+        expanded = set(touched)
+        for package in touched:
+            expanded.update(PROXY_BENCH_PACKAGES.get(package, ()))
+        sim_targets = [target for target in all_sim_targets if target[0] in expanded]
+        counts = _target_counts_and_durations(sim_targets, known, durations, warn_missing=True)
+        shards = plan(counts, durations=durations, min_shard_seconds=MIN_SELECTIVE_SHARD_SECONDS)
+        cpu_targets = [target for target in all_cpu_targets if target[0] in expanded]
+        run_python = bool(touched & PYTHON_BENCH_PACKAGES)
+        run_cuda = enable_cuda and cuda_touched
+
+    for shard in shards:
+        print(
+            f"shard {shard['shard']}: {shard['benchmarks']} benchmarks, "
+            f"{shard['seconds']:.1f}s estimated execution, {shard['packages']}",
+            file=sys.stderr,
+        )
+
+    outputs = github_outputs(shards)
+    outputs["run-python"] = "true" if run_python else "false"
+    outputs["run-cpu-features"] = "true" if cpu_targets else "false"
+    outputs["cpu-build-args"] = cpu_feature_build_args(cpu_targets)
+    outputs["run-cuda"] = "true" if run_cuda else "false"
+    return outputs
+
+
 def counts_from_logs(paths: list[Path]) -> dict[str, dict[str, int]]:
     """Count the `Measured:` lines per target in CodSpeed simulation job logs."""
     packages = simulated_packages()
@@ -271,7 +540,24 @@ def durations_from_logs(paths: list[Path]) -> dict[str, dict[str, float]]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("plan", help="print the shard plan as GITHUB_OUTPUT lines")
+    plan_parser = sub.add_parser("plan", help="print the CodSpeed job and shard plan as GITHUB_OUTPUT lines")
+    plan_parser.add_argument(
+        "--mode",
+        choices=("full", "full-cpu", "selective"),
+        default="full",
+        help="run the full suite, full CPU/Python suite (CUDA if touched), or selective PR crate subset",
+    )
+    plan_parser.add_argument(
+        "--changed-files",
+        type=Path,
+        default=None,
+        help="newline-separated file of changed repository paths for selective or CUDA detection",
+    )
+    plan_parser.add_argument(
+        "--no-cuda",
+        action="store_true",
+        help="disable CUDA benchmarks even in full mode",
+    )
     counts_parser = sub.add_parser("counts", help="regenerate benchmark counts from CodSpeed job logs")
     counts_parser.add_argument("logs", nargs="+", type=Path)
     durations_parser = sub.add_parser("durations", help="record target runtimes from completed simulation job logs")
@@ -294,31 +580,13 @@ def main() -> None:
         sys.stdout.write("\n")
         return
 
-    known = load_counts()
-    durations = load_durations()
-    counts = {}
-    for target in discover_targets():
-        if target not in known:
-            print(
-                f"::warning::{target[0]}::{target[1]} is missing from {COUNTS_PATH.name}; assuming "
-                f"{DEFAULT_COUNT} benchmarks. Regenerate the counts with `codspeed_shards.py counts`.",
-                file=sys.stderr,
-            )
-        counts[target] = known.get(target, DEFAULT_COUNT)
-        if target not in durations:
-            print(
-                f"::warning::{target[0]}::{target[1]} is missing from {DURATIONS_PATH.name}; "
-                f"assuming {DEFAULT_SECONDS}s. Regenerate durations from simulation job logs.",
-                file=sys.stderr,
-            )
-    shards = plan(counts, durations=durations)
-    for shard in shards:
-        print(
-            f"shard {shard['shard']}: {shard['benchmarks']} benchmarks, "
-            f"{shard['seconds']:.1f}s estimated execution, {shard['packages']}",
-            file=sys.stderr,
-        )
-    for name, value in github_outputs(shards).items():
+    changed_paths = args.changed_files.read_text().splitlines() if args.changed_files else ()
+    outputs = plan_workflow(
+        mode=args.mode,
+        changed_paths=changed_paths,
+        enable_cuda=not args.no_cuda,
+    )
+    for name, value in outputs.items():
         print(f"{name}={value}")
 
 
