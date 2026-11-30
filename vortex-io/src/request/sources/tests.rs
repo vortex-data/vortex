@@ -82,8 +82,8 @@ fn rejects_ids_it_did_not_mint() -> VortexResult<()> {
     let other = SourcesIoService::new();
     let foreign = other.register(Arc::new(ReadAtIoService::new(bytes(0))));
     let sources = SourcesIoService::new();
+    sources.register(Arc::new(ReadAtIoService::new(bytes(1))));
     let session = sources.session();
-    // Both services mint 1 first, so the foreign id is only caught because nothing is registered.
     assert!(
         session
             .submit(IoOwnerId(0), vec![fetch(foreign, 0, IoTarget::Size)])
@@ -95,6 +95,33 @@ fn rejects_ids_it_did_not_mint() -> VortexResult<()> {
             .is_err(),
         "the service's own id serves only opens"
     );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct NeverOpens(Arc<str>);
+
+impl Openable for NeverOpens {
+    fn key(&self) -> &Arc<str> {
+        &self.0
+    }
+
+    fn open(&self) -> BoxFuture<'static, VortexResult<Arc<dyn VortexReadAt>>> {
+        futures::future::pending().boxed()
+    }
+}
+
+#[test]
+fn a_pending_open_does_not_keep_the_sources_alive() -> VortexResult<()> {
+    let sources = SourcesIoService::new();
+    let registry = Arc::downgrade(&sources.inner);
+    let session = sources.session();
+    let mut prefetch = open(&sources, 0, NeverOpens("mem://never".into()));
+    prefetch.intent = IoIntent::Prefetch;
+    session.submit(IoOwnerId(0), vec![prefetch])?;
+    drop(session);
+    drop(sources);
+    assert!(registry.upgrade().is_none());
     Ok(())
 }
 

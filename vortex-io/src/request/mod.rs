@@ -47,7 +47,7 @@ pub use sources::SourcesIoService;
 pub struct SourceId(u32);
 
 impl SourceId {
-    /// The id's number, unique within the service that minted it. For messages and ordering.
+    /// The id's number, unique within the process. For messages and ordering.
     pub fn index(self) -> u32 {
         self.0
     }

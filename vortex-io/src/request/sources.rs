@@ -49,10 +49,10 @@ use super::SourceId;
 ///   [`id`](Self::id). The service opens the [`Openable`](super::Openable), registers the service
 ///   it opens to, and answers with the new source's id. Opens with one key share one source.
 ///
-/// A request naming an id this service did not mint is an error, never a fallback. Sources stay
-/// registered until the service is dropped.
+/// Ids are unique within the process, so a request naming an id this service did not mint is an
+/// error, never a read of another source. Sources stay registered until the service is dropped.
 ///
-/// Cloning shares the registry: every clone mints from and routes to the same sources.
+/// Cloning shares the registry: every clone routes to the same sources.
 #[derive(Clone)]
 pub struct SourcesIoService {
     inner: Arc<Inner>,
@@ -60,22 +60,24 @@ pub struct SourcesIoService {
 
 type SharedOpen = Shared<BoxFuture<'static, Result<SourceId, Arc<VortexError>>>>;
 
+/// Mints every service's ids, so that ids from different services never collide.
+static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+
+fn mint() -> SourceId {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    assert!(id != u32::MAX, "ran out of source ids");
+    SourceId(id)
+}
+
 struct Inner {
     /// The id open requests are addressed to.
     id: SourceId,
-    next: AtomicU32,
     services: RwLock<HashMap<SourceId, Arc<dyn IoService>>>,
     /// Every open started, by key, shared by later opens of the key.
     opens: Mutex<HashMap<Arc<str>, SharedOpen>>,
 }
 
 impl Inner {
-    fn mint(&self) -> SourceId {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        assert!(id != u32::MAX, "SourcesIoService ran out of source ids");
-        SourceId(id)
-    }
-
     fn insert(&self, id: SourceId, io: Arc<dyn IoService>) {
         self.services.write().insert(id, io);
     }
@@ -95,14 +97,18 @@ impl Inner {
             .lock()
             .entry(key)
             .or_insert_with(|| {
-                let inner = Arc::clone(self);
+                // Weak, so a pending open does not keep the registry that stores it alive.
+                let inner = Arc::downgrade(self);
                 target
                     .0
                     .open_service()
-                    .map_ok(move |io| {
-                        let id = inner.mint();
+                    .and_then(move |io| async move {
+                        let inner = inner
+                            .upgrade()
+                            .ok_or_else(|| vortex_err!("Sources were dropped while opening"))?;
+                        let id = mint();
                         inner.insert(id, io);
-                        id
+                        Ok(id)
                     })
                     .map_err(Arc::new)
                     .boxed()
@@ -117,8 +123,7 @@ impl SourcesIoService {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Inner {
-                id: SourceId(0),
-                next: AtomicU32::new(1),
+                id: mint(),
                 services: RwLock::default(),
                 opens: Mutex::default(),
             }),
@@ -133,7 +138,7 @@ impl SourcesIoService {
 
     /// Registers a source read through `io`, returning the id its requests name.
     pub fn register(&self, io: Arc<dyn IoService>) -> SourceId {
-        let id = self.inner.mint();
+        let id = mint();
         self.inner.insert(id, io);
         id
     }
@@ -147,7 +152,7 @@ impl SourcesIoService {
         &self,
         build: impl FnOnce(SourceId) -> VortexResult<(T, Arc<dyn IoService>)>,
     ) -> VortexResult<T> {
-        let id = self.inner.mint();
+        let id = mint();
         let (value, io) = build(id)?;
         self.inner.insert(id, io);
         Ok(value)
