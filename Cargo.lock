@@ -11593,7 +11593,6 @@ dependencies = [
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
- "vortex-sparse",
 ]
 
 [[package]]
@@ -11679,7 +11678,6 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
- "vortex-fastlanes",
  "vortex-session",
 ]
 
@@ -11834,6 +11832,7 @@ version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
  "fsst-rs",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "prost 0.14.6",
@@ -11908,8 +11907,6 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-file",
- "vortex-fsst",
- "vortex-functions",
  "vortex-io",
  "vortex-json",
  "vortex-mask",
@@ -12534,7 +12531,6 @@ dependencies = [
  "codspeed-divan-compat",
  "mimalloc",
  "num-traits",
- "rand 0.10.4",
  "rstest",
  "vortex-array",
  "vortex-buffer",
@@ -12542,7 +12538,6 @@ dependencies = [
  "vortex-error",
  "vortex-fastlanes",
  "vortex-mask",
- "vortex-pco",
  "vortex-session",
  "zigzag",
 ]
