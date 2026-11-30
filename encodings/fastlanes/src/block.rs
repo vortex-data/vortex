@@ -560,8 +560,12 @@ block_op 0 copy u32->u32 scratch0 -> output"
             PrimitiveArray::from_option_iter((0..7u32).map(|i| (i != 3).then_some(i * 100)));
         let dict = DictArray::try_new(codes, values.into_array())?.into_array();
         let array = FoR::try_new(dict, Scalar::from(5u32))?.into_array();
-        let packed_executions = |fusion: bool| -> VortexResult<usize> {
-            let mut ctx = SESSION.create_execution_ctx().with_block_fusion(fusion);
+        let packed_executions = |fused: bool| -> VortexResult<usize> {
+            let mut ctx = if fused {
+                SESSION.create_execution_ctx()
+            } else {
+                fusion::unfused_ctx(&SESSION)
+            };
             let traced = trace_op(|| array.clone().execute::<PrimitiveArray>(&mut ctx))?;
             Ok(traced
                 .trace

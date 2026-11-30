@@ -457,7 +457,7 @@ block_op 1 in_place i32->i32 leaf -> leaf"
 
     // `Pass` returns the shared leaf itself, so the leaf reaches the ops above still shared.
     let shared = leaf();
-    let mut ctx = SESSION.create_execution_ctx().with_block_fusion(true);
+    let mut ctx = SESSION.create_execution_ctx();
     let traced = trace_op(|| {
         add(add(op(TestOpKind::Pass, shared.clone()))).execute::<PrimitiveArray>(&mut ctx)
     })?;
@@ -485,7 +485,7 @@ block_op 1 copy i32->i32 scratch0 -> output"
 #[test]
 fn disabled_fusion_runs_level_wise() -> VortexResult<()> {
     let (counter, fills) = counter(0, 3000, 0);
-    let mut ctx = SESSION.create_execution_ctx().with_block_fusion(false);
+    let mut ctx = SESSION.create_execution_ctx().without_block_fusion();
     let traced = trace_op(|| add(add(counter)).execute::<PrimitiveArray>(&mut ctx))?;
     assert!(fills.lock().is_empty());
     assert!(!traced.trace.to_string().contains("fuse "));
@@ -529,7 +529,7 @@ impl crate::matcher::Matcher for NotTestOp {
 #[test]
 fn fused_arrays_never_leave_execute_until() -> VortexResult<()> {
     let (counter, _) = counter(3, 3000, 0);
-    let mut ctx = SESSION.create_execution_ctx().with_block_fusion(true);
+    let mut ctx = SESSION.create_execution_ctx();
     let output = add(add(counter)).execute_until::<NotTestOp>(&mut ctx)?;
     assert!(output.is::<Primitive>(), "{}", output.encoding_id());
     assert_arrays_eq!(output, PrimitiveArray::from_iter(5..3005i32), &mut ctx);
@@ -562,7 +562,7 @@ fn parents_with_kernels_are_not_fused() -> VortexResult<()> {
         .kernels()
         .register_execute_parent_kernel(TestOp.id(), Primitive, DeclineKernel);
     let (counter, _) = counter(0, 3000, 0);
-    let mut ctx = session.create_execution_ctx().with_block_fusion(true);
+    let mut ctx = session.create_execution_ctx();
     let traced = trace_op(|| add(add(counter)).execute::<PrimitiveArray>(&mut ctx))?;
     // Decided on the way down: neither spine request can fuse, so both run as plain slots.
     assert_eq!(

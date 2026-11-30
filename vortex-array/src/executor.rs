@@ -720,11 +720,10 @@ impl ExecutionCtx {
             .get_or_init(|| self.session.aggregate_fns().kernels_snapshot())
     }
 
-    /// Enable or disable block fusion, which is on by default, for differential tests. See
-    /// [`crate::block`].
+    /// Execute level by level, without block fusion, to check fused results against.
     #[cfg(any(test, feature = "_test-harness"))]
-    pub fn with_block_fusion(mut self, enabled: bool) -> Self {
-        self.block_fusion = enabled;
+    pub(crate) fn without_block_fusion(mut self) -> Self {
+        self.block_fusion = false;
         self
     }
 

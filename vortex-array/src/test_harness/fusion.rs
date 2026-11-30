@@ -10,6 +10,7 @@ use vortex_session::VortexSession;
 use super::trace::trace_op;
 use crate::ArrayRef;
 use crate::Canonical;
+use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::assert_arrays_eq;
@@ -21,14 +22,19 @@ use crate::assert_arrays_eq;
 pub fn fusion_trace(array: ArrayRef, session: &VortexSession) -> VortexResult<String> {
     let expected = array
         .clone()
-        .execute::<Canonical>(&mut session.create_execution_ctx().with_block_fusion(false))?
+        .execute::<Canonical>(&mut unfused_ctx(session))?
         .into_array();
-    let mut ctx = session.create_execution_ctx().with_block_fusion(true);
+    let mut ctx = session.create_execution_ctx();
     let traced = trace_op(|| array.execute::<Canonical>(&mut ctx))?;
     let output = traced.output.into_array();
     vortex_ensure_eq!(output.dtype(), expected.dtype());
     assert_arrays_eq!(output, expected, &mut ctx);
     Ok(fusion_lines(&traced.trace.to_string()))
+}
+
+/// An execution context that executes level by level, without block fusion.
+pub fn unfused_ctx(session: &VortexSession) -> ExecutionCtx {
+    session.create_execution_ctx().without_block_fusion()
 }
 
 /// The fusion steps of a rendered trace: each slot request (`ExecuteSpine` for a spine,
