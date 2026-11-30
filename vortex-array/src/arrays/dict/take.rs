@@ -248,6 +248,7 @@ mod tests {
 
     use crate::ArrayRef;
     use crate::Canonical;
+    use crate::Columnar;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
@@ -425,6 +426,25 @@ mod tests {
         let taken = empty.take(all_null_cast)?.optimize_ctx(&SESSION)?;
         assert_arrays_eq!(taken, expected, &mut ctx);
 
+        Ok(())
+    }
+
+    #[test]
+    fn take_large_constant_with_fallible_codes_stays_constant() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let target = ConstantArray::new(42i32, 1_000_000_000).into_array();
+        let valid_cast = buffer![0u32, 1]
+            .into_array()
+            .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+
+        let taken = target.take(valid_cast)?.optimize_ctx(&SESSION)?;
+        let executed = taken.execute::<Columnar>(&mut ctx)?;
+        assert!(matches!(executed, Columnar::Constant(_)));
+        assert_arrays_eq!(
+            executed.into_array(),
+            PrimitiveArray::from_iter([42i32, 42]),
+            &mut ctx
+        );
         Ok(())
     }
 

@@ -51,6 +51,7 @@ use crate::executor::ExecutionCtx;
 use crate::executor::ExecutionResult;
 use crate::match_each_integer_ptype;
 use crate::match_each_varbin_builder;
+use crate::optimizer::Optimizer;
 use crate::require_child;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
@@ -191,6 +192,15 @@ impl VTable for Dict {
         } else {
             array
         };
+
+        // Re-try the values' parent-reduce rules (e.g. `TakeReduceAdaptor` for `Constant`,
+        // `Struct`, `ListView`, `Masked`, `Union`, `Variant`, `Extension`) now that `codes` and
+        // its validity are materialized, avoiding expanding `values` to `AnyCanonical`.
+        if let Some(reduced) = Optimizer::new(ctx.reduce_parent_kernels())
+            .reduce_parent_of_slot(array.as_ref(), DictSlots::VALUES)?
+        {
+            return Ok(ExecutionResult::done(reduced));
+        }
 
         let array = require_child!(array, array.values(), DictSlots::VALUES => AnyCanonical);
 
