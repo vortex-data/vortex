@@ -502,7 +502,7 @@ mod tests {
             .slice(start..end)?;
         let trace = fusion::fusion_trace(array, &SESSION)?;
         assert_eq!(
-            trace.contains("fuse absorb parent=vortex.patched"),
+            trace.contains("fuse absorb parent=vortex.patches"),
             expect_direct,
             "{trace}"
         );
@@ -529,12 +529,12 @@ mod tests {
         let slice = array.slice(31..3079)?;
         let trace = fusion::fusion_trace(slice.clone(), &SESSION)?;
         assert_eq!(
-            trace.matches("fuse absorb parent=vortex.patched").count(),
+            trace.matches("fuse absorb parent=vortex.patches").count(),
             1,
             "{trace}"
         );
         assert_eq!(
-            trace.matches("fuse extend parent=vortex.patched").count(),
+            trace.matches("fuse extend parent=vortex.patches").count(),
             1,
             "{trace}"
         );

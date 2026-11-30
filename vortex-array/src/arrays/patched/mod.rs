@@ -12,8 +12,8 @@ use std::env;
 use std::sync::LazyLock;
 
 pub use array::*;
-pub use vtable::PatchReplace;
 use vortex_session::VortexSession;
+pub use vtable::PatchReplace;
 
 pub(crate) fn initialize(session: &VortexSession) {
     vtable::kernels::initialize(session);
