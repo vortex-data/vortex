@@ -529,13 +529,11 @@ where
             }
         }
         Mask::Values(mask_values) => {
-            let bits = mask_values.bit_buffer();
-            for (i, (val, &idx)) in values.as_mut_slice().iter_mut().zip(indices).enumerate() {
-                if bits.value(i) {
-                    let chunk = (offset + idx.as_()) / FL_CHUNK_SIZE;
-                    *val = val.wrapping_add(&references[chunk]);
-                }
-            }
+            let out = values.as_mut_slice();
+            mask_values.bit_buffer().for_each_set_index(|i| {
+                let chunk = (offset + indices[i].as_()) / FL_CHUNK_SIZE;
+                out[i] = out[i].wrapping_add(&references[chunk]);
+            });
         }
         Mask::AllFalse(_) => unreachable!(),
     }
@@ -640,7 +638,7 @@ where
     let mut scratch = [T::Physical::zero(); FL_CHUNK_SIZE];
     let mut patch_cursor = patches
         .map(|(p_idx, _, p_off)| {
-            p_idx.partition_point(|&idx| idx.as_().saturating_sub(p_off) < start_row)
+            p_idx.partition_point(|&idx| idx.as_() < p_off.saturating_add(start_row))
         })
         .unwrap_or(0);
 
@@ -663,7 +661,16 @@ where
 
         match before_unpack(ref_b, chunk_has_patches) {
             BlockedChunkAction::Unpack => {}
-            BlockedChunkAction::Skip => continue,
+            BlockedChunkAction::Skip => {
+                if let Some((p_idx, _, p_off)) = patches {
+                    while patch_cursor < p_idx.len()
+                        && p_idx[patch_cursor].as_() < p_off.saturating_add(chunk_hi)
+                    {
+                        patch_cursor += 1;
+                    }
+                }
+                continue;
+            }
             BlockedChunkAction::StopFalse => return false,
         }
 
@@ -770,19 +777,27 @@ mod tests {
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::fns::is_constant::is_constant;
+    use vortex_array::aggregate_fn::fns::is_sorted::is_sorted;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::compute::conformance::binary_numeric::test_binary_numeric_array;
     use vortex_array::compute::conformance::consistency::test_array_consistency;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
+    use super::BlockedChunkAction;
     use super::filter_blocked_primitive;
+    use super::for_each_decoded_blocked_chunk_inner;
     use crate::BitPackedData;
     use crate::FoR;
     use crate::FoRArray;
@@ -982,6 +997,89 @@ mod tests {
             )?;
             assert_arrays_eq!(actual.into_array(), sliced_raw.filter(mask)?, &mut ctx);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sliced_blocked_for_pre_slice_and_chunk0_patches() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let len = 1500usize;
+        let offset = 50usize;
+        let refs = [1_000i64, 2_000i64];
+
+        // `for_each_decoded_blocked_chunk_inner` must advance past pre-slice patches
+        // (`idx < p_off`, here `10 < 50`) before checking `chunk_has_patches` on chunk 0,
+        // even when `start_row == 0` and `before_unpack` skips chunk 0.
+        let p_idx = [10u32, 100u32];
+        let p_val = [500i64, 500i64];
+        let mut seen_patches = Vec::new();
+        for_each_decoded_blocked_chunk_inner::<i64, u32, _, _>(
+            &[],
+            0,
+            offset,
+            len,
+            0,
+            &refs,
+            Some((&p_idx, &p_val, offset)),
+            |_, chunk_has_patches| {
+                seen_patches.push(chunk_has_patches);
+                BlockedChunkAction::Skip
+            },
+            |_, _| true,
+        );
+        assert_eq!(seen_patches, vec![true, false]);
+
+        // Sliced blocked FoR with a pre-slice patch (row 10) and a chunk-0 in-slice patch
+        // (row 100 -> pos 50 in chunk 0): verify `is_constant`, `is_sorted`, and pruned `compare`
+        // against the chunk-0 patch value (`1_500`, above chunk 0's unpacked range `[1_000, 1_000]`).
+        let raw = PrimitiveArray::from_iter((0..1550usize).map(|i| {
+            let base = if i < 1024 { 1_000i64 } else { 2_000i64 };
+            if i == 10 || i == 100 {
+                base + 500
+            } else {
+                base
+            }
+        }));
+        let for_arr = FoR::encode_chunked(raw.clone(), &mut ctx)?;
+        let bp = BitPackedData::encode(for_arr.encoded(), 0, &mut ctx)?;
+        let blocked = FoR::try_new_chunked(
+            bp.into_array(),
+            for_arr.blocked_references().unwrap().clone(),
+            0,
+        )?
+        .into_array();
+        let sliced = blocked
+            .slice(offset..offset + len)?
+            .optimize_ctx(&SESSION)?;
+        let expected = raw.into_array().slice(offset..offset + len)?;
+
+        assert_eq!(
+            is_constant(&sliced, &mut ctx)?,
+            is_constant(&expected, &mut ctx)?
+        );
+        assert_eq!(
+            is_sorted(&sliced, &mut ctx)?,
+            is_sorted(&expected, &mut ctx)?
+        );
+
+        for constant in [1_000i64, 1_500, 2_000, 2_500] {
+            let rhs = ConstantArray::new(constant, len).into_array();
+            for op in [
+                CompareOperator::Eq,
+                CompareOperator::NotEq,
+                CompareOperator::Lt,
+                CompareOperator::Lte,
+                CompareOperator::Gt,
+                CompareOperator::Gte,
+            ] {
+                assert_arrays_eq!(
+                    sliced.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?,
+                    expected.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?,
+                    &mut ctx
+                );
+            }
+        }
+
         Ok(())
     }
 }

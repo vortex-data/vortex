@@ -237,48 +237,40 @@ fn runend_ends_excludes_for_v2() -> VortexResult<()> {
 }
 
 #[test]
-fn core_edition_keeps_single_reference() -> VortexResult<()> {
-    let ids = compress_roundtrip(
+fn edition_and_cuda_gating_for_v2() -> VortexResult<()> {
+    let drifting = drifting();
+
+    let core_ids = compress_roundtrip(
         BtrBlocksCompressorBuilder::from_session(&CORE_SESSION),
-        &drifting(),
+        &drifting,
     )?;
-    assert!(ids.contains(&for_v1_id()));
-    assert!(!has_blocked_for(&ids));
-    Ok(())
-}
+    assert!(core_ids.contains(&for_v1_id()));
+    assert!(!has_blocked_for(&core_ids));
 
-#[test]
-fn unstable_edition_enables_for_v2() -> VortexResult<()> {
-    let ids = compress_roundtrip(
+    let unstable_ids = compress_roundtrip(
         BtrBlocksCompressorBuilder::from_session(&UNSTABLE_SESSION),
-        &drifting(),
+        &drifting,
     )?;
-    assert!(has_blocked_for(&ids));
+    assert!(has_blocked_for(&unstable_ids));
+
+    let cuda_ids = compress_roundtrip(for_only().only_cuda_compatible(), &drifting)?;
+    assert!(cuda_ids.contains(&for_v1_id()));
+    assert!(!has_blocked_for(&cuda_ids));
+
     Ok(())
 }
 
 #[test]
-fn nullable_drifting_roundtrip() -> VortexResult<()> {
-    let array = PrimitiveArray::from_option_iter(
+fn v2_drifting_variants_roundtrip() -> VortexResult<()> {
+    // Nullable drifting values.
+    let nullable = PrimitiveArray::from_option_iter(
         (0..8192i64).map(|i| (i % 7 != 0).then_some(-5_000_000 + (i / 1024) * 1_000_000 + i % 50)),
     )
     .into_array();
-    let ids = compress_roundtrip(for_only(), &array)?;
-    assert!(has_blocked_for(&ids));
-    Ok(())
-}
+    assert!(has_blocked_for(&compress_roundtrip(for_only(), &nullable)?));
 
-#[test]
-fn cuda_preset_keeps_single_reference() -> VortexResult<()> {
-    let ids = compress_roundtrip(for_only().only_cuda_compatible(), &drifting())?;
-    assert!(ids.contains(&for_v1_id()));
-    assert!(!has_blocked_for(&ids));
-    Ok(())
-}
-
-#[test]
-fn v2_handles_wide_global_span_with_narrow_blocks() -> VortexResult<()> {
-    let array = PrimitiveArray::from_iter((0..2048i64).map(|i| {
+    // Wide global span (> i64::MAX) with narrow per-block spans.
+    let wide_global = PrimitiveArray::from_iter((0..2048i64).map(|i| {
         if i < 1024 {
             -6_000_000_000_000_000_000 + (i % 100)
         } else {
@@ -286,16 +278,31 @@ fn v2_handles_wide_global_span_with_narrow_blocks() -> VortexResult<()> {
         }
     }))
     .into_array();
-    let ids = compress_roundtrip(for_only(), &array)?;
-    assert!(has_blocked_for(&ids));
+    assert!(has_blocked_for(&compress_roundtrip(
+        for_only(),
+        &wide_global
+    )?));
+
+    // Drifting blocks whose references compress to zero-buffer Sequence.
+    let seq_refs = PrimitiveArray::from_iter((0..2049i64).map(|i| {
+        let block = i / 1024;
+        1_000_000_000 + block * 1_000_000 + (i % 16)
+    }))
+    .into_array();
+    assert!(has_blocked_for(&compress_roundtrip(
+        for_only().with_new_scheme(&SequenceScheme),
+        &seq_refs,
+    )?));
+
     Ok(())
 }
 
 #[test]
 fn test_v2_handles_wide_span_inside_block() -> VortexResult<()> {
     // 16 chunks: aligned 8-block sampling picks even chunks (0, 2, ..., 14) which all have narrow
-    // local span so the selector picks v2, while unsampled chunk 1 spans > i64::MAX so full-array
-    // signed wrapping subtraction produces negative residuals and exercises the compress fallback.
+    // local span, while unsampled chunk 1 spans > i64::MAX. `expected_compression_ratio` checks
+    // per-block spans when global `max - min > T::MAX` and skips up front so runner-up schemes
+    // win cleanly at the current cascade depth without burning a cascade level.
     let array = PrimitiveArray::from_iter((0..16_384i64).map(|i| {
         let chunk = i / 1024;
         if chunk == 1 {
@@ -313,9 +320,8 @@ fn test_v2_handles_wide_span_inside_block() -> VortexResult<()> {
     assert!(!has_blocked_for(&ids));
     assert!(!ids.contains(&for_v1_id()));
 
-    // Wrap `IntDictScheme` with a low fixed estimate (1.5x) so FoR (~10x on the narrow sampled
-    // chunks) is guaranteed to win selection first; the only way the column ends up compressed is
-    // if FoR's encode fallback delegates back to the cascade.
+    // Wrap `IntDictScheme` with a low fixed estimate (1.5x): because FoR skips up front when any
+    // block spans `> i64::MAX`, the runner-up scheme wins cleanly at the current cascade depth.
     #[derive(Debug)]
     struct LowBidDict;
 
@@ -379,24 +385,11 @@ fn test_v2_handles_wide_span_inside_block() -> VortexResult<()> {
         .compress(&array, &mut ctx)?;
     assert!(
         compressed.nbytes() < array.nbytes(),
-        "runner-up scheme should compress wide-span column after FoR fallback: {} >= {}",
+        "runner-up scheme should compress wide-span column when FoR skips: {} >= {}",
         compressed.nbytes(),
         array.nbytes()
     );
     assert_arrays_eq!(compressed, array, &mut ctx);
-    Ok(())
-}
-
-#[test]
-fn test_v2_selects_zero_buffer_sequence_references() -> VortexResult<()> {
-    let array = PrimitiveArray::from_iter((0..2049i64).map(|i| {
-        let block = i / 1024;
-        1_000_000_000 + block * 1_000_000 + (i % 16)
-    }))
-    .into_array();
-    let builder = for_only().with_new_scheme(&SequenceScheme);
-    let ids = compress_roundtrip(builder, &array)?;
-    assert!(has_blocked_for(&ids));
     Ok(())
 }
 

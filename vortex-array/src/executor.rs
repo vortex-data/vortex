@@ -37,6 +37,8 @@ use crate::IntoArray;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::aggregate_fn::session::AggregateKernels;
 use crate::array::ArrayId;
+use crate::arrays::ScalarFn;
+use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::block::BlockOp;
 use crate::block::FusedChain;
 use crate::block::MAX_UNFUSED_LEN;
@@ -578,10 +580,8 @@ fn spine_can_fuse(
         && child.len() == parent.len()
         && !has_execute_parent_kernels(kernels, parent)
         && !stack.last().is_some_and(|grand| {
-            kernels.contains_key(&execute_parent_key(
-                grand.parent_array.encoding_id(),
-                parent.encoding_id(),
-            ))
+            execute_parent_ids(&grand.parent_array)
+                .any(|id| kernels.contains_key(&execute_parent_key(id, parent.encoding_id())))
         })
 }
 
@@ -949,6 +949,11 @@ fn finalize_done(
     Ok((output, None))
 }
 
+/// Try function-specific kernels before those registered for all scalar functions.
+fn execute_parent_ids(parent: &ArrayRef) -> impl Iterator<Item = ArrayId> {
+    std::iter::once(parent.encoding_id()).chain(parent.is::<ScalarFn>().then(|| AnyScalarFn.id()))
+}
+
 fn execute_parent_for_child(
     phase: &'static str,
     parent: &ArrayRef,
@@ -957,8 +962,10 @@ fn execute_parent_for_child(
     kernels: &ParentExecutionKernels,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    let key = execute_parent_key(parent.encoding_id(), child.encoding_id());
-    if let Some(plugins) = kernels.get(&key) {
+    for parent_id in execute_parent_ids(parent) {
+        let Some(plugins) = kernels.get(&execute_parent_key(parent_id, child.encoding_id())) else {
+            continue;
+        };
         #[allow(clippy::unused_enumerate_index)]
         for (_plugin_idx, plugin) in plugins.iter().enumerate() {
             if let Some(result) = plugin.execute_parent(child, parent, slot_idx, ctx)? {
@@ -1013,10 +1020,14 @@ fn log_parent_rewrite(
     ));
 }
 
-/// Whether any execute-parent kernel is registered with `parent`'s encoding as the parent.
+/// Whether the parent has kernels of its own or a child that a generic scalar kernel handles.
 #[inline]
 fn has_execute_parent_kernels(kernels: &ParentExecutionKernels, parent: &ArrayRef) -> bool {
     kernels.contains_key(&execute_parent_marker_key(parent.encoding_id()))
+        || (parent.is::<ScalarFn>()
+            && parent.slots().iter().flatten().any(|child| {
+                kernels.contains_key(&execute_parent_key(AnyScalarFn.id(), child.encoding_id()))
+            }))
 }
 
 /// Try execute_parent on each occupied slot of the array.

@@ -3,8 +3,7 @@
 
 //! Frame of Reference integer encoding.
 
-use std::sync::OnceLock;
-
+use parking_lot::Mutex;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -39,6 +38,7 @@ use vortex_fastlanes::FoRArraySlotsExt;
 use vortex_fastlanes::FoRReferences;
 use vortex_fastlanes::for_v1_id;
 use vortex_fastlanes::for_v2_id;
+use vortex_mask::Mask;
 
 use super::BitPackingScheme;
 use super::RunEndScheme;
@@ -273,12 +273,20 @@ impl Scheme for FoRScheme {
                     return Ok(v1_est.map_or(EstimateVerdict::Skip, EstimateVerdict::Ratio));
                 }
 
+                // When the global signed span exceeds `T::MAX` (`v1_eligible == false`), verify
+                // that no 1,024-element block spans `> T::MAX` before bidding `FoR.v2`: a single
+                // wrapping block prevents bit-packing residuals and must skip up front so
+                // ZigZag/Dict/Pco win cleanly at the current cascade depth.
+                if span_exceeds_signed_max(data, exec_ctx)
+                    && any_block_span_exceeds_signed_max(data, exec_ctx)?
+                {
+                    return Ok(EstimateVerdict::Skip);
+                }
+
                 let v2_est = cached_v2_estimate(scheme, compressor, data, &compress_ctx, exec_ctx)?;
                 let use_v2 = v2_est.is_some_and(|v2| v1_est.is_none_or(|v1| v2 >= v1));
-                let _ = data
-                    .get_or_insert_with(|| FoRUseV2Cache(OnceLock::new()))
-                    .0
-                    .set((scheme, use_v2));
+                data.get_or_insert_with(FoRUseV2Cache::new)
+                    .insert(scheme, use_v2);
                 // Never underbid FoR.v1 on ties: reporting `max(v1_est, v2_est)` ensures FoR
                 // does not lose to Dict/RunEnd when v2 fails its margin and falls back to v1.
                 let verdict = match (v1_est, v2_est) {
@@ -301,16 +309,24 @@ impl Scheme for FoRScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let primitive = data.array().clone().execute::<PrimitiveArray>(exec_ctx)?;
-        let use_v2 = self.mode == FoRSchemeMode::V2
+        let v2_eligible = self.mode == FoRSchemeMode::V2
             && !compress_ctx.finished_cascading()
             && !compress_ctx.is_sample()
             && data.array_len() > FL_CHUNK_SIZE
-            && !is_binary_searched_positions(compress_ctx)
-            && data
-                .get_or_insert_with(|| FoRUseV2Cache(OnceLock::new()))
-                .0
-                .get()
-                .is_some_and(|&(cached_scheme, use_v2)| cached_scheme == *self && use_v2);
+            && !is_binary_searched_positions(compress_ctx);
+        let use_v2 = if v2_eligible {
+            let cache = data.get_or_insert_with(FoRUseV2Cache::new);
+            match cache.get(*self) {
+                Some(use_v2) => use_v2,
+                None => {
+                    let decision = should_use_v2_without_compressor(*self, data, exec_ctx)?;
+                    cache.insert(*self, decision);
+                    decision
+                }
+            }
+        } else {
+            false
+        };
 
         let for_array = if use_v2 {
             FoR::encode_chunked(primitive, exec_ctx)?
@@ -323,17 +339,16 @@ impl Scheme for FoRScheme {
             .execute::<PrimitiveArray>(exec_ctx)?;
 
         // Immediately bitpack when residuals satisfy BitPacking's non-negative precondition.
-        // Signed wrapping subtraction on a block wider than `T::MAX` can produce negative
-        // residuals; only scan when the cached global span exceeds `T::MAX`. When FoR cannot
-        // bitpack its residuals, delegate back to the cascade (excluding FoR via cascade history)
-        // so runner-up schemes such as Dict or ZigZag+BitPacking can still compress the column.
+        // `expected_compression_ratio` skips up front whenever any block spans `> T::MAX`, so
+        // this guard only triggers on direct `Scheme::encode` calls. Unpacked residuals are no
+        // smaller than the input, so hand the input back as a leaf for the size check to reject.
         if span_exceeds_signed_max(data, exec_ctx) && has_negative_residuals(&biased, exec_ctx) {
-            return Ok(delegate_to_cascade(self, data));
+            return Ok(Encoded::leaf(data.array().clone()));
         }
         let biased_data =
             ArrayAndStats::new(biased.into_array(), compress_ctx.merged_stats_options());
         let Some(packed) = BitPackingScheme.try_encode(&biased_data, exec_ctx)? else {
-            return Ok(delegate_to_cascade(self, data));
+            return Ok(Encoded::leaf(data.array().clone()));
         };
 
         let for_stats = for_array.statistics().to_owned();
@@ -387,21 +402,33 @@ fn is_binary_searched_positions(compress_ctx: &CompressorContext) -> bool {
     })
 }
 
-/// Delegates the original array back to the cascade (with `scheme` excluded via cascade history)
-/// when FoR cannot bitpack its residuals, so runner-up schemes can still compress the column.
-fn delegate_to_cascade(scheme: &dyn Scheme, data: &ArrayAndStats) -> Encoded {
-    Encoded::new(
-        vec![Child::new(scheme, 0, data.array().clone())],
-        Vec::new(),
-        |children, _| {
-            let [compressed] = children.compressed()?;
-            Ok(compressed)
-        },
-    )
-}
+/// Cached decision on whether `encode` should use blocked `FoR.v2`, keyed by [`FoRScheme`] so
+/// multiple `FoRScheme` configurations evaluated on the same `ArrayAndStats` keep independent
+/// decisions.
+struct FoRUseV2Cache(Mutex<Vec<(FoRScheme, bool)>>);
 
-/// Cached decision on whether `encode` should use blocked `FoR.v2` (set during estimation).
-struct FoRUseV2Cache(OnceLock<(FoRScheme, bool)>);
+impl FoRUseV2Cache {
+    fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn get(&self, scheme: FoRScheme) -> Option<bool> {
+        self.0
+            .lock()
+            .iter()
+            .find(|(s, _)| *s == scheme)
+            .map(|&(_, use_v2)| use_v2)
+    }
+
+    fn insert(&self, scheme: FoRScheme, use_v2: bool) {
+        let mut entries = self.0.lock();
+        if let Some(entry) = entries.iter_mut().find(|(s, _)| *s == scheme) {
+            entry.1 = use_v2;
+        } else {
+            entries.push((scheme, use_v2));
+        }
+    }
+}
 
 /// Fast-skip eligibility check for single-reference `FoR.v1` using global stats.
 fn v1_fast_eligible(data: &ArrayAndStats, exec_ctx: &mut ExecutionCtx) -> bool {
@@ -581,6 +608,197 @@ fn span_exceeds_signed_max(data: &ArrayAndStats, exec_ctx: &mut ExecutionCtx) ->
     data.integer_stats(exec_ctx).erased().max_minus_min() > signed_max
 }
 
+/// Returns true when any 1,024-element block in signed `data` spans more than `T::MAX`, meaning
+/// blocked `FoR.v2` subtraction would produce negative residuals that cannot be bit-packed.
+fn any_block_span_exceeds_signed_max(
+    data: &ArrayAndStats,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    let prim = data.array_as_primitive();
+    let ptype = prim.ptype();
+    if !ptype.is_signed_int() {
+        return Ok(false);
+    }
+    let mask = prim.validity()?.execute_mask(prim.len(), exec_ctx)?;
+    let signed_max = i128::from(u64::MAX >> (u64::BITS as usize - (ptype.bit_width() - 1)));
+    Ok(match_each_signed_integer_ptype!(ptype, |T| {
+        any_block_span_exceeds_typed::<T>(prim.as_slice::<T>(), &mask, signed_max)
+    }))
+}
+
+#[inline]
+fn slice_min_max<T: Ord + Copy>(slice: &[T]) -> (T, T) {
+    let mut min = slice[0];
+    let mut max = slice[0];
+    for &v in &slice[1..] {
+        if v < min {
+            min = v;
+        }
+        if v > max {
+            max = v;
+        }
+    }
+    (min, max)
+}
+
+fn any_block_span_exceeds_typed<T: NativePType + Ord + Into<i64>>(
+    slice: &[T],
+    mask: &Mask,
+    signed_max: i128,
+) -> bool {
+    let exceeds = |min: T, max: T| i128::from(max.into()) - i128::from(min.into()) > signed_max;
+    match mask {
+        Mask::AllFalse(_) => false,
+        Mask::AllTrue(_) => slice.chunks(FL_CHUNK_SIZE).any(|chunk| {
+            if chunk.is_empty() {
+                return false;
+            }
+            let (min, max) = slice_min_max(chunk);
+            exceeds(min, max)
+        }),
+        Mask::Values(values) => {
+            let mut cur_block: Option<(usize, T, T)> = None;
+            for (start, end) in values.bit_buffer().set_slices() {
+                let mut pos = start;
+                while pos < end {
+                    let block = pos / FL_CHUNK_SIZE;
+                    let block_end = ((block + 1) * FL_CHUNK_SIZE).min(end);
+                    let (seg_min, seg_max) = slice_min_max(&slice[pos..block_end]);
+                    match &mut cur_block {
+                        Some((b, min, max)) if *b == block => {
+                            if seg_min < *min {
+                                *min = seg_min;
+                            }
+                            if seg_max > *max {
+                                *max = seg_max;
+                            }
+                        }
+                        _ => {
+                            if let Some((_, min, max)) = cur_block
+                                && exceeds(min, max)
+                            {
+                                return true;
+                            }
+                            cur_block = Some((block, seg_min, seg_max));
+                        }
+                    }
+                    pos = block_end;
+                }
+            }
+            cur_block.is_some_and(|(_, min, max)| exceeds(min, max))
+        }
+    }
+}
+
+/// Computes the `FoR.v2` vs single-reference decision on the fly when [`FoRScheme::encode`] is
+/// called directly without a prior [`FoRScheme::expected_compression_ratio`] pass on `data`.
+fn should_use_v2_without_compressor(
+    scheme: FoRScheme,
+    data: &ArrayAndStats,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    if span_exceeds_signed_max(data, exec_ctx) && any_block_span_exceeds_signed_max(data, exec_ctx)?
+    {
+        return Ok(false);
+    }
+    let sample = sample_aligned_chunks(data.array(), FL_CHUNK_SIZE, ESTIMATE_BLOCKS)
+        .unwrap_or_else(|| data.array().clone())
+        .execute::<PrimitiveArray>(exec_ctx)?;
+    let before_nbytes = sample.nbytes();
+    let sample_len = sample.len();
+    if sample_len <= FL_CHUNK_SIZE || before_nbytes == 0 {
+        return Ok(false);
+    }
+
+    let for_v2 = FoR::encode_chunked(sample.clone(), exec_ctx)?;
+    let FoRReferences::Blocked(references) = for_v2.references() else {
+        return Ok(false);
+    };
+
+    let might_wrap = span_exceeds_signed_max(data, exec_ctx);
+    let biased_v2 = for_v2
+        .encoded()
+        .clone()
+        .execute::<PrimitiveArray>(exec_ctx)?;
+    if might_wrap && has_negative_residuals(&biased_v2, exec_ctx) {
+        return Ok(false);
+    }
+    let packed_v2 = BitPackingScheme
+        .compress_array(&biased_v2, exec_ctx)?
+        .map(IntoArray::into_array)
+        .unwrap_or_else(|| biased_v2.into_array());
+    if has_zero_width_residuals(&packed_v2) {
+        return Ok(false);
+    }
+
+    let cost_bits = scheme.patch_density_cost_bits;
+    let v2_patches = extract_patch_count(&packed_v2);
+    let v2_raw = packed_v2.nbytes().saturating_add(references.nbytes());
+    let v2_penalized =
+        v2_raw.saturating_add(patch_density_cost_bytes(sample_len, v2_patches, cost_bits));
+
+    let sample_data = ArrayAndStats::new(sample.clone().into_array(), Default::default());
+    let sample_stats = sample_data.integer_stats(exec_ctx);
+    let mut baseline_raw = before_nbytes;
+    let mut baseline_penalized = before_nbytes;
+
+    if !sample_stats.erased().min_is_negative() {
+        let bp = BitPackingScheme
+            .compress_array(&sample, exec_ctx)?
+            .map(IntoArray::into_array)
+            .unwrap_or_else(|| sample_data.array().clone());
+        let bp_raw = bp.nbytes();
+        let bp_penalized = bp_raw.saturating_add(patch_density_cost_bytes(
+            sample_len,
+            extract_patch_count(&bp),
+            cost_bits,
+        ));
+        baseline_raw = baseline_raw.min(bp_raw);
+        baseline_penalized = baseline_penalized.min(bp_penalized);
+    }
+
+    if !sample_stats.erased().min_is_zero()
+        && let Ok(for_v1) = FoR::encode(sample, exec_ctx)
+    {
+        let biased_v1 = for_v1
+            .encoded()
+            .clone()
+            .execute::<PrimitiveArray>(exec_ctx)?;
+        if !(might_wrap && has_negative_residuals(&biased_v1, exec_ctx)) {
+            let packed_v1 = BitPackingScheme
+                .compress_array(&biased_v1, exec_ctx)?
+                .map(IntoArray::into_array)
+                .unwrap_or_else(|| biased_v1.into_array());
+            let v1_patches = extract_patch_count(&packed_v1);
+            let for_v1_compressed = match for_v1.references() {
+                FoRReferences::Global(reference) => FoR::try_new(packed_v1, reference.clone())?,
+                FoRReferences::Blocked(_) => {
+                    unreachable!("FoR::encode produces a global reference")
+                }
+            };
+            let v1_raw = for_v1_compressed.nbytes();
+            let v1_penalized =
+                v1_raw.saturating_add(patch_density_cost_bytes(sample_len, v1_patches, cost_bits));
+            baseline_raw = baseline_raw.min(v1_raw);
+            baseline_penalized = baseline_penalized.min(v1_penalized);
+        }
+    }
+
+    Ok(beats_v2_margin(
+        v2_raw,
+        baseline_raw,
+        sample_len,
+        scheme.min_relative_savings,
+        scheme.min_bits_saved,
+    ) && beats_v2_margin(
+        v2_penalized,
+        baseline_penalized,
+        sample_len,
+        scheme.min_relative_savings,
+        scheme.min_bits_saved,
+    ))
+}
+
 /// Bit-packs `residuals` when they satisfy BitPacking's non-negative precondition; returns `None`
 /// when signed wrapping subtraction produced negative residuals.
 fn try_bitpack_residuals(
@@ -602,9 +820,8 @@ fn try_bitpack_residuals(
         .map(Some)
 }
 
-/// Cached result of [`evaluate_v2_on_sample`] stored in [`ArrayAndStats`] so [`FoRScheme::encode`]
-/// reuses the decision computed during [`FoRScheme::expected_compression_ratio`].
-struct FoRV2EstimateCache(OnceLock<(FoRScheme, Option<f64>)>);
+/// Cached result of [`evaluate_v2_on_sample`] stored in [`ArrayAndStats`], keyed by [`FoRScheme`].
+struct FoRV2EstimateCache(Mutex<Vec<(FoRScheme, Option<f64>)>>);
 
 fn cached_v2_estimate(
     scheme: FoRScheme,
@@ -613,14 +830,17 @@ fn cached_v2_estimate(
     compress_ctx: &CompressorContext,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<f64>> {
-    let cache = data.get_or_insert_with(|| FoRV2EstimateCache(OnceLock::new()));
-    if let Some(&(cached_scheme, cached_est)) = cache.0.get()
-        && cached_scheme == scheme
-    {
+    let cache = data.get_or_insert_with(|| FoRV2EstimateCache(Mutex::new(Vec::new())));
+    if let Some(&(_, cached_est)) = cache.0.lock().iter().find(|(s, _)| *s == scheme) {
         return Ok(cached_est);
     }
     let est = evaluate_v2_on_sample(scheme, compressor, data, compress_ctx, exec_ctx)?;
-    let _ = cache.0.set((scheme, est));
+    let mut entries = cache.0.lock();
+    if let Some(entry) = entries.iter_mut().find(|(s, _)| *s == scheme) {
+        entry.1 = est;
+    } else {
+        entries.push((scheme, est));
+    }
     Ok(est)
 }
 
@@ -643,6 +863,14 @@ fn evaluate_v2_on_sample(
         return Ok(None);
     }
 
+    // Mark child compressions as sample-mode when evaluating a strict sample so children do not
+    // collapse sampled outliers to `ConstantArray` or trigger nested sampling.
+    let sample_ctx = if data.array_len() > sample_len {
+        compress_ctx.clone().with_sampling()
+    } else {
+        compress_ctx.clone()
+    };
+
     let for_v2 = FoR::encode_chunked(sample.clone(), exec_ctx)?;
     let FoRReferences::Blocked(references) = for_v2.references() else {
         return Ok(None);
@@ -654,7 +882,7 @@ fn evaluate_v2_on_sample(
         .clone()
         .execute::<PrimitiveArray>(exec_ctx)?;
     let Some(packed_v2) =
-        try_bitpack_residuals(compressor, biased_v2, might_wrap, compress_ctx, exec_ctx)?
+        try_bitpack_residuals(compressor, biased_v2, might_wrap, &sample_ctx, exec_ctx)?
     else {
         return Ok(None);
     };
@@ -668,7 +896,7 @@ fn evaluate_v2_on_sample(
     }
     let v2_patches = extract_patch_count(&packed_v2);
     let compressed_refs =
-        compressor.compress_child(references, compress_ctx, scheme.id(), 0, exec_ctx)?;
+        compressor.compress_child(references, &sample_ctx, scheme.id(), 0, exec_ctx)?;
     let for_v2_compressed = FoR::try_new_chunked(packed_v2, compressed_refs, for_v2.offset())?;
 
     let cost_bits = scheme.patch_density_cost_bits;
@@ -679,7 +907,7 @@ fn evaluate_v2_on_sample(
     // Compute exact baseline `min(BitPacked.v1, FoR.v1, RunEnd)` on the same aligned sample.
     let sample_data = ArrayAndStats::new(
         sample.clone().into_array(),
-        compress_ctx.merged_stats_options(),
+        sample_ctx.merged_stats_options(),
     );
     let sample_stats = sample_data.integer_stats(exec_ctx);
     let mut baseline_raw = before_nbytes;
@@ -690,7 +918,7 @@ fn evaluate_v2_on_sample(
             Some(encoded) => compressor.compress_encoded(
                 BitPackingScheme.id(),
                 encoded,
-                compress_ctx,
+                &sample_ctx,
                 exec_ctx,
             )?,
             None => sample_data.array().clone(),
@@ -713,7 +941,7 @@ fn evaluate_v2_on_sample(
             .clone()
             .execute::<PrimitiveArray>(exec_ctx)?;
         if let Some(packed_v1) =
-            try_bitpack_residuals(compressor, biased_v1, might_wrap, compress_ctx, exec_ctx)?
+            try_bitpack_residuals(compressor, biased_v1, might_wrap, &sample_ctx, exec_ctx)?
         {
             let v1_patches = extract_patch_count(&packed_v1);
             let for_v1_compressed = match for_v1.references() {
@@ -733,15 +961,15 @@ fn evaluate_v2_on_sample(
     // RunEnd is estimated on a 16x64 sample where FastLanes padding and slice jumps can
     // understate its compression ratio; compare against RunEnd on the same 8x1024 aligned sample
     // whenever RunEnd is eligible so FoR.v2 does not outbid it on run-structured columns.
-    if compressor.is_scheme_allowed(RunEndScheme.id(), compress_ctx)
+    if compressor.is_scheme_allowed(RunEndScheme.id(), &sample_ctx)
         && data.integer_stats(exec_ctx).average_run_length() >= RUN_END_THRESHOLD
     {
         let (ends, values) = runend_encode(sample_data.array_as_primitive(), exec_ctx);
         let compressed_values =
-            compressor.compress_child(&values, compress_ctx, RunEndScheme.id(), 0, exec_ctx)?;
+            compressor.compress_child(&values, &sample_ctx, RunEndScheme.id(), 0, exec_ctx)?;
         let compressed_ends = compressor.compress_child(
             &ends.into_array(),
-            compress_ctx,
+            &sample_ctx,
             RunEndScheme.id(),
             1,
             exec_ctx,
@@ -1030,6 +1258,105 @@ mod tests {
         );
         assert!(v2_compressed.nbytes() < input.nbytes() / 4);
         assert_arrays_eq!(v2_compressed, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_direct_for_v2_encode_and_multi_config_cache() -> VortexResult<()> {
+        /// Calls `FOR_V2.encode` directly without a prior `FOR_V2.expected_compression_ratio`
+        /// pass on the same `ArrayAndStats`.
+        #[derive(Debug)]
+        struct DirectForV2;
+
+        impl Scheme for DirectForV2 {
+            fn scheme_name(&self) -> &'static str {
+                "vortex.test.for.direct_v2"
+            }
+
+            fn matches(&self, canonical: &Canonical) -> bool {
+                FOR_V2.matches(canonical)
+            }
+
+            fn produced_encodings(&self) -> Vec<ArrayId> {
+                FOR_V2.produced_encodings()
+            }
+
+            fn num_children(&self) -> usize {
+                FOR_V2.num_children()
+            }
+
+            fn expected_compression_ratio(
+                &self,
+                _data: &ArrayAndStats,
+                _compress_ctx: CompressorContext,
+                _exec_ctx: &mut ExecutionCtx,
+            ) -> CompressionEstimate {
+                CompressionEstimate::Verdict(EstimateVerdict::Ratio(100.0))
+            }
+
+            fn encode(
+                &self,
+                data: &ArrayAndStats,
+                compress_ctx: &CompressorContext,
+                exec_ctx: &mut ExecutionCtx,
+            ) -> VortexResult<Encoded> {
+                FOR_V2.encode(data, compress_ctx, exec_ctx)
+            }
+
+            #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
+            fn compress(
+                &self,
+                _compressor: &CascadingCompressor,
+                _data: &ArrayAndStats,
+                _compress_ctx: CompressorContext,
+                _exec_ctx: &mut ExecutionCtx,
+            ) -> VortexResult<ArrayRef> {
+                unimplemented!()
+            }
+        }
+
+        static DIRECT_FOR_V2: DirectForV2 = DirectForV2;
+        static STRICT_FOR_V2: super::FoRScheme =
+            super::FoRScheme::v2().with_min_relative_savings(0.99);
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let drifting = PrimitiveArray::from_iter(
+            (0..8_192u32).map(|i| 1_000_000_000 + (i / 1024) * 1_000_000 + i % 100),
+        )
+        .into_array();
+
+        // Direct `FOR_V2.encode(...)` without `expected_compression_ratio` still emits FoR.v2.
+        let direct = CascadingCompressor::new(vec![&DIRECT_FOR_V2, &BitPackingScheme])
+            .compress(&drifting, &mut ctx)?;
+        assert!(
+            direct.is::<FoR>() && direct.as_::<FoR>().blocked_references().is_some(),
+            "direct FOR_V2.encode must emit fastlanes.for.v2 on drifting data, got {}",
+            direct.encoding_id()
+        );
+        assert_arrays_eq!(direct, drifting, &mut ctx);
+
+        // Clustered input falls back to single-reference FoR.v1 on direct `FOR_V2.encode`.
+        let clustered =
+            PrimitiveArray::from_iter((0..8_192u32).map(|i| 1_000_000 + i % 100)).into_array();
+        let direct_clustered = CascadingCompressor::new(vec![&DIRECT_FOR_V2, &BitPackingScheme])
+            .compress(&clustered, &mut ctx)?;
+        assert!(
+            direct_clustered.is::<FoR>()
+                && direct_clustered.as_::<FoR>().blocked_references().is_none(),
+            "direct FOR_V2.encode should keep FoR.v1 on clustered data"
+        );
+        assert_arrays_eq!(direct_clustered, clustered, &mut ctx);
+
+        // Evaluating two distinct `FoRScheme` configs on the same `ArrayAndStats` keeps each
+        // config's `FoRUseV2Cache` entry independent (strict config's `false` must not clobber
+        // `FOR_V2`'s `true`).
+        let multi = CascadingCompressor::new(vec![&STRICT_FOR_V2, &FOR_V2, &BitPackingScheme])
+            .compress(&drifting, &mut ctx)?;
+        assert!(
+            multi.is::<FoR>() && multi.as_::<FoR>().blocked_references().is_some(),
+            "multi-config compressor must still emit fastlanes.for.v2 for FOR_V2"
+        );
+        assert_arrays_eq!(multi, drifting, &mut ctx);
         Ok(())
     }
 }

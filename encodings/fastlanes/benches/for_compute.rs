@@ -24,6 +24,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::KernelSession;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::session::ArraySession;
 use vortex_array::test_harness::mark_optimized;
@@ -104,7 +105,7 @@ fn compare_eq_blocked_pruned(bencher: Bencher) {
     bencher.counter(ItemsCount::new(LEN)).bench_local(|| {
         array
             .clone()
-            .compare(rhs.clone(), CompareOperator::Eq)
+            .compare(rhs.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)
             .unwrap()
             .execute::<BoolArray>(&mut ctx)
             .unwrap()
@@ -124,7 +125,7 @@ fn compare_eq_decode_fallback(bencher: Bencher) {
             .execute::<PrimitiveArray>(&mut ctx)
             .unwrap()
             .into_array();
-        prim.compare(rhs.clone(), CompareOperator::Eq)
+        prim.compare(rhs.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)
             .unwrap()
             .execute::<BoolArray>(&mut ctx)
             .unwrap()
@@ -141,7 +142,7 @@ fn compare_lt_blocked_pruned(bencher: Bencher) {
     bencher.counter(ItemsCount::new(LEN)).bench_local(|| {
         array
             .clone()
-            .compare(rhs.clone(), CompareOperator::Lt)
+            .compare(rhs.clone(), CompareOperator::Lt, CompareMode::TOTAL_ORDER)
             .unwrap()
             .execute::<BoolArray>(&mut ctx)
             .unwrap()
@@ -161,7 +162,7 @@ fn compare_lt_decode_fallback(bencher: Bencher) {
             .execute::<PrimitiveArray>(&mut ctx)
             .unwrap()
             .into_array();
-        prim.compare(rhs.clone(), CompareOperator::Lt)
+        prim.compare(rhs.clone(), CompareOperator::Lt, CompareMode::TOTAL_ORDER)
             .unwrap()
             .execute::<BoolArray>(&mut ctx)
             .unwrap()
