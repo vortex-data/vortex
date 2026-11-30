@@ -39,9 +39,10 @@ impl<'a> DecimalScalar<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the data type is not a decimal type.
+    /// Errors if the data type is not decimal or if the value is not valid for it.
     pub fn try_new(dtype: &'a DType, value: Option<&ScalarValue>) -> VortexResult<Self> {
         let decimal_type = DecimalDType::try_from(dtype)?;
+        Scalar::validate(dtype, value)?;
         let value = value.map(|v| *v.as_decimal());
 
         Ok(Self {
