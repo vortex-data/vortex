@@ -100,7 +100,7 @@
     "lane_kernels": 7
   },
   "vortex-datetime-parts": {
-    "date_time_parts_decode": 1,
+    "date_time_parts_decode": 2,
     "split_temporal": 6
   },
   "vortex-decimal-byte-parts": {
@@ -190,7 +190,7 @@
     "sequence_probe": 2
   },
   "vortex-sparse": {
-    "sparse_canonical": 6,
+    "sparse_canonical": 7,
     "sparse_dict_codes": 4,
     "sparse_pushdown": 5
   },
