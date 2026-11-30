@@ -593,6 +593,7 @@ mod tests {
         DType::Struct(
             StructFields::from_iter([
                 ("a", DType::Primitive(PType::I32, NonNullable)),
+                ("b", DType::Primitive(PType::I32, NonNullable)),
                 ("f", DType::Primitive(PType::F32, NonNullable)),
                 ("e_f", DType::Extension(f64_ext(NonNullable))),
                 ("e_nested", DType::Extension(nested_ext(NonNullable))),
@@ -786,12 +787,12 @@ mod tests {
             )))?
         );
         assert_eq!(
-            falsify(&or(gt(col("a"), lit(10)), eq(col("a"), col("a"))))?,
+            falsify(&or(gt(col("a"), lit(10)), eq(col("a"), col("b"))))?,
             bind_opt(Some(and(
                 lt_eq(stat(col("a"), Stat::Max), lit(10)),
                 or(
-                    gt(stat(col("a"), Stat::Min), stat(col("a"), Stat::Max)),
-                    gt(stat(col("a"), Stat::Min), stat(col("a"), Stat::Max)),
+                    gt(stat(col("a"), Stat::Min), stat(col("b"), Stat::Max)),
+                    gt(stat(col("b"), Stat::Min), stat(col("a"), Stat::Max)),
                 ),
             )))?
         );
