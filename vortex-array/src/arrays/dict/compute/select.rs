@@ -93,6 +93,15 @@ fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
     !is_infallible(&scalar_fn) || scalar_fn.iter_children().any(has_fallible_scalar_fn)
 }
 
+/// Returns whether `array` or any nested child (including array-backed validity) contains a
+/// fallible scalar function.
+pub(in crate::arrays::dict) fn contains_fallible_scalar_fn(array: &ArrayRef) -> bool {
+    array
+        .as_opt::<ScalarFn>()
+        .is_some_and(|scalar_fn| !is_infallible(&scalar_fn))
+        || array.children_iter().any(contains_fallible_scalar_fn)
+}
+
 /// Like the signature's `is_infallible`, but also accepts lossless casts.
 fn is_infallible(array: &ArrayView<'_, ScalarFn>) -> bool {
     let scalar_fn = array.scalar_fn();
