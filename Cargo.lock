@@ -12535,7 +12535,7 @@ dependencies = [
  "codspeed-divan-compat",
  "mimalloc",
  "num-traits",
- "rand 0.10.3",
+ "rand 0.10.4",
  "rstest",
  "vortex-array",
  "vortex-buffer",
