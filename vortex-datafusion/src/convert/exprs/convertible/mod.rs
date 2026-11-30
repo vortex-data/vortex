@@ -51,6 +51,7 @@ pub use impls::ConvertLiteral;
 pub use impls::ConvertLower;
 pub use impls::ConvertNot;
 pub use impls::ConvertOctetLength;
+pub use impls::ConvertRowIndex;
 pub use impls::ConvertStartsWith;
 pub use impls::ConvertStrpos;
 pub use impls::ConvertTryVariantGet;

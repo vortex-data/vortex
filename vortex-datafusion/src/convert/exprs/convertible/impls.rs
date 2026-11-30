@@ -186,7 +186,8 @@ pub fn default_convert_recursive<'a>(
     Ok(None)
 }
 
-struct ConvertRowIndex;
+/// Convert a DataFusion row index to the native Vortex row index expression.
+pub struct ConvertRowIndex;
 
 impl<'a> ConvertibleFixedArity<'a> for ConvertRowIndex {
     type DF = RowIndex;
