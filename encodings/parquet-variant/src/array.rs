@@ -456,12 +456,14 @@ fn parquet_shredded_field_from_logical(
             names.push(FieldName::from("typed_value"));
             fields.push(typed_value);
         }
+        // Parquet represents a missing field with null children in a non-null wrapper.
         return Ok(StructArray::try_new(
             FieldNames::from_iter(names),
             fields,
             len,
-            Validity::NonNullable,
+            storage.parquet_variant_validity(),
         )?
+        .push_validity_into_children(true)?
         .into_array());
     }
 

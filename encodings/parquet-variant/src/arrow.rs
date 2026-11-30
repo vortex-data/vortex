@@ -775,6 +775,47 @@ mod tests {
     }
 
     #[rstest]
+    fn export_nested_field_preserves_missing_and_variant_null(
+        session: VortexSession,
+    ) -> VortexResult<()> {
+        let (metadata, null) = VariantBuilder::new()
+            .with_field_names(["a"])
+            .with_value(PqVariant::Null)
+            .finish();
+        let metadata = VarBinViewArray::from_iter_bin([metadata.as_slice(); 3]).into_array();
+        let null = Some(null.as_slice());
+        let raw = VarBinViewArray::from_iter_nullable_bin([null, null, None]);
+        let nested_core = ParquetVariant::try_new(
+            Validity::from_iter([false, true, true]),
+            metadata.clone(),
+            Some(raw.into_array()),
+            None,
+        )?;
+        // Both children have physical values under the first, missing field.
+        let typed = PrimitiveArray::from_option_iter([Some(7i32), None, Some(7)]).into_array();
+        let nested = VariantArray::try_new(nested_core.into_array(), Some(typed))?;
+        let object = VortexStructArray::from_fields(&[("a", nested.into_array())])?;
+        let core = ParquetVariant::try_new(
+            Validity::NonNullable,
+            metadata,
+            Some(VarBinViewArray::from_iter_nullable_bin([None::<&[u8]>; 3]).into_array()),
+            None,
+        )?;
+        let array = VariantArray::try_new(core.into_array(), Some(object.into_array()))?;
+        let exported = export_variant(&session, array.into_array())?;
+
+        for (row, expected) in [None, Some(PqVariant::Null), Some(PqVariant::Int32(7))]
+            .into_iter()
+            .enumerate()
+        {
+            let object = exported.try_value(row)?;
+            assert!(matches!(object, PqVariant::Object(_)));
+            assert_eq!(object.get_object_field("a"), expected);
+        }
+        Ok(())
+    }
+
+    #[rstest]
     fn test_export_rejects_nested_residual_over_null_core(
         session: VortexSession,
     ) -> VortexResult<()> {
