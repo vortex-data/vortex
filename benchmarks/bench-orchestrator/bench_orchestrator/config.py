@@ -262,7 +262,7 @@ class BenchmarkTarget:
         if benchmark is not None:
             resolved = target.resolved(benchmark)
             if resolved.scan is ScanEngine.V2 and not supports_scan_v2(benchmark):
-                return [f"Benchmark {benchmark.value} cannot run the v2 scan yet (list layout): {resolved}"]
+                return [f"Benchmark {benchmark.value} does not run the v2 scan yet (not measured): {resolved}"]
             error = scan_support_error(target.engine, target.integration, resolved.scan)
             if error is not None:
                 return [error]

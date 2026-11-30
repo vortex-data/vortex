@@ -235,7 +235,7 @@ def test_nightly_runs_every_scan_except_datasource_v1() -> None:
     groups = _group_targets("nightly")
 
     assert groups["tpch-s3"] == NIGHTLY_SCANS
-    # Nested TPC-H reads list layouts, which the v2 scan cannot read yet.
+    # Nested TPC-H stays on the v1 scan until it has been measured on v2.
     assert groups["tpch-nested-s3"] == {
         ("datafusion", "parquet"),
         ("datafusion", "vortex [file, v1]"),
