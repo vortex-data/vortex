@@ -77,9 +77,10 @@ impl VortexCudaStream {
     ///
     /// Allocates device memory, enqueues the H2D copy on the stream, and
     /// returns immediately. Later work on this stream runs after the copy, and
-    /// so does work on other streams that accesses the buffer through views or
-    /// launch arguments. Raw pointers from `cuda_device_ptr` are not tracked,
-    /// so other streams must not read them without waiting.
+    /// so does work on other streams that accesses the buffer through views,
+    /// launch arguments, or [`CudaReadGuard`](crate::CudaReadGuard)s. Raw
+    /// addresses from `cuda_device_address` are not tracked, so other streams
+    /// must track reads around launch before dereferencing them.
     ///
     /// The copy no longer reads `data` once this returns: the driver stages
     /// **pageable** host memory, and copies of **pinned** host memory are

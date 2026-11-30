@@ -10,8 +10,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vortex.arrow.ArrowAllocation;
 import dev.vortex.io.NativeReadable;
+import dev.vortex.jni.NativeDataSource;
+import dev.vortex.jni.NativeExpression;
 import dev.vortex.jni.NativePartition;
 import dev.vortex.jni.NativeRuntime;
+import dev.vortex.jni.NativeScan;
 import dev.vortex.jni.NativeSession;
 import java.io.IOException;
 import java.lang.ref.Reference;
@@ -82,6 +85,33 @@ final class ReadLifecycleTest {
             root.setRowCount(3);
             writer.writeBatch(root, allocator);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, -1L})
+    void nativeEntryPointsAndConstructorsRejectInvalidPointers(long invalidPointer) {
+        NativeSession.free(invalidPointer);
+        NativeDataSource.free(invalidPointer);
+        NativeExpression.free(invalidPointer);
+        NativeScan.free(invalidPointer);
+        NativePartition.free(invalidPointer);
+
+        assertThrows(IllegalArgumentException.class, () -> Scan.fromPointer(session, invalidPointer));
+        assertThrows(IllegalArgumentException.class, () -> Partition.fromPointer(session, invalidPointer));
+
+        long[] out = new long[2];
+        assertThrows(RuntimeException.class, () -> NativeSession.enableEdition(invalidPointer, "core2025.10.0"));
+        assertThrows(RuntimeException.class, () -> NativeDataSource.rowCount(invalidPointer, out));
+        assertThrows(RuntimeException.class, () -> NativeDataSource.byteSize(invalidPointer, out));
+        assertThrows(RuntimeException.class, () -> NativeExpression.not(invalidPointer));
+        assertThrows(RuntimeException.class, () -> NativeExpression.isNull(invalidPointer));
+        assertThrows(RuntimeException.class, () -> NativeExpression.isNotNull(invalidPointer));
+        assertThrows(RuntimeException.class, () -> NativeExpression.mask(invalidPointer, invalidPointer));
+        assertThrows(RuntimeException.class, () -> NativeExpression.like(invalidPointer, invalidPointer, false, false));
+        assertThrows(RuntimeException.class, () -> NativeExpression.binary((byte) 0, invalidPointer, invalidPointer));
+        assertThrows(RuntimeException.class, () -> NativeScan.nextPartition(invalidPointer));
+        assertThrows(RuntimeException.class, () -> NativePartition.rowCount(invalidPointer, out));
+        assertThrows(RuntimeException.class, () -> NativePartition.scanArrow(invalidPointer, invalidPointer, 0L));
     }
 
     @Test

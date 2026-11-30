@@ -106,12 +106,12 @@ impl ScalarFnPlugin for LegacyBinary {
         let opts = pb::BinaryOpts::decode(metadata)?;
 
         Ok(match BinaryOp::try_from(opts.op)? {
-            BinaryOp::Eq => Compare.bind(CompareOperator::Eq),
-            BinaryOp::NotEq => Compare.bind(CompareOperator::NotEq),
-            BinaryOp::Gt => Compare.bind(CompareOperator::Gt),
-            BinaryOp::Gte => Compare.bind(CompareOperator::Gte),
-            BinaryOp::Lt => Compare.bind(CompareOperator::Lt),
-            BinaryOp::Lte => Compare.bind(CompareOperator::Lte),
+            BinaryOp::Eq => Compare.bind(CompareOperator::Eq.into()),
+            BinaryOp::NotEq => Compare.bind(CompareOperator::NotEq.into()),
+            BinaryOp::Gt => Compare.bind(CompareOperator::Gt.into()),
+            BinaryOp::Gte => Compare.bind(CompareOperator::Gte.into()),
+            BinaryOp::Lt => Compare.bind(CompareOperator::Lt.into()),
+            BinaryOp::Lte => Compare.bind(CompareOperator::Lte.into()),
             BinaryOp::And => Boolean.bind(BooleanOperator::And),
             BinaryOp::Or => Boolean.bind(BooleanOperator::Or),
             BinaryOp::Add => Numeric.bind(NumericOperator::Add),
@@ -138,6 +138,7 @@ mod tests {
     use crate::builtins::ArrayBuiltins;
     use crate::scalar::NumericOperator;
     use crate::scalar_fn::builtin::operators::BooleanOperator;
+    use crate::scalar_fn::builtin::operators::CompareMode;
     use crate::scalar_fn::builtin::operators::CompareOperator;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -152,10 +153,12 @@ mod tests {
         let sum = a.numeric(b.clone(), NumericOperator::Add)?;
         let difference = a.numeric(b, NumericOperator::Sub)?;
         let ten = ConstantArray::new(10i32, 4).into_array();
-        let result = sum.compare(ten.clone(), CompareOperator::Gt)?.boolean(
-            difference.compare(ten, CompareOperator::Lt)?,
-            BooleanOperator::And,
-        )?;
+        let result = sum
+            .compare(ten.clone(), CompareOperator::Gt, CompareMode::TOTAL_ORDER)?
+            .boolean(
+                difference.compare(ten, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?,
+                BooleanOperator::And,
+            )?;
 
         assert_arrays_eq!(
             result,

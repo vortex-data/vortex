@@ -22,6 +22,7 @@ use jni::sys::jint;
 use jni::sys::jlong;
 use url::Url;
 use vortex::error::VortexResult;
+use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::expr::stats::Precision;
 use vortex::file::multi::MultiFileDataSource;
@@ -33,6 +34,7 @@ use vortex::scan::DataSourceRef;
 use vortex_arrow::ArrowSessionExt;
 
 use crate::RUNTIME;
+use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
 use crate::file::extract_properties;
 use crate::io::JavaFileSystem;
@@ -50,10 +52,11 @@ impl NativeDataSource {
         Box::into_raw(self) as jlong
     }
 
-    /// SAFETY: pointer must have been returned from [`Self::into_raw`].
-    pub(crate) unsafe fn from_ptr<'a>(ptr: jlong) -> &'a Self {
-        debug_assert!(ptr != 0, "null data source pointer");
-        unsafe { &*(ptr as *const Self) }
+    /// SAFETY: pointer must have been returned from [`Self::into_raw`] (or `0`/`-1`, which are
+    /// rejected with an error).
+    pub(crate) unsafe fn from_ptr<'a>(ptr: jlong) -> VortexResult<&'a Self> {
+        vortex_ensure!(!is_invalid_handle(ptr), "invalid data source pointer");
+        Ok(unsafe { &*(ptr as *const Self) })
     }
 
     pub(crate) fn inner(&self) -> &DataSourceRef {
@@ -70,7 +73,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_open(
     options: JObject,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
-        let session = unsafe { session_ref(session_ptr) };
+        let session = unsafe { session_ref(session_ptr) }?;
         let properties = extract_properties(env, &options)?;
 
         let mut glob_strings = Vec::new();
@@ -126,7 +129,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_openFiles(
     read_concurrency: jint,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
-        let session = unsafe { session_ref(session_ptr) };
+        let session = unsafe { session_ref(session_ptr) }?;
 
         let count = readables.len(env)?;
         if count == 0 {
@@ -185,7 +188,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_free(
     _class: JClass,
     pointer: jlong,
 ) {
-    if pointer == 0 {
+    if is_invalid_handle(pointer) {
         return;
     }
     drop(unsafe { Box::from_raw(pointer as *mut NativeDataSource) });
@@ -204,8 +207,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_arrowSchema(
         if schema_addr == 0 {
             throw_runtime!("null arrow schema address");
         }
-        let session = unsafe { session_ref(session_ptr) };
-        let ds = unsafe { NativeDataSource::from_ptr(pointer) };
+        let session = unsafe { session_ref(session_ptr) }?;
+        let ds = unsafe { NativeDataSource::from_ptr(pointer) }?;
         let arrow_schema = session.arrow().to_arrow_schema(ds.inner.dtype())?;
         let ffi_schema = FFI_ArrowSchema::try_from(&arrow_schema)?;
         unsafe {
@@ -225,7 +228,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_rowCount(
     out: JLongArray,
 ) {
     try_or_throw(&mut env, |env| {
-        let ds = unsafe { NativeDataSource::from_ptr(pointer) };
+        let ds = unsafe { NativeDataSource::from_ptr(pointer) }?;
         let (rows, cardinality) = match ds.inner.row_count() {
             Precision::Exact(r) => (r as jlong, 2),
             Precision::Inexact(r) => (r as jlong, 1),
@@ -246,7 +249,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_byteSize(
     out: JLongArray,
 ) {
     try_or_throw(&mut env, |env| {
-        let ds = unsafe { NativeDataSource::from_ptr(pointer) };
+        let ds = unsafe { NativeDataSource::from_ptr(pointer) }?;
         let (bytes, precision) = match ds.inner.byte_size() {
             Precision::Exact(b) => (b as jlong, 2),
             Precision::Inexact(b) => (b as jlong, 1),
@@ -255,4 +258,15 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_byteSize(
         out.set_region(env, 0, &[bytes, precision])?;
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NativeDataSource;
+
+    #[test]
+    fn test_data_source_from_ptr_rejects_invalid_sentinel_pointers() {
+        assert!(unsafe { NativeDataSource::from_ptr(0) }.is_err());
+        assert!(unsafe { NativeDataSource::from_ptr(-1) }.is_err());
+    }
 }
