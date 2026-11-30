@@ -6,6 +6,8 @@
 //! Draws structured inputs and raw byte vectors from `hegel::generators`, exercising the fuzz
 //! oracles under `cargo test` without waiting for scheduled libFuzzer workflows.
 
+use std::sync::LazyLock;
+
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
 use hegel::HealthCheck;
@@ -38,6 +40,7 @@ use vortex_expr::arbitrary::projection_expr;
 use vortex_fsst::FSST;
 use vortex_fsst::fsst_compress;
 use vortex_fsst::fsst_train_compressor;
+use vortex_session::VortexSession;
 
 use crate::FuzzArrayAction;
 use crate::FuzzCompressRoundtrip;
@@ -50,7 +53,6 @@ use crate::FuzzRowEncode;
 use crate::FuzzVariantFile;
 #[cfg(feature = "native")]
 use crate::FuzzWireSafety;
-use crate::SESSION;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use crate::WriteSettings;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
@@ -133,6 +135,12 @@ fn test_wire_safety_smoke(tc: TestCase) {
     run_wire_safety(case);
 }
 
+static FSST_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    vortex_fsst::initialize(&session);
+    session
+});
+
 fn escape_like_literal(s: &str) -> String {
     let mut escaped = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -194,7 +202,7 @@ fn hegel_fsst_like(tc: TestCase) {
         VarBinArray::from_iter(strings.iter().map(|s| s.as_deref()), dtype).into_array()
     };
 
-    let mut ctx = SESSION.create_execution_ctx();
+    let mut ctx = FSST_SESSION.create_execution_ctx();
     let compressor = fsst_train_compressor(&canonical, &mut ctx)
         .vortex_expect("FSST training on valid Utf8 array must succeed");
     let compressed = fsst_compress(&canonical, &compressor, &mut ctx)
@@ -208,7 +216,7 @@ fn hegel_fsst_like(tc: TestCase) {
         .slice(start..end)
         .vortex_expect("valid FSST slice");
     let optimized_compressed = sliced_compressed
-        .optimize_ctx(&SESSION)
+        .optimize_ctx(&FSST_SESSION)
         .vortex_expect("optimizing sliced FSST array must succeed");
 
     let draw_literals = |count: usize| -> String {
