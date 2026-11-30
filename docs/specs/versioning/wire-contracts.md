@@ -13,21 +13,23 @@ is frozen, the contract can no longer change.
 
 ## Choosing a wire ID for a container
 
-Use a generic wire ID when the container has the same decoding rule across its supported data
-types. For example, `vortex.chunked` concatenates its chunks in order. Each chunk has the outer
-array's data type and its own encoding. The same rule describes both integer and string chunks.
+An edition permits a container by its wire ID. If several data types share a generic wire ID,
+permitting that ID allows a writer to emit any data type covered by its contract. Use a generic
+ID when support for those types can be a single compatibility promise. Give each family its own
+ID when readers may gain support for different families in different releases.
 
-Use separate wire IDs when data type families need to evolve independently. For example, one
-in-memory encoding, `vortex.patches`, implements patching for booleans, integers, and floats.
-Its serializer selects `vortex.bool.patches`, `vortex.integer.patches`, or `vortex.float.patches`
-from the patch strategy. The reader interprets the operation number within that wire ID and checks
-that the strategy accepts the outer data type. All three currently define operation zero as
-replacement: the patch value replaces the base value at the specified position.
+For example, boolean, integer, and float patches share the in-memory encoding `vortex.patches`.
+On disk, the patch strategy selects `vortex.bool.patches`, `vortex.integer.patches`, or
+`vortex.float.patches`. The reader interprets the operation number within that ID and checks the
+outer data type. All three currently use operation zero to replace the base value at a patch
+position.
 
-An edition can therefore permit integer patches independently of float patches. A future decimal
-replacement could reuse the same children and compute kernels under its own wire ID. The integer
-contract would stay unchanged. Likewise, adding a bitwise operation that a frozen integer format
-cannot represent would require a new integer wire ID, without versioning boolean or float patches.
+Suppose an edition permits integer patches and a later writer adds decimal patches. Giving
+decimal patches their own wire ID keeps them outside the earlier edition. A writer targeting that
+edition can still emit integer patches. A later edition can
+permit the decimal ID, and its reader can reuse the same in-memory container. Likewise, if a
+future integer strategy combines bits in a way a frozen integer reader cannot decode, only the
+integer family needs a new wire ID.
 
 ## Locating children
 
