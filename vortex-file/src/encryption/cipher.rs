@@ -96,6 +96,7 @@ impl fmt::Display for SegmentRole<'_> {
             SegmentRole::Statistics => f.write_str("Statistics"),
             SegmentRole::Footer(_) => f.write_str("Footer"),
             SegmentRole::Metadata(key) => write!(f, "Metadata({key})"),
+            SegmentRole::KeyStatistics { position, .. } => write!(f, "KeyStatistics({position})"),
         }
     }
 }
