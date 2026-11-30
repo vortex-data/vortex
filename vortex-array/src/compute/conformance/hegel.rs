@@ -181,12 +181,12 @@ fn draw_biased_len(tc: &TestCase, max_len: usize) -> usize {
         tc.draw(gs::integers::<usize>().max_value(max_len))
     } else {
         match tc.draw(gs::integers::<u8>().max_value(9)) {
-            0 => tc.draw(
+            0..=1 => tc.draw(
                 gs::integers::<usize>()
                     .min_value(max_len.saturating_sub(64))
                     .max_value(max_len),
             ),
-            1 => tc.draw(gs::integers::<usize>().min_value(65).max_value(max_len)),
+            2 => tc.draw(gs::integers::<usize>().min_value(65).max_value(max_len)),
             _ => tc.draw(gs::integers::<usize>().max_value(64)),
         }
     }
@@ -287,11 +287,15 @@ pub fn draw_primitive_array(tc: &TestCase, ptypes: &[PType], max_len: usize) -> 
                 f16::from_f32(0.0),
                 f16::from_f32(-0.0),
                 f16::from_bits(1),
+                -f16::from_bits(1),
+                f16::MIN_POSITIVE,
+                -f16::MIN_POSITIVE,
                 f16::MIN,
                 f16::MAX,
                 f16::INFINITY,
                 f16::NEG_INFINITY,
                 f16::NAN,
+                f16::from_bits(0xfe00),
             ],
             |tc| {
                 let mantissa = tc.draw(gs::integers::<i16>().min_value(-1_000).max_value(1_000));
@@ -308,11 +312,15 @@ pub fn draw_primitive_array(tc: &TestCase, ptypes: &[PType], max_len: usize) -> 
                 0.0,
                 -0.0,
                 f32::from_bits(1),
+                -f32::from_bits(1),
+                f32::MIN_POSITIVE,
+                -f32::MIN_POSITIVE,
                 f32::MIN,
                 f32::MAX,
                 f32::INFINITY,
                 f32::NEG_INFINITY,
                 f32::NAN,
+                f32::from_bits(0xffc0_0000),
             ],
             |tc| {
                 let mantissa = tc.draw(gs::integers::<i16>().min_value(-10_000).max_value(10_000));
@@ -329,11 +337,15 @@ pub fn draw_primitive_array(tc: &TestCase, ptypes: &[PType], max_len: usize) -> 
                 0.0,
                 -0.0,
                 f64::from_bits(1),
+                -f64::from_bits(1),
+                f64::MIN_POSITIVE,
+                -f64::MIN_POSITIVE,
                 f64::MIN,
                 f64::MAX,
                 f64::INFINITY,
                 f64::NEG_INFINITY,
                 f64::NAN,
+                f64::from_bits(0xfff8_0000_0000_0000),
             ],
             |tc| {
                 let mantissa = tc.draw(gs::integers::<i16>().min_value(-10_000).max_value(10_000));
