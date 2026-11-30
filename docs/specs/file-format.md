@@ -106,7 +106,7 @@ statistics, footer, and user metadata segments referenced by the postscript. The
 - Each `SegmentSpec` stores an index into the footer's `encryption_specs`. Index 0 always denotes a plaintext segment,
   so files written before encryption existed remain valid. Index 1 holds the footer key.
 - The postscript itself is not authenticated, so readers configured for decryption reject an encrypted file whose
-  `DType`, layout, statistics, or footer segment is not encrypted with the footer key's spec, and whose
+  `DType`, layout, statistics, or footer segment is not encrypted with the footer key's spec, or whose
   user metadata or encrypted statistics segment uses a spec the footer does not list. Otherwise an attacker could
   strip the protection of these segments and forge their content.
 - Keys are never stored in the file. The opaque `key_metadata` of an `EncryptionSpec` identifies the key to the
