@@ -203,18 +203,36 @@ impl CascadingCompressor {
 
     /// Returns `true` if `id` is registered on this compressor and is not excluded under `ctx`.
     pub fn is_scheme_allowed(&self, id: SchemeId, ctx: &CompressorContext) -> bool {
+        self.is_scheme_allowed_in_history(id, ctx.cascade_history())
+    }
+
+    /// Returns `true` if `id` is registered on this compressor and is not excluded under the given
+    /// cascade `history`.
+    pub fn is_scheme_allowed_in_history(
+        &self,
+        id: SchemeId,
+        history: &[(SchemeId, usize)],
+    ) -> bool {
         let Some(&scheme) = self.schemes.iter().find(|s| s.id() == id) else {
             return false;
         };
-        !self.is_excluded(scheme, ctx)
+        !self.is_excluded_in_history(scheme, history)
     }
 
     // TODO(connor): Lots of room for optimization here.
     /// Returns `true` if the candidate scheme should be excluded based on the cascade history and
     /// exclusion rules.
     pub(super) fn is_excluded(&self, candidate: &dyn Scheme, ctx: &CompressorContext) -> bool {
+        self.is_excluded_in_history(candidate, ctx.cascade_history())
+    }
+
+    /// Returns `true` if `candidate` is excluded under the given cascade `history`.
+    fn is_excluded_in_history(
+        &self,
+        candidate: &dyn Scheme,
+        history: &[(SchemeId, usize)],
+    ) -> bool {
         let id = candidate.id();
-        let history = ctx.cascade_history();
 
         // Self-exclusion: no scheme appears twice in any chain.
         if history.iter().any(|&(sid, _)| sid == id) {

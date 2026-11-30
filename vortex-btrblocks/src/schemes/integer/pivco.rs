@@ -51,6 +51,7 @@ use vortex_pivco::pow2_sym_and_ebits;
 use super::FoRScheme;
 use super::IntDictScheme;
 use super::RunEndScheme;
+use super::ZigZagScheme;
 use crate::ArrayAndStats;
 use crate::CascadingCompressor;
 use crate::CompressorContext;
@@ -289,7 +290,18 @@ fn pivco_expected_compression_ratio(
             }
 
             let primitive = data.array_as_primitive();
-            let dict_available = compressor.is_scheme_allowed(IntDictScheme.id(), &compress_ctx);
+            let history = compress_ctx.cascade_history();
+            // `ZigZagScheme` excludes `IntDictScheme` as a descendant only because `IntDictScheme`
+            // already competes at `ZigZagScheme`'s parent level; check eligibility before `ZigZag`
+            // so `ZigZag(Pivco)` still respects the dictionary baseline against `IntDict`.
+            let dict_history = match history.last() {
+                Some(&(ancestor, _)) if ancestor == ZigZagScheme.id() => {
+                    &history[..history.len() - 1]
+                }
+                _ => history,
+            };
+            let dict_available =
+                compressor.is_scheme_allowed_in_history(IntDictScheme.id(), dict_history);
 
             let Some(samples) =
                 collect_dual_sampled_histograms(primitive, !min_is_negative, bias_min, exec_ctx)?
