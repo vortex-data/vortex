@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+include ../setup.slt.no
+
+statement ok
+CREATE EXTERNAL TABLE exact_filter (
+    a INT NOT NULL,
+    b INT NOT NULL
+)
+STORED AS vortex
+LOCATION '${WORK_DIR}/exact_filter/';
+
+statement ok
+INSERT INTO exact_filter VALUES
+    (5, 30),
+    (5, 10),
+    (7, 20);
+
+# Pushed-down equality filters are reported via FileSource::exact_filter, so
+# DataFusion knows `a` is constant and drops it from SortExec.
+query TT
+EXPLAIN SELECT a, b FROM exact_filter WHERE a = 5 ORDER BY a, b;
+----
+logical_plan
+01)Sort: exact_filter.a ASC NULLS LAST, exact_filter.b ASC NULLS LAST
+02)--Filter: exact_filter.a = Int32(5)
+03)----TableScan: exact_filter projection=[a, b], partial_filters=[exact_filter.a = Int32(5)]
+physical_plan
+01)SortExec: expr=[b@1 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[${WORK_DIR}/exact_filter/<slt:ignore>_0.vortex]]}, projection=[a, b], file_type=vortex, predicate: a@0 = 5
+
+query II
+SELECT a, b FROM exact_filter WHERE a = 5 ORDER BY a, b;
+----
+5 10
+5 30
+
+# When the scan is ordered by (a ASC, b ASC), knowing `a` is constant lets
+# DataFusion satisfy `ORDER BY b` directly from the scan without a SortExec.
+statement ok
+CREATE EXTERNAL TABLE ordered_exact_filter (
+    a INT NOT NULL,
+    b INT NOT NULL
+)
+STORED AS vortex
+WITH ORDER (a ASC, b ASC)
+LOCATION '${WORK_DIR}/ordered_exact_filter/';
+
+statement ok
+INSERT INTO ordered_exact_filter VALUES
+    (5, 10),
+    (5, 30),
+    (7, 20);
+
+query TT
+EXPLAIN SELECT b FROM ordered_exact_filter WHERE a = 5 ORDER BY b;
+----
+logical_plan
+01)Sort: ordered_exact_filter.b ASC NULLS LAST
+02)--Projection: ordered_exact_filter.b
+03)----Filter: ordered_exact_filter.a = Int32(5)
+04)------TableScan: ordered_exact_filter projection=[a, b], partial_filters=[ordered_exact_filter.a = Int32(5)]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/ordered_exact_filter/<slt:ignore>_0.vortex]]}, projection=[b], file_type=vortex, predicate: a@0 = 5
+
+query I
+SELECT b FROM ordered_exact_filter WHERE a = 5 ORDER BY b;
+----
+10
+30
