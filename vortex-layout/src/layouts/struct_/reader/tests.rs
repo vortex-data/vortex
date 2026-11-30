@@ -1563,6 +1563,20 @@ fn nested_b_single_field(name: &str, field: ArrayRef) -> ArrayRef {
     .vortex_expect("valid packed struct")
     .into_array(),
 )]
+#[case::pack_renamed(
+    false,
+    pack([("p", col("x")), ("q", col("x"))], Nullability::NonNullable),
+    Mask::from_iter([true, true, false, true, false, false]),
+    StructArray::try_from_iter_with_validity(
+        [
+            ("p", buffer![0i32, 1, 3].into_array()),
+            ("q", buffer![0i32, 1, 3].into_array()),
+        ],
+        Validity::NonNullable,
+    )
+    .vortex_expect("valid packed struct")
+    .into_array(),
+)]
 #[case::is_null_nested(
     true,
     is_null(a_b()),
