@@ -58,7 +58,6 @@ use vortex::layout::LayoutReader;
 use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
-use vortex::layout::scan::v2::partition_row_range;
 use vortex::layout::segments::SegmentSource;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
@@ -557,6 +556,7 @@ impl FileOpener for VortexOpener {
                     scan_file.segments,
                 );
                 scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta.location));
+                let unfiltered = native_filter.is_none();
                 let mut builder = V2ScanBuilder::new(vxf.session().clone(), scan_file)
                     .with_projection(scan_projection)
                     .with_some_filter(native_filter)
@@ -564,27 +564,41 @@ impl FileOpener for VortexOpener {
                     // one applies it again, so the scan may stop evaluating one that rejects
                     // almost nothing.
                     .with_skip_unselective_dynamic(true);
-                if let Some(bytes) = byte_range {
-                    // Every partition maps the same byte boundary to the same row boundary.
-                    let rows = partition_row_range(bytes, file.object_meta.size, vxf.row_count());
-                    if rows.is_empty() {
-                        return Ok(stream::empty().boxed());
-                    }
-                    builder = builder.with_row_range(rows);
-                }
-                if let Some(selection) = file
+                let has_selection = if let Some(selection) = file
                     .extensions
                     .get::<VortexAccessPlan>()
                     .and_then(VortexAccessPlan::selection)
                 {
                     builder = builder.with_selection(selection.clone());
-                }
+                    true
+                } else {
+                    false
+                };
                 let handle = vxf.session().handle();
-                // Lowering and planning a wide file is real CPU: it runs where compute runs.
+                // Lowering and planning a wide file is real CPU: it runs where compute runs. Every
+                // partition of the file plans from the same cache.
                 let scan = handle
                     .spawn_cpu(move || builder.prepare())
                     .await
                     .map_err(|e| exec_datafusion_err!("Failed to plan Vortex scan: {e}"))?;
+                // Every partition maps the same byte boundary to the same row boundary, on the
+                // grid of the scan's chunks.
+                let mut rows = match byte_range {
+                    Some(bytes) => scan.partition_row_range(bytes, file.object_meta.size),
+                    None => 0..vxf.row_count(),
+                };
+                // Without a filter or a selection every row is output, so a limit is the first
+                // rows of the partition and the scan reads only those.
+                if unfiltered
+                    && !has_selection
+                    && let Some((limit, _)) = &native_limit
+                {
+                    rows.end = rows.end.min(rows.start.saturating_add(*limit));
+                }
+                if rows.is_empty() {
+                    return Ok(stream::empty().boxed());
+                }
+                let scan = scan.with_row_range(rows);
                 let driver = match scan_concurrency {
                     Some(concurrency) => ScanDriver::new(handle, concurrency, has_output_ordering),
                     None => ScanDriver::with_budget(handle, chunk_budget, has_output_ordering),
@@ -970,6 +984,7 @@ mod tests {
     use vortex::io::VortexWrite;
     use vortex::io::object_store::ObjectStoreWrite;
     use vortex::layout::scan::metrics::ScanMetrics;
+    use vortex::layout::scan::v2::partition_row_range;
     use vortex::metrics::DefaultMetricsRegistry;
     use vortex::metrics::MetricValue;
     use vortex::scan::selection::Selection;
@@ -1581,6 +1596,32 @@ mod tests {
             .collect::<Vec<i32>>();
 
         assert_eq!(values, [4, 5, 6]);
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_open_applies_limit_without_filter(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "unfiltered-limit/file.vortex";
+        let batch = record_batch!(("a", Int32, (1..=7).map(Some).collect::<Vec<_>>())).unwrap();
+        let data_size =
+            write_arrow_to_vortex(Arc::clone(&object_store), file_path, batch.clone()).await?;
+        let file = PartitionedFile::new(file_path.to_string(), data_size);
+        let table_schema = TableSchema::from(batch.schema());
+
+        let mut opener = make_opener(object_store, table_schema, None);
+        opener.limit = Some(3);
+        opener.scan_v2 = scan_v2;
+
+        let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+        assert_eq!(
+            concat_batches(&batch.schema(), &batches)?,
+            batch.slice(0, 3)
+        );
 
         Ok(())
     }
