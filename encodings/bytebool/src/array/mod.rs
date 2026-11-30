@@ -344,4 +344,26 @@ mod tests {
         )
         .vortex_expect("ByteBool harness check");
     }
+
+    #[test]
+    fn test_truthy_non_one_bytes_scalar_matches_execute() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let bytes = ByteBuffer::from(vec![0u8, 1, 2, 42, 255]);
+
+        for validity in [
+            Validity::NonNullable,
+            Validity::from_iter([true, true, false, true, true]),
+        ] {
+            let array = ByteBool::new(BufferHandle::new_host(bytes.clone()), validity).into_array();
+            let canonical = array.clone().execute::<BoolArray>(&mut ctx)?.into_array();
+
+            let mut probe = array.repeated_probe();
+            for idx in 0..array.len() {
+                let expected = canonical.execute_scalar(idx, &mut ctx)?;
+                assert_eq!(array.execute_scalar(idx, &mut ctx)?, expected);
+                assert_eq!(probe.execute_scalar(idx, &mut ctx)?, expected);
+            }
+        }
+        Ok(())
+    }
 }

@@ -99,10 +99,13 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::optimizer::ArrayOptimizer;
+    use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::builtin::compare::CompareKernel;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
@@ -117,6 +120,69 @@ mod tests {
         crate::initialize(&session);
         session
     });
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn compare_empty_string_all_operators() -> VortexResult<()> {
+        let input = VarBinArray::from_iter(
+            [Some(""), Some("a"), Some(""), Some("bbb")],
+            DType::Utf8(Nullability::NonNullable),
+        );
+        let mut ctx = SESSION.create_execution_ctx();
+        let arr = onpair_compress(input.as_array(), DEFAULT_CONFIG, &mut ctx)?.into_array();
+        let rhs = ConstantArray::new("", input.len()).into_array();
+
+        for (op, expected) in [
+            (CompareOperator::Eq, [true, false, true, false]),
+            (CompareOperator::NotEq, [false, true, false, true]),
+            (CompareOperator::Gt, [false, true, false, true]),
+            (CompareOperator::Gte, [true, true, true, true]),
+            (CompareOperator::Lt, [false, false, false, false]),
+            (CompareOperator::Lte, [true, false, true, false]),
+        ] {
+            let result = arr
+                .clone()
+                .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
+            assert_arrays_eq!(&result, &BoolArray::from_iter(expected), &mut ctx);
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn compare_empty_string_nullable() -> VortexResult<()> {
+        let input = VarBinArray::from_iter(
+            [Some(""), None, Some("x")],
+            DType::Utf8(Nullability::Nullable),
+        );
+        let mut ctx = SESSION.create_execution_ctx();
+        let arr = onpair_compress(input.as_array(), DEFAULT_CONFIG, &mut ctx)?.into_array();
+
+        let eq_empty = arr.clone().compare(
+            ConstantArray::new("", arr.len()).into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )?;
+        assert_arrays_eq!(
+            &eq_empty,
+            &BoolArray::from_iter([Some(true), None, Some(false)]),
+            &mut ctx
+        );
+
+        let null_rhs =
+            ConstantArray::new(Scalar::null(DType::Utf8(Nullability::Nullable)), arr.len());
+        let eq_null = arr.compare(
+            null_rhs.into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )?;
+        assert_arrays_eq!(
+            &eq_null,
+            &BoolArray::from_iter([None::<bool>, None, None]),
+            &mut ctx
+        );
+        Ok(())
+    }
 
     /// The equality path resolves row windows relative to `codes_offsets[0]`,
     /// which is nonzero for a sliced array. Exercise the kernel directly on a

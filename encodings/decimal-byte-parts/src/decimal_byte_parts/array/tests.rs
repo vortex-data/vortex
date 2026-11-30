@@ -15,6 +15,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
@@ -111,6 +112,50 @@ fn test_lower_part_layout_i256() -> VortexResult<()> {
         assert_eq!(part.as_slice::<u64>(), &[expected]);
     }
 
+    Ok(())
+}
+
+/// `scalar_at` assembles one row without decoding the array, so it must agree with decoding
+/// across every combination of MSP width and lower-part count.
+#[test]
+fn test_scalar_at_matches_decoded_rows() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    for msp_ptype in [PType::I8, PType::I16, PType::I32, PType::I64] {
+        for lower_part_count in 0..=3 {
+            let dtype = DecimalDType::new(if lower_part_count <= 1 { 38 } else { 76 }, 0);
+            let msp = PrimitiveArray::new(
+                buffer![0i64, 1, -1],
+                Validity::from_iter([false, true, true]),
+            )
+            .into_array()
+            .cast(DType::Primitive(msp_ptype, Nullability::Nullable))?;
+            let msp = if msp_ptype == PType::I64 {
+                msp
+            } else {
+                widen_msp(msp, dtype)?
+            };
+
+            // Set the highest bit of each word to catch accidental sign extension. The low bits
+            // differ so a swapped word shows up too.
+            let lower = [(1u64 << 63) | 1, (1 << 63) | 2, (1 << 63) | 3]
+                .into_iter()
+                .take(lower_part_count)
+                .map(|word| buffer![0u64, word, word].into_array())
+                .collect();
+            let array = DecimalByteParts::try_new_with_lower_parts(msp, lower, dtype)?;
+            let decoded = array
+                .clone()
+                .into_array()
+                .execute::<DecimalArray>(&mut ctx)?;
+
+            for row in 0..array.len() {
+                assert_eq!(
+                    array.execute_scalar(row, &mut ctx)?,
+                    decoded.execute_scalar(row, &mut ctx)?
+                );
+            }
+        }
+    }
     Ok(())
 }
 

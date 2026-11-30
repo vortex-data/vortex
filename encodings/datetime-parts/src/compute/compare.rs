@@ -455,6 +455,15 @@ mod tests {
         Ok(())
     }
 
+    const ALL_OPERATORS: [CompareOperator; 6] = [
+        CompareOperator::Eq,
+        CompareOperator::NotEq,
+        CompareOperator::Lt,
+        CompareOperator::Lte,
+        CompareOperator::Gt,
+        CompareOperator::Gte,
+    ];
+
     fn timestamp_constant(array: &DateTimePartsArray, timestamp: i64, len: usize) -> ArrayRef {
         let options = array
             .dtype()
@@ -470,6 +479,107 @@ mod tests {
             len,
         )
         .into_array()
+    }
+
+    /// Asserts the kernel engages for every operator and matches the comparison over the
+    /// timestamps it was built from.
+    fn assert_matches_temporal(
+        timestamps: PrimitiveArray,
+        unit: TimeUnit,
+        constants: impl IntoIterator<Item = i64>,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let temporal =
+            TemporalArray::new_timestamp(timestamps.into_array(), unit, Some("UTC".into()));
+        let array = DateTimeParts::try_from_temporal(temporal.clone(), &mut ctx)?;
+        for constant in constants {
+            let rhs = timestamp_constant(&array, constant, array.len());
+            for operator in ALL_OPERATORS {
+                let actual = <DateTimeParts as CompareKernel>::compare(
+                    array.as_view(),
+                    &rhs,
+                    operator,
+                    &mut ctx,
+                )?
+                .unwrap_or_else(|| panic!("datetime-parts compare must engage for {operator:?}"));
+                let expected = temporal.clone().into_array().compare(
+                    rhs.clone(),
+                    operator,
+                    CompareMode::TOTAL_ORDER,
+                )?;
+                assert_arrays_eq!(actual, expected, &mut ctx);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordering_matches_temporal() -> VortexResult<()> {
+        for (unit, divisor) in [
+            (TimeUnit::Seconds, 1i64),
+            (TimeUnit::Milliseconds, 1_000),
+            (TimeUnit::Nanoseconds, 1_000_000_000),
+        ] {
+            let day = 86_400 * divisor;
+            let values: Vec<i64> = vec![
+                -2 * day - 1,
+                -day - divisor,
+                -day,
+                -day + 1,
+                -divisor - 1,
+                -1,
+                0,
+                1,
+                divisor - 1,
+                divisor,
+                day - 1,
+                day,
+                day + divisor,
+                day + divisor + 1,
+                3 * day + 17 * divisor + 5,
+            ];
+            let mut constants = Vec::new();
+            for value in &values {
+                constants.extend([value - 1, *value, value + 1]);
+            }
+            constants.extend([-20_000 * day, 20_000 * day]);
+
+            assert_matches_temporal(
+                PrimitiveArray::from_iter(values.clone()),
+                unit,
+                constants.clone(),
+            )?;
+
+            let nullable = PrimitiveArray::from_option_iter(
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, value)| (i % 3 != 1).then_some(*value)),
+            );
+            assert_matches_temporal(nullable, unit, constants)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_storage_extremes_match_temporal() -> VortexResult<()> {
+        let values = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
+        for unit in [
+            TimeUnit::Seconds,
+            TimeUnit::Milliseconds,
+            TimeUnit::Microseconds,
+            TimeUnit::Nanoseconds,
+        ] {
+            assert_matches_temporal(PrimitiveArray::from_iter(values), unit, values)?;
+            let nullable = PrimitiveArray::from_option_iter(
+                values
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, value)| (i != 3).then_some(value)),
+            );
+            assert_matches_temporal(nullable, unit, values)?;
+        }
+        Ok(())
     }
 
     #[rstest]

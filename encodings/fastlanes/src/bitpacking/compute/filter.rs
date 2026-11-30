@@ -227,6 +227,55 @@ mod tests {
         test_filter_conformance(&bitpacked.into_array(), &mut ctx);
     }
 
+    /// Regression test for signed integers with patches.
+    ///
+    /// When filtering signed integers that have patches (exceptions), the patches
+    /// are stored with the signed type but FastLanes uses unsigned types internally.
+    #[test]
+    fn filter_bitpacked_signed_with_patches() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values: Vec<i32> = vec![0, 10, 1000, 20, 30, 2000, 40, 50, 60, 70];
+        let unpacked = PrimitiveArray::from_iter(values.clone());
+        let bitpacked = BitPackedData::encode(&unpacked.into_array(), 7, &mut ctx)?;
+        assert!(
+            bitpacked.patches().is_some(),
+            "Expected patches for values exceeding bit width"
+        );
+
+        let filtered = bitpacked.filter(Mask::from_indices(values.len(), vec![0, 2, 5, 9]))?;
+        assert_arrays_eq!(
+            filtered,
+            PrimitiveArray::from_iter([0i32, 1000, 2000, 70]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    /// Regression test for signed integers with patches using low selectivity,
+    /// which takes the path that does not fully decompress the array first.
+    #[test]
+    fn filter_bitpacked_signed_with_patches_low_selectivity() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values: Vec<i32> = (0..1000)
+            .map(|i| if i % 100 == 0 { 10000 + i } else { i % 128 })
+            .collect();
+        let unpacked = PrimitiveArray::from_iter(values.clone());
+        let bitpacked = BitPackedData::encode(&unpacked.into_array(), 7, &mut ctx)?;
+        assert!(
+            bitpacked.patches().is_some(),
+            "Expected patches for values exceeding bit width"
+        );
+
+        let indices: Vec<usize> = (0..20).collect();
+        let filtered = bitpacked.filter(Mask::from_indices(values.len(), indices))?;
+        assert_arrays_eq!(
+            filtered,
+            PrimitiveArray::from_iter(values[0..20].iter().copied()),
+            &mut ctx
+        );
+        Ok(())
+    }
+
     /// Selection patterns that exercise every chunk strategy of the kernel.
     #[derive(Clone, Copy, Debug)]
     enum Pattern {
