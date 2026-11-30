@@ -156,7 +156,15 @@ pub(crate) fn draw_scalar_dtype(
                 }
                 2 => {
                     let width = tc.draw(gs::integers::<usize>().max_value(3));
-                    DType::struct_((0..width).map(|i| (format!("f{i}"), child())), nullability)
+                    let names = ["a", "b", "c"];
+                    DType::struct_(
+                        (0..width).map(|_| {
+                            let name =
+                                names[tc.draw(gs::integers::<usize>().max_value(names.len() - 1))];
+                            (name, child())
+                        }),
+                        nullability,
+                    )
                 }
                 3 => {
                     let key_dtype = if tc.draw(gs::booleans()) {
@@ -472,15 +480,30 @@ fn draw_cast_target(tc: &TestCase, source: &DType) -> DType {
                         .zip(fields.fields())
                         .map(|(name, f)| (name.clone(), draw_cast_target(tc, &f)))
                         .collect();
-                    match tc.draw(gs::integers::<u8>().max_value(3)) {
+                    match tc.draw(gs::integers::<u8>().max_value(5)) {
                         0 => {}
                         1 => target_fields.reverse(),
                         2 => {
                             target_fields.pop();
                         }
-                        _ => {
+                        3 => {
                             let extra_dtype = draw_scalar_dtype(tc, 0, false);
                             target_fields.push(("extra".into(), extra_dtype));
+                        }
+                        4 if !target_fields.is_empty() => {
+                            // Rename a field in place (same field count, different name).
+                            let idx =
+                                tc.draw(gs::integers::<usize>().max_value(target_fields.len() - 1));
+                            target_fields[idx].0 = "renamed".into();
+                        }
+                        _ => {
+                            // Duplicate an existing field name to exercise occurrence matching.
+                            let dup_name = target_fields
+                                .first()
+                                .map(|(name, _)| name.clone())
+                                .unwrap_or_else(|| "a".into());
+                            let extra_dtype = draw_scalar_dtype(tc, 0, false);
+                            target_fields.push((dup_name, extra_dtype));
                         }
                     }
                     DType::struct_(target_fields, n)
@@ -535,7 +558,22 @@ fn hegel_proto_roundtrip(tc: TestCase) {
 #[hegel::test(test_cases = 50)]
 fn hegel_scalar_cast_matches_constant_array_cast(tc: TestCase) {
     let depth = tc.draw(gs::integers::<u8>().max_value(2));
-    let dtype = draw_scalar_dtype(&tc, depth, false);
+    // Bias roughly a third of cases toward structs so renamed, reordered, and repeated field names
+    // are reliably exercised within the 50-case budget.
+    let dtype = if tc.draw(gs::integers::<u8>().max_value(2)) == 0 {
+        let nullability = Nullability::from(tc.draw(gs::booleans()));
+        let width = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+        let names = ["a", "b", "c"];
+        DType::struct_(
+            (0..width).map(|_| {
+                let name = names[tc.draw(gs::integers::<usize>().max_value(names.len() - 1))];
+                (name, draw_scalar_dtype(&tc, depth.saturating_sub(1), false))
+            }),
+            nullability,
+        )
+    } else {
+        draw_scalar_dtype(&tc, depth, false)
+    };
     let scalar = draw_scalar(&tc, &dtype);
     let target = draw_cast_target(&tc, &dtype);
 
