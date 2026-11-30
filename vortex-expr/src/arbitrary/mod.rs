@@ -3,64 +3,123 @@
 
 //! Type-directed synthesis of arbitrary, well-typed [`Expression`] trees.
 //!
-//! Generation runs backwards from a target [`DType`]: the [`Synthesizer`] picks a [`Rule`] that
-//! can produce the target, and the rule synthesizes children of the dtypes it demands. Leaves are
-//! literals and field paths of the scope. Every synthesized expression has
-//! [`Expression::return_dtype`] equal to its target, so consumers can check the type inference,
-//! the optimizer and execution against that target.
+//! Generation runs backwards from a target [`DType`]: the [`Synthesizer`] picks a scalar function
+//! that can return the target, and that function's [`SynthesizeExpr`] hook synthesizes children
+//! of the dtypes it demands. Leaves are literals and field paths of the scope. Every synthesized
+//! expression has [`Expression::return_dtype`] equal to its target, so consumers can check type
+//! inference, the optimizer and execution against that target.
 //!
-//! The builtin rules cover the scalar functions in `vortex-array`. Crates higher in the
-//! dependency graph register theirs with [`Synthesizer::with_rule`].
+//! # Adding a scalar function
+//!
+//! Implement [`SynthesizeExpr`] on the function's vtable, then register it where the crate
+//! registers its other hooks: [`builtins`] for `vortex-array` functions, or the `arbitrary`
+//! module of the crate that defines the function. A coverage test in the fuzz crate fails for
+//! any scalar function in the default session that has no hook and no recorded reason.
+//!
+//! For example, the hook of `lower(utf8) -> utf8` in `vortex-functions`:
+//!
+//! ```text
+//! impl SynthesizeExpr for Lower {
+//!     fn applies(&self, target: &DType) -> bool {
+//!         target.is_utf8()
+//!     }
+//!
+//!     fn synthesize(&self, g: &Synthesizer, u: &mut Unstructured<'_>, target: &DType, depth: usize)
+//!         -> arbitrary::Result<Expression> {
+//!         Ok(lower(g.expr(u, target, depth)?))
+//!     }
+//! }
+//! ```
 
-use arbitrary::Arbitrary;
 use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
-use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
-use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::arbitrary::random_scalar;
-use vortex_array::scalar_fn::builtin::fill_null::FillNull;
-use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
-use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::scalar_fn::ScalarFnId;
+use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::literal::Literal;
 
 use crate::Expression;
-use crate::boolean;
-use crate::cast;
-use crate::compare;
-use crate::fill_null;
 use crate::get_item;
-use crate::is_not_null;
 use crate::lit;
-use crate::mask;
-use crate::not;
-use crate::numeric;
-use crate::pack;
 use crate::root;
 
-/// Default depth budget: the number of rule applications on any root-to-leaf path.
+pub mod builtins;
+
+/// Default depth budget: the number of functions on any root-to-leaf path.
 pub const MAX_DEPTH: usize = 4;
 
 /// Maximum number of scope field paths available as leaves.
 const MAX_PATHS: usize = 32;
 
-/// Synthesizes an expression of exactly the target dtype. `depth` is the remaining budget to
-/// pass to [`Synthesizer::expr`] for children.
-pub type RuleBuild = fn(&Synthesizer, &mut Unstructured<'_>, &DType, usize) -> AResult<Expression>;
+/// The synthesis hook of a scalar function.
+///
+/// Implemented on the function's vtable, so the hook is tied to the function's id. A hook
+/// synthesizes an expression whose return dtype is exactly the requested target, by asking the
+/// [`Synthesizer`] for children of the dtypes the function demands.
+pub trait SynthesizeExpr: ScalarFnVTable {
+    /// Whether the function may error at runtime on valid input, such as an overflowing add.
+    /// Fallible functions are only synthesized by [`Synthesizer::with_fallible`].
+    fn fallible(&self) -> bool {
+        false
+    }
 
-/// One production of the expression space, typically one scalar function.
-pub struct Rule {
-    /// Name of the production, for tests and diagnostics.
-    pub name: &'static str,
-    /// Whether the production may error at runtime on valid input, such as an overflowing add.
-    /// Fallible rules are only used by [`Synthesizer::with_fallible`].
-    pub fallible: bool,
-    /// Whether the production can produce the target dtype.
-    pub applies: fn(&DType) -> bool,
-    /// Builds an expression whose return dtype is exactly the target dtype.
-    pub build: RuleBuild,
+    /// Whether the function can return `target`.
+    fn applies(&self, target: &DType) -> bool;
+
+    /// Synthesizes an expression of this function returning exactly `target`.
+    ///
+    /// `depth` is the remaining budget to pass to [`Synthesizer::expr`] for children. Return
+    /// [`Synthesizer::checked`] when the result dtype is easier to check than to invert.
+    fn synthesize(
+        &self,
+        g: &Synthesizer,
+        u: &mut Unstructured<'_>,
+        target: &DType,
+        depth: usize,
+    ) -> AResult<Expression>;
+}
+
+/// Object-safe form of [`SynthesizeExpr`], which has the vtable's associated types.
+trait DynSynthesizeExpr: Send + Sync {
+    fn fn_id(&self) -> ScalarFnId;
+    fn fallible(&self) -> bool;
+    fn applies(&self, target: &DType) -> bool;
+    fn synthesize(
+        &self,
+        g: &Synthesizer,
+        u: &mut Unstructured<'_>,
+        target: &DType,
+        depth: usize,
+    ) -> AResult<Expression>;
+}
+
+impl<F: SynthesizeExpr> DynSynthesizeExpr for F {
+    fn fn_id(&self) -> ScalarFnId {
+        ScalarFnVTable::id(self)
+    }
+
+    fn fallible(&self) -> bool {
+        SynthesizeExpr::fallible(self)
+    }
+
+    fn applies(&self, target: &DType) -> bool {
+        SynthesizeExpr::applies(self, target)
+    }
+
+    fn synthesize(
+        &self,
+        g: &Synthesizer,
+        u: &mut Unstructured<'_>,
+        target: &DType,
+        depth: usize,
+    ) -> AResult<Expression> {
+        SynthesizeExpr::synthesize(self, g, u, target, depth)
+    }
 }
 
 /// Generates well-typed expressions over a scope dtype.
@@ -68,33 +127,40 @@ pub struct Synthesizer {
     scope: DType,
     /// Field paths of the scope with their dtypes, the root included.
     paths: Vec<(Expression, DType)>,
-    rules: Vec<Rule>,
+    hooks: Vec<Box<dyn DynSynthesizeExpr>>,
     fallible: bool,
 }
 
 impl Synthesizer {
-    /// Creates a synthesizer over `scope` with the infallible builtin rules.
+    /// Creates a synthesizer over `scope` with the hooks of the `vortex-array` functions.
     pub fn new(scope: &DType) -> Self {
         let mut paths = Vec::new();
         collect_paths(root(), scope, &mut paths);
-        Self {
+        builtins::register(Self {
             scope: scope.clone(),
             paths,
-            rules: builtin_rules(),
+            hooks: Vec::new(),
             fallible: false,
-        }
+        })
     }
 
-    /// Also uses rules that may legitimately error at runtime.
+    /// Also synthesizes functions that may legitimately error at runtime.
     pub fn with_fallible(mut self) -> Self {
         self.fallible = true;
         self
     }
 
-    /// Registers an additional rule.
-    pub fn with_rule(mut self, rule: Rule) -> Self {
-        self.rules.push(rule);
+    /// Registers the synthesis hook of a scalar function.
+    pub fn with<F: SynthesizeExpr>(mut self, function: F) -> Self {
+        self.hooks.push(Box::new(function));
         self
+    }
+
+    /// Ids of the scalar functions this synthesizer can produce, leaves included.
+    pub fn function_ids(&self) -> impl Iterator<Item = ScalarFnId> + '_ {
+        [ScalarFnVTable::id(&Literal), ScalarFnVTable::id(&GetItem)]
+            .into_iter()
+            .chain(self.hooks.iter().map(|hook| hook.fn_id()))
     }
 
     /// Field paths of the scope with their dtypes.
@@ -107,8 +173,8 @@ impl Synthesizer {
         self.expr(u, target, MAX_DEPTH)
     }
 
-    /// Synthesizes an expression returning exactly `target` using at most `depth` rules on any
-    /// path.
+    /// Synthesizes an expression returning exactly `target` using at most `depth` functions on
+    /// any path.
     pub fn expr(
         &self,
         u: &mut Unstructured<'_>,
@@ -116,14 +182,14 @@ impl Synthesizer {
         depth: usize,
     ) -> AResult<Expression> {
         if depth > 0 && !u.ratio(1, 4)? {
-            let rules: Vec<&Rule> = self
-                .rules
+            let hooks: Vec<&dyn DynSynthesizeExpr> = self
+                .hooks
                 .iter()
-                .filter(|rule| (self.fallible || !rule.fallible) && (rule.applies)(target))
+                .map(Box::as_ref)
+                .filter(|hook| (self.fallible || !hook.fallible()) && hook.applies(target))
                 .collect();
-            if !rules.is_empty() {
-                let rule = u.choose(&rules)?;
-                return (rule.build)(self, u, target, depth - 1);
+            if !hooks.is_empty() {
+                return u.choose(&hooks)?.synthesize(self, u, target, depth - 1);
             }
         }
         self.leaf(u, target)
@@ -131,7 +197,7 @@ impl Synthesizer {
 
     /// Returns `expr` if it returns exactly `target`, or else a leaf.
     ///
-    /// Lets rules propose children forwards when inverting a function's typing is awkward, such
+    /// Lets hooks propose children forwards when inverting a function's typing is awkward, such
     /// as a sum whose result type widens its input.
     pub fn checked(
         &self,
@@ -230,128 +296,7 @@ fn collect_paths(expr: Expression, dtype: &DType, paths: &mut Vec<(Expression, D
     paths.push((expr, dtype.clone()));
 }
 
-fn builtin_rules() -> Vec<Rule> {
-    vec![
-        Rule {
-            name: "not",
-            fallible: false,
-            applies: DType::is_boolean,
-            build: |g, u, target, depth| Ok(not(g.expr(u, target, depth)?)),
-        },
-        Rule {
-            name: "boolean",
-            fallible: false,
-            applies: DType::is_boolean,
-            build: |g, u, target, depth| {
-                let op = *u.choose(&[BooleanOperator::And, BooleanOperator::Or])?;
-                let [l, r] = split_nullability(u, target.nullability())?;
-                Ok(boolean(
-                    op,
-                    g.expr(u, &DType::Bool(l), depth)?,
-                    g.expr(u, &DType::Bool(r), depth)?,
-                ))
-            },
-        },
-        Rule {
-            name: "compare",
-            fallible: false,
-            applies: DType::is_boolean,
-            build: |g, u, target, depth| {
-                let operand = g.operand_dtype(u, is_comparable)?;
-                let [l, r] = split_nullability(u, target.nullability())?;
-                Ok(compare(
-                    CompareOperator::arbitrary(u)?,
-                    g.expr(u, &operand.with_nullability(l), depth)?,
-                    g.expr(u, &operand.with_nullability(r), depth)?,
-                ))
-            },
-        },
-        Rule {
-            name: "is_not_null",
-            fallible: false,
-            applies: |target| *target == DType::Bool(Nullability::NonNullable),
-            build: |g, u, _, depth| {
-                let operand = g.operand_dtype(u, |_| true)?;
-                Ok(is_not_null(g.expr(u, &operand, depth)?))
-            },
-        },
-        Rule {
-            name: "pack",
-            fallible: false,
-            applies: |target| target.as_struct_fields_opt().is_some_and(has_unique_names),
-            build: |g, u, target, depth| {
-                let Some(fields) = target.as_struct_fields_opt() else {
-                    return g.leaf(u, target);
-                };
-                let children = fields
-                    .names()
-                    .iter()
-                    .zip(fields.fields())
-                    .map(|(name, field)| Ok((name.clone(), g.expr(u, &field, depth)?)))
-                    .collect::<AResult<Vec<_>>>()?;
-                Ok(pack(children, target.nullability()))
-            },
-        },
-        Rule {
-            name: "fill_null",
-            fallible: false,
-            applies: FillNull::supports_dtype,
-            build: |g, u, target, depth| {
-                // Execution requires a constant, non-null fill value.
-                let mut fill = random_scalar(u, &target.as_nonnullable())?;
-                if target.is_nullable() {
-                    fill = fill.into_nullable();
-                }
-                Ok(fill_null(
-                    g.expr(u, &target.as_nullable(), depth)?,
-                    lit(fill),
-                ))
-            },
-        },
-        Rule {
-            name: "mask",
-            fallible: false,
-            applies: DType::is_nullable,
-            build: |g, u, target, depth| {
-                let input = target.with_nullability(u.arbitrary()?);
-                Ok(mask(
-                    g.expr(u, &input, depth)?,
-                    g.expr(u, &DType::Bool(Nullability::NonNullable), depth)?,
-                ))
-            },
-        },
-        Rule {
-            name: "numeric",
-            fallible: true,
-            applies: |target| matches!(target, DType::Primitive(..)),
-            build: |g, u, target, depth| {
-                let op = *u.choose(&[
-                    NumericOperator::Add,
-                    NumericOperator::Sub,
-                    NumericOperator::Mul,
-                    NumericOperator::Div,
-                ])?;
-                let [l, r] = split_nullability(u, target.nullability())?;
-                Ok(numeric(
-                    op,
-                    g.expr(u, &target.with_nullability(l), depth)?,
-                    g.expr(u, &target.with_nullability(r), depth)?,
-                ))
-            },
-        },
-        Rule {
-            name: "cast",
-            fallible: true,
-            applies: |target| matches!(target, DType::Primitive(..)),
-            build: |g, u, target, depth| {
-                let source = DType::Primitive(PType::arbitrary(u)?, u.arbitrary()?);
-                Ok(cast(g.expr(u, &source, depth)?, target.clone()))
-            },
-        },
-    ]
-}
-
-fn has_unique_names(fields: &StructFields) -> bool {
+pub(crate) fn has_unique_names(fields: &StructFields) -> bool {
     let names = fields.names();
     names
         .iter()
@@ -360,7 +305,7 @@ fn has_unique_names(fields: &StructFields) -> bool {
 }
 
 /// Generates a projection packing synthesized fields, or `None` to scan with the identity
-/// projection. Uses only infallible rules.
+/// projection. Uses only infallible functions.
 pub fn projection_expr(u: &mut Unstructured<'_>, scope: &DType) -> AResult<Option<Expression>> {
     if scope.as_struct_fields_opt().is_none() || u.ratio(1, 8)? {
         return Ok(None);
@@ -381,7 +326,7 @@ pub fn projection_expr(u: &mut Unstructured<'_>, scope: &DType) -> AResult<Optio
     synthesizer.synthesize(u, &target).map(Some)
 }
 
-/// Generates a boolean filter, or `None` to scan unfiltered. Uses only infallible rules.
+/// Generates a boolean filter, or `None` to scan unfiltered. Uses only infallible functions.
 pub fn filter_expr(u: &mut Unstructured<'_>, scope: &DType) -> AResult<Option<Expression>> {
     if scope.as_struct_fields_opt().is_none() || u.ratio(1, 8)? {
         return Ok(None);
@@ -476,18 +421,11 @@ mod tests {
             assert_eq!(expr.bind(&scope)?.dtype(), &target, "{expr}");
             collect_ids(&expr, &mut ids);
         }
-        for id in [
-            "vortex.not",
-            "vortex.boolean",
-            "vortex.compare",
-            "vortex.is_not_null",
-            "vortex.pack",
-            "vortex.fill_null",
-            "vortex.mask",
-            "vortex.numeric",
-            "vortex.cast",
-        ] {
-            assert!(ids.contains(id), "{id} never synthesized, got {ids:?}");
+        for id in synthesizer.function_ids() {
+            assert!(
+                ids.contains(id.as_str()),
+                "{id} never synthesized, got {ids:?}"
+            );
         }
         Ok(())
     }

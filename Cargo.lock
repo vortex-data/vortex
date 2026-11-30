@@ -11853,6 +11853,7 @@ dependencies = [
 name = "vortex-functions"
 version = "0.1.0"
 dependencies = [
+ "arbitrary",
  "arrow-buffer 60.2.0",
  "codspeed-divan-compat",
  "insta",
@@ -11907,6 +11908,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-file",
+ "vortex-functions",
  "vortex-io",
  "vortex-json",
  "vortex-mask",
