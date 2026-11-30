@@ -520,27 +520,21 @@ fn try_fuse(
     let Some(mut op) = take_op(stack, child.dtype(), ctx)? else {
         return Ok(Err(child));
     };
-    // An op that declines a program on its own still fuses under a fusing grandparent, or when
-    // it edits the output that a source decodes into directly. The grandparent's frame already
-    // says whether it has an op: it was built when this op's array reached it as a spine child.
-    // Decide what can be decided before building the source.
-    let standalone = op.fuse_standalone(child.len())
-        || stack.iter().rev().nth(1).is_some_and(|frame| frame.fuse);
-    let parent = &stack.last().vortex_expect("the op's frame").parent_array;
-    let edits_output = match (fusable_ptype(&child), fusable_ptype(parent)) {
-        (Some(from), Some(to)) => overwrites_in_place(op.as_ref(), from.into(), to.into()),
-        _ => false,
-    };
-    if !standalone && !edits_output {
-        stack.last_mut().vortex_expect("the op's frame").fuse = false;
-        return Ok(Err(child));
-    }
     let Some(mut source) = child.block_source(ctx)? else {
-        // Not a leaf yet: the child executes, and the op waits in its frame for the result.
+        // Not a leaf yet: the child executes, and the op waits in its frame for the result. A
+        // chain that starts below reaches it there, so whether it would start a program alone
+        // is decided only over a leaf.
         stack.last_mut().vortex_expect("the op's frame").op = Some(op);
         return Ok(Err(child));
     };
-    if !standalone && source.output_source().is_none() {
+    // An op that declines a program on its own still fuses under a fusing grandparent, or when
+    // it overwrites the output that the source decodes into directly. The grandparent's frame
+    // already says whether it has an op: it was built when this op's array reached it as a spine
+    // child.
+    let standalone = op.fuse_standalone(child.len())
+        || stack.iter().rev().nth(1).is_some_and(|frame| frame.fuse)
+        || (source.output_source().is_some() && overwrites_output(stack, &child, op.as_ref()));
+    if !standalone {
         stack.last_mut().vortex_expect("the op's frame").fuse = false;
         return Ok(Err(child));
     }
@@ -554,6 +548,15 @@ fn try_fuse(
             return chain.drive(ctx).map(Ok);
         };
         op = next;
+    }
+}
+
+/// Whether `op`, of the parent on the top of the stack, overwrites each value of `child` in place.
+fn overwrites_output(stack: &[StackFrame], child: &ArrayRef, op: &dyn BlockOp) -> bool {
+    let parent = &stack.last().vortex_expect("the op's frame").parent_array;
+    match (fusable_ptype(child), fusable_ptype(parent)) {
+        (Some(from), Some(to)) => overwrites_in_place(op, from.into(), to.into()),
+        _ => false,
     }
 }
 

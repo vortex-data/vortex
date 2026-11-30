@@ -1144,11 +1144,22 @@ fn fuse_standalone_declines_unless_chained_or_direct_output() -> VortexResult<()
         "{direct_trace}"
     );
 
-    // An op that copies cannot overwrite the output, so it still declines.
+    // A copying op over a chain that starts below it joins that chain.
     let copying = HookOp {
         in_place: false,
         ..declining
     };
+    let (below_leaf, _) = counter(3, 3000, 0);
+    let below_trace = fused_eq(
+        hook_op(copying, add(below_leaf)),
+        expected_counter(3, 3000, 8, None, &[]),
+    )?;
+    assert!(
+        below_trace.contains("drive ops=2 len=3000"),
+        "{below_trace}"
+    );
+
+    // An op that copies cannot overwrite the output, so it still declines.
     let copying_trace = fused_eq(
         hook_op(copying, direct),
         expected_counter(3, 3000, 7, None, &[]),
