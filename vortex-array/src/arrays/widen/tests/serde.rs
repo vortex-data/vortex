@@ -307,6 +307,7 @@ fn test_widen_wire_id_requires_permission() -> VortexResult<()> {
     "scale",
 )]
 #[case::float_parent_int_child(PType::F64.into(), &[8, 6], "does not match the parent")]
+#[case::float_same_width(PType::F64.into(), &[8, 10], "narrower")]
 #[case::float_wider_child(PType::F32.into(), &[8, 10], "narrower")]
 fn test_widen_wire_rejects_invalid_child_metadata(
     #[case] dtype: DType,

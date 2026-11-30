@@ -164,6 +164,7 @@ fn test_float_try_new_and_flatten() -> VortexResult<()> {
     );
 
     for (values_dtype, logical, requirement) in [
+        (PType::F64.into(), PType::F64.into(), "narrower"),
         (PType::F64.into(), PType::F32.into(), "narrower"),
         (
             PType::F32.into(),
@@ -494,6 +495,55 @@ fn test_float_compare_pushdown_and_decline() -> VortexResult<()> {
         assert_eq!(pushed.is_some(), pushes_down);
         for op in ALL_COMPARE_OPERATORS {
             assert_float_compare_matches_canonical(&f32_widen_arr, &rhs, op, &mut ctx)?;
+        }
+    }
+
+    // f16 -> f64 and f16 -> f32 constant pushdown vs decline (guards `(F64, F16)` and `(F32, F16)`
+    // arms of `constant_fits_values`).
+    let f16_to_f64 = widen(
+        PrimitiveArray::from_option_iter([
+            Some(f16::NEG_ZERO),
+            Some(f16::ZERO),
+            Some(f16::from_f32(0.1)),
+            None,
+            Some(f16::MAX),
+            Some(f16::NAN),
+        ]),
+        PType::F64,
+    );
+    let f16_to_f64_arr = f16_to_f64.clone().into_array();
+    for (constant, pushes_down) in [
+        (-0.0_f64, true),
+        (0.0_f64, true),
+        (0.1_f64, false),
+        (f64::from(0.1_f32), false),
+        (f16::MAX.to_f64().next_up(), false),
+        (f64::NAN, false),
+    ] {
+        let rhs = ConstantArray::new(constant, f16_to_f64.len()).into_array();
+        let pushed = Widen::compare(f16_to_f64.as_view(), &rhs, CompareOperator::Lt, &mut ctx)?;
+        assert_eq!(pushed.is_some(), pushes_down);
+        for op in ALL_COMPARE_OPERATORS {
+            assert_float_compare_matches_canonical(&f16_to_f64_arr, &rhs, op, &mut ctx)?;
+        }
+    }
+
+    let f16_to_f32 = widen(
+        buffer![f16::NEG_ZERO, f16::from_f32(0.1), f16::MAX, f16::NAN],
+        PType::F32,
+    );
+    let f16_to_f32_arr = f16_to_f32.clone().into_array();
+    for (constant, pushes_down) in [
+        (-0.0_f32, true),
+        (0.1_f32, false),
+        (f16::MAX.to_f32().next_up(), false),
+        (f32::NAN, false),
+    ] {
+        let rhs = ConstantArray::new(constant, f16_to_f32.len()).into_array();
+        let pushed = Widen::compare(f16_to_f32.as_view(), &rhs, CompareOperator::Lt, &mut ctx)?;
+        assert_eq!(pushed.is_some(), pushes_down);
+        for op in ALL_COMPARE_OPERATORS {
+            assert_float_compare_matches_canonical(&f16_to_f32_arr, &rhs, op, &mut ctx)?;
         }
     }
 
