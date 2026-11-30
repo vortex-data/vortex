@@ -308,7 +308,7 @@ jobs:
     if: github.repository == 'vortex-data/vortex'
     strategy:
       fail-fast: false
-      matrix: &cpu-feature-matrix
+      matrix:
         include:
           # avx2 and avx512 share a family so the only difference between the two series is
           # the build flags, not the silicon. c7i.metal-24xl is the smaller of the two c7i
@@ -413,18 +413,28 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Only measurements need metal. Reuse the build matrix to keep each artifact paired
-  # with the matching CPU family, image, and benchmark-name filter.
+  # Only measurements need metal. The two x86 legs share one host and run one after the
+  # other: they are built for the same silicon and differ only in build flags, so a second
+  # host buys nothing but cost. Each leg's executables stay in their own target directory.
   bench-codspeed-cpu-features:
     if: github.repository == 'vortex-data/vortex' && needs.changes.outputs.run-codspeed-walltime == 'true'
     needs: [changes, bench-codspeed-cpu-features-build]
     strategy:
       fail-fast: false
-      matrix: *cpu-feature-matrix
-    name: "Benchmark with Codspeed (${{ matrix.features }})"
-    timeout-minutes: 30
+      matrix:
+        include:
+          - arch: amd64
+            runner: amd64-codspeed-walltime
+            features: "avx2 avx512"
+            artifacts: "codspeed-cpu-benchmarks-avx*"
+          - arch: arm64
+            runner: arm64-codspeed-walltime
+            features: "neon"
+            artifacts: "codspeed-cpu-benchmarks-neon"
+    name: "Benchmark with Codspeed (${{ matrix.arch }}: ${{ matrix.features }})"
+    timeout-minutes: 50
     runs-on: >-
-      runs-on=${{ github.run_id }}/region=us-east-1/runner=${{ matrix.runner }}/tag=bench-codspeed-cpu-features-${{ matrix.features }}
+      runs-on=${{ github.run_id }}/region=us-east-1/runner=${{ matrix.runner }}/tag=bench-codspeed-cpu-features-${{ matrix.arch }}
     steps:
       - parallel:
           # Initialise the RunsOn artifact proxy used by download-artifact.
@@ -433,10 +443,12 @@ jobs:
       - parallel:
           - uses: ./.github/actions/setup-prebuild
           - uses: ./.github/actions/system-info
+          # A pattern download puts each artifact in a directory named after it.
           - name: Download benchmark executables
             uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
             with:
-              name: codspeed-cpu-benchmarks-${{ matrix.features }}
+              pattern: ${{ matrix.artifacts }}
+              path: codspeed-artifacts
       - parallel:
           - name: Install Codspeed
             uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
@@ -444,9 +456,14 @@ jobs:
               tool: cargo-codspeed
           # The tar archive preserves executable permissions lost by upload-artifact.
           - name: Unpack benchmark executables
+            env:
+              FEATURES: ${{ matrix.features }}
             run: |
-              mkdir -p target
-              tar -C target --zstd -xf codspeed-cpu-benchmarks.tar.zst
+              for features in $FEATURES; do
+                mkdir -p "target-$features"
+                tar -C "target-$features" --zstd \
+                  -xf "codspeed-artifacts/codspeed-cpu-benchmarks-$features/codspeed-cpu-benchmarks.tar.zst"
+              done
       # Pinning clocks and reserving CPUs only pays off for walltime measurements, so this
       # runs here but not in the simulation job. It must come after setup, which itself
       # spawns processes that would otherwise be pinned to the housekeeping CPUs.
@@ -460,13 +477,22 @@ jobs:
       # so this selects paths of the form `<bench target>::<features>::<name>`. That middle
       # component only exists because `#[cpu_features]` puts it there: an untagged benchmark has one
       # component fewer and cannot match, whatever it is called.
+      #
+      # The legs run in sequence inside one CodSpeed run, which uploads them together. Their
+      # benchmark names carry the feature prefix and suffix, so they do not collide.
       - name: Run benchmarks
         uses: CodSpeedHQ/action@78102a468f96d8e0ccb92d0ec49425753fc42062  # v5
         env:
           # Use more samples to reduce noise between walltime runs.
           DIVAN_SAMPLE_COUNT: "1000"
+          FEATURES: ${{ matrix.features }}
         with:
-          run: bash scripts/bench-taskset.sh cargo codspeed run -- '.*::${{ matrix.features }}::'
+          run: |
+            set -e
+            for features in $FEATURES; do
+              CARGO_TARGET_DIR="target-$features" bash scripts/bench-taskset.sh \
+                cargo codspeed run -- ".*::$features::"
+            done
           token: ${{ secrets.CODSPEED_TOKEN }}
           mode: "walltime"
 
