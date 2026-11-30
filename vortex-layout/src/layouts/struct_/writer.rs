@@ -230,6 +230,11 @@ impl LayoutStrategy for StructStrategy {
                 } else {
                     ctx.clone()
                 };
+                let ctx = if is_validity {
+                    ctx
+                } else {
+                    ctx.with_field(name.clone())
+                };
                 let segment_sink = Arc::clone(&segment_sink);
                 handle.spawn_nested(move |_| {
                     // Validity is written through the validity strategy; every other field
@@ -266,7 +271,7 @@ impl LayoutStrategy for StructStrategy {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::NonZeroU32;
 
     use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
@@ -283,6 +288,7 @@ mod tests {
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
+    use crate::layouts::zoned::writer::ZoneMapOptions;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::segments::TestSegments;
@@ -300,7 +306,9 @@ mod tests {
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
                 ZonedLayoutOptions {
-                    block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
+                    zone_maps: vec![ZoneMapOptions::new(
+                        NonZeroU32::new(3).vortex_expect("non zero"),
+                    )],
                     ..Default::default()
                 },
             )),
@@ -340,7 +348,9 @@ mod tests {
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
                 ZonedLayoutOptions {
-                    block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
+                    zone_maps: vec![ZoneMapOptions::new(
+                        NonZeroU32::new(3).vortex_expect("non zero"),
+                    )],
                     ..Default::default()
                 },
             )),

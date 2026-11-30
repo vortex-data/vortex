@@ -7,8 +7,8 @@
 //! `examples/reverse_index/`), so these exercise the machinery through a test-only
 //! [`exact_value::ExactValueIndex`] instead.
 
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
-use std::num::NonZeroUsize;
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
@@ -66,6 +66,7 @@ use crate::layouts::indexed::tests::fixed_superset::FixedSupersetIndex;
 use crate::layouts::indexed::tests::fixed_superset::INDEX_ROWS;
 use crate::layouts::repartition::RepartitionStrategy;
 use crate::layouts::repartition::RepartitionWriterOptions;
+use crate::layouts::zoned::writer::ZoneMapOptions;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
 use crate::scan::scan_builder::ScanBuilder;
@@ -928,7 +929,9 @@ async fn probing_loads_only_the_index_chunks_its_filter_cannot_prune() -> Vortex
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
             ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(2).ok_or_else(|| vortex_err!("non-zero"))?,
+                zone_maps: vec![ZoneMapOptions::new(
+                    NonZeroU32::new(2).ok_or_else(|| vortex_err!("non-zero"))?,
+                )],
                 ..Default::default()
             },
         ),

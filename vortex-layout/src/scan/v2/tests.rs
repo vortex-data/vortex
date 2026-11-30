@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::future::poll_fn;
-use std::num::NonZeroUsize;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -73,6 +73,7 @@ use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::row_idx::row_idx;
 use crate::layouts::table::TableStrategy;
+use crate::layouts::zoned::writer::ZoneMapOptions;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
 use crate::scan::arrow::to_record_batch;
@@ -173,7 +174,12 @@ fn zoned_table() -> Arc<dyn LayoutStrategy> {
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         FlatLayoutStrategy::default(),
         ZonedLayoutOptions {
-            block_size: NonZeroUsize::new(CHUNK_ROWS).unwrap_or(NonZeroUsize::MIN),
+            zone_maps: vec![ZoneMapOptions::new(
+                u32::try_from(CHUNK_ROWS)
+                    .ok()
+                    .and_then(NonZeroU32::new)
+                    .unwrap_or(NonZeroU32::MIN),
+            )],
             ..Default::default()
         },
     );
