@@ -243,7 +243,7 @@ fn wire_requires_core_slots_and_accepts_trailing_slots() -> VortexResult<()> {
     // A future integer operation may depend on that fifth child. An older reader must
     // reject its discriminator even when it recognizes the dtype and all core slots.
     let mut metadata = wire.metadata;
-    metadata.extend_from_slice(&[0x10, 0x7f]); // field 2 (integer), operation 127
+    metadata.extend_from_slice(&[0x10, 0x7f]); // field 2, operation 127
     let parts = ArrayDeserialization::new(
         wire.serialized_id,
         array.dtype(),
@@ -253,7 +253,11 @@ fn wire_requires_core_slots_and_accepts_trailing_slots() -> VortexResult<()> {
         &children,
     );
     let error = ArrayPlugin::deserialize(&Patched, parts, &session).unwrap_err();
-    assert!(error.to_string().contains("Unknown integer patch strategy"));
+    assert!(
+        error
+            .to_string()
+            .contains("Unsupported patch operation 127 for vortex.integer.patches")
+    );
     Ok(())
 }
 

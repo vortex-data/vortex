@@ -3,6 +3,7 @@
 
 use prost::Message;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
@@ -35,11 +36,20 @@ static INTEGER_PATCHES: CachedId = CachedId::new("vortex.integer.patches");
 static FLOAT_PATCHES: CachedId = CachedId::new("vortex.float.patches");
 
 impl PatchStrategy {
-    fn wire_id(self) -> ArrayId {
+    fn to_wire(self) -> (ArrayId, i32) {
         match self {
-            Self::Bool(BoolPatchStrategy::Replace) => *BOOL_PATCHES,
-            Self::Integer(IntegerPatchStrategy::Replace) => *INTEGER_PATCHES,
-            Self::Float(FloatPatchStrategy::Replace) => *FLOAT_PATCHES,
+            Self::Bool(BoolPatchStrategy::Replace) => (*BOOL_PATCHES, 0),
+            Self::Integer(IntegerPatchStrategy::Replace) => (*INTEGER_PATCHES, 0),
+            Self::Float(FloatPatchStrategy::Replace) => (*FLOAT_PATCHES, 0),
+        }
+    }
+
+    fn from_wire(id: ArrayId, operation: i32) -> VortexResult<Self> {
+        match (id, operation) {
+            (id, 0) if id == *BOOL_PATCHES => Ok(Self::Bool(BoolPatchStrategy::Replace)),
+            (id, 0) if id == *INTEGER_PATCHES => Ok(Self::Integer(IntegerPatchStrategy::Replace)),
+            (id, 0) if id == *FLOAT_PATCHES => Ok(Self::Float(FloatPatchStrategy::Replace)),
+            _ => vortex_bail!("Unsupported patch operation {operation} for {id}"),
         }
     }
 }
@@ -48,34 +58,21 @@ impl PatchStrategy {
 /// reads patch values using the full outer dtype, including any dtype parameters. A future
 /// UTF-8 or decimal replacement can therefore reuse the same slots.
 ///
-/// Append a oneof tag for each new dtype family and allocate new operation numbers within
-/// that family. Readers must reject unknown strategies: a required operand or a parameter
-/// that changes the result belongs to a new operation. Trailing children of a known
-/// strategy may be ignored, so they can carry optional indexes or statistics.
+/// The wire ID scopes operation numbers. A new index layout gets a new oneof tag.
 #[derive(Clone, prost::Message)]
 struct PatchedMetadata {
-    // Reserve field 1 for absolute indices. Only the chunk-relative layout is implemented.
-    #[prost(oneof = "IndexLayout", tags = "5")]
+    #[prost(oneof = "IndexLayout", tags = "1")]
     indices: Option<IndexLayout>,
-    #[prost(oneof = "Strategy", tags = "2, 3, 6")]
-    strategy: Option<Strategy>,
+    // Presence is required since zero is a valid operation.
+    #[prost(int32, optional, tag = "2")]
+    operation: Option<i32>,
 }
 
 #[derive(Clone, prost::Oneof)]
 enum IndexLayout {
     /// Local u16 positions and a prefix index, starting at zero, over physical chunks.
-    #[prost(message, tag = "5")]
+    #[prost(message, tag = "1")]
     ChunkRelative(PatchesMetadata),
-}
-
-#[derive(Clone, prost::Oneof)]
-enum Strategy {
-    #[prost(enumeration = "BoolPatchStrategy", tag = "6")]
-    Bool(i32),
-    #[prost(enumeration = "IntegerPatchStrategy", tag = "2")]
-    Integer(i32),
-    #[prost(enumeration = "FloatPatchStrategy", tag = "3")]
-    Float(i32),
 }
 
 impl ArrayPlugin for Patched {
@@ -99,11 +96,7 @@ impl ArrayPlugin for Patched {
         let view = array
             .as_opt::<Self>()
             .ok_or_else(|| vortex_err!("Expected Patched array"))?;
-        let strategy = match view.strategy() {
-            PatchStrategy::Bool(op) => Strategy::Bool(op as i32),
-            PatchStrategy::Integer(op) => Strategy::Integer(op as i32),
-            PatchStrategy::Float(op) => Strategy::Float(op as i32),
-        };
+        let (wire_id, operation) = view.strategy().to_wire();
         let metadata = PatchedMetadata {
             indices: Some(IndexLayout::ChunkRelative(PatchesMetadata::new(
                 view.patch_indices().len(),
@@ -113,10 +106,10 @@ impl ArrayPlugin for Patched {
                 Some(view.patch_chunk_offsets().dtype().as_ptype()),
                 None,
             ))),
-            strategy: Some(strategy),
+            operation: Some(operation),
         };
         Ok(Some(ArraySerialization::from_array(
-            view.strategy().wire_id(),
+            wire_id,
             array,
             metadata.encode_to_vec(),
         )))
@@ -130,24 +123,10 @@ impl ArrayPlugin for Patched {
         vortex_ensure!(parts.buffers.is_empty());
         vortex_ensure!(parts.children.len() >= PatchedSlots::COUNT);
         let metadata = PatchedMetadata::decode(parts.metadata)?;
-        let strategy = match metadata
-            .strategy
-            .ok_or_else(|| vortex_err!("Missing patch strategy"))?
-        {
-            Strategy::Bool(op) => PatchStrategy::Bool(
-                BoolPatchStrategy::try_from(op)
-                    .map_err(|_| vortex_err!("Unknown boolean patch strategy {op}"))?,
-            ),
-            Strategy::Integer(op) => PatchStrategy::Integer(
-                IntegerPatchStrategy::try_from(op)
-                    .map_err(|_| vortex_err!("Unknown integer patch strategy {op}"))?,
-            ),
-            Strategy::Float(op) => PatchStrategy::Float(
-                FloatPatchStrategy::try_from(op)
-                    .map_err(|_| vortex_err!("Unknown float patch strategy {op}"))?,
-            ),
-        };
-        vortex_ensure_eq!(parts.serialized_id, strategy.wire_id());
+        let operation = metadata
+            .operation
+            .ok_or_else(|| vortex_err!("Missing patch operation"))?;
+        let strategy = PatchStrategy::from_wire(parts.serialized_id, operation)?;
         strategy.validate(parts.dtype)?;
         let IndexLayout::ChunkRelative(metadata) = metadata
             .indices
@@ -188,9 +167,12 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_session::VortexSession;
 
+    use super::BoolPatchStrategy;
+    use super::FloatPatchStrategy;
     use super::IndexLayout;
+    use super::IntegerPatchStrategy;
+    use super::PatchStrategy;
     use super::PatchedMetadata;
-    use super::Strategy;
     use crate::ArrayDeserialization;
     use crate::ArrayPlugin;
     use crate::IntoArray;
@@ -202,7 +184,30 @@ mod tests {
     use crate::test_harness::check_metadata;
 
     #[test]
-    fn float_metadata_golden() {
+    fn operation_numbers_are_scoped_to_the_wire_id() {
+        for (strategy, name) in [
+            (
+                PatchStrategy::Bool(BoolPatchStrategy::Replace),
+                "vortex.bool.patches",
+            ),
+            (
+                PatchStrategy::Integer(IntegerPatchStrategy::Replace),
+                "vortex.integer.patches",
+            ),
+            (
+                PatchStrategy::Float(FloatPatchStrategy::Replace),
+                "vortex.float.patches",
+            ),
+        ] {
+            let id = name.into();
+            assert_eq!(strategy.to_wire(), (id, 0));
+            assert_eq!(PatchStrategy::from_wire(id, 0).unwrap(), strategy);
+            assert!(PatchStrategy::from_wire(id, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn chunk_relative_metadata_golden() {
         let metadata = PatchedMetadata {
             indices: Some(IndexLayout::ChunkRelative(PatchesMetadata::new(
                 3,
@@ -212,7 +217,7 @@ mod tests {
                 Some(PType::U16),
                 None,
             ))),
-            strategy: Some(Strategy::Float(0)),
+            operation: Some(0),
         };
         check_metadata("patched.metadata", &metadata.encode_to_vec());
     }
@@ -244,7 +249,7 @@ mod tests {
         let integer = |patches: Option<PatchesMetadata>| {
             PatchedMetadata {
                 indices: patches.map(IndexLayout::ChunkRelative),
-                strategy: Some(Strategy::Integer(0)),
+                operation: Some(0),
             }
             .encode_to_vec()
         };
@@ -275,20 +280,15 @@ mod tests {
         ] {
             reject(integer(metadata));
         }
-        reject(
-            PatchedMetadata {
-                indices: Some(IndexLayout::ChunkRelative(valid)),
-                strategy: Some(Strategy::Float(0)),
-            }
-            .encode_to_vec(),
-        );
-        let mut future_family = PatchedMetadata {
-            indices: Some(IndexLayout::ChunkRelative(valid)),
-            strategy: None,
+        for operation in [None, Some(1)] {
+            reject(
+                PatchedMetadata {
+                    indices: Some(IndexLayout::ChunkRelative(valid)),
+                    operation,
+                }
+                .encode_to_vec(),
+            );
         }
-        .encode_to_vec();
-        future_family.extend_from_slice(&[0x20, 0]); // field 4: a future family's Replace
-        reject(future_family);
         for indices in [[1024u16, 1], [1, 1024], [1, 2050]] {
             let mut malformed = children.clone();
             malformed[1] = buffer![indices[0], indices[1]].into_array();
@@ -299,7 +299,7 @@ mod tests {
         duplicate[3] = buffer![0u8, 2, 2].into_array();
         reject_positions(&duplicate);
         let mut absolute = Vec::new();
-        absolute.push(0x0a); // field 1, reserved for absolute indices
+        absolute.push(0x1a); // field 3: an unsupported future index layout
         let payload = valid.encode_to_vec();
         absolute.push(u8::try_from(payload.len()).unwrap());
         absolute.extend(payload);

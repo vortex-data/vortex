@@ -55,30 +55,27 @@ pub enum PatchStrategy {
 }
 
 /// Operations available for boolean patches.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, prost::Enumeration)]
-#[repr(i32)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum BoolPatchStrategy {
     /// Replace both value and validity.
-    Replace = 0,
+    Replace,
 }
 
 /// Operations available for integer patches.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, prost::Enumeration)]
-#[repr(i32)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum IntegerPatchStrategy {
     /// Replace both value and validity.
-    Replace = 0,
+    Replace,
 }
 
 /// Operations available for floating-point patches.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, prost::Enumeration)]
-#[repr(i32)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum FloatPatchStrategy {
     /// Replace both value and validity.
-    Replace = 0,
+    Replace,
 }
 
 impl fmt::Display for PatchStrategy {
