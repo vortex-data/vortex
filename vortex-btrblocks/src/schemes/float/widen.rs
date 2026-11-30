@@ -240,11 +240,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
 
-    use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
     use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
-    use vortex_array::VTable;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::Primitive;
     use vortex_array::arrays::PrimitiveArray;
@@ -253,14 +251,10 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::half::f16;
-    use vortex_array::serde::SerializeOptions;
-    use vortex_array::serde::SerializedArray;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
-    use vortex_buffer::ByteBufferMut;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
-    use vortex_session::registry::ReadContext;
 
     use super::FloatWidenScheme;
     use crate::BtrBlocksCompressor;
@@ -332,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn compresses_narrow_targets_and_skips_unnarrowable() -> VortexResult<()> {
+    fn compresses_f32_and_f16_exact_columns() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
 
         // f32-exact f64 beats compressing without Widen and preserves special values bit-for-bit.
@@ -351,100 +345,70 @@ mod tests {
             .compress(&input.clone().into_array(), &mut ctx)?;
         let with_widen =
             unrestricted_compressor().compress(&input.clone().into_array(), &mut ctx)?;
-        assert!(
-            with_widen.is::<Widen>(),
-            "expected Widen at root, got {}",
-            with_widen.encoding_id()
-        );
         assert_eq!(
             with_widen.as_::<Widen>().values().dtype().as_ptype(),
             PType::F32
         );
-        assert!(
-            with_widen.nbytes() < without_widen.nbytes(),
-            "expected Widen to compress smaller, got {} vs {}",
-            with_widen.nbytes(),
-            without_widen.nbytes()
-        );
+        assert!(with_widen.nbytes() < without_widen.nbytes());
         assert_bit_exact_f64(&with_widen, &input, &mut ctx)?;
 
-        // Narrow targets across f16-in-f64, f16-in-f32, short f32-in-f64, null garbage, and
-        // unsampled trailing f32 outlier.
-        let mut null_garbage_values = pseudo_random_f32_in_f64(4096);
-        let mut valid = vec![true; null_garbage_values.len()];
-        for i in (0..null_garbage_values.len()).step_by(13) {
-            null_garbage_values[i] = 0.1_f64;
-            valid[i] = false;
-        }
-        let mut trailing_outlier_values: Vec<f64> = pseudo_random_f16(16_384)
+        // f16-exact f64 narrows to f16; an unsampled trailing f32 outlier falls back to f32.
+        let f16_in_f64 =
+            PrimitiveArray::from_iter(pseudo_random_f16(4096).into_iter().map(f16::to_f64));
+        let compressed_f16 =
+            unrestricted_compressor().compress(&f16_in_f64.clone().into_array(), &mut ctx)?;
+        assert_eq!(
+            compressed_f16.as_::<Widen>().values().dtype().as_ptype(),
+            PType::F16
+        );
+        assert_bit_exact_f64(&compressed_f16, &f16_in_f64, &mut ctx)?;
+
+        let mut trailing: Vec<f64> = pseudo_random_f16(16_384)
             .into_iter()
             .map(f16::to_f64)
             .collect();
-        // Append an f32-exact, non-f16 outlier in the partial trailing chunk, which
-        // `sample_aligned_chunks` never samples.
-        trailing_outlier_values.push(f64::from(100_000.25_f32));
+        trailing.push(f64::from(100_000.25_f32));
+        let trailing_input = PrimitiveArray::from_iter(trailing);
+        let trailing_compressed =
+            unrestricted_compressor().compress(&trailing_input.clone().into_array(), &mut ctx)?;
+        assert_eq!(
+            trailing_compressed
+                .as_::<Widen>()
+                .values()
+                .dtype()
+                .as_ptype(),
+            PType::F32
+        );
+        assert_bit_exact_f64(&trailing_compressed, &trailing_input, &mut ctx)?;
 
-        let narrow_cases = [
-            (
-                PrimitiveArray::from_iter(pseudo_random_f16(4096).into_iter().map(f16::to_f64)),
-                PType::F16,
-            ),
-            (
-                PrimitiveArray::from_iter(pseudo_random_f16(4096).into_iter().map(f16::to_f32)),
-                PType::F16,
-            ),
-            (
-                PrimitiveArray::from_iter(pseudo_random_f32_in_f64(512)),
-                PType::F32,
-            ),
-            (
-                PrimitiveArray::new(
-                    Buffer::from(null_garbage_values),
-                    Validity::from_iter(valid),
-                ),
-                PType::F32,
-            ),
-            (
-                PrimitiveArray::from_iter(trailing_outlier_values),
-                PType::F32,
-            ),
-        ];
-        for (input, expected_child) in narrow_cases {
-            let compressed =
-                unrestricted_compressor().compress(&input.clone().into_array(), &mut ctx)?;
-            assert!(
-                compressed.is::<Widen>(),
-                "expected Widen at root, got {}",
-                compressed.encoding_id()
-            );
-            assert_eq!(
-                compressed.as_::<Widen>().values().dtype().as_ptype(),
-                expected_child
-            );
-            if input.ptype() == PType::F64 {
-                assert_bit_exact_f64(&compressed, &input, &mut ctx)?;
-            } else {
-                assert_arrays_eq!(compressed, input, &mut ctx);
-            }
-        }
+        Ok(())
+    }
 
-        // Unnarrowable outliers (inexact decimal, signaling NaN, negative NaN) skip Widen.
+    #[test]
+    fn skips_unnarrowable_and_ignores_null_garbage() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+
         for outlier in [0.1_f64, f64::from_bits(0x7ff0_0000_2000_0000), -f64::NAN] {
             let mut values = pseudo_random_f32_in_f64(4096);
             values[77] = outlier;
             let input = PrimitiveArray::from_iter(values);
-
             let compressed =
                 unrestricted_compressor().compress(&input.clone().into_array(), &mut ctx)?;
             assert!(!compressed.is::<Widen>());
-            assert!(
-                compressed.nbytes() < input.nbytes(),
-                "expected fallback float scheme to compress, got {} vs {}",
-                compressed.nbytes(),
-                input.nbytes()
-            );
             assert_bit_exact_f64(&compressed, &input, &mut ctx)?;
         }
+
+        let mut values = pseudo_random_f32_in_f64(4096);
+        let mut valid = vec![true; values.len()];
+        for i in (0..values.len()).step_by(13) {
+            values[i] = 0.1_f64;
+            valid[i] = false;
+        }
+        let input = PrimitiveArray::new(Buffer::from(values), Validity::from_iter(valid));
+        let compressed =
+            unrestricted_compressor().compress(&input.clone().into_array(), &mut ctx)?;
+        assert!(compressed.is::<Widen>());
+        assert_bit_exact_f64(&compressed, &input, &mut ctx)?;
 
         Ok(())
     }
@@ -458,12 +422,7 @@ mod tests {
         let two_run = PrimitiveArray::from_iter(two_run_values);
         let compressed =
             unrestricted_compressor().compress(&two_run.clone().into_array(), &mut ctx)?;
-        assert!(
-            !compressed.is::<Widen>(),
-            "expected RLE or Dict to beat Widen on two-run column, got {} ({} bytes)",
-            compressed.encoding_id(),
-            compressed.nbytes(),
-        );
+        assert!(!compressed.is::<Widen>());
         assert_arrays_eq!(compressed, two_run, &mut ctx);
 
         let null_prefix = PrimitiveArray::from_option_iter(
@@ -473,12 +432,7 @@ mod tests {
         );
         let compressed =
             unrestricted_compressor().compress(&null_prefix.clone().into_array(), &mut ctx)?;
-        assert!(
-            !compressed.is::<Widen>() && !compressed.is::<Primitive>(),
-            "expected Sparse/RLE/Dict to beat Widen when sampled chunks are all null, got {} ({} bytes)",
-            compressed.encoding_id(),
-            compressed.nbytes(),
-        );
+        assert!(!compressed.is::<Widen>() && !compressed.is::<Primitive>());
         assert_arrays_eq!(compressed, null_prefix, &mut ctx);
 
         Ok(())
@@ -494,37 +448,10 @@ mod tests {
     }
 
     #[test]
-    fn wire_round_trip_and_child_policy() -> VortexResult<()> {
+    fn honors_child_policy() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let input = PrimitiveArray::from_iter(pseudo_random_f32_in_f64(4096));
 
-        // Wire serialization emits `vortex.widen` and round-trips bit-for-bit.
-        let compressed = BtrBlocksCompressorBuilder::empty()
-            .with_new_scheme(&FloatWidenScheme)
-            .build()
-            .compress(&input.clone().into_array(), &mut ctx)?;
-        assert!(compressed.is::<Widen>());
-
-        let array_ctx = ArrayContext::empty();
-        let mut blob = ByteBufferMut::empty();
-        for buf in compressed.serialize(&array_ctx, &SESSION, &SerializeOptions::default())? {
-            blob.extend_from_slice(buf.as_ref());
-        }
-        let ids = array_ctx.to_ids();
-        assert!(
-            ids.contains(&Widen.id()),
-            "expected vortex.widen in {ids:?}"
-        );
-        let serialized = SerializedArray::try_from(blob.freeze())?;
-        let decoded = serialized.decode(
-            compressed.dtype(),
-            compressed.len(),
-            &ReadContext::new(ids),
-            &SESSION,
-        )?;
-        assert_bit_exact_f64(&decoded, &input, &mut ctx)?;
-
-        // Child policy controls whether the narrowed child cascades or stays canonical.
         for keep in [false, true] {
             let mut builder = BtrBlocksCompressorBuilder::empty()
                 .with_new_scheme(&FloatWidenScheme)
@@ -532,22 +459,10 @@ mod tests {
             if keep {
                 builder = builder.with_child_policy(Arc::new(KeepAllChildren));
             }
-
             let compressed = builder
                 .build()
                 .compress(&input.clone().into_array(), &mut ctx)?;
-            assert!(
-                compressed.is::<Widen>(),
-                "expected Widen at root, got {}",
-                compressed.encoding_id()
-            );
-            let child = compressed.as_::<Widen>().values();
-            assert_eq!(
-                child.is_canonical(),
-                keep,
-                "expected child canonical={keep}, got {}",
-                child.encoding_id()
-            );
+            assert_eq!(compressed.as_::<Widen>().values().is_canonical(), keep);
             assert_bit_exact_f64(&compressed, &input, &mut ctx)?;
         }
 

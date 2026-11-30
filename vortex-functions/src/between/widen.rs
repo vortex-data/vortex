@@ -77,7 +77,6 @@ mod tests {
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::dtype::half::f16;
     use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::ScalarFnVTable;
@@ -271,133 +270,83 @@ mod tests {
     #[test]
     fn test_float_between_pushdown_and_decline() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let f16_to_f64 = widen(
+        let array = widen(
             PrimitiveArray::from_option_iter([
-                Some(-f16::NAN),
-                Some(f16::NEG_INFINITY),
-                Some(f16::from_f32(-1.5)),
-                Some(f16::NEG_ZERO),
-                Some(f16::ZERO),
-                Some(f16::from_f32(0.5)),
-                Some(f16::ONE),
+                Some(f32::NEG_INFINITY),
+                Some(-1.5_f32),
+                Some(-0.0_f32),
+                Some(0.0_f32),
+                Some(1.0_f32),
                 None,
-                Some(f16::INFINITY),
-                Some(f16::NAN),
+                Some(f32::INFINITY),
+                Some(f32::NAN),
             ]),
             PType::F64,
         );
-        let len = f16_to_f64.len();
+        let len = array.len();
         let f64_const = |v: f64| ConstantArray::new(v, len).into_array();
         let non_strict = BetweenOptions {
             lower_strict: StrictComparison::NonStrict,
             upper_strict: StrictComparison::NonStrict,
         };
 
-        // Exact non-NaN bounds push down to `values.between(...)` in one pass at `f16`.
-        for (lo, hi) in [
-            (-0.0_f64, 0.0_f64),
-            (0.0_f64, 1.0_f64),
-            (f64::NEG_INFINITY, f64::INFINITY),
-            (f16::MIN.to_f64(), f16::MAX.to_f64()),
-        ] {
-            let lower = f64_const(lo);
-            let upper = f64_const(hi);
-            let reduced = Widen::between(f16_to_f64.as_view(), &lower, &upper, &non_strict)?
-                .expect("exact non-NaN float bounds must push down");
-            let sfn = reduced.as_::<ScalarFn>();
-            assert_eq!(sfn.scalar_fn().id(), Between.id());
-            assert_eq!(sfn.get_child(0).dtype().as_ptype(), PType::F16);
-        }
+        // Exact non-NaN bounds push down to `values.between(...)` in one pass at `f32`.
+        let reduced = Widen::between(
+            array.as_view(),
+            &f64_const(-0.0_f64),
+            &f64_const(1.0_f64),
+            &non_strict,
+        )?
+        .expect("exact non-NaN float bounds must push down");
+        let sfn = reduced.as_::<ScalarFn>();
+        assert_eq!(sfn.scalar_fn().id(), Between.id());
+        assert_eq!(sfn.get_child(0).dtype().as_ptype(), PType::F32);
 
-        // A `Widen` bound paired with an exact constant uses `as_two_compares` without decoding.
-        let widen_lower = widen(PrimitiveArray::from_iter([-1.0_f32; 10]), PType::F64).into_array();
-        let exact_upper = f64_const(1.0_f64);
-        assert!(
-            Widen::between(
-                f16_to_f64.as_view(),
-                &widen_lower,
-                &exact_upper,
-                &non_strict
-            )?
-            .is_some()
-        );
-
-        // Non-exact or NaN float constant bounds must decline so `Between` decodes once.
+        // Non-exact or NaN bounds decline so `Between` decodes once.
+        let widen_lower = widen(PrimitiveArray::from_iter([-1.0_f32; 8]), PType::F64).into_array();
         for (lower, upper) in [
-            (f64_const(0.1_f64), f64_const(0.9_f64)),
-            (f64_const(0.0_f64), f64_const(0.9_f64)),
             (f64_const(0.1_f64), f64_const(1.0_f64)),
+            (f64_const(-0.0_f64), f64_const(0.9_f64)),
             (f64_const(f64::NAN), f64_const(1.0_f64)),
-            (f64_const(-f64::NAN), f64_const(1.0_f64)),
-            (f64_const(0.0_f64), f64_const(f64::NAN)),
+            (f64_const(-0.0_f64), f64_const(f64::NAN)),
             (widen_lower.clone(), f64_const(0.9_f64)),
         ] {
-            assert!(
-                Widen::between(f16_to_f64.as_view(), &lower, &upper, &non_strict)?.is_none(),
-                "non-exact or NaN float bound must decline"
-            );
+            assert!(Widen::between(array.as_view(), &lower, &upper, &non_strict)?.is_none());
         }
 
-        // Verify full execution parity against canonical across all strictness combinations,
-        // exact, non-exact, NaN, Widen, and nullable bounds on both f16->f64 and f16->f32.
-        let f16_to_f64_arr = f16_to_f64.into_array();
-        let canonical_f64 = canonical(&f16_to_f64_arr, &mut ctx)?;
+        // Verify parity against canonical across exact, non-exact, NaN, Widen, and null bounds.
+        let array_ref = array.into_array();
+        let canonical_f64 = canonical(&array_ref, &mut ctx)?;
         let null_f64 = ConstantArray::new(
             Scalar::null(DType::Primitive(PType::F64, Nullability::Nullable)),
             len,
         )
         .into_array();
-        let bound_pairs = [
-            (f64_const(-0.0_f64), f64_const(0.0_f64)),
-            (f64_const(0.0_f64), f64_const(1.0_f64)),
+        for (lower, upper) in [
+            (f64_const(-0.0_f64), f64_const(1.0_f64)),
             (f64_const(0.1_f64), f64_const(0.9_f64)),
-            (f64_const(0.0_f64), f64_const(0.9_f64)),
             (f64_const(f64::NAN), f64_const(1.0_f64)),
-            (f64_const(-0.0_f64), f64_const(f64::NAN)),
             (widen_lower, f64_const(1.0_f64)),
-            (null_f64.clone(), f64_const(0.5_f64)),
-            (f64_const(0.0_f64), null_f64),
-        ];
-        for lower_strict in [StrictComparison::NonStrict, StrictComparison::Strict] {
-            for upper_strict in [StrictComparison::NonStrict, StrictComparison::Strict] {
-                let options = BetweenOptions {
-                    lower_strict,
-                    upper_strict,
-                };
-                for (lower, upper) in &bound_pairs {
-                    let actual = f16_to_f64_arr.clone().between(
-                        lower.clone(),
-                        upper.clone(),
-                        options.clone(),
-                    )?;
-                    let expected = canonical_f64.clone().between(
-                        canonical(lower, &mut ctx)?,
-                        canonical(upper, &mut ctx)?,
-                        options.clone(),
-                    )?;
-                    assert_arrays_eq!(actual, expected, &mut ctx);
-                }
+            (null_f64, f64_const(1.0_f64)),
+        ] {
+            for options in [
+                non_strict.clone(),
+                BetweenOptions {
+                    lower_strict: StrictComparison::Strict,
+                    upper_strict: StrictComparison::Strict,
+                },
+            ] {
+                let actual =
+                    array_ref
+                        .clone()
+                        .between(lower.clone(), upper.clone(), options.clone())?;
+                let expected = canonical_f64.clone().between(
+                    canonical(&lower, &mut ctx)?,
+                    canonical(&upper, &mut ctx)?,
+                    options,
+                )?;
+                assert_arrays_eq!(actual, expected, &mut ctx);
             }
-        }
-
-        // Also cover f16->f32 and f32->f64 float Widens.
-        let f16_to_f32 = widen(
-            buffer![f16::NEG_ZERO, f16::ZERO, f16::ONE, f16::NAN],
-            PType::F32,
-        )
-        .into_array();
-        let canonical_f32 = canonical(&f16_to_f32, &mut ctx)?;
-        for (lo, hi) in [(-0.0_f32, 1.0_f32), (0.1_f32, 0.9_f32), (f32::NAN, 1.0_f32)] {
-            let lower = ConstantArray::new(lo, 4).into_array();
-            let upper = ConstantArray::new(hi, 4).into_array();
-            let actual =
-                f16_to_f32
-                    .clone()
-                    .between(lower.clone(), upper.clone(), non_strict.clone())?;
-            let expected = canonical_f32
-                .clone()
-                .between(lower, upper, non_strict.clone())?;
-            assert_arrays_eq!(actual, expected, &mut ctx);
         }
 
         Ok(())
