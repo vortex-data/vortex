@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ./setup.slt.no
-
 # Test vortex-duckdb and vortex-datafusion aggregation support.
 # vortex-duckdb currently doesn't push float aggregations to vortex so
 # this tests duckdb base behaviour so we wouldn't accidentally break it
