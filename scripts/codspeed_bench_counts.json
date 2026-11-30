@@ -5,7 +5,6 @@
     "pipeline": 0,
     "single_encoding_throughput": 28,
     "take_union": 4,
-    "take_zstd": 12,
     "write_compression": 3
   },
   "vortex-alp": {
@@ -219,5 +218,8 @@
   },
   "vortex-zigzag": {
     "zigzag_decode": 1
+  },
+  "vortex-zstd": {
+    "take_zstd": 12
   }
 }

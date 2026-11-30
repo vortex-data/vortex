@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
+use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ChunkedArray;
@@ -78,6 +79,7 @@ impl Zstd {
         array: ArrayView<'_, Self>,
         frames: &[Range<usize>],
         mask: &Mask,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let Some(selection) = mask.values() else {
             return Ok(None);
@@ -98,7 +100,14 @@ impl Zstd {
 
         let mut chunks = spans
             .into_iter()
-            .map(|span| array.as_ref().slice(span.clone())?.filter(mask.slice(span)))
+            .map(|span| {
+                let slice = array.as_ref().slice(span.clone())?;
+                let selection = mask.slice(span);
+                if selection.all_true() {
+                    return Ok(slice);
+                }
+                slice.execute::<Canonical>(ctx)?.into_array().filter(selection)
+            })
             .collect::<VortexResult<Vec<_>>>()?;
         if chunks.len() == 1 {
             return Ok(chunks.pop());

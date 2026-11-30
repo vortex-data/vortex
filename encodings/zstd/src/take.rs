@@ -73,7 +73,7 @@ impl TakeExecute for Zstd {
         let dtype = array
             .dtype()
             .union_nullability(indices.dtype().nullability());
-        Zstd::filter_selected_frames(array, &spans, &mask)?
+        Zstd::filter_selected_frames(array, &spans, &mask, ctx)?
             .map(|taken| taken.cast(dtype))
             .transpose()
     }
@@ -131,6 +131,27 @@ mod tests {
         let session = VortexSession::empty();
         crate::initialize(&session);
         session
+    }
+
+    #[rstest]
+    #[case::all_valid(false)]
+    #[case::null_run(true)]
+    fn primitive_frames_match_uncompressed(#[case] nullable: bool) -> VortexResult<()> {
+        let session = session();
+        let mut ctx = session.create_execution_ctx();
+        let values = if nullable {
+            PrimitiveArray::from_option_iter((0i32..60).map(|i| (!(8..18).contains(&i)).then_some(i)))
+        } else {
+            PrimitiveArray::from_iter(0i32..60)
+        };
+        let compressed = Zstd::from_primitive(&values, 3, 5, &mut ctx)?;
+        let encoded = compressed.into_array().slice(3..48)?;
+        let plain = values.into_array().slice(3..48)?;
+        for rows in [vec![9], vec![1, 5, 8, 41, 42]] {
+            let indices = index_array(rows.into_iter().map(|row| row as u64).collect());
+            assert_arrays_eq!(encoded.clone().take(indices.clone())?, plain.clone().take(indices)?, &mut ctx);
+        }
+        Ok(())
     }
 
     fn strings(n: usize) -> Vec<String> {

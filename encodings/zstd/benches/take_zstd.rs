@@ -13,11 +13,12 @@
 
 #![expect(clippy::unwrap_used)]
 
+mod common;
+
 use std::sync::LazyLock;
 
 use divan::Bencher;
 use divan::counter::ItemsCount;
-use vortex::VortexSessionDefault;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -28,67 +29,27 @@ use vortex_buffer::Buffer;
 use vortex_session::VortexSession;
 use vortex_zstd::Zstd;
 
+use common::NUM_VALUES;
+use common::SHAPES;
+use common::Shape;
+use common::VALUES_PER_FRAME;
+use common::values;
+
 fn main() {
     LazyLock::force(&SESSION);
     divan::main();
 }
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
-
-const NUM_VALUES: usize = 262_144;
-/// Matches `vortex_btrblocks::schemes::string::ZstdScheme`, giving 32 frames.
-const VALUES_PER_FRAME: usize = 8_192;
-
-#[derive(Clone, Copy, Debug)]
-enum Shape {
-    /// Selection clusters into the leading frames; the rest are never inflated.
-    LeadingTenth,
-    /// Selection clusters into two separate groups of frames.
-    TwoClusters,
-    /// One run of rows, which slices out the frames around it.
-    Contiguous,
-    /// Selection reaches every frame, so a full decompress is unavoidable.
-    Spread,
-    /// Dense enough that every frame is needed and most rows are asked for.
-    Dense,
-    /// The same rows as a clustered request but descending, which no mask can name.
-    OutOfOrder,
-}
-
-const SHAPES: &[Shape] = &[
-    Shape::LeadingTenth,
-    Shape::TwoClusters,
-    Shape::Contiguous,
-    Shape::Spread,
-    Shape::Dense,
-    Shape::OutOfOrder,
-];
-
-fn selected(shape: Shape, row: usize) -> bool {
-    match shape {
-        Shape::LeadingTenth => row < NUM_VALUES / 10 && row.is_multiple_of(8),
-        Shape::TwoClusters => {
-            (row < NUM_VALUES / 50 || (NUM_VALUES * 3 / 5..NUM_VALUES * 62 / 100).contains(&row))
-                && row.is_multiple_of(4)
-        }
-        Shape::Contiguous => (NUM_VALUES / 4..NUM_VALUES * 3 / 4).contains(&row),
-        Shape::Spread => {
-            // A cheap hash so the selection is spread without pulling in an rng.
-            let mut state = row as u64 ^ 0x9e37_79b9_7f4a_7c15;
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.is_multiple_of(100)
-        }
-        Shape::Dense => !row.is_multiple_of(20),
-        Shape::OutOfOrder => row.is_multiple_of(64),
-    }
-}
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    vortex_zstd::initialize(&session);
+    session
+});
 
 /// The rows `shape` selects, as the ascending index list a take expects.
 fn indices(shape: Shape) -> ArrayRef {
     let mut rows: Vec<u64> = (0..NUM_VALUES)
-        .filter(|&row| selected(shape, row))
+        .filter(|&row| common::selected(shape, row))
         .map(|row| row as u64)
         .collect();
     if matches!(shape, Shape::OutOfOrder) {
@@ -96,19 +57,6 @@ fn indices(shape: Shape) -> ArrayRef {
         rows.reverse();
     }
     PrimitiveArray::new(Buffer::<u64>::from(rows), Validity::NonNullable).into_array()
-}
-
-/// Values compressible enough that skipping a frame is worth the bookkeeping.
-fn values() -> Vec<String> {
-    (0..NUM_VALUES)
-        .map(|index| {
-            format!(
-                "session-{index:07}-{}-region-{}",
-                ["alpha", "beta", "gamma", "delta", "epsilon"][index % 5],
-                ["us-east-1", "us-west-2", "eu-central-1"][index % 3]
-            )
-        })
-        .collect()
 }
 
 fn compressed() -> ArrayRef {
