@@ -4,6 +4,8 @@
 
 use std::sync::LazyLock;
 
+use hegel::TestCase;
+use hegel::generators as gs;
 use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -11,6 +13,9 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::assert_nth_scalar;
+use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
+use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
+use vortex_array::compute::conformance::hegel::draw_primitive_array;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -288,6 +293,58 @@ fn test_f16_nullable_roundtrip() -> VortexResult<()> {
         &mut ctx
     );
     Ok(())
+}
+
+const PCO_PTYPES: [PType; 9] = [
+    PType::U16,
+    PType::U32,
+    PType::U64,
+    PType::I16,
+    PType::I32,
+    PType::I64,
+    PType::F16,
+    PType::F32,
+    PType::F64,
+];
+
+#[hegel::test(test_cases = 30, print_blob = true)]
+fn test_pco_hegel_encoding_harness(tc: TestCase) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let prim = draw_primitive_array(&tc, &PCO_PTYPES, 200);
+    let level = tc.draw(gs::integers::<usize>().max_value(3));
+    let values_per_chunk = tc.draw(gs::sampled_from(&[0usize, 16, 33]));
+    let values_per_page = tc.draw(gs::sampled_from(&[0usize, 8, 17]));
+    let encoded = if values_per_chunk == 0 {
+        Pco::from_primitive(prim.as_view(), level, values_per_page, &mut ctx)
+            .vortex_expect("Pco::from_primitive")
+            .into_array()
+    } else {
+        let validity = prim.validity().vortex_expect("prim validity");
+        Pco::try_new(
+            prim.dtype().clone(),
+            PcoData::from_primitive_with_values_per_chunk(
+                prim.as_view(),
+                level,
+                values_per_chunk,
+                values_per_page,
+                &mut ctx,
+            )
+            .vortex_expect("PcoData::from_primitive_with_values_per_chunk"),
+            validity,
+        )
+        .vortex_expect("Pco::try_new")
+        .into_array()
+    };
+    let canonical = prim.into_array();
+
+    check_encoding_roundtrip_and_ops(
+        &tc,
+        &encoded,
+        &canonical,
+        &EncodingCheckOptions::default(),
+        &mut ctx,
+    )
+    .vortex_expect("Pco harness check");
 }
 
 #[test]

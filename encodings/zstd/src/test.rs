@@ -4,6 +4,8 @@
 
 use std::sync::LazyLock;
 
+use hegel::TestCase;
+use hegel::generators as gs;
 use prost::Message;
 use rstest::rstest;
 use vortex_array::ArrayContext;
@@ -15,6 +17,7 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::assert_arrays_eq;
@@ -22,7 +25,14 @@ use vortex_array::assert_nth_scalar;
 use vortex_array::builders::VarBinBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::builders::builder_with_capacity_in;
+use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
+use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
+use vortex_array::compute::conformance::hegel::draw_bool_pattern;
+use vortex_array::compute::conformance::hegel::draw_primitive_array;
+use vortex_array::compute::conformance::hegel::draw_validity_for;
+use vortex_array::compute::conformance::hegel::draw_varbinview_array;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
@@ -30,10 +40,12 @@ use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -41,6 +53,7 @@ use vortex_session::registry::ReadContext;
 
 use crate::Zstd;
 use crate::ZstdArray;
+use crate::ZstdBuffers;
 use crate::ZstdData;
 use crate::ZstdFrameMetadata;
 use crate::ZstdMetadata;
@@ -818,4 +831,89 @@ fn test_zstd_empty_single_frame() -> VortexResult<()> {
     );
 
     Ok(())
+}
+
+const ZSTD_PTYPES: [PType; 5] = [PType::U8, PType::I32, PType::U64, PType::F32, PType::F64];
+
+#[hegel::test(test_cases = 30, print_blob = true)]
+fn test_zstd_hegel_encoding_harness(tc: TestCase) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values_per_frame = tc.draw(gs::sampled_from(&[0usize, 8, 25]));
+    let with_dict = tc.draw(gs::booleans());
+
+    let (encoded, canonical) = if tc.draw(gs::booleans()) {
+        let prim = draw_primitive_array(&tc, &ZSTD_PTYPES, 180);
+        let encoded = if with_dict {
+            Zstd::from_primitive(&prim, 0, values_per_frame, &mut ctx)
+        } else {
+            ZstdData::from_primitive_without_dict(&prim, 0, values_per_frame, &mut ctx)
+                .and_then(|data| Zstd::try_new(prim.dtype().clone(), data, prim.validity()?))
+        }
+        .vortex_expect("Zstd::from_primitive")
+        .into_array();
+        (encoded, prim.into_array())
+    } else {
+        let vbv = draw_varbinview_array(&tc, tc.draw(gs::booleans()), 120);
+        let encoded = if with_dict {
+            Zstd::from_var_bin_view(&vbv, 0, values_per_frame, &mut ctx)
+        } else {
+            Zstd::from_var_bin_view_without_dict(&vbv, 0, values_per_frame, &mut ctx)
+        }
+        .vortex_expect("Zstd::from_var_bin_view")
+        .into_array();
+        (encoded, vbv.into_array())
+    };
+
+    check_encoding_roundtrip_and_ops(
+        &tc,
+        &encoded,
+        &canonical,
+        &EncodingCheckOptions::default(),
+        &mut ctx,
+    )
+    .vortex_expect("Zstd harness check");
+}
+
+#[hegel::test(test_cases = 25, print_blob = true)]
+fn test_zstd_buffers_hegel_encoding_harness(tc: TestCase) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let canonical: ArrayRef = match tc.draw(gs::integers::<u8>().max_value(3)) {
+        0 => draw_primitive_array(&tc, &ZSTD_PTYPES, 180).into_array(),
+        1 => draw_varbinview_array(&tc, tc.draw(gs::booleans()), 120).into_array(),
+        2 => {
+            let len = tc.draw(gs::integers::<usize>().max_value(64));
+            let validity = draw_validity_for(&tc, Nullability::from(tc.draw(gs::booleans())), len);
+            let bits = BitBuffer::from_iter(draw_bool_pattern(&tc, len));
+            BoolArray::new(bits, validity).into_array()
+        }
+        _ => {
+            let len = tc.draw(gs::integers::<usize>().max_value(48));
+            let validity = draw_validity_for(&tc, Nullability::from(tc.draw(gs::booleans())), len);
+            let values: Vec<i32> = tc.draw(
+                gs::vecs(gs::integers::<i32>().min_value(-999_999).max_value(999_999))
+                    .min_size(len)
+                    .max_size(len),
+            );
+            DecimalArray::new(
+                Buffer::from(values),
+                DecimalDType::new(9, 2),
+                validity,
+                &mut ctx,
+            )
+            .into_array()
+        }
+    };
+
+    let encoded = ZstdBuffers::compress(&canonical, 0, &SESSION)
+        .vortex_expect("ZstdBuffers::compress")
+        .into_array();
+
+    check_encoding_roundtrip_and_ops(
+        &tc,
+        &encoded,
+        &canonical,
+        &EncodingCheckOptions::default(),
+        &mut ctx,
+    )
+    .vortex_expect("ZstdBuffers harness check");
 }

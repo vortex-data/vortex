@@ -184,7 +184,7 @@ mod tests {
         session
     });
 
-    const LEN: usize = 200;
+    const LEN: usize = 136;
     const VALUES_PER_FRAME: usize = 16;
 
     fn primitive() -> PrimitiveArray {
@@ -225,8 +225,8 @@ mod tests {
     #[rstest]
     #[case::primitive(compressed_primitive(primitive()))]
     #[case::nullable_primitive(compressed_primitive(nullable_primitive(LEN)))]
-    // Past the first validity checkpoint.
-    #[case::long_nullable_primitive(compressed_primitive(nullable_primitive(5_000)))]
+    // Past the first validity checkpoint (`ROWS_PER_CHECKPOINT = 2048`).
+    #[case::long_nullable_primitive(compressed_primitive(nullable_primitive(2_100)))]
     #[case::nullable_utf8(compressed_utf8(nullable_utf8(), true))]
     #[case::nullable_utf8_without_dict(compressed_utf8(nullable_utf8(), false))]
     fn repeated_probe_matches_input(
