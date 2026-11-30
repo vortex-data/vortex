@@ -231,6 +231,13 @@ def test_chunked_uuid_extension_to_arrow_array_preserves_extension_type() -> Non
     assert len(empty) == 0
 
 
+def test_large_list_default_to_arrow_array_preserves_large_list_type() -> None:
+    expected = pa.array([[1, 2], None, [3]], type=pa.large_list(pa.int64()))
+    exported = vortex.array(expected).to_arrow_array()
+    assert exported.type == pa.large_list(pa.int64())
+    assert exported == expected
+
+
 def test_nullable_struct_array_iterator_to_arrow_raises_value_error() -> None:
     arr = vortex.array(pa.array([{"x": 1}, None]))
     it = vortex.ArrayIterator.from_iter(arr.dtype, iter([arr]))
