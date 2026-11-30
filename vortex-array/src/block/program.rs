@@ -151,10 +151,8 @@ impl BlockProgram {
     /// validity from `validity`, the source's, and recording blocks whose validity an op edits in
     /// `changed`.
     ///
-    /// Each block is the source's, in its scratch or lent, or the leaf's own memory. An op that
-    /// keeps the width and allows it overwrites its block; any other op copies it into the other
-    /// scratch block, and the last op writes `target`. Every block of a [`Target::Output`] is
-    /// written once this returns `Ok`.
+    /// Ops use scratch until the remaining ops can run in place in the final buffer.
+    /// Every block of a [`Target::Output`] is initialized on success.
     fn run_blocks(
         &mut self,
         mut target: Target<'_>,
@@ -162,6 +160,8 @@ impl BlockProgram {
         changed: &mut OutputValidity,
     ) -> VortexResult<()> {
         let in_place: Vec<bool> = (0..self.ops.len()).map(|i| self.in_place(i)).collect();
+        // Write the final width directly once every subsequent op can overwrite its input.
+        let last_copy = in_place.iter().rposition(|&in_place| !in_place);
         let Self {
             source,
             ops,
@@ -183,7 +183,31 @@ impl BlockProgram {
             // Where the block's values are, and the index of its first value there.
             let (mut at, mut first, mut lent) = (At::Leaf, start, None);
             let mut window: Window = None;
-            if let Target::Output(_) = target {
+            if let Target::Output(dst) = &mut target
+                && last_copy.is_none()
+            {
+                let width = types[0].byte_width();
+                let bytes = &mut dst[start * width..rows.end * width];
+                let ptr = bytes.as_ptr().cast::<u8>();
+                let out = BlockOut {
+                    bytes,
+                    len: n,
+                    ty: types[0],
+                    filled: 0,
+                };
+                let mut validity = BlockValidity::new(validity, start, n, &mut window);
+                if let Some(written) = source.fill_output(rows.clone(), out, &mut validity)? {
+                    vortex_ensure!(
+                        written.ty == types[0]
+                            && written.len == n
+                            && written.bytes.as_ptr() == ptr
+                            && written.bytes.len() == n * width,
+                        "block source must initialize the supplied output"
+                    );
+                    at = At::Output;
+                }
+            }
+            if matches!(target, Target::Output(_)) && at != At::Output {
                 let buf = scratch[0].get_or_insert_with(BlockBuf::take);
                 let mut block_validity = BlockValidity::new(validity, start, n, &mut window);
                 match source.fill(rows.clone(), buf, &mut block_validity)? {
@@ -224,12 +248,18 @@ impl BlockProgram {
                     // From scratch1 or the source, a copy goes into scratch0.
                     _ => (scratch1, scratch0),
                 };
-                let to_output = Some(i) == last && matches!(target, Target::Output(_));
+                let to_output = at != At::Output
+                    && i == last_copy.unwrap_or(0)
+                    && matches!(target, Target::Output(_));
                 let values = if in_place[i] && at.writable() && !to_output {
                     let bytes = match (&mut target, at) {
+                        // SAFETY: the source or a preceding op initialized this output block.
+                        (Target::Output(dst), At::Output) => unsafe {
+                            cast::assume_init_mut(&mut dst[input_bytes])
+                        },
                         (Target::Leaf(leaf), At::Leaf) => &mut leaf[input_bytes],
                         (_, At::Scratch(_)) => &mut scratch_bytes(here)?[input_bytes],
-                        _ => vortex_bail!("a block is overwritten only in scratch or the leaf"),
+                        _ => vortex_bail!("the block must be in writable memory"),
                     };
                     Values::InPlace(BlockInOut {
                         bytes,
@@ -248,7 +278,7 @@ impl BlockProgram {
                     let width = out_type.byte_width();
                     let out = match &mut target {
                         Target::Output(dst) if to_output => {
-                            at = At::Output;
+                            (at, first) = (At::Output, start);
                             &mut dst[start * width..(start + n) * width]
                         }
                         _ => {
@@ -287,16 +317,28 @@ impl BlockProgram {
                         out_type
                     ));
                 }
+                let output_ptr = match &values {
+                    Values::Copy { out, .. } if to_output => Some(out.bytes.as_ptr().cast::<u8>()),
+                    _ => None,
+                };
                 let block = Block {
                     values,
                     validity: BlockValidity::new(validity, start, n, &mut window),
                     start,
                 };
                 let written = op.process(block)?;
+                if let Some(ptr) = output_ptr {
+                    vortex_ensure!(
+                        written.bytes.as_ptr() == ptr,
+                        "block op must initialize the supplied output"
+                    );
+                }
                 vortex_ensure_eq!(written.len, n, "block op wrote the wrong number of rows");
                 vortex_ensure_eq!(written.ty, out_type, "block op wrote the wrong type");
             }
-            if let (None, Target::Output(dst)) = (last, &mut target) {
+            if at != At::Output
+                && let (None, Target::Output(dst)) = (last, &mut target)
+            {
                 // With no ops the source's values are the output.
                 let width = types[0].byte_width();
                 let input = match at {
@@ -353,7 +395,7 @@ enum At {
 
 impl At {
     fn writable(self) -> bool {
-        matches!(self, At::Scratch(_) | At::Leaf)
+        matches!(self, At::Scratch(_) | At::Leaf | At::Output)
     }
 
     /// How a trace names the memory.

@@ -324,29 +324,29 @@ fn validity_edits_match_row_by_row(tc: TestCase) {
 }
 
 /// How ops share the two scratch blocks: an op overwrites its block when it keeps the width and
-/// allows it, otherwise it copies into the other block, and the last op writes the output.
+/// allows it. The last op that needs a copy writes the output for the remaining ops.
 #[rstest]
 #[case::in_place_then_output(
     vec![(add::<i32>(true), PType::I32),
          (add::<i32>(true), PType::I32)],
-    "block_op 0 in_place i32->i32 scratch0 -> scratch0
-block_op 1 copy i32->i32 scratch0 -> output"
+    "block_op 0 copy i32->i32 scratch0 -> output
+block_op 1 in_place i32->i32 output -> output"
 )]
 #[case::width_change(
     vec![(add::<i32>(true), PType::I32),
          (Box::new(Widen), PType::I64),
          (add::<i64>(true), PType::I64)],
     "block_op 0 in_place i32->i32 scratch0 -> scratch0
-block_op 1 copy i32->i64 scratch0 -> scratch1
-block_op 2 copy i64->i64 scratch1 -> output"
+block_op 1 copy i32->i64 scratch0 -> output
+block_op 2 in_place i64->i64 output -> output"
 )]
 #[case::type_change_of_one_width(
     vec![(add::<i32>(true), PType::I32),
          (Box::new(ToFloat), PType::F32),
          (add::<f32>(true), PType::F32)],
-    "block_op 0 in_place i32->i32 scratch0 -> scratch0
-block_op 1 in_place i32->f32 scratch0 -> scratch0
-block_op 2 copy f32->f32 scratch0 -> output"
+    "block_op 0 copy i32->i32 scratch0 -> output
+block_op 1 in_place i32->f32 output -> output
+block_op 2 in_place f32->f32 output -> output"
 )]
 #[case::no_in_place_support(
     vec![(add::<i32>(false), PType::I32),
@@ -400,8 +400,8 @@ block_op 1 in_place i32->i32 leaf -> leaf"
     assert_eq!(
         trace,
         "drive ops=2 len=3000
-block_op 0 copy i32->i32 source -> scratch0
-block_op 1 copy i32->i32 scratch0 -> output"
+block_op 0 copy i32->i32 source -> output
+block_op 1 in_place i32->i32 output -> output"
     );
     assert_arrays_eq!(shared, PrimitiveArray::from_iter(0..3000i32), &mut ctx());
     Ok(())

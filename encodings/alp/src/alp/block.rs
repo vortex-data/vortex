@@ -213,9 +213,11 @@ mod tests {
 fuse start array=fastlanes.for.v2({int}, len={len})
 fuse extend parent=vortex.alp({float}, len={len}) ops=1
 drive ops=1 len={len}
-block_op 0 copy {}->{} scratch0 -> output",
+block_op 0 {} {}->{} {} -> output",
+                if rows.is_some() { "copy" } else { "in_place" },
                 ptype(&int),
                 ptype(&float),
+                if rows.is_some() { "scratch0" } else { "output" },
             )
         );
         Ok(())

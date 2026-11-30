@@ -407,8 +407,8 @@ fuse start array=vortex.test.counter(i32, len=3000)
 fuse extend parent=vortex.test.op(i32, len=3000) ops=1
 fuse extend parent=vortex.test.op(i32, len=3000) ops=2
 drive ops=2 len=3000
-block_op 0 in_place i32->i32 scratch0 -> scratch0
-block_op 1 copy i32->i32 scratch0 -> output"
+block_op 0 copy i32->i32 scratch0 -> output
+block_op 1 in_place i32->i32 output -> output"
     );
     Ok(())
 }
@@ -428,8 +428,8 @@ fuse start array=vortex.test.counter(i32, len=3000)
 fuse extend parent=vortex.test.op(i32, len=3000) ops=1
 fuse extend parent=vortex.test.op(i32, len=3000) ops=2
 drive ops=2 len=3000
-block_op 0 in_place i32->i32 scratch0 -> scratch0
-block_op 1 copy i32->i32 scratch0 -> output"
+block_op 0 copy i32->i32 scratch0 -> output
+block_op 1 in_place i32->i32 output -> output"
     );
     Ok(())
 }
@@ -469,8 +469,8 @@ fuse start array=vortex.primitive(i32, len=3000)
 fuse extend parent=vortex.test.op(i32, len=3000) ops=1
 fuse extend parent=vortex.test.op(i32, len=3000) ops=2
 drive ops=2 len=3000
-block_op 0 copy i32->i32 source -> scratch0
-block_op 1 copy i32->i32 scratch0 -> output"
+block_op 0 copy i32->i32 source -> output
+block_op 1 in_place i32->i32 output -> output"
     );
     // The shared leaf still holds its own values.
     assert_arrays_eq!(shared, leaf(), &mut ctx);

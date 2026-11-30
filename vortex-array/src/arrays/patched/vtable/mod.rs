@@ -10,6 +10,7 @@ mod tests;
 
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -207,7 +208,6 @@ impl VTable for Patched {
                 values: values.to_buffer::<T>(),
                 valid,
                 offset: array.offset,
-                chunk: 0,
                 position: 0,
             }) as Box<dyn BlockOp>))
         })
@@ -220,7 +220,6 @@ struct Replace<T: NativePType> {
     values: Buffer<T>,
     valid: Mask,
     offset: usize,
-    chunk: usize,
     position: usize,
 }
 
@@ -234,26 +233,36 @@ impl<T: NativePType> BlockOp for Replace<T> {
         let values = written.as_mut_slice::<T>();
         let begin = self.offset + start;
         let end = begin + values.len();
-        while self.position < self.indices.len() {
-            while self
+        let skip_validity = self.valid.all_true() && block.validity.known_all_valid();
+        let first_chunk = self.offset / PATCH_CHUNK_SIZE;
+        for chunk in begin / PATCH_CHUNK_SIZE..end.div_ceil(PATCH_CHUNK_SIZE) {
+            let base = chunk * PATCH_CHUNK_SIZE;
+            let stop = self
                 .offsets
-                .get(self.chunk + 1)
-                .is_some_and(|&next| next <= self.position as u64)
-            {
-                self.chunk += 1;
+                .get(chunk - first_chunk + 1)
+                .map_or(self.indices.len(), |&next| {
+                    usize::try_from(next).vortex_expect("validated chunk offset")
+                });
+            let pending = &self.indices[self.position..stop];
+            let count = if end - base >= PATCH_CHUNK_SIZE {
+                pending.len()
+            } else {
+                pending.partition_point(|&local| usize::from(local) < end - base)
+            };
+            let positions = &pending[..count];
+            let values_to_apply = &self.values[self.position..self.position + count];
+            for (&local, &value) in positions.iter().zip(values_to_apply) {
+                values[base + usize::from(local) - begin] = value;
             }
-            let row = (self.offset / PATCH_CHUNK_SIZE + self.chunk) * PATCH_CHUNK_SIZE
-                + usize::from(self.indices[self.position]);
-            if row >= end {
-                break;
+            if !skip_validity {
+                for (i, &local) in positions.iter().enumerate() {
+                    block.validity.set(
+                        base + usize::from(local) - begin,
+                        self.valid.value(self.position + i),
+                    );
+                }
             }
-            if row >= begin {
-                values[row - begin] = self.values[self.position];
-                block
-                    .validity
-                    .set(row - begin, self.valid.value(self.position));
-            }
-            self.position += 1;
+            self.position += count;
         }
         Ok(written)
     }

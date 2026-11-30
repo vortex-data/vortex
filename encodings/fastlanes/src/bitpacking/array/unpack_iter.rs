@@ -89,7 +89,11 @@ impl<T: PhysicalPType<Physical: BitPacking>> UnpackStrategy<T> for BitPackingStr
 }
 
 /// Unpack a validated full chunk into logical integer storage.
-fn unpack_chunk<'a, T: PhysicalPType, S: UnpackStrategy<T>>(
+///
+/// # Safety
+/// The width must fit the physical type, `chunk` must contain a full block at that width,
+/// and `dst` must have exactly `CHUNK_SIZE` slots.
+pub(crate) unsafe fn unpack_chunk<'a, T: PhysicalPType, S: UnpackStrategy<T>>(
     strategy: &S,
     width: usize,
     chunk: &[T::Physical],
@@ -231,7 +235,9 @@ impl<'a, T: PhysicalPType, S: UnpackStrategy<T>> UnpackedChunks<'a, T, S> {
             } else {
                 CHUNK_SIZE - self.offset
             };
-            let values = unpack_chunk(&self.strategy, self.bit_width, chunk, self.scratch);
+            // SAFETY: the packed chunk is validated and scratch holds one unpacked block.
+            let values =
+                unsafe { unpack_chunk(&self.strategy, self.bit_width, chunk, self.scratch) };
             &mut values[self.offset..][..header_end_slice]
         })
     }
@@ -287,7 +293,9 @@ impl<'a, T: PhysicalPType, S: UnpackStrategy<T>> UnpackedChunks<'a, T, S> {
         let elems_per_chunk = self.elems_per_chunk();
         for i in self.full_chunks_range() {
             let chunk = &packed_slice[i * elems_per_chunk..][..elems_per_chunk];
-            let values = unpack_chunk(&self.strategy, self.bit_width, chunk, self.scratch);
+            // SAFETY: the packed chunk is validated and scratch holds one unpacked block.
+            let values =
+                unsafe { unpack_chunk(&self.strategy, self.bit_width, chunk, self.scratch) };
             f(values, local_idx..local_idx + CHUNK_SIZE);
             local_idx += CHUNK_SIZE;
         }
@@ -315,7 +323,8 @@ impl<'a, T: PhysicalPType, S: UnpackStrategy<T>> UnpackedChunks<'a, T, S> {
             let chunk = &packed_slice[i * elems_per_chunk..][..elems_per_chunk];
 
             let dst = &mut output[local_idx..local_idx + CHUNK_SIZE];
-            unpack_chunk(&self.strategy, self.bit_width, chunk, dst);
+            // SAFETY: both slices cover one full block at the validated width.
+            unsafe { unpack_chunk(&self.strategy, self.bit_width, chunk, dst) };
             local_idx += CHUNK_SIZE;
         }
         local_idx
@@ -331,7 +340,9 @@ impl<'a, T: PhysicalPType, S: UnpackStrategy<T>> UnpackedChunks<'a, T, S> {
         (self.last_chunk_is_sliced() && self.num_chunks > 1).then(|| {
             let chunk: &[T::Physical] = &self.packed
                 [(self.num_chunks - 1) * self.elems_per_chunk()..][..self.elems_per_chunk()];
-            let values = unpack_chunk(&self.strategy, self.bit_width, chunk, self.scratch);
+            // SAFETY: the packed chunk is validated and scratch holds one unpacked block.
+            let values =
+                unsafe { unpack_chunk(&self.strategy, self.bit_width, chunk, self.scratch) };
             &mut values[..self.last_chunk_length]
         })
     }
