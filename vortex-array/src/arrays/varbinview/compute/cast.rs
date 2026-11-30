@@ -119,11 +119,14 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::aggregate_fn::fns::is_constant::is_constant;
+    use crate::arrays::FixedSizeBinaryArray;
     use crate::arrays::VarBinViewArray;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
@@ -132,6 +135,59 @@ mod tests {
     use crate::dtype::Nullability;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn fixed_size_binary_casts() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let source =
+            VarBinViewArray::from_iter_nullable_bin([Some(b"ab"), None, Some(b"cd")]).into_array();
+        let expected = FixedSizeBinaryArray::from_option_iter([Some(b"ab"), None, Some(b"cd")], 2);
+        assert_arrays_eq!(
+            source.cast(DType::FixedSizeBinary(2, Nullability::Nullable))?,
+            expected,
+            &mut ctx
+        );
+        assert!(
+            source
+                .cast(DType::FixedSizeBinary(2, Nullability::NonNullable))
+                .and_then(|v| v.execute::<Canonical>(&mut ctx))
+                .is_err()
+        );
+        let source = VarBinViewArray::from_iter_bin([b"ab", b"cd"]).into_array();
+        assert_arrays_eq!(
+            source.cast(DType::FixedSizeBinary(2, Nullability::NonNullable))?,
+            FixedSizeBinaryArray::from_iter([b"ab", b"cd"], 2),
+            &mut ctx
+        );
+        let wrong = VarBinViewArray::from_iter_bin([b"abc"]).into_array();
+        let err = wrong
+            .cast(DType::FixedSizeBinary(2, Nullability::NonNullable))
+            .and_then(|v| v.execute::<Canonical>(&mut ctx))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Cannot cast binary value at index 0")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_size_binary_constant_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        assert!(is_constant(
+            &FixedSizeBinaryArray::from_iter([b"ab"; 3], 2).into_array(),
+            &mut ctx
+        )?);
+        assert!(!is_constant(
+            &FixedSizeBinaryArray::from_iter([b"ab", b"cd"], 2).into_array(),
+            &mut ctx
+        )?);
+        assert!(is_constant(
+            &FixedSizeBinaryArray::from_iter([[0u8; 0]; 3], 0).into_array(),
+            &mut ctx
+        )?);
+        Ok(())
+    }
 
     #[rstest]
     #[case(

@@ -170,7 +170,8 @@ impl LayoutStrategy for ConstantStrategy {
     }
 }
 
-/// Whether [`is_constant`] can examine arrays of `dtype` without an error.
+/// Whether the generic constant check supports this dtype, including when nested.
+/// Top-level fixed-size binary uses its own constant check.
 fn supports_constant_detection(dtype: &DType) -> bool {
     match dtype {
         DType::Null
@@ -188,8 +189,9 @@ fn supports_constant_detection(dtype: &DType) -> bool {
         }
         DType::Struct(fields, _) => fields.fields().all(|f| supports_constant_detection(&f)),
         DType::Extension(ext) => supports_constant_detection(ext.storage_dtype()),
-        // Nested collections compare their elements when checking for a constant run.
-        DType::FixedSizeBinary(..) | DType::Union(..) | DType::Variant(_) => false,
+        // Nested list checks compare elements. Fixed-size binary has no comparison kernel yet.
+        DType::FixedSizeBinary(..) => false,
+        DType::Union(..) | DType::Variant(_) => false,
     }
 }
 

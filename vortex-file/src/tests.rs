@@ -347,6 +347,7 @@ async fn test_decimal_widen_default_writer_roundtrip(
 }
 
 #[rstest]
+#[case::constant(FixedSizeBinaryArray::from_iter([[1, 2, 3, 4]; 100], 4))]
 #[case::non_nullable(FixedSizeBinaryArray::from_iter(
     (0u8..100).map(|i| [i, i.wrapping_mul(7), 3, 255 - i]),
     4,
