@@ -183,38 +183,17 @@ pub(crate) fn prepare_variant_for_export(
     let array = array.execute_until::<ParquetVariantExportable>(ctx)?;
 
     if let Some(variant) = array.as_opt::<Variant>() {
-        let typed_value = match (variant.shredded(), typed_value) {
-            (Some(shredded), None) => Some(parquet_typed_value_from_logical_shredded(
-                shredded.clone(),
-                ctx,
-            )?),
-            (Some(_), Some(outer)) => {
-                // Parquet storage has one level of shredding. `VariantBuilder` keeps a chunk whose
-                // shredded type conflicts with its siblings in the core storage, with its own
-                // shredded child, and pads the shared shredded child with nulls over its rows.
-                // Rows whose outer `typed_value` is null are read from `value` alone, so the chunk
-                // exports with its shredded values merged into `value`.
-                vortex_ensure!(
-                    outer.all_invalid(ctx)?,
-                    "multiple levels of Variant shredding are unsupported during Arrow export"
-                );
-                let storage = prepare_variant_for_export(array.clone(), None, ctx)?;
-                // The Arrow array is converted straight back, so export options do not apply.
-                let storage = unshred_storage(
-                    &storage.as_::<ParquetVariant>(),
-                    &ArrowExportOptions::default(),
-                    ctx,
-                )?;
-                return attach_typed_value(storage, Some(outer));
-            }
-            (None, typed_value) => typed_value,
+        let core = variant.core_storage().clone();
+        let Some(shredded) = variant.shredded() else {
+            return prepare_variant_for_export(core, typed_value, ctx);
         };
-
-        return prepare_variant_for_export(variant.core_storage().clone(), typed_value, ctx);
+        let inner = parquet_typed_value_from_logical_shredded(shredded.clone(), ctx)?;
+        let storage = prepare_variant_for_export(core, Some(inner), ctx)?;
+        return attach_typed_value(storage, typed_value, ctx);
     }
 
     if array.is::<ParquetVariant>() {
-        return attach_typed_value(array, typed_value);
+        return attach_typed_value(array, typed_value, ctx);
     }
 
     // Empty storage, such as the empty chunked storage of an empty canonical Variant, has no
@@ -316,17 +295,31 @@ fn prepare_chunked_variant_for_export(
     storage.finish_storage()
 }
 
-fn attach_typed_value(storage: ArrayRef, typed_value: Option<ArrayRef>) -> VortexResult<ArrayRef> {
+fn attach_typed_value(
+    storage: ArrayRef,
+    typed_value: Option<ArrayRef>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     let Some(typed_value) = typed_value else {
         return Ok(storage);
     };
 
+    // An incompatible chunk keeps its own typed values and has all-null padding in the
+    // shared shredded column. Fold its values into the residual before attaching that padding.
+    let storage = if storage.as_::<ParquetVariant>().typed_value().is_some() {
+        vortex_ensure!(
+            typed_value.all_invalid(ctx)?,
+            "multiple levels of Variant shredding are unsupported during Arrow export"
+        );
+        unshred_storage(
+            &storage.as_::<ParquetVariant>(),
+            &ArrowExportOptions::default(),
+            ctx,
+        )?
+    } else {
+        storage
+    };
     let storage = storage.as_::<ParquetVariant>();
-    vortex_ensure!(
-        storage.typed_value().is_none(),
-        "multiple levels of Variant shredding are unsupported during Arrow export"
-    );
-
     ParquetVariant::try_new(
         ParquetVariantArrayExt::parquet_variant_validity(&storage),
         storage.metadata().clone(),
@@ -775,6 +768,47 @@ mod tests {
     }
 
     #[rstest]
+    fn export_nested_field_preserves_missing_and_variant_null(
+        session: VortexSession,
+    ) -> VortexResult<()> {
+        let (metadata, null) = VariantBuilder::new()
+            .with_field_names(["a"])
+            .with_value(PqVariant::Null)
+            .finish();
+        let metadata = VarBinViewArray::from_iter_bin([metadata.as_slice(); 3]).into_array();
+        let null = Some(null.as_slice());
+        let raw = VarBinViewArray::from_iter_nullable_bin([null, null, None]);
+        let nested_core = ParquetVariant::try_new(
+            Validity::from_iter([false, true, true]),
+            metadata.clone(),
+            Some(raw.into_array()),
+            None,
+        )?;
+        // Both children have physical values under the first, missing field.
+        let typed = PrimitiveArray::from_option_iter([Some(7i32), None, Some(7)]).into_array();
+        let nested = VariantArray::try_new(nested_core.into_array(), Some(typed))?;
+        let object = VortexStructArray::from_fields(&[("a", nested.into_array())])?;
+        let core = ParquetVariant::try_new(
+            Validity::NonNullable,
+            metadata,
+            Some(VarBinViewArray::from_iter_nullable_bin([None::<&[u8]>; 3]).into_array()),
+            None,
+        )?;
+        let array = VariantArray::try_new(core.into_array(), Some(object.into_array()))?;
+        let exported = export_variant(&session, array.into_array())?;
+
+        for (row, expected) in [None, Some(PqVariant::Null), Some(PqVariant::Int32(7))]
+            .into_iter()
+            .enumerate()
+        {
+            let object = exported.try_value(row)?;
+            assert!(matches!(object, PqVariant::Object(_)));
+            assert_eq!(object.get_object_field("a"), expected);
+        }
+        Ok(())
+    }
+
+    #[rstest]
     fn test_export_rejects_nested_residual_over_null_core(
         session: VortexSession,
     ) -> VortexResult<()> {
@@ -811,22 +845,30 @@ mod tests {
     }
 
     #[rstest]
-    fn test_export_rejects_nested_shredding_under_mask(session: VortexSession) -> VortexResult<()> {
+    fn test_export_nested_shredding_under_mask(
+        session: VortexSession,
+        #[values(false, true)] canonical_inner: bool,
+        #[values(false, true)] outer_has_values: bool,
+    ) -> VortexResult<()> {
         let mut ctx = session.create_execution_ctx();
         let (meta, val) = VariantBuilder::new().with_value("residual").finish();
-        let inner_core = ParquetVariant::try_new(
+        let inner_shredded =
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2), None]).into_array();
+        let inner = ParquetVariant::try_new(
             Validity::NonNullable,
             VarBinViewArray::from_iter_bin([meta.as_slice(); 3]).into_array(),
             Some(
                 VarBinViewArray::from_iter_nullable_bin([None, None, Some(val.as_slice())])
                     .into_array(),
             ),
-            None,
+            Some(inner_shredded),
         )?
         .into_array();
-        let inner_shredded =
-            PrimitiveArray::from_option_iter([Some(1i32), Some(2), None]).into_array();
-        let inner = VariantArray::try_new(inner_core, Some(inner_shredded))?.into_array();
+        let inner = if canonical_inner {
+            inner.execute::<VariantArray>(&mut ctx)?.into_array()
+        } else {
+            inner
+        };
 
         let masked = MaskedArray::try_new(
             inner,
@@ -835,9 +877,16 @@ mod tests {
         )?
         .into_array();
         let outer_shredded =
-            PrimitiveArray::from_option_iter([Some(100i32), None, None]).into_array();
-        let array = VariantArray::try_new(masked, Some(outer_shredded))?.into_array();
+            PrimitiveArray::from_option_iter([outer_has_values.then_some(100i32), None, None]);
+        let array = VariantArray::try_new(masked, Some(outer_shredded.into_array()))?.into_array();
 
+        if !outer_has_values {
+            let result = export_variant(&session, array)?;
+            assert_eq!(result.try_value(0)?, PqVariant::Int32(1));
+            assert_eq!(result.try_value(1)?, PqVariant::Int32(2));
+            assert_eq!(result.try_value(2)?, PqVariant::from("residual"));
+            return Ok(());
+        }
         let Err(error) = export_variant(&session, array) else {
             vortex_bail!("export must reject two levels of Variant shredding");
         };
