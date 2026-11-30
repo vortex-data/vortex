@@ -11839,7 +11839,6 @@ dependencies = [
  "rand 0.10.4",
  "rstest",
  "simdutf8",
- "test-with",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",

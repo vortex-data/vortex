@@ -36,8 +36,11 @@ use crate::arrays::ConstantArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBinView;
+use crate::arrays::dict::DictArrayExt;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::arrays::dict::compute::rules::RULES;
+use crate::arrays::dict::compute::select::has_fallible_scalar_fn;
+use crate::arrays::dict::compute::select::select_codes;
 use crate::arrays::dict::execute::take_canonical;
 use crate::arrays::varbinview::BinaryView;
 use crate::buffer::BufferHandle;
@@ -187,11 +190,20 @@ impl VTable for Dict {
             )?
             .into_array();
             // SAFETY: `materialized` has the same length, dtype, and values as `array.codes()`.
-            unsafe { DictArray::new_unchecked(materialized, array.values().clone()) }
+            unsafe {
+                DictArray::new_unchecked(materialized, array.values().clone())
+                    .set_all_values_referenced(array.has_all_values_referenced())
+            }
         } else {
             array
         };
 
+        if !array.has_all_values_referenced()
+            && has_fallible_scalar_fn(array.values())
+            && let Some(selected) = select_codes(array.as_view(), array.codes().clone(), Some(ctx))?
+        {
+            return Ok(ExecutionResult::done(selected));
+        }
         let array = require_child!(array, array.values(), DictSlots::VALUES => AnyCanonical);
 
         let DictParts { values, codes, .. } = array.into_parts();
@@ -215,8 +227,9 @@ impl VTable for Dict {
         {
             let values = array.values();
 
-            if array.len() <= values.len() / sparse_take_ratio(array.dtype())
-                && !values.is::<AnyCanonical>()
+            if (array.len() <= values.len() / sparse_take_ratio(array.dtype())
+                && !values.is::<AnyCanonical>())
+                || (!array.has_all_values_referenced() && has_fallible_scalar_fn(values))
             {
                 // A Dict with few codes over encoded values is usually a lazy `take`. Execute it
                 // so the take kernel of the values (ALP-RD, BitPacked, the OnPair token-run

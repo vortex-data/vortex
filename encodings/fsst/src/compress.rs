@@ -487,7 +487,7 @@ mod tests {
     }
 
     /// Small inputs fit the i32 bound, so `fsst_compress` must pick i32 offsets.
-    /// The i64 branch is covered by `tests::fsst_compress_offsets_overflow_i32`.
+    /// The i64 branch is covered by `crate::tests::fsst_compress_offset_width_rollover`.
     #[test]
     fn codes_offsets_dtype_small_input_is_i32() -> VortexResult<()> {
         let array = VarBinViewArray::from_iter_str(["hello", "world", "fsst encoded"]);
