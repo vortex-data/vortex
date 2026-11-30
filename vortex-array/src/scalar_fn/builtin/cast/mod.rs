@@ -10,6 +10,7 @@ use std::fmt::Formatter;
 pub use kernel::*;
 use prost::Message;
 pub(crate) use temporal::TemporalCast;
+pub(crate) use temporal::TemporalCastSupport;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -199,17 +200,13 @@ impl ScalarFnVTable for Cast {
     }
 
     fn supports(&self, target: &DType, args: &[DType]) -> Option<bool> {
+        // Casting to the same dtype is a no-op for every dtype. Every other cast is declared by
+        // whoever executes it: the `CastKernel` of the source's canonical encoding, the temporal
+        // casts, or a plugin that registers its own declaration for `Cast`.
         let [source] = args else {
-            return Some(false);
+            return None;
         };
-        if source == target || TemporalCast::classify(source, target).is_some() {
-            return Some(true);
-        }
-        if check_extension_cast(source, target).is_err() {
-            return Some(false);
-        }
-        // Everything else is declared by the `CastKernel` of the source's canonical encoding.
-        None
+        (source == target).then_some(true)
     }
 
     fn execute(

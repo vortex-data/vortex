@@ -467,6 +467,14 @@ impl ArrayKernels {
         self.push_support(id, Arc::new(ScalarFnSupport(scalar_fn)));
     }
 
+    /// Register `declaration` for the parent `parent`: an encoding id, or a scalar function id.
+    ///
+    /// This is how support is added to a parent that its own vtable does not declare, such as
+    /// an extension type declaring the casts it supports.
+    pub fn register_support<D: DeclareSupport>(&self, parent: Id, declaration: D) {
+        self.push_support(parent, Arc::new(declaration));
+    }
+
     fn push_support(&self, parent: Id, declaration: Arc<dyn DeclareSupport>) {
         self.support.rcu(|current| {
             let mut next = SupportDeclarations::clone(current);
@@ -480,8 +488,9 @@ impl ArrayKernels {
     ///
     /// `parent` is an encoding id, or a scalar function id, whose `metadata` is then its options.
     /// `Some(true)` if any declaration registered for `parent` supports the dtypes,
-    /// `Some(false)` if those that answer all decline, and `None` if none answers. See
-    /// [`crate::support`].
+    /// `Some(false)` if those that answer all decline, and `None` if none answers: a declaration
+    /// adds support and never takes it away, so dtypes that nothing declares are unsupported.
+    /// See [`crate::support`].
     pub fn supports(&self, parent: Id, metadata: &dyn Any, children: &[DType]) -> Option<bool> {
         self.explain_supports(parent, metadata, children).answer
     }

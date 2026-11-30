@@ -66,8 +66,8 @@ pub trait CastKernel: VTable {
     ///
     /// [`CastExecuteAdaptor`] declares this to the session's support registry when it is
     /// registered, and the registry asks it only of the canonical encoding of `source`.
-    /// [`Cast`] itself declares the casts that need no encoding: identity, temporal and the
-    /// extension rule. Returns `None` when the encoding does not declare its support.
+    /// [`Cast`] itself declares only the identity cast; temporal casts and plugins register their
+    /// own declarations. Returns `None` when the encoding does not declare its support.
     fn supports(_source: &DType, _target: &DType) -> Option<bool> {
         None
     }

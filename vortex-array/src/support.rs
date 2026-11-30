@@ -19,6 +19,11 @@
 //!   registered on the canonical encoding of the parent's first child. A plugin adds support for
 //!   a parent this way, for example `fill_null` over lists.
 //!
+//! Anything else registers a [`DeclareSupport`] directly with
+//! [`ArrayKernels::register_support`](crate::optimizer::kernels::ArrayKernels::register_support),
+//! for example the casts an extension type supports. A declaration only adds support: dtypes that
+//! nothing declares are unsupported.
+//!
 //! [`ArrayKernels::explain_supports`](crate::optimizer::kernels::ArrayKernels::explain_supports)
 //! lists every declaration consulted and its answer.
 
