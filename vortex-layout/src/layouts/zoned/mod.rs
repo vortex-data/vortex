@@ -18,14 +18,13 @@ mod pruning;
 mod reader;
 mod schema;
 pub mod writer;
-mod zone_cut;
 pub mod zone_map;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 pub(crate) use builder::AggregateStatsAccumulator;
-pub(crate) use builder::aggregate_partials;
+pub(crate) use builder::piece_partials;
 pub(crate) use legacy_builder::LegacyStatsAccumulator;
 pub(crate) use legacy_builder::legacy_stat_values;
 use prost::Message;
