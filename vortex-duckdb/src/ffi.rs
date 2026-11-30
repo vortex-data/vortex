@@ -407,6 +407,15 @@ pub unsafe extern "C-unwind" fn duckdb_reader_bind_column_type(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_reader_has_projection_expression(
+    bind: *const c_void,
+    index: usize,
+) -> bool {
+    let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
+    bind.columns[index].projection_expr.is_some()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_reader_is_aggregate(bind: *const c_void) -> bool {
     let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
     !bind.aggregates.is_empty()

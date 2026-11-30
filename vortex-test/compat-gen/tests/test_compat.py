@@ -194,6 +194,10 @@ def test_evaluate_edition_results_enforces_shrink_only_and_expected_causes(compa
             "reason": "no longer written",
             "expected_causes": ["gone"],
         },
+        ("core2025.05.0", "0.36.0", "dataset.vortex"): {
+            "reason": "dataset encoding defect signature across BtrBlocks-selected columns",
+            "expected_causes": ["Expected 2 buffers, got 3", "Cannot convert DType bool into PType"],
+        },
     }
     report = {
         "passed": ["ok.vortex", "fixed_now.vortex"],
@@ -210,6 +214,17 @@ def test_evaluate_edition_results_enforces_shrink_only_and_expected_causes(compa
                 "causes": ["ValueError: Expected 2 buffers, got 3"],
             },
             {"name": "new_regression.vortex", "error": "boom", "causes": ["boom"]},
+            {
+                "name": "dataset.vortex",
+                "error": (
+                    "column UTMTerm: ValueError: Expected 2 buffers, got 3; "
+                    "column RefererCategoryID: ValueError: Cannot convert DType bool into PType"
+                ),
+                "causes": [
+                    "column UTMTerm: ValueError: Expected 2 buffers, got 3",
+                    "column RefererCategoryID: ValueError: Cannot convert DType bool into PType",
+                ],
+            },
         ],
     }
 
@@ -223,13 +238,18 @@ def test_evaluate_edition_results_enforces_shrink_only_and_expected_causes(compa
             "new_cause.vortex",
             "partial_fix.vortex",
             "new_regression.vortex",
+            "dataset.vortex",
         ],
         report,
         accepted,
     )
 
     assert evaluated["passed"] == ["ok.vortex", "fixed_now.vortex"]
-    assert [f["name"] for f in evaluated["accepted"]] == ["known_fail.vortex", "partial_fix.vortex"]
+    assert [f["name"] for f in evaluated["accepted"]] == [
+        "known_fail.vortex",
+        "partial_fix.vortex",
+        "dataset.vortex",
+    ]
     assert [f["name"] for f in evaluated["unexpected"]] == ["new_cause.vortex", "new_regression.vortex"]
     assert "brand new regression" in evaluated["unexpected"][0]["error"]
     assert [(s["name"], s["status"]) for s in evaluated["stale"]] == [
