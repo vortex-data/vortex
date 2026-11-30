@@ -15,9 +15,9 @@ determines how to interpret the operation number in the metadata.
 
 | Wire ID | Accepted data type family | Meaning of operation 0 |
 | --- | --- | --- |
-| `vortex.bool.patches` | Boolean | Replace the base value at each patch position |
-| `vortex.integer.patches` | Integer | Replace the base value at each patch position |
-| `vortex.float.patches` | Floating point | Replace the base value at each patch position |
+| `vortex.patched.bool` | Boolean | Replace the base value at each patch position |
+| `vortex.patched.integer` | Integer | Replace the base value at each patch position |
+| `vortex.patched.float` | Floating point | Replace the base value at each patch position |
 
 The reader checks that the outer data type matches the decoded strategy. All three formats can
 then produce the same in-memory container and share compute kernels such as slicing.
