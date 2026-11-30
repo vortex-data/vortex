@@ -39,6 +39,9 @@ use crate::arrays::ConstantArray;
 use crate::arrays::Widen;
 use crate::arrays::WidenArray;
 use crate::arrays::widen::WidenArraySlotsExt;
+use crate::arrays::widen::encode::f32_fits_in_f16;
+use crate::arrays::widen::encode::f64_fits_in_f16;
+use crate::arrays::widen::encode::f64_fits_in_f32;
 use crate::arrays::widen::encode::smallest_float_ptype_for_value;
 use crate::arrays::widen::encode::smallest_integer_ptype;
 use crate::builtins::ArrayBuiltins;
@@ -109,8 +112,9 @@ pub fn cast_keeping_nullability(array: &ArrayRef, ptype: PType) -> VortexResult<
 
 /// Returns whether the dtype of `values` holds `constant` losslessly.
 ///
-/// Integers must have the same signedness and decimals must have the same scale. Returns `None`
-/// for null constants, floats, unsupported dtypes, or incompatible constants.
+/// Integers must have the same signedness, decimals must have the same scale, and floats must be
+/// non-NaN values that round-trip bit-for-bit in the values dtype. Returns `None` for null
+/// constants, NaN floats, unsupported dtypes, or incompatible constants.
 pub fn constant_fits_values(constant: &Scalar, values: &DType) -> Option<bool> {
     match (values, constant.dtype()) {
         (DType::Decimal(values_dtype, _), DType::Decimal(constant_dtype, _))
@@ -132,6 +136,25 @@ pub fn constant_fits_values(constant: &Scalar, values: &DType) -> Option<bool> {
                 PValue::min_value(*values_ptype) <= value
                     && value <= PValue::max_value(*values_ptype),
             )
+        }
+        (DType::Primitive(values_ptype, _), DType::Primitive(constant_ptype, _))
+            if values_ptype.is_float() && constant_ptype.is_float() =>
+        {
+            let value = constant.as_primitive().pvalue()?;
+            if value.is_nan() {
+                return None;
+            }
+            let fits = match (value, *values_ptype) {
+                (PValue::F64(c), PType::F32) => f64_fits_in_f32(c),
+                (PValue::F64(c), PType::F16) => f64_fits_in_f16(c),
+                (PValue::F32(c), PType::F16) => f32_fits_in_f16(c),
+                (PValue::F16(_), PType::F16)
+                | (PValue::F32(_), PType::F32)
+                | (PValue::F64(_), PType::F64) => true,
+                _ => return None,
+            };
+
+            Some(fits)
         }
         _ => None,
     }

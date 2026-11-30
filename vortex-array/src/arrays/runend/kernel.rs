@@ -21,6 +21,8 @@ use crate::arrays::runend::RunEnd;
 use crate::arrays::runend::array::RunEndArrayExt;
 use crate::arrays::runend::array::RunEndArraySlotsExt;
 use crate::arrays::runend::compute::take_from::RunEndTakeFrom;
+use crate::arrays::runend::rules::RunEndScalarFnRule;
+use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::kernel::ExecuteParentKernel;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::scalar_fn::ScalarFnVTable;
@@ -30,6 +32,7 @@ use crate::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 pub(super) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_execute_parent_kernel(Compare.id(), RunEnd, CompareExecuteAdaptor(RunEnd));
+    kernels.register_execute_parent_kernel(AnyScalarFn.id(), RunEnd, RunEndScalarFnRule);
     kernels.register_execute_parent_kernel(Slice.id(), RunEnd, RunEndSliceKernel);
     kernels.register_execute_parent_kernel(Filter.id(), RunEnd, FilterExecuteAdaptor(RunEnd));
     kernels.register_execute_parent_kernel(Dict.id(), RunEnd, TakeExecuteAdaptor(RunEnd));

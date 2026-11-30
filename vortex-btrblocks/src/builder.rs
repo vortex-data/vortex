@@ -439,16 +439,6 @@ mod tests {
         vec![vortex_alp::ALPRD.id(), bitpacked_v1_id(), Constant.id()],
         true
     )]
-    #[case::float_widen_without_widen(
-        &float::FloatWidenScheme,
-        vec![],
-        false
-    )]
-    #[case::float_widen_with_widen(
-        &float::FloatWidenScheme,
-        vec![Widen.id()],
-        true
-    )]
     fn test_allowed_schemes(
         #[case] scheme: &'static dyn Scheme,
         #[case] allowed: Vec<ArrayId>,
@@ -789,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn float_widen_is_excluded_by_cuda() {
+    fn float_widen_scheme_gating_and_cuda_exclusion() {
         let builder = BtrBlocksCompressorBuilder::from_session(&SESSION).unrestricted();
         let has_float_widen = |builder: BtrBlocksCompressorBuilder| {
             builder
@@ -800,5 +790,12 @@ mod tests {
         assert!(has_float_widen(builder.clone()));
         assert!(has_float_widen(builder.clone().with_compact()));
         assert!(!has_float_widen(builder.only_cuda_compatible()));
+
+        let mut restricted =
+            BtrBlocksCompressorBuilder::empty().with_new_scheme(&float::FloatWidenScheme);
+        restricted.allowed.editions = Some(Default::default());
+        assert!(!has_float_widen(restricted.clone()));
+        restricted.allowed.editions = Some([Widen.id()].into_iter().collect());
+        assert!(has_float_widen(restricted));
     }
 }

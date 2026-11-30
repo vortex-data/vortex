@@ -16,17 +16,12 @@ use crate::arrays::widen::WidenArraySlotsExt;
 use crate::arrays::widen::compute::constant_fits_values;
 use crate::arrays::widen::compute::constant_in_values_dtype;
 use crate::arrays::widen::compute::ptype_holding_both_values;
-use crate::arrays::widen::encode::f32_fits_in_f16;
-use crate::arrays::widen::encode::f64_fits_in_f16;
-use crate::arrays::widen::encode::f64_fits_in_f32;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::DecimalDType;
-use crate::dtype::PType;
-use crate::dtype::half::f16;
-use crate::scalar::PValue;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::compare::CompareKernel;
+use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 
 impl CompareKernel for Widen {
@@ -61,7 +56,9 @@ impl CompareKernel for Widen {
 
         let constant = constant_in_values_dtype(constant, values, lhs.len())?;
 
-        values.compare(constant, operator).map(Some)
+        values
+            .compare(constant, operator, CompareMode::TOTAL_ORDER)
+            .map(Some)
     }
 }
 
@@ -101,7 +98,9 @@ fn compare_narrow_values(
     let lhs_values = lhs_values.cast(dtype.with_nullability(lhs_values.dtype().nullability()))?;
     let rhs_values = rhs_values.cast(dtype.with_nullability(rhs_values.dtype().nullability()))?;
 
-    lhs_values.compare(rhs_values, operator).map(Some)
+    lhs_values
+        .compare(rhs_values, operator, CompareMode::TOTAL_ORDER)
+        .map(Some)
 }
 
 /// Compares a floating-point `Widen` against a non-null floating-point constant.
@@ -114,37 +113,14 @@ fn compare_float_constant(
     operator: CompareOperator,
 ) -> VortexResult<Option<ArrayRef>> {
     let values = lhs.values();
-    let DType::Primitive(values_ptype, _) = values.dtype() else {
-        return Ok(None);
-    };
-    let Some(pvalue) = constant.as_primitive().pvalue() else {
-        return Ok(None);
-    };
-    if pvalue.is_nan() {
+    if constant_fits_values(constant, values.dtype()) != Some(true) {
         return Ok(None);
     }
 
-    let nullability = constant.dtype().nullability();
-    let narrow_scalar = match (pvalue, *values_ptype) {
-        (PValue::F64(c), PType::F32) if f64_fits_in_f32(c) =>
-        {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "f64_fits_in_f32 verified bit-exact representation"
-            )]
-            Scalar::primitive(c as f32, nullability)
-        }
-        (PValue::F64(c), PType::F16) if f64_fits_in_f16(c) => {
-            Scalar::primitive(f16::from_f64(c), nullability)
-        }
-        (PValue::F32(c), PType::F16) if f32_fits_in_f16(c) => {
-            Scalar::primitive(f16::from_f32(c), nullability)
-        }
-        _ => return Ok(None),
-    };
-
-    let constant = ConstantArray::new(narrow_scalar, lhs.len()).into_array();
-    values.compare(constant, operator).map(Some)
+    let constant = constant_in_values_dtype(constant, values, lhs.len())?;
+    values
+        .compare(constant, operator, CompareMode::TOTAL_ORDER)
+        .map(Some)
 }
 
 /// Answers a compare of `lhs` with a valid `constant` outside the range of its values.

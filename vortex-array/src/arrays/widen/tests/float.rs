@@ -7,7 +7,6 @@
 use hegel::TestCase;
 #[cfg(feature = "_test-harness-hegel")]
 use hegel::generators as gs;
-use rstest::rstest;
 use vortex_buffer::Buffer;
 use vortex_buffer::buffer;
 #[cfg(feature = "_test-harness-hegel")]
@@ -15,7 +14,6 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use super::SESSION;
-use super::assert_compare_matches_canonical;
 use super::canonical;
 use super::stored_ptype;
 use super::widen;
@@ -23,6 +21,7 @@ use crate::ArrayParts;
 use crate::ArrayRef;
 use crate::Canonical;
 use crate::EmptyArrayData;
+use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::aggregate_fn::AggregateFnVTableExt;
@@ -51,10 +50,6 @@ use crate::arrays::widen::WidenSlots;
 use crate::arrays::widen::compute::aggregate::WidenArrayAggregate;
 use crate::arrays::widen::compute::ptype_holding_both_values;
 use crate::arrays::widen::compute::ptype_holding_values_and_scalar;
-#[cfg(feature = "_test-harness-hegel")]
-use crate::arrays::widen::encode::f64_fits_in_f16;
-#[cfg(feature = "_test-harness-hegel")]
-use crate::arrays::widen::encode::f64_fits_in_f32;
 use crate::arrays::widen::encode::narrow_float_values;
 use crate::assert_arrays_eq;
 use crate::builtins::ArrayBuiltins;
@@ -73,7 +68,9 @@ use crate::optimizer::ArrayOptimizer;
 use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::compare::CompareKernel;
+use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
+use crate::scalar_fn::builtin::operators::FloatOrder;
 use crate::validity::Validity;
 
 const ALL_COMPARE_OPERATORS: [CompareOperator; 6] = [
@@ -84,6 +81,36 @@ const ALL_COMPARE_OPERATORS: [CompareOperator; 6] = [
     CompareOperator::Gt,
     CompareOperator::Gte,
 ];
+
+const ALL_FLOAT_COMPARE_MODES: [CompareMode; 4] = [
+    CompareMode::TOTAL_ORDER,
+    CompareMode::new(FloatOrder::ZerosEqual),
+    CompareMode::new(FloatOrder::Canonical),
+    CompareMode::new(FloatOrder::Ieee754),
+];
+
+/// Asserts that `lhs op rhs` and `rhs op lhs` match canonical execution across all float compare
+/// modes (`TOTAL_ORDER`, `ZerosEqual`, `Canonical`, and `Ieee754`).
+#[track_caller]
+fn assert_float_compare_matches_canonical(
+    lhs: &ArrayRef,
+    rhs: &ArrayRef,
+    operator: CompareOperator,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    let canonical_lhs = canonical(lhs, ctx)?;
+    let canonical_rhs = canonical(rhs, ctx)?;
+
+    for mode in ALL_FLOAT_COMPARE_MODES {
+        let expected = canonical_lhs.compare(canonical_rhs.clone(), operator, mode)?;
+        assert_arrays_eq!(lhs.compare(rhs.clone(), operator, mode)?, expected, ctx);
+
+        let expected = canonical_rhs.compare(canonical_lhs.clone(), operator, mode)?;
+        assert_arrays_eq!(rhs.compare(lhs.clone(), operator, mode)?, expected, ctx);
+    }
+
+    Ok(())
+}
 
 /// Edge-case `f32` values covering infinities, finite bounds, subnormals, signed zeros, and
 /// canonical quiet NaN, sorted in IEEE-754 total order.
@@ -122,72 +149,74 @@ fn f16_edge_values() -> Vec<f16> {
     ]
 }
 
-#[rstest]
-#[case::f16_to_f32(PType::F16, PType::F32, Nullability::NonNullable)]
-#[case::f16_to_f64(PType::F16, PType::F64, Nullability::Nullable)]
-#[case::f32_to_f64(PType::F32, PType::F64, Nullability::NonNullable)]
-#[case::f32_to_f64_nullable(PType::F32, PType::F64, Nullability::Nullable)]
-fn test_try_new_accepts_narrower_float_dtypes(
-    #[case] child: PType,
-    #[case] logical: PType,
-    #[case] nullability: Nullability,
-) -> VortexResult<()> {
-    let values = Canonical::empty(&DType::Primitive(child, nullability)).into_array();
-    let widened = WidenArray::try_new(values, DType::Primitive(logical, nullability))?;
-
-    assert_eq!(widened.dtype(), &DType::Primitive(logical, nullability));
-    assert_eq!(
-        widened.values().dtype(),
-        &DType::Primitive(child, nullability)
-    );
-
-    Ok(())
-}
-
-#[rstest]
-#[case::equal_f16(PType::F16.into(), PType::F16.into(), "narrower")]
-#[case::equal_f32(PType::F32.into(), PType::F32.into(), "narrower")]
-#[case::equal_f64(PType::F64.into(), PType::F64.into(), "narrower")]
-#[case::wider_f64_to_f32(PType::F64.into(), PType::F32.into(), "narrower")]
-#[case::wider_f32_to_f16(PType::F32.into(), PType::F16.into(), "narrower")]
-#[case::int_to_float(PType::I16.into(), PType::F64.into(), "integer, float, or decimal dtypes")]
-#[case::float_to_int(PType::F32.into(), PType::I64.into(), "integer, float, or decimal dtypes")]
-#[case::float_to_decimal(
-    PType::F32.into(),
-    DType::Decimal(DecimalDType::new(18, 2), Nullability::NonNullable),
-    "integer, float, or decimal dtypes",
-)]
-#[case::nullability_mismatch(
-    PType::F32.into(),
-    DType::Primitive(PType::F64, Nullability::Nullable),
-    "nullability",
-)]
-fn test_rejects_invalid_float_dtypes(
-    #[case] values: DType,
-    #[case] logical: DType,
-    #[case] requirement: &str,
-) {
-    let values = Canonical::empty(&values).into_array();
-    let slots = WidenSlots {
-        values: values.clone(),
-    }
-    .into_slots();
-    let parts = ArrayParts::new(Widen, logical.clone(), 0, EmptyArrayData, slots);
-
-    let try_new_error = WidenArray::try_new(values, logical)
-        .expect_err("invalid float Widen dtypes must fail")
-        .to_string();
-    let validate_error = WidenArray::try_from_parts(parts)
-        .expect_err("invalid float Widen dtypes must fail validation")
-        .to_string();
-
-    assert!(try_new_error.contains(requirement), "{try_new_error}");
-    assert!(validate_error.contains(requirement), "{validate_error}");
-}
-
 #[test]
-fn test_try_new_and_reduce_flatten_nested_float_widen() -> VortexResult<()> {
+fn test_float_try_new_validation_and_flatten() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
+
+    // Accepts strictly narrower float child dtypes with matching nullability.
+    for (child, logical, nullability) in [
+        (PType::F16, PType::F32, Nullability::NonNullable),
+        (PType::F16, PType::F64, Nullability::Nullable),
+        (PType::F32, PType::F64, Nullability::NonNullable),
+        (PType::F32, PType::F64, Nullability::Nullable),
+    ] {
+        let values = Canonical::empty(&DType::Primitive(child, nullability)).into_array();
+        let widened = WidenArray::try_new(values, DType::Primitive(logical, nullability))?;
+        assert_eq!(widened.dtype(), &DType::Primitive(logical, nullability));
+        assert_eq!(
+            widened.values().dtype(),
+            &DType::Primitive(child, nullability)
+        );
+    }
+
+    // Rejects equal/wider float dtypes, cross-kind dtypes, and mismatched nullability.
+    let invalid_cases = [
+        (PType::F16.into(), PType::F16.into(), "narrower"),
+        (PType::F32.into(), PType::F32.into(), "narrower"),
+        (PType::F64.into(), PType::F64.into(), "narrower"),
+        (PType::F64.into(), PType::F32.into(), "narrower"),
+        (PType::F32.into(), PType::F16.into(), "narrower"),
+        (
+            PType::I16.into(),
+            PType::F64.into(),
+            "integer, float, or decimal dtypes",
+        ),
+        (
+            PType::F32.into(),
+            PType::I64.into(),
+            "integer, float, or decimal dtypes",
+        ),
+        (
+            PType::F32.into(),
+            DType::Decimal(DecimalDType::new(18, 2), Nullability::NonNullable),
+            "integer, float, or decimal dtypes",
+        ),
+        (
+            PType::F32.into(),
+            DType::Primitive(PType::F64, Nullability::Nullable),
+            "nullability",
+        ),
+    ];
+    for (values_dtype, logical, requirement) in invalid_cases {
+        let values = Canonical::empty(&values_dtype).into_array();
+        let slots = WidenSlots {
+            values: values.clone(),
+        }
+        .into_slots();
+        let parts = ArrayParts::new(Widen, logical.clone(), 0, EmptyArrayData, slots);
+
+        let try_new_error = WidenArray::try_new(values, logical)
+            .expect_err("invalid float Widen dtypes must fail")
+            .to_string();
+        let validate_error = WidenArray::try_from_parts(parts)
+            .expect_err("invalid float Widen dtypes must fail validation")
+            .to_string();
+
+        assert!(try_new_error.contains(requirement), "{try_new_error}");
+        assert!(validate_error.contains(requirement), "{validate_error}");
+    }
+
+    // `try_new` and `optimize` flatten nested float Widens directly to the narrowest child.
     let values = PrimitiveArray::from_option_iter([
         Some(f16::NEG_ZERO),
         None,
@@ -233,36 +262,31 @@ fn test_try_new_and_reduce_flatten_nested_float_widen() -> VortexResult<()> {
 #[cfg(feature = "_test-harness-hegel")]
 #[hegel::test(test_cases = 50, print_blob = true)]
 fn test_encode_float_hegel_bit_exact_and_ops(tc: TestCase) {
+    // Independent IEEE-754 bit-roundtrip + positive canonical quiet NaN oracle.
+    const F64_CANONICAL_QNAN: u64 = 0x7ff8_0000_0000_0000;
+    const F32_CANONICAL_QNAN: u32 = 0x7fc0_0000;
+    let oracle_f64_fits_f32 = |v: f64| -> bool {
+        #[expect(clippy::cast_possible_truncation)]
+        let narrowed = v as f32;
+        f64::from(narrowed).to_bits() == v.to_bits()
+            && (!v.is_nan() || v.to_bits() == F64_CANONICAL_QNAN)
+    };
+    let oracle_f64_fits_f16 = |v: f64| -> bool {
+        let narrowed = f16::from_f64(v);
+        narrowed.to_f64().to_bits() == v.to_bits()
+            && (!v.is_nan() || v.to_bits() == F64_CANONICAL_QNAN)
+    };
+    let oracle_f32_fits_f16 = |v: f32| -> bool {
+        let narrowed = f16::from_f32(v);
+        narrowed.to_f32().to_bits() == v.to_bits()
+            && (!v.is_nan() || v.to_bits() == F32_CANONICAL_QNAN)
+    };
+
     let mut ctx = SESSION.create_execution_ctx();
     let f16_edges = f16_edge_values();
     let f32_edges = f32_edge_values();
     let len = tc.draw(gs::integers::<usize>().min_value(0).max_value(32));
-    // Pick a whole-array mode so f16-only, f32-only, and mixed/arbitrary f64 arrays are all
-    // exercised, while still allowing arbitrary f64 bits and edge values.
-    let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
-    let mut values = Vec::with_capacity(len);
-    for _ in 0..len {
-        let v = match mode {
-            0 => tc.draw(gs::sampled_from(&f16_edges)).to_f64(),
-            1 => {
-                if tc.draw(gs::booleans()) {
-                    f64::from(tc.draw(gs::sampled_from(&f32_edges)))
-                } else {
-                    f64::from(f32::from_bits(tc.draw(gs::integers::<u32>())))
-                }
-            }
-            2 => {
-                if tc.draw(gs::booleans()) {
-                    f64::from(tc.draw(gs::sampled_from(&f32_edges)))
-                } else {
-                    f64::from_bits(tc.draw(gs::integers::<u64>()))
-                }
-            }
-            _ => f64::from_bits(tc.draw(gs::integers::<u64>())),
-        };
-        values.push(v);
-    }
-
+    let draw_f32 = tc.draw(gs::booleans());
     let validity = if tc.draw(gs::booleans()) {
         Validity::NonNullable
     } else {
@@ -271,36 +295,114 @@ fn test_encode_float_hegel_bit_exact_and_ops(tc: TestCase) {
     let mask = validity
         .execute_mask(len, &mut ctx)
         .vortex_expect("valid mask");
-    let input = PrimitiveArray::new(Buffer::from(values.clone()), validity);
-    let encoded = WidenArray::encode_float(input.clone(), &mut ctx).vortex_expect("encode_float");
+    let valid_bits = mask.to_bit_buffer();
 
-    let all_fit_f16 = (0..len).all(|i| !mask.value(i) || f64_fits_in_f16(values[i]));
-    let all_fit_f32 = (0..len).all(|i| !mask.value(i) || f64_fits_in_f32(values[i]));
-    let expected_ptype = if all_fit_f16 {
-        PType::F16
-    } else if all_fit_f32 {
-        PType::F32
-    } else {
-        PType::F64
-    };
-    assert_eq!(stored_ptype(&encoded), expected_ptype);
-    assert_eq!(encoded.is::<Widen>(), expected_ptype != PType::F64);
-
-    let decoded = encoded
-        .clone()
-        .execute::<PrimitiveArray>(&mut ctx)
-        .vortex_expect("decode float widen");
-    for (idx, (&actual, &expected)) in decoded.as_slice::<f64>().iter().zip(&values).enumerate() {
-        if mask.value(idx) {
-            assert_eq!(
-                actual.to_bits(),
-                expected.to_bits(),
-                "bit mismatch at row {idx}"
-            );
+    let (input, encoded) = if draw_f32 {
+        let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+        let mut values = Vec::with_capacity(len);
+        for _ in 0..len {
+            let v = match mode {
+                0 => tc.draw(gs::sampled_from(&f16_edges)).to_f32(),
+                1 => {
+                    if tc.draw(gs::booleans()) {
+                        tc.draw(gs::sampled_from(&f32_edges))
+                    } else {
+                        f32::from_bits(tc.draw(gs::integers::<u32>()))
+                    }
+                }
+                _ => f32::from_bits(tc.draw(gs::integers::<u32>())),
+            };
+            values.push(v);
         }
-    }
 
-    if !values.is_empty() {
+        let input = PrimitiveArray::new(Buffer::from(values.clone()), validity);
+        let encoded =
+            WidenArray::encode_float(input.clone(), &mut ctx).vortex_expect("encode_float");
+
+        let mut all_fit_f16 = true;
+        valid_bits.for_each_set_index(|i| {
+            all_fit_f16 &= oracle_f32_fits_f16(values[i]);
+        });
+        let expected_ptype = if all_fit_f16 { PType::F16 } else { PType::F32 };
+        assert_eq!(stored_ptype(&encoded), expected_ptype);
+        assert_eq!(encoded.is::<Widen>(), expected_ptype != PType::F32);
+
+        let decoded = encoded
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)
+            .vortex_expect("decode float widen");
+        let actual = decoded.as_slice::<f32>();
+        valid_bits.for_each_set_index(|i| {
+            assert_eq!(
+                actual[i].to_bits(),
+                values[i].to_bits(),
+                "f32 bit mismatch at row {i}"
+            );
+        });
+        (input, encoded)
+    } else {
+        // Pick a whole-array mode so f16-only, f32-only, and mixed/arbitrary f64 arrays are all
+        // exercised, while still allowing arbitrary f64 bits and edge values.
+        let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(3));
+        let mut values = Vec::with_capacity(len);
+        for _ in 0..len {
+            let v = match mode {
+                0 => tc.draw(gs::sampled_from(&f16_edges)).to_f64(),
+                1 => {
+                    if tc.draw(gs::booleans()) {
+                        f64::from(tc.draw(gs::sampled_from(&f32_edges)))
+                    } else {
+                        f64::from(f32::from_bits(tc.draw(gs::integers::<u32>())))
+                    }
+                }
+                2 => {
+                    if tc.draw(gs::booleans()) {
+                        f64::from(tc.draw(gs::sampled_from(&f32_edges)))
+                    } else {
+                        f64::from_bits(tc.draw(gs::integers::<u64>()))
+                    }
+                }
+                _ => f64::from_bits(tc.draw(gs::integers::<u64>())),
+            };
+            values.push(v);
+        }
+
+        let input = PrimitiveArray::new(Buffer::from(values.clone()), validity);
+        let encoded =
+            WidenArray::encode_float(input.clone(), &mut ctx).vortex_expect("encode_float");
+
+        let mut all_fit_f16 = true;
+        let mut all_fit_f32 = true;
+        valid_bits.for_each_set_index(|i| {
+            all_fit_f16 &= oracle_f64_fits_f16(values[i]);
+            all_fit_f32 &= oracle_f64_fits_f32(values[i]);
+        });
+        let expected_ptype = if all_fit_f16 {
+            PType::F16
+        } else if all_fit_f32 {
+            PType::F32
+        } else {
+            PType::F64
+        };
+        assert_eq!(stored_ptype(&encoded), expected_ptype);
+        assert_eq!(encoded.is::<Widen>(), expected_ptype != PType::F64);
+
+        let decoded = encoded
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)
+            .vortex_expect("decode float widen");
+        let actual = decoded.as_slice::<f64>();
+        valid_bits.for_each_set_index(|i| {
+            assert_eq!(
+                actual[i].to_bits(),
+                values[i].to_bits(),
+                "f64 bit mismatch at row {i}"
+            );
+        });
+        (input, encoded)
+    };
+
+    if len > 0 {
         check_encoding_roundtrip_and_ops(
             &tc,
             &encoded,
@@ -312,95 +414,112 @@ fn test_encode_float_hegel_bit_exact_and_ops(tc: TestCase) {
     }
 }
 
-#[rstest]
-#[case::lossy_f64_to_f32(PrimitiveArray::from_iter([1.0_f64, 0.1_f64]), PType::F32)]
-#[case::snan_f64_to_f32(PrimitiveArray::from_iter([1.0_f64, f64::from_bits(0x7ff0_0000_0000_0001)]), PType::F32)]
-#[case::lossy_f32_to_f16(PrimitiveArray::from_iter([1.0_f32, 0.1_f32]), PType::F16)]
-#[case::neg_nan_f64_to_f16(PrimitiveArray::from_iter([1.0_f64, -f64::NAN]), PType::F16)]
-fn test_narrow_float_values_rejects_lossy_and_non_canonical_nan(
-    #[case] input: PrimitiveArray,
-    #[case] target: PType,
-) -> VortexResult<()> {
+#[test]
+fn test_encode_float_selection_and_rejection() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let mask = input.validity()?.execute_mask(input.len(), &mut ctx)?;
-    assert!(narrow_float_values(&input, target, &mask).is_err());
-    Ok(())
-}
 
-#[rstest]
-#[case::inexact_decimal(vec![0.0_f64, 0.1_f64, 1.0_f64])]
-#[case::overflow_f32(vec![1.0_f64, 1e100_f64])]
-#[case::underflow_f32(vec![1.0_f64, 1e-100_f64])]
-#[case::f64_max(vec![f64::MAX])]
-#[case::non_f32_qnan_payload(vec![1.0_f64, f64::from_bits(0x7ff8_0000_0000_0001)])]
-#[case::f64_neg_nan(vec![1.0_f64, -f64::NAN])]
-#[case::f64_snan_low(vec![1.0_f64, f64::from_bits(0x7ff0_0000_0000_0001)])]
-#[case::f64_snan_aligned(vec![1.0_f64, f64::from_bits(0x7ff0_0000_2000_0000)])]
-fn test_encode_float_f64_rejects_lossy_and_snan(#[case] values: Vec<f64>) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let input = PrimitiveArray::from_iter(values);
-    let encoded = WidenArray::encode_float(input.clone(), &mut ctx)?;
-
-    assert_eq!(stored_ptype(&encoded), PType::F64);
-    assert!(!encoded.is::<Widen>());
-    assert_arrays_eq!(encoded, input, &mut ctx);
-
-    Ok(())
-}
-
-#[rstest]
-#[case::f16_exact(
-    PrimitiveArray::from_iter(f16_edge_values().into_iter().map(f16::to_f32).collect::<Vec<_>>()),
-    PType::F16,
-)]
-#[case::f32_inexact(PrimitiveArray::from_iter([0.1_f32, 1.0_f32]), PType::F32)]
-#[case::f32_non_f16_qnan(PrimitiveArray::from_iter([1.0_f32, f32::from_bits(0x7fc0_0001)]), PType::F32)]
-#[case::f32_neg_nan(PrimitiveArray::from_iter([1.0_f32, -f32::NAN]), PType::F32)]
-#[case::f32_snan(PrimitiveArray::from_iter([1.0_f32, f32::from_bits(0x7f80_2000)]), PType::F32)]
-#[case::f16_unchanged(PrimitiveArray::from_iter([f16::ONE, f16::NEG_ZERO]), PType::F16)]
-#[case::empty_f64(PrimitiveArray::empty::<f64>(Nullability::NonNullable), PType::F16)]
-#[case::empty_f32(PrimitiveArray::empty::<f32>(Nullability::Nullable), PType::F16)]
-#[case::all_null_f64(
-    PrimitiveArray::new(buffer![0.1_f64, f64::from_bits(0x7ff0_0000_0000_0001)], Validity::AllInvalid),
-    PType::F16,
-)]
-#[case::null_payloads_ignored_and_zeroed(
-    PrimitiveArray::new(
-        buffer![0.1_f64, 1.5_f64, f64::from_bits(0x7ff0_0000_0000_0001)],
-        Validity::from_iter([false, true, false]),
-    ),
-    PType::F16,
-)]
-fn test_encode_float_selection(
-    #[case] input: PrimitiveArray,
-    #[case] expected_stored: PType,
-) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let encoded = WidenArray::encode_float(input.clone(), &mut ctx)?;
-
-    assert_eq!(stored_ptype(&encoded), expected_stored);
-    assert_eq!(encoded.dtype(), input.dtype());
-    assert_arrays_eq!(encoded, input, &mut ctx);
-
-    // Null slots in a narrowed child are zeroed so signaling NaNs cannot leak into the child.
-    if let Some(w) = encoded.as_opt::<Widen>()
-        && w.values().dtype().as_ptype() == PType::F16
-        && input.len() == 3
-    {
-        let child = w.values().as_::<Primitive>();
-        assert_eq!(child.as_slice::<f16>()[0].to_bits(), 0);
-        assert_eq!(child.as_slice::<f16>()[2].to_bits(), 0);
+    // `narrow_float_values` rejects lossy and non-canonical NaN inputs.
+    for (input, target) in [
+        (PrimitiveArray::from_iter([1.0_f64, 0.1_f64]), PType::F32),
+        (
+            PrimitiveArray::from_iter([1.0_f64, f64::from_bits(0x7ff0_0000_0000_0001)]),
+            PType::F32,
+        ),
+        (PrimitiveArray::from_iter([1.0_f32, 0.1_f32]), PType::F16),
+        (PrimitiveArray::from_iter([1.0_f64, -f64::NAN]), PType::F16),
+    ] {
+        let mask = input.validity()?.execute_mask(input.len(), &mut ctx)?;
+        assert!(narrow_float_values(&input, target, &mask).is_err());
     }
 
-    Ok(())
-}
+    // `encode_float` keeps f64 unchanged on lossy values, non-canonical qNaN, -NaN, and sNaN.
+    for values in [
+        vec![0.0_f64, 0.1_f64, 1.0_f64],
+        vec![1.0_f64, 1e100_f64],
+        vec![1.0_f64, 1e-100_f64],
+        vec![f64::MAX],
+        vec![1.0_f64, f64::from_bits(0x7ff8_0000_0000_0001)],
+        vec![1.0_f64, -f64::NAN],
+        vec![1.0_f64, f64::from_bits(0x7ff0_0000_0000_0001)],
+        vec![1.0_f64, f64::from_bits(0x7ff0_0000_2000_0000)],
+    ] {
+        let input = PrimitiveArray::from_iter(values);
+        let encoded = WidenArray::encode_float(input.clone(), &mut ctx)?;
+        assert_eq!(stored_ptype(&encoded), PType::F64);
+        assert!(!encoded.is::<Widen>());
+        assert_arrays_eq!(encoded, input, &mut ctx);
+    }
 
-#[test]
-fn test_encode_float_rejects_integer() {
-    let mut ctx = SESSION.create_execution_ctx();
+    // Target selection across f32, f16, empty, all-null, and null-payload zeroing.
+    let selection_cases = [
+        (
+            PrimitiveArray::from_iter(
+                f16_edge_values()
+                    .into_iter()
+                    .map(f16::to_f32)
+                    .collect::<Vec<_>>(),
+            ),
+            PType::F16,
+        ),
+        (PrimitiveArray::from_iter([0.1_f32, 1.0_f32]), PType::F32),
+        (
+            PrimitiveArray::from_iter([1.0_f32, f32::from_bits(0x7fc0_0001)]),
+            PType::F32,
+        ),
+        (PrimitiveArray::from_iter([1.0_f32, -f32::NAN]), PType::F32),
+        (
+            PrimitiveArray::from_iter([1.0_f32, f32::from_bits(0x7f80_2000)]),
+            PType::F32,
+        ),
+        (
+            PrimitiveArray::from_iter([f16::ONE, f16::NEG_ZERO]),
+            PType::F16,
+        ),
+        (
+            PrimitiveArray::empty::<f64>(Nullability::NonNullable),
+            PType::F16,
+        ),
+        (
+            PrimitiveArray::empty::<f32>(Nullability::Nullable),
+            PType::F16,
+        ),
+        (
+            PrimitiveArray::new(
+                buffer![0.1_f64, f64::from_bits(0x7ff0_0000_0000_0001)],
+                Validity::AllInvalid,
+            ),
+            PType::F16,
+        ),
+        (
+            PrimitiveArray::new(
+                buffer![0.1_f64, 1.5_f64, f64::from_bits(0x7ff0_0000_0000_0001)],
+                Validity::from_iter([false, true, false]),
+            ),
+            PType::F16,
+        ),
+    ];
+    for (input, expected_stored) in selection_cases {
+        let encoded = WidenArray::encode_float(input.clone(), &mut ctx)?;
+        assert_eq!(stored_ptype(&encoded), expected_stored);
+        assert_eq!(encoded.dtype(), input.dtype());
+        assert_arrays_eq!(encoded, input, &mut ctx);
+
+        // Null slots in a narrowed child are zeroed so signaling NaNs cannot leak into the child.
+        if let Some(w) = encoded.as_opt::<Widen>()
+            && w.values().dtype().as_ptype() == PType::F16
+            && input.len() == 3
+        {
+            let child = w.values().as_::<Primitive>();
+            assert_eq!(child.as_slice::<f16>()[0].to_bits(), 0);
+            assert_eq!(child.as_slice::<f16>()[2].to_bits(), 0);
+        }
+    }
+
     let error = WidenArray::encode_float(PrimitiveArray::from_iter([1i32, 2, 3]), &mut ctx)
         .expect_err("encode_float must reject integers");
     assert!(error.to_string().contains("floating-point"), "{error}");
+
+    Ok(())
 }
 
 #[test]
@@ -430,22 +549,12 @@ fn test_float_execute_encoded_dict_child() -> VortexResult<()> {
     Ok(())
 }
 
-#[rstest]
-#[case::exact_neg_zero(-0.0_f64, true)]
-#[case::exact_subnormal(f64::from(f32::from_bits(1)), true)]
-#[case::exact_infinity(f64::INFINITY, true)]
-#[case::in_between_decimal(0.1_f64, false)]
-#[case::above_f32_max(f64::from(f32::MAX).next_up(), false)]
-#[case::subnormal_gap(1e-100_f64, false)]
-#[case::canonical_nan(f64::NAN, false)]
-#[case::neg_nan(-f64::NAN, false)]
-#[case::snan(f64::from_bits(0x7ff0_0000_0000_0001), false)]
-fn test_compare_f32_widen_to_f64_constant_pushdown_and_decline(
-    #[case] constant: f64,
-    #[case] pushes_down: bool,
-) -> VortexResult<()> {
+#[test]
+fn test_float_compare_constants_and_widens() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let array = widen(
+
+    // f32 -> f64 constant pushdown vs decline across exact, in-between, and NaN constants.
+    let f32_widen = widen(
         PrimitiveArray::from_option_iter(
             f32_edge_values()
                 .into_iter()
@@ -454,24 +563,30 @@ fn test_compare_f32_widen_to_f64_constant_pushdown_and_decline(
         ),
         PType::F64,
     );
-    let rhs = ConstantArray::new(constant, array.len()).into_array();
-
-    let pushed = Widen::compare(array.as_view(), &rhs, CompareOperator::Lt, &mut ctx)?;
-    assert_eq!(pushed.is_some(), pushes_down);
-
-    let array = array.into_array();
-    for op in ALL_COMPARE_OPERATORS {
-        assert_compare_matches_canonical(&array, &rhs, op, &mut ctx)?;
+    let f32_widen_arr = f32_widen.clone().into_array();
+    for (constant, pushes_down) in [
+        (-0.0_f64, true),
+        (0.0_f64, true),
+        (f64::from(f32::from_bits(1)), true),
+        (f64::INFINITY, true),
+        (0.1_f64, false),
+        (f64::from(f32::MAX).next_up(), false),
+        (1e-100_f64, false),
+        (f64::NAN, false),
+        (-f64::NAN, false),
+        (f64::from_bits(0x7ff0_0000_0000_0001), false),
+    ] {
+        let rhs = ConstantArray::new(constant, f32_widen.len()).into_array();
+        let pushed = Widen::compare(f32_widen.as_view(), &rhs, CompareOperator::Lt, &mut ctx)?;
+        assert_eq!(pushed.is_some(), pushes_down);
+        for op in ALL_COMPARE_OPERATORS {
+            assert_float_compare_matches_canonical(&f32_widen_arr, &rhs, op, &mut ctx)?;
+        }
     }
 
-    Ok(())
-}
-
-#[test]
-fn test_compare_f16_widen_constants_and_constant_folding() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
+    // f16 -> f64 and f16 -> f32 constants across all CompareModes.
     let f16_to_f64 = widen(Buffer::from(f16_edge_values()), PType::F64).into_array();
-    let f64_constants = [
+    for c in [
         f64::NEG_INFINITY,
         -1e10_f64,
         f16::MIN.to_f64().next_down(),
@@ -490,16 +605,15 @@ fn test_compare_f16_widen_constants_and_constant_folding() -> VortexResult<()> {
         f64::INFINITY,
         f64::NAN,
         -f64::NAN,
-    ];
-    for c in f64_constants {
+    ] {
         let rhs = ConstantArray::new(c, f16_to_f64.len()).into_array();
         for op in ALL_COMPARE_OPERATORS {
-            assert_compare_matches_canonical(&f16_to_f64, &rhs, op, &mut ctx)?;
+            assert_float_compare_matches_canonical(&f16_to_f64, &rhs, op, &mut ctx)?;
         }
     }
 
     let f16_to_f32 = widen(Buffer::from(f16_edge_values()), PType::F32).into_array();
-    let f32_constants = [
+    for c in [
         f32::NEG_INFINITY,
         -1e10_f32,
         f16::MIN.to_f32(),
@@ -514,20 +628,14 @@ fn test_compare_f16_widen_constants_and_constant_folding() -> VortexResult<()> {
         f32::INFINITY,
         f32::NAN,
         -f32::NAN,
-    ];
-    for c in f32_constants {
+    ] {
         let rhs = ConstantArray::new(c, f16_to_f32.len()).into_array();
         for op in ALL_COMPARE_OPERATORS {
-            assert_compare_matches_canonical(&f16_to_f32, &rhs, op, &mut ctx)?;
+            assert_float_compare_matches_canonical(&f16_to_f32, &rhs, op, &mut ctx)?;
         }
     }
 
-    Ok(())
-}
-
-#[test]
-fn test_compare_two_float_widens() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
+    // Comparing two float Widens (f16 -> f64 vs f32 -> f64) across all CompareModes.
     let lhs = widen(
         PrimitiveArray::from_option_iter([
             Some(-f16::NAN),
@@ -556,20 +664,19 @@ fn test_compare_two_float_widens() -> VortexResult<()> {
         PType::F64,
     )
     .into_array();
-
     assert_eq!(
         ptype_holding_both_values(lhs.as_::<Widen>(), rhs.as_::<Widen>()),
         Some(PType::F32)
     );
     for op in ALL_COMPARE_OPERATORS {
-        assert_compare_matches_canonical(&lhs, &rhs, op, &mut ctx)?;
+        assert_float_compare_matches_canonical(&lhs, &rhs, op, &mut ctx)?;
     }
 
     Ok(())
 }
 
 #[test]
-fn test_float_cast_rules() -> VortexResult<()> {
+fn test_float_cast_and_fill_null() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let f16_to_f64 = widen(
         PrimitiveArray::from_option_iter([
@@ -626,15 +733,13 @@ fn test_float_cast_rules() -> VortexResult<()> {
     let expected = canonical(&f32_to_f64, &mut ctx)?.cast(PType::F16.into())?;
     assert_arrays_eq!(to_f16, expected, &mut ctx);
 
-    // Out-of-range float-to-int fails just like canonical.
+    // Out-of-range float-to-int and float-to-decimal fail just like canonical.
     let big = widen(buffer![1e20_f32], PType::F64).into_array();
     assert!(
         big.cast(PType::I32.into())?
             .execute::<Canonical>(&mut ctx)
             .is_err()
     );
-
-    // Float-to-decimal fails just like canonical.
     let dec = DType::Decimal(DecimalDType::new(18, 2), Nullability::NonNullable);
     assert!(
         f32_to_f64
@@ -643,58 +748,64 @@ fn test_float_cast_rules() -> VortexResult<()> {
             .is_err()
     );
 
-    Ok(())
-}
-
-#[rstest]
-#[case::fits_f16(Scalar::primitive(0.5_f64, Nullability::NonNullable), PType::F16)]
-#[case::neg_zero(Scalar::primitive(-0.0_f64, Nullability::NonNullable), PType::F16)]
-#[case::infinity(Scalar::primitive(f64::INFINITY, Nullability::NonNullable), PType::F16)]
-#[case::quiet_nan(Scalar::primitive(f64::NAN, Nullability::NonNullable), PType::F16)]
-#[case::needs_f32(Scalar::primitive(100_000.0_f64, Nullability::NonNullable), PType::F32)]
-#[case::needs_f64(Scalar::primitive(0.1_f64, Nullability::NonNullable), PType::F64)]
-#[case::snan_needs_f64(
-    Scalar::primitive(f64::from_bits(0x7ff0_0000_0000_0001), Nullability::NonNullable),
-    PType::F64
-)]
-fn test_float_fill_null(
-    #[case] fill_value: Scalar,
-    #[case] expected_stored: PType,
-) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
+    // `fill_null` selects the narrowest float type holding both child values and fill scalar.
     let array = widen(
         PrimitiveArray::from_option_iter([Some(f16::from_f32(-1.5)), None, Some(f16::ONE)]),
         PType::F64,
     )
     .into_array();
-
-    assert_eq!(
-        ptype_holding_values_and_scalar(array.as_::<Widen>(), &fill_value),
-        Some(expected_stored)
-    );
-
-    let filled = array
-        .clone()
-        .fill_null(fill_value.clone())?
-        .optimize_ctx(&SESSION)?;
-    assert_eq!(stored_ptype(&filled), expected_stored);
-    let expected = canonical(&array, &mut ctx)?.fill_null(fill_value)?;
-    assert_arrays_eq!(filled, expected, &mut ctx);
-
-    Ok(())
-}
-
-#[test]
-fn test_ptype_holding_values_and_null_float_scalar() {
-    let array = widen(
-        PrimitiveArray::from_option_iter([Some(f16::from_f32(-1.5)), None, Some(f16::ONE)]),
-        PType::F64,
-    );
     let null_scalar = Scalar::null(DType::Primitive(PType::F64, Nullability::Nullable));
     assert_eq!(
-        ptype_holding_values_and_scalar(array.as_view(), &null_scalar),
+        ptype_holding_values_and_scalar(array.as_::<Widen>(), &null_scalar),
         Some(PType::F16)
     );
+    for (fill_value, expected_stored) in [
+        (
+            Scalar::primitive(0.5_f64, Nullability::NonNullable),
+            PType::F16,
+        ),
+        (
+            Scalar::primitive(-0.0_f64, Nullability::NonNullable),
+            PType::F16,
+        ),
+        (
+            Scalar::primitive(f64::INFINITY, Nullability::NonNullable),
+            PType::F16,
+        ),
+        (
+            Scalar::primitive(f64::NAN, Nullability::NonNullable),
+            PType::F16,
+        ),
+        (
+            Scalar::primitive(100_000.0_f64, Nullability::NonNullable),
+            PType::F32,
+        ),
+        (
+            Scalar::primitive(0.1_f64, Nullability::NonNullable),
+            PType::F64,
+        ),
+        (
+            Scalar::primitive(
+                f64::from_bits(0x7ff0_0000_0000_0001),
+                Nullability::NonNullable,
+            ),
+            PType::F64,
+        ),
+    ] {
+        assert_eq!(
+            ptype_holding_values_and_scalar(array.as_::<Widen>(), &fill_value),
+            Some(expected_stored)
+        );
+        let filled = array
+            .clone()
+            .fill_null(fill_value.clone())?
+            .optimize_ctx(&SESSION)?;
+        assert_eq!(stored_ptype(&filled), expected_stored);
+        let expected = canonical(&array, &mut ctx)?.fill_null(fill_value)?;
+        assert_arrays_eq!(filled, expected, &mut ctx);
+    }
+
+    Ok(())
 }
 
 #[test]
