@@ -31,6 +31,7 @@ use crate::array::pivco_id;
 use crate::codec::DEFAULT_BLOCK_SHIFT;
 use crate::codec::MAX_BLOCK_SHIFT;
 use crate::codec::MIN_BLOCK_SHIFT;
+use crate::codec::PivcoBlockOffset;
 use crate::tree::EMPTY_TREE_BYTES;
 use crate::tree::PivcoTree;
 
@@ -114,7 +115,7 @@ impl ArrayPlugin for PivcoPlugin {
             metadata.offset
         );
         let offset = u16::try_from(metadata.offset)?;
-        checked_num_blocks_for(block_shift, offset, len)?;
+        let expected_blocks = checked_num_blocks_for(block_shift, offset, len)?;
         vortex_ensure!(
             usize::try_from(metadata.last_block_len).is_ok_and(|n| n <= block_values),
             "PivcoMetadata last_block_len {} must be <= {block_values}",
@@ -168,6 +169,38 @@ impl ArrayPlugin for PivcoPlugin {
             buffers[1].clone(),
             buffers[2].clone(),
         )?;
-        Ok(Pivco::try_new(dtype.clone(), len, data, validity)?.into_array())
+        let array = Pivco::try_new(dtype.clone(), len, data, validity)?;
+        if len > 0 && buffers[0].is_on_host() {
+            let headers_bytes = buffers[0].as_host();
+            let has_extra_bits = array.data().has_extra_bits();
+            let first = PivcoBlockOffset::read_at(headers_bytes.as_ref(), 0, has_extra_bits);
+            vortex_ensure_eq!(
+                first.tree_byte_offset,
+                0,
+                "Serialized PivcoArray hdr[0].tree_byte_offset must be 0"
+            );
+            if has_extra_bits {
+                vortex_ensure_eq!(
+                    first.raw_word_offset,
+                    0,
+                    "Serialized PivcoArray hdr[0].raw_word_offset must be 0"
+                );
+            }
+            let last =
+                PivcoBlockOffset::read_at(headers_bytes.as_ref(), expected_blocks, has_extra_bits);
+            vortex_ensure_eq!(
+                last.tree_byte_offset as usize,
+                buffers[1].len(),
+                "Serialized PivcoArray hdr[B].tree_byte_offset must equal tree_payload length"
+            );
+            if has_extra_bits {
+                vortex_ensure_eq!(
+                    last.raw_word_offset as usize,
+                    buffers[2].len() / 8,
+                    "Serialized PivcoArray hdr[B].raw_word_offset must equal raw_bits word length"
+                );
+            }
+        }
+        Ok(array.into_array())
     }
 }

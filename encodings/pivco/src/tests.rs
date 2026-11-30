@@ -1307,3 +1307,164 @@ fn test_pivco_conformance(
     test_cast_conformance(&encoded, &mut ctx);
     Ok(())
 }
+
+#[test]
+fn test_deserialize_rejects_non_canonical_non_empty_offsets_and_trailing_bytes() -> VortexResult<()>
+{
+    let mut ctx = SESSION.create_execution_ctx();
+    let input =
+        PrimitiveArray::from_iter((0..128u32).map(|i| if i % 5 == 0 { 1000 + i } else { i % 4 }));
+    let encoded = Pivco::encode(&input, &mut ctx)?.into_array();
+    let serialized = PivcoPlugin
+        .serialize(&encoded, &SESSION)?
+        .vortex_expect("serialize pivco");
+    let dtype = encoded.dtype();
+    let len = encoded.len();
+
+    let base_bufs: Vec<BufferHandle> = serialized
+        .buffers
+        .iter()
+        .cloned()
+        .map(BufferHandle::new_host)
+        .collect();
+    // Sanity check: unmodified serialized form deserializes cleanly.
+    drop(PivcoPlugin.deserialize(
+        ArrayDeserialization::new(
+            crate::pivco_id(),
+            dtype,
+            len,
+            &serialized.metadata,
+            &base_bufs,
+            &[],
+        ),
+        &SESSION,
+    )?);
+
+    // 1. Trailing bytes in `tree_payload` after `hdr[B].tree_byte_offset`.
+    let mut padded_tree = ByteBufferMut::with_capacity_aligned(
+        serialized.buffers[1].len() + 4,
+        Alignment::of::<u32>(),
+    );
+    padded_tree.extend_from_slice(serialized.buffers[1].as_ref());
+    padded_tree.extend_from_slice(&[0u8; 4]);
+    let bufs_trailing_tree = [
+        base_bufs[0].clone(),
+        BufferHandle::new_host(padded_tree.freeze()),
+        base_bufs[2].clone(),
+    ];
+    assert!(
+        PivcoPlugin
+            .deserialize(
+                ArrayDeserialization::new(
+                    crate::pivco_id(),
+                    dtype,
+                    len,
+                    &serialized.metadata,
+                    &bufs_trailing_tree,
+                    &[],
+                ),
+                &SESSION,
+            )
+            .is_err()
+    );
+
+    // 2. Trailing 8-byte word in `raw_bits` after `hdr[B].raw_word_offset * 8`.
+    let mut padded_raw = ByteBufferMut::with_capacity_aligned(
+        serialized.buffers[2].len() + 8,
+        Alignment::of::<u64>(),
+    );
+    padded_raw.extend_from_slice(serialized.buffers[2].as_ref());
+    padded_raw.extend_from_slice(&[0u8; 8]);
+    let bufs_trailing_raw = [
+        base_bufs[0].clone(),
+        base_bufs[1].clone(),
+        BufferHandle::new_host(padded_raw.freeze()),
+    ];
+    assert!(
+        PivcoPlugin
+            .deserialize(
+                ArrayDeserialization::new(
+                    crate::pivco_id(),
+                    dtype,
+                    len,
+                    &serialized.metadata,
+                    &bufs_trailing_raw,
+                    &[],
+                ),
+                &SESSION,
+            )
+            .is_err()
+    );
+
+    // 3. Non-zero `hdr[0].tree_byte_offset` (hidden base offset with matching 4-byte prefix).
+    let mut shifted_hdr_tree =
+        ByteBufferMut::with_capacity_aligned(serialized.buffers[0].len(), Alignment::of::<u32>());
+    shifted_hdr_tree.extend_from_slice(serialized.buffers[0].as_ref());
+    for entry in shifted_hdr_tree.as_chunks_mut::<8>().0 {
+        let tree_off = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) + 4;
+        entry[0..4].copy_from_slice(&tree_off.to_le_bytes());
+    }
+    let mut prefixed_tree = ByteBufferMut::with_capacity_aligned(
+        serialized.buffers[1].len() + 4,
+        Alignment::of::<u32>(),
+    );
+    prefixed_tree.extend_from_slice(&[0u8; 4]);
+    prefixed_tree.extend_from_slice(serialized.buffers[1].as_ref());
+    let bufs_nonzero_tree = [
+        BufferHandle::new_host(shifted_hdr_tree.freeze()),
+        BufferHandle::new_host(prefixed_tree.freeze()),
+        base_bufs[2].clone(),
+    ];
+    assert!(
+        PivcoPlugin
+            .deserialize(
+                ArrayDeserialization::new(
+                    crate::pivco_id(),
+                    dtype,
+                    len,
+                    &serialized.metadata,
+                    &bufs_nonzero_tree,
+                    &[],
+                ),
+                &SESSION,
+            )
+            .is_err()
+    );
+
+    // 4. Non-zero `hdr[0].raw_word_offset` (hidden base offset with matching 8-byte prefix).
+    let mut shifted_hdr_raw =
+        ByteBufferMut::with_capacity_aligned(serialized.buffers[0].len(), Alignment::of::<u32>());
+    shifted_hdr_raw.extend_from_slice(serialized.buffers[0].as_ref());
+    for entry in shifted_hdr_raw.as_chunks_mut::<8>().0 {
+        let raw_off = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]) + 1;
+        entry[4..8].copy_from_slice(&raw_off.to_le_bytes());
+    }
+    let mut prefixed_raw = ByteBufferMut::with_capacity_aligned(
+        serialized.buffers[2].len() + 8,
+        Alignment::of::<u64>(),
+    );
+    prefixed_raw.extend_from_slice(&[0u8; 8]);
+    prefixed_raw.extend_from_slice(serialized.buffers[2].as_ref());
+    let bufs_nonzero_raw = [
+        BufferHandle::new_host(shifted_hdr_raw.freeze()),
+        base_bufs[1].clone(),
+        BufferHandle::new_host(prefixed_raw.freeze()),
+    ];
+    assert!(
+        PivcoPlugin
+            .deserialize(
+                ArrayDeserialization::new(
+                    crate::pivco_id(),
+                    dtype,
+                    len,
+                    &serialized.metadata,
+                    &bufs_nonzero_raw,
+                    &[],
+                ),
+                &SESSION,
+            )
+            .is_err()
+    );
+
+    Ok(())
+}
