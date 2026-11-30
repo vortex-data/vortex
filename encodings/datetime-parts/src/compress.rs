@@ -674,74 +674,64 @@ mod tests {
     }
 
     #[test]
-    fn test_split_v2_ignores_dirty_null_slots_for_divisor() -> VortexResult<()> {
+    fn test_split_v2_subseconds_divisor_selection() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         // Valid rows are all ms-precision in a µs timestamp; null slots hold arbitrary
-        // non-multiple garbage (including negative values).
-        let values = PrimitiveArray::new(
-            buffer![
-                1_700_000_000_000_000i64,
-                1_700_000_000_123_456, // null slot: not multiple of 1_000
-                1_700_000_001_500_000,
-                -987_654_321, // null slot: negative non-multiple
-                -86_400_250_000,
-            ],
-            Validity::from_iter([true, false, true, false, true]),
-        );
-        let temporal = TemporalArray::new_timestamp(
-            values.into_array(),
+        // non-multiple garbage (including negative values) and must be zeroed.
+        let dirty_scaled = TemporalArray::new_timestamp(
+            PrimitiveArray::new(
+                buffer![
+                    1_700_000_000_000_000i64,
+                    1_700_000_000_123_456, // null slot: not multiple of 1_000
+                    1_700_000_001_500_000,
+                    -987_654_321, // null slot: negative non-multiple
+                    -86_400_250_000,
+                ],
+                Validity::from_iter([true, false, true, false, true]),
+            )
+            .into_array(),
             TimeUnit::Microseconds,
             Some("UTC".into()),
         );
-        let parts = DateTimeParts::try_from_temporal_v2(temporal.clone(), &mut ctx)?;
+        let parts = DateTimeParts::try_from_temporal_v2(dirty_scaled.clone(), &mut ctx)?;
         assert_eq!(parts.subseconds_divisor(), 1_000);
-        // Null slots in scaled subseconds are zeroed so garbage does not leak.
         let sub_prim = parts
             .subseconds()
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)?;
         assert_eq!(sub_prim.as_slice::<i32>(), &[0, 0, 500, 0, -250]);
-        assert_arrays_eq!(parts, temporal, &mut ctx);
-        Ok(())
-    }
+        assert_arrays_eq!(parts, dirty_scaled, &mut ctx);
 
-    #[test]
-    fn test_split_v2_all_zero_valid_subseconds_stays_v1_divisor() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = PrimitiveArray::new(
-            buffer![
-                1_700_000_000_000_000i64,
-                1_700_000_000_123_456, // null slot with non-zero garbage
-                1_700_000_005_000_000,
-            ],
-            Validity::from_iter([true, false, true]),
+        // All-zero valid subseconds (with dirty null garbage) stay at divisor 1 with constant 0.
+        let zero_valid = TemporalArray::new_timestamp(
+            PrimitiveArray::new(
+                buffer![
+                    1_700_000_000_000_000i64,
+                    1_700_000_000_123_456, // null slot with non-zero garbage
+                    1_700_000_005_000_000,
+                ],
+                Validity::from_iter([true, false, true]),
+            )
+            .into_array(),
+            TimeUnit::Microseconds,
+            None,
         );
-        let temporal =
-            TemporalArray::new_timestamp(values.into_array(), TimeUnit::Microseconds, None);
-        let parts = DateTimeParts::try_from_temporal_v2(temporal.clone(), &mut ctx)?;
+        let parts = DateTimeParts::try_from_temporal_v2(zero_valid.clone(), &mut ctx)?;
         assert_eq!(parts.subseconds_divisor(), 1);
         assert!(parts.subseconds().as_constant().is_some());
-        assert_arrays_eq!(parts, temporal, &mut ctx);
-        Ok(())
-    }
+        assert_arrays_eq!(parts, zero_valid, &mut ctx);
 
-    #[rstest]
-    #[case::all_null(Validity::AllInvalid)]
-    #[case::empty(Validity::NonNullable)]
-    fn test_split_v2_empty_and_all_null_keep_divisor_one(
-        #[case] validity: Validity,
-    ) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = if matches!(validity, Validity::AllInvalid) {
-            PrimitiveArray::new(buffer![123i64, 456, 789], validity)
-        } else {
-            PrimitiveArray::from_iter(iter::empty::<i64>())
-        };
-        let temporal =
-            TemporalArray::new_timestamp(values.into_array(), TimeUnit::Nanoseconds, None);
-        let parts = DateTimeParts::try_from_temporal_v2(temporal.clone(), &mut ctx)?;
-        assert_eq!(parts.subseconds_divisor(), 1);
-        assert_arrays_eq!(parts, temporal, &mut ctx);
+        // All-null and empty arrays also keep divisor 1.
+        for values in [
+            PrimitiveArray::new(buffer![123i64, 456, 789], Validity::AllInvalid),
+            PrimitiveArray::from_iter(iter::empty::<i64>()),
+        ] {
+            let temporal =
+                TemporalArray::new_timestamp(values.into_array(), TimeUnit::Nanoseconds, None);
+            let parts = DateTimeParts::try_from_temporal_v2(temporal.clone(), &mut ctx)?;
+            assert_eq!(parts.subseconds_divisor(), 1);
+            assert_arrays_eq!(parts, temporal, &mut ctx);
+        }
         Ok(())
     }
 }

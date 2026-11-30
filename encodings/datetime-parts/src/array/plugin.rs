@@ -285,72 +285,66 @@ mod tests {
     }
 
     #[test]
-    fn test_timestamp_unscaled_uses_v1_wire_format() -> VortexResult<()> {
+    fn test_wire_format_roundtrips() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let temporal = TemporalArray::new_timestamp(
-            buffer![0i64, 86_400_000_123, -86_400_000_456].into_array(),
-            TimeUnit::Microseconds,
-            Some("UTC".into()),
-        );
-        let dtp = DateTimeParts::try_from_temporal_v2(temporal.clone(), &mut ctx)?;
-        assert_eq!(dtp.subseconds_divisor(), 1);
-
-        let (id, decoded) = serde_roundtrip(&dtp.into_array())?;
-        assert_eq!(id, datetime_parts_v1_id());
-        assert_eq!(decoded.as_::<DateTimeParts>().subseconds_divisor(), 1);
-        assert_arrays_eq!(decoded, temporal, &mut ctx);
-        Ok(())
-    }
-
-    #[test]
-    fn test_timestamp_scaled_uses_v2_wire_format() -> VortexResult<()> {
-        let cases: &[(TimeUnit, u32, &[i64])] = &[
-            (
-                TimeUnit::Microseconds,
-                1_000,
-                &[0, 1_000, 86_400_000_000 + 42_000, -500_000],
-            ),
-            (
-                TimeUnit::Nanoseconds,
-                1_000,
-                &[0, 1_000, 86_400_000_000_000 + 123_000, -7_000],
-            ),
-            (
-                TimeUnit::Nanoseconds,
-                1_000_000,
-                &[0, 1_000_000, 86_400_000_000_000 + 456_000_000, -9_000_000],
-            ),
-        ];
-        let mut ctx = SESSION.create_execution_ctx();
-        for &(unit, expected_divisor, values) in cases {
-            let temporal = TemporalArray::new_timestamp(
-                PrimitiveArray::from_iter(values.iter().copied()).into_array(),
-                unit,
-                Some("UTC".into()),
-            );
-            let dtp = DateTimeParts::try_from_temporal_v2(temporal.clone(), &mut ctx)?;
-            assert_eq!(dtp.subseconds_divisor(), expected_divisor);
-
-            let (id, decoded) = serde_roundtrip(&dtp.into_array())?;
-            assert_eq!(id, datetime_parts_v2_id());
-            assert_eq!(
-                decoded.as_::<DateTimeParts>().subseconds_divisor(),
-                expected_divisor
-            );
-            assert_arrays_eq!(decoded, temporal, &mut ctx);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_time_uses_v2_wire_format() -> VortexResult<()> {
         let cases = [
+            // Unscaled Timestamp stays on v1 wire format.
+            (
+                TemporalArray::new_timestamp(
+                    buffer![0i64, 86_400_000_123, -86_400_000_456].into_array(),
+                    TimeUnit::Microseconds,
+                    Some("UTC".into()),
+                ),
+                1u32,
+                datetime_parts_v1_id(),
+                false,
+            ),
+            // Scaled Timestamps use v2 wire format.
+            (
+                TemporalArray::new_timestamp(
+                    buffer![0i64, 1_000, 86_400_000_000 + 42_000, -500_000].into_array(),
+                    TimeUnit::Microseconds,
+                    Some("UTC".into()),
+                ),
+                1_000,
+                datetime_parts_v2_id(),
+                false,
+            ),
+            (
+                TemporalArray::new_timestamp(
+                    buffer![0i64, 1_000, 86_400_000_000_000 + 123_000, -7_000].into_array(),
+                    TimeUnit::Nanoseconds,
+                    Some("UTC".into()),
+                ),
+                1_000,
+                datetime_parts_v2_id(),
+                false,
+            ),
+            (
+                TemporalArray::new_timestamp(
+                    buffer![
+                        0i64,
+                        1_000_000,
+                        86_400_000_000_000 + 456_000_000,
+                        -9_000_000
+                    ]
+                    .into_array(),
+                    TimeUnit::Nanoseconds,
+                    Some("UTC".into()),
+                ),
+                1_000_000,
+                datetime_parts_v2_id(),
+                false,
+            ),
+            // Time arrays (all units, scaled/unscaled, and nullable with dirty null slots) use v2.
             (
                 TemporalArray::new_time(
                     buffer![0i32, 3_600, 86_399].into_array(),
                     TimeUnit::Seconds,
                 ),
                 1,
+                datetime_parts_v2_id(),
+                false,
             ),
             (
                 TemporalArray::new_time(
@@ -358,6 +352,8 @@ mod tests {
                     TimeUnit::Milliseconds,
                 ),
                 1,
+                datetime_parts_v2_id(),
+                false,
             ),
             (
                 TemporalArray::new_time(
@@ -365,6 +361,8 @@ mod tests {
                     TimeUnit::Microseconds,
                 ),
                 1,
+                datetime_parts_v2_id(),
+                false,
             ),
             (
                 TemporalArray::new_time(
@@ -372,6 +370,8 @@ mod tests {
                     TimeUnit::Microseconds,
                 ),
                 1_000,
+                datetime_parts_v2_id(),
+                false,
             ),
             (
                 TemporalArray::new_time(
@@ -379,6 +379,8 @@ mod tests {
                     TimeUnit::Nanoseconds,
                 ),
                 1_000_000,
+                datetime_parts_v2_id(),
+                false,
             ),
             (
                 TemporalArray::new_time(
@@ -386,46 +388,77 @@ mod tests {
                     TimeUnit::Nanoseconds,
                 ),
                 1_000,
+                datetime_parts_v2_id(),
+                false,
+            ),
+            (
+                TemporalArray::new_time(
+                    PrimitiveArray::new(
+                        buffer![
+                            0i64,
+                            999_999_999_999,
+                            3_600_500_000,
+                            -123_456,
+                            86_399_123_000
+                        ],
+                        Validity::from_iter([true, false, true, false, true]),
+                    )
+                    .into_array(),
+                    TimeUnit::Microseconds,
+                ),
+                1_000,
+                datetime_parts_v2_id(),
+                true,
             ),
         ];
-        let mut ctx = SESSION.create_execution_ctx();
-        for (temporal, expected_divisor) in cases {
+
+        for (temporal, expected_divisor, expected_id, check_scalars) in cases {
             let dtp = DateTimeParts::try_from_temporal_v2(temporal.clone(), &mut ctx)?;
             assert_eq!(dtp.subseconds_divisor(), expected_divisor);
 
             let (id, decoded) = serde_roundtrip(&dtp.into_array())?;
-            assert_eq!(id, datetime_parts_v2_id());
+            assert_eq!(id, expected_id);
             assert_eq!(
                 decoded.as_::<DateTimeParts>().subseconds_divisor(),
                 expected_divisor
             );
             assert_arrays_eq!(decoded, temporal, &mut ctx);
+            if check_scalars {
+                for i in 0..decoded.len() {
+                    assert_eq!(
+                        decoded.execute_scalar(i, &mut ctx)?,
+                        temporal.clone().into_array().execute_scalar(i, &mut ctx)?
+                    );
+                }
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn test_v1_deserialize_rejects_time_dtype() {
-        let dtype =
-            DType::Extension(Time::new(TimeUnit::Microseconds, Nullability::NonNullable).erased());
-        let metadata = DateTimePartsMetadata {
-            days_ptype: PType::I32 as i32,
-            seconds_ptype: PType::I32 as i32,
-            subseconds_ptype: PType::I32 as i32,
-        }
-        .encode_to_vec();
+    fn test_deserialize_rejects_invalid_v1_time_and_v2_divisors() {
         let children: [ArrayRef; 3] = [
             ConstantArray::new(0i32, 2).into_array(),
             ConstantArray::new(0i32, 2).into_array(),
             ConstantArray::new(0i32, 2).into_array(),
         ];
+
+        // v1 rejects Time dtype.
+        let time_dtype =
+            DType::Extension(Time::new(TimeUnit::Microseconds, Nullability::NonNullable).erased());
+        let v1_metadata = DateTimePartsMetadata {
+            days_ptype: PType::I32 as i32,
+            seconds_ptype: PType::I32 as i32,
+            subseconds_ptype: PType::I32 as i32,
+        }
+        .encode_to_vec();
         let err = DateTimePartsPlugin
             .deserialize(
                 ArrayDeserialization::new(
                     datetime_parts_v1_id(),
-                    &dtype,
+                    &time_dtype,
                     2,
-                    &metadata,
+                    &v1_metadata,
                     &[],
                     &children,
                 ),
@@ -433,11 +466,9 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("v1"), "{err}");
-    }
 
-    #[test]
-    fn test_v2_deserialize_rejects_invalid_divisor() {
-        let cases = [
+        // v2 rejects invalid subseconds_divisor on both deserialization and direct construction.
+        let invalid_divisors = [
             (TimeUnit::Microseconds, 0),
             (TimeUnit::Microseconds, 7),
             (TimeUnit::Microseconds, 10),
@@ -446,7 +477,7 @@ mod tests {
             (TimeUnit::Microseconds, 1_000_000),
             (TimeUnit::Nanoseconds, 1_000_000_000),
         ];
-        for (unit, divisor) in cases {
+        for (unit, divisor) in invalid_divisors {
             let dtype = DType::Extension(Timestamp::new(unit, Nullability::NonNullable).erased());
             let metadata = DateTimePartsV2Metadata {
                 days_ptype: PType::I32 as i32,
@@ -455,11 +486,6 @@ mod tests {
                 subseconds_divisor: divisor,
             }
             .encode_to_vec();
-            let children: [ArrayRef; 3] = [
-                ConstantArray::new(0i32, 2).into_array(),
-                ConstantArray::new(0i32, 2).into_array(),
-                ConstantArray::new(0i32, 2).into_array(),
-            ];
             let err = DateTimePartsPlugin
                 .deserialize(
                     ArrayDeserialization::new(
@@ -475,12 +501,11 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("subseconds_divisor"), "{err}");
 
-            // Direct construction also rejects the invalid divisor.
             let err = DateTimeParts::try_new_with_divisor(
                 dtype,
-                ConstantArray::new(0i32, 2).into_array(),
-                ConstantArray::new(0i32, 2).into_array(),
-                ConstantArray::new(0i32, 2).into_array(),
+                children[0].clone(),
+                children[1].clone(),
+                children[2].clone(),
                 divisor,
             )
             .unwrap_err();
@@ -554,35 +579,6 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("at least 3 children"), "{err}");
-        Ok(())
-    }
-
-    #[test]
-    fn test_nullable_time_roundtrip() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = PrimitiveArray::new(
-            buffer![
-                0i64,
-                999_999_999_999,
-                3_600_500_000,
-                -123_456,
-                86_399_123_000
-            ],
-            Validity::from_iter([true, false, true, false, true]),
-        );
-        let temporal = TemporalArray::new_time(values.into_array(), TimeUnit::Microseconds);
-        let dtp = DateTimeParts::try_from_temporal_v2(temporal.clone(), &mut ctx)?;
-        assert_eq!(dtp.subseconds_divisor(), 1_000);
-
-        let (id, decoded) = serde_roundtrip(&dtp.into_array())?;
-        assert_eq!(id, datetime_parts_v2_id());
-        assert_arrays_eq!(decoded, temporal, &mut ctx);
-        for i in 0..5 {
-            assert_eq!(
-                decoded.execute_scalar(i, &mut ctx)?,
-                temporal.clone().into_array().execute_scalar(i, &mut ctx)?
-            );
-        }
         Ok(())
     }
 }

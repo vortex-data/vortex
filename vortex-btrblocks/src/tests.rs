@@ -9,6 +9,8 @@
 use std::f64::consts::PI;
 use std::iter;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use rand::Rng;
 use rand::RngExt;
@@ -18,16 +20,19 @@ use rstest::rstest;
 use vortex_alp::ALP;
 use vortex_alp::ALPArrayExt;
 use vortex_alp::ALPArraySlotsExt;
-#[cfg(feature = "zstd")]
 use vortex_array::ArrayId;
 #[cfg(feature = "zstd")]
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::sum::sum;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListViewArray;
@@ -45,10 +50,16 @@ use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
+use vortex_compressor::CascadingCompressor;
+use vortex_compressor::scheme::CompressionEstimate;
+use vortex_compressor::scheme::CompressorContext;
+use vortex_compressor::scheme::EstimateVerdict;
+use vortex_compressor::stats::ArrayAndStats;
 use vortex_datetime_parts::DateTimeParts;
 #[cfg(feature = "zstd")]
 use vortex_edition::EDITION_DECLARATIONS;
@@ -80,6 +91,7 @@ use crate::Scheme;
 use crate::schemes::binary;
 use crate::schemes::binary::VarBinScheme;
 use crate::schemes::boolean::BoolRunEndScheme;
+use crate::schemes::fixed_size_list::FixedSizeListSparseScheme;
 use crate::schemes::float::ALPRDScheme;
 use crate::schemes::float::ALPScheme;
 #[cfg(feature = "pco")]
@@ -92,6 +104,7 @@ use crate::schemes::integer::RunEndScheme;
 use crate::schemes::string;
 use crate::schemes::string::FSSTScheme;
 use crate::schemes::string::OnPairScheme;
+use crate::schemes::temporal::TemporalScheme;
 
 #[track_caller]
 fn assert_roundtrip(compressor: &BtrBlocksCompressor, input: &ArrayRef) -> VortexResult<ArrayRef> {
@@ -363,19 +376,21 @@ fn random_byte_lists(rows: usize, is_valid: impl Fn(usize) -> bool) -> ArrayRef 
 }
 
 #[rstest]
-#[case::mostly_null(|row| row % 20 == 0, true)]
-#[case::half_null(|row| row % 2 == 0, true)]
+#[case::mostly_null(8_000, |row| row % 20 == 0, true)]
+#[case::very_sparse(100_000, |row| row % 20_000 == 1_234, true)]
+#[case::half_null(8_000, |row| row % 2 == 0, true)]
 // Dropping one row in twenty saves less than storing the valid rows' positions costs.
-#[case::few_nulls(|row| row % 20 != 0, false)]
-#[case::all_valid(|_| true, false)]
+#[case::few_nulls(8_000, |row| row % 20 != 0, false)]
+#[case::all_valid(8_000, |_| true, false)]
 fn test_fixed_size_list_drops_null_rows(
+    #[case] rows: usize,
     #[case] is_valid: fn(usize) -> bool,
     #[case] sparse: bool,
 ) -> VortexResult<()> {
     let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .unrestricted()
         .build();
-    let input = random_byte_lists(8_000, is_valid);
+    let input = random_byte_lists(rows, is_valid);
     let compressed = assert_roundtrip(&compressor, &input)?;
     assert_eq!(
         compressed.is::<Sparse>(),
@@ -384,6 +399,170 @@ fn test_fixed_size_list_drops_null_rows(
         compressed.display_tree()
     );
 
+    Ok(())
+}
+
+#[test]
+fn test_fixed_size_list_prefers_dense_when_elements_compress_better_than_sparse() -> VortexResult<()>
+{
+    static FSL_PROBE: PrimitiveProbe = PrimitiveProbe::new("test.fsl_probe", PType::U8, false);
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .with_new_scheme(&FSL_PROBE)
+        .build();
+    let rows = 8_000;
+    let list_size: u32 = 16;
+
+    // 50% pseudo-random nulls with constant elements: dense FixedSizeList compresses elements to a
+    // constant + 1-bit/row validity (~1 KiB), far smaller than Sparse with ~4,000 random indices.
+    let mut rng = StdRng::seed_from_u64(123);
+    let validity = Validity::from_iter((0..rows).map(|_| rng.next_u32() % 2 == 0));
+    let elements = Buffer::from_iter(iter::repeat_n(42u64, rows * list_size as usize)).into_array();
+    let dense_friendly = FixedSizeListArray::new(elements, list_size, validity, rows).into_array();
+    let compressed_dense = assert_roundtrip(&compressor, &dense_friendly)?;
+    assert!(
+        compressed_dense.is::<FixedSizeList>(),
+        "expected dense FixedSizeList over Sparse:\n{}",
+        compressed_dense.display_tree()
+    );
+
+    // 95% nulls with random elements still pick Sparse, and dense runs only on the sample.
+    FSL_PROBE.reset();
+    let mut sparse_rng = StdRng::seed_from_u64(456);
+    let valid_flags: Vec<bool> = (0..rows).map(|_| sparse_rng.next_u32() % 20 == 0).collect();
+    let sparse_friendly = random_byte_lists(rows, |row| valid_flags[row]);
+    let compressed_sparse = assert_roundtrip(&compressor, &sparse_friendly)?;
+    assert!(
+        compressed_sparse.is::<Sparse>(),
+        "expected Sparse for 95%-null random FixedSizeList:\n{}",
+        compressed_sparse.display_tree()
+    );
+    let max_len = FSL_PROBE.max_len.load(Ordering::Relaxed);
+    assert!(max_len > 0 && max_len < rows * 16, "saw max_len={max_len}");
+
+    Ok(())
+}
+
+/// Records root-depth primitive evaluations and optionally compresses constant `u64` leaves.
+#[derive(Debug)]
+struct PrimitiveProbe {
+    name: &'static str,
+    ptype: PType,
+    compress_constant_u64: bool,
+    calls: AtomicUsize,
+    max_len: AtomicUsize,
+}
+
+impl PrimitiveProbe {
+    const fn new(name: &'static str, ptype: PType, compress_constant_u64: bool) -> Self {
+        Self {
+            name,
+            ptype,
+            compress_constant_u64,
+            calls: AtomicUsize::new(0),
+            max_len: AtomicUsize::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.calls.store(0, Ordering::Relaxed);
+        self.max_len.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Scheme for PrimitiveProbe {
+    fn scheme_name(&self) -> &'static str {
+        self.name
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches!(canonical, Canonical::Primitive(p) if p.ptype() == self.ptype)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        if compress_ctx.cascade_history().is_empty() {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.max_len
+                .fetch_max(data.array().len(), Ordering::Relaxed);
+        }
+        if self.compress_constant_u64 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Ratio(100.0));
+        }
+        CompressionEstimate::Verdict(EstimateVerdict::Skip)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        Ok(ConstantArray::new(7u64, data.array().len()).into_array())
+    }
+}
+
+#[test]
+fn test_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
+    static LEAF: PrimitiveProbe = PrimitiveProbe::new("test.nested_leaf", PType::U64, true);
+    LEAF.reset();
+    let comp = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&FixedSizeListSparseScheme)
+        .with_new_scheme(&LEAF)
+        .build();
+
+    let depth = 6usize;
+    let rows = 4_096usize;
+    let mut current = PrimitiveArray::from_iter(iter::repeat_n(7u64, rows)).into_array();
+    for level in 0..depth {
+        let validity = Validity::Array(
+            BoolArray::from_iter((0..rows).map(|i| ((i >> level) & 1) == 0)).into_array(),
+        );
+        current = FixedSizeListArray::new(current, 1, validity, rows).into_array();
+    }
+
+    let result = assert_roundtrip(&comp, &current)?;
+    assert!(result.is::<FixedSizeList>(), "{}", result.encoding_id());
+    let calls = LEAF.calls.load(Ordering::Relaxed);
+    assert!(
+        calls <= 2 * depth + 1,
+        "expected <= {} leaf calls, saw {calls}",
+        2 * depth + 1
+    );
+    Ok(())
+}
+
+#[test]
+fn test_temporal_avoids_full_storage_compression() -> VortexResult<()> {
+    static TEMPORAL: TemporalScheme = TemporalScheme::v2();
+    static PROBE: PrimitiveProbe = PrimitiveProbe::new("test.temporal_probe", PType::I64, false);
+    PROBE.reset();
+    let comp = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&TEMPORAL)
+        .with_new_scheme(&RunEndScheme)
+        .with_new_scheme(&PROBE)
+        .build();
+
+    let rows = 4_096;
+    let storage =
+        PrimitiveArray::from_iter((0..rows as i64).map(|i| 1_700_000_000_000 + i * 1_000))
+            .into_array();
+    let timestamps =
+        TemporalArray::new_timestamp(storage, TimeUnit::Milliseconds, None).into_array();
+
+    let result = assert_roundtrip(&comp, &timestamps)?;
+    assert!(result.is::<DateTimeParts>(), "{}", result.encoding_id());
+    let max_len = PROBE.max_len.load(Ordering::Relaxed);
+    assert!(max_len > 0 && max_len < rows, "saw max_len={max_len}");
     Ok(())
 }
 

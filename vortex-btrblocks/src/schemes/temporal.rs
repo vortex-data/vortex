@@ -18,7 +18,7 @@ use vortex_array::extension::datetime::AnyTemporal;
 use vortex_array::extension::datetime::TemporalMetadata;
 use vortex_array::extension::datetime::TimeUnit;
 use vortex_compressor::scheme::CompressionEstimate;
-use vortex_compressor::scheme::EstimateVerdict;
+use vortex_compressor::scheme::DeferredEstimate;
 use vortex_datetime_parts::DateTimeParts;
 use vortex_datetime_parts::ScaledTemporalParts;
 use vortex_datetime_parts::TemporalParts;
@@ -144,8 +144,8 @@ impl Scheme for TemporalScheme {
         _compress_ctx: CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        // Temporal compression (splitting into parts) is almost always beneficial.
-        CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
+        // Compete on a sample against the built-in extension storage default.
+        CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
     /// Children: days=0, which carry the validity, seconds=1, subseconds=2, each narrowed.
@@ -220,7 +220,6 @@ fn narrowed(part: ArrayRef, exec_ctx: &mut ExecutionCtx) -> VortexResult<ArrayRe
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
     use vortex_array::ArrayId;
     use vortex_datetime_parts::datetime_parts_v1_id;
     use vortex_datetime_parts::datetime_parts_v2_id;
@@ -230,28 +229,29 @@ mod tests {
     use crate::Scheme;
     use crate::SchemeExt;
 
-    #[rstest]
-    #[case::neither(false, false, false)]
-    #[case::v1(true, false, false)]
-    #[case::v2_only(false, true, true)]
-    #[case::both(true, true, true)]
-    fn refine_picks_v2_when_v2_id_is_allowed(
-        #[case] allow_v1: bool,
-        #[case] allow_v2: bool,
-        #[case] expect_v2: bool,
-        #[values(&TEMPORAL_V1, &TEMPORAL_V2)] scheme: &'static dyn Scheme,
-    ) {
-        let allowed = |id: &ArrayId| {
-            (allow_v1 && *id == datetime_parts_v1_id())
-                || (allow_v2 && *id == datetime_parts_v2_id())
-        };
-        let refined = scheme.refine(&allowed);
-        assert_eq!(refined.id(), scheme.id());
-        let expected = if expect_v2 {
-            vec![datetime_parts_v1_id(), datetime_parts_v2_id()]
-        } else {
-            vec![datetime_parts_v1_id()]
-        };
-        assert_eq!(refined.produced_encodings(), expected);
+    #[test]
+    fn refine_picks_v2_when_v2_id_is_allowed() {
+        let schemes: [&'static dyn Scheme; 2] = [&TEMPORAL_V1, &TEMPORAL_V2];
+        for scheme in schemes {
+            for (allow_v1, allow_v2, expect_v2) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, true),
+                (true, true, true),
+            ] {
+                let allowed = |id: &ArrayId| {
+                    (allow_v1 && *id == datetime_parts_v1_id())
+                        || (allow_v2 && *id == datetime_parts_v2_id())
+                };
+                let refined = scheme.refine(&allowed);
+                assert_eq!(refined.id(), scheme.id());
+                let expected = if expect_v2 {
+                    vec![datetime_parts_v1_id(), datetime_parts_v2_id()]
+                } else {
+                    vec![datetime_parts_v1_id()]
+                };
+                assert_eq!(refined.produced_encodings(), expected);
+            }
+        }
     }
 }

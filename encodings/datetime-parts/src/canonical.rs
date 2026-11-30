@@ -64,39 +64,9 @@ pub fn decode_to_temporal(
         let out = &mut values.spare_capacity_mut()[..len];
 
         match_each_integer_ptype!(days.ptype(), |D| {
-            let days = days.as_slice::<D>();
-            match (&seconds, &subseconds) {
-                (TimePart::Constant(seconds), TimePart::Constant(subseconds)) => combine_parts_i32(
-                    days,
-                    Repeat::new(*seconds, len),
-                    Repeat::new(*subseconds, len),
-                    divisor,
-                    out,
-                ),
-                (TimePart::Constant(seconds), TimePart::Values(subseconds)) => combine_parts_i32(
-                    days,
-                    Repeat::new(*seconds, len),
-                    subseconds.as_slice::<i32>(),
-                    divisor,
-                    out,
-                ),
-                (TimePart::Values(seconds), TimePart::Constant(subseconds)) => combine_parts_i32(
-                    days,
-                    seconds.as_slice::<i32>(),
-                    Repeat::new(*subseconds, len),
-                    divisor,
-                    out,
-                ),
-                (TimePart::Values(seconds), TimePart::Values(subseconds)) => combine_parts_i32(
-                    days,
-                    seconds.as_slice::<i32>(),
-                    subseconds.as_slice::<i32>(),
-                    divisor,
-                    out,
-                ),
-            }
+            decode_time_i32(days.as_slice::<D>(), &seconds, &subseconds, divisor, out);
         });
-        // SAFETY: `combine_parts_i32` writes every lane of `out`, which spans exactly `len` items.
+        // SAFETY: `decode_time_i32` writes every lane of `out`, which spans exactly `len` items.
         unsafe { values.set_len(len) };
 
         return Ok(TemporalArray::new_time(
@@ -109,51 +79,16 @@ pub fn decode_to_temporal(
     let out = &mut values.spare_capacity_mut()[..len];
 
     match_each_integer_ptype!(days.ptype(), |D| {
-        let days = days.as_slice::<D>();
-        match (&seconds, &subseconds) {
-            (TimePart::Constant(seconds), TimePart::Constant(subseconds)) => {
-                combine_parts_with_divisor(
-                    days,
-                    Repeat::new(*seconds, len),
-                    Repeat::new(*subseconds, len),
-                    divisor,
-                    parts.subseconds_divisor,
-                    out,
-                )
-            }
-            (TimePart::Constant(seconds), TimePart::Values(subseconds)) => {
-                combine_parts_with_divisor(
-                    days,
-                    Repeat::new(*seconds, len),
-                    subseconds.as_slice::<i32>(),
-                    divisor,
-                    parts.subseconds_divisor,
-                    out,
-                )
-            }
-            (TimePart::Values(seconds), TimePart::Constant(subseconds)) => {
-                combine_parts_with_divisor(
-                    days,
-                    seconds.as_slice::<i32>(),
-                    Repeat::new(*subseconds, len),
-                    divisor,
-                    parts.subseconds_divisor,
-                    out,
-                )
-            }
-            (TimePart::Values(seconds), TimePart::Values(subseconds)) => {
-                combine_parts_with_divisor(
-                    days,
-                    seconds.as_slice::<i32>(),
-                    subseconds.as_slice::<i32>(),
-                    divisor,
-                    parts.subseconds_divisor,
-                    out,
-                )
-            }
-        }
+        decode_temporal_i64(
+            days.as_slice::<D>(),
+            &seconds,
+            &subseconds,
+            divisor,
+            parts.subseconds_divisor,
+            out,
+        );
     });
-    // SAFETY: `combine_parts_with_divisor` writes every lane of `out`, which spans exactly `len` items.
+    // SAFETY: `decode_temporal_i64` writes every lane of `out`, which spans exactly `len` items.
     unsafe { values.set_len(len) };
 
     let storage = PrimitiveArray::new(values.freeze(), validity).into_array();
@@ -161,6 +96,93 @@ pub fn decode_to_temporal(
         TemporalKind::Timestamp { unit, tz } => TemporalArray::new_timestamp(storage, unit, tz),
         TemporalKind::Time { unit } => TemporalArray::new_time(storage, unit),
     })
+}
+
+fn decode_time_i32<D: Copy + AsPrimitive<i64>>(
+    days: &[D],
+    seconds: &TimePart,
+    subseconds: &TimePart,
+    divisor: i64,
+    out: &mut [MaybeUninit<i32>],
+) {
+    let len = days.len();
+    match (seconds, subseconds) {
+        (TimePart::Constant(seconds), TimePart::Constant(subseconds)) => combine_parts_i32(
+            days,
+            Repeat::new(*seconds, len),
+            Repeat::new(*subseconds, len),
+            divisor,
+            out,
+        ),
+        (TimePart::Constant(seconds), TimePart::Values(subseconds)) => combine_parts_i32(
+            days,
+            Repeat::new(*seconds, len),
+            subseconds.as_slice::<i32>(),
+            divisor,
+            out,
+        ),
+        (TimePart::Values(seconds), TimePart::Constant(subseconds)) => combine_parts_i32(
+            days,
+            seconds.as_slice::<i32>(),
+            Repeat::new(*subseconds, len),
+            divisor,
+            out,
+        ),
+        (TimePart::Values(seconds), TimePart::Values(subseconds)) => combine_parts_i32(
+            days,
+            seconds.as_slice::<i32>(),
+            subseconds.as_slice::<i32>(),
+            divisor,
+            out,
+        ),
+    }
+}
+
+fn decode_temporal_i64<D: Copy + AsPrimitive<i64>>(
+    days: &[D],
+    seconds: &TimePart,
+    subseconds: &TimePart,
+    divisor: i64,
+    subseconds_divisor: u32,
+    out: &mut [MaybeUninit<i64>],
+) {
+    let len = days.len();
+    match (seconds, subseconds) {
+        (TimePart::Constant(seconds), TimePart::Constant(subseconds)) => {
+            combine_parts_with_divisor(
+                days,
+                Repeat::new(*seconds, len),
+                Repeat::new(*subseconds, len),
+                divisor,
+                subseconds_divisor,
+                out,
+            )
+        }
+        (TimePart::Constant(seconds), TimePart::Values(subseconds)) => combine_parts_with_divisor(
+            days,
+            Repeat::new(*seconds, len),
+            subseconds.as_slice::<i32>(),
+            divisor,
+            subseconds_divisor,
+            out,
+        ),
+        (TimePart::Values(seconds), TimePart::Constant(subseconds)) => combine_parts_with_divisor(
+            days,
+            seconds.as_slice::<i32>(),
+            Repeat::new(*subseconds, len),
+            divisor,
+            subseconds_divisor,
+            out,
+        ),
+        (TimePart::Values(seconds), TimePart::Values(subseconds)) => combine_parts_with_divisor(
+            days,
+            seconds.as_slice::<i32>(),
+            subseconds.as_slice::<i32>(),
+            divisor,
+            subseconds_divisor,
+            out,
+        ),
+    }
 }
 
 /// A non-nullable integer component of every timestamp.
