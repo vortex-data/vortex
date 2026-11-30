@@ -150,7 +150,7 @@ private[spark] object ScanColumnAlignment {
       }
 
       widened.map { case (relation, scan, output) =>
-        val wide = relation.copy(scan = scan, output = output)
+        val wide = withScan(relation, scan, output)
         wide.setTagValue(
           Original,
           relation.getTagValue(Original).getOrElse(relation)
@@ -219,26 +219,53 @@ private[spark] object ScanColumnAlignment {
 
     override def apply(plan: LogicalPlan): LogicalPlan =
       plan.transformWithSubqueries {
-        case parent @ (_: Project | _: Aggregate) if narrowable(parent) =>
-          val original = parent.children.flatMap(_.getTagValue(Original))
-
-          parent match {
-            // The projection that Widen added above the scan.
-            case project: Project
-                if project.projectList == original.head.output =>
-              original.head
-            case _ => parent.withNewChildren(original)
+        case parent @ (_: Project | _: Aggregate) =>
+          parent.children match {
+            case Seq(wide: DataSourceV2ScanRelation)
+                if wide.getTagValue(Original).isDefined =>
+              val needed = wide.output.filter(parent.references.contains)
+              if (needed.size == wide.output.size) parent
+              else {
+                val schema = StructType(
+                  wide.scan
+                    .readSchema()
+                    .fields
+                    .filter(field =>
+                      needed.exists(attribute =>
+                        key(attribute.name) == key(field.name)
+                      )
+                    )
+                )
+                build(wide, schema)
+                  .filter(_.readSchema() == schema)
+                  .map { scan =>
+                    val narrow = withScan(wide, scan, needed)
+                    parent match {
+                      case project: Project
+                          if project.projectList == narrow.output =>
+                        narrow
+                      case _ => parent.withNewChildren(Seq(narrow))
+                    }
+                  }
+                  .getOrElse(parent)
+              }
+            case _ => parent
           }
       }
+  }
 
-    private def narrowable(parent: LogicalPlan): Boolean =
-      parent.children match {
-        case Seq(relation: DataSourceV2ScanRelation) =>
-          relation
-            .getTagValue(Original)
-            .exists(original => parent.references.subsetOf(original.outputSet))
-        case _ => false
-      }
+  /** Preserve the version-specific trailing constructor fields of Spark's scan
+    * relation.
+    */
+  private def withScan(
+      relation: DataSourceV2ScanRelation,
+      scan: VortexScan,
+      output: Seq[AttributeReference]
+  ): DataSourceV2ScanRelation = {
+    val args = relation.productIterator.map(_.asInstanceOf[AnyRef]).toArray
+    args(1) = scan
+    args(2) = output
+    relation.makeCopy(args)
   }
 
   /** Whether `relation` is a Vortex scan of only columns and filters, which a
@@ -251,7 +278,7 @@ private[spark] object ScanColumnAlignment {
       relation.relation.table.isInstanceOf[VortexTable] &&
       (relation.scan match {
         case scan: VortexScan => scan.pushedAggregation.isEmpty
-        case _ => false
+        case _                => false
       })
 
   /** A scan with the filters of `relation` that reads `columns`, or None when
@@ -269,7 +296,7 @@ private[spark] object ScanColumnAlignment {
     builder.pruneColumns(columns)
 
     builder.build() match {
-      case built: VortexScan if isPlain(relation.copy(scan = built)) =>
+      case built: VortexScan if built.pushedAggregation.isEmpty =>
         Some(built)
       case _ => None
     }

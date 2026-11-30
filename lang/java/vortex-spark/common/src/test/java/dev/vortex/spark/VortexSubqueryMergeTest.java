@@ -88,6 +88,11 @@ public final class VortexSubqueryMergeTest {
         // One scan for the three subqueries with the same filter, and one for the subquery with another filter.
         List<BatchScanExec> scans = scans(plan);
         assertEquals(2, scans.size(), plan.toString());
+        Set<Set<String>> columns = new java.util.HashSet<>();
+        for (BatchScanExec scan : scans) {
+            columns.add(Set.of(scan.scan().readSchema().fieldNames()));
+        }
+        assertEquals(Set.of(Set.of("q", "a", "b"), Set.of("q", "b")), columns);
     }
 
     @Test
@@ -112,6 +117,24 @@ public final class VortexSubqueryMergeTest {
         for (BatchScanExec scan : scans) {
             List<String> names = List.of(scan.scan().readSchema().fieldNames());
             assertTrue(columns.contains(names), names + " in " + plan);
+        }
+    }
+
+    @Test
+    void mergesPartitionFilteredSubqueriesWithAdaptiveExecution() {
+        Path partitioned = tempDir.resolve("partitioned");
+        spark.table("facts").write().format("vortex").partitionBy("c").save(partitioned.toString());
+        spark.read().format("vortex").load(partitioned.toString()).createOrReplaceTempView("partitioned");
+        spark.conf().set("spark.sql.adaptive.enabled", "true");
+        try {
+            Row expected =
+                    spark.sql("SELECT sum(a), sum(b) FROM facts WHERE c = 3").first();
+            Row actual = spark.sql("SELECT (SELECT sum(a) FROM partitioned WHERE c = 3), "
+                            + "(SELECT sum(b) FROM partitioned WHERE c = 3)")
+                    .first();
+            assertEquals(expected, actual);
+        } finally {
+            spark.conf().set("spark.sql.adaptive.enabled", "false");
         }
     }
 
