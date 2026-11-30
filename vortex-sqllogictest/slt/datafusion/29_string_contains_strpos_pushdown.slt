@@ -93,11 +93,25 @@ SELECT id FROM str_pushdown WHERE contains(s, '');
 8
 9
 
+# Greek final sigma: lower('ΟΣ') is 'ος', so it does not match medial 'σ' but does match 'ς'.
 query I rowsort
 SELECT id FROM str_pushdown WHERE NOT contains(lower(s), 'σ');
 ----
 0
 1
+10
+2
+3
+4
+6
+7
+8
+9
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE NOT contains(lower(s), 'ς');
+----
+0
 10
 2
 3
