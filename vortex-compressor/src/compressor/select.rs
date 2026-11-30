@@ -201,11 +201,6 @@ impl CascadingCompressor {
         })
     }
 
-    /// Returns `true` if `id` is registered on this compressor and is not excluded under `ctx`.
-    pub fn is_scheme_allowed(&self, id: SchemeId, ctx: &CompressorContext) -> bool {
-        self.is_scheme_allowed_in_history(id, ctx.cascade_history())
-    }
-
     /// Returns `true` if `id` is registered on this compressor and is not excluded under the given
     /// cascade `history`.
     pub fn is_scheme_allowed_in_history(
