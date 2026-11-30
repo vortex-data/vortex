@@ -6,38 +6,60 @@
 //! These tests cover scheme composition and configuration. Individual encoding kernels and the
 //! generic selection algorithm are tested in their owning crates.
 
+use std::f64::consts::PI;
 use std::iter;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use rand::Rng;
+use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rstest::rstest;
-#[cfg(feature = "zstd")]
+use vortex_alp::ALP;
+use vortex_alp::ALPArrayExt;
+use vortex_alp::ALPArraySlotsExt;
 use vortex_array::ArrayId;
 #[cfg(feature = "zstd")]
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::sum::sum;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListViewArray;
+use vortex_array::arrays::Patched;
+use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::VarBin;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::patched::PatchedArraySlotsExt;
+use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
+use vortex_compressor::CascadingCompressor;
+use vortex_compressor::scheme::CompressionEstimate;
+use vortex_compressor::scheme::CompressorContext;
+use vortex_compressor::scheme::EstimateVerdict;
+use vortex_compressor::stats::ArrayAndStats;
 use vortex_datetime_parts::DateTimeParts;
 #[cfg(feature = "zstd")]
 use vortex_edition::EDITION_DECLARATIONS;
@@ -50,17 +72,40 @@ use vortex_edition::EditionSessionExt;
 #[cfg(feature = "zstd")]
 use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::Delta;
+use vortex_onpair::DEFAULT_CONFIG;
+use vortex_onpair::OnPair;
+#[cfg(feature = "zstd")]
 use vortex_session::VortexSession;
 use vortex_sparse::Sparse;
 
 use crate::BtrBlocksCompressor;
 use crate::BtrBlocksCompressorBuilder;
+use crate::ChildDecision;
+use crate::ChildPolicy;
+use crate::ChildRequest;
 use crate::SESSION;
+use crate::Scheme;
+#[cfg(feature = "zstd")]
+use crate::schemes::binary;
 use crate::schemes::binary::VarBinScheme;
 use crate::schemes::boolean::BoolRunEndScheme;
+use crate::schemes::fixed_size_list::FixedSizeListSparseScheme;
+use crate::schemes::float::ALPRDScheme;
+use crate::schemes::float::ALPScheme;
+#[cfg(feature = "pco")]
+use crate::schemes::float::PcoScheme as FloatPcoScheme;
 use crate::schemes::integer::BitPackingScheme;
+#[cfg(feature = "pco")]
+use crate::schemes::integer::PcoScheme as IntPcoScheme;
+use crate::schemes::integer::RunEndScheme;
+#[cfg(feature = "zstd")]
+use crate::schemes::string;
+use crate::schemes::string::FSSTScheme;
+use crate::schemes::string::OnPairScheme;
+use crate::schemes::temporal::TemporalScheme;
 
 #[track_caller]
 fn assert_roundtrip(compressor: &BtrBlocksCompressor, input: &ArrayRef) -> VortexResult<ArrayRef> {
@@ -103,30 +148,30 @@ fn test_container_validity_is_compressed(
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let validity = Validity::Array(
-        BoolArray::from_iter((0..100_000).map(|i| (1000..2000).contains(&i))).into_array(),
+        BoolArray::from_iter((0..4_096).map(|i| (1000..1500).contains(&i))).into_array(),
     );
-    let elements = PrimitiveArray::from_iter(0..100_000i32).into_array();
+    let elements = PrimitiveArray::from_iter(0..4_096i32).into_array();
     let input = match kind {
         "struct" => {
-            StructArray::try_new(["value"].into(), [elements], 100_000, validity)?.into_array()
+            StructArray::try_new(["value"].into(), [elements], 4_096, validity)?.into_array()
         }
         "list" => ListArray::try_new(
             elements,
-            PrimitiveArray::from_iter(0..=100_000u32).into_array(),
+            PrimitiveArray::from_iter(0..=4_096u32).into_array(),
             validity,
             &mut ctx,
         )?
         .into_array(),
         "listview" => ListViewArray::try_new(
             elements,
-            PrimitiveArray::from_iter(0..100_000u32).into_array(),
-            PrimitiveArray::from_iter(iter::repeat_n(1u32, 100_000)).into_array(),
+            PrimitiveArray::from_iter(0..4_096u32).into_array(),
+            PrimitiveArray::from_iter(iter::repeat_n(1u32, 4_096)).into_array(),
             validity,
             &mut ctx,
         )?
         .into_array(),
         "fixed_size_list" => {
-            FixedSizeListArray::try_new(elements, 1, validity, 100_000)?.into_array()
+            FixedSizeListArray::try_new(elements, 1, validity, 4_096)?.into_array()
         }
         _ => unreachable!(),
     };
@@ -143,29 +188,29 @@ fn test_leaf_validity_is_compressed(
     #[values("bool", "integer", "float", "decimal", "string")] kind: &str,
 ) -> VortexResult<()> {
     let validity = Validity::Array(
-        BoolArray::from_iter((0..100_000).map(|i| (1000..2000).contains(&i))).into_array(),
+        BoolArray::from_iter((0..4_096).map(|i| (1000..1500).contains(&i))).into_array(),
     );
     let input = match kind {
         "bool" => BoolArray::new(
-            BitBuffer::from_iter((0..100_000).map(|i| i % 2 == 0)),
+            BitBuffer::from_iter((0..4_096).map(|i| i % 2 == 0)),
             validity,
         )
         .into_array(),
-        "integer" => PrimitiveArray::new(Buffer::from_iter(0..100_000i64), validity).into_array(),
+        "integer" => PrimitiveArray::new(Buffer::from_iter(0..4_096i64), validity).into_array(),
         "float" => PrimitiveArray::new(
-            Buffer::from_iter((0..100_000).map(|i| f64::from(i) / 3.0)),
+            Buffer::from_iter((0..4_096).map(|i| f64::from(i) / 3.0)),
             validity,
         )
         .into_array(),
         "decimal" => DecimalArray::new(
-            (0..100_000i64).collect(),
+            (0..4_096i64).collect(),
             DecimalDType::new(12, 2),
             validity,
             &mut SESSION.create_execution_ctx(),
         )
         .into_array(),
         "string" => VarBinViewArray::from_iter(
-            (0..100_000).map(|i| (1000..2000).contains(&i).then(|| format!("value-{i}"))),
+            (0..4_096).map(|i| (1000..1500).contains(&i).then(|| format!("value-{i}"))),
             DType::Utf8(Nullability::Nullable),
         )
         .into_array(),
@@ -332,19 +377,21 @@ fn random_byte_lists(rows: usize, is_valid: impl Fn(usize) -> bool) -> ArrayRef 
 }
 
 #[rstest]
-#[case::mostly_null(|row| row % 20 == 0, true)]
-#[case::half_null(|row| row % 2 == 0, true)]
+#[case::mostly_null(8_000, |row| row % 20 == 0, true)]
+#[case::very_sparse(100_000, |row| row % 20_000 == 1_234, true)]
+#[case::half_null(8_000, |row| row % 2 == 0, true)]
 // Dropping one row in twenty saves less than storing the valid rows' positions costs.
-#[case::few_nulls(|row| row % 20 != 0, false)]
-#[case::all_valid(|_| true, false)]
+#[case::few_nulls(8_000, |row| row % 20 != 0, false)]
+#[case::all_valid(8_000, |_| true, false)]
 fn test_fixed_size_list_drops_null_rows(
+    #[case] rows: usize,
     #[case] is_valid: fn(usize) -> bool,
     #[case] sparse: bool,
 ) -> VortexResult<()> {
     let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .unrestricted()
         .build();
-    let input = random_byte_lists(8_000, is_valid);
+    let input = random_byte_lists(rows, is_valid);
     let compressed = assert_roundtrip(&compressor, &input)?;
     assert_eq!(
         compressed.is::<Sparse>(),
@@ -353,6 +400,169 @@ fn test_fixed_size_list_drops_null_rows(
         compressed.display_tree()
     );
 
+    Ok(())
+}
+
+#[test]
+fn test_fixed_size_list_prefers_dense_when_elements_compress_better_than_sparse() -> VortexResult<()>
+{
+    static FSL_PROBE: PrimitiveProbe = PrimitiveProbe::new("test.fsl_probe", PType::U8, false);
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .with_new_scheme(&FSL_PROBE)
+        .build();
+    let rows = 8_000;
+    let list_size: u32 = 16;
+
+    // 50% pseudo-random nulls with constant elements: dense FixedSizeList compresses elements to a
+    // constant + 1-bit/row validity (~1 KiB), far smaller than Sparse with ~4,000 random indices.
+    let mut rng = StdRng::seed_from_u64(123);
+    let validity = Validity::from_iter((0..rows).map(|_| rng.next_u32() % 2 == 0));
+    let elements = Buffer::from_iter(iter::repeat_n(42u64, rows * list_size as usize)).into_array();
+    let dense_friendly = FixedSizeListArray::new(elements, list_size, validity, rows).into_array();
+    let compressed_dense = assert_roundtrip(&compressor, &dense_friendly)?;
+    assert!(
+        compressed_dense.is::<FixedSizeList>(),
+        "expected dense FixedSizeList over Sparse:\n{}",
+        compressed_dense.display_tree()
+    );
+
+    // 95% nulls with random elements still pick Sparse, and dense runs only on the sample.
+    FSL_PROBE.reset();
+    let mut sparse_rng = StdRng::seed_from_u64(456);
+    let valid_flags: Vec<bool> = (0..rows).map(|_| sparse_rng.next_u32() % 20 == 0).collect();
+    let sparse_friendly = random_byte_lists(rows, |row| valid_flags[row]);
+    let compressed_sparse = assert_roundtrip(&compressor, &sparse_friendly)?;
+    assert!(
+        compressed_sparse.is::<Sparse>(),
+        "expected Sparse for 95%-null random FixedSizeList:\n{}",
+        compressed_sparse.display_tree()
+    );
+    let max_len = FSL_PROBE.max_len.load(Ordering::Relaxed);
+    assert!(max_len > 0 && max_len < rows * 16, "saw max_len={max_len}");
+
+    Ok(())
+}
+
+/// Records root-depth primitive evaluations and optionally compresses constant `u64` leaves.
+#[derive(Debug)]
+struct PrimitiveProbe {
+    name: &'static str,
+    ptype: PType,
+    compress_constant_u64: bool,
+    calls: AtomicUsize,
+    max_len: AtomicUsize,
+}
+
+impl PrimitiveProbe {
+    const fn new(name: &'static str, ptype: PType, compress_constant_u64: bool) -> Self {
+        Self {
+            name,
+            ptype,
+            compress_constant_u64,
+            calls: AtomicUsize::new(0),
+            max_len: AtomicUsize::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.calls.store(0, Ordering::Relaxed);
+        self.max_len.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Scheme for PrimitiveProbe {
+    fn scheme_name(&self) -> &'static str {
+        self.name
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches!(canonical, Canonical::Primitive(p) if p.ptype() == self.ptype)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        if compress_ctx.cascade_history().is_empty() {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.max_len
+                .fetch_max(data.array().len(), Ordering::Relaxed);
+        }
+        if self.compress_constant_u64 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Ratio(100.0));
+        }
+        CompressionEstimate::Verdict(EstimateVerdict::Skip)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        Ok(ConstantArray::new(7u64, data.array().len()).into_array())
+    }
+}
+
+#[test]
+fn test_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
+    static LEAF: PrimitiveProbe = PrimitiveProbe::new("test.nested_leaf", PType::U64, true);
+    LEAF.reset();
+    let comp = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&FixedSizeListSparseScheme)
+        .with_new_scheme(&LEAF)
+        .build();
+
+    let depth = 6usize;
+    let rows = 4_096usize;
+    let mut current = PrimitiveArray::from_iter(iter::repeat_n(7u64, rows)).into_array();
+    for level in 0..depth {
+        let validity = Validity::Array(
+            BoolArray::from_iter((0..rows).map(|i| ((i >> level) & 1) == 0)).into_array(),
+        );
+        current = FixedSizeListArray::new(current, 1, validity, rows).into_array();
+    }
+
+    let result = assert_roundtrip(&comp, &current)?;
+    assert!(result.is::<FixedSizeList>(), "{}", result.encoding_id());
+    let calls = LEAF.calls.load(Ordering::Relaxed);
+    assert!(
+        calls <= 2 * depth + 1,
+        "expected <= {} leaf calls, saw {calls}",
+        2 * depth + 1
+    );
+    Ok(())
+}
+
+#[test]
+fn test_temporal_avoids_full_storage_compression() -> VortexResult<()> {
+    static PROBE: PrimitiveProbe = PrimitiveProbe::new("test.temporal_probe", PType::I64, false);
+    PROBE.reset();
+    let comp = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&TemporalScheme)
+        .with_new_scheme(&RunEndScheme)
+        .with_new_scheme(&PROBE)
+        .build();
+
+    let rows = 4_096;
+    let storage =
+        PrimitiveArray::from_iter((0..rows as i64).map(|i| 1_700_000_000_000 + i * 1_000))
+            .into_array();
+    let timestamps =
+        TemporalArray::new_timestamp(storage, TimeUnit::Milliseconds, None).into_array();
+
+    let result = assert_roundtrip(&comp, &timestamps)?;
+    assert!(result.is::<DateTimeParts>(), "{}", result.encoding_id());
+    let max_len = PROBE.max_len.load(Ordering::Relaxed);
+    assert!(max_len > 0 && max_len < rows, "saw max_len={max_len}");
     Ok(())
 }
 
@@ -394,21 +604,190 @@ fn test_cuda_binary_zstd_follows_editions(
 }
 
 static BITPACKING_V1: BitPackingScheme = BitPackingScheme::v1();
+static BITPACKING_V2: BitPackingScheme = BitPackingScheme::v2();
 
-/// A scheme that stores its input's validity compresses it before encoding.
-#[test]
-fn test_bitpacking_compresses_its_validity() -> VortexResult<()> {
+/// A scheme that stores its input's validity registers it, so it is compressed.
+#[rstest]
+#[case::bitpacking_v1(&BITPACKING_V1)]
+#[case::bitpacking_v2(&BITPACKING_V2)]
+#[cfg_attr(feature = "pco", case::pco(&IntPcoScheme))]
+fn test_integer_scheme_compresses_its_validity(
+    #[case] scheme: &'static dyn Scheme,
+) -> VortexResult<()> {
     let input = PrimitiveArray::from_option_iter(
-        (0..100_000i32).map(|i| (!(1000..2000).contains(&i)).then_some(i % 100)),
+        (0..4_096i32).map(|i| (!(1000..1500).contains(&i)).then_some(i % 100)),
     )
     .into_array();
     let compressor = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&BITPACKING_V1)
+        .with_new_scheme(scheme)
         .with_new_scheme(&BoolRunEndScheme)
         .build();
     let compressed = assert_roundtrip(&compressor, &input)?;
 
-    assert!(compressed.is::<BitPacked>(), "{}", compressed.encoding_id());
+    assert!(!compressed.is_canonical(), "{}", compressed.encoding_id());
+    assert!(compressed.validity()?.to_array(input.len()).nbytes() < 100);
+    Ok(())
+}
+
+#[rstest]
+#[case::saves_one_bit(64, false)]
+#[case::saves_four_bits(8, true)]
+fn test_bitpacking_skips_small_savings(
+    #[case] min_value: u8,
+    #[case] expect_packed: bool,
+) -> VortexResult<()> {
+    let input = PrimitiveArray::from_iter((0..7u8).cycle().take(10_000).map(|v| min_value + v))
+        .into_array();
+    let compressor = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&BITPACKING_V2)
+        .build();
+    let compressed = assert_roundtrip(&compressor, &input)?;
+
+    assert_eq!(
+        compressed.is::<BitPacked>(),
+        expect_packed,
+        "{}",
+        compressed.encoding_id()
+    );
+    assert_eq!(
+        compressed.is::<Primitive>(),
+        !expect_packed,
+        "{}",
+        compressed.encoding_id()
+    );
+    Ok(())
+}
+
+/// A float scheme that stores its input's validity registers it, so it is compressed.
+#[rstest]
+#[case::alprd(&ALPRDScheme)]
+#[cfg_attr(feature = "pco", case::pco(&FloatPcoScheme))]
+fn test_float_scheme_compresses_its_validity(
+    #[case] scheme: &'static dyn Scheme,
+) -> VortexResult<()> {
+    let input = PrimitiveArray::from_option_iter(
+        (0..4_096).map(|i| (!(1000..1500).contains(&i)).then(|| f64::from(i).sqrt())),
+    )
+    .into_array();
+    let compressor = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(scheme)
+        .with_new_scheme(&BoolRunEndScheme)
+        .build();
+    let compressed = assert_roundtrip(&compressor, &input)?;
+
+    assert!(!compressed.is_canonical(), "{}", compressed.encoding_id());
+    assert!(compressed.validity()?.to_array(input.len()).nbytes() < 100);
+    Ok(())
+}
+
+/// ALP stores the values it cannot encode as patches, which it keeps as they are.
+#[test]
+fn test_alp_keeps_its_patches() -> VortexResult<()> {
+    let input = PrimitiveArray::from_iter((0..100_000).map(|i| {
+        if i % 1000 == 0 {
+            PI
+        } else {
+            f64::from(i % 1000) / 10.0
+        }
+    }))
+    .into_array();
+    let compressor = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&ALPScheme)
+        .with_new_scheme(&BITPACKING_V1)
+        .build();
+    let compressed = assert_roundtrip(&compressor, &input)?;
+
+    let alp = if use_experimental_patches() {
+        compressed
+            .as_opt::<Patched>()
+            .ok_or_else(|| vortex_err!("expected Patched, got {}", compressed.encoding_id()))?
+            .inner()
+            .clone()
+    } else {
+        compressed
+    };
+    let alp = alp
+        .as_opt::<ALP>()
+        .ok_or_else(|| vortex_err!("expected ALP, got {}", alp.encoding_id()))?;
+    assert!(
+        alp.encoded().is::<BitPacked>(),
+        "{}",
+        alp.encoded().encoding_id()
+    );
+    assert_eq!(
+        alp.patches().is_some(),
+        !use_experimental_patches(),
+        "the patches are inside ALP unless a Patched array wraps it"
+    );
+    Ok(())
+}
+
+static ONPAIR: OnPairScheme = OnPairScheme::new(DEFAULT_CONFIG.max_dict_bits);
+
+/// A string or binary scheme that stores its input's validity registers it, so it is compressed.
+#[rstest]
+#[case::fsst(&FSSTScheme, DType::Utf8(Nullability::Nullable))]
+#[case::onpair(&ONPAIR, DType::Utf8(Nullability::Nullable))]
+#[cfg_attr(feature = "zstd", case::string_zstd(&string::ZstdScheme, DType::Utf8(Nullability::Nullable)))]
+#[cfg_attr(
+    feature = "zstd",
+    case::string_zstd_buffers(&string::ZstdBuffersScheme, DType::Utf8(Nullability::Nullable))
+)]
+#[cfg_attr(feature = "zstd", case::binary_zstd(&binary::ZstdScheme, DType::Binary(Nullability::Nullable)))]
+#[cfg_attr(
+    feature = "zstd",
+    case::binary_zstd_buffers(&binary::ZstdBuffersScheme, DType::Binary(Nullability::Nullable))
+)]
+fn test_bytes_scheme_compresses_its_validity(
+    #[case] scheme: &'static dyn Scheme,
+    #[case] dtype: DType,
+) -> VortexResult<()> {
+    let input = VarBinViewArray::from_iter(
+        (0..4_096).map(|i| {
+            (!(1000..1500).contains(&i)).then(|| format!("value-{}", i % 100).into_bytes())
+        }),
+        dtype,
+    )
+    .into_array();
+    let compressor = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(scheme)
+        .with_new_scheme(&BoolRunEndScheme)
+        .build();
+    let compressed = assert_roundtrip(&compressor, &input)?;
+
+    assert!(!compressed.is_canonical(), "{}", compressed.encoding_id());
+    assert!(compressed.validity()?.to_array(input.len()).nbytes() < 100);
+    Ok(())
+}
+
+/// Zstd compacts its input's buffers, which rebuilds the array, and still stores the input's
+/// validity compressed.
+#[cfg(feature = "zstd")]
+#[rstest]
+#[case::string(&string::ZstdScheme, DType::Utf8(Nullability::Nullable))]
+#[case::binary(&binary::ZstdScheme, DType::Binary(Nullability::Nullable))]
+fn test_zstd_compacts_and_compresses_its_validity(
+    #[case] scheme: &'static dyn Scheme,
+    #[case] dtype: DType,
+) -> VortexResult<()> {
+    // Values longer than 12 bytes live in the data buffers, and the slice references a tenth of
+    // them, so compaction rewrites the array.
+    let input = VarBinViewArray::from_iter(
+        (0..40_960).map(|i| {
+            (!(1000..1500).contains(&i))
+                .then(|| format!("an outlined value {}", i % 100).into_bytes())
+        }),
+        dtype,
+    )
+    .into_array()
+    .slice(0..4_096)?;
+    let compressor = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(scheme)
+        .with_new_scheme(&BoolRunEndScheme)
+        .build();
+    let compressed = assert_roundtrip(&compressor, &input)?;
+
+    assert!(!compressed.is_canonical(), "{}", compressed.encoding_id());
     assert!(compressed.validity()?.to_array(input.len()).nbytes() < 100);
     Ok(())
 }
@@ -418,8 +797,7 @@ fn test_bitpacking_compresses_its_validity() -> VortexResult<()> {
 #[test]
 fn test_varbin_validity_is_compressed() -> VortexResult<()> {
     let input = VarBinViewArray::from_iter(
-        (0..100_000)
-            .map(|i| (!(1000..2000).contains(&i)).then(|| format!("value-{i}").into_bytes())),
+        (0..4_096).map(|i| (!(1000..1500).contains(&i)).then(|| format!("value-{i}").into_bytes())),
         DType::Binary(Nullability::Nullable),
     )
     .into_array();
@@ -431,5 +809,124 @@ fn test_varbin_validity_is_compressed() -> VortexResult<()> {
 
     assert!(compressed.is::<VarBin>(), "{}", compressed.encoding_id());
     assert!(compressed.validity()?.to_array(input.len()).nbytes() < 100);
+    Ok(())
+}
+
+/// Sparse stores each null as a patch, so a quarter of nulls among mostly-zero values must not
+/// pick it. This is the shape of a genotype column: most samples are homozygous reference (0),
+/// about a fifth have no call (null), and a few carry an alternate allele.
+#[test]
+fn test_sparse_counts_nulls_as_patches() -> VortexResult<()> {
+    let mut rng = StdRng::seed_from_u64(0);
+    let len = 131_072;
+    let input = PrimitiveArray::from_option_iter((0..len).map(|_| {
+        let draw = rng.next_u32() % 400;
+        if draw < 100 {
+            None
+        } else if draw < 103 {
+            Some(1u8)
+        } else {
+            Some(0u8)
+        }
+    }))
+    .into_array();
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .build();
+    let compressed = assert_roundtrip(&compressor, &input)?;
+
+    assert!(!compressed.is::<Sparse>(), "{}", compressed.display_tree());
+    // A raw validity bitmap is len / 8 bytes; the values cost little beyond it.
+    assert!(
+        compressed.nbytes() < len / 8 + len / 16,
+        "{}",
+        compressed.display_tree()
+    );
+    Ok(())
+}
+
+/// Unique text cut at random offsets from a pool of prose, like the comment columns of TPC-H.
+fn unique_prose(rows: usize, seed: u64) -> ArrayRef {
+    const SYLLABLES: &[&str] = &[
+        "ac", "count", "pack", "age", "re", "quest", "de", "pos", "it", "in", "struct", "ion",
+        "the", "od", "ol", "ite", "pin", "to", "bean", "fox", "id", "ea", "pend", "enc", "ex",
+        "cuse", "plate", "let", "asym", "ptote", "court", "dol", "phin", "mul", "ti", "pli", "er",
+        "saut", "erne", "wart", "hog", "fret", "din", "os", "at", "tain", "mint", "sum", "as",
+        "braid", "hock", "ey", "play", "fur", "ious", "ly", "care", "fill", "quick", "sly",
+    ];
+
+    let mut rng = StdRng::seed_from_u64(seed);
+    let words: Vec<String> = (0..300)
+        .map(|_| {
+            (0..rng.random_range(1..4))
+                .map(|_| SYLLABLES[rng.random_range(0..SYLLABLES.len())])
+                .collect()
+        })
+        .collect();
+
+    let mut pool = String::new();
+    while pool.len() < 1 << 20 {
+        pool.push_str(&words[rng.random_range(0..words.len())]);
+        pool.push(' ');
+    }
+
+    let values = (0..rows).map(|_| {
+        let len = rng.random_range(19..79);
+        let start = rng.random_range(0..pool.len() - len);
+        &pool[start..start + len]
+    });
+    VarBinViewArray::from_iter_str(values).into_array()
+}
+
+/// The sampled estimates used to flip between FSST and OnPair from chunk to chunk on unique text,
+/// although OnPair is clearly smaller on every one of them at full size.
+#[test]
+fn test_unique_text_selects_onpair_on_every_chunk() -> VortexResult<()> {
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .build();
+
+    for seed in 0..8 {
+        let compressed = assert_roundtrip(&compressor, &unique_prose(16_384, seed))?;
+        assert!(
+            compressed.is::<OnPair>(),
+            "chunk {seed} compressed to {}",
+            compressed.encoding_id()
+        );
+    }
+
+    Ok(())
+}
+
+/// Keeps every child a scheme registers.
+#[derive(Debug)]
+struct KeepEverything;
+
+impl ChildPolicy for KeepEverything {
+    fn decide(&self, _request: &ChildRequest<'_>) -> ChildDecision {
+        ChildDecision::Keep
+    }
+}
+
+#[rstest]
+#[case::schemes_decide(false)]
+#[case::policy_keeps(true)]
+fn test_child_policy_overrides_schemes(#[case] keep: bool) -> VortexResult<()> {
+    let input = PrimitiveArray::from_iter((0..8_192).map(|i| i / 8)).into_array();
+    let mut builder = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&RunEndScheme)
+        .with_new_scheme(&BITPACKING_V1);
+    if keep {
+        builder = builder.with_child_policy(Arc::new(KeepEverything));
+    }
+    let compressed = assert_roundtrip(&builder.build(), &input)?;
+
+    assert!(compressed.is::<RunEnd>(), "{}", compressed.encoding_id());
+    let children_canonical = compressed
+        .slots()
+        .iter()
+        .flatten()
+        .all(ArrayRef::is_canonical);
+    assert_eq!(children_canonical, keep);
     Ok(())
 }

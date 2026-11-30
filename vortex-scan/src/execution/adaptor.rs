@@ -179,7 +179,7 @@ impl ScanAdaptor {
         segment_id: SegmentId,
         bytes: BufferHandle,
     ) -> VortexResult<()> {
-        // A source that honours the target's alignment makes this a check, not a copy.
+        // A source that reads at the segment's alignment makes this a check, not a copy.
         let alignment = self.location(segment_id)?.alignment;
         let bytes = BufferHandle::new_host(bytes.try_into_host_sync()?.aligned(alignment));
         self.scan.deliver(read, bytes)?;
@@ -196,3 +196,6 @@ impl ScanAdaptor {
             .ok_or_else(|| vortex_err!("segment {id} has no known location"))
     }
 }
+
+#[cfg(test)]
+mod tests;

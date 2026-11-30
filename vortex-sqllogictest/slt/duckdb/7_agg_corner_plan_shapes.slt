@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# aggregate pushdown with reordered columns, count(*) between real
+# aggregates, and two aggregate scans in one query
+
+statement ok
+CREATE TABLE tp(a INTEGER, b INTEGER, c INTEGER);
+
+statement ok
+INSERT INTO tp VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300), (1, 10, 100);
+
+statement ok
+COPY tp TO '${TMP_FILE}';
+
+query II
+SELECT max(c), min(a) FROM tp;
+----
+300 1
+
+query II
+SELECT max(c), min(a) FROM '${TMP_FILE}';
+----
+300 1
+
+query III
+SELECT min(c), count(*), max(a) FROM tp;
+----
+100 4 3
+
+query III
+SELECT min(c), count(*), max(a) FROM '${TMP_FILE}';
+----
+100 4 3
+
+query I rowsort
+SELECT sum(a) FROM '${TMP_FILE}' UNION ALL SELECT min(c) FROM '${TMP_FILE}';
+----
+100
+7
+
+# DISTINCT and FILTER clauses must not be pushed down
+
+query II
+SELECT sum(DISTINCT a), count(a) FILTER (WHERE a > 1) FROM tp;
+----
+6 2
+
+query II
+SELECT sum(DISTINCT a), count(a) FILTER (WHERE a > 1) FROM '${TMP_FILE}';
+----
+6 2

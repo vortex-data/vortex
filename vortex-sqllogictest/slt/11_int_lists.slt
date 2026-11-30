@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+query I
+COPY (SELECT * FROM (VALUES
+    ([10, 20, 30]),
+    ([40, 50, 60, 70]),
+    ([80]),
+    ([90, 100, 110, 120, 130]),
+    ([140, 150])
+) t(int_list)) TO '${TMP_FILE}';
+----
+5
+
+query ? rowsort
+SELECT int_list FROM '${TMP_FILE}';
+----
+[10, 20, 30]
+[140, 150]
+[40, 50, 60, 70]
+[80]
+[90, 100, 110, 120, 130]

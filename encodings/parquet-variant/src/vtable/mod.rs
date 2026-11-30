@@ -223,11 +223,15 @@ mod tests {
 
     use arrow_array::ArrayRef as ArrowArrayRef;
     use arrow_array::Int32Array;
+    use arrow_array::StringArray;
     use arrow_array::StructArray;
     use arrow_array::builder::BinaryViewBuilder;
     use arrow_schema::DataType;
     use arrow_schema::Field;
+    use parquet_variant_compute::ShreddedSchemaBuilder;
     use parquet_variant_compute::VariantArray as ArrowVariantArray;
+    use parquet_variant_compute::json_to_variant;
+    use parquet_variant_compute::shred_variant;
     use rstest::fixture;
     use rstest::rstest;
     use vortex_array::ArrayContext;
@@ -237,6 +241,8 @@ mod tests {
     use vortex_array::EqMode;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
+    use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::VariantArray;
@@ -252,6 +258,7 @@ mod tests {
     use vortex_array::stream::ArrayStreamExt;
     use vortex_array::validity::Validity;
     use vortex_arrow::ArrowSessionExt;
+    use vortex_arrow::ExecuteArrowExt;
     use vortex_buffer::BitBuffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_buffer::buffer;
@@ -453,10 +460,46 @@ mod tests {
         Ok(())
     }
 
+    fn mixed_shredding_variant_array() -> VortexResult<ArrayRef> {
+        // Each chunk shreds a different path. The other field stays in
+        // raw storage, so reading back a row must recover both halves of the object.
+        let mut chunks = Vec::new();
+        for (rows, path, dtype) in [
+            (
+                [r#"{"a":42,"left_only":"first"}"#, r#"{"a":null}"#],
+                "a",
+                DataType::Int32,
+            ),
+            (
+                [r#"{"b":"hello","right_only":"second"}"#, r#"{"b":"only"}"#],
+                "b",
+                DataType::Utf8,
+            ),
+            (
+                [r#"{"c":true,"third_only":17}"#, r#"{"c":false}"#],
+                "c",
+                DataType::Boolean,
+            ),
+        ] {
+            let strings: ArrowArrayRef = Arc::new(StringArray::from(rows.to_vec()));
+            let schema = ShreddedSchemaBuilder::new()
+                .with_path(path, &dtype)?
+                .build();
+            let shredded = shred_variant(&json_to_variant(&strings)?, &schema)?;
+            let chunk = ParquetVariant::from_arrow_variant(&shredded, &SESSION.arrow())?;
+            chunks.push(chunk);
+        }
+        let dtype = chunks[0].dtype().clone();
+        ChunkedArray::try_new(chunks, dtype).map(IntoArray::into_array)
+    }
+
     #[rstest]
+    #[case::single_schema(typed_value_variant_array(), None)]
+    #[case::mixed_schemas(mixed_shredding_variant_array(), Some(["a", "b", "c"]))]
     #[tokio::test]
     async fn test_file_roundtrip_typed_value_variant_with_zoned_strategy(
-        #[from(typed_value_variant_array)] expected: VortexResult<ArrayRef>,
+        #[case] expected: VortexResult<ArrayRef>,
+        #[case] expected_fields: Option<[&str; 3]>,
         parquet_variant_file_session: VortexResult<VortexSession>,
     ) -> VortexResult<()> {
         let expected = expected?;
@@ -479,7 +522,27 @@ mod tests {
             .read_all()
             .await?;
 
-        assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(actual, expected, &mut ctx);
+        if let Some(names) = expected_fields {
+            // Probe the original chunks directly so the expected objects never pass through
+            // schema unification. This distinguishes a missing key from a present Variant null.
+            for row in 0..expected.len() {
+                assert!(variant_scalars_equal(
+                    &actual.execute_scalar(row, &mut ctx)?,
+                    &expected.execute_scalar(row, &mut ctx)?,
+                ));
+            }
+            let variant = actual.execute::<VariantArray>(&mut ctx)?;
+            let shredded = variant
+                .shredded()
+                .ok_or_else(|| vortex_err!("missing shredded fields"))?;
+            let fields = shredded.dtype().as_struct_fields();
+            assert_eq!(fields.nfields(), names.len());
+            for name in names {
+                assert!(fields.field(name).is_some_and(|dtype| dtype.is_nullable()));
+            }
+        }
         Ok(())
     }
 
@@ -566,6 +629,95 @@ mod tests {
             typed.dtype(),
             &DType::Primitive(PType::I32, Nullability::NonNullable)
         );
+        Ok(())
+    }
+
+    /// Shreds `rows` into Parquet Variant storage, with `path` typed as `dtype`.
+    fn shredded_chunk(
+        rows: &[Option<&str>],
+        path: &str,
+        dtype: &DataType,
+    ) -> VortexResult<ArrayRef> {
+        let strings: ArrowArrayRef = Arc::new(StringArray::from(rows.to_vec()));
+        let original = json_to_variant(&strings)?;
+        let shredded = if path.is_empty() {
+            shred_variant(&original, dtype)?
+        } else {
+            shred_variant(
+                &original,
+                &ShreddedSchemaBuilder::new().with_path(path, dtype)?.build(),
+            )?
+        };
+        ParquetVariant::from_arrow_variant_nullable(&shredded, &SESSION.arrow())
+    }
+
+    /// Arrow export must preserve every row when a file read combines chunks with different
+    /// shredded fields or incompatible types at the same path.
+    #[rstest]
+    #[case::conflicting_object_and_scalar(
+        shredded_chunk(&[None, Some(r#"{"a":{"x":7,"y":"z"}}"#)], "a.x", &DataType::Int64),
+        shredded_chunk(&[None, Some(r#"{"a":42,"extra":0}"#)], "a", &DataType::Int32),
+        Some(2),
+    )]
+    #[case::missing_field(
+        shredded_chunk(&[Some("[]")], "b", &DataType::Boolean),
+        shredded_chunk(&[Some(r#"{"a":[{"x":2},{"y":4},null]}"#)], "a", &DataType::Utf8),
+        Some(2),
+    )]
+    #[case::nested_field(
+        shredded_chunk(&[None], "a", &DataType::Int32),
+        shredded_chunk(
+            &[Some(r#"{"a":[],"b":{}}"#), Some(r#"{"b":false}"#)],
+            "a[*].x",
+            &DataType::Int32,
+        ),
+        None,
+    )]
+    #[case::top_level(
+        shredded_chunk(&[Some("3")], "", &DataType::Int32),
+        shredded_chunk(&[Some(r#""hello""#); 2], "", &DataType::Utf8),
+        None,
+    )]
+    #[tokio::test]
+    async fn test_file_roundtrip_mixed_shredding_exports_to_arrow(
+        #[case] first: VortexResult<ArrayRef>,
+        #[case] second: VortexResult<ArrayRef>,
+        #[case] row_block_size: Option<usize>,
+        parquet_variant_file_session: VortexResult<VortexSession>,
+    ) -> VortexResult<()> {
+        let session = parquet_variant_file_session?;
+        let dtype = DType::Variant(Nullability::Nullable);
+        let expected = ChunkedArray::try_new([first?, second?], dtype.clone())?.into_array();
+        let mut strategy = vortex_file::WriteStrategyBuilder::from_session(&session);
+        if let Some(size) = row_block_size {
+            strategy = strategy.with_row_block_size(size);
+        }
+
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_strategy(strategy.build())
+            .write(&mut bytes, expected.to_array_stream())
+            .await?;
+        let actual = session
+            .open_options()
+            .open_buffer(bytes)?
+            .scan()?
+            .into_array_stream()?
+            .read_all()
+            .await?;
+
+        let field = SESSION.arrow().to_arrow_field("v", &dtype)?;
+        let mut ctx = SESSION.create_execution_ctx();
+        let exported = actual.execute_arrow(Some(&field), &mut ctx)?;
+        let restored = SESSION.arrow().from_arrow_array(exported, &field)?;
+        assert_eq!(restored.len(), expected.len());
+        for row in 0..expected.len() {
+            assert!(variant_scalars_equal(
+                &restored.execute_scalar(row, &mut ctx)?,
+                &expected.execute_scalar(row, &mut ctx)?,
+            ));
+        }
         Ok(())
     }
 }

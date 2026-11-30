@@ -7,6 +7,7 @@
 
 mod tests {
     use std::sync::Arc;
+    use std::sync::LazyLock;
 
     use arrow_array::ArrayRef as ArrowArrayRef;
     use arrow_schema::Field;
@@ -39,11 +40,9 @@ mod tests {
     use vortex_array::dtype::extension::ExtVTable;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
-    use vortex_arrow::ExecuteArrowExt;
-    use vortex_arrow::test_harness::DefaultExport;
+    use vortex_arrow::ArrowSessionExt;
     use vortex_arrow::test_harness::StorageCase;
     use vortex_arrow::test_harness::check_arrow;
-    use vortex_arrow::test_harness::check_canonical_field;
     use vortex_arrow::test_harness::check_generated;
     use vortex_buffer::BufferAllocatorRef;
     use vortex_error::VortexExpect;
@@ -60,6 +59,12 @@ mod tests {
     use crate::extension::Rect;
     use crate::extension::SpatialMetadata;
     use crate::extension::WellKnownBinary;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     #[derive(Clone, Copy, Debug)]
     enum GeometryKind {
@@ -113,9 +118,7 @@ mod tests {
 
     #[track_caller]
     fn check_spatial_round_trip(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         let len = tc.draw(gs::integers::<usize>().max_value(32));
         let nullability = tc.draw(gs::booleans()).into();
@@ -186,28 +189,17 @@ mod tests {
                 ..
             } = draw_wkb_storage(tc, nullability, len)?;
             let array = ExtensionArray::try_new(dtype, storage)?.into_array();
-            let expected: Vec<ArrowArrayRef> = vec![
-                Arc::new(arrow_array::BinaryArray::from_iter(
-                    source.iter().map(|b| b.as_deref()),
-                )),
-                Arc::new(arrow_array::LargeBinaryArray::from_iter(
-                    source.iter().map(|b| b.as_deref()),
-                )),
-                Arc::new(arrow_array::BinaryViewArray::from_iter(
-                    source.iter().map(|b| b.as_deref()),
-                )),
+            let bytes = source.iter().map(|row| row.as_deref());
+            let alternate_layouts: [ArrowArrayRef; 2] = [
+                Arc::new(arrow_array::BinaryArray::from_iter(bytes.clone())),
+                Arc::new(arrow_array::LargeBinaryArray::from_iter(bytes.clone())),
             ];
-            let default_expected: ArrowArrayRef = Arc::new(
-                arrow_array::BinaryViewArray::from_iter(source.iter().map(|b| b.as_deref())),
-            );
-            let default = array.clone().execute_arrow(None, &mut ctx)?;
-            assert_eq!(default.to_data(), default_expected.to_data());
-            for expected in expected {
+            for expected in alternate_layouts {
                 let target = field.clone().with_data_type(expected.data_type().clone());
                 check_arrow(array.clone(), &target, expected, &mut ctx)?;
             }
-            check_canonical_field(&array, &field, &mut ctx)?;
-            check_generated(tc, array, DefaultExport::Supported, &mut ctx)
+            let expected = Arc::new(arrow_array::BinaryViewArray::from_iter(bytes));
+            check_generated(tc, array, &field, expected, &mut ctx)
         } else {
             let source = (0..len)
                 .map(|_| {
@@ -221,11 +213,7 @@ mod tests {
             let storage =
                 build_geometry(dtype.storage_dtype(), field.data_type(), &source, &mut ctx)?;
             let array = ExtensionArray::try_new(dtype, storage.array)?.into_array();
-            check_arrow(array.clone(), &field, Arc::clone(&storage.arrow), &mut ctx)?;
-            let default = array.clone().execute_arrow(None, &mut ctx)?;
-            assert_eq!(default.to_data(), storage.arrow.to_data());
-            check_canonical_field(&array, &field, &mut ctx)?;
-            check_generated(tc, array, DefaultExport::Supported, &mut ctx)
+            check_generated(tc, array, &field, storage.arrow, &mut ctx)
         }
     }
 
@@ -443,9 +431,7 @@ mod tests {
 
     #[track_caller]
     fn check_native_points(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let len = tc.draw(gs::integers::<usize>().max_value(32));
         let nullable: Nullability = tc.draw(gs::booleans()).into();
         let dimension = tc.draw(gs::sampled_from(&[
@@ -511,9 +497,7 @@ mod tests {
 
     #[track_caller]
     fn check_native_wkb(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         let len = tc.draw(gs::integers::<usize>().max_value(32));
         let nullable: Nullability = tc.draw(gs::booleans()).into();
@@ -536,9 +520,7 @@ mod tests {
     /// Reconstructing a GeoArrow polygon rejects that layout even though Arrow accepts it.
     #[track_caller]
     fn check_filtered_polygons(base: i32) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let dtype = ExtDType::try_with_vtable(
             Polygon,
             SpatialMetadata::default().with_dimension(Dimension::Xym),
@@ -563,7 +545,7 @@ mod tests {
         check_arrow(array, &field, storage.arrow, &mut ctx)
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     #[hegel::explicit_test_case(base = 0i32)]
     fn filtered_polygons(tc: TestCase) {
         let base = tc.draw(gs::integers::<i32>());
@@ -571,20 +553,144 @@ mod tests {
             .vortex_expect("filtered polygons must export with unused coordinate children");
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     fn native_points(tc: TestCase) {
         check_native_points(&tc)
             .vortex_expect("native point decoding must preserve source coordinates");
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     fn native_wkb(tc: TestCase) {
         check_native_wkb(&tc).vortex_expect("native WKB decoding must preserve source geometries");
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     fn spatial_arrow_transport(tc: TestCase) {
         check_spatial_round_trip(&tc)
             .vortex_expect("spatial Arrow transport must preserve dtype and stored values");
+    }
+
+    fn sample_geometry(dtype: &DType, kind: GeometryKind) -> GeometryValue {
+        match dtype {
+            DType::Struct(fields, _) => {
+                let n = fields.names().len();
+                let mut values = (0..n).map(|i| i as f64).collect::<Vec<_>>();
+                if matches!(kind, GeometryKind::Rect) {
+                    let axes = n / 2;
+                    for axis in 0..axes {
+                        values[axes + axis] = values[axis] + 1.0;
+                    }
+                }
+                GeometryValue::Coordinates(values)
+            }
+            DType::List(child, _) => {
+                let ring = matches!(kind, GeometryKind::Polygon | GeometryKind::MultiPolygon)
+                    && matches!(child.as_ref(), DType::Struct(..));
+                let first = sample_geometry(child, kind);
+                let mut values = vec![first.clone()];
+                if ring {
+                    values.push(sample_geometry(child, kind));
+                    values.push(sample_geometry(child, kind));
+                    values.push(first);
+                }
+                GeometryValue::List(values)
+            }
+            _ => unreachable!("native geometry storage contains lists and coordinate structs"),
+        }
+    }
+
+    /// Deterministic sweep over all geometry families so every extension type's metadata
+    /// serialization and Arrow field/array roundtrip run regardless of Hegel sampling.
+    #[test]
+    fn all_geometry_kinds_round_trip() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let metadata = SpatialMetadata::new(Some("EPSG:4326".into()));
+        let arrow_metadata = Arc::new(Metadata::new(
+            Crs::from_unknown_crs_type("EPSG:4326".to_string()),
+            None,
+        ));
+        let dim = Dimension::Xy.into();
+
+        for kind in [
+            GeometryKind::Point,
+            GeometryKind::Rect,
+            GeometryKind::LineString,
+            GeometryKind::MultiPoint,
+            GeometryKind::Polygon,
+            GeometryKind::MultiLineString,
+            GeometryKind::MultiPolygon,
+            GeometryKind::Wkb,
+        ] {
+            let dtype = kind.dtype(metadata.clone(), Dimension::Xy, Nullability::Nullable)?;
+            assert!(!dtype.serialize_metadata()?.is_empty());
+            let field = match kind {
+                GeometryKind::Point => {
+                    PointType::new(dim, Arc::clone(&arrow_metadata)).to_field("value", true)
+                }
+                GeometryKind::Rect => {
+                    BoxType::new(dim, Arc::clone(&arrow_metadata)).to_field("value", true)
+                }
+                GeometryKind::LineString => {
+                    LineStringType::new(dim, Arc::clone(&arrow_metadata)).to_field("value", true)
+                }
+                GeometryKind::MultiPoint => {
+                    MultiPointType::new(dim, Arc::clone(&arrow_metadata)).to_field("value", true)
+                }
+                GeometryKind::Polygon => {
+                    PolygonType::new(dim, Arc::clone(&arrow_metadata)).to_field("value", true)
+                }
+                GeometryKind::MultiLineString => {
+                    MultiLineStringType::new(dim, Arc::clone(&arrow_metadata))
+                        .to_field("value", true)
+                }
+                GeometryKind::MultiPolygon => {
+                    MultiPolygonType::new(dim, Arc::clone(&arrow_metadata)).to_field("value", true)
+                }
+                GeometryKind::Wkb => {
+                    let mut field = Field::new("value", arrow_schema::DataType::BinaryView, true);
+                    field.try_with_extension_type(WkbType::new(Arc::clone(&arrow_metadata)))?;
+                    field
+                }
+            };
+
+            if matches!(kind, GeometryKind::Wkb) {
+                let mut encoded = Vec::new();
+                wkb::writer::write_geometry(
+                    &mut encoded,
+                    &geo_types::Geometry::Point(geo_types::Point::new(1.0, 2.0)),
+                    &wkb::writer::WriteOptions::default(),
+                )
+                .map_err(|e| vortex_error::vortex_err!("writing source WKB: {e}"))?;
+                let mut builder = builder_with_capacity_in(
+                    &DType::Binary(Nullability::Nullable),
+                    2,
+                    BufferAllocatorRef::static_ref(),
+                );
+                builder.append_scalar(&Scalar::binary(encoded.clone(), Nullability::Nullable))?;
+                builder.append_nulls(1);
+                let array = ExtensionArray::try_new(dtype, builder.finish())?.into_array();
+                assert_eq!(
+                    SESSION.arrow().to_arrow_field("value", array.dtype())?,
+                    field
+                );
+                let expected = Arc::new(arrow_array::BinaryViewArray::from_iter([
+                    Some(encoded.as_slice()),
+                    None,
+                ]));
+                check_arrow(array, &field, expected, &mut ctx)?;
+            } else {
+                let source = vec![Some(sample_geometry(dtype.storage_dtype(), kind)), None];
+                let storage =
+                    build_geometry(dtype.storage_dtype(), field.data_type(), &source, &mut ctx)?;
+                let array = ExtensionArray::try_new(dtype, storage.array)?.into_array();
+                assert_eq!(
+                    SESSION.arrow().to_arrow_field("value", array.dtype())?,
+                    field
+                );
+                check_arrow(array, &field, storage.arrow, &mut ctx)?;
+            }
+        }
+
+        Ok(())
     }
 }

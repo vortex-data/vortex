@@ -14,7 +14,7 @@ use tokio::runtime::Runtime;
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayRef;
 use vortex::array::MaskFuture;
-use vortex::array::expr::root;
+use vortex::expr::root;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::io::session::RuntimeSessionExt;
@@ -22,7 +22,7 @@ use vortex::layout::LayoutStrategy;
 use vortex::layout::layouts::flat::Flat;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_array::ExecutionCtx;
-use vortex_array::expr::stats::Stat;
+use vortex_array::stats::Stat;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_buffer::ByteBuffer;
@@ -53,7 +53,23 @@ pub fn compute_all_stats(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResu
 /// Uses `FlatLayoutStrategy` directly — no repartitioning, no zone maps, no dictionary
 /// encoding, no compression. Each chunk is serialized as a single flat segment.
 pub fn write_file(path: &Path, chunk: ArrayRef) -> VortexResult<()> {
-    write_compressed(path, chunk, Arc::new(FlatLayoutStrategy::default()))
+    write_file_with_session(&VortexSession::default(), path, chunk)
+}
+
+/// Write a sequence of array chunks as a `.vortex` file with no compression using a caller-provided session.
+///
+/// The write is restricted to the session's enabled editions.
+pub fn write_file_with_session(
+    session: &VortexSession,
+    path: &Path,
+    chunk: ArrayRef,
+) -> VortexResult<()> {
+    write_compressed_with_session(
+        session,
+        path,
+        chunk,
+        Arc::new(FlatLayoutStrategy::default()),
+    )
 }
 
 /// Write a sequence of array chunks to an in-memory `.vortex` byte buffer with no compression.
@@ -70,10 +86,23 @@ pub fn write_compressed(
     chunk: ArrayRef,
     strategy: Arc<dyn LayoutStrategy>,
 ) -> VortexResult<()> {
-    let stream = ArrayStreamAdapter::new(chunk.dtype().clone(), stream::iter([Ok(chunk)]));
+    write_compressed_with_session(&VortexSession::default(), path, chunk, strategy)
+}
 
-    runtime()?.block_on(async {
-        let session = VortexSession::default().with_tokio();
+/// Write a `.vortex` file using a caller-provided session and layout strategy.
+///
+/// The write is restricted to the session's enabled editions.
+pub fn write_compressed_with_session(
+    session: &VortexSession,
+    path: &Path,
+    chunk: ArrayRef,
+    strategy: Arc<dyn LayoutStrategy>,
+) -> VortexResult<()> {
+    let stream = ArrayStreamAdapter::new(chunk.dtype().clone(), stream::iter([Ok(chunk)]));
+    let session = session.clone();
+
+    runtime()?.block_on(async move {
+        let session = session.with_tokio();
         let mut file = tokio::fs::File::create(path)
             .await
             .map_err(|e| vortex_err!("failed to create {}: {e}", path.display()))?;

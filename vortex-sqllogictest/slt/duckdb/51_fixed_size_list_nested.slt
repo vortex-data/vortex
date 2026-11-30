@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+query I
+COPY (SELECT nested::VARCHAR[4][3] AS nested FROM (VALUES
+    ([['first', 'second', 'third', 'fourth'],
+      ['fifth', 'sixth', 'first', 'second'],
+      ['third', 'fourth', 'fifth', 'sixth']]),
+    ([['first', 'second', 'third', 'fourth'],
+      ['fifth', 'sixth', 'first', 'second'],
+      ['third', 'fourth', 'fifth', 'sixth']])
+) t(nested)) TO '${TMP_FILE}';
+----
+2
+
+query ?
+SELECT nested FROM '${TMP_FILE}';
+----
+[[first, second, third, fourth], [fifth, sixth, first, second], [third, fourth, fifth, sixth]]
+[[first, second, third, fourth], [fifth, sixth, first, second], [third, fourth, fifth, sixth]]

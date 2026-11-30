@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
 
@@ -13,6 +14,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -21,19 +23,28 @@ use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
-use vortex_array::expr::Expression;
-use vortex_array::expr::dynamic;
-use vortex_array::expr::eq;
-use vortex_array::expr::get_item;
-use vortex_array::expr::gt;
-use vortex_array::expr::lit;
-use vortex_array::expr::root;
-use vortex_array::scalar_fn::fns::operators::CompareOperator;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::dtype::StructFields;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_expr::Expression;
+use vortex_expr::and;
+use vortex_expr::eq;
+use vortex_expr::get_item;
+use vortex_expr::gt;
+use vortex_expr::lit;
+use vortex_expr::lt;
+use vortex_expr::or;
+use vortex_expr::pack;
+use vortex_expr::root;
+use vortex_functions::expr::dynamic;
+use vortex_io::request::IoIntent;
+use vortex_io::request::SegmentReader;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -50,9 +61,11 @@ use crate::planning::driver::Progress;
 use crate::planning::driver::Run;
 use crate::planning::planner::Planner;
 use crate::planning::planner::PlannerOutput;
+use crate::planning::planner::State;
 use crate::planning::planner::WorkScope;
 use crate::prepare::ScanBuilder;
 use crate::prepare::filtered_rows_per_chunk;
+use crate::row_idx::row_idx;
 use crate::source::ScanInput;
 use crate::strict_sorted_buffer::StrictSortedBuffer;
 use crate::test::SESSION;
@@ -64,7 +77,9 @@ const CHUNK_ROWS: usize = 1000;
 const CHUNKS: usize = 4;
 
 fn new_session() -> VortexSession {
-    VortexSession::empty()
+    let session = VortexSession::empty();
+    vortex_functions::initialize(&session);
+    session
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -256,6 +271,9 @@ async fn collect_scan(dtype: DType, builder: ScanBuilder) -> VortexResult<ArrayR
     gt(get_item("ints", root()), lit(10)),
     1_048_576
 )]
+#[case::bool_only(get_item("flags", root()), get_item("flags", root()), 1_048_576)]
+#[case::mixed_fields(get_item("ints", root()), get_item("flags", root()), 1_048_576)]
+#[case::constant_expressions(lit(1i32), lit(true), 131_072)]
 #[case::filter_string(lit(true), eq(get_item("strings", root()), lit("row 10")), 131_072)]
 #[case::project_string(
     get_item("strings", root()),
@@ -268,12 +286,69 @@ fn filtered_chunk_sizing(
     #[case] filter: Expression,
     #[case] expected: usize,
 ) -> VortexResult<()> {
-    let array = table_chunk(0)?;
-    let dtype = array.dtype();
+    let dtype = DType::struct_(
+        [
+            (
+                "ints",
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+            ),
+            ("flags", DType::Bool(Nullability::NonNullable)),
+            ("strings", DType::Utf8(Nullability::NonNullable)),
+        ],
+        Nullability::NonNullable,
+    );
     assert_eq!(
-        filtered_rows_per_chunk(dtype, &projection.bind(dtype)?, &filter.bind(dtype)?)?,
+        filtered_rows_per_chunk(&dtype, &projection.bind(&dtype)?, &filter.bind(&dtype)?)?,
         expected,
     );
+    Ok(())
+}
+
+/// Several fixed-width columns share the narrow budget while their values total 32 bytes a row.
+#[rstest]
+#[case::four_i64(4, 1_048_576)]
+#[case::five_i64(5, 131_072)]
+fn filtered_chunk_sizing_sums_fixed_widths(
+    #[case] columns: usize,
+    #[case] expected: usize,
+) -> VortexResult<()> {
+    let names = ["a", "b", "c", "d", "e"];
+    let dtype = DType::struct_(
+        names.map(|name| (name, DType::Primitive(PType::I64, Nullability::NonNullable))),
+        Nullability::NonNullable,
+    );
+    let projection = pack(
+        names[..columns]
+            .iter()
+            .map(|&name| (name, get_item(name, root()))),
+        Nullability::NonNullable,
+    );
+    let filter = gt(get_item("a", root()), lit(10i64));
+    assert_eq!(
+        filtered_rows_per_chunk(&dtype, &projection.bind(&dtype)?, &filter.bind(&dtype)?)?,
+        expected,
+    );
+    Ok(())
+}
+
+#[test]
+fn filtered_chunk_sizing_falls_back_when_row_width_overflows() -> VortexResult<()> {
+    let non_nullable = Nullability::NonNullable;
+    // Each list doubles its child's width, without allocating any array values.
+    let half_address_space = (0..usize::BITS - 1).fold(DType::Bool(non_nullable), |child, _| {
+        DType::FixedSizeList(Arc::new(child), 2, non_nullable)
+    });
+    let list = DType::FixedSizeList(Arc::new(half_address_space.clone()), 2, non_nullable);
+    let pair = DType::struct_(
+        [("a", half_address_space.clone()), ("b", half_address_space)],
+        non_nullable,
+    );
+    for dtype in [list, pair] {
+        let projection = root().bind(&dtype)?;
+        let filter = lit(true).bind(&dtype)?;
+        let rows = filtered_rows_per_chunk(&dtype, &projection, &filter)?;
+        assert_eq!(rows, 131_072);
+    }
     Ok(())
 }
 
@@ -342,7 +417,7 @@ async fn dictionary_values_are_reused_between_splits() -> VortexResult<()> {
             segments.flat(&PrimitiveArray::from_iter(start..end).into_array())
         })
         .collect::<VortexResult<Vec<_>>>()?;
-    let dtype = DType::Primitive(vortex_array::dtype::PType::I32, false.into());
+    let dtype = DType::Primitive(PType::I32, false.into());
     let ints = ConcatPlan::try_new(dtype, arrays)?.into_plan();
     // Codes index the same values across fixed work chunks and stored chunk boundaries.
     let layout = dict(ints.clone(), ints);
@@ -433,7 +508,7 @@ async fn primitive_column() -> VortexResult<()> {
     let (segments, layout) = source(&session, Strategy::Table).await?;
     let dtype = layout.dtype().clone();
     let actual = collect_scan(
-        DType::Primitive(vortex_array::dtype::PType::I32, false.into()),
+        DType::Primitive(PType::I32, false.into()),
         builder(&session, &segments, &layout)?
             .with_projection(get_item("ints", root()).bind(&dtype)?)
             .with_row_range(990..1010),
@@ -472,7 +547,7 @@ async fn chunked_ints(_session: &VortexSession, segments: &Arc<Store>) -> Vortex
             segments.flat(&PrimitiveArray::from_iter(index * 10..index * 10 + 10).into_array())
         })
         .collect::<VortexResult<Vec<_>>>()?;
-    let dtype = DType::Primitive(vortex_array::dtype::PType::I32, false.into());
+    let dtype = DType::Primitive(PType::I32, false.into());
     Ok(ConcatPlan::try_new(dtype, arrays)?.into_plan())
 }
 
@@ -830,7 +905,6 @@ async fn shared_cache_prunes_zones_once() -> VortexResult<()> {
     file.cache = Some(cache.clone());
     let filter = || gt(get_item("ints", root()), lit(2_999i32)).bind(layout.dtype());
     let projection = || get_item("ints", root()).bind(layout.dtype());
-    assert!(cache.filter_plans(&filter()?).is_none());
 
     let mut reads = Vec::new();
     for _ in 0..2 {
@@ -843,11 +917,622 @@ async fn shared_cache_prunes_zones_once() -> VortexResult<()> {
         assert_eq!(actual.len(), 1_000);
         reads.push(counted.requests() - before);
     }
-    let plans = cache
-        .filter_plans(&filter()?)
-        .expect("the first scan kept its filter plans");
+    let plans = cache.filter_plans(&filter()?, false, || {
+        vortex_bail!("the first scan should have kept its filter plans")
+    })?;
     assert_eq!(plans.pruning().count(), 1);
     // Each scan reads the one chunk pruning keeps; only the first reads the zone map.
     assert_eq!(reads, vec![2, 1]);
     Ok(())
+}
+
+/// Strict (`skip_unselective_dynamic = false`) and permissive (`skip_unselective_dynamic = true`)
+/// scans sharing a `ScanCache` keep separate filter plans even under a cold-miss insertion race.
+#[tokio::test]
+async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::ZonedTable).await?;
+    let cache = ScanCache::default();
+    let mut file = scan_input(&segments, &layout)?;
+    file.cache = Some(cache.clone());
+    let ints = get_item("ints", root());
+    let filter = dynamic(
+        CompareOperator::Gt,
+        || Some(0i32.into()),
+        ints.return_dtype(layout.dtype())?,
+        true,
+        ints,
+    )
+    .bind(layout.dtype())?;
+
+    // A permissive scan populates the cache and learns to switch off the dynamic conjunct.
+    let hint = Arc::new(
+        ScanBuilder::new(session.clone(), file.clone())
+            .with_some_filter(Some(filter.clone()))
+            .with_skip_unselective_dynamic(true)
+            .prepare()?,
+    );
+    for _ in 0..5 {
+        drop(run_rows(&hint, hint.rows().clone()).await?);
+    }
+    assert!(hint.filter().expect("hint filter").is_switched_off(0));
+
+    // A cold strict lookup must initialize its own plan even when the permissive plan is warm.
+    let strict_plans = Arc::new(FilterPlans::new(filter.clone(), &layout, &session, false)?);
+    let inserted = cache.filter_plans(&filter, false, || Ok(Arc::clone(&strict_plans)))?;
+    assert!(Arc::ptr_eq(&inserted, &strict_plans));
+    assert!(!inserted.skips_unselective_dynamic());
+
+    let strict = Arc::new(
+        ScanBuilder::new(session.clone(), file.clone())
+            .with_some_filter(Some(filter.clone()))
+            .prepare()?,
+    );
+    assert!(!strict.filter().expect("strict filter").is_switched_off(0));
+    let rows: usize = run_rows(&strict, strict.rows().clone())
+        .await?
+        .iter()
+        .map(|array| array.len())
+        .sum();
+    assert_eq!(rows, CHUNK_ROWS * CHUNKS - 1);
+
+    // Preparing another permissive scan after both entries exist still hits the warm permissive
+    // plan rather than the strict one.
+    let hint_again = ScanBuilder::new(session, file)
+        .with_some_filter(Some(filter))
+        .with_skip_unselective_dynamic(true)
+        .prepare()?;
+    assert!(hint_again.filter().expect("hint filter").is_switched_off(0));
+    Ok(())
+}
+
+/// Filters referencing `row_idx()` are excluded from metadata-only pruning so `PrunePlanner`
+/// neither materializes `[0..file_rows)` nor attempts to execute unresolved `StatFn` nodes.
+#[rstest]
+#[case::row_idx_only(gt(row_idx(), lit(3_990u64)), 9)]
+#[case::row_idx_or_zoned(
+    or(
+        gt(row_idx(), lit(3_995u64)),
+        gt(get_item("ints", root()), lit(3_995i32))
+    ),
+    4
+)]
+#[tokio::test]
+async fn row_idx_filters_bypass_metadata_only_pruning(
+    #[case] filter: Expression,
+    #[case] expected_rows: usize,
+) -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::ZonedTable).await?;
+    let scan = Arc::new(
+        builder(&session, &segments, &layout)?
+            .with_projection(get_item("ints", root()).bind(layout.dtype())?)
+            .with_some_filter(Some(filter.bind(layout.dtype())?))
+            .prepare()?,
+    );
+    assert_eq!(scan.filter().expect("filter plans").pruning().count(), 0);
+    let rows: usize = run_rows(&scan, scan.rows().clone())
+        .await?
+        .iter()
+        .map(|array| array.len())
+        .sum();
+    assert_eq!(rows, expected_rows);
+    Ok(())
+}
+
+/// Builds a 16-row table `{a: i32, b: i32}` with 4 zones of 4 rows each:
+/// - `a`: zones `[0..3], [4..7], [8..11], [12..15]` (optionally with null stats for `a_null_zone`)
+/// - `b`: zones `[12..15], [8..11], [4..7], [0..3]` (reverse order)
+fn zoned_two_column_input(
+    with_zones: bool,
+    a_null_zone: Option<i32>,
+) -> VortexResult<(ScanInput, Arc<Store>)> {
+    const ZONE_ROWS: i32 = 4;
+    const ZONES: i32 = 4;
+    const TOTAL_ROWS: u64 = 16;
+
+    let store = Arc::new(Store::default());
+    let i32_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let min_fn = Min.bind(NumericalAggregateOpts::skip_nans());
+    let max_fn = Max.bind(NumericalAggregateOpts::skip_nans());
+
+    let make_col = |zone_order: &[i32],
+                    bounds: &[(Option<i32>, Option<i32>)]|
+     -> VortexResult<PlanRef> {
+        let chunks = zone_order
+            .iter()
+            .map(|&z| {
+                let start = z * ZONE_ROWS;
+                store.flat(&PrimitiveArray::from_iter(start..start + ZONE_ROWS).into_array())
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let data = ConcatPlan::try_new(i32_dtype.clone(), chunks)?.into_plan();
+        if !with_zones {
+            return Ok(data);
+        }
+        let mins = PrimitiveArray::from_option_iter(bounds.iter().map(|(lo, _)| *lo)).into_array();
+        let maxs = PrimitiveArray::from_option_iter(bounds.iter().map(|(_, hi)| *hi)).into_array();
+        let table = StructArray::from_fields(&[
+            (min_fn.to_string().as_str(), mins),
+            (max_fn.to_string().as_str(), maxs),
+        ])?
+        .into_array();
+        let zones = store.flat(&table)?;
+        Ok(ZonedPlan::new(
+            data,
+            zones,
+            u64::try_from(ZONE_ROWS)?,
+            vec![min_fn.clone(), max_fn.clone()].into(),
+        )
+        .into_plan())
+    };
+
+    let a_zones: Vec<i32> = (0..ZONES).collect();
+    let b_zones: Vec<i32> = (0..ZONES).rev().collect();
+    let a_bounds: Vec<_> = a_zones
+        .iter()
+        .map(|&z| {
+            if a_null_zone == Some(z) {
+                (None, None)
+            } else {
+                let lo = z * ZONE_ROWS;
+                (Some(lo), Some(lo + ZONE_ROWS - 1))
+            }
+        })
+        .collect();
+    let b_bounds: Vec<_> = b_zones
+        .iter()
+        .map(|&z| {
+            let lo = z * ZONE_ROWS;
+            (Some(lo), Some(lo + ZONE_ROWS - 1))
+        })
+        .collect();
+
+    let dtype = DType::Struct(
+        StructFields::from_iter([("a", i32_dtype.clone()), ("b", i32_dtype.clone())]),
+        Nullability::NonNullable,
+    );
+    let plan = struct_plan(
+        TOTAL_ROWS,
+        dtype,
+        vec![
+            make_col(&a_zones, &a_bounds)?,
+            make_col(&b_zones, &b_bounds)?,
+        ],
+    );
+    Ok((store.input(plan), store))
+}
+
+fn zoned_two_column_scan(
+    filter: Option<Expression>,
+    with_zones: bool,
+    a_null_zone: Option<i32>,
+) -> VortexResult<(Arc<PreparedScan>, Arc<Store>)> {
+    let (input, store) = zoned_two_column_input(with_zones, a_null_zone)?;
+    let dtype = input.dtype.clone();
+    let mut builder = ScanBuilder::new(SESSION.clone(), input);
+    if let Some(expr) = filter {
+        builder = builder.with_some_filter(Some(expr.bind(&dtype)?));
+    }
+    Ok((Arc::new(builder.prepare()?), store))
+}
+
+#[tokio::test]
+async fn prune_masks_cover_conjunction_disjunction_unknown_stats_and_subranges() -> VortexResult<()>
+{
+    let cases = [
+        // `a > 3 AND b > 3`: `a` keeps zones 1..=3 (4..16), `b` keeps zones 0..=2 (0..12) -> 4..12.
+        (
+            and(
+                gt(get_item("a", root()), lit(3i32)),
+                gt(get_item("b", root()), lit(3i32)),
+            ),
+            None,
+            0..16,
+            Mask::from_iter((0..16).map(|row| (4..12).contains(&row))),
+        ),
+        // `a < 4 OR a > 11`: zones 1 and 2 excluded; zones 0 and 3 survive.
+        (
+            or(
+                lt(get_item("a", root()), lit(4i32)),
+                gt(get_item("a", root()), lit(11i32)),
+            ),
+            None,
+            0..16,
+            Mask::from_iter((0..16).map(|row| !(4..12).contains(&row))),
+        ),
+        // Zone 0 has null stats so `a > 11` conservatively keeps zone 0 and zone 3; subrange 2..14
+        // clips both ends.
+        (
+            gt(get_item("a", root()), lit(11i32)),
+            Some(0),
+            2..14,
+            Mask::from_iter((2..14).map(|row| !(4..12).contains(&row))),
+        ),
+    ];
+
+    for (filter, a_null_zone, rows, expected) in cases {
+        let (scan, _) = zoned_two_column_scan(Some(filter), true, a_null_zone)?;
+        assert_eq!(prune(&scan, rows).await?, Some(expected));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_pruned_first_conjunct_short_circuits_second_conjunct_and_continuation()
+-> VortexResult<()> {
+    // Wrap the store so fetching column `b`'s zone map returns corrupt bytes: prefetch IO still
+    // succeeds, but evaluating the second conjunct would fail to decode it.
+    struct CorruptSecondZoneMap {
+        inner: Arc<Store>,
+        corrupt_segment: crate::source::SegmentId,
+    }
+    impl crate::source::SegmentSource for CorruptSecondZoneMap {
+        fn request(&self, id: crate::source::SegmentId) -> crate::source::SegmentFuture {
+            if id == self.corrupt_segment {
+                return Box::pin(futures::future::ready(Ok(
+                    vortex_array::buffer::BufferHandle::new_host(vortex_buffer::ByteBuffer::from(
+                        vec![0u8; 4],
+                    )),
+                )));
+            }
+            self.inner.request(id)
+        }
+    }
+
+    let filter = and(
+        gt(get_item("a", root()), lit(100i32)),
+        gt(get_item("b", root()), lit(0i32)),
+    );
+    let (mut input, store) = zoned_two_column_input(true, None)?;
+    // `zoned_two_column_input` appends `b`'s zone map as the last segment in `store`.
+    let b_zone_seg = crate::source::SegmentId::try_from(store.len() - 1)?;
+    let dtype = input.dtype.clone();
+    input.reader = SegmentReader::Opaque(Arc::new(CorruptSecondZoneMap {
+        inner: Arc::clone(&store),
+        corrupt_segment: b_zone_seg,
+    }));
+    let scan = Arc::new(
+        ScanBuilder::new(SESSION.clone(), input)
+            .with_some_filter(Some(filter.bind(&dtype)?))
+            .prepare()?,
+    );
+
+    let called = Arc::new(AtomicBool::new(false));
+    let next = {
+        let scan = Arc::clone(&scan);
+        let called = Arc::clone(&called);
+        move |_mask: Option<Mask>| -> Box<dyn Planner> {
+            called.store(true, Ordering::SeqCst);
+            let selection = scan.selection().clone();
+            Box::new(ChunkPlanner::new(scan, 0..0, selection, None))
+        }
+    };
+    let io = scan.io();
+    let mut run = Run::new();
+    run.admit(
+        Box::new(PrunePlanner::new(Arc::clone(&scan), 0..16, Box::new(next))),
+        WorkScope {
+            file_ordinal: 0,
+            rows: 0..16,
+        },
+        io.session(),
+    );
+    loop {
+        match run.advance()? {
+            Progress::Batch(_) => vortex_bail!("pruning alone produced a batch"),
+            Progress::Spawn(scope, planner) => {
+                run.admit(planner, scope, io.session());
+            }
+            Progress::RootDone(_) if run.live_roots() > 0 => {}
+            Progress::RootDone(_) | Progress::Idle => break,
+            Progress::Waiting => std::future::poll_fn(|cx| run.poll_completion(cx)).await?,
+        }
+    }
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "continuation must not run when the first conjunct prunes every row"
+    );
+    Ok(())
+}
+
+#[test]
+fn prune_planner_handles_unprunable_scans_and_prefetches_all_zone_maps() -> VortexResult<()> {
+    // Unprunable scan continues immediately with `None` and issues zero IO.
+    let (unprunable, store) =
+        zoned_two_column_scan(Some(gt(get_item("a", root()), lit(5i32))), false, None)?;
+    let kept = Arc::new(parking_lot::Mutex::new(Some(Mask::new_true(0))));
+    let next = {
+        let scan = Arc::clone(&unprunable);
+        let kept = Arc::clone(&kept);
+        Box::new(move |mask| {
+            *kept.lock() = mask;
+            let selection = scan.selection().clone();
+            Box::new(ChunkPlanner::new(scan, 0..0, selection, None)) as Box<dyn Planner>
+        })
+    };
+    let mut planner = PrunePlanner::new(Arc::clone(&unprunable), 0..16, next);
+    assert_eq!(planner.state(), State::NeedsCompute);
+    let PlannerOutput::Planner(scope, _) = planner.compute()? else {
+        vortex_bail!("unprunable filter must continue immediately to next planner");
+    };
+    assert_eq!(scope.rows, 0..16);
+    assert!(kept.lock().is_none());
+    assert_eq!(store.requests(), 0);
+
+    // Prunable conjunction publishes prefetch hints for both columns' zone maps on first compute.
+    let filter = and(
+        gt(get_item("a", root()), lit(3i32)),
+        gt(get_item("b", root()), lit(3i32)),
+    );
+    let (prunable, _) = zoned_two_column_scan(Some(filter), true, None)?;
+    let mut planner = PrunePlanner::new(
+        prunable,
+        0..16,
+        Box::new(|_| unreachable!("not reached before IO")),
+    );
+    let PlannerOutput::NeedsIO(batch) = planner.compute()? else {
+        vortex_bail!("expected prefetch hints for both columns' zone maps");
+    };
+    assert_eq!(batch.len(), 2);
+    assert!(batch.iter().all(|req| req.intent == IoIntent::Prefetch));
+    assert_ne!(batch[0].request, batch[1].request);
+    assert_ne!(batch[0].target, batch[1].target);
+    Ok(())
+}
+
+/// A work item retired while its read is in flight never sees that read delivered: the I/O
+/// session drops the late completion and the live sibling still gets its own.
+mod retired_work {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use futures::FutureExt;
+    use futures::channel::oneshot;
+    use parking_lot::Mutex;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::buffer::BufferHandle;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Alignment;
+    use vortex_buffer::Buffer;
+    use vortex_buffer::ByteBuffer;
+    use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
+    use vortex_io::request::IoConsumer;
+    use vortex_io::request::IoRequestId;
+    use vortex_io::request::IoScheduler;
+    use vortex_io::request::SegmentReader;
+    use vortex_mask::Mask;
+
+    use crate::execution::PreparedScan;
+    use crate::execution::SegmentLocation;
+    use crate::execution::SelectedRows;
+    use crate::execution::cache::ScanCache;
+    use crate::execution::operator::Cx;
+    use crate::execution::operator::Input;
+    use crate::execution::operator::Operator;
+    use crate::execution::operator::Source;
+    use crate::execution::operator::SourceBlocked;
+    use crate::execution::operator::SourceReady;
+    use crate::execution::operator::Step;
+    use crate::execution::pipeline::Chain;
+    use crate::execution::pipeline::synthetic::SyntheticPlan;
+    use crate::execution::projection::ProjectionPlanner;
+    use crate::planning::driver::Progress;
+    use crate::planning::driver::Run;
+    use crate::planning::planner::Planner;
+    use crate::planning::planner::PlannerOutput;
+    use crate::planning::planner::State;
+    use crate::planning::planner::WorkScope;
+    use crate::selection::Selection;
+    use crate::source::SegmentFuture;
+    use crate::source::SegmentId;
+    use crate::source::SegmentSource;
+    use crate::test::SESSION;
+
+    #[tokio::test]
+    async fn retired_projection_suppresses_late_inflight_completion() -> VortexResult<()> {
+        struct FirstOf {
+            wanted: Vec<SegmentId>,
+            done: bool,
+        }
+
+        impl Source for FirstOf {
+            fn ready(&mut self, cx: &mut Cx<'_>) -> VortexResult<SourceReady> {
+                if self.done {
+                    return Ok(SourceReady::Ready);
+                }
+                if !self.wanted.is_empty() {
+                    while let Some(segment) = self.wanted.pop() {
+                        cx.request_read(segment);
+                    }
+                    return Ok(SourceReady::Blocked(SourceBlocked::Io));
+                }
+                Ok(if cx.has_bytes() {
+                    SourceReady::Ready
+                } else {
+                    SourceReady::Blocked(SourceBlocked::Io)
+                })
+            }
+        }
+
+        impl Operator for FirstOf {
+            fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+                if self.done {
+                    return Ok(Step::End);
+                }
+                let (segment, _) = cx
+                    .take_segment()
+                    .ok_or_else(|| vortex_err!("FirstOf computed before a read arrived"))?;
+                self.done = true;
+                let value = PrimitiveArray::from_buffer_handle(
+                    BufferHandle::new_host(
+                        Buffer::from(vec![u64::from(*segment)]).into_byte_buffer(),
+                    ),
+                    PType::U64,
+                    Validity::NonNullable,
+                )
+                .into_array();
+                Ok(Step::Final(value))
+            }
+        }
+
+        struct GatedSegments(Mutex<[Option<oneshot::Receiver<ByteBuffer>>; 3]>);
+
+        impl SegmentSource for GatedSegments {
+            fn request(&self, id: SegmentId) -> SegmentFuture {
+                let receiver = self.0.lock()[usize::try_from(*id).expect("segment fits")]
+                    .take()
+                    .expect("each segment requested once");
+                async move {
+                    receiver
+                        .await
+                        .map(BufferHandle::new_host)
+                        .map_err(|err| vortex_err!("{err}"))
+                }
+                .boxed()
+            }
+        }
+
+        let (tx0, rx0) = oneshot::channel();
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        let segments: Arc<dyn SegmentSource> =
+            Arc::new(GatedSegments(Mutex::new([Some(rx0), Some(rx1), Some(rx2)])));
+        let locations: Arc<[SegmentLocation]> =
+            Arc::from([0, 4, 8].map(|offset| SegmentLocation {
+                offset,
+                length: 4,
+                alignment: Alignment::none(),
+            }));
+        let scheduler = IoScheduler::default();
+        let source =
+            scheduler.register(Arc::clone(&locations), SegmentReader::Opaque(segments), 0)?;
+        let cache = ScanCache::with_retained_bytes(0);
+        let values = cache.values();
+        let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
+        let projection = SyntheticPlan::new(dtype.clone(), 2, Vec::new(), |rows, _, _| {
+            let wanted = if rows.start == 0 {
+                vec![SegmentId::from(1), SegmentId::from(0)]
+            } else {
+                vec![SegmentId::from(2)]
+            };
+            Ok(Some(Chain::new(FirstOf {
+                wanted,
+                done: false,
+            })))
+        })
+        .into_plan();
+        let scan = Arc::new(PreparedScan {
+            session: SESSION.clone(),
+            rows: 0..2,
+            selection: Selection::All,
+            scheduler,
+            source,
+            cache,
+            locations,
+            projection,
+            filter: None,
+            row_offset: 0,
+            values,
+            chunk_rows: 1,
+        });
+
+        struct ParentPlanner(VecDeque<(WorkScope, Box<dyn Planner>)>);
+
+        impl IoConsumer for ParentPlanner {
+            fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
+        }
+
+        impl Planner for ParentPlanner {
+            fn state(&self) -> State {
+                if self.0.is_empty() {
+                    State::Done
+                } else {
+                    State::NeedsCompute
+                }
+            }
+
+            fn compute(&mut self) -> VortexResult<PlannerOutput> {
+                Ok(match self.0.pop_front() {
+                    Some((scope, planner)) => PlannerOutput::Planner(scope, planner),
+                    None => PlannerOutput::Done,
+                })
+            }
+        }
+
+        let io = scan.io().session();
+        let mut run = Run::new();
+        let children = (0..2u64)
+            .map(|row| {
+                let scope = WorkScope {
+                    file_ordinal: 0,
+                    rows: row..row + 1,
+                };
+                let planner: Box<dyn Planner> = Box::new(ProjectionPlanner::new(
+                    Arc::clone(&scan),
+                    SelectedRows {
+                        scope: scope.clone(),
+                        mask: Mask::new_true(1),
+                    },
+                ));
+                (scope, planner)
+            })
+            .collect();
+        run.admit(
+            Box::new(ParentPlanner(children)),
+            WorkScope {
+                file_ordinal: 0,
+                rows: 0..2,
+            },
+            Arc::clone(&io),
+        );
+
+        let mut tx0 = Some(tx0);
+        let mut tx1 = Some(tx1);
+        let mut tx2 = Some(tx2);
+        let mut batches = Vec::new();
+        loop {
+            match run.advance()? {
+                Progress::Batch(batch) => batches.push(batch.array),
+                Progress::Waiting => {
+                    if let Some(tx) = tx0.take() {
+                        tx.send(ByteBuffer::from(vec![0u8; 4]))
+                            .expect("segment 0 receiver is live");
+                    } else if let Some(tx) = tx1.take() {
+                        // Deliver the retired projection's in-flight segment 1 first; it must be
+                        // suppressed rather than delivered to `Run`, while segment 2 reaches the
+                        // live sibling.
+                        tx.send(ByteBuffer::from(vec![1u8; 4]))
+                            .expect("segment 1 read still finishes");
+                        assert!(io.poll()?.is_none());
+                        tx2.take()
+                            .expect("segment 2 sender")
+                            .send(ByteBuffer::from(vec![2u8; 4]))
+                            .expect("segment 2 receiver is live");
+                    }
+                    let completion = std::future::poll_fn(|cx| io.poll_completion(cx)).await?;
+                    run.complete(completion)?;
+                }
+                Progress::RootDone(_) => {}
+                Progress::Idle => break,
+                Progress::Spawn(scope, planner) => {
+                    run.admit(planner, scope, Arc::clone(&io));
+                }
+            }
+        }
+        assert_arrays_eq!(
+            ChunkedArray::try_new(batches, dtype)?.into_array(),
+            PrimitiveArray::from_iter([0u64, 2]).into_array(),
+            &mut SESSION.create_execution_ctx()
+        );
+        Ok(())
+    }
 }

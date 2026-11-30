@@ -79,15 +79,6 @@ fn slot_allocates_fresh_ids_and_hands_back_one_result() {
 }
 
 #[test]
-fn segment_targets_name_their_bytes() {
-    let ranges = IoTarget {
-        segment: SegmentId::from(0),
-        bytes: SegmentBytes::Ranges(Arc::from([0..4, 8..12])),
-    };
-    assert_ne!(ranges, segment(0));
-}
-
-#[test]
 #[should_panic(expected = "not outstanding")]
 fn slot_rejects_unknown_ids() {
     let mut slot = IoSlot::default();

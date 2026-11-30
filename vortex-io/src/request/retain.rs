@@ -19,9 +19,9 @@ use crate::segments::SegmentSource;
 /// The host bytes of recently read segments, evicting the least recently used past a budget.
 ///
 /// A V2 scan cuts its rows into chunks that each read through a session of their own, and a
-/// stored segment that spans a chunk boundary is read by every chunk it overlaps. A registered
-/// source shares a read only while it is in flight, so a chunk that starts after its neighbour
-/// finished would read the segment again. Neighbouring chunks run close together, so a small
+/// stored segment that spans a chunk boundary is read by every chunk it overlaps. Reads are
+/// shared at most while they are in flight, so a chunk that starts after its neighbour finished
+/// would read the segment again. Neighbouring chunks run close together, so a small
 /// budget is enough to read each such segment once.
 pub(crate) struct RetainedSegments {
     budget: u64,

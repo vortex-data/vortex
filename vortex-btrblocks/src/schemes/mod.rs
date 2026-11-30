@@ -16,6 +16,7 @@ pub mod temporal;
 pub(crate) mod patches;
 
 use vortex_compressor::builtins::BinaryDictScheme;
+use vortex_compressor::builtins::DecimalDictScheme;
 use vortex_compressor::builtins::FloatDictScheme;
 use vortex_compressor::builtins::IntDictScheme;
 use vortex_compressor::builtins::StringDictScheme;
@@ -73,5 +74,125 @@ fn rle_ancestor_exclusions() -> Vec<AncestorExclusion> {
             ancestor: BinaryDictScheme.id(),
             children: ChildSelection::One(0),
         },
+        AncestorExclusion {
+            ancestor: DecimalDictScheme.id(),
+            children: ChildSelection::One(0),
+        },
     ]
+}
+
+#[cfg(feature = "pco")]
+pub(crate) fn pco_fixed_nbytes_chunks(
+    data: &crate::ArrayAndStats,
+    exec_ctx: &mut vortex_array::ExecutionCtx,
+) -> vortex_error::VortexResult<usize> {
+    if data.array().len() <= pco::DEFAULT_MAX_PAGE_N {
+        return Ok(1);
+    }
+    let valid_count = data.array().valid_count(exec_ctx)?;
+    Ok(valid_count.div_ceil(pco::DEFAULT_MAX_PAGE_N).max(1))
+}
+
+#[cfg(all(test, feature = "pco"))]
+pub(crate) mod test_utils {
+    use vortex_array::ArrayId;
+    use vortex_array::ArrayRef;
+    use vortex_array::Canonical;
+    use vortex_array::ExecutionCtx;
+    use vortex_compressor::CascadingCompressor;
+    use vortex_compressor::scheme::CompressionEstimate;
+    use vortex_compressor::scheme::EstimateVerdict;
+    use vortex_error::VortexResult;
+
+    use crate::ArrayAndStats;
+    use crate::CompressorContext;
+    use crate::Encoded;
+    use crate::Scheme;
+
+    /// Delegates [`Scheme`] to `S` with default `fixed_nbytes` (`0`) and `fixed_nbytes_chunks` (`1`).
+    #[derive(Debug, Copy, Clone)]
+    pub(crate) struct UnamortizedScheme<S>(pub(crate) S);
+
+    impl<S: Scheme> Scheme for UnamortizedScheme<S> {
+        fn scheme_name(&self) -> &'static str {
+            self.0.scheme_name()
+        }
+
+        fn matches(&self, canonical: &Canonical) -> bool {
+            self.0.matches(canonical)
+        }
+
+        fn produced_encodings(&self) -> Vec<ArrayId> {
+            self.0.produced_encodings()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            data: &ArrayAndStats,
+            compress_ctx: CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> CompressionEstimate {
+            self.0
+                .expected_compression_ratio(data, compress_ctx, exec_ctx)
+        }
+
+        fn encode(
+            &self,
+            data: &ArrayAndStats,
+            compress_ctx: &CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<Encoded> {
+            self.0.encode(data, compress_ctx, exec_ctx)
+        }
+
+        fn compress(
+            &self,
+            compressor: &CascadingCompressor,
+            data: &ArrayAndStats,
+            compress_ctx: CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<ArrayRef> {
+            #[expect(deprecated, reason = "forwards to wrapped schemes not yet on `encode`")]
+            self.0.compress(compressor, data, compress_ctx, exec_ctx)
+        }
+    }
+
+    /// Reports a fixed ratio verdict and returns the input unchanged on `compress`.
+    #[derive(Debug, Copy, Clone)]
+    pub(crate) struct TargetRatioScheme {
+        pub(crate) ratio: f64,
+    }
+
+    impl Scheme for TargetRatioScheme {
+        fn scheme_name(&self) -> &'static str {
+            "test.target_ratio"
+        }
+
+        fn matches(&self, _canonical: &Canonical) -> bool {
+            true
+        }
+
+        fn produced_encodings(&self) -> Vec<ArrayId> {
+            Vec::new()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            _data: &ArrayAndStats,
+            _compress_ctx: CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> CompressionEstimate {
+            CompressionEstimate::Verdict(EstimateVerdict::Ratio(self.ratio))
+        }
+
+        fn compress(
+            &self,
+            _compressor: &CascadingCompressor,
+            data: &ArrayAndStats,
+            _compress_ctx: CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<ArrayRef> {
+            Ok(data.array().clone())
+        }
+    }
 }

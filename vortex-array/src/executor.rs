@@ -12,12 +12,11 @@
 //! See <https://docs.vortex.dev/developer-guide/internals/execution> for the full execution
 //! narrative, diagrams, and walkthroughs.
 
+use std::any::Any;
 use std::any::TypeId;
-use std::env::VarError;
 use std::fmt;
 use std::fmt::Display;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::OnceLock;
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicUsize;
@@ -28,7 +27,8 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_panic;
+use vortex_session::SessionExt;
+use vortex_session::SessionVar;
 use vortex_session::VortexSession;
 
 use crate::AnyCanonical;
@@ -37,6 +37,12 @@ use crate::IntoArray;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::aggregate_fn::session::AggregateKernels;
 use crate::array::ArrayId;
+use crate::arrays::ScalarFn;
+use crate::arrays::scalar_fn::AnyScalarFn;
+use crate::block::BlockOp;
+use crate::block::FusedChain;
+use crate::block::MAX_UNFUSED_LEN;
+use crate::block::fusable_ptype;
 use crate::builders::ArrayBuilder;
 use crate::builders::builder_with_capacity_in;
 use crate::dtype::DType;
@@ -53,21 +59,33 @@ use crate::optimizer::optimize_with_kernels;
 use crate::stats::ArrayStats;
 use crate::trace_op;
 
-/// Returns the maximum number of iterations to attempt when executing an array before giving up and returning
-/// an error, can be by the `VORTEX_MAX_ITERATIONS` env variables, otherwise defaults to 2^22.
-pub(crate) fn max_iterations() -> usize {
-    static MAX_ITERATIONS: LazyLock<usize> = LazyLock::new(|| {
-        match std::env::var("VORTEX_MAX_ITERATIONS") {
-            Ok(val) => val.parse::<usize>().unwrap_or_else(|e| {
-                vortex_panic!("VORTEX_MAX_ITERATIONS is not a valid usize: {e}")
-            }),
-            Err(VarError::NotPresent) => 2 << 21, // 2 ^ 22
-            Err(VarError::NotUnicode(_)) => {
-                vortex_panic!("VORTEX_MAX_ITERATIONS is not a valid unicode string")
-            }
+/// Configuration for array and aggregate execution, stored in a [`VortexSession`].
+///
+/// Set this with [`VortexSession::with_some`]. Execution reads the current configuration at the
+/// start of each iterative loop.
+#[derive(Clone, Debug)]
+pub struct ExecutionConfig {
+    /// Maximum iterations in each iterative execution loop before falling back or returning an
+    /// error. Defaults to `2^22` to guard against execution that does not converge.
+    pub max_iterations: usize,
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        Self {
+            max_iterations: 1 << 22,
         }
-    });
-    *MAX_ITERATIONS
+    }
+}
+
+impl SessionVar for ExecutionConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// Marker trait for types that an [`ArrayRef`] can be executed into.
@@ -107,7 +125,7 @@ impl ArrayRef {
     /// progress is possible.
     ///
     /// For safety, this errors once execution reaches a configurable maximum number of
-    /// iterations (default `2^22`, override with `VORTEX_MAX_ITERATIONS`).
+    /// iterations (default `2^22`, configured through [`ExecutionConfig`]).
     ///
     /// # Loop state
     ///
@@ -207,7 +225,7 @@ impl ArrayRef {
         // parent-reduce rules have not yet seen it under that parent.
         let mut child_rewritten = false;
         let kernels = ctx_kernels.execute_parent.as_ref();
-        let max_iterations = max_iterations();
+        let max_iterations = ctx.max_iterations();
 
         trace_op!(record_execute_until_start::<M>(&current_array));
 
@@ -231,6 +249,19 @@ impl ArrayRef {
             trace_op!(record_execute_until_done_check(done_target, done_canonical));
 
             if done_target || done_canonical {
+                // On the way up, a canonical child of a spine parent starts a block program
+                // instead of being put back, and the chain is driven in place of the parents
+                // that extend it.
+                if done_canonical && current_builder.is_none() {
+                    match try_fuse(&mut stack, current_array, ctx)? {
+                        Ok(driven) => {
+                            current_array = driven;
+                            child_rewritten = false;
+                            continue;
+                        }
+                        Err(child) => current_array = child,
+                    }
+                }
                 match stack.pop() {
                     None => {
                         debug_assert!(
@@ -358,6 +389,21 @@ impl ArrayRef {
                 ));
             }
 
+            // Step 2c: on the way up, fuse this array into the spine parent waiting for it: start a
+            // block program from it, extend it with each spine parent above that can, and drive
+            // it in their place. This edge had its execute_parent probes in 2a and 2b, so fusing
+            // skips no kernel.
+            if current_builder.is_none() {
+                match try_fuse(&mut stack, current_array, ctx)? {
+                    Ok(driven) => {
+                        current_array = driven;
+                        child_rewritten = false;
+                        continue;
+                    }
+                    Err(child) => current_array = child,
+                }
+            }
+
             let expected_len = current_array.len();
             // Only the debug postcondition compares dtypes, so skip the clone otherwise.
             let expected_dtype = cfg!(debug_assertions).then(|| current_array.dtype().clone());
@@ -369,19 +415,34 @@ impl ArrayRef {
             let (array, step) = result.into_parts();
             match step {
                 ExecutionStep::ExecuteSlot(i, done) => {
-                    let (parent, child) = unsafe { array.take_slot_unchecked(i) }?;
-
-                    trace_op!(record_execute_slot(i, &parent, &child));
-                    stack.push(StackFrame {
-                        parent_array: parent,
-                        parent_builder: current_builder.take(),
-                        slot_idx: i,
+                    (current_array, current_builder) = push_frame(
+                        &mut stack,
+                        &mut optimizer,
+                        array,
+                        current_builder.take(),
+                        i,
                         done,
-                        original_dtype: child.dtype().clone(),
-                        original_len: child.len(),
-                    });
-                    current_array = optimizer.optimize_array(&child)?;
-                    current_builder = None;
+                        false,
+                        false,
+                    )?;
+                    child_rewritten = false;
+                }
+                ExecutionStep::ExecuteSpine(i, done) => {
+                    // On the way down, check everything about fusing this slot that does not need
+                    // it executed. A slot that cannot fuse is an ordinary `ExecuteSlot`, so the
+                    // way up spends nothing on it.
+                    let fuse =
+                        current_builder.is_none() && spine_can_fuse(&stack, &array, i, kernels);
+                    (current_array, current_builder) = push_frame(
+                        &mut stack,
+                        &mut optimizer,
+                        array,
+                        current_builder.take(),
+                        i,
+                        done,
+                        fuse,
+                        true,
+                    )?;
                     child_rewritten = false;
                 }
                 ExecutionStep::AppendChild(i) => {
@@ -445,11 +506,123 @@ impl ArrayRef {
     }
 }
 
+/// On the way up, start a block program from `child` with the spine parent suspended on the top
+/// of the stack, extend it with each spine parent above that transforms blocks, popping their
+/// frames, and drive it: the values of the last parent it reached. Returns `child` back if the
+/// first parent has no op, or `child` is not a leaf yet.
+fn try_fuse(
+    stack: &mut Vec<StackFrame>,
+    child: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Result<ArrayRef, ArrayRef>> {
+    // The op first, so a parent without one costs no source.
+    let Some(mut op) = take_op(stack, child.dtype(), ctx)? else {
+        return Ok(Err(child));
+    };
+    let Some(source) = child.block_source(ctx)? else {
+        // Not a leaf yet: the child executes, and the op waits in its frame for the result.
+        stack.last_mut().vortex_expect("the op's frame").op = Some(op);
+        return Ok(Err(child));
+    };
+    let mut chain = FusedChain::start(&child, source)?;
+    // Release the leaf, so a buffer it owned is again the source's alone.
+    drop(child);
+    loop {
+        let parent = stack.pop().vortex_expect("the op's frame").parent_array;
+        chain.push(&parent, op)?;
+        let Some(next) = take_op(stack, chain.dtype(), ctx)? else {
+            return chain.drive(ctx).map(Ok);
+        };
+        op = next;
+    }
+}
+
+/// The block op of the parent on the top of the stack over its spine child of `dtype`, if
+/// [`spine_can_fuse`] passed when its frame was pushed. Built on the way up, once per frame: an op
+/// built while the child was not yet a leaf waits in the frame, and a parent without one turns its
+/// frame off.
+fn take_op(
+    stack: &mut [StackFrame],
+    dtype: &DType,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Box<dyn BlockOp>>> {
+    let Some(frame) = stack.last_mut().filter(|frame| frame.fuse) else {
+        return Ok(None);
+    };
+    if let Some(op) = frame.op.take() {
+        return Ok(Some(op));
+    }
+    let op = frame.parent_array.block_op(frame.slot_idx, dtype, ctx)?;
+    frame.fuse = op.is_some();
+    Ok(op)
+}
+
+/// Whether slot `slot_idx` of `parent`, which asked for it as its spine, may fuse with the
+/// parent's block op: checked on the way down, before the slot executes, from what does not
+/// depend on executing it. `stack` holds the frames above `parent`.
+///
+/// Both arrays must be primitive, longer than [`MAX_UNFUSED_LEN`], and of one length. A parent with execute-parent
+/// kernels of its own, or one the next parent up has a kernel for, is not fused: replacing it
+/// would skip the kernels that probe it with its child executed.
+fn spine_can_fuse(
+    stack: &[StackFrame],
+    parent: &ArrayRef,
+    slot_idx: usize,
+    kernels: &ParentExecutionKernels,
+) -> bool {
+    let Some(child) = parent.slots().get(slot_idx).and_then(Option::as_ref) else {
+        return false;
+    };
+    fusable_ptype(parent).is_some()
+        && fusable_ptype(child).is_some()
+        && child.len() > MAX_UNFUSED_LEN
+        && child.len() == parent.len()
+        && !has_execute_parent_kernels(kernels, parent)
+        && !stack.last().is_some_and(|grand| {
+            execute_parent_ids(&grand.parent_array)
+                .any(|id| kernels.contains_key(&execute_parent_key(id, parent.encoding_id())))
+        })
+}
+
+/// Suspend `array` on the stack while its slot `slot_idx` executes, returning that child.
+#[allow(clippy::too_many_arguments)]
+fn push_frame(
+    stack: &mut Vec<StackFrame>,
+    optimizer: &mut Optimizer<'_>,
+    array: ArrayRef,
+    parent_builder: Option<Box<dyn ArrayBuilder>>,
+    slot_idx: usize,
+    done: DonePredicate,
+    fuse: bool,
+    spine: bool,
+) -> VortexResult<(ArrayRef, Option<Box<dyn ArrayBuilder>>)> {
+    // SAFETY: the slot is put back, or the parent driven to completion, before the parent
+    // leaves the executor.
+    let (parent, child) = unsafe { array.take_slot_unchecked(slot_idx) }?;
+    trace_op!(record_execute_slot(slot_idx, &parent, &child, spine));
+    stack.push(StackFrame {
+        parent_array: parent,
+        parent_builder,
+        slot_idx,
+        done,
+        fuse,
+        op: None,
+        original_dtype: child.dtype().clone(),
+        original_len: child.len(),
+    });
+    Ok((optimizer.optimize_array(&child)?, None))
+}
+
 struct StackFrame {
     parent_array: ArrayRef,
     parent_builder: Option<Box<dyn ArrayBuilder>>,
     slot_idx: usize,
     done: DonePredicate,
+    /// Whether the parent asked for this slot with [`ExecutionStep::ExecuteSpine`] and
+    /// [`spine_can_fuse`] passed, so the executor may fuse the slot with the parent's block op.
+    fuse: bool,
+    /// The parent's block op, once [`take_op`] built it while the slot was not yet a leaf.
+    op: Option<Box<dyn BlockOp>>,
     original_dtype: DType,
     original_len: usize,
 }
@@ -508,6 +681,10 @@ impl ExecutionCtx {
         }
     }
 
+    pub(crate) fn max_iterations(&self) -> usize {
+        self.session.get::<ExecutionConfig>().max_iterations
+    }
+
     /// Get the session associated with this execution context.
     pub fn session(&self) -> &VortexSession {
         &self.session
@@ -517,6 +694,12 @@ impl ExecutionCtx {
     /// the context uses instead of looking up the session's kernels again.
     pub(crate) fn reduce_parent_kernels(&self) -> &ParentReduceKernels {
         &self.kernels.reduce_parent
+    }
+
+    /// Try to rewrite `array` using a registered execute-parent kernel on one of its children.
+    pub fn try_execute_parent(&mut self, array: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
+        let kernels = Arc::clone(&self.kernels.execute_parent);
+        try_execute_parent(array, kernels.as_ref(), self)
     }
 
     /// Get the allocator for this execution context.
@@ -654,7 +837,7 @@ impl Executable for ArrayRef {
                 trace_op!(record_execute_done(&array));
                 Ok(array)
             }
-            ExecutionStep::ExecuteSlot(i, _) => {
+            ExecutionStep::ExecuteSlot(i, _) | ExecutionStep::ExecuteSpine(i, _) => {
                 let child = array.slots()[i].clone().vortex_expect("valid slot index");
                 let executed_child = child.execute::<ArrayRef>(ctx)?;
                 // SAFETY: execution of a child slot produces a logically equivalent array in a
@@ -755,6 +938,11 @@ fn finalize_done(
     Ok((output, None))
 }
 
+/// Try function-specific kernels before those registered for all scalar functions.
+fn execute_parent_ids(parent: &ArrayRef) -> impl Iterator<Item = ArrayId> {
+    std::iter::once(parent.encoding_id()).chain(parent.is::<ScalarFn>().then(|| AnyScalarFn.id()))
+}
+
 fn execute_parent_for_child(
     phase: &'static str,
     parent: &ArrayRef,
@@ -763,8 +951,10 @@ fn execute_parent_for_child(
     kernels: &ParentExecutionKernels,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    let key = execute_parent_key(parent.encoding_id(), child.encoding_id());
-    if let Some(plugins) = kernels.get(&key) {
+    for parent_id in execute_parent_ids(parent) {
+        let Some(plugins) = kernels.get(&execute_parent_key(parent_id, child.encoding_id())) else {
+            continue;
+        };
         #[allow(clippy::unused_enumerate_index)]
         for (_plugin_idx, plugin) in plugins.iter().enumerate() {
             if let Some(result) = plugin.execute_parent(child, parent, slot_idx, ctx)? {
@@ -819,10 +1009,14 @@ fn log_parent_rewrite(
     ));
 }
 
-/// Whether any execute-parent kernel is registered with `parent`'s encoding as the parent.
+/// Whether the parent has kernels of its own or a child that a generic scalar kernel handles.
 #[inline]
 fn has_execute_parent_kernels(kernels: &ParentExecutionKernels, parent: &ArrayRef) -> bool {
     kernels.contains_key(&execute_parent_marker_key(parent.encoding_id()))
+        || (parent.is::<ScalarFn>()
+            && parent.slots().iter().flatten().any(|child| {
+                kernels.contains_key(&execute_parent_key(AnyScalarFn.id(), child.encoding_id()))
+            }))
 }
 
 /// Try execute_parent on each occupied slot of the array.
@@ -887,6 +1081,20 @@ pub enum ExecutionStep {
     /// Use [`ExecutionResult::execute_slot`] instead of constructing this variant directly.
     ExecuteSlot(usize, DonePredicate),
 
+    /// Like [`ExecuteSlot`](Self::ExecuteSlot), and a promise that the slot is this encoding's
+    /// spine: the last slot it waits for, after which its `execute` only transforms the slot's
+    /// values row by row, as its [`block_op`](crate::vtable::VTable::block_op) does, and its
+    /// validity is the slot's. Every other slot it needs must already be executed.
+    ///
+    /// The executor may then fuse the slot's execution with this encoding's transform and with
+    /// any spine parents waiting above it, block by block, instead of materializing each level.
+    /// It decides when it suspends the encoding, from what does not need the slot executed: a
+    /// slot it cannot fuse runs as an [`ExecuteSlot`](Self::ExecuteSlot). See [`crate::block`].
+    ///
+    /// Use [`ExecutionResult::execute_spine`] or [`require_spine!`](crate::require_spine)
+    /// instead of constructing this variant directly.
+    ExecuteSpine(usize, DonePredicate),
+
     /// Detach the slot at the given index, append that child into the current activation's
     /// canonical builder, and keep the returned parent as `current_array`.
     ///
@@ -909,6 +1117,9 @@ impl fmt::Debug for ExecutionStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ExecutionStep::ExecuteSlot(idx, _) => f.debug_tuple("ExecuteSlot").field(idx).finish(),
+            ExecutionStep::ExecuteSpine(idx, _) => {
+                f.debug_tuple("ExecuteSpine").field(idx).finish()
+            }
             ExecutionStep::AppendChild(idx) => f.debug_tuple("AppendChild").field(idx).finish(),
             ExecutionStep::Done => write!(f, "Done"),
         }
@@ -956,6 +1167,16 @@ impl ExecutionResult {
         Self {
             array,
             step: ExecutionStep::ExecuteSlot(slot_idx, M::matches),
+        }
+    }
+
+    /// Request execution of the spine slot at `slot_idx` until it matches the given [`Matcher`].
+    ///
+    /// See [`ExecutionStep::ExecuteSpine`] for what this promises.
+    pub fn execute_spine<M: Matcher>(array: impl IntoArray, slot_idx: usize) -> Self {
+        Self {
+            array: array.into_array(),
+            step: ExecutionStep::ExecuteSpine(slot_idx, M::matches),
         }
     }
 
@@ -1020,6 +1241,30 @@ macro_rules! require_child {
     ($parent:expr, $child:expr, $idx:expr => $M:ty) => {{
         if !$child.is::<$M>() {
             return Ok($crate::ExecutionResult::execute_slot::<$M>(
+                $parent.clone(),
+                $idx,
+            ));
+        }
+        $parent
+    }};
+}
+
+/// Like [`require_child!`], but requests the child as this encoding's spine with
+/// [`ExecutionResult::execute_spine`]. Use it for the last child `execute` waits for, once every
+/// other child it needs is executed.
+///
+/// It needs no check of whether fusion can happen: when the executor cannot fuse the slot, or
+/// fusion is off, the request is a plain [`require_child!`], and `execute` is called again with
+/// the child executed.
+///
+/// ```ignore
+/// let array = require_spine!(array, array.encoded(), 0 => Primitive);
+/// ```
+#[macro_export]
+macro_rules! require_spine {
+    ($parent:expr, $child:expr, $idx:expr => $M:ty) => {{
+        if !$child.is::<$M>() {
+            return Ok($crate::ExecutionResult::execute_spine::<$M>(
                 $parent.clone(),
                 $idx,
             ));
@@ -1100,9 +1345,10 @@ macro_rules! require_patches {
     };
 }
 
-/// Require that the validity slot is a [`Bool`](crate::arrays::Bool) array. If validity is not
-/// array-backed (e.g. `NonNullable` or `AllValid`), this is a no-op. If it is array-backed but
-/// not `Bool`, early-returns an [`ExecutionResult`] requesting execution of the validity slot.
+/// Require that the validity slot is columnar ([`Bool`](crate::arrays::Bool) or
+/// [`Constant`](crate::arrays::Constant)). If validity is not array-backed (e.g. `NonNullable` or
+/// `AllValid`), or is already a constant bool array (e.g. `AllInvalid`), this is a no-op.
+/// Otherwise, early-returns an [`ExecutionResult`] requesting execution of the validity slot.
 ///
 /// Like [`require_opt_child!`], `$parent` is moved (not cloned) into the early-return path.
 ///
@@ -1115,7 +1361,7 @@ macro_rules! require_validity {
         $crate::require_opt_child!(
             $parent,
             $parent.slots()[$idx].as_ref(),
-            $idx => $crate::arrays::Bool
+            $idx => $crate::AnyColumnar
         );
     };
 }
@@ -1135,7 +1381,6 @@ impl VortexSessionExecute for VortexSession {
 #[cfg(test)]
 mod tests {
     use static_assertions::assert_impl_all;
-    use vortex_session::SessionExt;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -1223,6 +1468,48 @@ mod tests {
     }
 
     #[test]
+    fn execution_ctx_uses_default_iteration_limit() {
+        let ctx = VortexSession::empty().create_execution_ctx();
+        assert_eq!(ctx.max_iterations(), 1 << 22);
+    }
+
+    #[test]
+    fn execution_ctx_uses_session_iteration_limit() -> VortexResult<()> {
+        let session = VortexSession::empty().with_some(ExecutionConfig { max_iterations: 0 });
+        let array = BoolArray::from_iter([true, false]).into_array();
+        let error = array
+            .clone()
+            .execute_until::<AnyCanonical>(&mut session.create_execution_ctx())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Exceeded maximum execution iterations (0)")
+        );
+
+        let other = VortexSession::empty().with_some(ExecutionConfig { max_iterations: 1 });
+        array.execute_until::<AnyCanonical>(&mut other.create_execution_ctx())?;
+        Ok(())
+    }
+
+    #[test]
+    fn execution_ctx_observes_session_iteration_limit_changes() -> VortexResult<()> {
+        let session = VortexSession::empty().with_some(ExecutionConfig { max_iterations: 0 });
+        let mut ctx = session.create_execution_ctx();
+        let array = BoolArray::from_iter([true, false]).into_array();
+        assert!(
+            array
+                .clone()
+                .execute_until::<AnyCanonical>(&mut ctx)
+                .is_err()
+        );
+
+        session.register(ExecutionConfig { max_iterations: 1 });
+        array.execute_until::<AnyCanonical>(&mut ctx)?;
+        Ok(())
+    }
+
+    #[test]
     fn execution_ctx_allocator_override() {
         let first = BufferAllocatorRef::new(vortex_buffer::StaticBufferAllocator);
         let second = BufferAllocatorRef::new(vortex_buffer::StaticBufferAllocator);
@@ -1232,15 +1519,13 @@ mod tests {
             .with_allocator(first.clone());
         let ctx = session.create_execution_ctx();
 
-        session
-            .get_mut::<MemorySession>()
-            .set_allocator(third.clone());
+        let session = session.with_allocator(third.clone());
 
         assert!(session.allocator().ptr_eq(&third));
         assert!(ctx.allocator().ptr_eq(&third));
 
         let ctx = ctx.with_allocator(second.clone());
-        session.get_mut::<MemorySession>().set_allocator(first);
+        let _session = session.with_allocator(first);
 
         assert!(ctx.allocator().ptr_eq(&second));
     }

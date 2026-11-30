@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Multi-column operations tests - derived from vortex-duckdb vortex_scan_test.rs
+
+# Create a file with multiple columns: bool, int, int
+query I
+COPY (SELECT * FROM (VALUES
+    (true, 0, 100),
+    (false, 1, 101),
+    (true, 2, 102),
+    (true, 3, 103),
+    (false, 4, 104)
+) AS t(f1, f2, f3)) TO '${TMP_FILE}';
+----
+5
+
+# Test multi-column filtering (f1 = true AND f2 >= 2)
+query I rowsort
+SELECT f2 FROM '${TMP_FILE}' WHERE f1 = true AND f2 >= 2;
+----
+2
+3

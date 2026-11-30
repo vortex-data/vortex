@@ -414,7 +414,9 @@ fn string_from_proto(s: &str, dtype: &DType) -> VortexResult<ScalarValue> {
 fn bytes_from_proto(bytes: &[u8], dtype: &DType) -> VortexResult<ScalarValue> {
     match dtype {
         DType::Utf8(_) => Ok(ScalarValue::Utf8(BufferString::try_from(bytes)?)),
-        DType::Binary(_) => Ok(ScalarValue::Binary(ByteBuffer::copy_from(bytes))),
+        DType::Binary(_) | DType::FixedSizeBinary(..) => {
+            Ok(ScalarValue::Binary(ByteBuffer::copy_from(bytes)))
+        }
         // TODO(connor): This is incorrect, we need to verify this matches the inner decimal_dtype.
         DType::Decimal(..) => Ok(ScalarValue::Decimal(match bytes.len() {
             1 => DecimalValue::I8(bytes[0] as i8),
@@ -555,9 +557,7 @@ mod tests {
     use crate::scalar::Scalar;
     use crate::scalar::ScalarValue;
     use crate::scalar_fn::ScalarFnVTable;
-    use crate::scalar_fn::fns::list_contains::PreparedSet;
-    use crate::scalar_fn::fns::list_contains::PreparedSetData;
-    use crate::scalar_fn::fns::literal::Literal;
+    use crate::scalar_fn::builtin::literal::Literal;
 
     fn session() -> VortexSession {
         VortexSession::empty()
@@ -1259,21 +1259,8 @@ mod tests {
     }
 
     #[test]
-    fn scalar_fn_serializers_propagate_extension_metadata_error() {
-        let scalar = failing_metadata_scalar();
-        let err = Literal.serialize(&scalar).unwrap_err();
-        assert!(
-            err.to_string().contains("metadata serializer failed"),
-            "{err}"
-        );
-
-        let list = Scalar::list(
-            scalar.dtype().clone(),
-            vec![scalar],
-            Nullability::NonNullable,
-        );
-        let set = PreparedSetData::try_new(list).unwrap();
-        let err = PreparedSet.serialize(&set).unwrap_err();
+    fn literal_serializer_propagates_extension_metadata_error() {
+        let err = Literal.serialize(&failing_metadata_scalar()).unwrap_err();
         assert!(
             err.to_string().contains("metadata serializer failed"),
             "{err}"

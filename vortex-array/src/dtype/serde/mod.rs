@@ -15,20 +15,170 @@ mod serde;
 pub use serde::*;
 
 #[cfg(test)]
-#[cfg(feature = "serde")]
-mod test {
-    use rstest::rstest;
+mod coherence_tests {
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    #[cfg(feature = "serde")]
     use serde::de::DeserializeSeed;
+    use vortex_error::VortexExpect;
+
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
+    use crate::dtype::generate::draw_dtype;
+    use crate::dtype::proto::dtype as pb;
+    #[cfg(feature = "serde")]
+    use crate::dtype::serde::DTypeSerde;
+    use crate::dtype::test::SESSION;
+    use crate::extension::datetime::Date;
+    use crate::extension::datetime::Duration;
+    use crate::extension::datetime::Time;
+    use crate::extension::datetime::TimeUnit;
+    use crate::extension::datetime::Timestamp;
+    use crate::flatbuffers::FlatBuffer;
+    use crate::flatbuffers::WriteFlatBufferExt;
+
+    fn draw_extended_dtype(tc: &TestCase) -> DType {
+        const UNITS: [TimeUnit; 4] = [
+            TimeUnit::Nanoseconds,
+            TimeUnit::Microseconds,
+            TimeUnit::Milliseconds,
+            TimeUnit::Seconds,
+        ];
+        let nullability = Nullability::from(tc.draw(gs::booleans()));
+        match tc.draw(gs::integers::<u8>().max_value(7)) {
+            0 => {
+                let unit = UNITS[tc.draw(gs::integers::<usize>().max_value(UNITS.len() - 1))];
+                DType::Extension(Duration::new(unit, nullability).erased())
+            }
+            1 => {
+                let unit = if tc.draw(gs::booleans()) {
+                    TimeUnit::Days
+                } else {
+                    TimeUnit::Milliseconds
+                };
+                DType::Extension(Date::new(unit, nullability).erased())
+            }
+            2 => {
+                let unit = UNITS[tc.draw(gs::integers::<usize>().max_value(UNITS.len() - 1))];
+                let tz = tc.draw(gs::booleans()).then(|| "UTC".into());
+                DType::Extension(Timestamp::new_with_tz(unit, tz, nullability).erased())
+            }
+            3 => {
+                let unit = UNITS[tc.draw(gs::integers::<usize>().max_value(UNITS.len() - 1))];
+                DType::Extension(Time::new(unit, nullability).erased())
+            }
+            _ => draw_dtype(tc, 2),
+        }
+    }
+
+    fn assert_roundtrip_coherence(dtype: &DType) {
+        let fb_bytes = dtype
+            .write_flatbuffer_bytes()
+            .vortex_expect("serialize DType to FlatBuffers");
+        let from_fb = DType::from_flatbuffer(FlatBuffer::from(fb_bytes), &SESSION)
+            .vortex_expect("deserialize DType from FlatBuffers");
+
+        let pb_dtype = pb::DType::try_from(dtype).vortex_expect("serialize DType to Proto");
+        let from_pb =
+            DType::from_proto(&pb_dtype, &SESSION).vortex_expect("deserialize DType from Proto");
+
+        assert_eq!(&from_fb, dtype);
+        assert_eq!(&from_pb, dtype);
+
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_string(dtype).expect("serialize DType to JSON");
+            let mut deserializer = serde_json::Deserializer::from_str(&json);
+            let from_json = DTypeSerde::<DType>::new(&SESSION)
+                .deserialize(&mut deserializer)
+                .expect("deserialize DType from JSON");
+            assert_eq!(&from_json, dtype);
+        }
+    }
+
+    /// Every generated DType must roundtrip identically across FlatBuffers, Proto, and JSON.
+    #[hegel::test(test_cases = 200)]
+    fn dtype_serde_roundtrip_coherence(tc: TestCase) {
+        let dtype = draw_extended_dtype(&tc);
+        assert_roundtrip_coherence(&dtype);
+    }
+
+    #[test]
+    fn test_dtype_serde_roundtrip_corner_cases() {
+        assert_roundtrip_coherence(&DType::FixedSizeBinary(0, Nullability::Nullable));
+
+        let inner_map = DType::map(
+            DType::Utf8(Nullability::NonNullable),
+            DType::Utf8(Nullability::Nullable),
+            true,
+            Nullability::NonNullable,
+        )
+        .vortex_expect("non-nullable map key");
+        let nested_map = DType::map(
+            inner_map,
+            DType::Utf8(Nullability::Nullable),
+            false,
+            Nullability::Nullable,
+        )
+        .vortex_expect("non-nullable map key");
+        assert_roundtrip_coherence(&nested_map);
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "serde")]
+mod tests {
+    use rstest::rstest;
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serialize;
+    use serde::Serializer;
+    use serde::de::DeserializeSeed;
+    use serde::de::IntoDeserializer;
     use serde_test::Token;
+    use serde_test::assert_de_tokens;
     use serde_test::assert_tokens;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use crate::dtype::DType;
     use crate::dtype::DecimalDType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::dtype::StructFields;
     use crate::dtype::UnionVariants;
+    use crate::dtype::extension::ExtDTypeRef;
+    use crate::dtype::extension::ExtId;
+    use crate::dtype::extension::ForeignExtDType;
     use crate::dtype::serde::DTypeSerde;
     use crate::dtype::test::SESSION;
+    use crate::extension::datetime::Duration;
+    use crate::extension::datetime::TimeUnit;
+
+    #[derive(Debug, PartialEq)]
+    struct SessionDType(DType);
+
+    impl Serialize for SessionDType {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.0.serialize(serializer)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for SessionDType {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            DTypeSerde::<DType>::new(&SESSION)
+                .deserialize(deserializer)
+                .map(Self)
+        }
+    }
+
+    fn roundtrip_json(dtype: &DType, session: &VortexSession) -> DType {
+        let json = serde_json::to_string(dtype).expect("serialize DType to JSON");
+        let mut deserializer = serde_json::Deserializer::from_str(&json);
+        DTypeSerde::<DType>::new(session)
+            .deserialize(&mut deserializer)
+            .expect("deserialize DType from JSON")
+    }
 
     #[test]
     fn test_serde_decimal_roundtrip() {
@@ -83,12 +233,9 @@ mod test {
     }
 
     #[test]
-    fn test_serde_dtype() {
-        // Test that DType serializes correctly (we only test serialization since
-        // deserialization with serde_test has borrowing issues with enum variants)
-        use serde_test::assert_ser_tokens;
-        assert_ser_tokens(
-            &DType::from(PType::U8),
+    fn test_serde_dtype_tokens_roundtrip() {
+        assert_tokens(
+            &SessionDType(DType::from(PType::U8)),
             &[
                 Token::TupleVariant {
                     name: "DType",
@@ -103,14 +250,9 @@ mod test {
                 Token::TupleVariantEnd,
             ],
         );
-    }
 
-    #[test]
-    fn test_serde_variant_dtype() {
-        use serde_test::assert_ser_tokens;
-
-        assert_ser_tokens(
-            &DType::Variant(Nullability::NonNullable),
+        assert_tokens(
+            &SessionDType(DType::Variant(Nullability::NonNullable)),
             &[
                 Token::NewtypeVariant {
                     name: "DType",
@@ -119,6 +261,232 @@ mod test {
                 Token::Bool(false),
             ],
         );
+
+        // Verify variant indices match `Serialize` order: Extension = 9, Variant = 10, Union = 11.
+        let ext =
+            DType::Extension(Duration::new(TimeUnit::Seconds, Nullability::Nullable).erased());
+        assert_tokens(
+            &SessionDType(ext.clone()),
+            &[
+                Token::NewtypeVariant {
+                    name: "DType",
+                    variant: "Extension",
+                },
+                Token::Struct {
+                    name: "ExtDType",
+                    len: 3,
+                },
+                Token::Str("id"),
+                Token::Str("vortex.duration"),
+                Token::Str("storage_dtype"),
+                Token::TupleVariant {
+                    name: "DType",
+                    variant: "Primitive",
+                    len: 2,
+                },
+                Token::UnitVariant {
+                    name: "PType",
+                    variant: "i64",
+                },
+                Token::Bool(true),
+                Token::TupleVariantEnd,
+                Token::Str("metadata"),
+                Token::Seq { len: Some(1) },
+                Token::U8(u8::from(TimeUnit::Seconds)),
+                Token::SeqEnd,
+                Token::StructEnd,
+            ],
+        );
+        // Deserialize Extension (9), Variant (10), and Union (11) by numeric variant index.
+        assert_de_tokens(
+            &SessionDType(ext),
+            &[
+                Token::Enum { name: "DType" },
+                Token::U64(9),
+                Token::Struct {
+                    name: "ExtDType",
+                    len: 3,
+                },
+                Token::Str("id"),
+                Token::Str("vortex.duration"),
+                Token::Str("storage_dtype"),
+                Token::TupleVariant {
+                    name: "DType",
+                    variant: "Primitive",
+                    len: 2,
+                },
+                Token::UnitVariant {
+                    name: "PType",
+                    variant: "i64",
+                },
+                Token::Bool(true),
+                Token::TupleVariantEnd,
+                Token::Str("metadata"),
+                Token::Seq { len: Some(1) },
+                Token::U8(u8::from(TimeUnit::Seconds)),
+                Token::SeqEnd,
+                Token::StructEnd,
+            ],
+        );
+
+        assert_de_tokens(
+            &SessionDType(DType::Variant(Nullability::Nullable)),
+            &[
+                Token::Enum { name: "DType" },
+                Token::U64(10),
+                Token::Bool(true),
+            ],
+        );
+
+        assert_tokens(
+            &SessionDType(DType::FixedSizeBinary(16, Nullability::Nullable)),
+            &[
+                Token::TupleVariant {
+                    name: "DType",
+                    variant: "FixedSizeBinary",
+                    len: 2,
+                },
+                Token::U32(16),
+                Token::Bool(true),
+                Token::TupleVariantEnd,
+            ],
+        );
+
+        let map_dtype = DType::map(
+            DType::Utf8(Nullability::NonNullable),
+            DType::Primitive(PType::I32, Nullability::Nullable),
+            true,
+            Nullability::Nullable,
+        )
+        .unwrap();
+        assert_tokens(
+            &SessionDType(map_dtype),
+            &[
+                Token::TupleVariant {
+                    name: "DType",
+                    variant: "Map",
+                    len: 4,
+                },
+                Token::NewtypeVariant {
+                    name: "DType",
+                    variant: "Utf8",
+                },
+                Token::Bool(false),
+                Token::TupleVariant {
+                    name: "DType",
+                    variant: "Primitive",
+                    len: 2,
+                },
+                Token::UnitVariant {
+                    name: "PType",
+                    variant: "i32",
+                },
+                Token::Bool(true),
+                Token::TupleVariantEnd,
+                Token::Bool(true),
+                Token::Bool(true),
+                Token::TupleVariantEnd,
+            ],
+        );
+
+        let union_dtype = DType::Union(
+            UnionVariants::new(["value"].into(), vec![DType::Utf8(Nullability::Nullable)]).unwrap(),
+            Nullability::Nullable,
+        );
+        assert_de_tokens(
+            &SessionDType(union_dtype),
+            &[
+                Token::Enum { name: "DType" },
+                Token::U64(11),
+                Token::Tuple { len: 2 },
+                Token::Struct {
+                    name: "UnionVariants",
+                    len: 3,
+                },
+                Token::Str("names"),
+                Token::NewtypeStruct { name: "FieldNames" },
+                Token::Seq { len: Some(1) },
+                Token::Str("value"),
+                Token::SeqEnd,
+                Token::Str("dtypes"),
+                Token::Seq { len: Some(1) },
+                Token::NewtypeVariant {
+                    name: "DType",
+                    variant: "Utf8",
+                },
+                Token::Bool(true),
+                Token::SeqEnd,
+                Token::Str("type_ids"),
+                Token::Seq { len: Some(1) },
+                Token::U8(0),
+                Token::SeqEnd,
+                Token::StructEnd,
+                Token::Bool(true),
+                Token::TupleEnd,
+            ],
+        );
+    }
+
+    #[test]
+    fn test_serde_union_dtype_json_roundtrip() {
+        let dtype = DType::Union(
+            UnionVariants::new(["value"].into(), vec![DType::Utf8(Nullability::Nullable)]).unwrap(),
+            Nullability::Nullable,
+        );
+
+        let json = serde_json::to_string(&dtype).unwrap();
+        assert_eq!(
+            json,
+            r#"{"Union":[{"names":["value"],"dtypes":[{"Utf8":true}],"type_ids":[0]},true]}"#
+        );
+        let mut deserializer = serde_json::Deserializer::from_str(&json);
+        let deserialized: DType = DTypeSerde::<DType>::new(&SESSION)
+            .deserialize(&mut deserializer)
+            .unwrap();
+
+        assert_eq!(deserialized, dtype);
+        assert_eq!(deserialized.nullability(), Nullability::Nullable);
+    }
+
+    #[test]
+    fn test_serde_ext_dtype_ref_roundtrip() -> VortexResult<()> {
+        let registered: ExtDTypeRef =
+            Duration::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
+        let json = serde_json::to_string(&registered).map_err(std::io::Error::from)?;
+        let mut de = serde_json::Deserializer::from_str(&json);
+        let restored = DTypeSerde::<ExtDTypeRef>::new(&SESSION)
+            .deserialize(&mut de)
+            .map_err(std::io::Error::from)?;
+        assert_eq!(restored, registered);
+
+        #[expect(clippy::disallowed_methods, reason = "test-only extension id")]
+        let foreign = ForeignExtDType::from_parts(
+            ExtId::new("test.foreign"),
+            vec![1, 2, 3],
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+        )?;
+        let foreign_dtype = DType::Extension(foreign.clone());
+
+        let strict_json = serde_json::to_string(&foreign_dtype).map_err(std::io::Error::from)?;
+        let mut strict_de = serde_json::Deserializer::from_str(&strict_json);
+        assert!(
+            DTypeSerde::<DType>::new(&SESSION)
+                .deserialize(&mut strict_de)
+                .is_err()
+        );
+
+        let permissive = VortexSession::empty();
+        permissive.allow_unknown();
+        assert_eq!(roundtrip_json(&foreign_dtype, &permissive), foreign_dtype);
+        let foreign_json = serde_json::to_string(&foreign).map_err(std::io::Error::from)?;
+        let mut foreign_de = serde_json::Deserializer::from_str(&foreign_json);
+        assert_eq!(
+            DTypeSerde::<ExtDTypeRef>::new(&permissive)
+                .deserialize(&mut foreign_de)
+                .map_err(std::io::Error::from)?,
+            foreign
+        );
+        Ok(())
     }
 
     #[test]
@@ -128,8 +496,6 @@ mod test {
 
     #[test]
     fn test_serde_struct_dtype_json() {
-        use crate::dtype::StructFields;
-
         // Create a struct dtype with various field types
         let fields = StructFields::from_iter([
             ("name", DType::Utf8(Nullability::NonNullable)),
@@ -181,10 +547,6 @@ mod test {
 
     #[test]
     fn test_serde_struct_fields_from_json_value() {
-        use serde::de::IntoDeserializer;
-
-        use crate::dtype::StructFields;
-
         let fields = StructFields::from_iter([
             ("name", DType::Utf8(Nullability::NonNullable)),
             ("age", DType::Primitive(PType::I32, Nullability::Nullable)),
@@ -207,62 +569,57 @@ mod test {
     }
 
     #[test]
-    fn test_serde_variant_dtype_json_roundtrip() {
-        let json = serde_json::to_string(&DType::Variant(Nullability::Nullable)).unwrap();
-        assert_eq!(json, "{\"Variant\":true}");
-
-        let mut deserializer = serde_json::Deserializer::from_str(&json);
-        let deserialized: DType = DTypeSerde::<DType>::new(&SESSION)
-            .deserialize(&mut deserializer)
+    fn test_serde_positional_records() {
+        let mut de =
+            serde_json::Deserializer::from_str(r#"{"Struct":[[["name"],[{"Utf8":false}]],true]}"#);
+        let decoded = DTypeSerde::<DType>::new(&SESSION)
+            .deserialize(&mut de)
             .unwrap();
-        assert_eq!(DType::Variant(Nullability::Nullable), deserialized);
-    }
-
-    #[test]
-    fn test_serde_union_dtype_json_roundtrip() {
-        let dtype = DType::Union(
-            UnionVariants::new(["value"].into(), vec![DType::Utf8(Nullability::Nullable)]).unwrap(),
-            Nullability::Nullable,
-        );
-
-        let json = serde_json::to_string(&dtype).unwrap();
         assert_eq!(
-            json,
-            r#"{"Union":[{"names":["value"],"dtypes":[{"Utf8":true}],"type_ids":[0]},true]}"#
+            decoded,
+            DType::struct_(
+                [("name", DType::Utf8(Nullability::NonNullable))],
+                Nullability::Nullable,
+            )
         );
-        let mut deserializer = serde_json::Deserializer::from_str(&json);
-        let deserialized: DType = DTypeSerde::<DType>::new(&SESSION)
-            .deserialize(&mut deserializer)
-            .unwrap();
 
-        assert_eq!(deserialized, dtype);
-        assert_eq!(deserialized.nullability(), Nullability::Nullable);
+        let mut de = serde_json::Deserializer::from_str(
+            r#"{"Union":[[["value"],[{"Utf8":true}],[0]],true]}"#,
+        );
+        let decoded = DTypeSerde::<DType>::new(&SESSION)
+            .deserialize(&mut de)
+            .unwrap();
+        assert_eq!(
+            decoded,
+            DType::Union(
+                UnionVariants::new(["value"].into(), vec![DType::Utf8(Nullability::Nullable)])
+                    .unwrap(),
+                Nullability::Nullable,
+            )
+        );
+
+        let ext_json = format!(
+            r#"{{"Extension":["vortex.duration",{{"Primitive":["i64",true]}},[{}]]}}"#,
+            u8::from(TimeUnit::Seconds),
+        );
+        let mut de = serde_json::Deserializer::from_str(&ext_json);
+        let decoded = DTypeSerde::<DType>::new(&SESSION)
+            .deserialize(&mut de)
+            .unwrap();
+        assert_eq!(
+            decoded,
+            DType::Extension(Duration::new(TimeUnit::Seconds, Nullability::Nullable).erased())
+        );
     }
 
-    #[test]
-    fn test_serde_nested_map_dtype_json_roundtrip() {
-        let inner_map = DType::map(
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-            DType::Utf8(Nullability::Nullable),
-            true,
-            Nullability::NonNullable,
-        )
-        .unwrap();
-        let map = DType::map(
-            inner_map,
-            DType::Utf8(Nullability::Nullable),
-            false,
-            Nullability::Nullable,
-        )
-        .unwrap();
-        let dtype = DType::struct_([("map", map)], Nullability::Nullable);
-
-        let json = serde_json::to_string(&dtype).unwrap();
-        let mut deserializer = serde_json::Deserializer::from_str(&json);
-        let deserialized: DType = DTypeSerde::<DType>::new(&SESSION)
-            .deserialize(&mut deserializer)
-            .unwrap();
-
-        assert_eq!(deserialized, dtype);
+    #[rstest]
+    #[case::positional(r#"{"Struct":[[["name"],[]],false]}"#)]
+    #[case::map(r#"{"Struct":[{"names":["name"],"dtypes":[]},false]}"#)]
+    fn test_serde_struct_fields_rejects_mismatched_lengths(#[case] json: &str) {
+        let mut de = serde_json::Deserializer::from_str(json);
+        let err = DTypeSerde::<DType>::new(&SESSION)
+            .deserialize(&mut de)
+            .unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
     }
 }

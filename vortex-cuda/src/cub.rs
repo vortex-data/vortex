@@ -16,8 +16,8 @@ use vortex_cuda_driver::DevicePtr;
 use vortex_cuda_driver::DevicePtrMut;
 use vortex_cuda_driver::SyncOnDrop;
 
-use crate::CudaBufferExt;
 use crate::CudaExecutionCtx;
+use crate::CudaReadGuards;
 
 /// Regenerate the OnPair decode kernel's per-batch output offsets in one
 /// fused sweep (see `cub/kernels/onpair.cu`): the per-batch decoded-size
@@ -43,20 +43,24 @@ pub(crate) fn onpair_batch_offsets(
 
     let mut temp = ctx.device_alloc::<u8>(temp_bytes.max(1))?;
     let mut chunk_offsets = ctx.device_alloc::<u64>(num_batches + 1)?;
-    let codes_ptr = codes.cuda_device_ptr()?;
-    let lens_ptr = lens.cuda_device_ptr()?;
     let total_tokens = u64::try_from(num_tokens)?;
     let stream = ctx.stream();
     let stream_ptr = stream.cu_stream() as cudaStream_t;
+    let mut guards = CudaReadGuards::with_capacity(5);
+    let codes_ptr = guards.track_read(codes, stream)?;
+    let lens_ptr = guards.track_read(lens, stream)?;
     let (status_ptr, record_status) = status
         .device_ptr_mut(stream)
         .map_err(|err| vortex_err!("CUB onpair status pointer: {err}"))?;
+    guards.push(record_status);
     let (offsets_ptr, record_offsets) = chunk_offsets
         .device_ptr_mut(stream)
         .map_err(|err| vortex_err!("CUB onpair offsets pointer: {err}"))?;
+    guards.push(record_offsets);
     let (temp_ptr, record_temp) = temp
         .device_ptr_mut(stream)
         .map_err(|err| vortex_err!("CUB onpair temporary buffer pointer: {err}"))?;
+    guards.push(record_temp);
 
     let launch_result = ctx.launch_external(num_tokens, || unsafe {
         onpair::batch_offsets(
@@ -74,14 +78,7 @@ pub(crate) fn onpair_batch_offsets(
         )
         .map_err(|err| vortex_err!("CUB onpair_batch_offsets failed: {err}"))
     });
-    let finish_result = SyncOnDrop::finish_all([record_status, record_offsets, record_temp])
-        .map_err(|err| vortex_err!("CUB onpair buffer tracking: {err}"));
-    launch_result.inspect_err(|_| {
-        if let Err(error) = &finish_result {
-            tracing::error!(%error, "Failed to track CUB onpair buffers after launch failure");
-        }
-    })?;
-    finish_result?;
+    guards.finish_after(launch_result, "CUB onpair buffers")?;
 
     Ok(chunk_offsets)
 }
@@ -160,8 +157,8 @@ mod tests {
         let dict_size = u32::try_from(lens.len())?;
         let code_width = u32::try_from(size_of::<C>())?;
 
-        let codes_dev = ctx.copy_to_device(codes)?.await?;
-        let lens_dev = ctx.copy_to_device(lens)?.await?;
+        let codes_dev = ctx.copy_to_device(&codes)?;
+        let lens_dev = ctx.copy_to_device(&lens)?;
         let mut status = ctx.device_alloc::<u32>(1)?;
         ctx.stream()
             .memset_zeros(&mut status)

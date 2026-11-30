@@ -3,11 +3,10 @@
 
 //! IO requests, results, and the scheduler that fulfils them.
 //!
-//! A request names a registered source, a segment of that source, and the bytes of the segment it
-//! wants. Where a segment's bytes live is construction-time data the scheduler holds, so every
-//! read keeps its name from the operator that asks for it to the source that serves it.
+//! A request names a registered source and a segment of that source. Where a segment's bytes
+//! live is construction-time data the scheduler holds, so every read keeps its name from the
+//! operator that asks for it to the source that serves it.
 
-use std::ops::Range;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -25,7 +24,7 @@ pub use scheduler::PlacedSegments;
 pub use scheduler::RegisteredSource;
 pub use scheduler::SegmentReader;
 
-pub use crate::segments::SegmentId;
+use crate::segments::SegmentId;
 
 /// Consumer-chosen label for one request, unique within the issuing object.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -35,36 +34,18 @@ pub struct IoRequestId(pub u32);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SourceId(pub u32);
 
-/// What to fetch from a source: bytes of one of its segments.
+/// What to fetch from a source: one of its segments, whole.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IoTarget {
     /// The segment, local to the request's source.
     pub segment: SegmentId,
-    /// Which bytes of the segment.
-    pub bytes: SegmentBytes,
 }
 
 impl IoTarget {
     /// The whole of `segment`.
     pub fn segment(segment: SegmentId) -> Self {
-        Self {
-            segment,
-            bytes: SegmentBytes::All,
-        }
+        Self { segment }
     }
-}
-
-/// The bytes of a segment a request wants. Either way they are delivered as one buffer at the
-/// segment's alignment.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum SegmentBytes {
-    /// The whole segment.
-    All,
-    /// Sorted, disjoint ranges, relative to the start of the segment, delivered concatenated in
-    /// order with no padding. A consumer that rounds each range out to the segment's alignment
-    /// gets every buffer inside it aligned, because a segment's buffers are padded relative to
-    /// its start. One buffer per range is one request per range.
-    Ranges(Arc<[Range<u64>]>),
 }
 
 /// A stage's reason for registering bytes. Optional hints may be declined by the service.

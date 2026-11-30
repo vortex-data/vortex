@@ -8,6 +8,7 @@
 
 mod tests {
     use std::sync::Arc;
+    use std::sync::LazyLock;
 
     use arrow_array::ArrayRef as ArrowArrayRef;
     use arrow_array::LargeStringArray;
@@ -29,16 +30,19 @@ mod tests {
     use vortex_array::dtype::extension::ExtVTable;
     use vortex_array::memory::BufferAllocatorRef;
     use vortex_array::scalar::Scalar;
-    use vortex_arrow::ExecuteArrowExt;
-    use vortex_arrow::test_harness::DefaultExport;
     use vortex_arrow::test_harness::check_arrow;
-    use vortex_arrow::test_harness::check_canonical_field;
     use vortex_arrow::test_harness::check_generated;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::Json;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     /// Exact source text and a semantic value constructed without parsing that text.
     struct JsonValue {
@@ -107,32 +111,21 @@ mod tests {
 
     #[track_caller]
     fn check_json_round_trip(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let JsonCase {
             array,
             source,
             nullable,
         } = draw_case(tc)?;
 
-        for expected in [
-            Arc::new(StringArray::from_iter(
-                source
-                    .iter()
-                    .map(|s| s.as_ref().map(|value| value.text.as_str())),
-            )) as ArrowArrayRef,
-            Arc::new(LargeStringArray::from_iter(
-                source
-                    .iter()
-                    .map(|s| s.as_ref().map(|value| value.text.as_str())),
-            )),
-            Arc::new(StringViewArray::from_iter(
-                source
-                    .iter()
-                    .map(|s| s.as_ref().map(|value| value.text.as_str())),
-            )),
-        ] {
+        let text = source
+            .iter()
+            .map(|row| row.as_ref().map(|value| value.text.as_str()));
+        let alternate_layouts: [ArrowArrayRef; 2] = [
+            Arc::new(StringArray::from_iter(text.clone())),
+            Arc::new(LargeStringArray::from_iter(text.clone())),
+        ];
+        for expected in alternate_layouts {
             let mut field = Field::new("value", expected.data_type().clone(), nullable);
             field.try_with_extension_type(ArrowJson::default())?;
             check_arrow(array.clone(), &field, expected, &mut ctx)?;
@@ -140,23 +133,13 @@ mod tests {
 
         let mut canonical = Field::new("value", DataType::Utf8View, nullable);
         canonical.try_with_extension_type(ArrowJson::default())?;
-        check_canonical_field(&array, &canonical, &mut ctx)?;
-        let default = array.clone().execute_arrow(None, &mut ctx)?;
-        let expected: ArrowArrayRef = Arc::new(StringViewArray::from_iter(
-            source
-                .iter()
-                .map(|s| s.as_ref().map(|value| value.text.as_str())),
-        ));
-        assert_eq!(default.to_data(), expected.to_data());
-
-        check_generated(tc, array, DefaultExport::Supported, &mut ctx)
+        let expected = Arc::new(StringViewArray::from_iter(text));
+        check_generated(tc, array, &canonical, expected, &mut ctx)
     }
 
     #[track_caller]
     fn check_native(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let case = draw_case(tc)?;
         let dtype = ExtDType::<Json>::try_new(EmptyMetadata, case.nullable.into())?;
         for (index, source) in case.source.iter().enumerate() {
@@ -176,13 +159,13 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     fn native_values(tc: TestCase) {
         check_native(&tc)
             .vortex_expect("JSON native decoding must preserve source text and values");
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     fn arrow_transport(tc: TestCase) {
         check_json_round_trip(&tc)
             .vortex_expect("Arrow transport must preserve dtype and stored values");

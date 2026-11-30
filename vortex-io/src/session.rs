@@ -64,7 +64,9 @@ pub trait RuntimeSessionExt: SessionExt {
     /// Configure the runtime session to use a specific Vortex runtime handle.
     fn with_handle(self, handle: Handle) -> VortexSession {
         let session = self.session();
-        session.get_mut::<RuntimeSession>().handle = Some(handle);
+        session.register(RuntimeSession {
+            handle: Some(handle),
+        });
         session
     }
 }
@@ -72,7 +74,7 @@ impl<S: SessionExt> RuntimeSessionExt for S {}
 
 /// The session's I/O scheduler, shared by every scan that reads through the session.
 #[derive(Clone, Default)]
-pub struct IoSchedulerSession(IoScheduler);
+pub(crate) struct IoSchedulerSession(IoScheduler);
 
 impl SessionVar for IoSchedulerSession {
     fn as_any(&self) -> &dyn Any {

@@ -11,24 +11,31 @@ use crate::arrays::runend::array::RunEndArrayExt;
 use crate::arrays::runend::array::RunEndArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
-use crate::scalar_fn::fns::cast::CastReduce;
+use crate::scalar_fn::builtin::cast::CastReduce;
+
 impl CastReduce for RunEnd {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
-        // Cast the values array to the target type
-        let casted_values = array.values().cast(dtype.clone())?;
-
-        // SAFETY: casting does not affect the ends being valid
-        unsafe {
-            Ok(Some(
-                RunEnd::new_unchecked(
-                    array.ends().clone(),
-                    casted_values,
-                    array.offset(),
-                    array.len(),
-                )
-                .into_array(),
-            ))
+        // TODO: Expose a shared predicate for whether a cast is infallible given the source and
+        // target dtypes and the known validity of the input.
+        let safe_for_unused_values = match (array.dtype(), dtype) {
+            (DType::Primitive(from, _), DType::Primitive(to, _)) => {
+                to.is_float() || from.casts_losslessly_to(*to)
+            }
+            (from, to) => from.as_nullable() == to.as_nullable(),
+        };
+        if !safe_for_unused_values
+            || (!dtype.is_nullable() && !array.values().validity()?.definitely_no_nulls())
+        {
+            return Ok(None);
         }
+
+        let ends = array.ends().clone();
+        let values = array.values().cast(dtype.clone())?;
+        // SAFETY: The cast preserves the number of values paired with the original ends.
+        Ok(Some(
+            unsafe { RunEnd::new_unchecked(ends, values, array.offset(), array.len()) }
+                .into_array(),
+        ))
     }
 }
 
@@ -38,11 +45,13 @@ mod tests {
 
     use rstest::rstest;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
+    use crate::arrays::ExtensionArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::runend::RunEnd;
     use crate::arrays::runend::RunEndArray;
@@ -52,8 +61,76 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::extension::datetime::TimeUnit;
+    use crate::extension::datetime::Timestamp;
+    use crate::test_harness::ExpectedOutcome;
+    use crate::test_harness::assert_execution_paths;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn test_cast_runend_ignores_unreferenced_null_timestamp() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let timestamp = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
+        let values = ExtensionArray::try_new(
+            timestamp,
+            PrimitiveArray::from_option_iter([None, Some(5i64)]).into_array(),
+        )?;
+        let runs = RunEnd::try_new_offset_length(
+            buffer![1u32, 2].into_array(),
+            values.into_array(),
+            1,
+            1,
+            &mut ctx,
+        )?;
+        let target = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
+        let expected = ExtensionArray::try_new(target.clone(), buffer![5i64].into_array())?;
+        assert_execution_paths(
+            &[runs.into_array()],
+            |inputs| inputs[0].cast(DType::Extension(target.clone())),
+            ExpectedOutcome::Array(expected.into_array()),
+            &mut ctx,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_runend_ignores_unreferenced_overflow() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let runs = RunEnd::try_new_offset_length(
+            buffer![1u32, 2].into_array(),
+            buffer![5i64, i64::MAX].into_array(),
+            0,
+            1,
+            &mut ctx,
+        )?;
+        assert_execution_paths(
+            &[runs.into_array()],
+            |inputs| inputs[0].cast(DType::Primitive(PType::I32, Nullability::NonNullable)),
+            ExpectedOutcome::Array(buffer![5i32].into_array()),
+            &mut ctx,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_empty_runend_rejects_unsupported_dtype() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let runs = RunEnd::try_new_offset_length(
+            buffer![1u32].into_array(),
+            buffer![5i64].into_array(),
+            0,
+            0,
+            &mut ctx,
+        )?;
+        assert_execution_paths(
+            &[runs.into_array()],
+            |inputs| inputs[0].cast(DType::Utf8(Nullability::NonNullable)),
+            ExpectedOutcome::Error,
+            &mut ctx,
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_cast_runend_i32_to_i64() {

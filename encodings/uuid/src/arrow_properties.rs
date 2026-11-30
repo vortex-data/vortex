@@ -8,6 +8,7 @@
 
 mod tests {
     use std::sync::Arc;
+    use std::sync::LazyLock;
 
     use arrow_array::builder::FixedSizeBinaryBuilder;
     use arrow_schema::DataType;
@@ -37,10 +38,6 @@ mod tests {
     use vortex_array::dtype::extension::ExtDTypePlugin;
     use vortex_array::dtype::extension::ExtVTable;
     use vortex_array::validity::Validity;
-    use vortex_arrow::ExecuteArrowExt;
-    use vortex_arrow::test_harness::DefaultExport;
-    use vortex_arrow::test_harness::check_arrow;
-    use vortex_arrow::test_harness::check_canonical_field;
     use vortex_arrow::test_harness::check_generated;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
@@ -48,6 +45,12 @@ mod tests {
 
     use crate::Uuid;
     use crate::UuidMetadata;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     struct UuidCase {
         array: ArrayRef,
@@ -75,11 +78,7 @@ mod tests {
             Some(Version::Custom),
             Some(Version::Max),
         ]));
-        let mut bytes = tc.draw(
-            gs::vecs(gs::integers::<u8>())
-                .min_size(len * 16)
-                .max_size(len * 16),
-        );
+        let mut bytes = tc.draw(gs::binary().min_size(len * 16).max_size(len * 16));
 
         if let Some(version) = version {
             set_uuid_version(&mut bytes, version);
@@ -107,12 +106,12 @@ mod tests {
         field.try_with_extension_type(ArrowUuid)?;
         if version.is_some() {
             field.metadata_mut().insert(
-                "vortex:extension:metadata".into(),
+                "vortex:extension:metadata",
                 BASE64_STANDARD.encode(&metadata),
             );
             field
                 .metadata_mut()
-                .insert("vortex:extension:metadata:encoding".into(), "base64".into());
+                .insert("vortex:extension:metadata:encoding", "base64");
         }
         let storage = FixedSizeListArray::try_new(
             PrimitiveArray::from_iter(bytes).into_array(),
@@ -137,9 +136,7 @@ mod tests {
 
     #[track_caller]
     fn check_uuid_round_trip(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let case = draw_case(tc, &mut ctx)?;
         assert_eq!(case.dtype.serialize_metadata()?, case.metadata);
         assert_eq!(
@@ -147,23 +144,12 @@ mod tests {
             case.dtype.clone().erased()
         );
 
-        check_arrow(
-            case.array.clone(),
-            &case.field,
-            Arc::clone(&case.arrow),
-            &mut ctx,
-        )?;
-        let default = case.array.clone().execute_arrow(None, &mut ctx)?;
-        assert_eq!(default.to_data(), case.arrow.to_data());
-        check_canonical_field(&case.array, &case.field, &mut ctx)?;
-        check_generated(tc, case.array, DefaultExport::Supported, &mut ctx)
+        check_generated(tc, case.array, &case.field, case.arrow, &mut ctx)
     }
 
     #[track_caller]
     fn check_native_and_order(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let case = draw_case(tc, &mut ctx)?;
         for (i, expected) in case.source.iter().enumerate() {
             let scalar = case.array.execute_scalar(i, &mut ctx)?;

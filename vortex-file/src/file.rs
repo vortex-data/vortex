@@ -14,9 +14,9 @@ use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
-use vortex_array::expr::Expression;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_expr::Expression;
 use vortex_io::request::SegmentReader;
 use vortex_layout::LayoutReader;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
@@ -164,6 +164,11 @@ impl VortexFile {
     /// Statistics can be used for query optimization and data exploration.
     pub fn file_stats(&self) -> Option<&FileStatistics> {
         self.footer.statistics()
+    }
+
+    /// The user-defined metadata segments loaded for this file.
+    pub(crate) fn metadata(&self) -> &Arc<HashMap<String, ByteBuffer>> {
+        &self.metadata
     }
 
     /// Returns the user-defined metadata segments loaded for this file.
@@ -322,9 +327,18 @@ impl VortexFile {
     ///
     /// These are the ranges that the default [`SplitBy`] would use for an all-fields scan.
     pub fn splits(&self) -> VortexResult<Vec<Range<u64>>> {
+        self.splits_for(&[FieldMask::All])
+    }
+
+    /// Return the natural row splits of the fields in `field_mask` as root-coordinate ranges.
+    ///
+    /// These are the ranges that the default [`SplitBy`] would use for a scan of those fields. Only
+    /// the layouts of the selected fields are read, so this is much cheaper than [`Self::splits`]
+    /// for a scan of a few columns of a wide file.
+    pub fn splits_for(&self, field_mask: &[FieldMask]) -> VortexResult<Vec<Range<u64>>> {
         let reader = self.layout_reader()?;
         Ok(SplitBy::default()
-            .splits(reader.as_ref(), &(0..reader.row_count()), &[FieldMask::All])?
+            .splits(reader.as_ref(), &(0..reader.row_count()), field_mask)?
             .into_iter()
             .tuple_windows()
             .map(|(start, end)| start..end)

@@ -302,47 +302,112 @@ fn sample_rows(array: &ArrayRef) -> ArrayRef {
     sample(array, SAMPLE_SIZE, sample_count)
 }
 
+/// Returns the compressed size of a sample once the `fixed` bytes of its `total` are scaled by
+/// the ratio of `full_chunks / sample_chunks` and charged at the share that `sample_len` rows make
+/// up of `full_len` rows.
+///
+/// A sample pays in full for bytes that do not grow with the input, such as a symbol table, which
+/// makes a scheme look worse than it is at full size. Schemes whose fixed metadata repeats once
+/// per physical chunk report `sample_chunks` and `full_chunks` from [`Scheme::fixed_nbytes_chunks`]
+/// so the amortized overhead reflects the full column's actual chunk count. The amortized share
+/// rounds up, so a non-empty output never becomes a zero-byte one.
+pub(super) fn amortize_fixed_nbytes(
+    total: u64,
+    fixed: u64,
+    sample_chunks: usize,
+    full_chunks: usize,
+    sample_len: usize,
+    full_len: usize,
+) -> u64 {
+    if sample_len >= full_len {
+        return total;
+    }
+
+    let fixed = fixed.min(total);
+    let sample_chunks = sample_chunks.max(1) as u128;
+    let full_chunks = full_chunks.max(1) as u128;
+    let numerator = u128::from(fixed)
+        .saturating_mul(full_chunks)
+        .saturating_mul(sample_len as u128);
+    let denominator = sample_chunks.saturating_mul(full_len as u128);
+    let amortized = numerator.div_ceil(denominator);
+    (total - fixed).saturating_add(u64::try_from(amortized).unwrap_or(u64::MAX))
+}
+
 /// Estimates a scheme's compression ratio by compressing the array's compression sample.
 ///
 /// The sample is shared by every sampled scheme on the array; see [`compression_sample`].
+/// The bytes a scheme reports through [`Scheme::fixed_nbytes`] are amortized over the full array.
 ///
 /// # Errors
 ///
 /// Returns an error if sample compression fails.
-pub(crate) fn estimate_compression_ratio_with_sampling<S: Scheme + ?Sized>(
+pub(crate) fn estimate_compression_ratio_with_sampling(
     compressor: &CascadingCompressor,
-    scheme: &S,
+    scheme: &dyn Scheme,
     data: &ArrayAndStats,
     compress_ctx: CompressorContext,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<EstimateScore> {
+    Ok(estimate_with_sampling(compressor, scheme, data, compress_ctx, exec_ctx)?.0)
+}
+
+/// Like [`estimate_compression_ratio_with_sampling`], and when `compress_ctx` is already in sample
+/// mode also returns the compressed sample array so the caller can reuse it if this scheme wins
+/// instead of compressing the same sample a second time.
+pub(super) fn estimate_with_sampling(
+    compressor: &CascadingCompressor,
+    scheme: &dyn Scheme,
+    data: &ArrayAndStats,
+    compress_ctx: CompressorContext,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<(EstimateScore, Option<ArrayRef>)> {
     let sample = compression_sample(data, scheme.stats_options(), &compress_ctx, exec_ctx)?;
 
     // A sample of only nulls compresses to almost nothing whatever the scheme, so its ratio says
     // nothing about how the scheme handles the array's values.
     if sample.all_invalid {
-        return Ok(EstimateScore::ZeroBytes);
+        return Ok((EstimateScore::ZeroBytes, None));
     }
 
+    let is_sample = compress_ctx.is_sample();
     let error_ctx = trace::enabled_error_context(&compress_ctx);
     let sample_ctx = compress_ctx.with_sampling();
 
-    let compressed = match scheme.compress(compressor, &sample.data, sample_ctx, exec_ctx) {
-        Ok(compressed) => compressed,
-        Err(err) => {
-            trace::sample_compress_failed(scheme.id(), error_ctx.as_ref(), &err);
-            return Err(err);
-        }
-    };
+    let compressed =
+        match compressor.compress_with_scheme(scheme, &sample.data, &sample_ctx, exec_ctx) {
+            Ok(compressed) => compressed,
+            Err(err) => {
+                trace::sample_compress_failed(scheme.id(), error_ctx.as_ref(), &err);
+                return Err(err);
+            }
+        };
 
-    let after = compressed.nbytes();
+    let fixed = scheme.fixed_nbytes(&compressed);
+    let after = if fixed == 0 || sample.data.array().len() >= data.array().len() {
+        compressed.nbytes()
+    } else {
+        let sample_chunks = scheme.fixed_nbytes_chunks(&sample.data, exec_ctx)?;
+        let full_chunks = scheme.fixed_nbytes_chunks(data, exec_ctx)?;
+        amortize_fixed_nbytes(
+            compressed.nbytes(),
+            fixed,
+            sample_chunks,
+            full_chunks,
+            sample.data.array().len(),
+            data.array().len(),
+        )
+    };
     let score = EstimateScore::from_sample_sizes(sample.before, after);
 
     if matches!(score, EstimateScore::ZeroBytes) {
         trace::zero_byte_sample_result(scheme.id(), sample.before);
     }
 
-    Ok(score)
+    // Inside sample compression `sample.data` is the whole input `data` and `sample_ctx` equals
+    // `compress_ctx`, so `compressed` is already the exact output for `data`.
+    let reusable = is_sample.then_some(compressed);
+    Ok((score, reusable))
 }
 
 #[cfg(test)]
