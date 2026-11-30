@@ -188,8 +188,10 @@ impl ScalarFnVTable for FillNull {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<Option<T>> {
+        // A non-nullable input has no nulls to fill, but the result takes the fill value's
+        // nullability, so the input is only a replacement when the fill value is non-nullable.
         let child = node.child(0);
-        if !child.node_dtype()?.is_nullable() {
+        if !child.node_dtype()?.is_nullable() && !node.child(1).node_dtype()?.is_nullable() {
             return Ok(Some(child));
         }
         Ok(None)

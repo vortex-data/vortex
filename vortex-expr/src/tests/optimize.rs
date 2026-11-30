@@ -25,9 +25,11 @@ use crate::Expression;
 use crate::and;
 use crate::cast;
 use crate::eq;
+use crate::fill_null;
 use crate::get_item;
 use crate::lit;
 use crate::lt_eq;
+use crate::mask;
 use crate::or;
 use crate::root;
 
@@ -97,6 +99,11 @@ fn optimize_folds_cast_of_literal_in_comparison() -> VortexResult<()> {
 #[case::or_nullable_identity(
     or(root(), lit(Scalar::from(Some(false)))),
     DType::Bool(Nullability::NonNullable)
+)]
+#[case::mask_all_true_non_nullable(mask(root(), lit(true)), DType::Utf8(Nullability::NonNullable))]
+#[case::fill_null_nullable_fill(
+    fill_null(root(), lit(Scalar::from(Some(5i32)))),
+    DType::Primitive(PType::I32, Nullability::NonNullable)
 )]
 fn literal_simplification_preserves_result_dtype(
     #[case] expr: Expression,

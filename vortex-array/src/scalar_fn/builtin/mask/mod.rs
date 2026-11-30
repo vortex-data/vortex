@@ -128,8 +128,14 @@ impl ScalarFnVTable for Mask {
             .vortex_expect("Mask must be non-nullable");
 
         if mask_constant {
-            // Mask is all true, so the output is just the input.
-            Ok(Some(node.child(0)))
+            // Mask is all true, so the output is the input, but only when the input already has
+            // the nullable result dtype.
+            let input = node.child(0);
+            if input.node_dtype()?.is_nullable() {
+                Ok(Some(input))
+            } else {
+                Ok(None)
+            }
         } else {
             // Mask is all false, so the output is all nulls.
             let input_dtype = node.child(0).node_dtype()?;
