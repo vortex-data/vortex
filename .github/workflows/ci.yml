@@ -53,7 +53,9 @@ jobs:
           - uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
             with:
               sync: false
+          # The CI images include these tools.
           - name: Install missing formatting tools
+            if: github.repository != 'vortex-data/vortex'
             run: |
               packages=()
               command -v yamllint >/dev/null || packages+=(yamllint)
@@ -277,7 +279,9 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
+      # The CI images include the nightly toolchain.
       - name: Install nightly for fmt
+        if: github.repository != 'vortex-data/vortex'
         run: rustup toolchain install $NIGHTLY_TOOLCHAIN --component rustfmt
       # Default-features clippy uses its own target dir so it doesn't wait on the other's lock.
       - name: Create target directories
@@ -582,14 +586,18 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
+      # The CI images include flatc, the nightly toolchain and Ninja.
       - parallel:
           # The only job that needs flatc: builds use the checked-in bindings.
           - uses: ./.github/actions/setup-flatc
+            if: github.repository != 'vortex-data/vortex'
           - name: Install nightly for cbindgen macro expansion
+            if: github.repository != 'vortex-data/vortex'
             run: |
               rustup toolchain install $NIGHTLY_TOOLCHAIN \
                 --component rust-src,rustfmt,clippy,llvm-tools-preview
           - name: Install Ninja for CMake integration tests
+            if: github.repository != 'vortex-data/vortex'
             run: |
               if ! command -v ninja >/dev/null; then
                 sudo apt-get update
@@ -723,7 +731,9 @@ jobs:
             with:
               enable-sccache: "true"
               targets: "wasm32-wasip1,wasm32-unknown-unknown"
+          # The CI images include Wasmer.
           - name: Setup Wasmer
+            if: github.repository != 'vortex-data/vortex'
             uses: wasmerio/setup-wasmer@ba7631cb2d521612aa7ac5b13cb76fb77e824a1a  # v3
             with:
               version: "v7.4.0"
@@ -831,7 +841,9 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: ${{ github.repository == 'vortex-data/vortex' && 'true' || 'false' }}
+      # The CI images include cargo-edit.
       - name: Install cargo-edit
+        if: github.repository != 'vortex-data/vortex'
         uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
         with:
           tool: cargo-edit@0.13.10

@@ -52,7 +52,9 @@ jobs:
           - uses: ./.github/actions/setup-prebuild
             with:
               enable-sccache: ${{ github.repository == 'vortex-data/vortex' && 'true' || 'false' }}
+          # The CI images include Zig.
           - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
+            if: github.repository != 'vortex-data/vortex'
             with:
               version: 0.17.0
           - name: Install uv
@@ -425,7 +427,9 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
+      # The CI images include the nightly toolchain.
       - name: Install Rust nightly toolchain
+        if: github.repository != 'vortex-data/vortex'
         run: |
           rustup toolchain install $NIGHTLY_TOOLCHAIN
           rustup component add --toolchain $NIGHTLY_TOOLCHAIN rust-src rustfmt clippy llvm-tools-preview
@@ -548,7 +552,9 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
+      # The CI images include the nightly toolchain with Miri.
       - name: Install nightly with miri
+        if: github.repository != 'vortex-data/vortex'
         run: rustup toolchain install $NIGHTLY_TOOLCHAIN --component rust-src,rustfmt,clippy,miri
       - name: Run Miri
         run: cargo +$NIGHTLY_TOOLCHAIN miri nextest run --no-fail-fast -p vortex-buffer -p vortex-ffi
