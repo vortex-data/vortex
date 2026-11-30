@@ -11,6 +11,7 @@ use rstest::rstest;
 use vortex_array::Array;
 use vortex_array::ArrayParts;
 use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::Accumulator;
@@ -18,11 +19,15 @@ use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
 use vortex_array::aggregate_fn::fns::is_constant::is_constant;
+use vortex_array::aggregate_fn::fns::is_sorted::is_sorted;
+use vortex_array::aggregate_fn::fns::is_sorted::is_strict_sorted;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::compute::conformance::consistency::test_array_consistency;
+use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
+use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::ArrayOptimizer;
@@ -357,9 +362,9 @@ fn fused_decode_sliced(
     Ok(())
 }
 
-/// Fused decode over a BitPacked child equals `encoded.wrapping_add(reference)` per element, for
-/// every integer type, with references anywhere in the type's range, with or without patches,
-/// nulls, and per-chunk references.
+// Fused decode (and blocked compute kernels when `references` are per-chunk) over a BitPacked
+// child match `encoded.wrapping_add(reference)` for every integer type, with references anywhere
+// in the type's range, with or without patches, nulls, zero bit-width, and slices.
 #[hegel::test]
 fn fused_decode_is_wrapping_add(tc: TestCase) {
     match tc.draw(gs::integers::<u8>().max_value(7)) {
@@ -384,7 +389,7 @@ where
     // Keep one bit free so an outlier up to `2 << bit_width` stays non-negative.
     let bit_width: u8 = tc.draw(
         gs::integers()
-            .min_value(1)
+            .min_value(0)
             .max_value(T::PTYPE.bit_width() as u8 - 2),
     );
     let fits = T::one() << usize::from(bit_width);
@@ -444,16 +449,45 @@ where
             0,
         )?
     };
+    let array = array.into_array();
+    let expected = expected.into_array();
     assert_arrays_eq!(array, expected, &mut ctx);
+    // Only exercise blocked compute kernels on per-chunk FoR; global FoR (`v1`) assumes
+    // non-wrapping residuals in its pre-existing `compare`/`is_sorted` kernels.
+    if !constant {
+        check_encoding_roundtrip_and_ops(
+            tc,
+            &array,
+            &expected,
+            &EncodingCheckOptions::default(),
+            &mut ctx,
+        )?;
+        check_blocked_aggregates(&array, &expected, &mut ctx)?;
+    }
 
     // A slice keeps the fused path with a global width and no patches, and takes the unfused one
     // otherwise.
     let start = tc.draw(gs::integers().min_value(0).max_value(len));
     let end = tc.draw(gs::integers().min_value(start).max_value(len));
-    assert_arrays_eq!(
-        array.into_array().slice(start..end)?,
-        expected.into_array().slice(start..end)?,
-        &mut ctx
+    let sliced = array.slice(start..end)?.optimize_ctx(&SESSION)?;
+    let expected_sliced = expected.slice(start..end)?;
+    assert_arrays_eq!(sliced, expected_sliced, &mut ctx);
+    if !constant {
+        check_blocked_aggregates(&sliced, &expected_sliced, &mut ctx)?;
+    }
+    Ok(())
+}
+
+fn check_blocked_aggregates(
+    array: &ArrayRef,
+    expected: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    assert_eq!(is_constant(array, ctx)?, is_constant(expected, ctx)?);
+    assert_eq!(is_sorted(array, ctx)?, is_sorted(expected, ctx)?);
+    assert_eq!(
+        is_strict_sorted(array, ctx)?,
+        is_strict_sorted(expected, ctx)?
     );
     Ok(())
 }
