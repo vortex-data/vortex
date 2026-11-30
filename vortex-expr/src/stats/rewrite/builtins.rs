@@ -8,6 +8,7 @@ use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
 use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::min_max::scalar_is_nan;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::expr::BoundExpression;
@@ -95,8 +96,9 @@ impl StatDerivation for LiteralStatDerivation {
         _session: &VortexSession,
     ) -> Option<BoundExpression> {
         let scalar = expr.as_::<Literal>();
+        aggregate_fn.return_dtype(scalar.dtype())?;
         if aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>() {
-            if aggregate_fn.return_dtype(scalar.dtype()).is_none() || scalar_is_nan(scalar) {
+            if scalar_is_nan(scalar) {
                 return None;
             }
             return Some(lit(scalar.clone()));
@@ -109,9 +111,6 @@ impl StatDerivation for LiteralStatDerivation {
         }
         if aggregate_fn.is::<AllNonNull>() {
             return Some(lit(!scalar.is_null()));
-        }
-        if !has_nans(scalar.dtype()) {
-            return None;
         }
         let is_nan = scalar_is_nan(scalar);
         if aggregate_fn.is::<NanCount>() {
@@ -526,6 +525,7 @@ mod tests {
     use crate::compare_with_mode;
     use crate::eq;
     use crate::gt;
+    use crate::gt_eq;
     use crate::is_not_null;
     use crate::lambda::row_count::RowCount;
     use crate::lit;
@@ -697,9 +697,54 @@ mod tests {
                 .is_some()
             );
         }
+        let non_null_a = and(
+            eq(stat(col("a"), Stat::NullCount), lit(0u64)),
+            eq(lit(0u64), lit(0u64)),
+        );
+        assert_eq!(
+            satisfy(&gt(col("a"), lit(10)))?,
+            bind_opt(Some(and(
+                non_null_a.clone(),
+                gt(stat(col("a"), Stat::Min), lit(10)),
+            )))?
+        );
+        assert_eq!(
+            satisfy(&gt_eq(col("a"), lit(10)))?,
+            bind_opt(Some(and(
+                non_null_a.clone(),
+                gt_eq(stat(col("a"), Stat::Min), lit(10)),
+            )))?
+        );
+        assert_eq!(
+            satisfy(&lt(col("a"), lit(10)))?,
+            bind_opt(Some(and(
+                non_null_a.clone(),
+                lt(stat(col("a"), Stat::Max), lit(10)),
+            )))?
+        );
+        assert_eq!(
+            satisfy(&lt_eq(col("a"), lit(10)))?,
+            bind_opt(Some(and(
+                non_null_a,
+                lt_eq(stat(col("a"), Stat::Max), lit(10)),
+            )))?
+        );
         assert!(satisfy(&gt(col("f"), lit(1.0f32)))?.is_some());
 
-        assert!(falsify(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?.is_some());
+        assert_eq!(
+            falsify(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
+            bind_opt(Some(or(
+                lt_eq(stat(col("a"), Stat::Max), lit(10)),
+                gt_eq(stat(col("a"), Stat::Min), lit(50)),
+            )))?
+        );
+        assert_eq!(
+            falsify(&or(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
+            bind_opt(Some(and(
+                lt_eq(stat(col("a"), Stat::Max), lit(10)),
+                gt_eq(stat(col("a"), Stat::Min), lit(50)),
+            )))?
+        );
         assert!(falsify(&or(gt(col("a"), lit(10)), eq(col("a"), col("a"))))?.is_some());
         assert_eq!(
             falsify(&or(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
@@ -777,14 +822,9 @@ mod tests {
                 None,
             ),
             (Scalar::from(42i32), true, None, None),
-            (ext_f64(f64::NAN, NonNullable)?, false, Some(1), Some(true)),
-            (
-                nested_f64(f64::NAN, NonNullable)?,
-                false,
-                Some(1),
-                Some(true),
-            ),
-            (nested_f64(1.0, NonNullable)?, true, Some(0), Some(false)),
+            (ext_f64(f64::NAN, NonNullable)?, false, None, None),
+            (nested_f64(f64::NAN, NonNullable)?, false, None, None),
+            (nested_f64(1.0, NonNullable)?, true, None, None),
             (struct_s, false, None, None),
         ];
         for (scalar, expect_mm, expect_nc, expect_all_nan) in cases {

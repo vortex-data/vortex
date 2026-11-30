@@ -14,10 +14,10 @@ use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
 use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::min_max::has_nan_values;
+use vortex_array::aggregate_fn::fns::min_max::scalar_is_nan;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -128,7 +128,7 @@ pub fn non_nan_check(
     proof: impl FnOnce(&BoundExpression) -> NanCheck,
 ) -> VortexResult<NanCheck> {
     if let Some(scalar) = expr.as_opt::<Literal>() {
-        if !has_nans(scalar.dtype()) {
+        if !has_nan_values(scalar.dtype()) {
             return Ok(NanCheck::NotNeeded);
         }
         return Ok(if scalar_is_nan(scalar) {
@@ -142,27 +142,11 @@ pub fn non_nan_check(
         return non_nan_check(expr.child(0), proof);
     }
 
-    if !has_nans(expr.dtype()) {
+    if !has_nan_values(expr.dtype()) {
         return Ok(NanCheck::NotNeeded);
     }
 
     Ok(proof(expr))
-}
-
-/// Whether `dtype` can hold NaN values: floats, and extension types stored as floats.
-pub(crate) fn has_nans(dtype: &DType) -> bool {
-    match dtype {
-        DType::Extension(ext_dtype) => has_nans(ext_dtype.storage_dtype()),
-        _ => dtype.is_float(),
-    }
-}
-
-/// Whether a scalar holds a float NaN value, directly or as the storage of an extension scalar.
-pub(crate) fn scalar_is_nan(scalar: &Scalar) -> bool {
-    if let Some(ext) = scalar.as_extension_opt() {
-        return scalar_is_nan(&ext.to_storage_scalar());
-    }
-    scalar.dtype().is_float() && scalar.as_primitive_opt().is_some_and(|p| p.is_nan())
 }
 
 pub fn with_non_nan_guards<'a, P: NonNanProof>(

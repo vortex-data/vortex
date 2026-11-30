@@ -245,7 +245,14 @@ fn draw_scalar(tc: &TestCase, ty: u8) -> Scalar {
             f64::from(draw_f32(tc))
         })),
         2 => Scalar::from(Some(draw_i32(tc))),
-        3 => ext_f64(f64::from(draw_f32(tc)), Nullable),
+        3 => ext_f64(
+            match draw_u8(tc, 4) {
+                0 => 1.0e50,
+                1 => -1.0e50,
+                _ => f64::from(draw_f32(tc)),
+            },
+            Nullable,
+        ),
         4 => Scalar::utf8(draw_str(tc), Nullable),
         5 => {
             let v = pick_or(tc, &[-999_999_999, 999_999_999, 0, -100, 100], |tc| {
@@ -351,7 +358,7 @@ fn draw_lit(tc: &TestCase, ty: u8) -> Expression {
 
 fn draw_typed(tc: &TestCase, ty: u8) -> Expression {
     match ty {
-        0 => match draw_u8(tc, 5) {
+        0 => match draw_u8(tc, 6) {
             0 => col("f"),
             1 => get_item("x", col("n")),
             2 => get_item("x", col("opt_n")),
@@ -360,6 +367,7 @@ fn draw_typed(tc: &TestCase, ty: u8) -> Expression {
                 cast(col("f"), prim(PType::F64, Nullable)),
                 prim(PType::F32, Nullable),
             ),
+            5 => cast(fn_expr::ext_storage(col("e_f")), prim(PType::F32, Nullable)),
             _ => draw_lit(tc, 0),
         },
         1 => match draw_u8(tc, 3) {
@@ -386,13 +394,14 @@ fn draw_typed(tc: &TestCase, ty: u8) -> Expression {
             1 => fn_expr::lower(col("s")),
             _ => draw_lit(tc, 4),
         },
-        _ => {
-            if tc.draw(gs::booleans()) {
-                col("d")
-            } else {
-                draw_lit(tc, 5)
-            }
-        }
+        _ => match draw_u8(tc, 2) {
+            0 => col("d"),
+            1 => cast(
+                cast(col("d"), DType::Decimal(DecimalDType::new(11, 4), Nullable)),
+                DType::Decimal(dec_dt(), Nullable),
+            ),
+            _ => draw_lit(tc, 5),
+        },
     }
 }
 
