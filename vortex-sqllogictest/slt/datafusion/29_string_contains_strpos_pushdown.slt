@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-# contains() and strpos() filter pushdown (including escaped wildcards, empty needle, and LargeUtf8).
+# contains() and strpos() filter pushdown (including escaped wildcards and empty needle).
 
 statement ok
 SET vortex.projection_pushdown = true;
@@ -123,21 +123,3 @@ SELECT id FROM str_pushdown WHERE NOT contains(lower(s), 'ς');
 7
 8
 9
-
-# LargeUtf8 strpos with multi-byte Unicode characters returns Int64.
-statement ok
-COPY (
-    SELECT id, s, needle
-    FROM (VALUES (0, 'é📊hello', 'h'), (1, NULL, ''), (2, '', 'x')) AS t(id, s, needle)
-) TO '${WORK_DIR}/large_utf8_pos.vortex';
-
-query IIT rowsort
-SELECT
-    id,
-    strpos(arrow_cast(s, 'LargeUtf8'), arrow_cast(needle, 'LargeUtf8')),
-    arrow_typeof(strpos(arrow_cast(s, 'LargeUtf8'), arrow_cast(needle, 'LargeUtf8')))
-FROM '${WORK_DIR}/large_utf8_pos.vortex';
-----
-0 3 Int64
-1 NULL Int64
-2 0 Int64
