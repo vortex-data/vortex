@@ -8,8 +8,6 @@
 //!
 //! [issue #8819]: https://github.com/vortex-data/vortex/issues/8819
 
-#![expect(clippy::tests_outside_test_module)]
-
 use std::mem::size_of;
 use std::sync::LazyLock;
 
@@ -23,9 +21,7 @@ use vortex_io::session::RuntimeSession;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
-mod common;
-
-use common::enable_all_registered_array_encodings;
+use crate::common::enable_all_registered_array_encodings;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty()
