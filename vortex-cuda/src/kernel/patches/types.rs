@@ -401,22 +401,12 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::u8(
-        PrimitiveArray::from_iter([0u8, 1, 2, 3, 4, 5]).into_array(),
-        PrimitiveArray::from_iter([1u8, 2, 3]).into_array()
-    )]
-    #[case::u16(
-        PrimitiveArray::from_iter([0u16, 1, 2, 3, 4, 5]).into_array(),
-        PrimitiveArray::from_iter([1u16, 2, 3]).into_array()
-    )]
-    #[case::u64(
-        PrimitiveArray::from_iter([0u64, 1, 2, 3, 4, 5]).into_array(),
-        PrimitiveArray::from_iter([1u64, 2, 3]).into_array()
-    )]
+    #[case::u8(PrimitiveArray::from_iter([0u8, 1, 2, 3, 4, 5]).into_array())]
+    #[case::u16(PrimitiveArray::from_iter([0u16, 1, 2, 3, 4, 5]).into_array())]
+    #[case::u64(PrimitiveArray::from_iter([0u64, 1, 2, 3, 4, 5]).into_array())]
     #[crate::test]
     async fn test_slice_device_patches_chunk_offset_widths(
         #[case] chunk_offsets: ArrayRef,
-        #[case] expected: ArrayRef,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
@@ -427,7 +417,7 @@ mod tests {
             0,
             indices.into_array(),
             values.into_array(),
-            Some(chunk_offsets),
+            Some(chunk_offsets.clone()),
             cuda_ctx.execution_ctx(),
         )?;
 
@@ -439,9 +429,8 @@ mod tests {
             device_patches.chunk_offset_ptype,
             NonNullable,
         )
-        .into_array()
-        .slice(device_patches.first_chunk..device_patches.first_chunk + device_patches.n_chunks)?;
-        assert_arrays_eq!(actual, expected, &mut ctx);
+        .into_array();
+        assert_arrays_eq!(actual, chunk_offsets, &mut ctx);
         assert_eq!(device_patches.first_chunk, 1);
         assert_eq!(device_patches.n_chunks, 3);
         assert_eq!(device_patches.offset, 1024);
