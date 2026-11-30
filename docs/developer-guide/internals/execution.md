@@ -297,12 +297,11 @@ The executor fuses in three steps:
    runs it, in place of the parents it reached, and execution carries on with the result. A
    program never waits, so the executor holds it as a value, not as an array.
 
-Fusion covers primitive arrays and extension types stored as primitives, and today FoR and
-BitPacked take part (along with ALP and DateTimeParts ops). Each block's validity starts as the leaf source's, and an op may edit it a
-row or a 64-bit word at a time, such as a patch that nulls a row or an intersection with a side
-input's validity. Only edited blocks are copied into the output's validity. Fusion is always
-enabled in production; tests and benchmarks with the `_test-harness` feature can disable it via
-`ExecutionCtx::with_block_fusion(false)`. Traces show each
+Fusion covers primitive arrays and extension types stored as primitives, and today FoR,
+BitPacked, ALP and DateTimeParts take part. Each block's validity starts as the leaf source's, and
+an op may edit it a row or a 64-bit word at a time, such as a patch that nulls a row or an
+intersection with a side input's validity. Only edited blocks are copied into the output's
+validity. Disable fusion with `ExecutionCtx::with_block_fusion(false)`. Traces show each
 `ExecuteSpine` or `ExecuteSlot`, `fuse start`, `fuse extend`, `fuse absorb` and `drive`, and how
 each op ran over the first block.
 

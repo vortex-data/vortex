@@ -37,7 +37,7 @@ public final class DataSource implements AutoCloseable {
     private boolean closed;
 
     private DataSource(Session session, long pointer) {
-        if (pointer == 0) {
+        if (pointer == 0 || pointer == -1) {
             throw new IllegalArgumentException("invalid data source pointer");
         }
         this.session = Objects.requireNonNull(session, "session");
@@ -80,8 +80,12 @@ public final class DataSource implements AutoCloseable {
         if (!Arrays.stream(uriArray).allMatch(Objects::nonNull)) {
             throw new IllegalArgumentException("uris must not contain null values");
         }
-        long sessionPointer = session.nativePointer();
-        long pointer = NativeDataSource.open(sessionPointer, uriArray, properties);
+        long pointer;
+        try {
+            pointer = NativeDataSource.open(session.nativePointer(), uriArray, properties);
+        } finally {
+            Reference.reachabilityFence(session);
+        }
         return new DataSource(session, pointer);
     }
 
@@ -135,8 +139,13 @@ public final class DataSource implements AutoCloseable {
                 throw new IllegalArgumentException(String.format("readable for %s reported negative length", names[i]));
             }
         }
-        long pointer =
-                NativeDataSource.openFiles(session.nativePointer(), readableArray, names, lengths, readConcurrency);
+        long pointer;
+        try {
+            pointer =
+                    NativeDataSource.openFiles(session.nativePointer(), readableArray, names, lengths, readConcurrency);
+        } finally {
+            Reference.reachabilityFence(session);
+        }
         return new DataSource(session, pointer);
     }
 
@@ -149,6 +158,7 @@ public final class DataSource implements AutoCloseable {
             NativeDataSource.arrowSchema(session.nativePointer(), pointer, schema.memoryAddress());
             return Data.importSchema(allocator, schema, null);
         } finally {
+            Reference.reachabilityFence(session);
             Reference.reachabilityFence(this);
         }
     }
@@ -162,13 +172,17 @@ public final class DataSource implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("data source is closed");
         }
-        long[] out = new long[2];
-        NativeDataSource.rowCount(pointer, out);
-        return switch ((int) out[1]) {
-            case 1 -> new RowCount.Estimate(out[0]);
-            case 2 -> new RowCount.Exact(out[0]);
-            default -> RowCount.Unknown.INSTANCE;
-        };
+        try {
+            long[] out = new long[2];
+            NativeDataSource.rowCount(pointer, out);
+            return switch ((int) out[1]) {
+                case 1 -> new RowCount.Estimate(out[0]);
+                case 2 -> new RowCount.Exact(out[0]);
+                default -> RowCount.Unknown.INSTANCE;
+            };
+        } finally {
+            Reference.reachabilityFence(this);
+        }
     }
 
     /** Precision-aware row count. See {@link #rowCount()}. */
@@ -216,13 +230,17 @@ public final class DataSource implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("data source is closed");
         }
-        long[] out = new long[2];
-        NativeDataSource.byteSize(pointer, out);
-        return switch ((int) out[1]) {
-            case 1 -> new ByteSize.Estimate(out[0]);
-            case 2 -> new ByteSize.Exact(out[0]);
-            default -> ByteSize.Unknown.INSTANCE;
-        };
+        try {
+            long[] out = new long[2];
+            NativeDataSource.byteSize(pointer, out);
+            return switch ((int) out[1]) {
+                case 1 -> new ByteSize.Estimate(out[0]);
+                case 2 -> new ByteSize.Exact(out[0]);
+                default -> ByteSize.Unknown.INSTANCE;
+            };
+        } finally {
+            Reference.reachabilityFence(this);
+        }
     }
 
     /** Precision-aware byte size. See {@link #byteSize()}. */
@@ -300,6 +318,7 @@ public final class DataSource implements AutoCloseable {
             return Scan.fromPointer(session, scanPtr);
         } finally {
             Reference.reachabilityFence(options);
+            Reference.reachabilityFence(this);
         }
     }
 

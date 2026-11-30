@@ -87,6 +87,7 @@ use crate::cub::onpair_batch_offsets;
 use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
+use crate::kernel::checked_grid_dim_x;
 use crate::kernel::encodings::DecodedVarBin;
 
 // The kernels fix the dictionary row stride at 16 bytes (two `uint2` reads).
@@ -579,7 +580,7 @@ async fn stage_codes(
 
 /// Launch config for the warp-per-batch kernels: one warp per 128-token batch.
 fn batch_launch_config(num_batches: usize) -> VortexResult<LaunchConfig> {
-    let grid_dim = u32::try_from(num_batches.div_ceil(WARPS_PER_BLOCK))?;
+    let grid_dim = checked_grid_dim_x(num_batches.div_ceil(WARPS_PER_BLOCK))?;
     Ok(LaunchConfig {
         grid_dim: (grid_dim, 1, 1),
         block_dim: (BLOCK_THREADS, 1, 1),
