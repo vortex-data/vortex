@@ -82,6 +82,35 @@ fn short_circuit<V: VTable>(array: ArrayView<'_, V>, indices: &ArrayRef) -> Opti
     None
 }
 
+fn evaluate_fallible_codes(
+    values_is_empty: bool,
+    codes: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if !codes.is_empty()
+        && (contains_fallible_scalar_fn(codes)
+            || (values_is_empty && !codes.validity()?.definitely_all_null()))
+    {
+        let executed = codes.clone().execute::<PrimitiveArray>(ctx)?;
+        let mask = executed.validity()?.execute_mask(executed.len(), ctx)?;
+        if values_is_empty {
+            vortex_ensure!(
+                mask.all_false(),
+                "Cannot take non-null indices from an empty array"
+            );
+        }
+        let validity = Validity::from_mask(mask, executed.dtype().nullability());
+        Ok(PrimitiveArray::try_from_buffer_handle(
+            executed.buffer_handle().clone(),
+            executed.ptype(),
+            validity,
+        )?
+        .into_array())
+    } else {
+        Ok(codes.clone())
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct TakeReduceAdaptor<V>(pub V);
 
@@ -119,6 +148,35 @@ where
     }
 }
 
+impl<V> ExecuteParentKernel<V> for TakeReduceAdaptor<V>
+where
+    V: TakeReduce,
+{
+    type Parent = Dict;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, V>,
+        parent: <Self::Parent as Matcher>::Match<'_>,
+        child_idx: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        // Only handle the values child (index 1), not the codes child (index 0).
+        if child_idx != 1 {
+            return Ok(None);
+        }
+        let codes = evaluate_fallible_codes(array.is_empty(), parent.codes(), ctx)?;
+        if let Some(result) = short_circuit::<V>(array, &codes) {
+            return Ok(Some(result));
+        }
+        let result = <V as TakeReduce>::take(array, &codes)?;
+        if let Some(taken) = &result {
+            propagate_take_stats(array.array(), taken, &codes)?;
+        }
+        Ok(result)
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct TakeExecuteAdaptor<V>(pub V);
 
@@ -139,29 +197,7 @@ where
         if child_idx != 1 {
             return Ok(None);
         }
-        let codes = parent.codes();
-        let codes = if !codes.is_empty()
-            && (contains_fallible_scalar_fn(codes)
-                || (array.is_empty() && !codes.validity()?.definitely_all_null()))
-        {
-            let executed = codes.clone().execute::<PrimitiveArray>(ctx)?;
-            let mask = executed.validity()?.execute_mask(executed.len(), ctx)?;
-            if array.is_empty() {
-                vortex_ensure!(
-                    mask.all_false(),
-                    "Cannot take non-null indices from an empty array"
-                );
-            }
-            let validity = Validity::from_mask(mask, executed.dtype().nullability());
-            PrimitiveArray::try_from_buffer_handle(
-                executed.buffer_handle().clone(),
-                executed.ptype(),
-                validity,
-            )?
-            .into_array()
-        } else {
-            codes.clone()
-        };
+        let codes = evaluate_fallible_codes(array.is_empty(), parent.codes(), ctx)?;
         if let Some(result) = short_circuit::<V>(array, &codes) {
             return Ok(Some(result));
         }
