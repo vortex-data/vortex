@@ -18,7 +18,7 @@ public final class DynamicValue {
     private final long pointer;
 
     private DynamicValue(long pointer) {
-        if (pointer == 0) {
+        if (pointer == 0 || pointer == -1) {
             throw new IllegalArgumentException("invalid dynamic value pointer");
         }
         this.pointer = pointer;

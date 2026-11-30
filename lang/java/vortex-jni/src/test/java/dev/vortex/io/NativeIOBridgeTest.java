@@ -304,7 +304,8 @@ public final class NativeIOBridgeTest {
         writePeopleFile(session, allocator, path);
 
         DynamicValue threshold = DynamicValue.create(Expression.nullLiteral(Expression.DType.I32));
-        Expression filter = Expression.dynamic(Expression.BinaryOp.LT, Expression.column("age"), threshold, true);
+        Expression filter = Expression.dynamic(
+                Expression.BinaryOp.LT, Expression.FloatOrder.CANONICAL, Expression.column("age"), threshold, true);
         try (FileChannelReadable readable = new FileChannelReadable(path)) {
             DataSource source = DataSource.open(session, readable);
             // Unset, the comparison keeps every row.

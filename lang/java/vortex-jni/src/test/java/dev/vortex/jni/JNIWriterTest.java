@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vortex.api.DataSource;
+import dev.vortex.api.Expression;
 import dev.vortex.api.Partition;
 import dev.vortex.api.Scan;
 import dev.vortex.api.ScanOptions;
@@ -990,6 +991,46 @@ public final class JNIWriterTest {
         }
 
         assertThrows(RuntimeException.class, () -> DataSource.open(session, writePath));
+    }
+
+    @Test
+    public void testMixedVariantPath() throws IOException {
+        Path path = tempDir.resolve("variant_paths.vortex");
+        String url = path.toUri().toString();
+        Session session = Session.create();
+        BufferAllocator allocator = ArrowAllocation.rootAllocator();
+        Schema schema = parquetVariantSchema();
+        try (VortexWriter writer =
+                        VortexWriter.builder(session, url, schema, allocator).build();
+                VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+            StructVector variant = (StructVector) root.getVector("variant");
+            variant.allocateNew();
+            // Parquet Variant encoding of {"a":[false,true]}.
+            variant.getChild("metadata", VarBinaryVector.class).setSafe(0, new byte[] {17, 1, 0, 1, 97});
+            variant.getChild("value", VarBinaryVector.class)
+                    .setSafe(0, new byte[] {2, 1, 0, 0, 7, 3, 2, 0, 1, 2, 8, 4});
+            variant.setIndexDefined(0);
+            root.setRowCount(1);
+            writer.writeBatch(root, allocator);
+            writer.finish();
+        }
+
+        DataSource source = DataSource.open(session, url);
+        for (int index : new int[] {1, 2}) {
+            Expression item = Expression.variantGet(
+                    Expression.column("variant"), new String[] {"a", null}, new long[] {0, index});
+            Scan scan = source.scan(
+                    ScanOptions.builder().filter(Expression.isNotNull(item)).build());
+            int rows = 0;
+            while (scan.hasNext()) {
+                try (ArrowReader reader = scan.next().scanArrow(allocator)) {
+                    while (reader.loadNextBatch()) {
+                        rows += reader.getVectorSchemaRoot().getRowCount();
+                    }
+                }
+            }
+            assertEquals(index == 1 ? 1 : 0, rows);
+        }
     }
 
     @Test

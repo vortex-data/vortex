@@ -43,7 +43,8 @@ public final class NativeExpression {
 
     public static native long like(long childPointer, long patternPointer, boolean negated, boolean caseInsensitive);
 
-    public static native long dynamic(byte operator, long lhsPointer, long dynamicValuePointer, boolean defaultResult);
+    public static native long dynamic(
+            byte operator, byte floatOrder, long lhsPointer, long dynamicValuePointer, boolean defaultResult);
 
     public static native long dynamicValueCreate(long prototypePointer);
 

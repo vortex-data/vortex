@@ -343,12 +343,14 @@ public final class Expression {
      *
      * @param op a comparison: {@link BinaryOp#EQ}, {@link BinaryOp#NOT_EQ}, {@link BinaryOp#GT}, {@link BinaryOp#GTE},
      *     {@link BinaryOp#LT}, or {@link BinaryOp#LTE}
+     * @param order the floating-point ordering of the query engine
      * @param defaultResult the result while {@code value} is unset
      */
-    public static Expression dynamic(BinaryOp op, Expression lhs, DynamicValue value, boolean defaultResult) {
+    public static Expression dynamic(
+            BinaryOp op, FloatOrder order, Expression lhs, DynamicValue value, boolean defaultResult) {
         try {
-            return new Expression(
-                    NativeExpression.dynamic(op.code(), lhs.nativePointer(), value.nativePointer(), defaultResult));
+            return new Expression(NativeExpression.dynamic(
+                    op.code(), order.code(), lhs.nativePointer(), value.nativePointer(), defaultResult));
         } finally {
             Reference.reachabilityFence(lhs);
             Reference.reachabilityFence(value);

@@ -54,7 +54,7 @@ use vortex::expr::and_collect;
 use vortex::expr::between;
 use vortex::expr::binary;
 use vortex::expr::compare_with_mode;
-use vortex::expr::dynamic;
+use vortex::expr::dynamic_with_mode;
 use vortex::expr::get_item;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
@@ -492,7 +492,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_variantGet(
             }
         }
 
-        let child = unsafe { expr_ref(child) }.clone();
+        let child = unsafe { expr_ref(child) }?.clone();
         Ok(into_raw(variant_get(
             child,
             VariantPath::new(elements),
@@ -512,9 +512,9 @@ struct NativeDynamicValue {
 
 /// SAFETY: pointer must originate from [`Java_dev_vortex_jni_NativeExpression_dynamicValueCreate`]
 /// and not yet be freed.
-unsafe fn dynamic_value_ref<'a>(ptr: jlong) -> &'a NativeDynamicValue {
-    debug_assert!(ptr != 0, "null dynamic value pointer");
-    unsafe { &*(ptr as *const NativeDynamicValue) }
+unsafe fn dynamic_value_ref<'a>(ptr: jlong) -> VortexResult<&'a NativeDynamicValue> {
+    vortex_ensure!(!is_invalid_handle(ptr), "invalid dynamic value pointer");
+    Ok(unsafe { &*(ptr as *const NativeDynamicValue) })
 }
 
 /// Create an unset dynamic value of the dtype of the literal `prototype`, typically a typed null.
@@ -545,7 +545,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_dynamicValueSet(
     literal: jlong,
 ) {
     try_or_throw(&mut env, |_| {
-        let dynamic = unsafe { dynamic_value_ref(pointer) };
+        let dynamic = unsafe { dynamic_value_ref(pointer) }?;
         let scalar = unsafe { literal_scalar(literal, "dynamic value") }?.cast(&dynamic.dtype)?;
         *dynamic.value.write() = scalar.into_value();
         Ok(())
@@ -558,7 +558,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_dynamicValueFree(
     _class: JClass,
     pointer: jlong,
 ) {
-    if pointer == 0 {
+    if is_invalid_handle(pointer) {
         return;
     }
     drop(unsafe { Box::from_raw(pointer as *mut NativeDynamicValue) });
@@ -574,6 +574,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_dynamic(
     mut env: EnvUnowned,
     _class: JClass,
     op: jbyte,
+    float_order: jbyte,
     lhs: jlong,
     value: jlong,
     default: jboolean,
@@ -582,11 +583,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_dynamic(
         let BinaryOperator::Compare(operator) = parse_op(op)? else {
             throw_runtime!("dynamic comparisons require a comparison operator");
         };
-        let lhs = unsafe { expr_ref(lhs) }.clone();
-        let dynamic_value = unsafe { dynamic_value_ref(value) };
+        let lhs = unsafe { expr_ref(lhs) }?.clone();
+        let dynamic_value = unsafe { dynamic_value_ref(value) }?;
         let shared = Arc::clone(&dynamic_value.value);
-        Ok(into_raw(dynamic(
+        Ok(into_raw(dynamic_with_mode(
             operator,
+            parse_compare_mode(float_order)?,
             move || shared.read().clone(),
             dynamic_value.dtype.clone(),
             default,
