@@ -8,7 +8,7 @@
     "write_compression": 3
   },
   "vortex-alp": {
-    "alp_chain_decode": 1,
+    "alp_chain_decode": 3,
     "alp_compress": 36,
     "alp_fsl_take": 2,
     "alp_rd_take_chunked": 4,
