@@ -11822,6 +11822,7 @@ version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
  "fsst-rs",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "prost 0.14.6",
@@ -11896,8 +11897,6 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-file",
- "vortex-fsst",
- "vortex-functions",
  "vortex-io",
  "vortex-json",
  "vortex-mask",
