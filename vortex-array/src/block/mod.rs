@@ -51,6 +51,7 @@ mod value;
 pub(crate) use chain::FusedChain;
 pub(crate) use chain::fusable_ptype;
 pub use program::BlockProgram;
+pub(crate) use program::edits_output;
 pub use validity::BlockValidity;
 pub use value::BlockType;
 pub use value::BlockValue;
