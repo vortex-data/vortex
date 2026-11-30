@@ -858,6 +858,7 @@ struct HookOp {
     prefers_output: bool,
     fuse_standalone: bool,
     absorbable: bool,
+    in_place: bool,
 }
 
 impl Display for HookOp {
@@ -986,6 +987,10 @@ impl BlockOp for HookOp {
         self.fuse_standalone
     }
 
+    fn supports_in_place(&self) -> bool {
+        self.in_place
+    }
+
     fn process<'a>(&mut self, mut block: Block<'a>) -> VortexResult<Written<'a>> {
         let start = block.start();
         let delta = self.delta;
@@ -1036,6 +1041,7 @@ fn source_absorption_and_direct_output_propagate_validity() -> VortexResult<()> 
         prefers_output: true,
         fuse_standalone: true,
         absorbable: true,
+        in_place: true,
     };
     // Absorbed alone: 0 remaining ops, direct output schedule runs with source validity edits.
     let single = hook_op(absorb, leaf.clone());
@@ -1055,6 +1061,7 @@ drive ops=0 len=2500"
         prefers_output: true,
         fuse_standalone: true,
         absorbable: true,
+        in_place: true,
     };
     let layered = hook_op(outer, hook_op(absorb, leaf));
     assert_eq!(
@@ -1081,6 +1088,7 @@ fn fuse_standalone_declines_unless_chained_or_direct_output() -> VortexResult<()
         prefers_output: false,
         fuse_standalone: false,
         absorbable: false,
+        in_place: true,
     };
     let (plain_leaf, fills) = counter(3, 3000, 0);
     let standalone_trace = fused(hook_op(chain_only, plain_leaf))?;
@@ -1109,5 +1117,14 @@ fn fuse_standalone_declines_unless_chained_or_direct_output() -> VortexResult<()
         direct_trace.contains("block_op 0 in_place i32->i32 output -> output"),
         "{direct_trace}"
     );
+
+    // Preferring output without running in place cannot edit the output, so it still declines.
+    let copying = HookOp {
+        in_place: false,
+        ..direct_only
+    };
+    let copying_leaf = direct_counter(3, 3000, 0, false, None);
+    let copying_trace = fused(hook_op(copying, copying_leaf))?;
+    assert!(!copying_trace.contains("fuse "), "{copying_trace}");
     Ok(())
 }
