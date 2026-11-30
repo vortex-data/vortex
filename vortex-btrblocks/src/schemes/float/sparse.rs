@@ -7,11 +7,7 @@ use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
 use vortex_array::VTable;
-use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::primitive::PrimitiveArrayExt;
-use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::IntDictScheme;
 use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
@@ -19,15 +15,14 @@ use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_sparse::Sparse;
-use vortex_sparse::SparseExt as _;
 
 use crate::ArrayAndStats;
 use crate::CascadingCompressor;
-use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
 use crate::SchemeExt;
+use crate::schemes::encode_null_dominated_sparse;
 use crate::schemes::integer::IntRLEScheme;
 use crate::schemes::integer::RunEndScheme;
 use crate::schemes::integer::SparseScheme as IntSparseScheme;
@@ -122,36 +117,7 @@ impl Scheme for NullDominatedSparseScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        // Always encode with a null fill so samples that dip below 90% null keep the null-fill branch.
-        let sparse_encoded = Sparse::encode(
-            data.array(),
-            Some(Scalar::null(data.array().dtype().clone())),
-            exec_ctx,
-        )?;
-        let Some(sparse) = sparse_encoded.as_opt::<Sparse>() else {
-            return Ok(Encoded::leaf(sparse_encoded));
-        };
-
-        let values = sparse.patches().values().clone();
-        let indices = sparse
-            .patches()
-            .indices()
-            .clone()
-            .execute::<PrimitiveArray>(exec_ctx)?
-            .narrow(exec_ctx)?;
-        let len = sparse.len();
-        let fill = sparse.fill_scalar().clone();
-        Ok(Encoded::new(
-            vec![
-                Child::new(self, 0, values),
-                Child::new(self, 1, indices.into_array()),
-            ],
-            Vec::new(),
-            move |children, exec_ctx| {
-                let [values, indices] = children.compressed()?;
-                Sparse::try_new(indices, values, len, fill, exec_ctx).map(IntoArray::into_array)
-            },
-        ))
+        encode_null_dominated_sparse(self, data.array(), None, exec_ctx)
     }
 
     #[expect(clippy::unimplemented, reason = "replaced by `encode`")]

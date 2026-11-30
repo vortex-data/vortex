@@ -147,12 +147,62 @@ pub(crate) fn sparse_byte_ratio(
     EstimateVerdict::Ratio(uncompressed_bytes as f64 / compressed_bytes as f64)
 }
 
-/// Sampling wrapper for null-dominated `Sparse` schemes (`integer::SparseScheme` and
+/// Encodes a null-dominated primitive array as `Sparse` with an explicit null fill, cascading both
+/// patch values (child 0) and narrowed patch indices (child 1).
+///
+/// When `min_idx_ptype` is `Some`, narrowed sample indices are widened to at least that `PType`
+/// so sample estimates for `> 65,536`-row arrays are not under-priced as `u16`.
+pub(crate) fn encode_null_dominated_sparse(
+    scheme: &dyn Scheme,
+    array: &ArrayRef,
+    min_idx_ptype: Option<PType>,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Encoded> {
+    let sparse_encoded =
+        Sparse::encode(array, Some(Scalar::null(array.dtype().clone())), exec_ctx)?;
+    let Some(sparse) = sparse_encoded.as_opt::<Sparse>() else {
+        return Ok(Encoded::leaf(sparse_encoded));
+    };
+
+    let values = sparse.patches().values().clone();
+    let indices = sparse
+        .patches()
+        .indices()
+        .clone()
+        .execute::<PrimitiveArray>(exec_ctx)?
+        .narrow(exec_ctx)?;
+    let indices = match min_idx_ptype {
+        Some(min_ptype) if indices.ptype().byte_width() < min_ptype.byte_width() => indices
+            .into_array()
+            .cast(DType::Primitive(min_ptype, Nullability::NonNullable))?
+            .execute::<PrimitiveArray>(exec_ctx)?,
+        _ => indices,
+    };
+    let len = sparse.len();
+    let fill = sparse.fill_scalar().clone();
+    Ok(Encoded::new(
+        vec![
+            Child::new(scheme, 0, values),
+            Child::new(scheme, 1, indices.into_array()),
+        ],
+        Vec::new(),
+        move |children, exec_ctx| {
+            let [values, indices] = children.compressed()?;
+            Sparse::try_new(indices, values, len, fill, exec_ctx).map(IntoArray::into_array)
+        },
+    ))
+}
+
+/// Private sampling wrapper for null-dominated `Sparse` schemes (`integer::SparseScheme` and
 /// `float::NullDominatedSparseScheme`).
 ///
-/// Forces explicit null-fill encoding on the sample (even if the sample happens to have more
-/// repeats of one valid value than nulls) and keeps sample patch indices at least as wide as the
-/// full array's narrowed index `PType` (so `> 65,536`-row arrays are not under-priced as `u16`).
+/// Must never be registered as a compressor scheme: `expected_compression_ratio` and `compress`
+/// are `unimplemented!`, and this type is only evaluated via `estimate_with_sample`.
+///
+/// Forces explicit null-fill encoding on the sample for `integer::SparseScheme` (which otherwise
+/// picks a value fill if a sample has more repeats of one value than nulls; float `encode` already
+/// always uses a null fill) and keeps sample patch indices at least as wide as the full array's
+/// narrowed index `PType` (so `> 65,536`-row arrays are not under-priced as `u16`).
 #[derive(Debug)]
 struct NullDominatedSparseSampleScheme {
     scheme: &'static dyn Scheme,
@@ -200,44 +250,7 @@ impl Scheme for NullDominatedSparseSampleScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        let array = data.array();
-        let sparse_encoded =
-            Sparse::encode(array, Some(Scalar::null(array.dtype().clone())), exec_ctx)?;
-        let Some(sparse) = sparse_encoded.as_opt::<Sparse>() else {
-            return Ok(Encoded::leaf(sparse_encoded));
-        };
-
-        let values = sparse.patches().values().clone();
-        let indices = sparse
-            .patches()
-            .indices()
-            .clone()
-            .execute::<PrimitiveArray>(exec_ctx)?
-            .narrow(exec_ctx)?;
-        let indices = if indices.ptype().byte_width() < self.full_idx_ptype.byte_width() {
-            indices
-                .into_array()
-                .cast(DType::Primitive(
-                    self.full_idx_ptype,
-                    Nullability::NonNullable,
-                ))?
-                .execute::<PrimitiveArray>(exec_ctx)?
-        } else {
-            indices
-        };
-        let len = sparse.len();
-        let fill = sparse.fill_scalar().clone();
-        Ok(Encoded::new(
-            vec![
-                Child::new(self, 0, values),
-                Child::new(self, 1, indices.into_array()),
-            ],
-            Vec::new(),
-            move |children, exec_ctx| {
-                let [values, indices] = children.compressed()?;
-                Sparse::try_new(indices, values, len, fill, exec_ctx).map(IntoArray::into_array)
-            },
-        ))
+        encode_null_dominated_sparse(self, data.array(), Some(self.full_idx_ptype), exec_ctx)
     }
 
     #[expect(clippy::unimplemented, reason = "replaced by `encode`")]

@@ -228,6 +228,8 @@ impl Scheme for SparseScheme {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
@@ -240,11 +242,12 @@ mod tests {
 
     use crate::BtrBlocksCompressorBuilder;
     use crate::SESSION;
-    use crate::schemes::integer::BITPACKING_V1;
+    use crate::schemes::integer::BitPackingScheme;
     use crate::schemes::integer::SparseScheme;
 
     #[test]
     fn test_integer_sparse_prices_index_bytes_so_bitpacking_wins_on_u8() -> VortexResult<()> {
+        static BITPACKING: LazyLock<BitPackingScheme> = LazyLock::new(BitPackingScheme::default);
         let mut ctx = SESSION.create_execution_ctx();
         // 10,000 u8 values (90% 0, 10% 1): 1,000 patches cost 1,000 * (1 + 2) = 3,000 B (~3.33x),
         // whereas 1-bit BitPacking costs ~1,280 B (~7.8x). Without pricing patch indices, Sparse
@@ -253,7 +256,7 @@ mod tests {
             PrimitiveArray::from_iter((0..10_000).map(|i| u8::from(i % 10 == 0))).into_array();
 
         let compressor = BtrBlocksCompressorBuilder::empty()
-            .with_new_scheme(&BITPACKING_V1)
+            .with_new_scheme(&*BITPACKING)
             .with_new_scheme(&SparseScheme)
             .build();
         let compressed = compressor.compress(&input, &mut ctx)?;
