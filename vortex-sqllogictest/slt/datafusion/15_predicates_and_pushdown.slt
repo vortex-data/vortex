@@ -269,11 +269,11 @@ SELECT id, a / b AS q FROM '${WORK_DIR}/div_zero.vortex';
 statement ok
 COPY (
     SELECT CAST(0 AS INT) AS id, CAST(-2147483648 AS INT) AS a, CAST(-1 AS INT) AS b
-) TO '${WORK_DIR}/div_overflow.vortex'
+) TO '${WORK_DIR}/div_min_neg1.vortex'
 STORED AS VORTEX;
 
-statement error (?i)overflow
-SELECT id, a / b AS q FROM '${WORK_DIR}/div_overflow.vortex';
+statement error integer division by zero or overflow in checked div
+SELECT id, a / b AS q FROM '${WORK_DIR}/div_min_neg1.vortex';
 
 # CASE WHEN short-circuiting (avoids division by zero in untaken branches).
 query TT
