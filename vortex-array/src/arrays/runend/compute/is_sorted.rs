@@ -5,9 +5,7 @@ use vortex_error::VortexResult;
 
 use super::active_physical_range;
 use crate::ArrayRef;
-use crate::Canonical;
 use crate::ExecutionCtx;
-use crate::IntoArray as _;
 use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::fns::is_sorted::IsSorted;
 use crate::aggregate_fn::fns::is_sorted::is_sorted;
@@ -20,7 +18,8 @@ use crate::scalar::Scalar;
 /// RunEnd-specific is_sorted kernel.
 ///
 /// Non-strict: active slice of the values array sorted implies the run-end array is sorted.
-/// Strict: must canonicalize since runs repeat values.
+/// Strict: every active run must have logical length 1 (`active_range.len() == batch.len()`)
+/// and the active slice of the values array must be strictly sorted.
 #[derive(Debug)]
 pub(crate) struct RunEndIsSortedKernel;
 
@@ -41,28 +40,24 @@ impl DynAggregateKernel for RunEndIsSortedKernel {
 
         let result = if batch.len() <= 1 {
             true
-        } else if options.strict {
-            // Strict sort with run-end encoding means we need to canonicalize
-            // since run-end encoding repeats values.
-            is_strict_sorted(
-                &array
-                    .array()
-                    .clone()
-                    .execute::<Canonical>(ctx)?
-                    .into_array(),
-                ctx,
-            )?
         } else {
             let active_range = active_physical_range(array, ctx)?;
-            if active_range.len() <= 1 {
+            if options.strict && active_range.len() < batch.len() {
+                false
+            } else if !options.strict && active_range.len() <= 1 {
                 true
             } else {
                 let values = array.values();
+                let check = if options.strict {
+                    is_strict_sorted
+                } else {
+                    is_sorted
+                };
                 if active_range == (0..values.len()) {
-                    is_sorted(values, ctx)?
+                    check(values, ctx)?
                 } else {
                     let sliced_values = values.slice(active_range)?;
-                    is_sorted(&sliced_values, ctx)?
+                    check(&sliced_values, ctx)?
                 }
             }
         };
@@ -135,6 +130,35 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::leading_and_trailing_unsorted_excluded(&[3u32, 4, 5, 8], &[100i32, 1, 2, -100], 3, 2, true)]
+    #[case::zero_len_leading_unsorted(&[0u32, 1, 2, 3], &[100i32, 1, 2, 3], 0, 3, true)]
+    #[case::sliced_boundary_runs_len_one(&[2u32, 3, 4, 6], &[0i32, 1, 2, 3], 1, 4, true)]
+    #[case::repeated_active_run(&[3u32, 5, 6], &[1i32, 2, 3], 2, 4, false)]
+    #[case::single_active_run_repeated(&[3u32, 6, 9], &[1i32, 2, 3], 3, 3, false)]
+    #[case::active_runs_equal_values(&[1u32, 2, 3], &[1i32, 1, 2], 0, 3, false)]
+    #[case::active_runs_unsorted(&[2u32, 3, 4], &[100i32, 2, 1], 2, 2, false)]
+    fn test_runend_is_strict_sorted_sliced(
+        #[case] ends: &[u32],
+        #[case] values: &[i32],
+        #[case] offset: usize,
+        #[case] len: usize,
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = RunEnd::try_new_offset_length(
+            PrimitiveArray::from_iter(ends.iter().copied()).into_array(),
+            PrimitiveArray::from_iter(values.iter().copied()).into_array(),
+            offset,
+            len,
+            &mut ctx,
+        )?
+        .into_array();
+
+        assert_eq!(run_is_sorted(&array, true, &mut ctx)?, expected);
+        Ok(())
+    }
+
     #[test]
     fn test_runend_is_sorted_sliced_nulls_and_empty_accumulator() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
@@ -147,6 +171,27 @@ mod tests {
         )?
         .into_array();
         assert!(run_is_sorted(&nullable_sorted, false, &mut ctx)?);
+        assert!(!run_is_sorted(&nullable_sorted, true, &mut ctx)?);
+
+        let nullable_strict_sorted = RunEnd::try_new_offset_length(
+            buffer![2u32, 3, 4, 6].into_array(),
+            PrimitiveArray::from_option_iter([Some(10i32), None, Some(1), Some(2)]).into_array(),
+            2,
+            3,
+            &mut ctx,
+        )?
+        .into_array();
+        assert!(run_is_sorted(&nullable_strict_sorted, true, &mut ctx)?);
+
+        let nullable_repeated_null = RunEnd::try_new_offset_length(
+            buffer![2u32, 4, 5].into_array(),
+            PrimitiveArray::from_option_iter([Some(10i32), None, Some(1)]).into_array(),
+            2,
+            3,
+            &mut ctx,
+        )?
+        .into_array();
+        assert!(!run_is_sorted(&nullable_repeated_null, true, &mut ctx)?);
 
         let empty = RunEnd::try_new_offset_length(
             buffer![2u32, 4].into_array(),
