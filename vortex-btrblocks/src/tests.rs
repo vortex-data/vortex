@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use hegel::TestCase;
+use hegel::generators as gs;
 use rand::Rng;
 use rand::RngExt;
 use rand::SeedableRng;
@@ -47,11 +49,16 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::patched::PatchedArraySlotsExt;
 use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::assert_arrays_eq;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
+use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::extension::datetime::TimeUnit;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -71,12 +78,19 @@ use vortex_edition::EditionId;
 use vortex_edition::EditionSessionExt;
 #[cfg(feature = "zstd")]
 use vortex_edition::declarations::core::CORE_2026_08_3;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::Delta;
+use vortex_fastlanes::FoR;
+use vortex_fastlanes::FoRArraySlotsExt;
+use vortex_mask::Mask;
 use vortex_onpair::DEFAULT_CONFIG;
 use vortex_onpair::OnPair;
+use vortex_pivco::Pivco;
+use vortex_pivco::PivcoArrayExt;
+use vortex_pivco::pivco_id;
 use vortex_session::VortexSession;
 use vortex_sparse::Sparse;
 
@@ -87,6 +101,7 @@ use crate::ChildPolicy;
 use crate::ChildRequest;
 use crate::SESSION;
 use crate::Scheme;
+use crate::SchemeExt;
 #[cfg(feature = "zstd")]
 use crate::schemes::binary;
 use crate::schemes::binary::VarBinScheme;
@@ -99,6 +114,7 @@ use crate::schemes::float::PcoScheme as FloatPcoScheme;
 use crate::schemes::integer::BitPackingScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::integer::PcoScheme as IntPcoScheme;
+use crate::schemes::integer::PivcoScheme;
 use crate::schemes::integer::RunEndScheme;
 #[cfg(feature = "zstd")]
 use crate::schemes::string;
@@ -928,5 +944,356 @@ fn test_child_policy_overrides_schemes(#[case] keep: bool) -> VortexResult<()> {
         .flatten()
         .all(ArrayRef::is_canonical);
     assert_eq!(children_canonical, keep);
+    Ok(())
+}
+
+static PIVCO_PH: PivcoScheme = PivcoScheme::ph();
+static PIVCO_PHA: PivcoScheme = PivcoScheme::pha();
+static PIVCO_OP_PHA: PivcoScheme = PivcoScheme::op_pha();
+static PIVCO_AUTO: PivcoScheme = PivcoScheme::auto();
+
+fn check_pivco_scheme_roundtrip<T>(tc: &TestCase) -> VortexResult<()>
+where
+    T: NativePType + gs::Integer + 'static,
+{
+    let nullable = tc.draw(gs::booleans());
+    let allow_for = tc.draw(gs::booleans());
+    let scheme_idx = tc.draw(gs::integers::<u8>().max_value(3));
+    let len = tc.draw(gs::integers::<usize>().min_value(1_024).max_value(2_048));
+    let pattern: Vec<(T, bool)> = tc.draw(
+        gs::vecs(gs::tuples2(gs::integers::<T>(), gs::booleans()))
+            .min_size(1)
+            .max_size(16),
+    );
+    let (values, valid): (Vec<T>, Vec<bool>) = pattern.iter().copied().cycle().take(len).unzip();
+
+    let validity = if nullable {
+        Validity::Array(BoolArray::from_iter(valid).into_array())
+    } else {
+        Validity::NonNullable
+    };
+    let input = PrimitiveArray::new(Buffer::from_iter(values), validity).into_array();
+
+    let base_scheme: &'static PivcoScheme = match scheme_idx {
+        0 => &PIVCO_AUTO,
+        1 => &PIVCO_PH,
+        2 => &PIVCO_PHA,
+        _ => &PIVCO_OP_PHA,
+    };
+    let scheme: &'static dyn Scheme = if allow_for {
+        base_scheme
+    } else {
+        base_scheme.refine(&|id: &ArrayId| *id == pivco_id())
+    };
+    let compressor = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(scheme)
+        .with_new_scheme(&BoolRunEndScheme)
+        .build();
+    assert_roundtrip(&compressor, &input)?;
+    Ok(())
+}
+
+#[hegel::test(test_cases = 50, print_blob = true)]
+fn test_pivco_scheme_roundtrip_property(tc: TestCase) {
+    match tc.draw(gs::integers::<u8>().max_value(7)) {
+        0 => check_pivco_scheme_roundtrip::<u8>(&tc),
+        1 => check_pivco_scheme_roundtrip::<u16>(&tc),
+        2 => check_pivco_scheme_roundtrip::<u32>(&tc),
+        3 => check_pivco_scheme_roundtrip::<u64>(&tc),
+        4 => check_pivco_scheme_roundtrip::<i8>(&tc),
+        5 => check_pivco_scheme_roundtrip::<i16>(&tc),
+        6 => check_pivco_scheme_roundtrip::<i32>(&tc),
+        _ => check_pivco_scheme_roundtrip::<i64>(&tc),
+    }
+    .vortex_expect("PivcoScheme round-trip property");
+}
+
+#[test]
+fn test_pivco_scheme_presets_encode_pivco() -> VortexResult<()> {
+    let mut rng = StdRng::seed_from_u64(42);
+    let input = PrimitiveArray::from_iter((0..4_096).map(|_| {
+        let u = rng.random_range(0..1000u32);
+        if u < 900 {
+            0u64
+        } else if u < 980 {
+            1
+        } else {
+            rng.random_range(2..4_096)
+        }
+    }))
+    .into_array();
+
+    for (scheme, expect_op) in [
+        (&PIVCO_AUTO, false),
+        (&PIVCO_PH, false),
+        (&PIVCO_PHA, false),
+        (&PIVCO_OP_PHA, true),
+    ] {
+        let compressor = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(scheme)
+            .build();
+        let compressed = assert_roundtrip(&compressor, &input)?;
+        let pivco = compressed
+            .as_opt::<Pivco>()
+            .vortex_expect("expected Pivco on skewed u64 input");
+        if expect_op {
+            assert!(pivco.is_order_preserving());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_pivco_scheme_ignores_dirty_negative_null_slots() -> VortexResult<()> {
+    let mut rng = StdRng::seed_from_u64(271828);
+    let len = 16_384usize;
+    let mut values = Vec::with_capacity(len);
+    let mut valid = Vec::with_capacity(len);
+    for i in 0..len {
+        if i % 13 == 0 {
+            valid.push(false);
+            values.push(if i % 26 == 0 { i64::MIN } else { -999_999 });
+        } else {
+            valid.push(true);
+            let u = rng.random_range(0..1000u32);
+            let v = if u < 900 {
+                0i64
+            } else if u < 980 {
+                1
+            } else {
+                rng.random_range(2..64)
+            };
+            values.push(v);
+        }
+    }
+    let input = PrimitiveArray::new(
+        Buffer::from_iter(values),
+        Validity::Array(BoolArray::from_iter(valid).into_array()),
+    )
+    .into_array();
+
+    let compressor = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&PIVCO_AUTO)
+        .with_new_scheme(&BoolRunEndScheme)
+        .build();
+    let compressed = assert_roundtrip(&compressor, &input)?;
+    assert!(
+        compressed.is::<Pivco>(),
+        "expected unbiased Pivco when only null slots are negative, got {}",
+        compressed.encoding_id()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_pivco_for_cascade_and_op_pha_promotion() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rng = StdRng::seed_from_u64(2026_1126);
+    let len = 16_384usize;
+
+    let shifted_u64 = PrimitiveArray::from_iter((0..len).map(|_| {
+        let u = rng.random_range(0..1000u32);
+        let delta = if u < 900 {
+            0u64
+        } else if u < 980 {
+            1
+        } else {
+            rng.random_range(2..4_096)
+        };
+        1_700_000_000_000u64 + delta
+    }))
+    .into_array();
+
+    let compressor = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&PIVCO_AUTO)
+        .build();
+    let compressed_u64 = assert_roundtrip(&compressor, &shifted_u64)?;
+    let for_u64 = compressed_u64
+        .as_opt::<FoR>()
+        .vortex_expect("expected FoR(Pivco) on shifted skewed u64");
+    let child_pivco = for_u64
+        .encoded()
+        .as_opt::<Pivco>()
+        .vortex_expect("expected Pivco child under FoR");
+    assert!(
+        child_pivco.is_order_preserving(),
+        "expected default auto PivcoScheme to promote low-penalty histogram to OrderPreserving"
+    );
+
+    assert_eq!(
+        compressed_u64.execute_scalar(1_234, &mut ctx)?,
+        shifted_u64.execute_scalar(1_234, &mut ctx)?
+    );
+    assert_arrays_eq!(
+        &compressed_u64.slice(500..9_000)?,
+        &shifted_u64.slice(500..9_000)?,
+        &mut ctx
+    );
+    let take_idx = PrimitiveArray::from_iter([0u32, 7, 4_095, 4_096, 12_345]).into_array();
+    assert_arrays_eq!(
+        &compressed_u64.take(take_idx.clone())?,
+        &shifted_u64.take(take_idx)?,
+        &mut ctx
+    );
+    let mask = Mask::from_buffer(BitBuffer::from_iter((0..len).map(|i| i % 97 == 1)));
+    assert_arrays_eq!(
+        &compressed_u64.filter(mask.clone())?,
+        &shifted_u64.filter(mask)?,
+        &mut ctx
+    );
+    let rhs = ConstantArray::new(Scalar::from(1_700_000_000_001u64), len).into_array();
+    assert_arrays_eq!(
+        &compressed_u64.compare(rhs.clone(), CompareOperator::Lt, CompareMode::TOTAL_ORDER)?,
+        &shifted_u64.compare(rhs, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?,
+        &mut ctx
+    );
+
+    let shifted_neg = PrimitiveArray::from_option_iter((0..len).map(|i| {
+        if i % 19 == 0 {
+            None
+        } else {
+            let u = rng.random_range(0..1000u32);
+            let delta = if u < 880 {
+                0i32
+            } else if u < 970 {
+                1
+            } else {
+                rng.random_range(2..2_048)
+            };
+            Some(-5_000 + delta)
+        }
+    }))
+    .into_array();
+    let compressed_neg = assert_roundtrip(&compressor, &shifted_neg)?;
+    let for_neg = compressed_neg
+        .as_opt::<FoR>()
+        .vortex_expect("expected FoR(Pivco) on negative-min bounded-range i32");
+    assert!(for_neg.encoded().is::<Pivco>());
+    Ok(())
+}
+
+#[test]
+fn test_pivco_honors_child_policy_on_validity() -> VortexResult<()> {
+    let mut rng = StdRng::seed_from_u64(99);
+    let input = PrimitiveArray::from_option_iter((0..16_384).map(|i| {
+        if (1000..2000).contains(&i) {
+            None
+        } else {
+            let u = rng.random_range(0..1000u32);
+            let delta = if u < 900 {
+                0u64
+            } else if u < 980 {
+                1
+            } else {
+                rng.random_range(2..2_048)
+            };
+            Some(1_700_000_000_000u64 + delta)
+        }
+    }))
+    .into_array();
+
+    for keep in [false, true] {
+        let mut builder = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&PIVCO_AUTO)
+            .with_new_scheme(&BoolRunEndScheme);
+        if keep {
+            builder = builder.with_child_policy(Arc::new(KeepEverything));
+        }
+        let compressed = assert_roundtrip(&builder.build(), &input)?;
+        assert!(compressed.is::<FoR>(), "{}", compressed.encoding_id());
+        let validity_array = compressed.validity()?.to_array(input.len());
+        assert_eq!(validity_array.is_canonical(), keep);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_pivco_direct_encode_negative_without_prior_estimate() -> VortexResult<()> {
+    #[derive(Debug)]
+    struct DirectPivcoEncode {
+        allow_for: bool,
+    }
+
+    impl Scheme for DirectPivcoEncode {
+        fn scheme_name(&self) -> &'static str {
+            "vortex.test.direct_pivco_encode"
+        }
+
+        fn matches(&self, canonical: &Canonical) -> bool {
+            canonical.dtype().is_int()
+        }
+
+        fn produced_encodings(&self) -> Vec<ArrayId> {
+            Vec::new()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            _data: &ArrayAndStats,
+            _compress_ctx: CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> CompressionEstimate {
+            CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
+        }
+
+        fn compress(
+            &self,
+            compressor: &CascadingCompressor,
+            data: &ArrayAndStats,
+            compress_ctx: CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<ArrayRef> {
+            let scheme: &dyn Scheme = if self.allow_for {
+                &PIVCO_AUTO
+            } else {
+                PIVCO_AUTO.refine(&|id: &ArrayId| *id == pivco_id())
+            };
+            let encoded = scheme.encode(data, &compress_ctx, exec_ctx)?;
+            compressor.compress_encoded(scheme.id(), encoded, &compress_ctx, exec_ctx)
+        }
+    }
+
+    static DIRECT_WITH_FOR: DirectPivcoEncode = DirectPivcoEncode { allow_for: true };
+    static DIRECT_NO_FOR: DirectPivcoEncode = DirectPivcoEncode { allow_for: false };
+
+    let mut rng = StdRng::seed_from_u64(31415);
+    let input = PrimitiveArray::from_iter((0..4096).map(|_| {
+        let u = rng.random_range(0..1000u32);
+        let delta = if u < 900 {
+            0i32
+        } else if u < 980 {
+            1
+        } else {
+            rng.random_range(2..512)
+        };
+        -5_000 + delta
+    }))
+    .into_array();
+    let wide =
+        PrimitiveArray::from_iter((0..2048).map(|i| if i % 2 == 0 { i64::MIN } else { i64::MAX }))
+            .into_array();
+
+    for allow_for in [true, false] {
+        let wrapper: &'static dyn Scheme = if allow_for {
+            &DIRECT_WITH_FOR
+        } else {
+            &DIRECT_NO_FOR
+        };
+        let compressor = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(wrapper)
+            .build();
+        let compressed = assert_roundtrip(&compressor, &input)?;
+        if allow_for {
+            assert!(compressed.is::<FoR>(), "{}", compressed.encoding_id());
+        } else {
+            assert!(compressed.is::<Primitive>(), "{}", compressed.encoding_id());
+        }
+        let compressed_wide = assert_roundtrip(&compressor, &wide)?;
+        assert!(
+            compressed_wide.is::<Primitive>(),
+            "{}",
+            compressed_wide.encoding_id()
+        );
+    }
     Ok(())
 }
