@@ -147,12 +147,11 @@ impl DictReader {
         })
     }
 
+    /// Evaluates `expr` once over every dictionary value, caching the result across row ranges.
+    ///
+    /// The result covers values that no selected row references, so callers must first check
+    /// that [`can_filter_over_values`] accepts `expr`.
     fn values_eval(&self, expr: &BoundExpression) -> SharedArrayFuture {
-        // This is unsound since we cannot be sure that all the values are referenced in the query
-        // after applying the filter, so if the expression is fallible this might fail when it
-        // shouldn't.
-        // TODO(joe): fixme
-
         self.values_evals.get_or_insert_with(expr, || {
             let expr = expr.detach_identity();
             self.values_array_uncanonical()
@@ -164,6 +163,110 @@ impl DictReader {
                 .shared()
         })
     }
+
+    /// Evaluates a filter over the rows of the dictionary, for expressions that
+    /// [`can_filter_over_values`] rejects.
+    ///
+    /// The array optimizer still pushes each function down to the dictionary values where that is
+    /// safe for the codes it sees.
+    fn filter_evaluation_by_row(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: MaskFuture,
+    ) -> VortexResult<MaskFuture> {
+        let codes_root = root().bind(self.codes.dtype())?;
+        let codes_eval = self.codes.projection_evaluation(
+            row_range,
+            &codes_root,
+            MaskFuture::new_true(mask.len()),
+        )?;
+        let values_eval = self.values_array();
+        let all_values_referenced = self.layout.has_all_values_referenced()
+            && row_range.start == 0
+            && row_range.end == self.layout.row_count();
+        let expr = expr.clone();
+        let session = self.session.clone();
+
+        Ok(MaskFuture::new(mask.len(), async move {
+            // Join on the I/O futures first, before the mask.
+            let (codes, values) = try_join!(codes_eval, values_eval.map_err(VortexError::from))?;
+            let mask = mask.await?;
+            if mask.all_false() {
+                return Ok(mask);
+            }
+
+            // SAFETY: as in `projection_evaluation`, the codes are an integer array read from the
+            // file, every use of a code as an index is bounds checked, and a false
+            // `all_values_referenced` in the layout affects only correctness.
+            let dict = unsafe {
+                DictArray::new_unchecked(codes, values)
+                    .set_all_values_referenced(all_values_referenced)
+            }
+            .into_array();
+
+            // Evaluate only the selected rows, so that a fallible function never sees a row that
+            // an earlier conjunct removed. Filtering the dictionary clears
+            // `all_values_referenced`.
+            let selected = if mask.all_true() {
+                dict
+            } else {
+                dict.filter(mask.clone())?
+            };
+            let mut ctx = session.create_execution_ctx();
+            let selected_mask = selected
+                .apply_bound(&expr)?
+                .fill_null(false)?
+                .execute::<Mask>(&mut ctx)?;
+
+            Ok(mask.intersect_by_rank(&selected_mask))
+        }))
+    }
+}
+
+/// Whether a filter can be evaluated once over every dictionary value and then taken by the
+/// codes, instead of over the rows.
+///
+/// Evaluating over the values visits values that no selected row references, so every function
+/// in `expr` must be infallible. A null code takes a null result, which the filter treats as
+/// false, so with nullable codes `expr` must also return null whenever its input is null.
+fn can_filter_over_values(expr: &BoundExpression, codes_nullable: bool) -> bool {
+    #[derive(Clone, Copy)]
+    struct Label {
+        infallible: bool,
+        strict: bool,
+        null_on_null_input: bool,
+    }
+
+    let labels = label_bound_tree(
+        expr,
+        |node| match node.as_scalar() {
+            Some(scalar_fn) => {
+                let signature = scalar_fn.signature();
+                Label {
+                    infallible: signature.is_infallible(),
+                    strict: signature.is_strict(),
+                    null_on_null_input: false,
+                }
+            }
+            None => Label {
+                infallible: true,
+                strict: true,
+                null_on_null_input: node.is_root(),
+            },
+        },
+        |acc, child| Label {
+            infallible: acc.infallible && child.infallible,
+            strict: acc.strict,
+            null_on_null_input: acc.null_on_null_input
+                || (acc.strict && child.null_on_null_input),
+        },
+    );
+    let label = labels
+        .get(&ExactBoundExpr(expr.clone()))
+        .copied()
+        .vortex_expect("label_bound_tree labels the root of the tree");
+    label.infallible && (!codes_nullable || label.null_on_null_input)
 }
 
 // On expression pushdown, "inner" is packed as field with this name.
@@ -251,7 +354,9 @@ impl LayoutReader for DictReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<MaskFuture> {
-        // TODO(joe): fix up expr partitioning with fallibility and strictness annotations
+        if !can_filter_over_values(expr, self.codes.dtype().is_nullable()) {
+            return self.filter_evaluation_by_row(row_range, expr, mask);
+        }
         let values_eval = self.values_eval(expr);
 
         // We register interest on the entire codes row_range for now, there
@@ -372,6 +477,7 @@ mod tests {
     use vortex_array::arrays::Dict;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinArray;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::dict::DictArrayExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
@@ -393,6 +499,7 @@ mod tests {
     use vortex_expr::get_item;
     use vortex_expr::is_not_null;
     use vortex_expr::lit;
+    use vortex_expr::not;
     use vortex_expr::pack;
     use vortex_expr::root;
     use vortex_functions::expr::byte_length;
@@ -912,6 +1019,92 @@ mod tests {
                 .expect("non-empty min_max");
             assert_eq!(i32::try_from(&masked_mm.min)?, 10);
             assert_eq!(i32::try_from(&masked_mm.max)?, 10);
+            Ok(())
+        })
+    }
+
+    /// A fallible filter must not fail on a dictionary value that only unread or masked-out rows
+    /// reference.
+    #[test]
+    fn fallible_filter_skips_unselected_values() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            // 300 does not fit in u8, and only row 2 references it.
+            let values =
+                write_flat_layout(buffer![10i32, 20, 300].into_array(), &segments, &session)
+                    .await?;
+            let codes =
+                write_flat_layout(buffer![0u32, 1, 2, 0].into_array(), &segments, &session).await?;
+            let layout = DictLayout::new(values, codes).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+            let filter = eq(
+                cast(root(), DType::Primitive(PType::U8, Nullability::NonNullable)),
+                lit(10u8),
+            )
+            .bind(reader.dtype())?;
+            let mut ctx = session.create_execution_ctx();
+
+            // Rows 0..2 do not reference 300.
+            let mask = reader
+                .filter_evaluation(&(0..2), &filter, MaskFuture::new_true(2))?
+                .await?;
+            assert_arrays_eq!(
+                mask.into_array(),
+                BoolArray::from_iter([true, false]),
+                &mut ctx
+            );
+
+            // An earlier conjunct removed row 2.
+            let mask = reader
+                .filter_evaluation(
+                    &(0..4),
+                    &filter,
+                    MaskFuture::ready(Mask::from_iter([true, true, false, true])),
+                )?
+                .await?;
+            assert_arrays_eq!(
+                mask.into_array(),
+                BoolArray::from_iter([true, false, false, true]),
+                &mut ctx
+            );
+            Ok(())
+        })
+    }
+
+    /// A filter that is not strict must see null codes as null inputs, not as null results.
+    #[test]
+    fn non_strict_filter_over_null_codes() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let values = write_flat_layout(
+                PrimitiveArray::from_option_iter([Some(10i32), Some(20)]).into_array(),
+                &segments,
+                &session,
+            )
+            .await?;
+            let codes = write_flat_layout(
+                PrimitiveArray::from_option_iter([Some(0u32), None, Some(1)]).into_array(),
+                &segments,
+                &session,
+            )
+            .await?;
+            let layout = DictLayout::new(values, codes).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+            let is_null = not(is_not_null(root())).bind(reader.dtype())?;
+            let mut ctx = session.create_execution_ctx();
+
+            let mask = reader
+                .filter_evaluation(&(0..3), &is_null, MaskFuture::new_true(3))?
+                .await?;
+            assert_arrays_eq!(
+                mask.into_array(),
+                BoolArray::from_iter([false, true, false]),
+                &mut ctx
+            );
             Ok(())
         })
     }
