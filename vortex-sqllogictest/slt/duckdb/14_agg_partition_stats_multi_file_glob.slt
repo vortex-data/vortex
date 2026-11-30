@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 COPY (SELECT * FROM (VALUES (1::INTEGER), (2), (3)) t(i))
 TO '${WORK_DIR}/agg_partition_stats_1.vortex';

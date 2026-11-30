@@ -13,6 +13,7 @@ use crate::arrays::dict::DictArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::scalar_fn::builtin::cast::CastReduce;
+use crate::scalar_fn::builtin::cast::casts_non_null_values_losslessly;
 
 impl CastReduce for Dict {
     fn cast(array: ArrayView<'_, Dict>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
@@ -56,14 +57,6 @@ impl CastReduce for Dict {
             }
             .into_array(),
         ))
-    }
-}
-
-/// Returns whether a cast from `from` to `to` cannot fail on a non-null value.
-pub(super) fn casts_non_null_values_losslessly(from: &DType, to: &DType) -> bool {
-    match (from, to) {
-        (DType::Primitive(from, _), DType::Primitive(to, _)) => from.casts_losslessly_to(*to),
-        (from, to) => from.as_nullable() == to.as_nullable(),
     }
 }
 

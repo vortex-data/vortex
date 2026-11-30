@@ -153,6 +153,8 @@ jobs:
         id: extract
         env:
           WORK_DIR: ${{ runner.temp }}/fuzz-fix
+          # The fetch step deletes issue.json, so read the title from its output.
+          ISSUE_TITLE: ${{ steps.fetch_issue.outputs.issue_title }}
         run: |
           # Each value below comes from the untrusted issue body. Validate each value
           # before it becomes a step output, and stop the job if a value is not valid.
@@ -161,7 +163,7 @@ jobs:
 
           # Use only the first match. More than one match gives a multi-line value,
           # and a multi-line value can add outputs of its own.
-          TARGET=$(jq -r '.title // ""' "$WORK_DIR/issue.json" |
+          TARGET=$(printf '%s\n' "$ISSUE_TITLE" |
             sed -n 's/^Fuzzing Crash: .* in \([a-z0-9_]*\)$/\1/p' |
             head -n 1)
           CRASH_FILE=$(grep -oP '(\*\*)?Crash File(\*\*)?: `\K[^`]+' \

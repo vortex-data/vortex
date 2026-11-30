@@ -33,10 +33,10 @@ _test-harness = ["dep:rand", "vortex-array/_test-harness"]
 
 [dev-dependencies]
 divan = { workspace = true }
+hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
-test-with = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-expr = { workspace = true }
 

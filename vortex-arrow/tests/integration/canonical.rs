@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-#![expect(clippy::tests_outside_test_module)]
-
 //! Round-trip tests between canonical Vortex arrays and Arrow, moved from
 //! `vortex-array/src/canonical.rs` when Arrow interoperability moved into this crate.
 

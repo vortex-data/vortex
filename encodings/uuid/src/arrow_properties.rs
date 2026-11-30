@@ -8,6 +8,7 @@
 
 mod tests {
     use std::sync::Arc;
+    use std::sync::LazyLock;
 
     use arrow_array::builder::FixedSizeBinaryBuilder;
     use arrow_schema::DataType;
@@ -45,6 +46,12 @@ mod tests {
     use crate::Uuid;
     use crate::UuidMetadata;
 
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
+
     struct UuidCase {
         array: ArrayRef,
         field: Field,
@@ -71,11 +78,7 @@ mod tests {
             Some(Version::Custom),
             Some(Version::Max),
         ]));
-        let mut bytes = tc.draw(
-            gs::vecs(gs::integers::<u8>())
-                .min_size(len * 16)
-                .max_size(len * 16),
-        );
+        let mut bytes = tc.draw(gs::binary().min_size(len * 16).max_size(len * 16));
 
         if let Some(version) = version {
             set_uuid_version(&mut bytes, version);
@@ -133,9 +136,7 @@ mod tests {
 
     #[track_caller]
     fn check_uuid_round_trip(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let case = draw_case(tc, &mut ctx)?;
         assert_eq!(case.dtype.serialize_metadata()?, case.metadata);
         assert_eq!(
@@ -148,9 +149,7 @@ mod tests {
 
     #[track_caller]
     fn check_native_and_order(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let case = draw_case(tc, &mut ctx)?;
         for (i, expected) in case.source.iter().enumerate() {
             let scalar = case.array.execute_scalar(i, &mut ctx)?;
