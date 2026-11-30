@@ -47,6 +47,7 @@ use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::canonical_encoding_id;
 use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::matcher::Matcher;
 use crate::optimizer::reduce_parent_with_kernels;
 use crate::optimizer::rules::ArrayParentReduceRule;
@@ -252,11 +253,16 @@ where
     V: VTable,
     K: ExecuteParentKernel<V>,
 {
-    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
         // Only a kernel on the canonical encoding of the first child declares support. Kernels
         // on other encodings are fast paths.
         children.first().and_then(canonical_encoding_id) == Some(self._child.id())
-            && self.kernel.supports(parent, children)
+            && self.kernel.supports(supports, parent, children)
     }
 }
 
@@ -264,7 +270,8 @@ where
 /// [`ScalarFnVTable::supports`].
 pub(crate) trait DynSupports: Debug + Send + Sync + 'static {
     /// Whether `parent` executes children of these dtypes, one per slot.
-    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool;
+    fn supports(&self, supports: SupportsFn<'_>, parent: &ArrayDataRef, children: &[DType])
+    -> bool;
 }
 
 /// Erases [`ScalarFnVTable::supports`] of the function `F`.
@@ -279,7 +286,12 @@ impl<F: ScalarFnVTable> Debug for ScalarFnSupports<F> {
 }
 
 impl<F: ScalarFnVTable> DynSupports for ScalarFnSupports<F> {
-    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
         parent
             .as_opt::<ScalarFn>()
             .and_then(|data| data.scalar_fn().as_opt::<F>())
@@ -531,15 +543,7 @@ impl ArrayKernels {
     /// kernels.supports(&cast_array, &[source]);
     /// ```
     pub fn supports(&self, parent: impl Into<ArrayDataRef>, children: &[DType]) -> bool {
-        let parent = parent.into();
-        self.supports
-            .load()
-            .get(&parent.id())
-            .is_some_and(|declarations| {
-                declarations
-                    .iter()
-                    .any(|declaration| declaration.supports(&parent, children))
-            })
+        supports_in(&self.supports.load_full(), &parent.into(), children)
     }
 
     /// Return the currently published parent-reduce kernel snapshot.
@@ -559,6 +563,22 @@ impl ArrayKernels {
     pub(crate) fn execute_parent_snapshot(&self) -> Arc<ParentExecutionKernels> {
         self.execute_parent.load_full()
     }
+}
+
+/// [`ArrayKernels::supports`] over one snapshot of the support declarations, which nested
+/// questions read too.
+fn supports_in(
+    declarations: &SupportDeclarations,
+    parent: &ArrayDataRef,
+    children: &[DType],
+) -> bool {
+    let nested =
+        |parent: &ArrayDataRef, children: &[DType]| supports_in(declarations, parent, children);
+    declarations.get(&parent.id()).is_some_and(|registered| {
+        registered
+            .iter()
+            .any(|declaration| declaration.supports(&nested, parent, children))
+    })
 }
 
 fn hash_fn_id(parent: Id, child: Id) -> u64 {

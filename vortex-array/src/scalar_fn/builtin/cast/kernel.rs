@@ -13,6 +13,7 @@ use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::matcher::Matcher;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar_fn::builtin::cast::Cast;
@@ -66,8 +67,8 @@ pub trait CastKernel: VTable {
     ///
     /// [`CastExecuteAdaptor`] answers [`ExecuteParentKernel::supports`] with it, so registering
     /// the adaptor registers the cast's support. [`Cast`] declares the identity and temporal
-    /// casts itself.
-    fn supports(_source: &DType, _target: &DType) -> bool {
+    /// casts itself. `supports` answers for nested casts, such as a list's elements.
+    fn supports(_supports: SupportsFn<'_>, _source: &DType, _target: &DType) -> bool {
         false
     }
 }
@@ -120,9 +121,14 @@ where
         <V as CastKernel>::cast(array, dtype, ctx)
     }
 
-    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
         match (cast_target(parent), children) {
-            (Some(target), [source]) => <V as CastKernel>::supports(source, target),
+            (Some(target), [source]) => <V as CastKernel>::supports(supports, source, target),
             _ => false,
         }
     }
