@@ -20,8 +20,10 @@ use strum::EnumDiscriminants;
 use strum::EnumIter;
 use strum::IntoEnumIterator;
 use tracing::debug;
+use vortex_array::ArrayEq;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
+use vortex_array::EqMode;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -100,7 +102,7 @@ use crate::error::Backtrace;
 use crate::error::VortexFuzzError;
 use crate::error::VortexFuzzResult;
 
-const FUZZ_ARRAY_MAX_LEN: usize = 2048;
+pub const FUZZ_ARRAY_MAX_LEN: usize = 2048;
 const ACTION_ENTROPY_BYTES: usize = 16 * 1024;
 
 #[derive(Debug)]
@@ -786,6 +788,10 @@ pub fn assert_array_eq(
         ));
     }
 
+    if lhs.array_eq(rhs, EqMode::Value) {
+        return Ok(());
+    }
+
     // Fast path: buffer-level comparison.
     let identical = all_non_distinct(lhs, rhs, ctx)
         .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
@@ -795,8 +801,12 @@ pub fn assert_array_eq(
 
     // Slow path: find the first differing element for a detailed error message.
     for idx in 0..lhs.len() {
-        let l = lhs.execute_scalar(idx, ctx).vortex_expect("scalar_at");
-        let r = rhs.execute_scalar(idx, ctx).vortex_expect("scalar_at");
+        let l = lhs
+            .execute_scalar(idx, ctx)
+            .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
+        let r = rhs
+            .execute_scalar(idx, ctx)
+            .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
 
         if l != r {
             return Err(VortexFuzzError::ArrayNotEqual(
