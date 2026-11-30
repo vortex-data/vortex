@@ -222,7 +222,7 @@ mod multipart_lifecycle_tests {
     #[rstest::rstest]
     #[case::smol(tokio::runtime::Builder::new_current_thread())]
     #[case::tokio(tokio::runtime::Builder::new_multi_thread())]
-    fn test_submitted_part_uploads_and_counts_before_flush(
+    fn test_submitted_part_uploads_before_flush(
         #[case] mut runtime: tokio::runtime::Builder,
     ) -> VortexResult<()> {
         runtime.enable_all().build()?.block_on(async {
@@ -232,25 +232,15 @@ mod multipart_lifecycle_tests {
                 gate_part: Some((Arc::clone(&entered), Arc::clone(&release))),
                 ..Default::default()
             });
-            let backpressure = Backpressure::with_limit(1);
-            let mut writer = ObjectStoreWrite::new(store, &Path::from("background.vortex"))
-                .await?
-                .with_backpressure(backpressure.clone());
+            let mut writer = ObjectStoreWrite::new(store, &Path::from("background.vortex")).await?;
             writer.write_all(vec![1u8; CHUNK_SIZE]).await?;
 
-            // The part starts with no flush, and it holds the limit while it uploads.
+            // The part starts with no flush.
             timeout(Duration::from_secs(2), entered.notified())
                 .await
                 .map_err(io::Error::from)?;
-            assert_eq!(backpressure.in_progress_bytes(), CHUNK_SIZE as u64);
 
-            // The part releases the limit when it completes, again with no flush.
             release.notify_one();
-            timeout(Duration::from_secs(2), backpressure.ready())
-                .await
-                .map_err(io::Error::from)?;
-            assert_eq!(backpressure.in_progress_bytes(), 0);
-
             writer.shutdown().await?;
             assert_eq!(counters.complete_calls.load(Ordering::SeqCst), 1);
             Ok(())
@@ -630,16 +620,23 @@ mod bounded_tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::default(None)]
-    #[case::explicit_zero(Some(0))]
     #[tokio::test]
-    async fn test_unlimited_concurrency(#[case] concurrency: Option<usize>) -> VortexResult<()> {
+    async fn test_default_concurrency_is_bounded() -> VortexResult<()> {
         let directory = tempdir()?;
-        let (mut writer, probe, store) = probed_writer(&directory, false, false, false).await?;
-        if let Some(concurrency) = concurrency {
-            writer = writer.with_concurrency(concurrency);
-        }
+        let (mut writer, probe, _store) = probed_writer(&directory, false, false, false).await?;
+        let data = vec![0u8; (DEFAULT_CONCURRENCY + 1) * CHUNK_SIZE];
+
+        // No part can finish, so the part after the default limit waits for upload capacity.
+        assert!(writer.write_all(data).now_or_never().is_none());
+        assert_eq!(*probe.sizes.lock(), vec![CHUNK_SIZE; DEFAULT_CONCURRENCY]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_unlimited_concurrency() -> VortexResult<()> {
+        let directory = tempdir()?;
+        let (writer, probe, store) = probed_writer(&directory, false, false, false).await?;
+        let mut writer = writer.with_concurrency(0);
         let data = (0u8..=250)
             .cycle()
             .take(9 * CHUNK_SIZE + 31)

@@ -19,10 +19,6 @@ use crate::VortexWrite;
 /// first measurement does not underestimate the file.
 const DEFAULT_COMPRESSION_RATIO: f64 = 1.0;
 
-/// The number of times that [`Backpressure::ready`] yields while no work is in progress, before
-/// it admits input above the limit.
-const IDLE_POLLS: u32 = 256;
-
 /// The byte accounting of one write, and the limit on its work in progress.
 ///
 /// Each byte that a write accepted is in one of three states:
@@ -44,9 +40,9 @@ const IDLE_POLLS: u32 = 256;
 /// the bytes that the output did not store yet. See [`Self::held_bytes`].
 ///
 /// Some of the held bytes are work in progress: work that completes without more input, such as
-/// a chunk in compression, a segment whose turn to be written came, or an upload that runs in a
-/// task. A holder marks them with [`BackpressureReservation::in_progress`]. Bytes that can wait
-/// for more input must not be marked.
+/// a chunk in compression or a segment whose turn to be written came. A holder marks them with
+/// [`BackpressureReservation::in_progress`]. Bytes that can wait for more input must not be
+/// marked.
 ///
 /// A write takes the next chunk from its input while the held bytes are below the limit, see
 /// [`Self::ready`]. It also takes a chunk when no work is in progress, because then only more
@@ -54,15 +50,14 @@ const IDLE_POLLS: u32 = 256;
 /// while a dictionary layout holds back the segments that follow it.
 ///
 /// Clones share the same counts, so a handle can be captured before the write begins and polled
-/// while it runs. [`Self::share_limit`] makes the accounting of another write under the same
-/// limit.
+/// while it runs.
 #[derive(Clone, Debug)]
 pub struct Backpressure {
     write: Arc<WriteState>,
     scope: Arc<Scope>,
 }
 
-/// A limit, and the held bytes and the bytes in progress of all the writes that share it.
+/// A limit, and the held bytes and the bytes in progress of one write.
 #[derive(Debug)]
 struct Limit {
     limit: u64,
@@ -74,7 +69,7 @@ struct Limit {
 /// The counts of one write.
 #[derive(Debug)]
 struct WriteState {
-    limit: Arc<Limit>,
+    limit: Limit,
     written: Arc<AtomicU64>,
     buffered: AtomicU64,
     scopes: Mutex<Vec<Arc<Scope>>>,
@@ -181,21 +176,11 @@ impl Backpressure {
     /// Creates the accounting of a write that waits while it holds `limit` or more bytes and some
     /// of them are in progress.
     pub fn with_limit(limit: u64) -> Self {
-        Self::for_limit(Arc::new(Limit::new(limit)))
-    }
-
-    /// Creates the accounting of another write, which shares the limit, the held bytes and the
-    /// bytes in progress of this one.
-    pub fn share_limit(&self) -> Self {
-        Self::for_limit(Arc::clone(&self.write.limit))
-    }
-
-    fn for_limit(limit: Arc<Limit>) -> Self {
         let scope = Arc::new(Scope::default());
 
         Self {
             write: Arc::new(WriteState {
-                limit,
+                limit: Limit::new(limit),
                 written: Arc::default(),
                 buffered: AtomicU64::new(0),
                 scopes: Mutex::new(vec![Arc::clone(&scope)]),
@@ -246,12 +231,12 @@ impl Backpressure {
             .sum()
     }
 
-    /// Returns the bytes that count on the limit, over all the writes that share the limit.
+    /// Returns the bytes that count on the limit.
     pub fn held_bytes(&self) -> u64 {
         self.write.limit.held.load(Ordering::Acquire)
     }
 
-    /// Returns the bytes of the work in progress, over all the writes that share the limit.
+    /// Returns the bytes of the work in progress.
     pub fn in_progress_bytes(&self) -> u64 {
         self.write.limit.in_progress.load(Ordering::Acquire)
     }
@@ -335,37 +320,14 @@ impl Backpressure {
         self.reservation(State::Buffered, bytes)
     }
 
-    /// Counts `bytes` that the output holds as work in progress until the returned reservation is
-    /// dropped.
-    ///
-    /// An output uses this for written bytes that it did not store yet, such as an upload that
-    /// runs in a task. The bytes stay in the written count.
-    pub fn reserve_written(&self, bytes: u64) -> BackpressureReservation {
-        self.reservation(State::Written, bytes).in_progress()
-    }
-
     /// Waits until the held bytes are below the limit, or no work is in progress.
     pub async fn ready(&self) {
         let limit = &self.write.limit;
-        let mut idle_polls = 0;
 
         poll_fn(|cx| {
-            if limit.is_below() {
+            if limit.has_room() {
                 return Poll::Ready(());
             }
-
-            // A task that was woken to continue held work did not mark it in progress yet. Let
-            // the other tasks run before the conclusion that only more input releases the bytes.
-            if limit.is_idle() {
-                if idle_polls >= IDLE_POLLS {
-                    return Poll::Ready(());
-                }
-
-                idle_polls += 1;
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            idle_polls = 0;
 
             let mut waiters = limit.waiters.lock();
             if !waiters.iter().any(|waiter| waiter.will_wake(cx.waker())) {
@@ -397,7 +359,6 @@ impl Backpressure {
 enum State {
     Pending,
     Buffered,
-    Written,
 }
 
 /// A claim on the counts of a [`Backpressure`], released when dropped.
@@ -448,7 +409,6 @@ impl Drop for BackpressureReservation {
                 buffered.fetch_sub(self.bytes, Ordering::Relaxed);
                 self.bytes
             }
-            State::Written => in_progress,
         };
 
         if held > 0 {
@@ -466,12 +426,9 @@ mod tests {
 
     use super::*;
 
-    /// Polls `ready` past the grace period for work that did not mark itself yet.
     fn admits(backpressure: &Backpressure) -> bool {
-        let mut ready = pin!(backpressure.ready());
         let mut cx = Context::from_waker(Waker::noop());
-
-        (0..=IDLE_POLLS).any(|_| ready.as_mut().poll(&mut cx).is_ready())
+        pin!(backpressure.ready()).poll(&mut cx).is_ready()
     }
 
     #[tokio::test]
@@ -604,19 +561,6 @@ mod tests {
         drop(writing);
         assert_eq!(backpressure.held_bytes(), 0);
         assert_eq!(backpressure.in_progress_bytes(), 0);
-    }
-
-    #[test]
-    fn writes_that_share_a_limit_share_the_held_bytes() {
-        let first = Backpressure::with_limit(1);
-        let second = first.share_limit();
-
-        let upload = first.reserve_written(8);
-        assert!(!admits(&second));
-        assert_eq!(second.in_progress_bytes(), 8);
-
-        drop(upload);
-        assert!(admits(&second));
     }
 
     #[tokio::test]

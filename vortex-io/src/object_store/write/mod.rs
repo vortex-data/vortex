@@ -17,7 +17,6 @@ use object_store::UploadPart;
 use object_store::path::Path;
 use vortex_error::VortexResult;
 
-use crate::Backpressure;
 use crate::IoBuf;
 use crate::VortexWrite;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,8 +25,8 @@ use crate::compat::Compat;
 /// Adapter type to write data through an [`ObjectStore`] instance.
 ///
 /// Call [`VortexWrite::shutdown`] to publish the object or [`Self::abort`] to discard it.
-/// On native targets, each submitted part uploads in a task while the caller keeps writing, and
-/// counts as work in progress on the [`Backpressure`] of [`Self::with_backpressure`].
+/// On native targets, each submitted part uploads in a task while the caller keeps writing.
+/// [`VortexWrite::write_all`] waits while the parts in upload are at [`Self::with_concurrency`].
 /// Upload errors preserve the original error and attempt cleanup. Dropping an uncompleted writer
 /// or cancelling a write, flush, or shutdown schedules background cleanup and rejects further writes.
 /// A cancelled shutdown does not report whether the object was published.
@@ -39,7 +38,6 @@ use crate::compat::Compat;
 pub struct ObjectStoreWrite {
     state: UploadState,
     concurrency: usize,
-    backpressure: Backpressure,
 }
 
 struct ActiveUpload {
@@ -58,6 +56,9 @@ enum UploadState {
 
 const CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
+/// The default number of parts in upload, which holds at most 128 MiB in upload.
+const DEFAULT_CONCURRENCY: usize = 8;
+
 impl ObjectStoreWrite {
     /// Start a multipart upload. The object is not published until shutdown succeeds.
     pub async fn new(object_store: Arc<dyn ObjectStore>, location: &Path) -> VortexResult<Self> {
@@ -68,27 +69,15 @@ impl ObjectStoreWrite {
                 buffer: BytesMut::with_capacity(CHUNK_SIZE),
                 parts: FuturesUnordered::new(),
             }),
-            concurrency: 0,
-            backpressure: Backpressure::new(),
+            concurrency: DEFAULT_CONCURRENCY,
         })
     }
 
-    /// Count the parts that upload as work in progress on `backpressure`.
+    /// Set the maximum number of in-flight parts. Defaults to 8. Zero means unlimited.
     ///
-    /// Give the [`Backpressure`] of the write that fills this writer. That write then takes no
-    /// more input while the parts in upload are at its limit. This writer never waits for the
-    /// limit itself, because the write that it would wait for can hold data for this writer. Use
-    /// [`Self::with_concurrency`] for a bound that this writer enforces.
-    pub fn with_backpressure(mut self, backpressure: Backpressure) -> Self {
-        self.backpressure = backpressure;
-        self
-    }
-
-    /// Set the maximum number of in-flight parts. Defaults to zero, meaning unlimited.
-    ///
-    /// Upload concurrency controls network throughput, not CPU parallelism. The default avoids
-    /// imposing an arbitrary throughput cap. Set a positive limit to bound adapter-owned buffering
-    /// to that many 16 MiB parts plus one staging part, excluding caller buffers and store internals.
+    /// The limit bounds adapter-owned buffering to that many 16 MiB parts plus one staging part,
+    /// excluding caller buffers and store internals. A writer that fills this adapter sees a full
+    /// upload as a slow [`VortexWrite::write_all`]. A higher limit can raise network throughput.
     /// Configure this before writing; lowering the limit does not cancel existing uploads.
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency;
@@ -166,18 +155,16 @@ impl ObjectStoreWrite {
 
     async fn upload_buffer(&mut self) -> io::Result<()> {
         let concurrency = self.concurrency;
-        let backpressure = self.backpressure.clone();
         let active = self.ensure_active()?;
         while concurrency != 0 && active.parts.len() >= concurrency {
             active.parts.next().await.transpose()?;
         }
         // Independent, fixed-size allocations keep a submitted part from retaining a larger buffer.
         let payload = std::mem::replace(&mut active.buffer, BytesMut::with_capacity(CHUNK_SIZE));
-        let bytes = payload.len() as u64;
         let part = active
             .upload
             .put_part(PutPayload::from_bytes(payload.freeze()));
-        active.parts.push(spawn_part(part, &backpressure, bytes));
+        active.parts.push(spawn_part(part));
         Ok(())
     }
 
@@ -189,18 +176,8 @@ impl ObjectStoreWrite {
 }
 
 /// Runs `part` in a task, so that it completes while nothing polls the writer.
-///
-/// The part counts as work in progress on `backpressure` until its task completes.
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_part(part: UploadPart, backpressure: &Backpressure, bytes: u64) -> UploadPart {
-    let reservation = backpressure.reserve_written(bytes);
-    // Release the bytes in the task. The writer polls the returned future only in `flush`.
-    let part = async move {
-        let result = part.await;
-        drop(reservation);
-        result
-    };
-
+fn spawn_part(part: UploadPart) -> UploadPart {
     // A current-thread runtime only runs tasks while its caller yields, so it could starve parts.
     if let Ok(handle) = tokio::runtime::Handle::try_current()
         && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
@@ -219,9 +196,8 @@ fn spawn_part(part: UploadPart, backpressure: &Backpressure, bytes: u64) -> Uplo
     Box::pin(smol::spawn(Compat::new(part)))
 }
 
-/// Without a task, the part waits for the writer to poll it, so it is not work in progress.
 #[cfg(target_arch = "wasm32")]
-fn spawn_part(part: UploadPart, _backpressure: &Backpressure, _bytes: u64) -> UploadPart {
+fn spawn_part(part: UploadPart) -> UploadPart {
     part
 }
 

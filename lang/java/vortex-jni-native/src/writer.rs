@@ -312,10 +312,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
                 )
             }
             ResolvedStore::ObjectStore(store, path) => {
-                // The parts in upload count on the limit of the write that makes them.
-                let object_write = RUNTIME
-                    .block_on(ObjectStoreWrite::new(Arc::new(Compat::new(store)), &path))?
-                    .with_backpressure(write_options.backpressure());
+                let object_write =
+                    RUNTIME.block_on(ObjectStoreWrite::new(Arc::new(Compat::new(store)), &path))?;
                 NativeWriter::start(
                     session,
                     arrow_schema,

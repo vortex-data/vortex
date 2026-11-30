@@ -2305,8 +2305,8 @@ async fn test_writer_writes_between_pushes() -> VortexResult<()> {
 async fn test_full_backpressure_limit_stops_the_input() -> VortexResult<()> {
     let chunk = buffer![1u32, 2, 3].into_array();
     let budget = Backpressure::with_limit(1);
-    // Work in progress of another write that shares the limit.
-    let other_work = budget.share_limit().reserve_buffered(1).in_progress();
+    // Work in progress that holds the whole limit.
+    let other_work = budget.reserve_buffered(1).in_progress();
 
     let mut writer = SESSION
         .write_options()
