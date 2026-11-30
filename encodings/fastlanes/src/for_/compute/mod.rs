@@ -452,12 +452,12 @@ fn take_blocked(
     indices: &ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<PrimitiveArray> {
+    let indices_prim = indices.clone().execute::<PrimitiveArray>(ctx)?;
     let taken_encoded = array
         .encoded()
-        .take(indices.clone())?
+        .take(indices_prim.clone().into_array())?
         .execute::<PrimitiveArray>(ctx)?;
     let refs = references.clone().execute::<PrimitiveArray>(ctx)?;
-    let indices_prim = indices.clone().execute::<PrimitiveArray>(ctx)?;
     let idx_mask = indices_prim
         .validity()?
         .execute_mask(indices_prim.len(), ctx)?;
