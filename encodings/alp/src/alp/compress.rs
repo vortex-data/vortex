@@ -368,4 +368,31 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_slice_half_chunk_f32_roundtrip() {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = vec![1.234f32; 1024];
+        let original = PrimitiveArray::new(Buffer::from(values), Validity::NonNullable);
+        let encoded = alp_encode(original.as_view(), None, &mut ctx).unwrap();
+
+        let sliced_alp = encoded.slice(512..1024).unwrap();
+        let expected_slice = original.slice(512..1024).unwrap();
+        assert_arrays_eq!(sliced_alp, expected_slice, &mut ctx);
+    }
+
+    #[test]
+    fn test_slice_half_chunk_nullable_roundtrip() {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = (0..1024)
+            .map(|i| if i % 3 == 0 { None } else { Some(2.5f32) })
+            .collect::<Vec<_>>();
+
+        let original = PrimitiveArray::from_option_iter(values);
+        let encoded = alp_encode(original.as_view(), None, &mut ctx).unwrap();
+
+        let sliced_alp = encoded.slice(512..1024).unwrap();
+        let expected_slice = original.slice(512..1024).unwrap();
+        assert_arrays_eq!(sliced_alp, expected_slice, &mut ctx);
+    }
 }

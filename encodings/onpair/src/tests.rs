@@ -222,6 +222,33 @@ fn test_onpair_corpus_roundtrip_and_eq() -> vortex_error::VortexResult<()> {
     Ok(())
 }
 
+/// The hot decode loop is 4×-unrolled with a scalar tail. Anything that
+/// lands in the tail (1-3 leftover tokens, or zero total tokens) must
+/// produce the same bytes as the unrolled body. Hit every row-count
+/// near the boundary.
+#[cfg_attr(miri, ignore)]
+#[rstest]
+#[case::n_1(1)]
+#[case::n_2(2)]
+#[case::n_3(3)]
+#[case::n_4(4)]
+#[case::n_5(5)]
+#[case::n_7(7)]
+#[case::n_8(8)]
+#[case::n_9(9)]
+fn test_onpair_unroll_tail_boundaries(#[case] n: usize) -> vortex_error::VortexResult<()> {
+    let words: &[&str] = &["a", "bb", "ccc", "https://www.example.com/x"];
+    let strings: Vec<&str> = (0..n).map(|i| words[i % words.len()]).collect();
+    let input = VarBinArray::from_iter(
+        strings.iter().map(|s| Some(*s)),
+        DType::Utf8(Nullability::NonNullable),
+    );
+    let mut ctx = SESSION.create_execution_ctx();
+    let arr = onpair_compress(&input.into_array(), DEFAULT_CONFIG, &mut ctx)?;
+    assert_arrays_eq!(arr, VarBinViewArray::from_iter_str(&strings), &mut ctx);
+    Ok(())
+}
+
 /// The `u64` `codes_offsets` branch only engages past `u32::MAX` tokens (a
 /// multi-GiB chunk), so exercise the read path by widening a small array's
 /// `codes_offsets` child to `u64` by hand and asserting the decode paths

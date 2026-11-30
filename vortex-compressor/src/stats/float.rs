@@ -278,6 +278,7 @@ mod tests {
 
     use hegel::TestCase;
     use hegel::generators as gs;
+    use rstest::rstest;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::primitive::NativeValue;
@@ -452,5 +453,24 @@ mod tests {
             .map(|i| i != 0 && !(64..128).contains(&i))
             .collect();
         check_float_stats_against_naive(values, Some(valid), 5, true);
+    }
+
+    /// Checks the chunked loop deterministically at chunk boundaries (`63`, `64`, `65`) and
+    /// multi-chunk tail (`64 * 20 + 17`) across run lengths and null patterns.
+    #[rstest]
+    fn test_float_stats_boundary_lengths(
+        #[values(63, 64, 65, 64 * 20 + 17)] len: u32,
+        #[values(1, 3, 64, 100)] run_len: u32,
+    ) {
+        let values: Vec<f64> = (0..len).map(|i| f64::from((i / run_len) % 16)).collect();
+        check_float_stats_against_naive(values.clone(), None, 0, true);
+
+        let valid_sparse: Vec<bool> = (0..len).map(|i| i % 97 != 0).collect();
+        check_float_stats_against_naive(values.clone(), Some(valid_sparse), 5, true);
+
+        let valid_dense_null_chunks: Vec<bool> = (0..len)
+            .map(|i| i % 3 != 0 && !(64..192).contains(&i))
+            .collect();
+        check_float_stats_against_naive(values, Some(valid_dense_null_chunks), 5, true);
     }
 }
