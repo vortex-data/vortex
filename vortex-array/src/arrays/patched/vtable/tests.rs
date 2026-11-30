@@ -89,6 +89,45 @@ fn sliced_replacements_roundtrip(#[case] indexed: bool) -> VortexResult<()> {
 }
 
 #[test]
+fn allow_integer_patches_independently_of_float_patches() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    session.arrays().register(Patched);
+    let mut ctx = session.create_execution_ctx();
+    let wire = ArrayContext::empty().with_allowed_ids(
+        ["vortex.integer.patches".into(), "vortex.primitive".into()]
+            .into_iter()
+            .collect(),
+    );
+    for (base, values, allowed) in [
+        (
+            buffer![0u32; 2].into_array(),
+            buffer![9u32].into_array(),
+            true,
+        ),
+        (
+            buffer![0f32; 2].into_array(),
+            buffer![9f32].into_array(),
+            false,
+        ),
+    ] {
+        let patches = Patches::new(2, 0, buffer![1u16].into_array(), values, None, &mut ctx)?;
+        let array = Patched::from_array_and_patches(base, &patches, &mut ctx)?.into_array();
+        let result = array.serialize(&wire, &session, &SerializeOptions::default());
+        if allowed {
+            result?;
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not permitted by ctx")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_inconsistent_supplied_chunk_index() -> VortexResult<()> {
     let session = VortexSession::empty();
     let mut ctx = session.create_execution_ctx();
