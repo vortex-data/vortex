@@ -55,8 +55,8 @@ vortex-metrics = { workspace = true }
 vortex-scan = { workspace = true }
 vortex-sequence = { workspace = true }
 vortex-session = { workspace = true }
-vortex-utils = { workspace = true, features = ["dashmap"] }
 vortex-temporal = { workspace = true }
+vortex-utils = { workspace = true, features = ["dashmap"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
