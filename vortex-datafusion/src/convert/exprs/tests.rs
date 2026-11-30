@@ -1916,7 +1916,7 @@ fn test_string_functions_on_encodings_and_proto() -> anyhow::Result<()> {
                 let native = convert(Arc::clone(&expr), &batch.schema())?;
                 let serialized = native.serialize_proto()?;
                 assert_eq!(Expression::from_proto(&serialized, &session)?, native);
-                assert_native_matches_with_session(&session, expr, batch, false)?;
+                assert_native_matches_with_session(&session, expr, batch, true)?;
             }
         }
     }
@@ -1971,6 +1971,34 @@ fn test_string_functions_on_encodings_and_proto() -> anyhow::Result<()> {
         )?;
         assert_arrays_eq!(actual, expected, &mut ctx);
     }
+
+    // LargeUtf8 strpos pushes down to Vortex's Int64 branch (convert/exprs/mod.rs).
+    let large_schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::LargeUtf8, true),
+        Field::new("needle", DataType::LargeUtf8, true),
+    ]));
+    let large_batch = RecordBatch::try_new(
+        Arc::clone(&large_schema),
+        vec![
+            Arc::new(arrow_array::LargeStringArray::from(vec![
+                Some("é📊hello"),
+                None,
+                Some(""),
+            ])),
+            Arc::new(arrow_array::LargeStringArray::from(vec![
+                Some("h"),
+                Some(""),
+                Some("x"),
+            ])),
+        ],
+    )?;
+    let large_expr = plan_predicate("strpos(s, needle)", &large_schema)?;
+    assert_eq!(
+        large_expr.return_field(&large_schema)?.data_type(),
+        &DataType::Int64
+    );
+    assert_native_matches_with_session(&session, large_expr, large_batch, true)?;
+
     Ok(())
 }
 
@@ -2130,6 +2158,7 @@ fn test_encoded_comparison_matches_datafusion() -> anyhow::Result<()> {
 
             let column = || datafusion::logical_expr::col("c");
             let literal = |value: &ScalarValue| datafusion::logical_expr::lit(value.clone());
+            let check_constants = encoding == "ree_int32";
             for predicate in [
                 column().eq(literal(&first)),
                 column().not_eq(literal(&first)),
@@ -2142,7 +2171,7 @@ fn test_encoded_comparison_matches_datafusion() -> anyhow::Result<()> {
             ] {
                 let expr = plan_expr(predicate, &schema)?;
                 expr.evaluate(&batch)?;
-                assert_native_matches_with_session(&session, expr, batch.clone(), false)?;
+                assert_native_matches_with_session(&session, expr, batch.clone(), check_constants)?;
             }
 
             for last in [&second, &null] {
@@ -2156,7 +2185,12 @@ fn test_encoded_comparison_matches_datafusion() -> anyhow::Result<()> {
                             .try_convert(&expr, &schema)?;
                         assert!(converted.is_none(), "{expr} should stay in DataFusion");
                     } else {
-                        assert_native_matches_with_session(&session, expr, batch.clone(), false)?;
+                        assert_native_matches_with_session(
+                            &session,
+                            expr,
+                            batch.clone(),
+                            check_constants,
+                        )?;
                     }
                 }
             }
@@ -2198,7 +2232,7 @@ fn test_integer_arithmetic_overflow_mode() -> anyhow::Result<()> {
                 )
                 .with_fail_on_overflow(checked),
             );
-            assert_native_matches_with_session(&session, eval_expr, batch.clone(), false)?;
+            assert_native_matches_with_session(&session, eval_expr, batch.clone(), true)?;
         }
     }
     Ok(())
