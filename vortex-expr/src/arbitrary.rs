@@ -65,6 +65,7 @@ pub struct Rule {
 
 /// Generates well-typed expressions over a scope dtype.
 pub struct Synthesizer {
+    scope: DType,
     /// Field paths of the scope with their dtypes, the root included.
     paths: Vec<(Expression, DType)>,
     rules: Vec<Rule>,
@@ -77,6 +78,7 @@ impl Synthesizer {
         let mut paths = Vec::new();
         collect_paths(root(), scope, &mut paths);
         Self {
+            scope: scope.clone(),
             paths,
             rules: builtin_rules(),
             fallible: false,
@@ -123,6 +125,22 @@ impl Synthesizer {
                 let rule = u.choose(&rules)?;
                 return (rule.build)(self, u, target, depth - 1);
             }
+        }
+        self.leaf(u, target)
+    }
+
+    /// Returns `expr` if it returns exactly `target`, or else a leaf.
+    ///
+    /// Lets rules propose children forwards when inverting a function's typing is awkward, such
+    /// as a sum whose result type widens its input.
+    pub fn checked(
+        &self,
+        u: &mut Unstructured<'_>,
+        target: &DType,
+        expr: Expression,
+    ) -> AResult<Expression> {
+        if expr.return_dtype(&self.scope).ok().as_ref() == Some(target) {
+            return Ok(expr);
         }
         self.leaf(u, target)
     }
