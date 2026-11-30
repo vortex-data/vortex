@@ -84,11 +84,11 @@ impl FilterPlans {
             .conjuncts()
             .iter()
             .map(|expr| {
-                let plan = optimize(
+                // Keep the selection visible to the predicate's leaves when planning reads.
+                optimize(
                     plan_row_idx_expression(expr.clone(), root.clone(), session)?,
                     session,
-                )?;
-                Ok(FilterPlan::new(plan).into_plan())
+                )
             })
             .collect::<VortexResult<_>>()?;
         let pruning = expression
@@ -383,9 +383,18 @@ impl Planner for FilterPlanner {
                 );
                 continue;
             }
+            let predicate = self.filter.predicates[index].clone();
+            // For dense selections, evaluate the vectorized predicate before gathering rows.
+            let predicate = if !selected.mask.all_true()
+                && selected.mask.true_count().saturating_mul(2) >= selected.mask.len()
+            {
+                FilterPlan::new(predicate).into_plan()
+            } else {
+                predicate
+            };
             let scan = Scan::try_new(
                 self.scan.session.clone(),
-                self.filter.predicates[index].clone(),
+                predicate,
                 vec![Split {
                     rows: selected.scope.rows.clone(),
                     mask: selected.mask.clone(),

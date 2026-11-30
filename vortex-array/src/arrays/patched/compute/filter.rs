@@ -1,62 +1,83 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
-use vortex_mask::AllOr;
 use vortex_mask::Mask;
 
 use crate::ArrayRef;
+use crate::ArrayView;
+use crate::ExecutionCtx;
 use crate::IntoArray;
-use crate::array::ArrayView;
-use crate::arrays::FilterArray;
-use crate::arrays::Patched;
-use crate::arrays::filter::FilterReduce;
+use crate::arrays::PrimitiveArray;
+use crate::arrays::filter::FilterKernel;
+use crate::arrays::patched::Patched;
 use crate::arrays::patched::PatchedArrayExt;
+use crate::arrays::patched::PatchedArraySlotsExt;
+use crate::arrays::patched::indices::local_position;
+use crate::arrays::patched::indices::visit_array_chunks;
+use crate::arrays::primitive::PrimitiveArrayExt;
+use crate::patches::PATCH_CHUNK_SIZE;
 
-impl FilterReduce for Patched {
-    fn filter(array: ArrayView<'_, Self>, mask: &Mask) -> VortexResult<Option<ArrayRef>> {
-        // Find the contiguous chunk range that the mask covers. We use this to slice the inner
-        // components, then wrap the rest up with another FilterArray.
-        //
-        // This is helpful when we have a very selective filter that is clustered to a small
-        // range.
-        let (chunk_start, chunk_stop) = match mask.slices() {
-            AllOr::All | AllOr::None => {
-                // This is handled as the precondition to this method, see the FilterReduce
-                // documentation.
-                unreachable!("mask must be a MaskValues here")
-            }
-            AllOr::Some(slices) => {
-                let (first, _) = slices[0];
-                let (_, last) = slices[slices.len() - 1];
-
-                // Convert mask indices to absolute positions by adding offset
-                (
-                    (array.offset() + first) / 1024,
-                    (array.offset() + last).div_ceil(1024),
-                )
-            }
+impl FilterKernel for Patched {
+    fn filter(
+        array: ArrayView<'_, Self>,
+        mask: &Mask,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let base = array.inner().filter(mask.clone())?;
+        let Mask::Values(mask) = mask else {
+            return Ok(Some(if mask.true_count() == 0 {
+                base
+            } else {
+                array.as_ref().clone()
+            }));
         };
-
-        let n_chunks = (array.offset() + array.len()).div_ceil(1024);
-
-        // If all chunks already covered, there is nothing to do.
-        if chunk_start == 0 && chunk_stop == n_chunks {
-            return Ok(None);
+        let bits = mask.bit_buffer();
+        let offset = array.offset;
+        let mut selected = Vec::new();
+        let mut positions = Vec::new();
+        let mut starts = Vec::new();
+        let mut ordinal = 0;
+        let mut previous = 0;
+        let mut rank = 0;
+        visit_array_chunks(array, ctx, |origin, local| {
+            for &position in local {
+                let row = origin + usize::from(position) - offset;
+                if bits.value(row) {
+                    // Count disjoint gaps to get the retained row's output position.
+                    rank += bits.count_range(previous, row);
+                    starts.resize(rank / PATCH_CHUNK_SIZE + 1, positions.len() as u64);
+                    positions.push(local_position(rank as u64));
+                    selected.push(ordinal);
+                    previous = row + 1;
+                    rank += 1;
+                }
+                ordinal += 1;
+            }
+        })?;
+        if positions.is_empty() {
+            return Ok(Some(base));
         }
-
-        let sliced = array.slice_chunks(chunk_start..chunk_stop)?;
-
-        // Slice the mask according to if the chunk is sliced.
-        // Convert chunk bounds back to mask indices by subtracting offset.
-        let mask_start = (chunk_start * 1024).saturating_sub(array.offset());
-        let mask_end = (chunk_stop * 1024)
-            .saturating_sub(array.offset())
-            .min(array.len());
-        let remainder = mask.slice(mask_start..mask_end);
-
+        starts.resize(
+            base.len().div_ceil(PATCH_CHUNK_SIZE),
+            positions.len() as u64,
+        );
+        let values = array
+            .patch_values()
+            .filter(Mask::from_indices(ordinal, selected))?;
+        let offsets = PrimitiveArray::from_iter(starts).narrow(ctx)?.into_array();
         Ok(Some(
-            FilterArray::new(sliced.into_array(), remainder).into_array(),
+            Patched::from_relative(
+                base,
+                Buffer::from(positions).into_array(),
+                values,
+                offsets,
+                0,
+                array.strategy(),
+                true,
+            )?
+            .into_array(),
         ))
     }
 }
