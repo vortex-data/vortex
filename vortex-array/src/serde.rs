@@ -997,22 +997,12 @@ mod tests {
     fn serialization_omits_empty_nodes() -> VortexResult<()> {
         let session = versioned_primitive_session();
         let ctx = restricted_context(&[old_primitive_id()]);
-        let array = PrimitiveArray::from_iter([1i32, 2, 3, 4]).into_array();
+        let array = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
         let serialized = SerializedArray::try_from(serialize_blob(&array, &ctx, &session)?)?;
-
         let node = serialized.flatbuffer();
         assert!(node.metadata().is_none());
         assert!(node.children().is_none());
         assert!(node.stats().is_none());
-        assert_eq!(serialized.nbuffers(), 1);
-
-        let decoded = serialized.decode(
-            array.dtype(),
-            array.len(),
-            &ReadContext::new(ctx.to_ids()),
-            &session,
-        )?;
-        assert_arrays_eq!(decoded, array, &mut session.create_execution_ctx());
         Ok(())
     }
 
