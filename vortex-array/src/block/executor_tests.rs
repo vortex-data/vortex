@@ -387,10 +387,37 @@ fn add(child: ArrayRef) -> ArrayRef {
 // Harness
 // ---------------------------------------------------------------------------------------------
 
-/// Execute `array` with fusion off and on, check they agree, and return the fused run's fusion
-/// steps.
+/// Execute `array` and return its fusion steps.
 fn fused(array: ArrayRef) -> VortexResult<String> {
     fusion_trace(array, &SESSION)
+}
+
+/// Execute `array`, check it equals `expected`, and return its fusion steps.
+fn fused_eq(array: ArrayRef, expected: ArrayRef) -> VortexResult<String> {
+    let trace = fused(array.clone())?;
+    assert_arrays_eq!(array, expected, &mut SESSION.create_execution_ctx());
+    Ok(trace)
+}
+
+/// `start + row` plus `delta` over `len` rows, null at each multiple of `null_every` and at
+/// `null_rows`.
+fn expected_counter(
+    start: i32,
+    len: usize,
+    delta: i32,
+    null_every: Option<usize>,
+    null_rows: &[usize],
+) -> ArrayRef {
+    let valid = |row: usize| {
+        !null_every.is_some_and(|step| row.is_multiple_of(step)) && !null_rows.contains(&row)
+    };
+    let values = (0..len).zip(start..).map(|(row, v)| (row, v + delta));
+    if null_every.is_some() || !null_rows.is_empty() {
+        PrimitiveArray::from_option_iter(values.map(|(row, v)| valid(row).then_some(v)))
+            .into_array()
+    } else {
+        PrimitiveArray::from_iter(values.map(|(_, v)| v)).into_array()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -461,7 +488,7 @@ block_op 1 in_place i32->i32 leaf -> leaf"
 
     // `Pass` returns the shared leaf itself, so the leaf reaches the ops above still shared.
     let shared = leaf();
-    let mut ctx = SESSION.create_execution_ctx().with_block_fusion(true);
+    let mut ctx = SESSION.create_execution_ctx();
     let traced = trace_op(|| {
         add(add(op(TestOpKind::Pass, shared.clone()))).execute::<PrimitiveArray>(&mut ctx)
     })?;
@@ -483,16 +510,6 @@ block_op 1 copy i32->i32 scratch0 -> output"
         PrimitiveArray::from_iter(2..3002i32),
         &mut ctx
     );
-    Ok(())
-}
-
-#[test]
-fn disabled_fusion_runs_level_wise() -> VortexResult<()> {
-    let (counter, fills) = counter(0, 3000, 0);
-    let mut ctx = SESSION.create_execution_ctx().with_block_fusion(false);
-    let traced = trace_op(|| add(add(counter)).execute::<PrimitiveArray>(&mut ctx))?;
-    assert!(fills.lock().is_empty());
-    assert!(!traced.trace.to_string().contains("fuse "));
     Ok(())
 }
 
@@ -533,7 +550,7 @@ impl crate::matcher::Matcher for NotTestOp {
 #[test]
 fn fused_arrays_never_leave_execute_until() -> VortexResult<()> {
     let (counter, _) = counter(3, 3000, 0);
-    let mut ctx = SESSION.create_execution_ctx().with_block_fusion(true);
+    let mut ctx = SESSION.create_execution_ctx();
     let output = add(add(counter)).execute_until::<NotTestOp>(&mut ctx)?;
     assert!(output.is::<Primitive>(), "{}", output.encoding_id());
     assert_arrays_eq!(output, PrimitiveArray::from_iter(5..3005i32), &mut ctx);
@@ -566,7 +583,7 @@ fn parents_with_kernels_are_not_fused() -> VortexResult<()> {
         .kernels()
         .register_execute_parent_kernel(TestOp.id(), Primitive, DeclineKernel);
     let (counter, _) = counter(0, 3000, 0);
-    let mut ctx = session.create_execution_ctx().with_block_fusion(true);
+    let mut ctx = session.create_execution_ctx();
     let traced = trace_op(|| add(add(counter)).execute::<PrimitiveArray>(&mut ctx))?;
     // Decided on the way down: neither spine request can fuse, so both run as plain slots.
     assert_eq!(
@@ -881,10 +898,9 @@ impl ValidityVTable<HookParent> for HookParent {
         let child = array.slots()[0]
             .as_ref()
             .unwrap_or_else(|| vortex_panic!("HookParent child"));
-        let mut mask = child.validity()?.execute_mask(
-            child.len(),
-            &mut SESSION.create_execution_ctx().with_block_fusion(false),
-        )?;
+        let mut mask = child
+            .validity()?
+            .execute_mask(child.len(), &mut SESSION.create_execution_ctx())?;
         if let Some(null_row) = array.data().null_row {
             let mut bits = BitBufferMut::copy_from(&mask.to_bit_buffer());
             bits.unset(null_row);
@@ -1040,7 +1056,7 @@ fn source_absorption_and_direct_output_propagate_validity() -> VortexResult<()> 
     // Absorbed alone: 0 remaining ops, direct output schedule runs with source validity edits.
     let single = hook_op(absorb, leaf.clone());
     assert_eq!(
-        fused(single)?,
+        fused_eq(single, expected_counter(10, 2500, 5, Some(97), &[1050]))?,
         "ExecuteSpine slot=0 parent=vortex.test.hook_op(i32?, len=2500) child=vortex.test.direct_counter(i32?, len=2500)
 fuse start array=vortex.test.direct_counter(i32?, len=2500)
 fuse absorb parent=vortex.test.hook_op(i32?, len=2500) ops=0
@@ -1058,7 +1074,10 @@ drive ops=0 len=2500"
     };
     let layered = hook_op(outer, hook_op(absorb, leaf));
     assert_eq!(
-        fused(layered)?,
+        fused_eq(
+            layered,
+            expected_counter(10, 2500, 105, Some(97), &[1050, 2100])
+        )?,
         "ExecuteSpine slot=0 parent=vortex.test.hook_op(i32?, len=2500) child=vortex.test.hook_op(i32?, len=2500)
 ExecuteSpine slot=0 parent=vortex.test.hook_op(i32?, len=2500) child=vortex.test.direct_counter(i32?, len=2500)
 fuse start array=vortex.test.direct_counter(i32?, len=2500)
@@ -1083,18 +1102,28 @@ fn fuse_standalone_declines_unless_chained_or_direct_output() -> VortexResult<()
         in_place: true,
     };
     let (plain_leaf, fills) = counter(3, 3000, 0);
-    let standalone_trace = fused(hook_op(declining, plain_leaf))?;
+    let standalone_trace = fused_eq(
+        hook_op(declining, plain_leaf),
+        expected_counter(3, 3000, 7, None, &[]),
+    )?;
     assert!(fills.lock().is_empty());
     assert!(!standalone_trace.contains("fuse "), "{standalone_trace}");
 
     let (chained_leaf, _) = counter(3, 3000, 0);
-    let chained_trace = fused(add(hook_op(declining, chained_leaf)))?;
+    let chained_trace = fused_eq(
+        add(hook_op(declining, chained_leaf)),
+        expected_counter(3, 3000, 8, None, &[]),
+    )?;
     assert!(
         chained_trace.contains("drive ops=2 len=3000"),
         "{chained_trace}"
     );
 
-    let direct_trace = fused(hook_op(declining, direct_counter(3, 3000, 0, false, None)))?;
+    let direct = direct_counter(3, 3000, 0, false, None);
+    let direct_trace = fused_eq(
+        hook_op(declining, direct.clone()),
+        expected_counter(3, 3000, 7, None, &[]),
+    )?;
     assert!(
         direct_trace.contains("block_op 0 in_place i32->i32 output -> output"),
         "{direct_trace}"
@@ -1105,7 +1134,10 @@ fn fuse_standalone_declines_unless_chained_or_direct_output() -> VortexResult<()
         in_place: false,
         ..declining
     };
-    let copying_trace = fused(hook_op(copying, direct_counter(3, 3000, 0, false, None)))?;
+    let copying_trace = fused_eq(
+        hook_op(copying, direct),
+        expected_counter(3, 3000, 7, None, &[]),
+    )?;
     assert!(!copying_trace.contains("fuse "), "{copying_trace}");
     Ok(())
 }
