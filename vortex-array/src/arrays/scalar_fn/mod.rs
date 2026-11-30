@@ -9,6 +9,10 @@ mod vtable;
 pub use array::ScalarFnArrayExt;
 pub use vtable::*;
 
+use crate::optimizer::kernels::ArrayKernelsExt;
+use crate::scalar_fn::builtin::cast::Cast;
+
 pub(crate) fn initialize(session: &vortex_session::VortexSession) {
     rules::register_parent_rules(session);
+    session.kernels().register_scalar_fn_support(Cast);
 }

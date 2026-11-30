@@ -13,6 +13,7 @@
 //! registering them with the session's optimizer-kernel registry. Each kernel specifies which
 //! parent types it handles via a [`Matcher`].
 
+use std::any::Any;
 use std::fmt::Debug;
 
 use vortex_error::VortexResult;
@@ -21,6 +22,7 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::array::ArrayView;
 use crate::array::VTable;
+use crate::dtype::DType;
 use crate::matcher::Matcher;
 
 /// A kernel that allows a child encoding `V` to execute its parent array in a fused manner.
@@ -45,4 +47,16 @@ pub trait ExecuteParentKernel<V: VTable>: Debug + Send + Sync + 'static {
         child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>>;
+
+    /// Returns whether this kernel executes a parent with this `metadata` for children of these
+    /// dtypes, one per slot. `metadata` is the parent's `TypedArrayData`, or for a scalar function
+    /// its options.
+    ///
+    /// The registry asks this only when `V` is the canonical encoding of `children[0]`, so a
+    /// kernel registered there can add support for its parent, as a plugin does. A kernel on any
+    /// other encoding is a fast path: it never changes what a parent supports. Returns `None`
+    /// when the kernel says nothing about these dtypes. See [`crate::support`].
+    fn supports(&self, _metadata: &dyn Any, _children: &[DType]) -> Option<bool> {
+        None
+    }
 }

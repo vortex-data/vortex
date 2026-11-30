@@ -43,11 +43,17 @@ use crate::ExecutionCtx;
 use crate::array::VTable;
 use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::AnyScalarFn;
+use crate::canonical_encoding_id;
+use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
 use crate::matcher::Matcher;
 use crate::optimizer::reduce_parent_with_kernels;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar_fn::ScalarFnVTable;
+use crate::support::ArraySupport;
+use crate::support::DeclareSupport;
+use crate::support::ScalarFnSupport;
+use crate::support::SupportExplanation;
 
 /// Shared hasher used to combine `(outer, child)` tuples into registry keys.
 static FN_HASHER: LazyLock<DefaultHashBuilder> = LazyLock::new(DefaultHashBuilder::default);
@@ -244,6 +250,31 @@ where
     }
 }
 
+impl<V, K> DeclareSupport for RegisteredExecuteParentKernel<V, K>
+where
+    V: VTable,
+    K: ExecuteParentKernel<V>,
+{
+    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> Option<bool> {
+        // Only a kernel on the canonical encoding of the first child declares support. Kernels
+        // on other encodings are fast paths.
+        if canonical_encoding_id(children.first()?)? != self._child.id() {
+            return None;
+        }
+        self.kernel.supports(metadata, children)
+    }
+}
+
+/// A support declaration registered under a parent, with where it was declared.
+#[derive(Clone, Debug)]
+struct SupportEntry {
+    declared_by: String,
+    declaration: Arc<dyn DeclareSupport>,
+}
+
+/// Support declarations keyed by the id of the parent they are about.
+type SupportDeclarations = HashMap<Id, Box<[SupportEntry]>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 #[repr(transparent)]
 pub(crate) struct ExecuteParentFnId(u64);
@@ -297,13 +328,15 @@ impl ReduceParent<AnyScalarFn> for AnyScalarFn {
     }
 }
 
-/// Session-scoped registry of parent-reduce rules and execute-parent kernels.
+/// Session-scoped registry of parent-reduce rules, execute-parent kernels, and the declarations
+/// of which child dtypes each parent supports.
 ///
 /// Kernels registered for the same parent and child are tried in registration order.
 #[derive(Clone, Debug)]
 pub struct ArrayKernels {
     reduce_parent: Arc<ArcSwap<ParentReduceKernels>>,
     execute_parent: Arc<ArcSwap<ParentExecutionKernels>>,
+    support: Arc<ArcSwap<SupportDeclarations>>,
 }
 
 impl Default for ArrayKernels {
@@ -318,6 +351,7 @@ impl ArrayKernels {
         Self {
             reduce_parent: Arc::default(),
             execute_parent: Arc::default(),
+            support: Arc::default(),
         }
     }
 
@@ -417,11 +451,83 @@ impl ArrayKernels {
         K: ExecuteParentKernel<V>,
     {
         let child_id = child.id();
-        let kernel: ExecuteParentKernelRef = Arc::new(RegisteredExecuteParentKernel {
+        let registered = Arc::new(RegisteredExecuteParentKernel {
             _child: child,
             kernel,
         });
+        self.push_support(
+            parent,
+            format!("execute_parent kernel for {parent} on {child_id}"),
+            Arc::clone(&registered) as Arc<dyn DeclareSupport>,
+        );
+        let kernel: ExecuteParentKernelRef = registered;
         self.push_execute_parent(parent, child_id, &[kernel]);
+    }
+
+    /// Register [`VTable::supports`] of `encoding`: the child dtypes that arrays of this
+    /// encoding execute.
+    pub fn register_array_support<V: VTable>(&self, encoding: V) {
+        let id = encoding.id();
+        self.push_support(id, format!("array {id}"), Arc::new(ArraySupport(encoding)));
+    }
+
+    /// Register [`ScalarFnVTable::supports`] of `scalar_fn`: the argument dtypes that a
+    /// `ScalarFnArray` bound to it executes.
+    pub fn register_scalar_fn_support<F: ScalarFnVTable>(&self, scalar_fn: F) {
+        let id = ScalarFnVTable::id(&scalar_fn);
+        self.push_support(
+            id,
+            format!("scalar_fn {id}"),
+            Arc::new(ScalarFnSupport(scalar_fn)),
+        );
+    }
+
+    fn push_support(
+        &self,
+        parent: Id,
+        declared_by: String,
+        declaration: Arc<dyn DeclareSupport>,
+    ) {
+        let entry = SupportEntry {
+            declared_by,
+            declaration,
+        };
+        self.support.rcu(|current| {
+            let mut next = SupportDeclarations::clone(current);
+            append(next.entry(parent).or_default(), [entry.clone()]);
+            next
+        });
+    }
+
+    /// Returns whether the parent `parent` with this `metadata` can execute children of these
+    /// dtypes, one per slot.
+    ///
+    /// `parent` is an encoding id, or a scalar function id, whose `metadata` is then its options.
+    /// `Some(true)` if any declaration registered for `parent` supports the dtypes,
+    /// `Some(false)` if those that answer all decline, and `None` if none answers. See
+    /// [`crate::support`].
+    pub fn supports(&self, parent: Id, metadata: &dyn Any, children: &[DType]) -> Option<bool> {
+        self.explain_supports(parent, metadata, children).answer
+    }
+
+    /// Returns every support declaration registered for `parent`, with its answer for these
+    /// children, and the combined answer of [`Self::supports`].
+    pub fn explain_supports(
+        &self,
+        parent: Id,
+        metadata: &dyn Any,
+        children: &[DType],
+    ) -> SupportExplanation {
+        let mut explanation = SupportExplanation::default();
+        if let Some(entries) = self.support.load().get(&parent) {
+            for entry in entries.iter() {
+                explanation.push(
+                    entry.declared_by.clone(),
+                    entry.declaration.supports(metadata, children),
+                );
+            }
+        }
+        explanation
     }
 
     /// Append `kernels` for `(parent, child)` and record that `parent` owns execute-parent kernels.
@@ -536,6 +642,7 @@ impl KernelSession {
         let this = Self::empty();
         this.kernels.reduce_parent.store(Arc::new(reduce_parent));
         this.kernels.execute_parent.store(Arc::new(execute_parent));
+        this.kernels.support.store(self.kernels.support.load_full());
         this
     }
 }

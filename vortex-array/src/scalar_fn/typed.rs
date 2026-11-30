@@ -117,7 +117,6 @@ pub(super) trait DynScalarFn: 'static + Send + Sync + super::sealed::Sealed {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ScalarFnExecutionResult>;
     fn return_dtype(&self, arg_types: &[DType]) -> VortexResult<DType>;
-    fn supports(&self, arg_types: &[DType]) -> Option<bool>;
     fn bind_options(&self, arg_types: &[DType]) -> VortexResult<Option<ScalarFnRef>>;
     fn reduce_expression<'a>(
         &self,
@@ -219,10 +218,6 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
 
     fn return_dtype(&self, arg_dtypes: &[DType]) -> VortexResult<DType> {
         V::return_dtype(&self.vtable, &self.options, arg_dtypes)
-    }
-
-    fn supports(&self, arg_dtypes: &[DType]) -> Option<bool> {
-        V::supports(&self.vtable, &self.options, arg_dtypes)
     }
 
     fn bind_options(&self, arg_dtypes: &[DType]) -> VortexResult<Option<ScalarFnRef>> {

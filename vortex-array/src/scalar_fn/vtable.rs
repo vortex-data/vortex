@@ -158,11 +158,13 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
 
     /// Returns whether [`execute`](Self::execute) handles arguments of these dtypes.
     ///
-    /// This is what [`VTable::supports`](crate::array::VTable::supports) answers for a
-    /// [`ScalarFnArray`] bound to this function. Unlike [`return_dtype`](Self::return_dtype), it
-    /// must return `Some(false)` for every argument dtypes that `execute` rejects for a dtype
-    /// reason. Failures that depend on values do not count. Returns `None` when the function does
-    /// not declare its support.
+    /// A [`ScalarFnArray`] is an array whose metadata is these options, so this is the scalar
+    /// function's counterpart of [`VTable::supports`](crate::array::VTable::supports). Register
+    /// it with
+    /// [`ArrayKernels::register_scalar_fn_support`](crate::optimizer::kernels::ArrayKernels::register_scalar_fn_support);
+    /// see [`crate::support`]. Failures that depend on values do not make dtypes unsupported.
+    /// Returns `None` when the function says nothing about these dtypes, for example because the
+    /// kernels of its canonical inputs declare them.
     fn supports(&self, _options: &Self::Options, _args: &[DType]) -> Option<bool> {
         None
     }

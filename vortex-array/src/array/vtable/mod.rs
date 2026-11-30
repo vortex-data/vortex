@@ -99,9 +99,9 @@ pub trait VTable: 'static + Clone + Sized + Send + Sync + Debug {
     /// one per slot, in slot order.
     ///
     /// This is the dtype-only part of [`validate`](Self::validate) and `execute`: it answers
-    /// before any child exists, for example while planning. A `ScalarFnArray` is an array of the
-    /// `ScalarFn` encoding whose data is the bound function, so this also answers whether a
-    /// scalar function is defined for its argument dtypes, such as a cast from `i32` to `u32`.
+    /// before any child exists, for example while planning. Register it with
+    /// [`ArrayKernels::register_array_support`](crate::optimizer::kernels::ArrayKernels::register_array_support);
+    /// see [`crate::support`].
     ///
     /// Failures that depend on values, such as overflow or a null written to a non-nullable
     /// dtype, do not make a dtype unsupported. Returns `None` when the encoding does not declare

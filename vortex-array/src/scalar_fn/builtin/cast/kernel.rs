@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::any::Any;
+
 use vortex_error::VortexResult;
 
 use crate::ArrayRef;
@@ -62,10 +64,10 @@ pub trait CastKernel: VTable {
     /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`, when `Self`
     /// is the canonical encoding of `source`.
     ///
-    /// [`Cast`]'s [`ScalarFnVTable::supports`](crate::scalar_fn::ScalarFnVTable::supports) asks
-    /// this of the canonical encoding of `source`. `source` and `target` always differ: an
-    /// identity cast is supported for every dtype. Returns `None` when the encoding does not
-    /// declare its support.
+    /// [`CastExecuteAdaptor`] declares this to the session's support registry when it is
+    /// registered, and the registry asks it only of the canonical encoding of `source`.
+    /// [`Cast`] itself declares the casts that need no encoding: identity, temporal and the
+    /// extension rule. Returns `None` when the encoding does not declare its support.
     fn supports(_source: &DType, _target: &DType) -> Option<bool> {
         None
     }
@@ -117,5 +119,13 @@ where
             return Ok(Some(array.array().clone()));
         }
         <V as CastKernel>::cast(array, dtype, ctx)
+    }
+
+    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> Option<bool> {
+        let target = metadata.downcast_ref::<DType>()?;
+        let [source] = children else {
+            return Some(false);
+        };
+        <V as CastKernel>::supports(source, target)
     }
 }

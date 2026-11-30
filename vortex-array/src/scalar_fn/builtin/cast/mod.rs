@@ -208,20 +208,8 @@ impl ScalarFnVTable for Cast {
         if check_extension_cast(source, target).is_err() {
             return Some(false);
         }
-        // The same dispatch as `cast_canonical`: the canonical encoding of the source decides.
-        match source {
-            DType::Bool(_) => <Bool as CastKernel>::supports(source, target),
-            DType::Primitive(..) => <Primitive as CastKernel>::supports(source, target),
-            DType::Decimal(..) => <Decimal as CastKernel>::supports(source, target),
-            DType::Utf8(_) | DType::Binary(_) => {
-                <VarBinView as CastKernel>::supports(source, target)
-            }
-            DType::List(..) => <ListView as CastKernel>::supports(source, target),
-            DType::FixedSizeList(..) => <FixedSizeList as CastKernel>::supports(source, target),
-            DType::Map(..) => <Map as CastKernel>::supports(source, target),
-            // Null and Extension cast through `CastReduce`, and Struct through `struct_cast`.
-            _ => None,
-        }
+        // Everything else is declared by the `CastKernel` of the source's canonical encoding.
+        None
     }
 
     fn execute(
