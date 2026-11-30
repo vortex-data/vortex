@@ -38,7 +38,6 @@ pub fn enable_fuzz_editions(session: &VortexSession) {
     }
 }
 
-// Runtime initialization - platform-specific
 #[cfg(not(target_arch = "wasm32"))]
 mod native_runtime {
     use std::sync::LazyLock;

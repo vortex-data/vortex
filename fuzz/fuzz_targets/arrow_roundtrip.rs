@@ -62,7 +62,6 @@ use vortex_tensor::vector::VectorMetadata;
 use vortex_uuid::Uuid;
 use vortex_uuid::UuidMetadata;
 
-/// Session for the Arrow round-trip target, including every covered extension and Variant plugin.
 static ARROW_ROUND_TRIP_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     vortex_uuid::initialize(&session);

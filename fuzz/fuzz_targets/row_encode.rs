@@ -326,7 +326,6 @@ fn f16_key(v: f16) -> u64 {
     }) as u64
 }
 
-/// Lift every row of `array` into a [`RowKey`].
 fn row_keys(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<RowKey>> {
     let len = array.len();
     let with_mask = |keys: Vec<RowKey>, array: &ArrayRef, ctx: &mut ExecutionCtx| {

@@ -56,7 +56,6 @@ impl SmallAlphabetString {
     }
 }
 
-/// Fuzz input: a set of strings and a LIKE pattern.
 #[derive(Debug)]
 struct FuzzFsstLike {
     strings: Vec<String>,
@@ -111,14 +110,12 @@ fn run_fsst_like_fuzz(fuzz: FuzzFsstLike) -> VortexFuzzResult<bool> {
 
     let len = strings.len();
 
-    // Build uncompressed VarBinArray.
     let varbin = VarBinArray::from_iter(
         strings.iter().map(|s| Some(s.as_str())),
         DType::Utf8(Nullability::NonNullable),
     )
     .into_array();
 
-    // Train FSST compressor and compress.
     let mut ctx = SESSION.create_execution_ctx();
     let compressor = fsst_train_compressor(&varbin, &mut ctx)
         .map_err(|err| VortexFuzzError::VortexError(err, Backtrace::capture()))?;
@@ -130,15 +127,12 @@ fn run_fsst_like_fuzz(fuzz: FuzzFsstLike) -> VortexFuzzResult<bool> {
         case_insensitive: false,
     };
 
-    // Run LIKE on the uncompressed array.
     let expected = run_like_on_array(&varbin, &pattern, len, opts)
         .map_err(|err| VortexFuzzError::VortexError(err, Backtrace::capture()))?;
 
-    // Run LIKE on the FSST-compressed array.
     let actual = run_like_on_array(&fsst_array.into_array(), &pattern, len, opts)
         .map_err(|err| VortexFuzzError::VortexError(err, Backtrace::capture()))?;
 
-    // Compare bit-for-bit.
     let expected_bits = expected.to_bit_buffer();
     let actual_bits = actual.to_bit_buffer();
     for idx in 0..len {

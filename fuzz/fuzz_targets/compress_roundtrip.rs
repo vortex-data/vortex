@@ -25,7 +25,6 @@ use vortex_fuzz::error::Backtrace;
 use vortex_fuzz::error::VortexFuzzError;
 use vortex_fuzz::error::VortexFuzzResult;
 
-/// Which compressed encoding to generate.
 #[derive(Debug, Clone, Copy)]
 enum EncodingKind {
     Dict,
@@ -44,7 +43,6 @@ impl<'a> Arbitrary<'a> for EncodingKind {
     }
 }
 
-/// Input for the compressed encoding canonicalization fuzzer.
 #[derive(Debug)]
 struct FuzzCompressRoundtrip {
     array: ArrayRef,
@@ -74,7 +72,6 @@ impl<'a> Arbitrary<'a> for FuzzCompressRoundtrip {
 fn run_compress_roundtrip(fuzz: FuzzCompressRoundtrip) -> VortexFuzzResult<bool> {
     let FuzzCompressRoundtrip { array } = fuzz;
 
-    // Store original properties
     let original_len = array.len();
     let original_dtype = array.dtype().clone();
 
@@ -86,18 +83,15 @@ fn run_compress_roundtrip(fuzz: FuzzCompressRoundtrip) -> VortexFuzzResult<bool>
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
 
-    // Try to canonicalize - this is the main thing we're testing
     let canonical = match array.clone().execute::<Canonical>(&mut ctx) {
         Ok(c) => c,
         Err(e) => {
-            // Canonicalization failed - this is a bug
             return Err(VortexFuzzError::VortexError(e, Backtrace::capture()));
         }
     };
 
     let canonical_array: ArrayRef = canonical.into_array();
 
-    // Verify dtype is preserved
     if &original_dtype != canonical_array.dtype() {
         return Err(VortexFuzzError::DTypeMismatch(
             array,
@@ -107,7 +101,6 @@ fn run_compress_roundtrip(fuzz: FuzzCompressRoundtrip) -> VortexFuzzResult<bool>
         ));
     }
 
-    // Verify len is preserved
     if original_len != canonical_array.len() {
         return Err(VortexFuzzError::LengthMismatch(
             original_len,

@@ -43,7 +43,6 @@ use vortex_fuzz::error::VortexFuzzResult;
 static RUNTIME: LazyLock<Runtime> =
     LazyLock::new(|| Builder::new_current_thread().enable_all().build().unwrap());
 
-/// Which GPU-supported encoding to generate.
 #[derive(Debug, Clone, Copy)]
 enum GpuEncodingKind {
     /// Dictionary encoding with GPU take support.
@@ -63,7 +62,6 @@ impl<'a> Arbitrary<'a> for GpuEncodingKind {
     }
 }
 
-/// Input for the GPU decompression fuzzer.
 #[derive(Debug)]
 struct FuzzCompressGpu {
     array: ArrayRef,
@@ -88,7 +86,6 @@ impl<'a> Arbitrary<'a> for FuzzCompressGpu {
     }
 }
 
-/// Generate a random UTF-8 or binary DType.
 fn arbitrary_gpu_string_dtype(u: &mut Unstructured) -> Result<DType> {
     let nullability: Nullability = u.arbitrary()?;
     Ok(if u.arbitrary()? {
@@ -156,7 +153,6 @@ where
         .collect()
 }
 
-/// Generate a random primitive DType suitable for GPU operations.
 fn arbitrary_gpu_primitive_dtype(u: &mut Unstructured) -> Result<DType> {
     let nullability: Nullability = u.arbitrary()?;
     let ptype = match u.int_in_range(0..=9)? {

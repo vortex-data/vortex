@@ -66,7 +66,6 @@ fn arbitrary_file(u: &mut Unstructured<'_>) -> arbitrary::Result<FileRoundTrip> 
     })
 }
 
-/// Inputs to the `file_io` target.
 #[derive(Debug)]
 enum FileRoundTrip {
     /// An arbitrary file with generated write settings and scan expressions.

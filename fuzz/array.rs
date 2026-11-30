@@ -384,7 +384,6 @@ impl FuzzArrayAction {
                     (Action::Sum, ExpectedValue::Scalar(sum_result))
                 }
                 ActionType::MinMax => {
-                    // MinMax - returns a scalar, does NOT update current_array (terminal operation)
                     let current_array_canonical = current_array
                         .clone()
                         .execute::<Canonical>(&mut ctx)
@@ -394,7 +393,6 @@ impl FuzzArrayAction {
                     (Action::MinMax, ExpectedValue::MinMax(min_max_result))
                 }
                 ActionType::FillNull => {
-                    // FillNull - returns an array, updates current_array
                     if !current_array.dtype().nullability().is_nullable() {
                         return Err(EmptyChoose);
                     }
@@ -415,7 +413,6 @@ impl FuzzArrayAction {
                         return Err(EmptyChoose);
                     }
 
-                    // Compute expected result on canonical form
                     let current_array_canonical = current_array
                         .clone()
                         .execute::<Canonical>(&mut ctx)
@@ -423,7 +420,6 @@ impl FuzzArrayAction {
                     let expected_result =
                         fill_null_canonical_array(current_array_canonical, &fill_value, &mut ctx)
                             .vortex_expect("fill_null_canonical_array should succeed in fuzz test");
-                    // Update current_array to the result for chaining
                     current_array = expected_result.clone();
                     (
                         Action::FillNull(fill_value),
@@ -431,12 +427,10 @@ impl FuzzArrayAction {
                     )
                 }
                 ActionType::Mask => {
-                    // Mask - returns an array, updates current_array
                     let mask = (0..current_array.len())
                         .map(|_| bool::arbitrary(u))
                         .collect::<arbitrary::Result<Vec<_>>>()?;
 
-                    // Compute expected result on canonical form
                     let current_array_canonical = current_array
                         .clone()
                         .execute::<Canonical>(&mut ctx)
@@ -447,7 +441,6 @@ impl FuzzArrayAction {
                         &mut ctx,
                     )
                     .vortex_expect("mask_canonical_array should succeed in fuzz test");
-                    // Update current_array to the result for chaining
                     current_array = expected_result.clone();
                     (
                         Action::Mask(Mask::from_iter(mask)),
@@ -469,7 +462,6 @@ impl FuzzArrayAction {
                         .unique()
                         .collect::<Vec<_>>();
 
-                    // Compute expected scalars using the baseline implementation
                     let expected_scalars: Vec<Scalar> = indices_vec
                         .iter()
                         .map(|&idx| {
@@ -516,35 +508,24 @@ fn actions_for_dtype(dtype: &DType) -> HashSet<ActionType> {
             ]
             .into()
         }
-        DType::Bool(_) | DType::Primitive(..) | DType::Decimal(..) => {
-            // These support all actions
-            ActionType::iter().collect()
-        }
-        DType::Utf8(_) | DType::Binary(_) => {
-            // Utf8/Binary supports everything except Sum and FillNull
-            // Actions: Compress, Slice, Take, SearchSorted, Filter, Compare, Cast, MinMax, Mask, ScalarAt
-            [
-                Compress,
-                Slice,
-                Take,
-                SearchSorted,
-                Filter,
-                Compare,
-                Cast,
-                MinMax,
-                Mask,
-                ScalarAt,
-            ]
-            .into()
-        }
+        DType::Bool(_) | DType::Primitive(..) | DType::Decimal(..) => ActionType::iter().collect(),
+        DType::Utf8(_) | DType::Binary(_) => [
+            Compress,
+            Slice,
+            Take,
+            SearchSorted,
+            Filter,
+            Compare,
+            Cast,
+            MinMax,
+            Mask,
+            ScalarAt,
+        ]
+        .into(),
         DType::List(..) | DType::FixedSizeList(..) => {
-            // List supports: Compress, Slice, Take, Filter, MinMax, Mask, ScalarAt
-            // Does NOT support: SearchSorted, Compare, Cast, Sum, FillNull
             [Compress, Slice, Take, Filter, MinMax, Mask, ScalarAt].into()
         }
         DType::Struct(sdt, _) => {
-            // Struct supports: Compress, Slice, Take, Filter, MinMax, Mask, ScalarAt
-            // Does NOT support: SearchSorted (requires scalar comparison), Compare, Cast, Sum, FillNull
             let struct_actions = [Compress, Slice, Take, Filter, MinMax, Mask, ScalarAt];
             sdt.fields()
                 .map(|child| actions_for_dtype(&child))
@@ -554,7 +535,6 @@ fn actions_for_dtype(dtype: &DType) -> HashSet<ActionType> {
         }
         DType::Map(..) => [Compress, Slice, Take, Filter, Mask, ScalarAt].into(),
         DType::Union(..) => vortex_panic!("TODO(connor)[Union]: unimplemented"),
-        // Currently, no support at all
         DType::Variant(_) => unreachable!("Variant dtype shouldn't be fuzzed"),
         DType::Extension(_) => {
             // Extension types delegate to storage dtype, support most operations
@@ -587,7 +567,6 @@ fn random_action_from_list(
     u.choose_iter(actions).copied()
 }
 
-/// Compress an array using the given strategy.
 #[cfg(feature = "zstd")]
 pub fn compress_array(
     array: &ArrayRef,
@@ -606,7 +585,6 @@ pub fn compress_array(
     }
 }
 
-/// Compress an array using the given strategy (only Default).
 #[cfg(not(feature = "zstd"))]
 pub fn compress_array(
     array: &ArrayRef,
@@ -657,7 +635,7 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
             }
             Action::Take(indices) => {
                 if indices.is_empty() {
-                    return Ok(false); // Reject
+                    return Ok(false);
                 }
                 current_array = current_array
                     .take(indices)
@@ -747,7 +725,7 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
             }
         }
     }
-    Ok(true) // Keep in corpus
+    Ok(true)
 }
 
 #[expect(clippy::result_large_err)]
@@ -835,7 +813,6 @@ pub fn assert_array_eq(
     Ok(())
 }
 
-/// Assert two scalars are equal.
 #[expect(clippy::result_large_err)]
 pub fn assert_scalar_eq(lhs: &Scalar, rhs: &Scalar, step: usize) -> VortexFuzzResult<()> {
     if lhs != rhs {
@@ -849,7 +826,6 @@ pub fn assert_scalar_eq(lhs: &Scalar, rhs: &Scalar, step: usize) -> VortexFuzzRe
     Ok(())
 }
 
-/// Assert two min/max results are equal.
 #[expect(clippy::result_large_err)]
 pub fn assert_min_max_eq(
     lhs: Option<&MinMaxResult>,
@@ -1755,7 +1731,6 @@ fn mask_canonical_array(
             builder.finish()
         }
         Canonical::Extension(array) => {
-            // Recursively mask the storage array
             let storage_canonical = array.storage_array().clone().execute::<Canonical>(ctx)?;
             let masked_storage = mask_canonical_array(storage_canonical, mask, ctx)
                 .vortex_expect("mask_canonical_array should succeed in fuzz test");

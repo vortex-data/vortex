@@ -114,7 +114,6 @@ static SEED_SCALAR_VALUE_PROTO_BYTES: LazyLock<Vec<u8>> = LazyLock::new(|| {
         .encode_to_vec()
 });
 
-/// Which wire boundary to exercise.
 #[derive(Debug, Clone, Copy)]
 enum WireTarget {
     /// `vortex-ipc` message readers.
@@ -134,12 +133,9 @@ impl<'a> Arbitrary<'a> for WireTarget {
     }
 }
 
-/// Fuzz input for untrusted wire-format decoding safety.
 #[derive(Debug)]
 struct FuzzWireSafety {
-    /// Wire boundary to exercise.
     target: WireTarget,
-    /// Raw or mutated wire payload bytes.
     payload: Vec<u8>,
 }
 
@@ -238,14 +234,12 @@ fn fuzz_expr_proto_bytes(bytes: &[u8]) {
     }
 }
 
-/// Feed untrusted bytes into protobuf `Scalar` deserialization.
 fn fuzz_scalar_proto_bytes(bytes: &[u8]) {
     if let Ok(proto) = pb_scalar::Scalar::decode(bytes) {
         drop(Scalar::from_proto(&proto, &SESSION));
     }
 }
 
-/// Feed untrusted bytes into protobuf `ScalarValue` deserialization.
 fn fuzz_scalar_value_proto_bytes(bytes: &[u8]) {
     drop(ScalarValue::from_proto_bytes(
         bytes,
