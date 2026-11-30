@@ -724,6 +724,51 @@ mod tests {
         Ok(())
     }
 
+    /// Registering one placed reader again while a registration lives returns that registration,
+    /// so its scans share one driver and one set of retained segments; once every handle drops,
+    /// or with another scheduler, it registers afresh.
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn placed_readers_share_a_live_registration() -> VortexResult<()> {
+        use vortex_metrics::DefaultMetricsRegistry;
+
+        use super::PlacedSegments;
+        use crate::runtime::tokio::TokioRuntime;
+        use crate::segments::RequestMetrics;
+
+        let locations: Arc<[SegmentLocation]> = Arc::from([SegmentLocation {
+            offset: 0,
+            length: 4,
+            alignment: Alignment::none(),
+        }]);
+        let placed = Arc::new(PlacedSegments::new(
+            Arc::new(ByteBuffer::from(vec![0u8; 4])),
+            TokioRuntime::current(),
+            RequestMetrics::new(&DefaultMetricsRegistry::default(), vec![]),
+        ));
+        let register = |scheduler: &IoScheduler| {
+            scheduler.register(
+                Arc::clone(&locations),
+                SegmentReader::Placed(Arc::clone(&placed)),
+                0,
+            )
+        };
+
+        let scheduler = IoScheduler::default();
+        let first = register(&scheduler)?;
+        let second = register(&scheduler)?;
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let id = first.id();
+        drop((first, second));
+        let third = register(&scheduler)?;
+        assert_ne!(third.id(), id);
+
+        let other = register(&IoScheduler::default())?;
+        assert!(!Arc::ptr_eq(&third, &other));
+        Ok(())
+    }
+
     /// A dropped source leaves the scheduler, and a request for it fails.
     #[test]
     fn dropped_sources_unregister() -> VortexResult<()> {
