@@ -36,15 +36,13 @@ use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex_cuda_driver::CudaFunction;
-use vortex_cuda_driver::DevicePtr;
 use vortex_cuda_driver::DeviceRepr;
 use vortex_cuda_driver::LaunchConfig;
 use vortex_cuda_driver::PushKernelArg;
-use vortex_cuda_driver::SyncOnDrop;
 use vortex_cuda_driver::sys::CUdevice_attribute;
 
-use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
+use crate::CudaReadGuards;
 use crate::executor::CudaExecutionCtx;
 
 pub(crate) mod plan_builder;
@@ -489,23 +487,13 @@ impl MaterializedPlan {
         };
 
         // The packed dispatch plan stores raw input/patch pointers, so those buffers are not
-        // passed through `LaunchArgs` as `CudaView`s. Record reads explicitly so their drops are
-        // ordered after this kernel launch on `stream`. The read records borrow from the views,
-        // so keep both alive until after the kernel is enqueued.
-        let device_buffer_views = self
-            .device_buffers
-            .iter()
-            .map(|buffer| buffer.cuda_view::<u8>())
-            .collect::<VortexResult<Vec<_>>>()?;
+        // passed through `LaunchArgs` as `CudaView`s. Track reads explicitly across launch so
+        // cross-stream frees wait for this kernel to finish reading them.
         let stream = ctx.stream().clone();
-        let device_buffer_read_records = device_buffer_views
-            .iter()
-            .map(|view| {
-                view.device_ptr(&stream)
-                    .map(|(_, record)| record)
-                    .map_err(|e| vortex_err!("dynamic dispatch input pointer: {e}"))
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
+        let mut guards = CudaReadGuards::with_capacity(self.device_buffers.len());
+        for buffer in &self.device_buffers {
+            guards.track_read(buffer, &stream)?;
+        }
 
         let array_len_u64 = len as u64;
 
@@ -514,15 +502,7 @@ impl MaterializedPlan {
             args.arg(&array_len_u64);
             args.arg(self.dispatch_plan.kernel_param());
         });
-
-        let finish_result = SyncOnDrop::finish_all(device_buffer_read_records)
-            .map_err(|e| vortex_err!("dynamic dispatch buffer tracking: {e}"));
-        launch_result.inspect_err(|_| {
-            if let Err(error) = &finish_result {
-                tracing::error!(%error, "Failed to track dynamic dispatch buffers after launch failure");
-            }
-        })?;
-        finish_result?;
+        guards.finish_after(launch_result, "dynamic dispatch buffers")?;
 
         let output = CudaDeviceBuffer::new(output)?;
         Ok(Canonical::Primitive(PrimitiveArray::from_buffer_handle(
@@ -701,7 +681,7 @@ mod tests {
         let cuda_ctx = CudaSession::create_execution_ctx(&cuda_session())?;
         let packed = bitpacked.packed().clone();
         let device_input = cuda_ctx.ensure_on_device(packed)?;
-        let input_ptr = device_input.cuda_device_ptr(cuda_ctx.stream())?;
+        let (input_ptr, read_guard) = device_input.cuda_device_ptr(cuda_ctx.stream())?;
 
         let scalar_ops: Vec<ScalarOp> = references
             .iter()
@@ -718,6 +698,7 @@ mod tests {
         );
 
         let actual = run_dynamic_dispatch_plan(&cuda_ctx, len, &plan, SMEM_TILE_SIZE * 4)?;
+        read_guard.finish()?;
         assert_eq!(actual, expected);
 
         Ok(())

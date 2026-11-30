@@ -11,11 +11,13 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_array::dtype::PType;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
+use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
@@ -33,9 +35,6 @@ use crate::schemes::integer::IntDictScheme;
 use crate::schemes::integer::IntRLEScheme;
 use crate::schemes::integer::RunEndScheme;
 use crate::schemes::integer::SparseScheme as IntSparseScheme;
-
-/// The smallest estimated ratio of the dense list's size to the sparse one's worth encoding for.
-const MIN_ESTIMATED_RATIO: f64 = 1.1;
 
 /// Sparse encoding of a fixed-size list that stores only its valid rows.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -81,13 +80,19 @@ impl Scheme for FixedSizeListSparseScheme {
         ]
     }
 
-    /// Compares the list's size with the valid rows plus their bit-packed positions.
+    /// Competes against dense element compression on the shared sample. When the sample hits only
+    /// nulls (such as very sparse lists), falls back to the validity-based ratio so sparse
+    /// encoding can still be chosen. Skips when already compressing a sample so nested nullable
+    /// fixed-size lists do not branch exponentially during outer sample trials.
     fn expected_compression_ratio(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
+        if compress_ctx.is_sample() {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
         let array = data.array();
         let len = array.len();
         let Ok(mask) = validity_mask(array, exec_ctx) else {
@@ -98,16 +103,35 @@ impl Scheme for FixedSizeListSparseScheme {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
 
-        let dense_bytes = array.nbytes() as f64;
-        let row_bytes = dense_bytes / len as f64;
-        let index_bytes = f64::from(usize::BITS - (len - 1).leading_zeros()) / 8.0;
-        let sparse_bytes = valid as f64 * (row_bytes + index_bytes);
+        CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
+            move |compressor, data, best_so_far, compress_ctx, exec_ctx| {
+                let score = compressor.estimate_with_sample(
+                    &FixedSizeListSparseScheme,
+                    data,
+                    compress_ctx,
+                    exec_ctx,
+                )?;
+                if let Some(ratio) = score.finite_ratio() {
+                    return Ok(EstimateVerdict::Ratio(ratio));
+                }
+                if best_so_far.is_some() {
+                    return Ok(EstimateVerdict::Skip);
+                }
 
-        let ratio = dense_bytes / sparse_bytes;
-        if ratio < MIN_ESTIMATED_RATIO {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        }
-        CompressionEstimate::Verdict(EstimateVerdict::Ratio(ratio))
+                // Every sampled row was null, so neither sparse nor dense produced a sample
+                // estimate. Fall back to the validity-based ratio so very sparse lists can still
+                // pick sparse.
+                let dense_bytes = data.array().nbytes() as f64;
+                let row_bytes = dense_bytes / len as f64;
+                let index_width =
+                    PType::min_unsigned_ptype_for_value(len as u64).byte_width() as f64;
+                let sparse_bytes = valid as f64 * (row_bytes + index_width);
+                if sparse_bytes >= dense_bytes {
+                    return Ok(EstimateVerdict::Skip);
+                }
+                Ok(EstimateVerdict::Ratio(dense_bytes / sparse_bytes))
+            },
+        )))
     }
 
     /// Children: values=0, the valid rows, and indices=1, their positions.

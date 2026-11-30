@@ -126,10 +126,7 @@ impl ScanBuilder {
     pub fn prepare(self) -> VortexResult<PreparedScan> {
         let file = self.file;
         let cache = file.cache.unwrap_or_default();
-        let root = match cache.root() {
-            Some(root) => root,
-            None => cache.insert_root(file.root.get()?.clone()),
-        };
+        let root = cache.root(|| Ok(file.root.get()?.clone()))?;
         let row_count = root.row_count();
         let filtered_chunk_rows = self
             .filter
@@ -138,35 +135,27 @@ impl ScanBuilder {
             .transpose()?;
         let filter = self
             .filter
-            .map(|filter| -> VortexResult<_> {
+            .map(|filter| {
                 let skip = self.skip_unselective_dynamic;
-                match cache.filter_plans(&filter, skip) {
-                    Some(plans) => Ok(plans),
-                    None => {
-                        let plans = Arc::new(FilterPlans::new(
-                            filter.clone(),
-                            &root,
-                            &self.session,
-                            skip,
-                        )?);
-                        Ok(cache.insert_filter_plans(filter, plans))
-                    }
-                }
+                cache.filter_plans(&filter, skip, || {
+                    Ok(Arc::new(FilterPlans::new(
+                        filter.clone(),
+                        &root,
+                        &self.session,
+                        skip,
+                    )?))
+                })
             })
             .transpose()?;
         // Optimizing drops the zone tables a projection never reads and keeps the chunks of a
         // chunked column lazy, so an identity projection is optimized like any other.
         let identity = self.projection.is_root() && self.projection.dtype() == root.dtype();
-        let projection = match cache.projection(&self.projection) {
-            Some(plan) => plan,
-            None => {
-                let plan = optimize(
-                    plan_row_idx_expression(self.projection.clone(), root, &self.session)?,
-                    &self.session,
-                )?;
-                cache.insert_projection(self.projection, plan)
-            }
-        };
+        let projection = cache.projection(&self.projection, || {
+            optimize(
+                plan_row_idx_expression(self.projection.clone(), root, &self.session)?,
+                &self.session,
+            )
+        })?;
         let chunk_rows = if let Some(rows) = filtered_chunk_rows {
             rows
         } else if identity {
@@ -174,10 +163,7 @@ impl ScanBuilder {
         } else {
             MAX_ROWS_PER_CHUNK
         };
-        let ranges = match cache.ranges() {
-            Some(ranges) => ranges,
-            None => cache.insert_ranges(segment_ranges(&file.locations)),
-        };
+        let ranges = cache.ranges(|| segment_ranges(&file.locations));
         let values = cache.values();
         Ok(PreparedScan {
             session: self.session,
@@ -203,17 +189,21 @@ pub(crate) fn filtered_rows_per_chunk(
 ) -> VortexResult<usize> {
     let mut fields = referenced_field_paths(projection)?;
     fields.extend(referenced_field_paths(filter)?);
-    let mut fields = fields.into_iter();
-    let first = fields.next();
-    // A scan of one fixed-width field is cheap enough that smaller chunks mainly add setup.
-    // Wider and variable-width scans need more chunks to avoid long tails on a few workers.
-    let narrow = fields.next().is_none()
-        && first
-            .and_then(|field| field.resolve(dtype.clone()))
-            .is_some_and(|dtype| matches!(dtype, DType::Primitive(..) | DType::Bool(..)));
+    // At a million rows per chunk, a budget of 32 bytes per row targets 32 MiB of values.
+    // Keep smaller chunks for constant-only scans and scans with wide or variable-width fields.
+    let mut fields = fields.into_iter().peekable();
+    let narrow = fields.peek().is_some()
+        && fields
+            .try_fold(32usize, |remaining, field| {
+                remaining.checked_sub(field.resolve(dtype.clone())?.element_size()?)
+            })
+            .is_some();
     Ok(if narrow {
         128 * ROW_BLOCK_SIZE
     } else {
         FILTERED_ROWS_PER_CHUNK
     })
 }
+
+#[cfg(test)]
+mod tests;

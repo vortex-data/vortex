@@ -181,9 +181,10 @@ impl CascadingCompressor {
         let compressed_elems =
             self.compress_with_ctx(list_array.elements(), compress_ctx.fresh_root(), exec_ctx)?;
 
-        // Record the root scheme with the offsets child index so root exclusion rules apply.
+        // Start from a fresh root context (preserving sampling mode) so root exclusion rules
+        // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
         let offset_ctx = compress_ctx
-            .clone()
+            .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
         let list_offsets_primitive = list_array
             .offsets()
@@ -221,8 +222,10 @@ impl CascadingCompressor {
         let compressed_elems =
             self.compress_with_ctx(list_view.elements(), compress_ctx.fresh_root(), exec_ctx)?;
 
+        // Start from a fresh root context (preserving sampling mode) so root exclusion rules
+        // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
         let offset_ctx = compress_ctx
-            .clone()
+            .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
         let list_view_offsets_primitive = list_view
             .offsets()
@@ -236,7 +239,7 @@ impl CascadingCompressor {
         )?;
 
         let sizes_ctx = compress_ctx
-            .clone()
+            .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::SIZES);
         let list_view_sizes_primitive = list_view
             .sizes()
