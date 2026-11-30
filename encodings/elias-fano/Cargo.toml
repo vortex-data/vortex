@@ -29,6 +29,10 @@ vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-fastlanes = { workspace = true }
 
 [[bench]]
+name = "elias_fano_decode"
+harness = false
+
+[[bench]]
 name = "unary"
 harness = false
 
