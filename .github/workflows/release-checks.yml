@@ -805,7 +805,6 @@ jobs:
     name: "Notify nightly failure"
     needs:
       - python-wheel-build
-      - rust-publish-dry-run
       - compat-check
       - rust-test-musl
       - check-min-deps
