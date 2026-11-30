@@ -249,21 +249,19 @@ impl ArrowExport {
             return Ok(Self::Chunked(chunks, arrow_field));
         }
 
-        let export_field = match target_field {
-            Some(field) => Some(field),
+        let (arrow_field, keep_field) = match target_field {
+            Some(field) => (field, true),
             None => {
                 let default_field = session()
                     .arrow()
                     .default_arrow_export_field(array.dtype())?;
-                default_field
-                    .extension_type_name()
-                    .is_some()
-                    .then_some(default_field)
+                let has_ext = default_field.extension_type_name().is_some();
+                (default_field, has_ext)
             }
         };
         let arrow_array =
-            array.execute_arrow(export_field.as_ref(), &mut session().create_execution_ctx())?;
-        Ok(Self::Single(arrow_array, export_field))
+            array.execute_arrow(Some(&arrow_field), &mut session().create_execution_ctx())?;
+        Ok(Self::Single(arrow_array, keep_field.then_some(arrow_field)))
     }
 
     /// Give the Arrow data to pyarrow, as a ``pyarrow.ChunkedArray`` for chunks.
