@@ -3,16 +3,16 @@
 
 # Float operations tests - derived from vortex-duckdb vortex_scan_test.rs
 
-include ./setup.slt.no
-
 # Create a file with float data
 query I
-COPY (SELECT CAST(val AS DOUBLE) AS val FROM (VALUES (1.5), (-2.5), (0.0), (42.42)) AS t(val)) TO '${WORK_DIR}/floats.vortex';
+COPY (SELECT CAST(val AS DOUBLE) AS val
+    FROM (VALUES (1.5), (-2.5), (0.0), (42.42)) AS t(val))
+TO '${TMP_FILE}';
 ----
 4
 
 # Test COUNT with filter on floats
 query I
-SELECT COUNT(*) FROM '${WORK_DIR}/floats.vortex' WHERE val > 0;
+SELECT COUNT(*) FROM '${TMP_FILE}' WHERE val > 0;
 ----
 2
