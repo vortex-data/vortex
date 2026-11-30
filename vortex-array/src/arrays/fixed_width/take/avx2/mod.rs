@@ -64,7 +64,7 @@ pub(super) unsafe fn take_avx2<V: FixedWidthTakeValue, I: UnsignedPType>(
             match_each_unsigned_integer_ptype!(I::PTYPE, |Idx| {
                 // SAFETY: `Idx` has the same `PTYPE` as `I`, so this is a no-op reinterpret of the
                 // index slice into the concrete type the gather impl is keyed on.
-                let indices = unsafe { std::mem::transmute::<&[I], &[Idx]>(indices) };
+                let indices = unsafe { std::slice::from_raw_parts(indices.as_ptr().cast::<Idx>(), indices.len()) };
                 exec_take::<V, $lane, Idx, Avx2Gather>(buffer, indices, allocator)
             })
         }};

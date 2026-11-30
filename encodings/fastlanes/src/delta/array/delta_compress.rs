@@ -56,22 +56,23 @@ where
 
     // Allocate result arrays.
     let mut bases = BufferMut::with_capacity(bases_len);
-    let mut deltas = BufferMut::zeroed(padded_len);
-    let (output_deltas, _) = deltas.as_mut_slice().as_chunks_mut::<FL_CHUNK_SIZE>();
+    let mut deltas = BufferMut::with_capacity(padded_len);
+    let mut output = [T::default(); FL_CHUNK_SIZE];
 
     // Loop over all full 1024-element chunks.
     let transpose = TransposeKernel::transpose(Level::new());
     let mut transposed: [T; FL_CHUNK_SIZE] = [T::default(); FL_CHUNK_SIZE];
-    let mut process_chunk = |input: &[T; FL_CHUNK_SIZE], output: &mut [T; FL_CHUNK_SIZE]| {
+    let mut process_chunk = |input: &[T; FL_CHUNK_SIZE]| {
         transpose.apply(input, &mut transposed);
         let base = transposed
             .first_chunk::<LANES>()
             .vortex_expect("lanes fit in a FastLanes chunk");
         bases.extend_from_slice(base);
-        Delta::delta(&transposed, base, output);
+        Delta::delta(&transposed, base, &mut output);
+        deltas.extend_from_slice(&output);
     };
-    for (chunk, output) in full_chunks.iter().zip(output_deltas.iter_mut()) {
-        process_chunk(chunk, output);
+    for chunk in full_chunks {
+        process_chunk(chunk);
     }
 
     // Pad the remainder to 1024 elements and process as a full chunk.
@@ -80,7 +81,7 @@ where
         // huge wrapping deltas in the padded tail (same rationale as RLE compression).
         let mut padded_chunk = [last; FL_CHUNK_SIZE];
         padded_chunk[..remainder.len()].copy_from_slice(remainder);
-        process_chunk(&padded_chunk, &mut output_deltas[full_chunks.len()]);
+        process_chunk(&padded_chunk);
     }
 
     assert_eq!(bases.len(), bases_len);

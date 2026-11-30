@@ -172,23 +172,27 @@ where
         num_chunks,
     };
 
-    let mut buffer = BufferMut::<V>::zeroed(num_chunks * FL_CHUNK_SIZE);
-    let (out_buf, _) = buffer.as_mut_slice().as_chunks_mut::<FL_CHUNK_SIZE>();
+    let mut buffer = BufferMut::<V>::with_capacity(num_chunks * FL_CHUNK_SIZE);
 
     let indices = rle.indices;
     assert!(indices.len().is_multiple_of(FL_CHUNK_SIZE));
     let decoded = size_of::<I>() == 1
         && match DeltaIndices::try_new(&indices, ctx)? {
-            Some(delta) => delta.decode(&chunks, out_buf)?,
+            Some(delta) => delta.decode(&chunks, &mut buffer)?,
             None => false,
         };
     if !decoded {
+        buffer.truncate(0);
         match ChunkedBitPacked::try_new(indices) {
-            Ok(bp) => decode_bitpacked_indices::<V, I>(&bp, &chunks, out_buf, ctx)?,
-            Err(indices) => decode_primitive_indices::<V, I>(indices, &chunks, out_buf, ctx)?,
+            Ok(bp) => decode_bitpacked_indices::<V, I>(&bp, &chunks, &mut buffer, ctx)?,
+            Err(indices) => decode_primitive_indices::<V, I>(indices, &chunks, &mut buffer, ctx)?,
         }
     }
 
+    vortex_ensure!(
+        buffer.len() == num_chunks * FL_CHUNK_SIZE,
+        "incomplete RLE indices"
+    );
     Ok(PrimitiveArray::new(
         buffer.freeze().slice(rle.offset..(rle.offset + rle.len)),
         rle.validity,
@@ -287,7 +291,7 @@ where
 fn decode_primitive_indices<V, I>(
     indices: ArrayRef,
     chunks: &ChunkValues<'_, V>,
-    out_buf: &mut [[V; FL_CHUNK_SIZE]],
+    output: &mut BufferMut<V>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()>
 where
@@ -299,14 +303,16 @@ where
     // `None` means every position is valid.
     let validity_bits = (!validity.all_true()).then(|| validity.to_bit_buffer());
     let (indices_sl, _) = indices.as_slice::<I>().as_chunks::<FL_CHUNK_SIZE>();
-    for (chunk_idx, (chunk_indices, out)) in indices_sl.iter().zip(out_buf.iter_mut()).enumerate() {
+    let mut out = [V::default(); FL_CHUNK_SIZE];
+    for (chunk_idx, chunk_indices) in indices_sl.iter().take(chunks.num_chunks).enumerate() {
         decode_chunk(
             chunks,
             chunk_idx,
             chunk_indices,
             validity_bits.as_ref(),
-            out,
+            &mut out,
         )?;
+        output.extend_from_slice(&out);
     }
     Ok(())
 }
@@ -373,7 +379,7 @@ impl ChunkedBitPacked {
 fn decode_bitpacked_indices<V, I>(
     bp: &ChunkedBitPacked,
     chunks: &ChunkValues<'_, V>,
-    out_buf: &mut [[V; FL_CHUNK_SIZE]],
+    output: &mut BufferMut<V>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()>
 where
@@ -391,12 +397,13 @@ where
     let packed = array.packed_slice::<I>();
 
     let mut scratch = [I::default(); FL_CHUNK_SIZE];
+    let mut out = [V::default(); FL_CHUNK_SIZE];
     let mut result = Ok(());
     let mut decode_packed = |packed: &[I], bit_width: usize, range: Range<usize>| {
         let Some(chunk_idx) = (range.start / FL_CHUNK_SIZE).checked_sub(bp.chunks.start) else {
             return;
         };
-        if result.is_err() || chunk_idx >= out_buf.len().min(bp.chunks.len()) {
+        if result.is_err() || chunk_idx >= chunks.num_chunks.min(bp.chunks.len()) {
             return;
         }
         // SAFETY: the BitPacked helpers hand out one whole chunk packed at `bit_width`, and
@@ -407,8 +414,9 @@ where
             chunk_idx,
             &scratch,
             validity_bits.as_ref(),
-            &mut out_buf[chunk_idx],
-        );
+            &mut out,
+        )
+        .map(|()| output.extend_from_slice(&out));
     };
     match array.bit_widths() {
         BitWidthsView::Global(bit_width) => {
@@ -481,20 +489,22 @@ impl DeltaIndices {
     /// Null positions repeat the preceding valid index, so they are decoded like the rest and
     /// masked by the validity. If corrupt data puts an out-of-bounds index under a null, the
     /// indices are left to the caller, which ignores null positions.
-    fn decode<V: RLE + Copy>(
+    fn decode<V: RLE + NativePType>(
         &self,
         chunks: &ChunkValues<'_, V>,
-        out_buf: &mut [[V; FL_CHUNK_SIZE]],
+        output: &mut BufferMut<V>,
     ) -> VortexResult<bool> {
         let (bases, _) = self.bases.as_slice::<u8>().as_chunks::<U8_LANES>();
         let deltas = self
             .deltas
             .as_ref()
             .map(|bp| bp.packed_slice::<u8>().as_chunks::<U8_LANES>().0);
-        for (chunk_idx, out) in out_buf.iter_mut().enumerate() {
+        let mut out = [V::default(); FL_CHUNK_SIZE];
+        for chunk_idx in 0..chunks.num_chunks {
             let (chunk_values, num_chunk_values) = chunks.chunk(chunk_idx)?;
             if num_chunk_values == 1 {
                 out.fill(chunk_values[0]);
+                output.extend_from_slice(&out);
                 continue;
             }
             let chunk_bases = &bases[chunk_idx];
@@ -512,7 +522,8 @@ impl DeltaIndices {
             }
             // SAFETY: every lane's last index is below `num_chunk_values`, which the offset
             // validation bounds by `chunk_values.len()`.
-            unsafe { V::decode_delta_unchecked(chunk_values, chunk_bases, chunk_deltas, out) };
+            unsafe { V::decode_delta_unchecked(chunk_values, chunk_bases, chunk_deltas, &mut out) };
+            output.extend_from_slice(&out);
         }
         Ok(true)
     }

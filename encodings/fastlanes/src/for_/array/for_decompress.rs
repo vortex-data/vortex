@@ -322,8 +322,7 @@ fn fused_unpack<
 
 /// Unpack each chunk of `bp` into `output` and add the chunk's reference.
 ///
-/// Full chunks unpack straight into `output`. A partial first or last chunk unpacks into a scratch
-/// chunk, and only its values in `output` are copied over.
+/// The FastLanes kernel takes initialized storage. Reuse one chunk across kernel calls.
 fn unpack_chunks<
     T: PhysicalPType<Physical: FoR + BitPacking> + AsPrimitive<T::Physical> + WrappingAdd,
 >(
@@ -334,20 +333,15 @@ fn unpack_chunks<
 ) -> VortexResult<()> {
     let offset = usize::from(bp.offset());
     let output = physical_output(output);
-    let mut scratch = [const { MaybeUninit::<T::Physical>::uninit() }; FL_CHUNK_SIZE];
+    let mut scratch = [T::Physical::default(); FL_CHUNK_SIZE];
     let mut unpack_chunk = |packed: &[T::Physical], bit_width: usize, range: Range<usize>| {
         let reference = chunk_reference(range.start / FL_CHUNK_SIZE).as_();
         // `range` counts from the start of the first chunk, and the output starts at `offset`.
         let skip = offset.saturating_sub(range.start);
         let dst = &mut output[range.start + skip - offset..range.end - offset];
-        if dst.len() == FL_CHUNK_SIZE {
-            // SAFETY: `packed` holds one chunk at `bit_width` and `dst` has room for a chunk.
-            unsafe { unfor_pack_into(bit_width, packed, reference, dst) };
-        } else {
-            // SAFETY: as above, with `scratch` as the destination.
-            unsafe { unfor_pack_into(bit_width, packed, reference, &mut scratch) };
-            dst.copy_from_slice(&scratch[skip..range.len()]);
-        }
+        // SAFETY: the packed input and the scratch output each cover one chunk.
+        unsafe { T::Physical::unchecked_unfor_pack(bit_width, packed, reference, &mut scratch) };
+        dst.write_copy_of_slice(&scratch[skip..range.len()]);
     };
     let packed = bp.packed_slice::<T::Physical>();
     match bp.bit_widths() {
@@ -363,25 +357,6 @@ fn unpack_chunks<
             for_each_packed_block::<T, _>(packed, &offsets, offset, bp.len(), unpack_chunk);
             Ok(())
         }
-    }
-}
-
-/// Unpack one chunk into `dst` and add `reference` to every value.
-///
-/// # Safety
-///
-/// `packed` must hold one chunk at `bit_width`, and `dst` must have room for a full chunk.
-#[inline]
-unsafe fn unfor_pack_into<T: FoR>(
-    bit_width: usize,
-    packed: &[T],
-    reference: T,
-    dst: &mut [MaybeUninit<T>],
-) {
-    dst.fill(MaybeUninit::new(T::zero()));
-    // SAFETY: every slot is initialized above and the caller guarantees both chunk lengths.
-    unsafe {
-        T::unchecked_unfor_pack(bit_width, packed, reference, dst.assume_init_mut());
     }
 }
 
