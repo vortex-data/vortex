@@ -49,11 +49,8 @@ use crate::kernel::ExecuteParentKernel;
 use crate::matcher::Matcher;
 use crate::optimizer::reduce_parent_with_kernels;
 use crate::optimizer::rules::ArrayParentReduceRule;
+use crate::scalar_fn::ScalarFnRef;
 use crate::scalar_fn::ScalarFnVTable;
-use crate::support::ArraySupport;
-use crate::support::DeclareSupport;
-use crate::support::ScalarFnSupport;
-use crate::support::SupportExplanation;
 
 /// Shared hasher used to combine `(outer, child)` tuples into registry keys.
 static FN_HASHER: LazyLock<DefaultHashBuilder> = LazyLock::new(DefaultHashBuilder::default);
@@ -67,6 +64,11 @@ pub(crate) trait DynReduceParentKernel: Debug + Send + Sync + 'static {
         parent: &ArrayRef,
         child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>>;
+
+    /// See [`ArrayParentReduceRule::supports`].
+    fn supports(&self, _metadata: &dyn Any, _children: &[DType]) -> bool {
+        false
+    }
 }
 
 pub(crate) type ReduceParentKernelRef = &'static dyn DynReduceParentKernel;
@@ -157,6 +159,10 @@ where
         };
         self.rule.reduce_parent(child, parent, child_idx)
     }
+
+    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> bool {
+        self.rule.supports(metadata, children)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
@@ -200,6 +206,11 @@ pub trait DynExecuteParentKernel: Debug + Send + Sync + 'static {
         child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>>;
+
+    /// See [`ExecuteParentKernel::supports`].
+    fn supports(&self, _metadata: &dyn Any, _children: &[DType]) -> bool {
+        false
+    }
 }
 
 pub(crate) type ExecuteParentKernelRef = Arc<dyn DynExecuteParentKernel>;
@@ -248,25 +259,11 @@ where
 
         self.kernel.execute_parent(child, parent, child_idx, ctx)
     }
-}
 
-impl<V, K> DeclareSupport for RegisteredExecuteParentKernel<V, K>
-where
-    V: VTable,
-    K: ExecuteParentKernel<V>,
-{
-    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> Option<bool> {
-        // Only a kernel on the canonical encoding of the first child declares support. Kernels
-        // on other encodings are fast paths.
-        if canonical_encoding_id(children.first()?)? != self._child.id() {
-            return None;
-        }
+    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> bool {
         self.kernel.supports(metadata, children)
     }
 }
-
-/// Support declarations keyed by the id of the parent they are about.
-type SupportDeclarations = HashMap<Id, Box<[Arc<dyn DeclareSupport>]>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 #[repr(transparent)]
@@ -321,15 +318,13 @@ impl ReduceParent<AnyScalarFn> for AnyScalarFn {
     }
 }
 
-/// Session-scoped registry of parent-reduce rules, execute-parent kernels, and the declarations
-/// of which child dtypes each parent supports.
+/// Session-scoped registry of parent-reduce rules and execute-parent kernels.
 ///
 /// Kernels registered for the same parent and child are tried in registration order.
 #[derive(Clone, Debug)]
 pub struct ArrayKernels {
     reduce_parent: Arc<ArcSwap<ParentReduceKernels>>,
     execute_parent: Arc<ArcSwap<ParentExecutionKernels>>,
-    support: Arc<ArcSwap<SupportDeclarations>>,
 }
 
 impl Default for ArrayKernels {
@@ -344,7 +339,6 @@ impl ArrayKernels {
         Self {
             reduce_parent: Arc::default(),
             execute_parent: Arc::default(),
-            support: Arc::default(),
         }
     }
 
@@ -444,73 +438,11 @@ impl ArrayKernels {
         K: ExecuteParentKernel<V>,
     {
         let child_id = child.id();
-        let registered = Arc::new(RegisteredExecuteParentKernel {
+        let kernel: ExecuteParentKernelRef = Arc::new(RegisteredExecuteParentKernel {
             _child: child,
             kernel,
         });
-        self.push_support(parent, Arc::clone(&registered) as Arc<dyn DeclareSupport>);
-        let kernel: ExecuteParentKernelRef = registered;
         self.push_execute_parent(parent, child_id, &[kernel]);
-    }
-
-    /// Register [`VTable::supports`] of `encoding`: the child dtypes that arrays of this
-    /// encoding execute.
-    pub fn register_array_support<V: VTable>(&self, encoding: V) {
-        let id = encoding.id();
-        self.push_support(id, Arc::new(ArraySupport(encoding)));
-    }
-
-    /// Register [`ScalarFnVTable::supports`] of `scalar_fn`: the argument dtypes that a
-    /// `ScalarFnArray` bound to it executes.
-    pub fn register_scalar_fn_support<F: ScalarFnVTable>(&self, scalar_fn: F) {
-        let id = ScalarFnVTable::id(&scalar_fn);
-        self.push_support(id, Arc::new(ScalarFnSupport(scalar_fn)));
-    }
-
-    /// Register `declaration` for the parent `parent`: an encoding id, or a scalar function id.
-    ///
-    /// This is how support is added to a parent that its own vtable does not declare, such as
-    /// an extension type declaring the casts it supports.
-    pub fn register_support<D: DeclareSupport>(&self, parent: Id, declaration: D) {
-        self.push_support(parent, Arc::new(declaration));
-    }
-
-    fn push_support(&self, parent: Id, declaration: Arc<dyn DeclareSupport>) {
-        self.support.rcu(|current| {
-            let mut next = SupportDeclarations::clone(current);
-            append(next.entry(parent).or_default(), [Arc::clone(&declaration)]);
-            next
-        });
-    }
-
-    /// Returns whether the parent `parent` with this `metadata` can execute children of these
-    /// dtypes, one per slot.
-    ///
-    /// `parent` is an encoding id, or a scalar function id, whose `metadata` is then its options.
-    /// `Some(true)` if any declaration registered for `parent` supports the dtypes,
-    /// `Some(false)` if those that answer all decline, and `None` if none answers: a declaration
-    /// adds support and never takes it away, so dtypes that nothing declares are unsupported.
-    /// See [`crate::support`].
-    pub fn supports(&self, parent: Id, metadata: &dyn Any, children: &[DType]) -> Option<bool> {
-        self.explain_supports(parent, metadata, children).answer
-    }
-
-    /// Returns every support declaration registered for `parent`, with its answer for these
-    /// children, and the combined answer of [`Self::supports`].
-    pub fn explain_supports(
-        &self,
-        parent: Id,
-        metadata: &dyn Any,
-        children: &[DType],
-    ) -> SupportExplanation {
-        let mut explanation = SupportExplanation::default();
-        if let Some(entries) = self.support.load().get(&parent) {
-            for declaration in entries.iter() {
-                let answer = declaration.supports(metadata, children);
-                explanation.push(Arc::clone(declaration), answer);
-            }
-        }
-        explanation
     }
 
     /// Append `kernels` for `(parent, child)` and record that `parent` owns execute-parent kernels.
@@ -536,6 +468,38 @@ impl ArrayKernels {
         self.execute_parent
             .load()
             .contains_key(&hash_fn_id(parent, child))
+    }
+
+    /// Returns whether `parent` with this `metadata` can execute children of these dtypes, one
+    /// per slot.
+    ///
+    /// `parent` is an encoding id, or a scalar function id whose `metadata` is its options. The
+    /// answer comes from the rules and kernels already registered for `parent` on the canonical
+    /// encoding of `children[0]`: the dtypes are supported if any of them supports them.
+    pub fn supports(&self, parent: Id, metadata: &dyn Any, children: &[DType]) -> bool {
+        let Some(child) = children.first().and_then(canonical_encoding_id) else {
+            return false;
+        };
+        let reduce = self.reduce_parent.load();
+        let execute = self.execute_parent.load();
+        reduce
+            .get(parent, child)
+            .into_iter()
+            .flatten()
+            .any(|rule| rule.supports(metadata, children))
+            || execute
+                .get(&hash_fn_id(parent, child))
+                .into_iter()
+                .flat_map(|kernels| kernels.iter())
+                .any(|kernel| kernel.supports(metadata, children))
+    }
+
+    /// Returns whether a `ScalarFnArray` bound to `scalar_fn` can execute arguments of these
+    /// dtypes: its own [`ScalarFnVTable::supports`], or any rule or kernel registered for it on
+    /// the canonical encoding of `args[0]`, as [`Self::supports`] asks.
+    pub fn supports_scalar_fn(&self, scalar_fn: &ScalarFnRef, args: &[DType]) -> bool {
+        scalar_fn.supports(args)
+            || self.supports(scalar_fn.id(), scalar_fn.options().as_any(), args)
     }
 
     /// Return the currently published parent-reduce kernel snapshot.
@@ -625,7 +589,6 @@ impl KernelSession {
         let this = Self::empty();
         this.kernels.reduce_parent.store(Arc::new(reduce_parent));
         this.kernels.execute_parent.store(Arc::new(execute_parent));
-        this.kernels.support.store(self.kernels.support.load_full());
         this
     }
 }

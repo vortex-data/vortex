@@ -8,8 +8,6 @@
 //! depends on a time zone rule is a named function instead, and [`temporal_cast_hint`] names that
 //! function when `cast` rejects the pair.
 
-use std::any::Any;
-
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
@@ -24,7 +22,6 @@ use crate::extension::datetime::check_time_of_day;
 use crate::extension::datetime::map_counts;
 use crate::extension::datetime::map_scalar_count;
 use crate::scalar::Scalar;
-use crate::support::DeclareSupport;
 
 /// An exact conversion between two built-in temporal dtypes.
 ///
@@ -38,23 +35,6 @@ pub(crate) struct TemporalCast {
     source_count: SourceCount,
     /// The number of target units in one unit of the source count.
     factor: i64,
-}
-
-/// Declares the temporal casts that [`TemporalCast::classify`] selects.
-///
-/// It is registered for [`Cast`](super::Cast) like any other declaration, the same way an
-/// extension type declares the casts it supports.
-#[derive(Debug)]
-pub(crate) struct TemporalCastSupport;
-
-impl DeclareSupport for TemporalCastSupport {
-    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> Option<bool> {
-        let target = metadata.downcast_ref::<DType>()?;
-        let [source] = children else {
-            return None;
-        };
-        TemporalCast::classify(source, target).map(|_| true)
-    }
 }
 
 /// How a [`TemporalCast`] reads the count that it multiplies from a source value.

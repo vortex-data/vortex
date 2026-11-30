@@ -52,11 +52,11 @@ pub trait ExecuteParentKernel<V: VTable>: Debug + Send + Sync + 'static {
     /// dtypes, one per slot. `metadata` is the parent's `TypedArrayData`, or for a scalar function
     /// its options.
     ///
-    /// The registry asks this only when `V` is the canonical encoding of `children[0]`, so a
-    /// kernel registered there can add support for its parent, as a plugin does. A kernel on any
-    /// other encoding is a fast path: it never changes what a parent supports. Returns `None`
-    /// when the kernel says nothing about these dtypes. See [`crate::support`].
-    fn supports(&self, _metadata: &dyn Any, _children: &[DType]) -> Option<bool> {
-        None
+    /// [`ArrayKernels::supports`](crate::optimizer::kernels::ArrayKernels::supports) asks this
+    /// only when `V` is the canonical encoding of `children[0]`, and a parent is supported if
+    /// any rule or kernel registered there says so. A kernel on any other encoding is a fast
+    /// path: it never changes what a parent supports, and keeps the default.
+    fn supports(&self, _metadata: &dyn Any, _children: &[DType]) -> bool {
+        false
     }
 }

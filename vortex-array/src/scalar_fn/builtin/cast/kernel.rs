@@ -46,6 +46,12 @@ use crate::scalar_fn::builtin::cast::Cast;
 /// [`test_cast_conformance`]: crate::compute::conformance::cast::test_cast_conformance
 pub trait CastReduce: VTable {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>>;
+
+    /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`, when `Self`
+    /// is the canonical encoding of `source`. See [`CastKernel::supports`].
+    fn supports(_source: &DType, _target: &DType) -> bool {
+        false
+    }
 }
 
 /// Execute kernel for cast: perform the actual value conversion, potentially reading buffers.
@@ -64,12 +70,11 @@ pub trait CastKernel: VTable {
     /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`, when `Self`
     /// is the canonical encoding of `source`.
     ///
-    /// [`CastExecuteAdaptor`] declares this to the session's support registry when it is
-    /// registered, and the registry asks it only of the canonical encoding of `source`.
-    /// [`Cast`] itself declares only the identity cast; temporal casts and plugins register their
-    /// own declarations. Returns `None` when the encoding does not declare its support.
-    fn supports(_source: &DType, _target: &DType) -> Option<bool> {
-        None
+    /// The cast rules and kernels registered for [`Cast`] on the canonical encodings are the
+    /// cases `cast` handles, so a cast is supported if any of their `supports` says so: no list
+    /// of supported casts is kept anywhere else.
+    fn supports(_source: &DType, _target: &DType) -> bool {
+        false
     }
 }
 
@@ -94,6 +99,13 @@ where
             return Ok(Some(array.array().clone()));
         }
         <V as CastReduce>::cast(array, dtype)
+    }
+
+    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> bool {
+        match (metadata.downcast_ref::<DType>(), children) {
+            (Some(target), [source]) => <V as CastReduce>::supports(source, target),
+            _ => false,
+        }
     }
 }
 
@@ -121,11 +133,10 @@ where
         <V as CastKernel>::cast(array, dtype, ctx)
     }
 
-    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> Option<bool> {
-        let target = metadata.downcast_ref::<DType>()?;
-        let [source] = children else {
-            return Some(false);
-        };
-        <V as CastKernel>::supports(source, target)
+    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> bool {
+        match (metadata.downcast_ref::<DType>(), children) {
+            (Some(target), [source]) => <V as CastKernel>::supports(source, target),
+            _ => false,
+        }
     }
 }

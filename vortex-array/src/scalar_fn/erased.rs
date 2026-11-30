@@ -122,6 +122,12 @@ impl ScalarFnRef {
         self.0.return_dtype(arg_types)
     }
 
+    /// Returns whether this function's own `execute` handles arguments of these types. See
+    /// [`ScalarFnVTable::supports`].
+    pub fn supports(&self, arg_types: &[DType]) -> bool {
+        self.0.supports(arg_types)
+    }
+
     /// Bind whatever in the options depends on the argument types, or keep this function if
     /// nothing does. See [`ScalarFnVTable::bind_options`].
     pub fn bind_options(self, arg_types: &[DType]) -> VortexResult<ScalarFnRef> {
