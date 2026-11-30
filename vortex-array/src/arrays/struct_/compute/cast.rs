@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::any::Any;
-
 use itertools::Itertools;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -22,7 +20,7 @@ use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::StructFields;
 use crate::kernel::ExecuteParentKernel;
-use crate::optimizer::kernels::ArrayKernels;
+use crate::kernel::SupportsFn;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::scalar::Scalar;
 use crate::scalar_fn::ScalarFnVTable;
@@ -55,8 +53,8 @@ impl ExecuteParentKernel<Struct> for StructCastKernel {
         struct_cast(array, dtype, ctx)
     }
 
-    fn supports(&self, kernels: &ArrayKernels, metadata: &dyn Any, children: &[DType]) -> bool {
-        let (Some(target), [source]) = (metadata.downcast_ref::<DType>(), children) else {
+    fn supports(&self, supports: SupportsFn<'_>, target: &DType, children: &[DType]) -> bool {
+        let [source] = children else {
             return false;
         };
         if source == target {
@@ -77,7 +75,7 @@ impl ExecuteParentKernel<Struct> for StructCastKernel {
                 None => target.is_nullable(),
                 Some(index) => source
                     .field_by_index(index)
-                    .is_some_and(|source| cast_supported(kernels, &source, &target)),
+                    .is_some_and(|source| cast_supported(supports, &source, &target)),
             })
     }
 }

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::any::Any;
-
 use vortex_error::VortexResult;
 
 use crate::ArrayRef;
@@ -13,10 +11,10 @@ use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::matcher::Matcher;
-use crate::optimizer::kernels::ArrayKernels;
 use crate::optimizer::rules::ArrayParentReduceRule;
-use crate::scalar_fn::ScalarFnVTable;
+use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::cast::Cast;
 
 /// Reduce rule for cast: restructure the array without reading buffers.
@@ -67,10 +65,9 @@ pub trait CastKernel: VTable {
     /// canonical encoding of `source` and the dtypes differ.
     ///
     /// This is the one place a cast's support is declared: [`CastExecuteAdaptor`] answers
-    /// [`ExecuteParentKernel::supports`] with it. `kernels` answers for nested dtypes, such as
-    /// the elements of a list, by asking
-    /// [`ArrayKernels::supports`](crate::optimizer::kernels::ArrayKernels::supports) again.
-    fn supports(_kernels: &ArrayKernels, _source: &DType, _target: &DType) -> bool {
+    /// [`ExecuteParentKernel::supports`] with it. `supports` answers for nested dtypes, such as
+    /// the elements of a list; [`cast_supported`] asks it about a nested cast.
+    fn supports(_supports: SupportsFn<'_>, _source: &DType, _target: &DType) -> bool {
         false
     }
 }
@@ -123,12 +120,10 @@ where
         <V as CastKernel>::cast(array, dtype, ctx)
     }
 
-    fn supports(&self, kernels: &ArrayKernels, metadata: &dyn Any, children: &[DType]) -> bool {
-        match (metadata.downcast_ref::<DType>(), children) {
+    fn supports(&self, supports: SupportsFn<'_>, target: &DType, children: &[DType]) -> bool {
+        match children {
             // The identity cast, which `execute_parent` returns unchanged.
-            (Some(target), [source]) => {
-                source == target || <V as CastKernel>::supports(kernels, source, target)
-            }
+            [source] => source == target || <V as CastKernel>::supports(supports, source, target),
             _ => false,
         }
     }
@@ -136,8 +131,8 @@ where
 
 /// Returns whether a cast from `source` to `target` is supported. Implementations of
 /// [`CastKernel::supports`] call this for the dtypes nested in theirs.
-pub(crate) fn cast_supported(kernels: &ArrayKernels, source: &DType, target: &DType) -> bool {
-    kernels.supports(Cast.id(), target, &[source.clone()])
+pub(crate) fn cast_supported(supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
+    supports(&Cast.bind(target.clone()), &[source.clone()])
 }
 
 #[cfg(test)]
@@ -158,7 +153,7 @@ mod tests {
     use crate::extension::datetime::Timestamp;
     use crate::optimizer::kernels::ArrayKernelsExt;
     use crate::optimizer::kernels::KernelSession;
-    use crate::scalar_fn::ScalarFnVTable;
+    use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::cast::Cast;
 
     static SESSION: LazyLock<VortexSession> =
@@ -226,7 +221,7 @@ mod tests {
     #[case::temporal(timestamp(TimeUnit::Seconds), timestamp(TimeUnit::Milliseconds), true)]
     fn cast_supports(#[case] source: DType, #[case] target: DType, #[case] supported: bool) {
         assert_eq!(
-            SESSION.kernels().supports(Cast.id(), &target, &[source]),
+            SESSION.kernels().supports(&Cast.bind(target), &[source]),
             supported
         );
     }

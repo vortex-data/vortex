@@ -11,7 +11,7 @@ use crate::array::ArrayView;
 use crate::arrays::ConstantArray;
 use crate::arrays::Null;
 use crate::dtype::DType;
-use crate::optimizer::kernels::ArrayKernels;
+use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
@@ -41,7 +41,7 @@ impl CastKernel for Null {
         <Null as CastReduce>::cast(array, dtype)
     }
 
-    fn supports(_kernels: &ArrayKernels, _source: &DType, target: &DType) -> bool {
+    fn supports(_supports: SupportsFn<'_>, _source: &DType, target: &DType) -> bool {
         target.is_nullable()
     }
 }

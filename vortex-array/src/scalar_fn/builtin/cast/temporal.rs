@@ -8,8 +8,6 @@
 //! depends on a time zone rule is a named function instead, and [`temporal_cast_hint`] names that
 //! function when `cast` rejects the pair.
 
-use std::any::Any;
-
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
@@ -28,7 +26,7 @@ use crate::extension::datetime::check_time_of_day;
 use crate::extension::datetime::map_counts;
 use crate::extension::datetime::map_scalar_count;
 use crate::kernel::ExecuteParentKernel;
-use crate::optimizer::kernels::ArrayKernels;
+use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::cast::Cast;
 
@@ -70,9 +68,9 @@ impl ExecuteParentKernel<Extension> for TemporalCastKernel {
         cast.cast_array(array.array().clone(), target, ctx).map(Some)
     }
 
-    fn supports(&self, _kernels: &ArrayKernels, metadata: &dyn Any, children: &[DType]) -> bool {
-        match (metadata.downcast_ref::<DType>(), children) {
-            (Some(target), [source]) => TemporalCast::classify(source, target).is_some(),
+    fn supports(&self, _supports: SupportsFn<'_>, target: &DType, children: &[DType]) -> bool {
+        match children {
+            [source] => TemporalCast::classify(source, target).is_some(),
             _ => false,
         }
     }

@@ -16,7 +16,7 @@ use crate::arrays::map::compute::rebuild_map_from_array;
 use crate::dtype::DType;
 use crate::dtype::MapDType;
 use crate::executor::ExecutionCtx;
-use crate::optimizer::kernels::ArrayKernels;
+use crate::kernel::SupportsFn;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
 use crate::scalar_fn::builtin::cast::cast_supported;
@@ -63,12 +63,12 @@ impl CastReduce for Map {
 }
 
 impl CastKernel for Map {
-    fn supports(kernels: &ArrayKernels, source: &DType, target: &DType) -> bool {
+    fn supports(supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
         match (source, target) {
             // Map keys cannot be asserted sorted by a cast, and the entries cast as a struct.
             (DType::Map(source, _), DType::Map(target, _)) => {
                 (source.keys_sorted() || !target.keys_sorted())
-                    && cast_supported(kernels, &source.entries_dtype(), &target.entries_dtype())
+                    && cast_supported(supports, &source.entries_dtype(), &target.entries_dtype())
             }
             _ => false,
         }

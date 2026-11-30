@@ -12,7 +12,7 @@ use crate::arrays::ListViewArray;
 use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
-use crate::optimizer::kernels::ArrayKernels;
+use crate::kernel::SupportsFn;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
 use crate::scalar_fn::builtin::cast::cast_supported;
@@ -56,10 +56,10 @@ impl CastReduce for ListView {
 }
 
 impl CastKernel for ListView {
-    fn supports(kernels: &ArrayKernels, source: &DType, target: &DType) -> bool {
+    fn supports(supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
         match (source, target) {
             (DType::List(source, _), DType::List(target, _)) => {
-                cast_supported(kernels, source, target)
+                cast_supported(supports, source, target)
             }
             _ => false,
         }

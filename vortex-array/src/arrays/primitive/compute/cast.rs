@@ -37,9 +37,9 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::half::f16;
 use crate::dtype::i256;
+use crate::kernel::SupportsFn;
 use crate::match_each_float_ptype;
 use crate::match_each_integer_ptype;
-use crate::optimizer::kernels::ArrayKernels;
 use crate::scalar::DecimalValue;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::cast::CastKernel;
@@ -81,7 +81,7 @@ impl CastReduce for Primitive {
 }
 
 impl CastKernel for Primitive {
-    fn supports(_kernels: &ArrayKernels, source: &DType, target: &DType) -> bool {
+    fn supports(_supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
         // A float source has no decimal conversion.
         target.is_primitive() || (target.is_decimal() && source.is_int())
     }

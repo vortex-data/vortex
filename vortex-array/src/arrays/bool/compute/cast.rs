@@ -15,8 +15,8 @@ use crate::arrays::BoolArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::bool::BoolArrayExt;
 use crate::dtype::DType;
+use crate::kernel::SupportsFn;
 use crate::match_each_native_ptype;
-use crate::optimizer::kernels::ArrayKernels;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
 
@@ -39,7 +39,7 @@ impl CastReduce for Bool {
 }
 
 impl CastKernel for Bool {
-    fn supports(_kernels: &ArrayKernels, _source: &DType, target: &DType) -> bool {
+    fn supports(_supports: SupportsFn<'_>, _source: &DType, target: &DType) -> bool {
         target.is_boolean() || target.is_primitive()
     }
 

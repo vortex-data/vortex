@@ -12,7 +12,7 @@ use crate::arrays::ExtensionArray;
 use crate::arrays::extension::ExtensionArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
-use crate::optimizer::kernels::ArrayKernels;
+use crate::kernel::SupportsFn;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
 use crate::scalar_fn::builtin::cast::cast_supported;
@@ -48,13 +48,13 @@ impl CastKernel for Extension {
         <Extension as CastReduce>::cast(array, dtype)
     }
 
-    fn supports(kernels: &ArrayKernels, source: &DType, target: &DType) -> bool {
+    fn supports(supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
         match (source, target) {
             // The same extension type, whose storage casts. Casts between extension types, such
             // as the temporal ones, are other kernels on `Extension`.
             (DType::Extension(source), DType::Extension(target)) => {
                 source.eq_ignore_nullability(target)
-                    && cast_supported(kernels, source.storage_dtype(), target.storage_dtype())
+                    && cast_supported(supports, source.storage_dtype(), target.storage_dtype())
             }
             _ => false,
         }

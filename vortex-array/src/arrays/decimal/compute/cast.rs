@@ -33,8 +33,8 @@ use crate::dtype::DecimalDType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::i256;
+use crate::kernel::SupportsFn;
 use crate::match_each_decimal_value_type;
-use crate::optimizer::kernels::ArrayKernels;
 use crate::scalar::DecimalToFloatCast;
 use crate::scalar::DecimalValue;
 use crate::scalar::Scalar;
@@ -86,7 +86,7 @@ impl CastReduce for Decimal {
 }
 
 impl CastKernel for Decimal {
-    fn supports(_kernels: &ArrayKernels, _source: &DType, target: &DType) -> bool {
+    fn supports(_supports: SupportsFn<'_>, _source: &DType, target: &DType) -> bool {
         // The only float target is F64.
         target.is_decimal()
             || target.is_int()
