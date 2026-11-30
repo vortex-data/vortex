@@ -187,36 +187,22 @@ fn canonicalize_sparse_fixed_size_list(
 }
 
 /// Sparse counters with 10% observations and the rows between them missing.
-#[divan::bench(args = [(10, true, false)])]
-fn primitive_patches(bencher: Bencher, (stride, null_fill, sliced): (usize, bool, bool)) {
+#[divan::bench]
+fn primitive_patches(bencher: Bencher) {
     let len = 65_536u32;
     let mut ctx = SESSION.create_execution_ctx();
-    let indices = PrimitiveArray::from_iter((0..len).step_by(stride));
-    let observed = (0..indices.len()).map(|i| (i as i64) * 7 + 12);
-    let (values, fill) = if null_fill {
-        (
-            PrimitiveArray::from_option_iter(observed.map(Some)),
-            Scalar::null_native::<i64>(),
-        )
-    } else {
-        (PrimitiveArray::from_iter(observed), Scalar::from(12i64))
-    };
+    let indices = PrimitiveArray::from_iter((0..len).step_by(10));
+    let values =
+        PrimitiveArray::from_option_iter((0..indices.len()).map(|i| Some((i as i64) * 7 + 12)));
     let array = Sparse::try_new(
         indices.into_array(),
         values.into_array(),
         len as usize,
-        fill,
+        Scalar::null_native::<i64>(),
         &mut ctx,
     )
     .vortex_expect("valid sparse counters")
-    .into_array();
-    let array = if sliced {
-        array
-            .slice(17..len as usize - 9)
-            .vortex_expect("slice sparse counters")
-    } else {
-        array
-    }
+    .into_array()
     .optimize_ctx(&SESSION)
     .vortex_expect("optimize sparse counters");
     bencher
