@@ -4,7 +4,6 @@
 //! BitPacking integer encoding.
 
 use vortex_array::ArrayId;
-use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -27,7 +26,6 @@ use vortex_fastlanes::bitpack_compress::bitpack_encode;
 use vortex_fastlanes::bitpack_compress::find_best_bit_width;
 
 use crate::ArrayAndStats;
-use crate::CascadingCompressor;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
@@ -145,17 +143,6 @@ impl Scheme for BitPackingScheme {
         Ok(self
             .try_encode(data, exec_ctx)?
             .unwrap_or_else(|| Encoded::leaf(data.array().clone())))
-    }
-
-    #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} compresses through Scheme::encode", self.scheme_name())
     }
 }
 

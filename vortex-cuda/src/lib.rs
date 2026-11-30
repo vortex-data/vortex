@@ -30,6 +30,8 @@ pub use arrow::ExportDeviceArray;
 pub use canonical::CanonicalCudaExt;
 pub use device_buffer::CudaBufferExt;
 pub use device_buffer::CudaDeviceBuffer;
+pub use device_buffer::CudaReadGuard;
+pub use device_buffer::CudaReadGuards;
 pub use device_read_at::CopyDeviceReadAt;
 pub use executor::CudaDispatchMode;
 pub use executor::CudaExecutionCtx;

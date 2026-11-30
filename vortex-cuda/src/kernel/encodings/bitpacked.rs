@@ -33,8 +33,10 @@ use vortex_cuda_driver::PushKernelArg;
 
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
+use crate::CudaReadGuards;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
+use crate::kernel::checked_grid_dim_x;
 use crate::kernel::patches::build_gpu_patches;
 use crate::kernel::patches::types::load_device_patches;
 use crate::kernel::patches::types::slice_device_patches;
@@ -145,7 +147,7 @@ pub fn bitpacked_cuda_kernel(
 
 pub fn bitpacked_cuda_launch_config(output_width: usize, len: usize) -> VortexResult<LaunchConfig> {
     let thread_count = bitpacked_thread_count(output_width);
-    let num_blocks = u32::try_from(len.div_ceil(1024))?;
+    let num_blocks = checked_grid_dim_x(len.div_ceil(1024))?;
     Ok(LaunchConfig {
         grid_dim: (num_blocks, 1, 1),
         block_dim: (thread_count, 1, 1),
@@ -194,26 +196,25 @@ where
     let device_patches = if let Some(patches) = patches {
         let mut device_patches = load_device_patches(&patches, ctx).await?;
         if let Some(range) = patch_range {
-            slice_device_patches(&patches, range, &mut device_patches);
+            slice_device_patches(range, &mut device_patches);
         }
         Some(device_patches)
     } else {
         None
     };
 
-    let patches_arg = build_gpu_patches(device_patches.as_ref(), ctx.stream())?;
+    let stream = ctx.stream().clone();
+    let mut guards = CudaReadGuards::new();
+    let patches_arg = build_gpu_patches(device_patches.as_ref(), &stream, &mut guards)?;
 
-    ctx.launch_kernel_config(&cuda_function, config, output_len, |args| {
+    let launch_result = ctx.launch_kernel_config(&cuda_function, config, output_len, |args| {
         args.arg(&input_view)
             .arg(&mut output_slice)
             .arg(&reference)
             .arg(&patches_arg);
-    })?;
-
-    // Patch-free decodes need no host synchronization.
-    if device_patches.is_some() {
-        ctx.synchronize_stream()?;
-    }
+    });
+    guards.finish_after(launch_result, "BitPacked patch buffers")?;
+    drop(device_patches);
 
     let output_buf = CudaDeviceBuffer::new(output_slice)?;
     let output_handle =
@@ -235,6 +236,7 @@ mod tests {
     use rstest::rstest;
     use vortex::array::IntoArray;
     use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::slice::SliceKernel;
     use vortex::array::assert_arrays_eq;
     use vortex::array::dtype::NativePType;
     use vortex::array::optimizer::ArrayOptimizer;
@@ -775,6 +777,99 @@ mod tests {
 
         assert_arrays_eq!(sliced_array, gpu_result, &mut ctx);
 
+        Ok(())
+    }
+
+    /// Decode a lazy slice of a BitPacked array whose patches were already sliced on the CPU,
+    /// exercising `load_device_patches` + `slice_device_patches` end to end on CUDA.
+    #[rstest]
+    #[case::same_chunk_nonzero_within(100..3000, 150..800)]
+    #[case::cross_chunk_nonzero_base_and_within(1200..4500, 1000..2200)]
+    #[case::cross_chunk_aligned_boundary(1200..4500, 848..1872)]
+    #[crate::test]
+    fn test_cuda_bitunpack_gpu_slice_of_cpu_sliced_patches(
+        #[case] cpu_range: Range<usize>,
+        #[case] gpu_range: Range<usize>,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
+            .vortex_expect("failed to create execution context");
+
+        let patch_positions = [
+            50usize, 200, 900, 1050, 1500, 1900, 2100, 2600, 3100, 4100, 4900,
+        ];
+        let values: Buffer<u32> = (0u32..5120)
+            .map(|i| {
+                if patch_positions.contains(&(i as usize)) {
+                    1000 + i
+                } else {
+                    i % 512
+                }
+            })
+            .collect();
+        let bitpacked = BitPacked::encode(
+            &PrimitiveArray::new(values, NonNullable).into_array(),
+            9,
+            &mut ctx,
+        )?;
+
+        // First slice pushed into BitPacked on CPU so its Patches have nonzero offset / base.
+        let cpu_sliced =
+            <BitPacked as SliceKernel>::slice(bitpacked.as_view(), cpu_range, &mut ctx)?
+                .vortex_expect("BitPacked SliceKernel should slice patched array");
+        let cpu_bp = cpu_sliced.as_::<BitPacked>();
+        let cpu_patches = cpu_bp
+            .patches()
+            .vortex_expect("CPU-sliced BitPacked should retain patches");
+        assert!(cpu_patches.offset() > 0);
+        assert!(cpu_patches.offset_within_chunk().unwrap_or_default() > 0);
+
+        // Second slice stays lazy so BitPackedExecutor routes it through slice_device_patches.
+        let gpu_sliced = cpu_sliced.slice(gpu_range)?;
+
+        let gpu_result = block_on(async {
+            BitPackedExecutor
+                .execute(gpu_sliced.clone(), &mut cuda_ctx)
+                .await
+                .vortex_expect("GPU decompression failed")
+                .into_host(cuda_ctx.execution_ctx())
+                .await
+                .map(|a| a.into_array())
+        })?;
+
+        assert_arrays_eq!(gpu_result, gpu_sliced, &mut ctx);
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty(32, 0, Ok((0, 32)))]
+    #[case::single_chunk_u32(32, 1024, Ok((1, 32)))]
+    #[case::single_chunk_u64(64, 1024, Ok((1, 16)))]
+    #[case::u32_max_elements(32, u32::MAX as usize, Ok((4_194_304, 32)))]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::max_grid_dim(32, (i32::MAX as usize) * 1024, Ok((i32::MAX as u32, 32)))
+    )]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::over_max_grid_dim(32, (i32::MAX as usize) * 1024 + 1, Err(()))
+    )]
+    fn test_bitpacked_cuda_launch_config_grid_bounds(
+        #[case] output_width: usize,
+        #[case] len: usize,
+        #[case] expected: Result<(u32, u32), ()>,
+    ) -> VortexResult<()> {
+        let actual = bitpacked_cuda_launch_config(output_width, len);
+        match expected {
+            Ok((blocks, threads)) => {
+                let config = actual?;
+                assert_eq!(config.grid_dim, (blocks, 1, 1));
+                assert_eq!(config.block_dim, (threads, 1, 1));
+                assert_eq!(config.shared_mem_bytes, 0);
+            }
+            Err(()) => assert!(actual.is_err()),
+        }
         Ok(())
     }
 }
