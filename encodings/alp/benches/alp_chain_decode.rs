@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Executing ALP over compressed integers: FoR over BitPacked, the layout the compressor writes for
-//! decimal floats, and Delta and dictionary integers.
+//! decimal floats, and dictionary integers.
 //!
 //! Run with `cargo bench -p vortex-alp --bench alp_chain_decode`.
 
@@ -28,8 +28,6 @@ use vortex_array::arrays::PiecewiseSequenceArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::scalar::Scalar;
 use vortex_array::session::ArraySession;
-use vortex_fastlanes::Delta;
-use vortex_fastlanes::DeltaArraySlotsExt;
 use vortex_fastlanes::FoR;
 use vortex_fastlanes::bitpack_compress::bitpack_encode;
 use vortex_session::VortexSession;
@@ -92,46 +90,6 @@ fn run(bencher: Bencher, array: ArrayRef) {
     bencher
         .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
         .bench_values(|(array, mut ctx)| array.execute::<PrimitiveArray>(&mut ctx).unwrap());
-}
-
-#[divan::bench]
-fn alp_packed_delta_counter(bencher: Bencher) {
-    let mut ctx = SESSION.create_execution_ctx();
-    // A meter reading in eighths of a unit with occasional two-step increases.
-    let values =
-        PrimitiveArray::from_iter((0..LEN).map(|i| 100_000.0 + (i + i / 11) as f64 * 0.125));
-    let alp = alp_encode(values.as_view(), None, &mut ctx).unwrap();
-    let counts = alp
-        .encoded()
-        .clone()
-        .execute::<PrimitiveArray>(&mut ctx)
-        .unwrap();
-    let delta = Delta::try_from_primitive_array(&counts, &mut ctx).unwrap();
-    let residuals = delta
-        .deltas()
-        .clone()
-        .execute::<PrimitiveArray>(&mut ctx)
-        .unwrap();
-    let bits = (64
-        - residuals
-            .as_slice::<i64>()
-            .iter()
-            .max()
-            .unwrap()
-            .leading_zeros()) as u8;
-    let packed = bitpack_encode(&residuals, bits, None, &mut ctx).unwrap();
-    let delta = Delta::try_new(
-        delta.bases().clone(),
-        packed.into_array(),
-        delta.validity().unwrap(),
-        0,
-        LEN,
-    )
-    .unwrap();
-    let array = ALP::try_new(delta.into_array(), alp.exponents(), alp.patches())
-        .unwrap()
-        .into_array();
-    run(bencher, array);
 }
 
 /// Repeated invoice amounts share a dictionary of integer cents under the ALP decoder.

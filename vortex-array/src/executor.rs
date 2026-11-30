@@ -520,18 +520,11 @@ fn try_fuse(
     let Some(mut op) = take_op(stack, child.dtype(), ctx)? else {
         return Ok(Err(child));
     };
-    let Some(mut source) = child.block_source(ctx)? else {
+    let Some(source) = child.block_source(ctx)? else {
         // Not a leaf yet: the child executes, and the op waits in its frame for the result.
         stack.last_mut().vortex_expect("the op's frame").op = Some(op);
         return Ok(Err(child));
     };
-    if !op.fuse_standalone(child.len())
-        && !(op.prefers_output() && source.output_source().is_some())
-        && !stack.iter().rev().nth(1).is_some_and(|frame| frame.fuse)
-    {
-        stack.last_mut().vortex_expect("the op's frame").fuse = false;
-        return Ok(Err(child));
-    }
     let mut chain = FusedChain::start(&child, source)?;
     // Release the leaf, so a buffer it owned is again the source's alone.
     drop(child);
