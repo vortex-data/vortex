@@ -697,7 +697,7 @@ mod tests {
 fuse start array=fastlanes.for.v2(u32, len=3000)
 fuse extend parent=fastlanes.for.v2(u32, len=3000) ops=1
 drive ops=1 len=3000
-block_op 0 copy u32->u32 scratch0 -> output"
+block_op 0 in_place u32->u32 output -> output"
     )]
     #[case::four_levels(
         4,
@@ -763,7 +763,7 @@ block_op 1 in_place u32->u32 leaf -> leaf";
 fuse start array=fastlanes.bitpacked.v2(u32, len=3072)
 fuse extend parent=fastlanes.for.v2(u32, len=3072) ops=1
 drive ops=1 len=3072
-block_op 0 copy u32->u32 scratch0 -> output"
+block_op 0 in_place u32->u32 output -> output"
         );
         Ok(())
     }

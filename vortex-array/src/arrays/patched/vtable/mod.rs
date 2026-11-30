@@ -257,10 +257,6 @@ impl<T: NativePType> PatchReplace<T> {
 }
 
 impl<T: NativePType> BlockOp for PatchReplace<T> {
-    fn prefers_output(&self) -> bool {
-        true
-    }
-
     fn fuse_standalone(&self, rows: usize) -> bool {
         // A short standalone patch already edits an owned, cache-resident output; at a million
         // rows, patching each block while it is hot pays off.
