@@ -218,7 +218,11 @@ impl VTable for Dict {
         builder: &mut dyn ArrayBuilder,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        if !array.is_empty() && !array.codes().validity()?.definitely_all_null() {
+        if !array.is_empty()
+            && !array.values().is_empty()
+            && !array.codes().validity()?.definitely_all_null()
+            && !super::compute::contains_fallible_scalar_fn(array.codes())
+        {
             let values = array.values();
 
             if array.len() <= values.len() / sparse_take_ratio(array.dtype())
@@ -415,6 +419,7 @@ mod tests {
     use super::*;
     use crate::VortexSessionExecute;
     use crate::arrays::ChunkedArray;
+    use crate::arrays::NullArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::VarBinViewArray;
     use crate::arrays::dict::DictArray;
@@ -593,6 +598,26 @@ mod tests {
             DType::Utf8(Nullable),
         );
         assert_arrays_eq!(builder.finish_into_varbinview(), expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn append_to_builder_rejects_non_null_indices_from_empty_null_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let taken = NullArray::new(0)
+            .into_array()
+            .take(PrimitiveArray::from_iter([0u32, 1]).into_array())?;
+
+        let mut builder = builder_with_capacity_in(&DType::Null, 4, ctx.allocator());
+        builder.append_null();
+        assert!(taken.append_to_builder(builder.as_mut(), &mut ctx).is_err());
+        assert_eq!(builder.len(), 1);
+
+        let all_null_taken = NullArray::new(0)
+            .into_array()
+            .take(PrimitiveArray::from_option_iter([None::<u32>, None]).into_array())?;
+        all_null_taken.append_to_builder(builder.as_mut(), &mut ctx)?;
+        assert_eq!(builder.len(), 3);
         Ok(())
     }
 }
