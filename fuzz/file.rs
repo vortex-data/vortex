@@ -2,18 +2,32 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::num::NonZeroU16;
+use std::panic;
 use std::sync::Arc;
+use std::sync::Once;
 
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
+use vortex::expr::Expression;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex_array::ArrayRef;
+use vortex_array::arrays::arbitrary::ArbitraryArray;
+use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
+use vortex_array::arrays::arbitrary::ArbitraryWith;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::StructFields;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::CompressionSessionExt;
 use vortex_btrblocks::SchemeExt;
+use vortex_expr::arbitrary::filter_expr;
+use vortex_expr::arbitrary::projection_expr;
 use vortex_file::VortexWriteOptions;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
+use vortex_utils::aliases::DefaultHashBuilder;
+use vortex_utils::aliases::hash_set::HashSet;
 
+use crate::FUZZ_FILE_ARRAY_MAX_LEN;
 use crate::SESSION;
 
 #[derive(Debug, Clone, Copy)]
@@ -91,4 +105,70 @@ impl WriteSettings {
         }
         options
     }
+}
+
+#[derive(Debug)]
+pub struct FuzzFileAction {
+    pub array: ArrayRef,
+    pub projection_expr: Option<Expression>,
+    pub filter_expr: Option<Expression>,
+    pub write_settings: WriteSettings,
+}
+
+impl<'a> Arbitrary<'a> for FuzzFileAction {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let array = ArbitraryArray::arbitrary_with_config(
+            u,
+            &ArbitraryArrayConfig {
+                dtype: None,
+                len: 0..=FUZZ_FILE_ARRAY_MAX_LEN,
+            },
+        )?
+        .0;
+        let dtype = array.dtype().clone();
+        let mut write_settings = WriteSettings::arbitrary(u)?;
+        write_settings.disable_editions = false;
+        write_settings.unrestricted = false;
+        Ok(FuzzFileAction {
+            array,
+            projection_expr: projection_expr(u, &dtype)?,
+            filter_expr: filter_expr(u, &dtype)?,
+            write_settings,
+        })
+    }
+}
+
+pub fn report_on_panic(report: fn()) {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            report();
+            previous(info);
+        }));
+    });
+}
+
+pub fn has_duplicate_field_names(dtype: &DType) -> bool {
+    match dtype {
+        DType::Struct(struct_dtype, _) => struct_has_duplicate_names(struct_dtype),
+        DType::List(elem, _) | DType::FixedSizeList(elem, ..) => has_duplicate_field_names(elem),
+        DType::Map(map_dtype, _) => {
+            has_duplicate_field_names(&map_dtype.key_dtype())
+                || has_duplicate_field_names(&map_dtype.value_dtype())
+        }
+        DType::Union(variants, _) => variants
+            .variants()
+            .any(|dtype| has_duplicate_field_names(&dtype)),
+        DType::Extension(ext) => has_duplicate_field_names(ext.storage_dtype()),
+        _ => false,
+    }
+}
+
+fn struct_has_duplicate_names(struct_dtype: &StructFields) -> bool {
+    HashSet::<_, DefaultHashBuilder>::from_iter(struct_dtype.names().iter()).len()
+        != struct_dtype.names().len()
+        || struct_dtype
+            .fields()
+            .any(|dtype| has_duplicate_field_names(&dtype))
 }

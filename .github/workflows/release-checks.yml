@@ -5,7 +5,15 @@ name: Release Checks
 # Every job checks out `inputs.ref`: without it, a job checks out the commit that the run started
 # from, the tip of `develop`.
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+
 on:
+  schedule:
+    # Run nightly on develop so release-only checks catch regressions early.
+    - cron: "0 4 * * *"
+  workflow_dispatch: { }
   workflow_call:
     inputs:
       ref:
@@ -670,7 +678,7 @@ jobs:
   # CUDA tests also run on pull requests (cuda.yaml); the sanitizer and cuDF checks run only here.
   cuda-test:
     if: github.repository == 'vortex-data/vortex'
-    name: "CUDA tests"
+    name: "CUDA tests (release)"
     timeout-minutes: 30
     runs-on: runs-on=${{ github.run_id }}/region=${{ vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || 'us-east-1' }}/runner=gpu/extras=s3-cache/tag=cuda-tests
     steps:
@@ -822,3 +830,57 @@ jobs:
             cmake --build build/cudf-header --parallel 4
             ctest --test-dir build/cudf-header --output-on-failure --no-tests=error --verbose
           '
+
+  # Keep `needs` in sync with every job above so any nightly failure opens or updates the issue.
+  notify-nightly-failure:
+    name: "Notify nightly failure"
+    needs:
+      - python-wheel-build
+      - rust-publish-dry-run
+      - compat-check
+      - rust-test-musl
+      - check-min-deps
+      - rust-msrv
+      - windows
+      - rust-test-cpu-features
+      - rust-test-sanitizer
+      - rust-ffi-test-sanitizer
+      - miri
+      - build-rust
+      - rust-lint-no-default
+      - cuda-test
+      - cuda-test-sanitizer
+      - cuda-test-cudf
+      - cuda-test-cudf-header
+    if: ${{ github.event_name == 'schedule' && failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Open or update nightly failure issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          title="Nightly release checks failed on develop"
+          failed_jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure") | "- [\(.name)](\(.html_url))"')
+          if [ -z "$failed_jobs" ]; then
+            failed_jobs="- (see workflow run for details)"
+          fi
+          body=$(printf 'Nightly [Release Checks](%s) failed on `%s`.\n\nFailed jobs:\n%s\n' \
+            "$RUN_URL" "$COMMIT_SHA" "$failed_jobs")
+          existing=$(gh issue list --repo "$GH_REPO" --state open \
+            --search "in:title \"$title\"" \
+            --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n1)
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GH_REPO" --body "$body"
+          else
+            gh issue create --repo "$GH_REPO" --title "$title" --label "bug" --body "$body"
+          fi

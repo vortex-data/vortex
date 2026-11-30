@@ -706,6 +706,18 @@ impl<'a, T> CudaView<'a, T> {
             marker: PhantomData,
         })
     }
+
+    /// Consumes the view and returns the device pointer and read guard for reading on `stream`.
+    ///
+    /// Unlike [`DevicePtr::device_ptr`], the returned [`SyncOnDrop`] borrows the underlying
+    /// allocation for `'a` rather than borrowing `self`.
+    pub fn into_device_ptr(
+        self,
+        stream: &'a CudaStream,
+    ) -> Result<(sys::CUdeviceptr, SyncOnDrop<'a>), DriverError> {
+        let guard = access(self.access, self.stream, stream, AccessKind::Read)?;
+        Ok((self.pointer, guard))
+    }
 }
 
 /// A mutable view of part of a [`CudaSlice`].

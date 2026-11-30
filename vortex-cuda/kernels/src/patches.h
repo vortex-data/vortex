@@ -12,17 +12,17 @@ extern "C" {
 /// Type tag for chunk_offsets pointer.
 typedef enum { CO_U8 = 0, CO_U16 = 1, CO_U32 = 2, CO_U64 = 3 } ChunkOffsetType;
 
-static const uint32_t PATCH_DERIVE_INDICES_BASE = UINT32_MAX;
-
 /// GPU-resident patches for fused CUDA exception patching.
 ///
 /// Patches are stored in sorted order within each chunk. The chunk_offsets
 /// array maps each chunk to the start of its range in the indices/values arrays.
-/// The array has n_chunks elements (not n_chunks+1); the final offset is implicit
-/// and equals num_patches.
+/// The array is kept unsliced so entry 0 plus offset_within_chunk always gives
+/// the base index into indices/values; first_chunk and n_chunks define the
+/// active chunk window. The final offset is implicit and equals num_patches.
 ///
 /// A NULL chunk_offsets pointer indicates no patches are present.
 typedef struct {
+    // Unsliced: entry 0 + offset_within_chunk is the base of `indices`/`values`.
     void *chunk_offsets;
     ChunkOffsetType chunk_offset_type;
     uint32_t *indices;
@@ -30,11 +30,9 @@ typedef struct {
     uint32_t offset;
     uint32_t offset_within_chunk;
     uint32_t num_patches;
+    // Index into `chunk_offsets` of this view's chunk 0.
+    uint32_t first_chunk;
     uint32_t n_chunks;
-    // PATCH_DERIVE_INDICES_BASE means derive from chunk_offsets[0] +
-    // offset_within_chunk. Chunk-offset-only sliced views need an explicit
-    // base because their indices/values buffers still start at patch 0.
-    uint32_t indices_base;
 } GPUPatches;
 
 #ifdef __cplusplus

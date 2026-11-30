@@ -3,8 +3,6 @@
 
 # Duration temporal extension dtype roundtrip and filter pushdown (#12047).
 
-include ../setup.slt.no
-
 query I
 COPY (
     SELECT

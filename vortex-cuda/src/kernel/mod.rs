@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use tracing::trace;
 use vortex::error::VortexResult;
+use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::utils::aliases::dash_map::DashMap;
 use vortex_cuda_driver::CudaContext;
@@ -132,6 +133,19 @@ impl LaunchStrategy for TracingLaunchStrategy {
     }
 }
 
+/// Maximum 1D CUDA grid dimension (`gridDim.x`) on Compute Capability 3.0+ (`2^31 - 1`).
+pub(crate) const MAX_CUDA_GRID_DIM_X: u32 = i32::MAX as u32;
+
+/// Validates a 1D block count against CUDA's maximum `gridDim.x` (`2^31 - 1`).
+pub(crate) fn checked_grid_dim_x(num_blocks: usize) -> VortexResult<u32> {
+    let max_blocks = MAX_CUDA_GRID_DIM_X as usize;
+    vortex_ensure!(
+        num_blocks <= max_blocks,
+        "CUDA gridDim.x block count {num_blocks} exceeds maximum {MAX_CUDA_GRID_DIM_X}"
+    );
+    Ok(u32::try_from(num_blocks)?)
+}
+
 /// Builds the default launch configuration for `array_len` elements. Each block covers
 /// 2,048 elements (64 threads × 32 elements), with no dynamic shared memory. Kernels
 /// with a different work distribution must supply their own [`LaunchConfig`].
@@ -142,7 +156,7 @@ pub(crate) fn default_launch_config(array_len: usize) -> VortexResult<LaunchConf
     const ELEMENTS_PER_THREAD: u32 = 32;
     const ELEMENTS_PER_BLOCK: usize = (THREADS_PER_BLOCK * ELEMENTS_PER_THREAD) as usize; // 2048
 
-    let num_blocks = u32::try_from(array_len.div_ceil(ELEMENTS_PER_BLOCK))?;
+    let num_blocks = checked_grid_dim_x(array_len.div_ceil(ELEMENTS_PER_BLOCK))?;
 
     Ok(LaunchConfig {
         grid_dim: (num_blocks, 1, 1),
@@ -169,6 +183,11 @@ pub(crate) fn launch_cuda_kernel_with_config(
     config: LaunchConfig,
     event_flags: Option<CUevent_flags>,
 ) -> VortexResult<Option<CudaKernelEvents>> {
+    vortex_ensure!(
+        config.grid_dim.0 <= MAX_CUDA_GRID_DIM_X,
+        "CUDA gridDim.x block count {} exceeds maximum {MAX_CUDA_GRID_DIM_X}",
+        config.grid_dim.0
+    );
     if let Some(flags) = event_flags {
         launch_builder.record_kernel_launch(flags);
     }
@@ -252,5 +271,63 @@ impl KernelLoader {
         // SAFETY: The build embeds complete fatbins produced by nvcc.
         unsafe { cuda_context.load_module(fatbin) }
             .map_err(|e| vortex_err!("Failed to load embedded CUDA module {module_name}: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use vortex::error::VortexResult;
+
+    use super::MAX_CUDA_GRID_DIM_X;
+    use super::checked_grid_dim_x;
+    use super::default_launch_config;
+
+    #[rstest]
+    #[case::zero(0, Ok(0))]
+    #[case::one(1, Ok(1))]
+    #[case::max_grid_dim(i32::MAX as usize, Ok(MAX_CUDA_GRID_DIM_X))]
+    #[case::over_max_grid_dim(i32::MAX as usize + 1, Err(()))]
+    #[cfg_attr(target_pointer_width = "64", case::u32_max(u32::MAX as usize, Err(())))]
+    #[case::usize_max(usize::MAX, Err(()))]
+    fn test_checked_grid_dim_x(
+        #[case] num_blocks: usize,
+        #[case] expected: Result<u32, ()>,
+    ) -> VortexResult<()> {
+        let actual = checked_grid_dim_x(num_blocks);
+        match expected {
+            Ok(blocks) => assert_eq!(actual?, blocks),
+            Err(()) => assert!(actual.is_err()),
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty(0, Ok(0))]
+    #[case::single_block(2048, Ok(1))]
+    #[case::u32_max_elements(u32::MAX as usize, Ok(2_097_152))]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::max_grid_dim((i32::MAX as usize) * 2048, Ok(MAX_CUDA_GRID_DIM_X))
+    )]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::over_max_grid_dim((i32::MAX as usize) * 2048 + 1, Err(()))
+    )]
+    fn test_default_launch_config_grid_bounds(
+        #[case] array_len: usize,
+        #[case] expected_blocks: Result<u32, ()>,
+    ) -> VortexResult<()> {
+        let actual = default_launch_config(array_len);
+        match expected_blocks {
+            Ok(blocks) => {
+                let config = actual?;
+                assert_eq!(config.grid_dim, (blocks, 1, 1));
+                assert_eq!(config.block_dim, (64, 1, 1));
+                assert_eq!(config.shared_mem_bytes, 0);
+            }
+            Err(()) => assert!(actual.is_err()),
+        }
+        Ok(())
     }
 }

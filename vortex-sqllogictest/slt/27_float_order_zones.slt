@@ -8,8 +8,6 @@
 #   Zone 2 (16384..24576): 100.0 (8182 rows), NaN (10 rows)
 #   Zone 3 (24576..32768): NaN (8182 rows), NULL (10 rows)
 
-include ./setup.slt.no
-
 statement ok
 COPY (
     SELECT

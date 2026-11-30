@@ -7,8 +7,6 @@
 # and that casting a Vortex binary column through FixedSizeBinary in filter/projection predicates
 # works under both scan_v1 and scan_v2.
 
-include ../setup.slt.no
-
 statement error Arrow data type not supported: FixedSizeBinary\(4\)
 COPY (
     SELECT arrow_cast(X'deadbeef', 'FixedSizeBinary(4)') AS f4

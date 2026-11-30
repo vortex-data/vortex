@@ -2,14 +2,18 @@ name: Typo check
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
+  # Cancel outdated runs on PRs, but let all develop commits complete.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
 
 permissions:
   contents: read
 
 on:
+  push:
+    branches: [develop]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
+  merge_group: { }
 
 env:
   CLICOLOR: 1
