@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::cell::Cell;
+use std::cell::LazyCell;
 use std::fmt::Debug;
 use std::sync::LazyLock;
 
@@ -34,7 +35,6 @@ use crate::SESSION;
 use crate::enable_fuzz_editions;
 use crate::file::FuzzFileAction;
 use crate::file::has_duplicate_field_names;
-use crate::file::has_nullable_struct;
 use crate::file::report_on_panic;
 
 const MASK_BYTES: usize = 40;
@@ -42,15 +42,6 @@ const VARIANTS: usize = MASK_BYTES * 8; // fits 320 rules
 const MAX_ITERATIONS: usize = 1 << 16;
 
 type Mask = [u8; MASK_BYTES];
-
-static REDUCED_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = VortexSession::default().with_handle(RUNTIME.handle());
-    enable_fuzz_editions(&session);
-    session.register(ExecutionConfig {
-        max_iterations: MAX_ITERATIONS,
-    });
-    session
-});
 
 struct Kernels {
     names: Vec<String>,
@@ -81,6 +72,14 @@ static KERNELS: LazyLock<Kernels> = LazyLock::new(|| {
 
 thread_local! {
     static CURRENT: Cell<Option<Mask>> = const { Cell::new(None) };
+    static REDUCED_SESSION: LazyCell<VortexSession> = LazyCell::new(|| {
+        let session = VortexSession::default().with_handle(RUNTIME.handle());
+        enable_fuzz_editions(&session);
+        session.register(ExecutionConfig {
+            max_iterations: MAX_ITERATIONS,
+        });
+        session
+    });
 }
 
 #[derive(Debug)]
@@ -119,8 +118,7 @@ pub(crate) fn mask_without_dropping(mut mask: Mask, keep: impl Fn(&str) -> bool)
 
 pub fn run_file_session(fuzz: FuzzFileSession) -> VortexResult<bool> {
     let FuzzFileSession { action, variants } = fuzz;
-    if has_nullable_struct(action.array.dtype()) || has_duplicate_field_names(action.array.dtype())
-    {
+    if has_duplicate_field_names(action.array.dtype()) {
         return Ok(false);
     }
 
@@ -150,9 +148,11 @@ pub fn run_file_session(fuzz: FuzzFileSession) -> VortexResult<bool> {
                 *order.next().vortex_expect("kernel registry changed"),
             )
         };
-        REDUCED_SESSION.register(SESSION.kernels().retain(|_| keep()));
-        REDUCED_SESSION.register(SESSION.aggregate_fns().retain_kernels(|_| keep()));
-        let actual = read(&REDUCED_SESSION, file.clone(), &action, keep())?;
+        let actual = REDUCED_SESSION.with(|session| {
+            session.register(SESSION.kernels().retain(|_| keep()));
+            session.register(SESSION.aggregate_fns().retain_kernels(|_| keep()));
+            read(session, file.clone(), &action, keep())
+        })?;
         if expected.len() != actual.len() {
             vortex_bail!("expected {} chunks, got {}", expected.len(), actual.len());
         }

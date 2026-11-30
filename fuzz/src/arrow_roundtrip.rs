@@ -366,7 +366,6 @@ impl LogicalKind {
 mod tests {
     use arbitrary::Arbitrary;
     use arbitrary::Unstructured;
-    use rstest::rstest;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::extension::ExtVTable;
@@ -446,26 +445,23 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::uuid(LogicalKind::Uuid, Uuid)]
-    #[case::json(LogicalKind::Json, Json)]
-    #[case::vector(LogicalKind::Vector, Vector)]
-    #[case::tensor(LogicalKind::FixedShapeTensor, FixedShapeTensor)]
-    #[case::date(LogicalKind::Date, Date)]
-    #[case::time(LogicalKind::Time, Time)]
-    #[case::timestamp(LogicalKind::Timestamp, Timestamp)]
-    #[case::point(LogicalKind::Point, Point)]
-    #[case::rect(LogicalKind::Rect, Rect)]
-    #[case::line_string(LogicalKind::LineString, LineString)]
-    #[case::multi_point(LogicalKind::MultiPoint, MultiPoint)]
-    #[case::polygon(LogicalKind::Polygon, Polygon)]
-    #[case::multi_line_string(LogicalKind::MultiLineString, MultiLineString)]
-    #[case::multi_polygon(LogicalKind::MultiPolygon, MultiPolygon)]
-    #[case::wkb(LogicalKind::WellKnownBinary, WellKnownBinary)]
-    fn seeded_round_trip(
-        #[case] kind: LogicalKind,
-        #[case] vtable: impl ExtVTable,
-    ) -> VortexResult<()> {
-        check_seeded_round_trip(kind, vtable)
+    #[test]
+    fn seeded_extension_round_trips() -> VortexResult<()> {
+        check_seeded_round_trip(LogicalKind::Uuid, Uuid)?;
+        check_seeded_round_trip(LogicalKind::Json, Json)?;
+        check_seeded_round_trip(LogicalKind::Vector, Vector)?;
+        check_seeded_round_trip(LogicalKind::FixedShapeTensor, FixedShapeTensor)?;
+        check_seeded_round_trip(LogicalKind::Date, Date)?;
+        check_seeded_round_trip(LogicalKind::Time, Time)?;
+        check_seeded_round_trip(LogicalKind::Timestamp, Timestamp)?;
+        check_seeded_round_trip(LogicalKind::Point, Point)?;
+        check_seeded_round_trip(LogicalKind::Rect, Rect)?;
+        check_seeded_round_trip(LogicalKind::LineString, LineString)?;
+        check_seeded_round_trip(LogicalKind::MultiPoint, MultiPoint)?;
+        check_seeded_round_trip(LogicalKind::Polygon, Polygon)?;
+        check_seeded_round_trip(LogicalKind::MultiLineString, MultiLineString)?;
+        check_seeded_round_trip(LogicalKind::MultiPolygon, MultiPolygon)?;
+        check_seeded_round_trip(LogicalKind::WellKnownBinary, WellKnownBinary)?;
+        Ok(())
     }
 }

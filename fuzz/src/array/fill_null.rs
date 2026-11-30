@@ -337,68 +337,50 @@ mod tests {
     }
 
     #[test]
-    fn test_fill_null_primitive() {
+    fn test_fill_null_canonical_dtypes() {
         let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), None, Some(5)]);
-        let fill_value = Scalar::from(42i32);
+        let cases = [
+            (
+                PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), None, Some(5)])
+                    .into_array(),
+                Scalar::from(42i32),
+                PrimitiveArray::from_iter([1i32, 42, 3, 42, 5]).into_array(),
+            ),
+            (
+                BoolArray::new(
+                    BitBuffer::from(vec![true, false, false, false]),
+                    Validity::from(BitBuffer::from(vec![true, false, true, false])),
+                )
+                .into_array(),
+                Scalar::from(true),
+                BoolArray::from(BitBuffer::from(vec![true, true, false, true])).into_array(),
+            ),
+            (
+                VarBinViewArray::from_iter(
+                    [Some("hello"), None, Some("world")].iter().copied(),
+                    DType::Utf8(Nullability::Nullable),
+                )
+                .into_array(),
+                Scalar::utf8("default", Nullability::NonNullable),
+                VarBinViewArray::from_iter_str(["hello", "default", "world"]).into_array(),
+            ),
+            (
+                PrimitiveArray::from_option_iter([None::<i32>, None, None]).into_array(),
+                Scalar::from(100i32),
+                PrimitiveArray::from_iter([100i32, 100, 100]).into_array(),
+            ),
+            (
+                PrimitiveArray::from_iter([1i32, 2, 3]).into_array(),
+                Scalar::from(42i32),
+                PrimitiveArray::from_iter([1i32, 2, 3]).into_array(),
+            ),
+        ];
 
-        let result = fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
-
-        let expected = PrimitiveArray::from_iter([1i32, 42, 3, 42, 5]);
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_fill_null_bool() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let data_buffer = BitBuffer::from(vec![true, false, false, false]);
-        let validity_buffer = BitBuffer::from(vec![true, false, true, false]);
-        let array = BoolArray::new(data_buffer, Validity::from(validity_buffer));
-        let fill_value = Scalar::from(true);
-
-        let result = fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
-
-        let expected = BoolArray::from(BitBuffer::from(vec![true, true, false, true]));
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_fill_null_string() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = VarBinViewArray::from_iter(
-            [Some("hello"), None, Some("world")].iter().copied(),
-            DType::Utf8(Nullability::Nullable),
-        );
-        let fill_value = Scalar::utf8("default", Nullability::NonNullable);
-
-        let result = fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
-
-        let expected = VarBinViewArray::from_iter_str(["hello", "default", "world"]);
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_fill_null_all_invalid() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = PrimitiveArray::from_option_iter([None::<i32>, None, None]);
-        let fill_value = Scalar::from(100i32);
-
-        let result = fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
-
-        let expected = PrimitiveArray::from_iter([100i32, 100, 100]);
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_fill_null_no_nulls() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = PrimitiveArray::from_iter([1i32, 2, 3]);
-        let fill_value = Scalar::from(42i32);
-
-        let result = fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
-
-        let expected = PrimitiveArray::from_iter([1i32, 2, 3]);
-        assert_arrays_eq!(result, expected, &mut ctx);
+        for (array, fill_value, expected) in cases {
+            let result =
+                fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
+            assert_arrays_eq!(result, expected, &mut ctx);
+        }
     }
 
     #[test]
@@ -416,102 +398,86 @@ mod tests {
     }
 
     #[test]
-    fn test_fill_null_decimal_i32() {
+    fn test_fill_null_decimal_variants() {
         let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = DecimalArray::from_option_iter(
-            [Some(100i32), None, Some(300i32), None, Some(500i32)],
-            DecimalDType::new(9, 2),
-        );
-        let fill_value = Scalar::decimal(
-            DecimalValue::I32(999i32),
-            DecimalDType::new(9, 2),
-            Nullability::NonNullable,
-        );
+        let cases = [
+            (
+                DecimalArray::from_option_iter(
+                    [Some(100i32), None, Some(300i32), None, Some(500i32)],
+                    DecimalDType::new(9, 2),
+                )
+                .into_array(),
+                Scalar::decimal(
+                    DecimalValue::I32(999i32),
+                    DecimalDType::new(9, 2),
+                    Nullability::NonNullable,
+                ),
+                DecimalArray::from_iter(
+                    [100i32, 999i32, 300i32, 999i32, 500i32],
+                    DecimalDType::new(9, 2),
+                )
+                .into_array(),
+            ),
+            (
+                DecimalArray::from_option_iter(
+                    [Some(1000i64), None, Some(3000i64)],
+                    DecimalDType::new(15, 3),
+                )
+                .into_array(),
+                Scalar::decimal(
+                    DecimalValue::I64(9999i64),
+                    DecimalDType::new(15, 3),
+                    Nullability::NonNullable,
+                ),
+                DecimalArray::from_iter([1000i64, 9999i64, 3000i64], DecimalDType::new(15, 3))
+                    .into_array(),
+            ),
+            (
+                DecimalArray::from_option_iter(
+                    [Some(10000i128), None, Some(30000i128), None],
+                    DecimalDType::new(20, 4),
+                )
+                .into_array(),
+                Scalar::decimal(
+                    DecimalValue::I128(99999i128),
+                    DecimalDType::new(20, 4),
+                    Nullability::NonNullable,
+                ),
+                DecimalArray::from_iter(
+                    [10000i128, 99999i128, 30000i128, 99999i128],
+                    DecimalDType::new(20, 4),
+                )
+                .into_array(),
+            ),
+            (
+                DecimalArray::from_option_iter([None::<i64>, None, None], DecimalDType::new(10, 2))
+                    .into_array(),
+                Scalar::decimal(
+                    DecimalValue::I64(777i64),
+                    DecimalDType::new(10, 2),
+                    Nullability::NonNullable,
+                ),
+                DecimalArray::from_iter([777i64, 777, 777], DecimalDType::new(10, 2)).into_array(),
+            ),
+            (
+                DecimalArray::from_option_iter(
+                    [Some(100i32), Some(200i32), Some(300i32)],
+                    DecimalDType::new(9, 2),
+                )
+                .into_array(),
+                Scalar::decimal(
+                    DecimalValue::I32(999i32),
+                    DecimalDType::new(9, 2),
+                    Nullability::NonNullable,
+                ),
+                DecimalArray::from_iter([100i32, 200, 300], DecimalDType::new(9, 2)).into_array(),
+            ),
+        ];
 
-        let result = fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
-
-        let expected = DecimalArray::from_iter(
-            [100i32, 999i32, 300i32, 999i32, 500i32],
-            DecimalDType::new(9, 2),
-        );
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_fill_null_decimal_i64() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = DecimalArray::from_option_iter(
-            [Some(1000i64), None, Some(3000i64)],
-            DecimalDType::new(15, 3),
-        );
-        let fill_value = Scalar::decimal(
-            DecimalValue::I64(9999i64),
-            DecimalDType::new(15, 3),
-            Nullability::NonNullable,
-        );
-
-        let result = fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
-
-        let expected =
-            DecimalArray::from_iter([1000i64, 9999i64, 3000i64], DecimalDType::new(15, 3));
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_fill_null_decimal_i128() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = DecimalArray::from_option_iter(
-            [Some(10000i128), None, Some(30000i128), None],
-            DecimalDType::new(20, 4),
-        );
-        let fill_value = Scalar::decimal(
-            DecimalValue::I128(99999i128),
-            DecimalDType::new(20, 4),
-            Nullability::NonNullable,
-        );
-
-        let result = fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
-
-        let expected = DecimalArray::from_iter(
-            [10000i128, 99999i128, 30000i128, 99999i128],
-            DecimalDType::new(20, 4),
-        );
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_fill_null_decimal_all_invalid() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array =
-            DecimalArray::from_option_iter([None::<i64>, None, None], DecimalDType::new(10, 2));
-        let fill_value = Scalar::decimal(
-            DecimalValue::I64(777i64),
-            DecimalDType::new(10, 2),
-            Nullability::NonNullable,
-        );
-
-        let result = fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
-
-        let expected = DecimalArray::from_iter([777i64, 777, 777], DecimalDType::new(10, 2));
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_fill_null_decimal_no_nulls() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = DecimalArray::from_option_iter(
-            [Some(100i32), Some(200i32), Some(300i32)],
-            DecimalDType::new(9, 2),
-        );
-        let fill_value = Scalar::decimal(
-            DecimalValue::I32(999i32),
-            DecimalDType::new(9, 2),
-            Nullability::NonNullable,
-        );
-
-        let result = fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
-
-        let expected = DecimalArray::from_iter([100i32, 200, 300], DecimalDType::new(9, 2));
-        assert_arrays_eq!(result, expected, &mut ctx);
+        for (array, fill_value, expected) in cases {
+            let result =
+                fill_null_canonical_array(canonical(array), &fill_value, &mut ctx).unwrap();
+            assert_arrays_eq!(result, expected, &mut ctx);
+        }
     }
 }

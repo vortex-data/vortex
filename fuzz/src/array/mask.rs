@@ -205,98 +205,19 @@ mod tests {
     }
 
     #[test]
-    fn test_mask_null_array() {
+    fn test_mask_canonical_dtypes() {
         let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = NullArray::new(5);
-        let mask = Mask::from_iter([true, false, true, false, true]);
-
-        let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
-
-        assert_arrays_eq!(result, NullArray::new(5), &mut ctx);
-    }
-
-    #[test]
-    fn test_mask_bool_array() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = BoolArray::from_iter([true, false, true, false, true]);
-        let mask = Mask::from_iter([false, true, true, false, true]);
-
-        let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
-
-        let expected = BoolArray::from_iter([None, Some(false), Some(true), None, Some(true)]);
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_mask_primitive_array() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = PrimitiveArray::from_iter([1i32, 2, 3, 4, 5]);
-        let mask = Mask::from_iter([true, false, true, false, true]);
-
-        let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
-
-        let expected = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), None, Some(5)]);
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_mask_primitive_array_with_nulls() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), Some(4), None]);
-        let mask = Mask::from_iter([false, true, true, false, true]);
-
-        let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
-
-        let expected = PrimitiveArray::from_option_iter([None, None, Some(3i32), None, None]);
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_mask_decimal_array() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let dtype = DecimalDType::new(10, 2);
-        let array = DecimalArray::from_option_iter(
-            [Some(1i128), Some(2), Some(3), Some(4), Some(5)],
-            dtype,
-        );
-        let mask = Mask::from_iter([true, true, false, true, true]);
-
-        let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
-
-        let expected =
-            DecimalArray::from_option_iter([Some(1i128), Some(2), None, Some(4), Some(5)], dtype);
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_mask_varbinview_array() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = VarBinViewArray::from_iter_str(["one", "two", "three", "four", "five"]);
-        let mask = Mask::from_iter([false, true, false, true, false]);
-
-        let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
-
-        let expected =
-            VarBinViewArray::from_iter_nullable_str([None, Some("two"), None, Some("four"), None]);
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_mask_list_array() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let elements = PrimitiveArray::from_iter([1i32, 2, 3, 4, 5, 6]).into_array();
-        let offsets = PrimitiveArray::from_iter([0i32, 2, 4]).into_array();
-        let sizes = PrimitiveArray::from_iter([2i32, 2, 2]).into_array();
-        let array = unsafe {
-            ListViewArray::new_unchecked(elements, offsets, sizes, Nullability::NonNullable.into())
-                .with_zero_copy_to_list(true)
+        let decimal_dtype = DecimalDType::new(10, 2);
+        let list_input = unsafe {
+            ListViewArray::new_unchecked(
+                PrimitiveArray::from_iter([1i32, 2, 3, 4, 5, 6]).into_array(),
+                PrimitiveArray::from_iter([0i32, 2, 4]).into_array(),
+                PrimitiveArray::from_iter([2i32, 2, 2]).into_array(),
+                Nullability::NonNullable.into(),
+            )
+            .with_zero_copy_to_list(true)
         };
-
-        let mask = Mask::from_iter([true, false, true]);
-
-        let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
-
-        let expected = ListViewArray::try_new(
+        let list_expected = ListViewArray::try_new(
             PrimitiveArray::from_iter([1i32, 2, 3, 4, 5, 6]).into_array(),
             PrimitiveArray::from_iter([0i32, 2, 4]).into_array(),
             PrimitiveArray::from_iter([2i32, 2, 2]).into_array(),
@@ -304,94 +225,138 @@ mod tests {
             &mut ctx,
         )
         .unwrap();
-        assert_arrays_eq!(result, expected, &mut ctx);
+
+        let cases = [
+            (
+                NullArray::new(5).into_array(),
+                Mask::from_iter([true, false, true, false, true]),
+                NullArray::new(5).into_array(),
+            ),
+            (
+                BoolArray::from_iter([true, false, true, false, true]).into_array(),
+                Mask::from_iter([false, true, true, false, true]),
+                BoolArray::from_iter([None, Some(false), Some(true), None, Some(true)])
+                    .into_array(),
+            ),
+            (
+                PrimitiveArray::from_iter([1i32, 2, 3, 4, 5]).into_array(),
+                Mask::from_iter([true, false, true, false, true]),
+                PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), None, Some(5)])
+                    .into_array(),
+            ),
+            (
+                PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), Some(4), None])
+                    .into_array(),
+                Mask::from_iter([false, true, true, false, true]),
+                PrimitiveArray::from_option_iter([None, None, Some(3i32), None, None]).into_array(),
+            ),
+            (
+                DecimalArray::from_option_iter(
+                    [Some(1i128), Some(2), Some(3), Some(4), Some(5)],
+                    decimal_dtype,
+                )
+                .into_array(),
+                Mask::from_iter([true, true, false, true, true]),
+                DecimalArray::from_option_iter(
+                    [Some(1i128), Some(2), None, Some(4), Some(5)],
+                    decimal_dtype,
+                )
+                .into_array(),
+            ),
+            (
+                VarBinViewArray::from_iter_str(["one", "two", "three", "four", "five"])
+                    .into_array(),
+                Mask::from_iter([false, true, false, true, false]),
+                VarBinViewArray::from_iter_nullable_str([
+                    None,
+                    Some("two"),
+                    None,
+                    Some("four"),
+                    None,
+                ])
+                .into_array(),
+            ),
+            (
+                list_input.into_array(),
+                Mask::from_iter([true, false, true]),
+                list_expected.into_array(),
+            ),
+            (
+                FixedSizeListArray::try_new(
+                    PrimitiveArray::from_iter([1i32, 2, 3, 4, 5, 6]).into_array(),
+                    2,
+                    Nullability::NonNullable.into(),
+                    3,
+                )
+                .unwrap()
+                .into_array(),
+                Mask::from_iter([false, true, false]),
+                FixedSizeListArray::try_new(
+                    PrimitiveArray::from_iter([1i32, 2, 3, 4, 5, 6]).into_array(),
+                    2,
+                    Validity::from_iter([false, true, false]),
+                    3,
+                )
+                .unwrap()
+                .into_array(),
+            ),
+            (
+                StructArray::try_new(
+                    FieldNames::from(["a", "b"]),
+                    vec![
+                        PrimitiveArray::from_iter([1i32, 2, 3]).into_array(),
+                        PrimitiveArray::from_iter([4i32, 5, 6]).into_array(),
+                    ],
+                    3,
+                    Nullability::NonNullable.into(),
+                )
+                .unwrap()
+                .into_array(),
+                Mask::from_iter([true, false, true]),
+                StructArray::try_new(
+                    FieldNames::from(["a", "b"]),
+                    vec![
+                        PrimitiveArray::from_iter([1i32, 2, 3]).into_array(),
+                        PrimitiveArray::from_iter([4i32, 5, 6]).into_array(),
+                    ],
+                    3,
+                    Validity::from_iter([true, false, true]),
+                )
+                .unwrap()
+                .into_array(),
+            ),
+        ];
+
+        for (array, mask, expected) in cases {
+            let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
+            assert_arrays_eq!(result, expected, &mut ctx);
+        }
     }
 
     #[test]
-    fn test_mask_fixed_size_list_array() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let elements = PrimitiveArray::from_iter([1i32, 2, 3, 4, 5, 6]).into_array();
-        let array =
-            FixedSizeListArray::try_new(elements, 2, Nullability::NonNullable.into(), 3).unwrap();
-
-        let mask = Mask::from_iter([false, true, false]);
-
-        let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
-
-        let expected = FixedSizeListArray::try_new(
-            PrimitiveArray::from_iter([1i32, 2, 3, 4, 5, 6]).into_array(),
-            2,
-            Validity::from_iter([false, true, false]),
-            3,
-        )
-        .unwrap();
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_mask_struct_array() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let field1 = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
-        let field2 = PrimitiveArray::from_iter([4i32, 5, 6]).into_array();
-        let fields = vec![field1, field2];
-
-        let array = StructArray::try_new(
-            FieldNames::from(["a", "b"]),
-            fields,
-            3,
-            Nullability::NonNullable.into(),
-        )
-        .unwrap();
-
-        let mask = Mask::from_iter([true, false, true]);
-
-        let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
-
-        let expected = StructArray::try_new(
-            FieldNames::from(["a", "b"]),
-            vec![
-                PrimitiveArray::from_iter([1i32, 2, 3]).into_array(),
-                PrimitiveArray::from_iter([4i32, 5, 6]).into_array(),
-            ],
-            3,
-            Validity::from_iter([true, false, true]),
-        )
-        .unwrap();
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_mask_all_false() {
+    fn test_mask_all_true_all_false_and_empty() {
         let mut ctx = VortexSession::empty().create_execution_ctx();
         let array = PrimitiveArray::from_iter([1i32, 2, 3, 4, 5]);
-        let mask = Mask::AllFalse(5);
+        assert_arrays_eq!(
+            mask_canonical_array(
+                canonical(array.clone(), &mut ctx),
+                &Mask::AllFalse(5),
+                &mut ctx
+            )
+            .unwrap(),
+            PrimitiveArray::from_option_iter([None, None, None, None, None::<i32>]),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            mask_canonical_array(canonical(array, &mut ctx), &Mask::AllTrue(5), &mut ctx).unwrap(),
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2), Some(3), Some(4), Some(5)]),
+            &mut ctx
+        );
 
-        let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
-
-        let expected = PrimitiveArray::from_option_iter([None, None, None, None, None::<i32>]);
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_mask_all_true() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = PrimitiveArray::from_iter([1i32, 2, 3, 4, 5]);
-        let mask = Mask::AllTrue(5);
-
-        let result = mask_canonical_array(canonical(array, &mut ctx), &mask, &mut ctx).unwrap();
-
-        let expected =
-            PrimitiveArray::from_option_iter([Some(1i32), Some(2), Some(3), Some(4), Some(5)]);
-        assert_arrays_eq!(result, expected, &mut ctx);
-    }
-
-    #[test]
-    fn test_mask_empty_array() {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let array = PrimitiveArray::from_iter(Vec::<i32>::new());
+        let empty = PrimitiveArray::from_iter(Vec::<i32>::new());
         for mask in [Mask::AllFalse(0), Mask::AllTrue(0)] {
             let result =
-                mask_canonical_array(canonical(array.clone(), &mut ctx), &mask, &mut ctx).unwrap();
+                mask_canonical_array(canonical(empty.clone(), &mut ctx), &mask, &mut ctx).unwrap();
             let expected = PrimitiveArray::from_option_iter([] as [Option<i32>; 0]);
             assert_arrays_eq!(result, expected, &mut ctx);
         }

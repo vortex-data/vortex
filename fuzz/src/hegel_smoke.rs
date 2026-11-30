@@ -56,13 +56,13 @@ use crate::FuzzWireSafety;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use crate::WriteSettings;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+use crate::file::FileRoundTrip;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use crate::file::VariantFileChunk;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use crate::file::mask_without_dropping;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use crate::has_duplicate_field_names;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-use crate::has_nullable_struct;
 use crate::run_compress_roundtrip;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use crate::run_file_session;
@@ -73,8 +73,20 @@ use crate::run_variant_file_roundtrip;
 #[cfg(feature = "native")]
 use crate::run_wire_safety;
 
+/// Default PR case budget per Hegel smoke test; set `VORTEX_HEGEL_SMOKE_CASES` (e.g. `200`–`500`)
+/// to scale coverage up in nightly or deep fuzz runs.
+const DEFAULT_SMOKE_CASES: u64 = 25;
+
 /// Maximum raw byte-vector length drawn per smoke case to keep test execution fast.
 const MAX_SMOKE_BYTES: usize = 512;
+
+fn smoke_test_cases() -> u64 {
+    std::env::var("VORTEX_HEGEL_SMOKE_CASES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_SMOKE_CASES)
+}
 
 fn draw_arbitrary<T>(tc: &TestCase, min_bytes: usize, max_bytes: usize) -> T
 where
@@ -89,7 +101,7 @@ where
 }
 
 #[hegel::test(
-    test_cases = 50,
+    test_cases = smoke_test_cases(),
     print_blob = true,
     suppress_health_check = [HealthCheck::FilterTooMuch, HealthCheck::TooSlow]
 )]
@@ -101,7 +113,7 @@ fn test_array_ops_smoke(tc: TestCase) {
 }
 
 #[hegel::test(
-    test_cases = 50,
+    test_cases = smoke_test_cases(),
     print_blob = true,
     suppress_health_check = [HealthCheck::FilterTooMuch, HealthCheck::TooSlow]
 )]
@@ -113,7 +125,7 @@ fn test_compress_roundtrip_smoke(tc: TestCase) {
 }
 
 #[hegel::test(
-    test_cases = 50,
+    test_cases = smoke_test_cases(),
     print_blob = true,
     suppress_health_check = [HealthCheck::FilterTooMuch, HealthCheck::TooSlow]
 )]
@@ -126,7 +138,7 @@ fn test_row_encode_smoke(tc: TestCase) {
 
 #[cfg(feature = "native")]
 #[hegel::test(
-    test_cases = 50,
+    test_cases = smoke_test_cases(),
     print_blob = true,
     suppress_health_check = [HealthCheck::FilterTooMuch, HealthCheck::TooSlow]
 )]
@@ -153,7 +165,7 @@ fn escape_like_literal(s: &str) -> String {
 }
 
 #[hegel::test(
-    test_cases = 50,
+    test_cases = smoke_test_cases(),
     print_blob = true,
     suppress_health_check = [HealthCheck::TooSlow]
 )]
@@ -354,12 +366,7 @@ fn hegel_fsst_like(tc: TestCase) {
 }
 
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-#[hegel::test(
-    test_cases = 50,
-    print_blob = true,
-    suppress_health_check = [HealthCheck::FilterTooMuch, HealthCheck::TooSlow]
-)]
-fn hegel_file_session_kernel_subset(tc: TestCase) {
+fn draw_file_action(tc: &TestCase) -> FuzzFileAction {
     let bytes = tc.draw(gs::binary().min_size(32).max_size(MAX_SMOKE_BYTES));
     let mut u = Unstructured::new(&bytes);
     let Ok(array) = ArbitraryArray::arbitrary_with_config(
@@ -373,7 +380,7 @@ fn hegel_file_session_kernel_subset(tc: TestCase) {
     };
     let array = array.0;
     let dtype = array.dtype().clone();
-    if has_nullable_struct(&dtype) || has_duplicate_field_names(&dtype) {
+    if has_duplicate_field_names(&dtype) {
         tc.reject();
     }
     let Ok(mut write_settings) = WriteSettings::arbitrary(&mut u) else {
@@ -387,6 +394,36 @@ fn hegel_file_session_kernel_subset(tc: TestCase) {
     let Ok(filter_expr) = filter_expr(&mut u, &dtype) else {
         tc.reject();
     };
+    FuzzFileAction {
+        array,
+        projection_expr,
+        filter_expr,
+        write_settings,
+    }
+}
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[hegel::test(
+    test_cases = smoke_test_cases(),
+    print_blob = true,
+    suppress_health_check = [HealthCheck::FilterTooMuch, HealthCheck::TooSlow]
+)]
+fn hegel_file_io_roundtrip(tc: TestCase) {
+    let action = draw_file_action(&tc);
+    assert!(
+        FileRoundTrip::File(action).check(),
+        "file_io roundtrip unexpectedly rejected valid schema"
+    );
+}
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[hegel::test(
+    test_cases = smoke_test_cases(),
+    print_blob = true,
+    suppress_health_check = [HealthCheck::FilterTooMuch, HealthCheck::TooSlow]
+)]
+fn hegel_file_session_kernel_subset(tc: TestCase) {
+    let action = draw_file_action(&tc);
 
     let mask_bytes = tc.draw(gs::binary().min_size(40).max_size(40));
     let mut mask = [0u8; 40];
@@ -396,12 +433,7 @@ fn hegel_file_session_kernel_subset(tc: TestCase) {
     let mask = mask_without_dropping(mask, |name| name.contains("SliceReduceAdaptor"));
 
     let fuzz = FuzzFileSession {
-        action: FuzzFileAction {
-            array,
-            projection_expr,
-            filter_expr,
-            write_settings,
-        },
+        action,
         variants: vec![mask],
     };
     if let Err(err) = run_file_session(fuzz) {
@@ -411,7 +443,7 @@ fn hegel_file_session_kernel_subset(tc: TestCase) {
 
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 #[hegel::test(
-    test_cases = 50,
+    test_cases = smoke_test_cases(),
     print_blob = true,
     suppress_health_check = [HealthCheck::TooSlow]
 )]

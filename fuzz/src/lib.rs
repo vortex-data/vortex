@@ -71,8 +71,6 @@ pub use file::WriteSettings;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use file::has_duplicate_field_names;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use file::has_nullable_struct;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use file::run_file_corruption;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use file::run_file_session;
