@@ -5,6 +5,7 @@
 
 mod kernel;
 mod operations;
+mod plugin;
 mod validity;
 
 use std::hash::Hasher;
