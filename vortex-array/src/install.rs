@@ -144,7 +144,8 @@ impl<V: VTable> Install for Encoding<V> {
     }
 }
 
-/// The registrations of one scalar function.
+/// The registrations of one scalar function: its vtable and its own
+/// [`ScalarFnVTable::supports`].
 pub struct Function<F: ScalarFnVTable>(F);
 
 impl<F: ScalarFnVTable> Function<F> {
@@ -156,6 +157,38 @@ impl<F: ScalarFnVTable> Function<F> {
 
 impl<F: ScalarFnVTable> Install for Function<F> {
     fn install(self, session: &VortexSession) {
-        session.scalar_fns().register(self.0);
+        session.scalar_fns().register(self.0.clone());
+        session.kernels().register_scalar_fn_supports(self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_session::VortexSession;
+
+    use super::Function;
+    use super::InstallExt;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability::NonNullable;
+    use crate::dtype::PType;
+    use crate::optimizer::kernels::ArrayKernelsExt;
+    use crate::optimizer::kernels::KernelSession;
+    use crate::scalar_fn::ScalarFnVTableExt;
+    use crate::scalar_fn::builtin::cast::Cast;
+
+    /// Installing a function registers its own `supports` with the session's support map.
+    #[test]
+    fn installing_a_function_registers_its_supports() {
+        let session = VortexSession::empty().with_some(KernelSession::empty());
+        let i32 = DType::Primitive(PType::I32, NonNullable);
+        let identity = || {
+            session
+                .kernels()
+                .supports(&Cast.bind(i32.clone()), std::slice::from_ref(&i32))
+        };
+
+        assert!(!identity());
+        session.install(Function::new(Cast));
+        assert!(identity());
     }
 }
