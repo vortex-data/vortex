@@ -7,6 +7,7 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use crate::ArrayDeserialization;
 use crate::ArrayId;
@@ -26,6 +27,22 @@ use crate::arrays::patched::PatchedSlots;
 use crate::dtype::PType;
 use crate::patches::PATCH_CHUNK_SIZE;
 use crate::patches::PatchesMetadata;
+
+// Editions select wire IDs independently. Sharing the in-memory Patched kernels does not
+// extend an existing ID to another dtype family or a new value-changing operation.
+static BOOL_PATCHES: CachedId = CachedId::new("vortex.bool.patches");
+static INTEGER_PATCHES: CachedId = CachedId::new("vortex.integer.patches");
+static FLOAT_PATCHES: CachedId = CachedId::new("vortex.float.patches");
+
+impl PatchStrategy {
+    fn wire_id(self) -> ArrayId {
+        match self {
+            Self::Bool(BoolPatchStrategy::Replace) => *BOOL_PATCHES,
+            Self::Integer(IntegerPatchStrategy::Replace) => *INTEGER_PATCHES,
+            Self::Float(FloatPatchStrategy::Replace) => *FLOAT_PATCHES,
+        }
+    }
+}
 
 /// The first four children are base, indices, patch values and chunk offsets. Replacement
 /// reads patch values using the full outer dtype, including any dtype parameters. A future
@@ -66,6 +83,14 @@ impl ArrayPlugin for Patched {
         VTable::id(self)
     }
 
+    fn read_ids(&self) -> Vec<ArrayId> {
+        self.write_ids()
+    }
+
+    fn write_ids(&self) -> Vec<ArrayId> {
+        vec![*BOOL_PATCHES, *INTEGER_PATCHES, *FLOAT_PATCHES]
+    }
+
     fn serialize(
         &self,
         array: &ArrayRef,
@@ -91,7 +116,7 @@ impl ArrayPlugin for Patched {
             strategy: Some(strategy),
         };
         Ok(Some(ArraySerialization::from_array(
-            VTable::id(self),
+            view.strategy().wire_id(),
             array,
             metadata.encode_to_vec(),
         )))
@@ -102,7 +127,6 @@ impl ArrayPlugin for Patched {
         parts: ArrayDeserialization<'_>,
         _session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
-        vortex_ensure_eq!(parts.serialized_id, VTable::id(self));
         vortex_ensure!(parts.buffers.is_empty());
         vortex_ensure!(parts.children.len() >= PatchedSlots::COUNT);
         let metadata = PatchedMetadata::decode(parts.metadata)?;
@@ -123,6 +147,7 @@ impl ArrayPlugin for Patched {
                     .map_err(|_| vortex_err!("Unknown float patch strategy {op}"))?,
             ),
         };
+        vortex_ensure_eq!(parts.serialized_id, strategy.wire_id());
         strategy.validate(parts.dtype)?;
         let IndexLayout::ChunkRelative(metadata) = metadata
             .indices
@@ -207,7 +232,7 @@ mod tests {
         let valid = patches(2, 3, Some(PType::U8));
         let decode = |bytes: Vec<u8>, children: &[crate::ArrayRef]| {
             let parts = ArrayDeserialization::new(
-                ArrayPlugin::id(&Patched),
+                *super::INTEGER_PATCHES,
                 children[0].dtype(),
                 2050,
                 &bytes,

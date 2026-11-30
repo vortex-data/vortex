@@ -67,7 +67,7 @@ impl VTable for Patched {
     type ValidityVTable = Self;
 
     fn id(&self) -> ArrayId {
-        static ID: CachedId = CachedId::new("vortex.patched");
+        static ID: CachedId = CachedId::new("vortex.patches");
         *ID
     }
 
