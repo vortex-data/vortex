@@ -51,7 +51,7 @@ mod value;
 pub(crate) use chain::FusedChain;
 pub(crate) use chain::fusable_ptype;
 pub use program::BlockProgram;
-pub(crate) use program::edits_output;
+pub(crate) use program::overwrites_in_place;
 pub use validity::BlockValidity;
 pub use value::BlockType;
 pub use value::BlockValue;
@@ -356,7 +356,8 @@ pub trait BlockSource: Send {
         false
     }
 
-    /// Offer to decode directly into the final buffer for a same-type, in-place terminal op.
+    /// Offer to decode directly into the final buffer, for a program with no op or one op that
+    /// overwrites the source's values in place.
     fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
         None
     }
@@ -408,11 +409,6 @@ pub trait OutputBlockSource {
 /// A transform of one block of values into another: of their rows' values, and of their
 /// validity where it changes it.
 pub trait BlockOp: Send + Any {
-    /// Prefer editing the result buffer itself when this is the only op.
-    fn prefers_output(&self) -> bool {
-        false
-    }
-
     /// Whether to start a program for this op alone. Ops in a longer chain can also save
     /// the next consumer from materializing this op's output.
     fn fuse_standalone(&self, _rows: usize) -> bool {
