@@ -309,6 +309,7 @@ async fn write_table(
             .into_serialized_writer()?;
     let row_group_factory = Arc::new(row_group_factory);
 
+    let output_dir_owned = output_dir.to_path_buf();
     let (tx, mut rx) = mpsc::channel::<(usize, Vec<ArrowColumnChunk>)>(parallelism);
     let writer = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>> {
         let create_file = |path: &Path| -> Result<SerializedFileWriter<File>> {
@@ -329,7 +330,7 @@ async fn write_table(
                     if let Some(full) = file_writer.take() {
                         full.close()?;
                     }
-                    let path = temp_download_filepath();
+                    let path = temp_download_filepath(&output_dir_owned);
                     let next = create_file(&path)?;
                     files.push(path);
                     file_writer.insert(next)
@@ -349,7 +350,7 @@ async fn write_table(
             }
             // An empty table still gets one file carrying its schema.
             None => {
-                let path = temp_download_filepath();
+                let path = temp_download_filepath(&output_dir_owned);
                 create_file(&path)?.close()?;
                 files.push(path);
             }

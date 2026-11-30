@@ -15,6 +15,7 @@
     "alp_slice_take": 2
   },
   "vortex-array": {
+    "aggregate_definedness": 6,
     "aggregate_grouped": 18,
     "aggregate_max": 15,
     "aggregate_sum": 15,
@@ -140,6 +141,7 @@
   "vortex-fsst": {
     "chunked_dict_fsst_builder": 12,
     "fsst_compress": 30,
+    "fsst_dict_take": 2,
     "fsst_like": 14,
     "fsst_take": 24,
     "fsst_url_compare": 8
@@ -171,10 +173,11 @@
     "valid_counts": 6
   },
   "vortex-onpair": {
-    "decode": 9
+    "decode": 9,
+    "take": 2
   },
   "vortex-parquet-variant": {
-    "parquet_variant_extract": 4,
+    "parquet_variant_extract": 6,
     "parquet_variant_probe": 12
   },
   "vortex-pco": {

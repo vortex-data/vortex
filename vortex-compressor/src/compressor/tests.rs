@@ -23,8 +23,11 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
+use vortex_array::arrays::List;
 use vortex_array::arrays::ListArray;
+use vortex_array::arrays::ListView;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::Map;
 use vortex_array::arrays::NullArray;
@@ -38,6 +41,9 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
+use vortex_array::arrays::list::ListArraySlotsExt;
+use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveSlots;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
@@ -56,6 +62,7 @@ use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::validity::Validity;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
@@ -84,6 +91,7 @@ use crate::scheme::DeferredEstimate;
 use crate::scheme::Encoded;
 use crate::scheme::EstimateScore;
 use crate::scheme::EstimateVerdict;
+use crate::scheme::MAX_CASCADE;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
@@ -129,16 +137,6 @@ impl Scheme for DirectRatioScheme {
     ) -> CompressionEstimate {
         CompressionEstimate::Verdict(EstimateVerdict::Ratio(2.0))
     }
-
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unreachable!("test helper should never be selected for compression")
-    }
 }
 
 #[derive(Debug)]
@@ -164,16 +162,6 @@ impl Scheme for ImmediateAlwaysUseScheme {
         _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
         CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
-    }
-
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unreachable!("test helper should never be selected for compression")
     }
 }
 
@@ -203,16 +191,6 @@ impl Scheme for CallbackAlwaysUseScheme {
             |_compressor, _data, _ctx, _exec_ctx, _best_so_far| Ok(EstimateVerdict::AlwaysUse),
         )))
     }
-
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unreachable!("test helper should never be selected for compression")
-    }
 }
 
 #[derive(Debug)]
@@ -240,16 +218,6 @@ impl Scheme for CallbackSkipScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
             |_compressor, _data, _ctx, _exec_ctx, _best_so_far| Ok(EstimateVerdict::Skip),
         )))
-    }
-
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unreachable!("test helper should never be selected for compression")
     }
 }
 
@@ -279,16 +247,6 @@ impl Scheme for CallbackRatioScheme {
             |_compressor, _data, _ctx, _exec_ctx, _best_so_far| Ok(EstimateVerdict::Ratio(3.0)),
         )))
     }
-
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unreachable!("test helper should never be selected for compression")
-    }
 }
 
 #[derive(Debug)]
@@ -314,16 +272,6 @@ impl Scheme for HugeRatioScheme {
         _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
         CompressionEstimate::Verdict(EstimateVerdict::Ratio(100.0))
-    }
-
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unreachable!("test helper should never be selected for compression")
     }
 }
 
@@ -352,14 +300,15 @@ impl Scheme for ZeroBytesSamplingScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    fn compress(
+    fn encode(
         &self,
-        _compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        Ok(NullArray::new(data.array().len()).into_array())
+    ) -> VortexResult<Encoded> {
+        Ok(Encoded::leaf(
+            NullArray::new(data.array().len()).into_array(),
+        ))
     }
 }
 
@@ -389,14 +338,15 @@ impl Scheme for FiniteSamplingScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    fn compress(
+    fn encode(
         &self,
-        _compressor: &CascadingCompressor,
         _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        Ok(PrimitiveArray::new(buffer![0u8], Validity::NonNullable).into_array())
+    ) -> VortexResult<Encoded> {
+        Ok(Encoded::leaf(
+            PrimitiveArray::new(buffer![0u8], Validity::NonNullable).into_array(),
+        ))
     }
 }
 
@@ -426,14 +376,15 @@ impl Scheme for SampledAlwaysUseScheme {
         CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
     }
 
-    fn compress(
+    fn encode(
         &self,
-        _compressor: &CascadingCompressor,
         _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        Ok(PrimitiveArray::new(buffer![0u8], Validity::NonNullable).into_array())
+    ) -> VortexResult<Encoded> {
+        Ok(Encoded::leaf(
+            PrimitiveArray::new(buffer![0u8], Validity::NonNullable).into_array(),
+        ))
     }
 }
 
@@ -463,14 +414,15 @@ impl Scheme for ZeroBytesAlwaysUseScheme {
         CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
     }
 
-    fn compress(
+    fn encode(
         &self,
-        _compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        Ok(NullArray::new(data.array().len()).into_array())
+    ) -> VortexResult<Encoded> {
+        Ok(Encoded::leaf(
+            NullArray::new(data.array().len()).into_array(),
+        ))
     }
 }
 
@@ -500,14 +452,13 @@ impl Scheme for OverpromisingScheme {
         CompressionEstimate::Verdict(EstimateVerdict::Ratio(100.0))
     }
 
-    fn compress(
+    fn encode(
         &self,
-        _compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        Ok(data.array().clone())
+    ) -> VortexResult<Encoded> {
+        Ok(Encoded::leaf(data.array().clone()))
     }
 }
 
@@ -544,16 +495,6 @@ impl Scheme for TrialStoringScheme {
                 Ok(EstimateVerdict::Skip)
             },
         )))
-    }
-
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unreachable!("test helper should never be selected for compression")
     }
 }
 
@@ -790,16 +731,6 @@ impl Scheme for ThresholdObservingScheme {
             },
         )))
     }
-
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unreachable!("test helper should never be selected for compression")
-    }
 }
 
 #[derive(Debug)]
@@ -827,16 +758,6 @@ impl Scheme for CallbackMatchingRatioScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
             |_compressor, _data, _ctx, _exec_ctx, _best_so_far| Ok(EstimateVerdict::Ratio(2.0)),
         )))
-    }
-
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unreachable!("test helper should never be selected for compression")
     }
 }
 
@@ -1073,12 +994,19 @@ fn sampling_uses_scheme_stats_options() -> VortexResult<()> {
 }
 
 /// Compresses every `i32` row to one byte, after a table of [`FixedTableScheme::TABLE_NBYTES`]
-/// bytes that stays the same size however many rows there are.
+/// bytes that stays the same size however many rows there are (or repeats every `chunk_len` valid
+/// values when set).
 #[derive(Debug)]
-struct FixedTableScheme;
+struct FixedTableScheme {
+    chunk_len: Option<usize>,
+}
 
 impl FixedTableScheme {
     const TABLE_NBYTES: usize = 4096;
+    const UNCHUNKED: Self = Self { chunk_len: None };
+    const CHUNKED: Self = Self {
+        chunk_len: Some(262_144),
+    };
 }
 
 impl Scheme for FixedTableScheme {
@@ -1098,6 +1026,21 @@ impl Scheme for FixedTableScheme {
         Self::TABLE_NBYTES as u64
     }
 
+    fn fixed_nbytes_chunks(
+        &self,
+        data: &ArrayAndStats,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        match self.chunk_len {
+            None => Ok(1),
+            Some(chunk_len) => Ok(data
+                .array()
+                .valid_count(exec_ctx)?
+                .div_ceil(chunk_len)
+                .max(1)),
+        }
+    }
+
     fn expected_compression_ratio(
         &self,
         _data: &ArrayAndStats,
@@ -1107,19 +1050,20 @@ impl Scheme for FixedTableScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    fn compress(
+    fn encode(
         &self,
-        _compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
+    ) -> VortexResult<Encoded> {
         let nbytes = Self::TABLE_NBYTES + data.array().len();
-        Ok(PrimitiveArray::new(
-            Buffer::from_iter(iter::repeat_n(0u8, nbytes)),
-            Validity::NonNullable,
-        )
-        .into_array())
+        Ok(Encoded::leaf(
+            PrimitiveArray::new(
+                Buffer::from_iter(iter::repeat_n(0u8, nbytes)),
+                Validity::NonNullable,
+            )
+            .into_array(),
+        ))
     }
 }
 
@@ -1129,12 +1073,12 @@ impl Scheme for FixedTableScheme {
 fn sampling_amortizes_fixed_nbytes_over_the_full_array() -> VortexResult<()> {
     let array =
         PrimitiveArray::new(Buffer::from_iter(0..102_400i32), Validity::NonNullable).into_array();
-    let compressor = CascadingCompressor::new(vec![&FixedTableScheme]);
+    let compressor = CascadingCompressor::new(vec![&FixedTableScheme::UNCHUNKED]);
     let mut exec_ctx = SESSION.create_execution_ctx();
 
     let score = estimate_compression_ratio_with_sampling(
         &compressor,
-        &FixedTableScheme,
+        &FixedTableScheme::UNCHUNKED,
         &ArrayAndStats::new(array, GenerateStatsOptions::default()),
         CompressorContext::new(),
         &mut exec_ctx,
@@ -1150,12 +1094,12 @@ fn sampling_amortizes_fixed_nbytes_over_the_full_array() -> VortexResult<()> {
 fn sampling_charges_fixed_nbytes_in_full_without_subsampling() -> VortexResult<()> {
     let array =
         PrimitiveArray::new(Buffer::from_iter(0..8192i32), Validity::NonNullable).into_array();
-    let compressor = CascadingCompressor::new(vec![&FixedTableScheme]);
+    let compressor = CascadingCompressor::new(vec![&FixedTableScheme::UNCHUNKED]);
     let mut exec_ctx = SESSION.create_execution_ctx();
 
     let score = estimate_compression_ratio_with_sampling(
         &compressor,
-        &FixedTableScheme,
+        &FixedTableScheme::UNCHUNKED,
         &ArrayAndStats::new(array, GenerateStatsOptions::default()),
         CompressorContext::new().with_sampling(),
         &mut exec_ctx,
@@ -1166,6 +1110,58 @@ fn sampling_charges_fixed_nbytes_in_full_without_subsampling() -> VortexResult<(
         EstimateScore::from_sample_sizes(4 * 8192, 4096 + 8192)
     );
     Ok(())
+}
+
+/// `fixed_nbytes_chunks` scales amortized fixed overhead by physical valid-value chunks (2 chunks
+/// for 300k non-null rows, 1 chunk for 300k rows with 50% nulls).
+#[test]
+fn test_sampling_scales_fixed_nbytes_by_valid_chunks() -> VortexResult<()> {
+    let compressor = CascadingCompressor::new(vec![&FixedTableScheme::CHUNKED]);
+    let mut exec_ctx = SESSION.create_execution_ctx();
+    let values = Buffer::from_iter(0..300_000_i32);
+    let half_null = Validity::from(BitBuffer::from_iter((0..300_000usize).map(|i| i % 2 == 0)));
+
+    let mut score = |validity| {
+        let array = PrimitiveArray::new(values.clone(), validity).into_array();
+        estimate_compression_ratio_with_sampling(
+            &compressor,
+            &FixedTableScheme::CHUNKED,
+            &ArrayAndStats::new(array, GenerateStatsOptions::default()),
+            CompressorContext::new(),
+            &mut exec_ctx,
+        )
+    };
+
+    // 300k non-null -> 2 chunks: ceil(4096 * 2 * 3072 / 300,000) = 84 B.
+    assert_eq!(
+        score(Validity::NonNullable)?,
+        EstimateScore::from_sample_sizes(4 * 3072, 3072 + 84)
+    );
+    // 300k 50%-null (150k valid) -> 1 chunk: ceil(4096 * 1 * 3072 / 300,000) = 42 B.
+    assert_eq!(
+        score(half_null)?,
+        EstimateScore::from_sample_sizes(4 * 3072 + 3072 / 8, 3072 + 42)
+    );
+    Ok(())
+}
+
+#[test]
+fn test_amortize_fixed_nbytes_scales_by_sample_and_full_chunks() {
+    // Sparse 10M rows (100k valid -> 1 chunk), 1% sample -> ceil(1,000 * 1 * 100k / 10M) = 10 B.
+    assert_eq!(
+        super::sample::amortize_fixed_nbytes(10_000, 1_000, 1, 1, 100_000, 10_000_000),
+        9_010
+    );
+    // 30M rows, 93 full chunks, 1 sample chunk -> ceil(1,000 * 93 * 300k / 30M) = 930 B.
+    assert_eq!(
+        super::sample::amortize_fixed_nbytes(10_000, 1_000, 1, 93, 300_000, 30_000_000),
+        9_930
+    );
+    // Multi-chunk sample (2 sample chunks, 10 full chunks, 10% sample) -> 1,000 B (not 2,000 B).
+    assert_eq!(
+        super::sample::amortize_fixed_nbytes(10_000, 2_000, 2, 10, 500_000, 5_000_000),
+        9_000
+    );
 }
 
 type MapEntryFixture<'a> = (i32, Option<&'a str>);
@@ -1261,6 +1257,56 @@ fn map_compression_preserves_repeated_entry_children() -> VortexResult<()> {
     assert!(compressed.is::<Map>());
     assert_eq!(compressed.dtype(), array.dtype());
     assert_arrays_eq!(&compressed, &array, &mut exec_ctx);
+    Ok(())
+}
+
+#[test]
+fn test_nested_list_offsets_use_fresh_root_ctx() -> VortexResult<()> {
+    let mut exec_ctx = SESSION.create_execution_ctx();
+    let comp = CascadingCompressor::new(vec![&IntDictScheme]);
+    let outer = SchemeId {
+        name: "test.outer_scheme",
+    };
+    let mut parent_ctx = CompressorContext::new();
+    for depth in 0..(MAX_CASCADE - 1) {
+        parent_ctx = parent_ctx.descend_with_scheme(outer, depth);
+    }
+
+    let elements = PrimitiveArray::from_iter(0..600i32).into_array();
+    let list_offsets = iter::once(0u32)
+        .chain(iter::repeat_n(300u32, 512))
+        .chain(iter::repeat_n(600u32, 512))
+        .collect::<Buffer<u32>>();
+    let list = ListArray::try_new(
+        elements.clone(),
+        PrimitiveArray::new(list_offsets, Validity::NonNullable).into_array(),
+        Validity::NonNullable,
+        &mut exec_ctx,
+    )?
+    .into_array();
+    let compressed_list = comp.compress_child(&list, &parent_ctx, outer, 0, &mut exec_ctx)?;
+    assert!(!compressed_list.as_::<List>().offsets().is::<Dict>());
+    assert_arrays_eq!(&compressed_list, &list, &mut exec_ctx);
+
+    let lv_offsets = (0..1024)
+        .map(|i| if i % 2 == 0 { 300u32 } else { 0u32 })
+        .collect::<Buffer<u32>>();
+    let lv_sizes = iter::repeat_n(1u32, 1024).collect::<Buffer<u32>>();
+    let list_view = ListViewArray::try_new(
+        elements,
+        PrimitiveArray::new(lv_offsets, Validity::NonNullable).into_array(),
+        PrimitiveArray::new(lv_sizes, Validity::NonNullable).into_array(),
+        Validity::NonNullable,
+        &mut exec_ctx,
+    )?
+    .into_array();
+    let compressed_lv = comp.compress_child(&list_view, &parent_ctx, outer, 0, &mut exec_ctx)?;
+    assert!(!compressed_lv.as_::<ListView>().offsets().is::<Dict>());
+    assert_arrays_eq!(&compressed_lv, &list_view, &mut exec_ctx);
+
+    let map = map_array_from_rows(&[Some(vec![(1, Some("a"))]), None], false)?;
+    let compressed_map = comp.compress_child(&map, &parent_ctx, outer, 0, &mut exec_ctx)?;
+    assert_arrays_eq!(&compressed_map, &map, &mut exec_ctx);
     Ok(())
 }
 
@@ -1388,6 +1434,138 @@ fn extension_with_lazy_storage_is_not_passed_through() -> VortexResult<()> {
     Ok(())
 }
 
+/// Triggers sampled competition against `FixedSizeListDenseScheme` at every level.
+#[derive(Debug)]
+struct SampleFslScheme;
+
+impl Scheme for SampleFslScheme {
+    fn scheme_name(&self) -> &'static str {
+        "test.sample_fsl"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches!(canonical, Canonical::FixedSizeList(_))
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        CompressionEstimate::Deferred(DeferredEstimate::Sample)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        Ok(data.array().clone())
+    }
+}
+
+#[derive(Debug)]
+struct CountingConstantU64(AtomicUsize);
+
+impl Scheme for CountingConstantU64 {
+    fn scheme_name(&self) -> &'static str {
+        "test.counting_constant_u64"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches!(canonical, Canonical::Primitive(p) if p.ptype() == PType::U64)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        CompressionEstimate::Verdict(EstimateVerdict::Ratio(100.0))
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        Ok(ConstantArray::new(7u64, data.array().len()).into_array())
+    }
+}
+
+#[test]
+fn test_fsl_dense_elements_preserve_is_sample() -> VortexResult<()> {
+    let mut exec_ctx = SESSION.create_execution_ctx();
+    let comp = CascadingCompressor::new(Vec::new());
+    let rows = 1_024;
+    let fsl = FixedSizeListArray::new(
+        PrimitiveArray::from_iter(iter::repeat_n(7u64, rows * 4)).into_array(),
+        4,
+        Validity::Array(BoolArray::from_iter((0..rows).map(|i| i % 2 == 0)).into_array()),
+        rows,
+    )
+    .into_array();
+
+    let canonical = fsl.clone().execute::<Canonical>(&mut exec_ctx)?;
+    let compressed = comp.compress_canonical(
+        canonical,
+        CompressorContext::new().with_sampling(),
+        &mut exec_ctx,
+    )?;
+    let elements = compressed
+        .as_opt::<FixedSizeList>()
+        .ok_or_else(|| vortex_err!("expected FixedSizeList, got {}", compressed.encoding_id()))?
+        .elements();
+    assert!(!elements.is::<Constant>());
+    assert_arrays_eq!(&compressed, &fsl, &mut exec_ctx);
+    Ok(())
+}
+
+#[test]
+fn test_nested_fsl_reuses_sample_trial_output() -> VortexResult<()> {
+    static LEAF: CountingConstantU64 = CountingConstantU64(AtomicUsize::new(0));
+    LEAF.0.store(0, Ordering::Relaxed);
+    let mut exec_ctx = SESSION.create_execution_ctx();
+    let comp = CascadingCompressor::new(vec![&SampleFslScheme, &LEAF]);
+
+    let depth = 6usize;
+    let rows = 4_096usize;
+    let mut current = PrimitiveArray::from_iter(iter::repeat_n(7u64, rows)).into_array();
+    for level in 0..depth {
+        let validity = Validity::Array(
+            BoolArray::from_iter((0..rows).map(|i| ((i >> level) & 1) == 0)).into_array(),
+        );
+        current = FixedSizeListArray::new(current, 1, validity, rows).into_array();
+    }
+
+    let result = comp.compress(&current, &mut exec_ctx)?;
+    assert!(result.is::<FixedSizeList>(), "{}", result.encoding_id());
+    assert_arrays_eq!(&result, &current, &mut exec_ctx);
+
+    let calls = LEAF.0.load(Ordering::Relaxed);
+    assert!(
+        calls <= depth + 1,
+        "expected <= {} leaf calls, saw {calls}",
+        depth + 1
+    );
+    Ok(())
+}
+
 /// Dictionary-encodes `[1, 2, 1, 2, ...]`, registering its values as `Encoded::keep` when
 /// `keep_values`, or not registering them at all.
 #[derive(Debug)]
@@ -1466,17 +1644,6 @@ impl Scheme for TestDictScheme {
                 Ok(DictArray::try_new(codes, values)?.into_array())
             },
         ))
-    }
-
-    #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} compresses through Scheme::encode", self.scheme_name())
     }
 }
 
@@ -1558,7 +1725,7 @@ fn policy_can_compress_a_kept_child() -> VortexResult<()> {
     Ok(())
 }
 
-/// Implements only the original [`Scheme::compress`], compressing its own children with
+/// Implements only the deprecated [`Scheme::compress`], compressing its own children with
 /// [`CascadingCompressor::compress_child`].
 #[derive(Debug)]
 struct CompressOnlyDictScheme;
@@ -1605,7 +1772,7 @@ impl Scheme for CompressOnlyDictScheme {
     }
 }
 
-/// Leaves [`Scheme::compress`] unimplemented without implementing [`Scheme::encode`].
+/// Implements neither [`Scheme::encode`] nor the deprecated [`Scheme::compress`].
 #[derive(Debug)]
 struct NoEncodingScheme;
 
@@ -1630,17 +1797,6 @@ impl Scheme for NoEncodingScheme {
     ) -> CompressionEstimate {
         CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
     }
-
-    #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} compresses through Scheme::encode", self.scheme_name())
-    }
 }
 
 #[test]
@@ -1656,10 +1812,17 @@ fn compress_only_scheme_still_works() -> VortexResult<()> {
 }
 
 #[test]
-#[should_panic(expected = "test.no_encoding compresses through Scheme::encode")]
-fn scheme_without_encoding_panics() {
+fn scheme_without_encoding_is_rejected() {
     let compressor = CascadingCompressor::new(vec![&NoEncodingScheme]);
-    drop(compressor.compress(&alternating_ints(), &mut SESSION.create_execution_ctx()));
+    let err = compressor
+        .compress(&alternating_ints(), &mut SESSION.create_execution_ctx())
+        .expect_err("the scheme cannot encode anything");
+    assert!(
+        err.to_string().contains(
+            "scheme test.no_encoding implements neither Scheme::encode nor Scheme::compress"
+        ),
+        "{err}"
+    );
 }
 
 /// Registers its input as a kept child, then builds its output without it.
@@ -1700,17 +1863,6 @@ impl Scheme for UnusedChildScheme {
             vec![Child::new(self, 0, data.array().clone())],
             move |_, _| Ok(ConstantArray::new(1i32, len).into_array()),
         ))
-    }
-
-    #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} compresses through Scheme::encode", self.scheme_name())
     }
 }
 
@@ -1759,17 +1911,6 @@ impl Scheme for CountingBoolScheme {
     ) -> CompressionEstimate {
         CompressionEstimate::Verdict(EstimateVerdict::Skip)
     }
-
-    #[expect(clippy::unimplemented, reason = "never matches")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} never matches", self.scheme_name())
-    }
 }
 
 /// Generates integer statistics while estimating, then declines.
@@ -1797,17 +1938,6 @@ impl Scheme for StatsThenSkipScheme {
     ) -> CompressionEstimate {
         data.integer_stats(exec_ctx);
         CompressionEstimate::Verdict(EstimateVerdict::Skip)
-    }
-
-    #[expect(clippy::unimplemented, reason = "always skips")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} always skips", self.scheme_name())
     }
 }
 
@@ -1874,17 +2004,6 @@ impl Scheme for PassThroughScheme {
             },
         ))
     }
-
-    #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} compresses through Scheme::encode", self.scheme_name())
-    }
 }
 
 /// A constructor may return a compressed child as its whole output: what the compressor left
@@ -1934,17 +2053,6 @@ impl Scheme for WholeLeafScheme {
         _exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         Encoded::of_leaf(data.array().clone(), |leaf, _| Ok(leaf))
-    }
-
-    #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} compresses through Scheme::encode", self.scheme_name())
     }
 }
 
@@ -2131,17 +2239,6 @@ impl Scheme for WrappingDictScheme {
                 Ok(DictArray::try_new(codes, values)?.into_array())
             },
         ))
-    }
-
-    #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} compresses through Scheme::encode", self.scheme_name())
     }
 }
 

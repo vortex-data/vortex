@@ -2,12 +2,13 @@ name: PR Labels
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 
 on:
   pull_request:
     # Trigger on these PR activities
     types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
+  merge_group: { }
 
 jobs:
   check_changelog_label:
@@ -18,8 +19,12 @@ jobs:
     permissions:
       pull-requests: read  # Grant permission to read PR information
     steps:
+      - name: Skip label check on merge_group
+        if: github.event_name == 'merge_group'
+        run: echo "Skipping changelog label check on merge_group (validated on pull_request)."
       - name: Get PR Labels from API
         id: get_labels_api
+        if: github.event_name == 'pull_request'
         uses: octokit/request-action@b91aabaa861c777dcdb14e2387e30eddf04619ae  # v3.0.0  # Use an action to make API requests
         with:
           route: GET /repos/{owner}/{repo}/issues/{pull_number}/labels
@@ -30,6 +35,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # Automatically provided token
 
       - name: Extract and Check Labels
+        if: github.event_name == 'pull_request'
         env:
           API_RESPONSE: ${{ steps.get_labels_api.outputs.data }}
         run: |
