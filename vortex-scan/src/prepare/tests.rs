@@ -24,7 +24,6 @@ use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::lit;
 use vortex_expr::root;
-use vortex_io::request::SegmentReader;
 use vortex_io::session::RuntimeSessionExt;
 
 use super::*;
@@ -99,7 +98,7 @@ fn prepare_defaults_row_range_to_full_root_and_caches_lazy_root() -> VortexResul
                 Ok(plan.clone())
             }),
             locations: Arc::clone(&base.locations),
-            reader: SegmentReader::Opaque(Arc::new(NoSegments)),
+            segments: Arc::new(NoSegments),
             cache: Some(cache.clone()),
         }
     };
@@ -109,8 +108,6 @@ fn prepare_defaults_row_range_to_full_root_and_caches_lazy_root() -> VortexResul
     assert_eq!(first.rows(), &(0..12));
     assert_eq!(second.rows(), &(0..12));
     assert_eq!(inits.load(Ordering::SeqCst), 1);
-    // Scans that share a cache read through one registration with the session's scheduler.
-    assert!(Arc::ptr_eq(&first.source, &second.source));
     Ok(())
 }
 
@@ -121,7 +118,7 @@ fn prepare_propagates_lazy_root_and_dtype_mismatch_errors() -> VortexResult<()> 
         dtype,
         root: LazyPlanRef::lazy(|| Err(vortex_err!("corrupt footer"))),
         locations: Arc::new([]),
-        reader: SegmentReader::Opaque(Arc::new(NoSegments)),
+        segments: Arc::new(NoSegments),
         cache: None,
     };
     let err = ScanBuilder::new(SESSION.clone(), failing_input)
@@ -194,7 +191,7 @@ fn unfiltered_chunk_rows_scales_only_for_identity_projection() -> VortexResult<(
         dtype: dtype.clone(),
         root: LazyPlanRef::ready(root_plan.clone()),
         locations: Arc::clone(&locations),
-        reader: SegmentReader::Opaque(Arc::new(NoSegments)),
+        segments: Arc::new(NoSegments),
         cache: None,
     };
 

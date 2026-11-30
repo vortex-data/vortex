@@ -24,7 +24,6 @@ use vortex_io::request::IoIntent;
 use vortex_io::request::IoRequest;
 use vortex_io::request::IoRequestId;
 use vortex_io::request::IoTarget;
-use vortex_io::request::SourceId;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -232,7 +231,6 @@ impl FilterPlanner {
 
 /// Publishes a hint for each of `segments` not in `seen`, and adds it there.
 pub(super) fn hint(
-    source: SourceId,
     next_hint: &mut u32,
     intent: IoIntent,
     segments: &[SegmentId],
@@ -246,7 +244,6 @@ pub(super) fn hint(
         batch.push(IoRequest {
             intent,
             request: IoRequestId(*next_hint),
-            source,
             target: IoTarget::segment(segment),
         });
         *next_hint -= 1;
@@ -306,9 +303,7 @@ impl Planner for FilterPlanner {
             )?;
             let mut batch = Vec::new();
             let mut seen = FxHashSet::default();
-            let source = self.scan.source.id();
             hint(
-                source,
                 &mut self.next_hint,
                 IoIntent::Prefetch,
                 &predicates,
@@ -316,7 +311,6 @@ impl Planner for FilterPlanner {
                 &mut batch,
             );
             hint(
-                source,
                 &mut self.next_hint,
                 IoIntent::Announce,
                 &projection,
@@ -406,11 +400,7 @@ impl Planner for FilterPlanner {
             self.active = Some((
                 index,
                 version,
-                ScanAdaptor::new(
-                    scan,
-                    Arc::clone(&self.scan.locations),
-                    self.scan.source.id(),
-                ),
+                ScanAdaptor::new(scan, Arc::clone(&self.scan.locations)),
             ));
             return Ok(PlannerOutput::Continue);
         }

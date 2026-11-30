@@ -12,7 +12,6 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_io::request::IoRequest;
 use vortex_io::request::IoTarget;
-use vortex_io::request::SourceId;
 use vortex_io::segments::SegmentId;
 
 use super::*;
@@ -29,7 +28,6 @@ fn request(id: u32, segment: u32) -> IoRequest {
     IoRequest {
         intent: IoIntent::Fetch,
         request: IoRequestId(id),
-        source: SourceId(0),
         target: segment_target(segment),
     }
 }

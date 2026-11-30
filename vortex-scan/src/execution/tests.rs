@@ -44,7 +44,6 @@ use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_functions::expr::dynamic;
 use vortex_io::request::IoIntent;
-use vortex_io::request::SegmentReader;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -1167,7 +1166,7 @@ async fn all_pruned_first_conjunct_short_circuits_second_conjunct_and_continuati
         inner: Arc<Store>,
         corrupt_segment: crate::source::SegmentId,
     }
-    impl crate::source::SegmentSource for CorruptSecondZoneMap {
+    impl SegmentSource for CorruptSecondZoneMap {
         fn request(&self, id: crate::source::SegmentId) -> crate::source::SegmentFuture {
             if id == self.corrupt_segment {
                 return Box::pin(futures::future::ready(Ok(
@@ -1188,10 +1187,10 @@ async fn all_pruned_first_conjunct_short_circuits_second_conjunct_and_continuati
     // `zoned_two_column_input` appends `b`'s zone map as the last segment in `store`.
     let b_zone_seg = crate::source::SegmentId::try_from(store.len() - 1)?;
     let dtype = input.dtype.clone();
-    input.reader = SegmentReader::Opaque(Arc::new(CorruptSecondZoneMap {
+    input.segments = Arc::new(CorruptSecondZoneMap {
         inner: Arc::clone(&store),
         corrupt_segment: b_zone_seg,
-    }));
+    });
     let scan = Arc::new(
         ScanBuilder::new(SESSION.clone(), input)
             .with_some_filter(Some(filter.bind(&dtype)?))
@@ -1279,260 +1278,4 @@ fn prune_planner_handles_unprunable_scans_and_prefetches_all_zone_maps() -> Vort
     assert_ne!(batch[0].request, batch[1].request);
     assert_ne!(batch[0].target, batch[1].target);
     Ok(())
-}
-
-/// A work item retired while its read is in flight never sees that read delivered: the I/O
-/// session drops the late completion and the live sibling still gets its own.
-mod retired_work {
-    use std::collections::VecDeque;
-    use std::sync::Arc;
-
-    use futures::FutureExt;
-    use futures::channel::oneshot;
-    use parking_lot::Mutex;
-    use vortex_array::IntoArray;
-    use vortex_array::VortexSessionExecute;
-    use vortex_array::arrays::ChunkedArray;
-    use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::assert_arrays_eq;
-    use vortex_array::buffer::BufferHandle;
-    use vortex_array::dtype::DType;
-    use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
-    use vortex_array::validity::Validity;
-    use vortex_buffer::Alignment;
-    use vortex_buffer::Buffer;
-    use vortex_buffer::ByteBuffer;
-    use vortex_error::VortexResult;
-    use vortex_error::vortex_err;
-    use vortex_io::request::IoConsumer;
-    use vortex_io::request::IoRequestId;
-    use vortex_io::request::IoScheduler;
-    use vortex_io::request::SegmentReader;
-    use vortex_mask::Mask;
-
-    use crate::execution::PreparedScan;
-    use crate::execution::SegmentLocation;
-    use crate::execution::SelectedRows;
-    use crate::execution::cache::ScanCache;
-    use crate::execution::operator::Cx;
-    use crate::execution::operator::Input;
-    use crate::execution::operator::Operator;
-    use crate::execution::operator::Source;
-    use crate::execution::operator::SourceBlocked;
-    use crate::execution::operator::SourceReady;
-    use crate::execution::operator::Step;
-    use crate::execution::pipeline::Chain;
-    use crate::execution::pipeline::synthetic::SyntheticPlan;
-    use crate::execution::projection::ProjectionPlanner;
-    use crate::planning::driver::Progress;
-    use crate::planning::driver::Run;
-    use crate::planning::planner::Planner;
-    use crate::planning::planner::PlannerOutput;
-    use crate::planning::planner::State;
-    use crate::planning::planner::WorkScope;
-    use crate::selection::Selection;
-    use crate::source::SegmentFuture;
-    use crate::source::SegmentId;
-    use crate::source::SegmentSource;
-    use crate::test::SESSION;
-
-    #[tokio::test]
-    async fn retired_projection_suppresses_late_inflight_completion() -> VortexResult<()> {
-        struct FirstOf {
-            wanted: Vec<SegmentId>,
-            done: bool,
-        }
-
-        impl Source for FirstOf {
-            fn ready(&mut self, cx: &mut Cx<'_>) -> VortexResult<SourceReady> {
-                if self.done {
-                    return Ok(SourceReady::Ready);
-                }
-                if !self.wanted.is_empty() {
-                    while let Some(segment) = self.wanted.pop() {
-                        cx.request_read(segment);
-                    }
-                    return Ok(SourceReady::Blocked(SourceBlocked::Io));
-                }
-                Ok(if cx.has_bytes() {
-                    SourceReady::Ready
-                } else {
-                    SourceReady::Blocked(SourceBlocked::Io)
-                })
-            }
-        }
-
-        impl Operator for FirstOf {
-            fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
-                if self.done {
-                    return Ok(Step::End);
-                }
-                let (segment, _) = cx
-                    .take_segment()
-                    .ok_or_else(|| vortex_err!("FirstOf computed before a read arrived"))?;
-                self.done = true;
-                let value = PrimitiveArray::from_buffer_handle(
-                    BufferHandle::new_host(
-                        Buffer::from(vec![u64::from(*segment)]).into_byte_buffer(),
-                    ),
-                    PType::U64,
-                    Validity::NonNullable,
-                )
-                .into_array();
-                Ok(Step::Final(value))
-            }
-        }
-
-        struct GatedSegments(Mutex<[Option<oneshot::Receiver<ByteBuffer>>; 3]>);
-
-        impl SegmentSource for GatedSegments {
-            fn request(&self, id: SegmentId) -> SegmentFuture {
-                let receiver = self.0.lock()[usize::try_from(*id).expect("segment fits")]
-                    .take()
-                    .expect("each segment requested once");
-                async move {
-                    receiver
-                        .await
-                        .map(BufferHandle::new_host)
-                        .map_err(|err| vortex_err!("{err}"))
-                }
-                .boxed()
-            }
-        }
-
-        let (tx0, rx0) = oneshot::channel();
-        let (tx1, rx1) = oneshot::channel();
-        let (tx2, rx2) = oneshot::channel();
-        let segments: Arc<dyn SegmentSource> =
-            Arc::new(GatedSegments(Mutex::new([Some(rx0), Some(rx1), Some(rx2)])));
-        let locations: Arc<[SegmentLocation]> =
-            Arc::from([0, 4, 8].map(|offset| SegmentLocation {
-                offset,
-                length: 4,
-                alignment: Alignment::none(),
-            }));
-        let scheduler = IoScheduler::default();
-        let source =
-            scheduler.register(Arc::clone(&locations), SegmentReader::Opaque(segments), 0)?;
-        let cache = ScanCache::with_retained_bytes(0);
-        let values = cache.values();
-        let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
-        let projection = SyntheticPlan::new(dtype.clone(), 2, Vec::new(), |rows, _, _| {
-            let wanted = if rows.start == 0 {
-                vec![SegmentId::from(1), SegmentId::from(0)]
-            } else {
-                vec![SegmentId::from(2)]
-            };
-            Ok(Some(Chain::new(FirstOf {
-                wanted,
-                done: false,
-            })))
-        })
-        .into_plan();
-        let scan = Arc::new(PreparedScan {
-            session: SESSION.clone(),
-            rows: 0..2,
-            selection: Selection::All,
-            scheduler,
-            source,
-            cache,
-            locations,
-            projection,
-            filter: None,
-            row_offset: 0,
-            values,
-            chunk_rows: 1,
-        });
-
-        struct ParentPlanner(VecDeque<(WorkScope, Box<dyn Planner>)>);
-
-        impl IoConsumer for ParentPlanner {
-            fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
-        }
-
-        impl Planner for ParentPlanner {
-            fn state(&self) -> State {
-                if self.0.is_empty() {
-                    State::Done
-                } else {
-                    State::NeedsCompute
-                }
-            }
-
-            fn compute(&mut self) -> VortexResult<PlannerOutput> {
-                Ok(match self.0.pop_front() {
-                    Some((scope, planner)) => PlannerOutput::Planner(scope, planner),
-                    None => PlannerOutput::Done,
-                })
-            }
-        }
-
-        let io = scan.io().session();
-        let mut run = Run::new();
-        let children = (0..2u64)
-            .map(|row| {
-                let scope = WorkScope {
-                    file_ordinal: 0,
-                    rows: row..row + 1,
-                };
-                let planner: Box<dyn Planner> = Box::new(ProjectionPlanner::new(
-                    Arc::clone(&scan),
-                    SelectedRows {
-                        scope: scope.clone(),
-                        mask: Mask::new_true(1),
-                    },
-                ));
-                (scope, planner)
-            })
-            .collect();
-        run.admit(
-            Box::new(ParentPlanner(children)),
-            WorkScope {
-                file_ordinal: 0,
-                rows: 0..2,
-            },
-            Arc::clone(&io),
-        );
-
-        let mut tx0 = Some(tx0);
-        let mut tx1 = Some(tx1);
-        let mut tx2 = Some(tx2);
-        let mut batches = Vec::new();
-        loop {
-            match run.advance()? {
-                Progress::Batch(batch) => batches.push(batch.array),
-                Progress::Waiting => {
-                    if let Some(tx) = tx0.take() {
-                        tx.send(ByteBuffer::from(vec![0u8; 4]))
-                            .expect("segment 0 receiver is live");
-                    } else if let Some(tx) = tx1.take() {
-                        // Deliver the retired projection's in-flight segment 1 first; it must be
-                        // suppressed rather than delivered to `Run`, while segment 2 reaches the
-                        // live sibling.
-                        tx.send(ByteBuffer::from(vec![1u8; 4]))
-                            .expect("segment 1 read still finishes");
-                        assert!(io.poll()?.is_none());
-                        tx2.take()
-                            .expect("segment 2 sender")
-                            .send(ByteBuffer::from(vec![2u8; 4]))
-                            .expect("segment 2 receiver is live");
-                    }
-                    let completion = std::future::poll_fn(|cx| io.poll_completion(cx)).await?;
-                    run.complete(completion)?;
-                }
-                Progress::RootDone(_) => {}
-                Progress::Idle => break,
-                Progress::Spawn(scope, planner) => {
-                    run.admit(planner, scope, Arc::clone(&io));
-                }
-            }
-        }
-        assert_arrays_eq!(
-            ChunkedArray::try_new(batches, dtype)?.into_array(),
-            PrimitiveArray::from_iter([0u64, 2]).into_array(),
-            &mut SESSION.create_execution_ctx()
-        );
-        Ok(())
-    }
 }

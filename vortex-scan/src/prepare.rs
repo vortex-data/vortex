@@ -9,7 +9,6 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
-use vortex_io::session::IoSchedulerSessionExt;
 use vortex_session::VortexSession;
 
 use crate::analysis::referenced_field_paths;
@@ -163,15 +162,12 @@ impl ScanBuilder {
         } else {
             MAX_ROWS_PER_CHUNK
         };
-        let scheduler = self.session.io_scheduler();
-        let source = cache.register(&scheduler, Arc::clone(&file.locations), file.reader)?;
         let values = cache.values();
         Ok(PreparedScan {
             session: self.session,
             rows: self.row_range.unwrap_or(0..row_count),
             selection: self.selection,
-            scheduler,
-            source,
+            segments: cache.retaining(file.segments),
             cache,
             locations: file.locations,
             projection,

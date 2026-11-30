@@ -34,7 +34,6 @@ use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
@@ -68,7 +67,6 @@ use super::PrunePlanner;
 use super::ROW_BLOCK_SIZE;
 use super::ScanBuilder;
 use super::ScanFile;
-use super::SegmentReader;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
@@ -201,7 +199,7 @@ fn scan_file(segments: &Arc<dyn SegmentSource>, layout: &LayoutRef) -> VortexRes
     Ok(ScanFile {
         layout: Arc::clone(layout),
         locations,
-        reader: SegmentReader::Opaque(Arc::clone(segments)),
+        segments: Arc::clone(segments),
         cache: None,
     })
 }
@@ -300,12 +298,9 @@ async fn assert_same_as_v1(
 ) -> VortexResult<()> {
     let builder = make()?;
     let dtype = builder.dtype().clone();
-    let SegmentReader::Opaque(segments) = &builder.file.reader else {
-        vortex_bail!("test files read through an opaque source");
-    };
     let reader = builder.file.layout.new_reader(
         "".into(),
-        Arc::clone(segments),
+        Arc::clone(&builder.file.segments),
         session,
         &Default::default(),
     )?;

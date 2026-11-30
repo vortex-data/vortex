@@ -21,7 +21,6 @@ use vortex_error::vortex_err;
 use vortex_io::request::IoIntent;
 use vortex_io::request::IoRequestId;
 use vortex_io::request::IoTarget;
-use vortex_io::request::SourceId;
 use vortex_mask::Mask;
 
 use super::*;
@@ -63,7 +62,7 @@ fn empty_scan_yields_and_transitions_to_done() -> VortexResult<()> {
             mask: Mask::new_false(4),
         }],
     )?;
-    let mut adaptor = ScanAdaptor::new(scan, Arc::new([]), SourceId(0));
+    let mut adaptor = ScanAdaptor::new(scan, Arc::new([]));
 
     assert_eq!(adaptor.state(), State::NeedsCompute);
     assert!(matches!(adaptor.compute()?, AdaptorStep::Yield));
@@ -82,7 +81,7 @@ fn multi_piece_scan_numbers_pieces_sequentially() -> VortexResult<()> {
             mask: Mask::new_true(5),
         }],
     )?;
-    let mut adaptor = ScanAdaptor::new(scan, Arc::new([]), SourceId(0));
+    let mut adaptor = ScanAdaptor::new(scan, Arc::new([]));
 
     let mut pieces = Vec::new();
     while adaptor.state() != State::Done {
@@ -158,7 +157,7 @@ fn batches_consecutive_reads_and_retains_pending_output() -> VortexResult<()> {
         ],
     )?
     .with_max_active(2);
-    let mut adaptor = ScanAdaptor::new(scan, Arc::clone(&locs), SourceId(0));
+    let mut adaptor = ScanAdaptor::new(scan, Arc::clone(&locs));
 
     // First compute coalesces both reads into one NeedsIO batch and retains split 0's output.
     let AdaptorStep::NeedsIO(batch) = adaptor.compute()? else {
@@ -167,7 +166,7 @@ fn batches_consecutive_reads_and_retains_pending_output() -> VortexResult<()> {
     assert_eq!(batch.len(), 2);
     assert!(batch.iter().all(|req| req.intent == IoIntent::Fetch));
     assert_ne!(batch[0].request, batch[1].request);
-    let mut targets: Vec<_> = batch.iter().map(|req| req.target.clone()).collect();
+    let mut targets: Vec<_> = batch.iter().map(|req| req.target).collect();
     targets.sort_by_key(|target| target.segment);
     assert_eq!(
         targets,
@@ -280,7 +279,7 @@ fn set_io_result_aligns_delivered_buffer_to_segment_alignment() -> VortexResult<
             mask: Mask::new_true(1),
         }],
     )?;
-    let mut adaptor = ScanAdaptor::new(scan, locations(&[(0, 4, 64)]), SourceId(0));
+    let mut adaptor = ScanAdaptor::new(scan, locations(&[(0, 4, 64)]));
 
     let AdaptorStep::NeedsIO(batch) = adaptor.compute()? else {
         vortex_bail!("expected IO request");
@@ -308,7 +307,7 @@ fn unknown_segment_id_errors_with_context() -> VortexResult<()> {
             mask: Mask::new_true(2),
         }],
     )?;
-    let mut adaptor = ScanAdaptor::new(scan, locations(&[(0, 4, 1)]), SourceId(0));
+    let mut adaptor = ScanAdaptor::new(scan, locations(&[(0, 4, 1)]));
 
     let err = adaptor
         .compute()
@@ -334,7 +333,7 @@ fn corrupt_delivered_segment_errors_on_next_compute() -> VortexResult<()> {
             mask: Mask::new_true(2),
         }],
     )?;
-    let mut adaptor = ScanAdaptor::new(scan, locations(&[(0, 4, 64)]), SourceId(0));
+    let mut adaptor = ScanAdaptor::new(scan, locations(&[(0, 4, 64)]));
 
     let AdaptorStep::NeedsIO(batch) = adaptor.compute()? else {
         vortex_bail!("expected IO request");
@@ -369,6 +368,6 @@ fn set_io_result_panics_on_unknown_request_id() {
         }],
     )
     .expect("scan");
-    let mut adaptor = ScanAdaptor::new(scan, Arc::new([]), SourceId(0));
+    let mut adaptor = ScanAdaptor::new(scan, Arc::new([]));
     adaptor.set_io_result(IoRequestId(99), empty_segment());
 }

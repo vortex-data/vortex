@@ -28,7 +28,6 @@ fn batches_compare_structurally() {
     let batch: IoBatch = vec![IoRequest {
         intent: IoIntent::Fetch,
         request: IoRequestId(3),
-        source: SourceId(0),
         target: segment(0),
     }];
     assert_eq!(
@@ -36,26 +35,21 @@ fn batches_compare_structurally() {
         vec![IoRequest {
             intent: IoIntent::Fetch,
             request: IoRequestId(3),
-            source: SourceId(0),
             target: segment(0),
         }]
     );
     for request in [
         IoRequest {
             intent: IoIntent::Prefetch,
-            ..batch[0].clone()
+            ..batch[0]
         },
         IoRequest {
             request: IoRequestId(4),
-            ..batch[0].clone()
-        },
-        IoRequest {
-            source: SourceId(1),
-            ..batch[0].clone()
+            ..batch[0]
         },
         IoRequest {
             target: segment(1),
-            ..batch[0].clone()
+            ..batch[0]
         },
     ] {
         assert_ne!(batch, vec![request]);
@@ -67,14 +61,14 @@ fn batches_compare_structurally() {
 fn slot_allocates_fresh_ids_and_hands_back_one_result() {
     let mut slot = IoSlot::default();
     assert!(!slot.is_waiting());
-    let batch = slot.issue(SourceId(0), segment(0));
+    let batch = slot.issue(segment(0));
     assert_eq!(batch[0].request, IoRequestId(0));
     assert!(slot.is_waiting());
     slot.deliver(IoRequestId(0), empty());
     assert!(!slot.is_waiting());
     assert!(slot.take().is_some());
     assert!(slot.take().is_none());
-    let batch = slot.issue(SourceId(0), segment(0));
+    let batch = slot.issue(segment(0));
     assert_eq!(batch[0].request, IoRequestId(1));
 }
 
@@ -82,6 +76,6 @@ fn slot_allocates_fresh_ids_and_hands_back_one_result() {
 #[should_panic(expected = "not outstanding")]
 fn slot_rejects_unknown_ids() {
     let mut slot = IoSlot::default();
-    slot.issue(SourceId(0), segment(0));
+    slot.issue(segment(0));
     slot.deliver(IoRequestId(7), empty());
 }

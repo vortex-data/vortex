@@ -32,7 +32,6 @@ use vortex_expr::checked_add;
 use vortex_expr::gt;
 use vortex_expr::lit;
 use vortex_expr::root;
-use vortex_io::request::SegmentReader;
 use vortex_io::runtime::AbortHandle;
 use vortex_io::runtime::AbortHandleRef;
 use vortex_io::runtime::Executor;
@@ -63,7 +62,7 @@ fn builder() -> ScanBuilder {
             dtype: plan.dtype().clone(),
             root: LazyPlanRef::ready(plan),
             locations: Arc::new([]),
-            reader: SegmentReader::Opaque(Arc::new(NoSegments)),
+            segments: Arc::new(NoSegments),
             cache: Some(ScanCache::default()),
         },
     )
@@ -293,7 +292,7 @@ fn gated_chunked_builder(
             dtype,
             root: LazyPlanRef::ready(plan),
             locations,
-            reader: SegmentReader::Opaque(segments),
+            segments,
             cache: None,
         },
     ))
@@ -360,7 +359,7 @@ fn chunked_builder(chunks: usize) -> ScanBuilder {
             dtype: plan.dtype().clone(),
             root: LazyPlanRef::ready(plan),
             locations: Arc::new([]),
-            reader: SegmentReader::Opaque(Arc::new(NoSegments)),
+            segments: Arc::new(NoSegments),
             cache: None,
         },
     )
@@ -555,7 +554,7 @@ async fn run_reports_preparation_error_as_first_stream_item() -> VortexResult<()
             ),
             root: LazyPlanRef::lazy(|| Err(vortex_err!("prepare boom"))),
             locations: Arc::new([]),
-            reader: SegmentReader::Opaque(Arc::new(NoSegments)),
+            segments: Arc::new(NoSegments),
             cache: None,
         },
     );

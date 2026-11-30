@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! IO requests, results, and the scheduler that fulfils them.
+//! IO requests and their results.
 //!
-//! A request names a registered source and a segment of that source. Where a segment's bytes
-//! live is construction-time data the scheduler holds, so every read keeps its name from the
-//! operator that asks for it to the source that serves it.
+//! A request names a segment. Where a segment's bytes live is construction-time data the service
+//! holds, so a read keeps its name from the operator that asks for it to the source that serves it.
 
 use std::sync::Arc;
 use std::task::Context;
@@ -15,29 +14,16 @@ use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 
-mod retain;
-mod scheduler;
-
-pub use retain::DEFAULT_RETAINED_BYTES;
-pub use scheduler::IoScheduler;
-pub use scheduler::PlacedSegments;
-pub use scheduler::RegisteredSource;
-pub use scheduler::SegmentReader;
-
 use crate::segments::SegmentId;
 
 /// Consumer-chosen label for one request, unique within the issuing object.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IoRequestId(pub u32);
 
-/// A source registered with an [`IoScheduler`], unique among the scheduler's live sources.
+/// What to fetch: one segment, whole.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SourceId(pub u32);
-
-/// What to fetch from a source: one of its segments, whole.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IoTarget {
-    /// The segment, local to the request's source.
+    /// The segment to read.
     pub segment: SegmentId,
 }
 
@@ -59,15 +45,13 @@ pub enum IoIntent {
     Announce,
 }
 
-/// One request: a consumer-chosen id, the source it reads, and the target it names.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// One request: a consumer-chosen id and the target it names.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IoRequest {
     /// Required delivery, background prefetch, or coalescing-only interest.
     pub intent: IoIntent,
     /// Identifies the request within the issuing object.
     pub request: IoRequestId,
-    /// The source to read.
-    pub source: SourceId,
     /// What to fetch.
     pub target: IoTarget,
 }
@@ -85,7 +69,7 @@ pub struct Completion {
     pub owner: IoOwnerId,
     /// The request's consumer-chosen id.
     pub request: IoRequestId,
-    /// The requested bytes, possibly not yet resident on the host, or the read error, which
+    /// The segment's bytes, possibly not yet resident on the host, or the read error, which
     /// fails the registration scope.
     pub result: VortexResult<BufferHandle>,
 }
@@ -116,10 +100,10 @@ pub trait IoSource: Send + Sync {
     fn clear(&self);
 }
 
-/// An IO service, shared by everything that reads its sources.
+/// A byte source's IO service, shared by everything that reads the source.
 ///
 /// Each registration scope reads through its own [`IoSource`], and the service is free to share
-/// and coalesce the reads of all of them. [`IoScheduler`] is the default implementation.
+/// and coalesce the reads of all of them.
 pub trait IoService: Send + Sync {
     /// A fresh source for one registration scope.
     fn session(&self) -> Arc<dyn IoSource>;
@@ -127,7 +111,7 @@ pub trait IoService: Send + Sync {
 
 /// Receives fulfilled requests. Implementations only store; they never compute here.
 pub trait IoConsumer {
-    /// Stores the bytes fetched for `request`.
+    /// Stores the result for `request`.
     ///
     /// The driver only delivers fetches the consumer published, so anything else is a driver
     /// bug and the consumer may panic.
@@ -146,20 +130,19 @@ pub struct IoSlot {
 }
 
 impl IoSlot {
-    /// Issues a request for `target` of `source` with a fresh id. Panics if one is already
-    /// outstanding or its result has not been taken, since that is a bug in the owner.
-    pub fn issue(&mut self, source: SourceId, target: IoTarget) -> IoBatch {
+    /// Issues a request for `target` with a fresh id. Panics if one is already outstanding or
+    /// its result has not been taken, since that is a bug in the owner.
+    pub fn issue(&mut self, target: IoTarget) -> IoBatch {
         if self.request.is_some() || self.result.is_some() {
             vortex_panic!("IoSlot: issue while a request is outstanding");
         }
         let request = IoRequest {
             intent: IoIntent::Fetch,
             request: IoRequestId(self.next_id),
-            source,
             target,
         };
         self.next_id += 1;
-        self.request = Some(request.clone());
+        self.request = Some(request);
         vec![request]
     }
 

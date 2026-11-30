@@ -14,27 +14,24 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
-use vortex_io::request::DEFAULT_RETAINED_BYTES;
-use vortex_io::request::IoScheduler;
-use vortex_io::request::RegisteredSource;
-use vortex_io::request::SegmentReader;
-use vortex_io::segments::SegmentLocation;
 
+use super::retain::RetainedSegments;
+use super::retain::RetainingSegmentSource;
 use crate::execution::FilterPlans;
 use crate::execution::pipeline::ValueCache;
 use crate::plan::PlanRef;
+use crate::source::SegmentSource;
 
 /// Reusable state for repeated scans of one source.
 ///
 /// Every scan otherwise lowers the layout into a fresh physical plan, optimizes its projection
-/// over it, and decodes the dictionary values it needs. A scan
+/// over it, indexes every segment's byte range, and decodes the dictionary values it needs. A scan
 /// that finds an entry here reuses it, and one that misses builds the entry and keeps it for later
 /// scans. The lowered plan keeps the children it has initialized, each distinct projection keeps
 /// its optimized plan, each distinct filter keeps its conjunct and pruning plans along with the
 /// zones those plans have already excluded, and dictionary values stay keyed by the cached plan
-/// that produced them. The source stays registered with the session's I/O scheduler, which
-/// retains its recently read segments up to a byte budget, so the chunks of the file's scans that
-/// share a stored segment read it once.
+/// that produced them. Recently read segments are retained up to a byte budget, so the chunks of
+/// the file's scans that share a stored segment read it once.
 ///
 /// A cache describes one root plan, segment locations, and segment source. Use a new cache
 /// when any of them changes. Cached plans and values live as long as the cache, one set per
@@ -55,10 +52,8 @@ struct Inner {
     strict_filters: PlanCache<Arc<FilterPlans>>,
     skippable_filters: PlanCache<Arc<FilterPlans>>,
     values: ValueCache,
-    /// The scheduler's budget for the source's recently read segments, or `None` for the default.
-    retained_bytes: Option<u64>,
-    /// The source's registration, shared by every scan of the file.
-    source: Mutex<Option<Arc<RegisteredSource>>>,
+    /// Recently read segments, shared by the chunks of every scan of the file.
+    retained: Arc<RetainedSegments>,
 }
 
 impl ScanCache {
@@ -66,7 +61,7 @@ impl ScanCache {
     /// a stored segment read it once. The default retains 64 MiB; zero retains nothing.
     pub fn with_retained_bytes(bytes: u64) -> Self {
         Self(Arc::new(Inner {
-            retained_bytes: Some(bytes),
+            retained: Arc::new(RetainedSegments::new(bytes)),
             ..Inner::default()
         }))
     }
@@ -105,21 +100,12 @@ impl ScanCache {
         Ok(plans)
     }
 
-    /// The source's registration with `scheduler`, registering it on the first scan.
-    pub(crate) fn register(
-        &self,
-        scheduler: &IoScheduler,
-        locations: Arc<[SegmentLocation]>,
-        reader: SegmentReader,
-    ) -> VortexResult<Arc<RegisteredSource>> {
-        let mut source = self.0.source.lock();
-        if let Some(source) = source.as_ref().filter(|s| s.is_registered_with(scheduler)) {
-            return Ok(Arc::clone(source));
-        }
-        let retained_bytes = self.0.retained_bytes.unwrap_or(DEFAULT_RETAINED_BYTES);
-        let registered = scheduler.register(locations, reader, retained_bytes)?;
-        *source = Some(Arc::clone(&registered));
-        Ok(registered)
+    /// Serves `segments` through the segments the file's scans retain.
+    pub(crate) fn retaining(&self, segments: Arc<dyn SegmentSource>) -> Arc<dyn SegmentSource> {
+        Arc::new(RetainingSegmentSource {
+            inner: segments,
+            retained: Arc::clone(&self.0.retained),
+        })
     }
 
     pub(crate) fn values(&self) -> ValueCache {

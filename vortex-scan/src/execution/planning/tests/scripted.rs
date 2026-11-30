@@ -337,11 +337,11 @@ impl RecordingIoSource {
 impl IoSource for RecordingIoSource {
     fn submit(&self, work: IoOwnerId, batch: Vec<IoRequest>) -> VortexResult<()> {
         for request in batch {
-            self.submissions.lock().push((work, request.clone()));
+            self.submissions.lock().push((work, request));
             if request.intent != IoIntent::Fetch {
                 continue;
             }
-            self.performed.lock().push(request.target.clone());
+            self.performed.lock().push(request.target);
             let result = match self.canned.lock().get(&request.target) {
                 Some(Canned::Bytes(bytes)) => Ok(BufferHandle::new_host(bytes.clone())),
                 Some(Canned::Fail(message)) => Err(vortex_err!("{message}")),
