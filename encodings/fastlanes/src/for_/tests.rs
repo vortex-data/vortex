@@ -322,30 +322,39 @@ fn fused(bit_width: u8, signed: bool) -> VortexResult<(FoRArray, PrimitiveArray)
     Ok((array, values))
 }
 
-#[test]
-fn fused_decode_and_sliced() -> VortexResult<()> {
+#[rstest]
+#[case::no_patches(3)]
+#[case::patches(2)]
+fn fused_decode(#[case] bit_width: u8, #[values(false, true)] signed: bool) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    for bit_width in [2u8, 3] {
-        for signed in [false, true] {
-            let (array, expected) = fused(bit_width, signed)?;
-            assert!(array.encoded().is::<BitPacked>());
-            assert_arrays_eq!(&array, &expected, &mut ctx);
-            let array_ref = array.into_array();
-            let expected_ref = expected.into_array();
-            for (start, end) in [
-                (10usize, 900usize),
-                (1000, 3100),
-                (1024, 4096),
-                (4000, 5000),
-            ] {
-                let sliced = array_ref.slice(start..end)?.optimize_ctx(&SESSION)?;
-                let sliced_for = sliced.as_::<FoR>();
-                assert_eq!(sliced_for.encoded().is::<BitPacked>(), bit_width == 3);
-                assert_eq!(usize::from(sliced_for.offset()), start % FL_CHUNK_SIZE);
-                assert_arrays_eq!(sliced, expected_ref.slice(start..end)?, &mut ctx);
-            }
-        }
-    }
+    let (array, expected) = fused(bit_width, signed)?;
+    assert!(array.encoded().is::<BitPacked>());
+    assert_arrays_eq!(array, expected, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::within_chunk(10, 900)]
+#[case::across_chunks(1000, 3100)]
+#[case::chunk_aligned(1024, 4096)]
+#[case::tail(4000, 5000)]
+fn fused_decode_sliced(
+    #[case] start: usize,
+    #[case] end: usize,
+    #[values(2, 3)] bit_width: u8,
+    #[values(false, true)] signed: bool,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let (array, expected) = fused(bit_width, signed)?;
+    let sliced = array
+        .into_array()
+        .slice(start..end)?
+        .optimize_ctx(&SESSION)?;
+    let sliced_for = sliced.as_::<FoR>();
+    // A BitPacked child with patches slices lazily, which takes the unfused path.
+    assert_eq!(sliced_for.encoded().is::<BitPacked>(), bit_width == 3);
+    assert_eq!(usize::from(sliced_for.offset()), start % FL_CHUNK_SIZE);
+    assert_arrays_eq!(sliced, expected.into_array().slice(start..end)?, &mut ctx);
     Ok(())
 }
 

@@ -105,6 +105,7 @@ mod tests {
     use std::iter;
     use std::sync::LazyLock;
 
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
@@ -126,28 +127,38 @@ mod tests {
         session
     });
 
-    #[test]
-    fn test_compress() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let arrays: [PrimitiveArray; 10] = [
-            (0u32..10_000).collect(),
-            (0..10_000).map(|i| (i % (u8::MAX as i32)) as u8).collect(),
-            PrimitiveArray::from_option_iter((0u32..10_000).map(|i| (i % 2 == 0).then_some(i))),
-            (0i32..10_000).collect(),
-            (-5_000i32..5_000).collect(),
-            (-10_000i32..0).collect(),
-            (i8::MIN..=i8::MAX).collect(),
-            (-2_000i16..2_000).collect(),
-            (0i64..5_000).map(|i| i - 1_000_000_000_000).collect(),
-            PrimitiveArray::from_option_iter((-2_000i32..2_000).map(|i| (i % 3 != 0).then_some(i))),
-        ];
-        for array in arrays {
-            let delta = Delta::try_from_primitive_array(&array, &mut ctx)?;
-            assert_eq!(delta.len(), array.len());
-            assert!(!delta.deltas().dtype().is_nullable());
-            let decompressed = delta_decompress(&delta, &mut ctx)?;
-            assert_arrays_eq!(decompressed, array, &mut ctx);
-        }
+    #[rstest]
+    #[case::u32((0u32..10_000).collect())]
+    #[case::u8((0..10_000).map(|i| (i % (u8::MAX as i32)) as u8).collect())]
+    #[case::nullable_u32(PrimitiveArray::from_option_iter(
+            (0u32..10_000).map(|i| (i % 2 == 0).then_some(i)),
+    ))]
+    // Signed inputs that stay non-negative: encoded deltas are identical to the u32 case
+    // bit-for-bit, but the buffer's dtype carries the signedness through round-trip.
+    #[case::i32_non_negative((0i32..10_000).collect())]
+    // Signed inputs crossing zero: deltas alternate in sign, which under wrapping_sub
+    // populates the high bits of negative deltas. Bit-packing without preprocessing
+    // would explode here, but round-tripping the raw delta buffer is still correct.
+    #[case::i32_crossing_zero((-5_000i32..5_000).collect())]
+    // All-negative signed values.
+    #[case::i32_all_negative((-10_000i32..0).collect())]
+    // i8 across the full type range: tests T::MIN / T::MAX boundaries and the
+    // remainder-padded chunk path (256 < FL_CHUNK_SIZE).
+    #[case::i8_full_range((i8::MIN..=i8::MAX).collect())]
+    // i16 crossing zero.
+    #[case::i16_crossing_zero((-2_000i16..2_000).collect())]
+    // i64 with large negative offset.
+    #[case::i64_large_negative((0i64..5_000).map(|i| i - 1_000_000_000_000).collect())]
+    // Nullable signed array with values around zero.
+    #[case::nullable_i32_crossing(PrimitiveArray::from_option_iter(
+            (-2_000i32..2_000).map(|i| (i % 3 != 0).then_some(i)),
+    ))]
+    fn test_compress(#[case] array: PrimitiveArray) -> VortexResult<()> {
+        let delta = Delta::try_from_primitive_array(&array, &mut SESSION.create_execution_ctx())?;
+        assert_eq!(delta.len(), array.len());
+        assert!(!delta.deltas().dtype().is_nullable());
+        let decompressed = delta_decompress(&delta, &mut SESSION.create_execution_ctx())?;
+        assert_arrays_eq!(decompressed, array, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
@@ -175,34 +186,38 @@ mod tests {
     }
 
     // Validity stays logical even when the numeric children are padded.
-    #[test]
-    fn remainder_preserves_logical_validity() -> VortexResult<()> {
+    #[rstest]
+    #[case::one_row_remainder(1025)]
+    #[case::mid_chunk_remainder(1500)]
+    #[case::two_chunks_plus_one(2049)]
+    #[case::one_row_short_of_aligned(3071)]
+    #[case::already_aligned(2048)]
+    fn remainder_preserves_logical_validity(#[case] len: usize) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        for len in [1025usize, 1500, 2049, 3071, 2048] {
-            let array = PrimitiveArray::from_option_iter(
-                iter::once(None)
-                    .chain((1..len as i32 - 1).map(Some))
-                    .chain(iter::once(None)),
-            );
-            assert_eq!(array.len(), len);
+        // Nulls at both ends, so a leading null and a null inside the padded tail are covered.
+        let array = PrimitiveArray::from_option_iter(
+            iter::once(None)
+                .chain((1..len as i32 - 1).map(Some))
+                .chain(iter::once(None)),
+        );
+        assert_eq!(array.len(), len);
 
-            let (bases, deltas) = delta_compress(&array, &mut ctx)?;
-            let padded_len = len.next_multiple_of(FL_CHUNK_SIZE);
-            assert_eq!(deltas.len(), padded_len);
+        let (bases, deltas) = delta_compress(&array, &mut ctx)?;
+        let padded_len = len.next_multiple_of(FL_CHUNK_SIZE);
+        assert_eq!(deltas.len(), padded_len);
 
-            assert!(matches!(deltas.validity()?, Validity::NonNullable));
-            let delta = Delta::try_new(
-                bases.into_array(),
-                deltas.into_array(),
-                array.validity()?,
-                0,
-                len,
-            )?;
-            assert_eq!(delta.len(), len);
-            assert!(!delta.is_valid(0, &mut ctx)?);
-            assert!(!delta.is_valid(len - 1, &mut ctx)?);
-            assert_arrays_eq!(delta, array, &mut ctx);
-        }
+        assert!(matches!(deltas.validity()?, Validity::NonNullable));
+        let delta = Delta::try_new(
+            bases.into_array(),
+            deltas.into_array(),
+            array.validity()?,
+            0,
+            len,
+        )?;
+        assert_eq!(delta.len(), len);
+        assert!(!delta.is_valid(0, &mut ctx)?);
+        assert!(!delta.is_valid(len - 1, &mut ctx)?);
+        assert_arrays_eq!(delta, array, &mut ctx);
         Ok(())
     }
 

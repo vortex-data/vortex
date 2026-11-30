@@ -93,6 +93,7 @@ impl CompareKernel for OnPair {
 mod tests {
     use std::sync::LazyLock;
 
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
@@ -122,29 +123,30 @@ mod tests {
     });
 
     #[cfg_attr(miri, ignore)]
-    #[test]
-    fn compare_empty_string_all_operators() -> VortexResult<()> {
+    #[rstest]
+    #[case(CompareOperator::Eq, [true, false, true, false])]
+    #[case(CompareOperator::NotEq, [false, true, false, true])]
+    #[case(CompareOperator::Gt, [false, true, false, true])]
+    #[case(CompareOperator::Gte, [true, true, true, true])]
+    #[case(CompareOperator::Lt, [false, false, false, false])]
+    #[case(CompareOperator::Lte, [true, false, true, false])]
+    fn compare_empty_string(
+        #[case] op: CompareOperator,
+        #[case] expected: [bool; 4],
+    ) -> VortexResult<()> {
         let input = VarBinArray::from_iter(
             [Some(""), Some("a"), Some(""), Some("bbb")],
             DType::Utf8(Nullability::NonNullable),
         );
         let mut ctx = SESSION.create_execution_ctx();
         let arr = onpair_compress(input.as_array(), DEFAULT_CONFIG, &mut ctx)?.into_array();
-        let rhs = ConstantArray::new("", input.len()).into_array();
 
-        for (op, expected) in [
-            (CompareOperator::Eq, [true, false, true, false]),
-            (CompareOperator::NotEq, [false, true, false, true]),
-            (CompareOperator::Gt, [false, true, false, true]),
-            (CompareOperator::Gte, [true, true, true, true]),
-            (CompareOperator::Lt, [false, false, false, false]),
-            (CompareOperator::Lte, [true, false, true, false]),
-        ] {
-            let result = arr
-                .clone()
-                .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
-            assert_arrays_eq!(&result, &BoolArray::from_iter(expected), &mut ctx);
-        }
+        let result = arr.compare(
+            ConstantArray::new("", input.len()).into_array(),
+            op,
+            CompareMode::TOTAL_ORDER,
+        )?;
+        assert_arrays_eq!(&result, &BoolArray::from_iter(expected), &mut ctx);
         Ok(())
     }
 

@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use hegel::TestCase;
 use hegel::generators as gs;
+use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -516,44 +517,44 @@ fn test_sparse_hegel_nested_struct_fsl_listview(tc: TestCase) {
 }
 
 // Regression test for https://github.com/vortex-data/vortex/issues/12035.
-#[test]
-fn test_sparse_struct_no_fields() -> VortexResult<()> {
+#[rstest]
+#[case::valid_fill(true)]
+#[case::null_fill(false)]
+fn test_sparse_struct_no_fields(#[case] fill_valid: bool) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let struct_fields = StructFields::empty();
     let struct_dtype = DType::Struct(struct_fields.clone(), Nullable);
 
-    for fill_valid in [true, false] {
-        let indices = buffer![0u64, 1, 7].into_array();
-        let patch_values = StructArray::try_new_with_dtype(
-            Vec::new(),
-            struct_fields.clone(),
-            3,
-            Validity::from_iter([true, false, true]),
-        )?
-        .into_array();
+    let indices = buffer![0u64, 1, 7].into_array();
+    let patch_values = StructArray::try_new_with_dtype(
+        Vec::new(),
+        struct_fields.clone(),
+        3,
+        Validity::from_iter([true, false, true]),
+    )?
+    .into_array();
 
-        let fill_scalar = if fill_valid {
-            Scalar::struct_(struct_dtype.clone(), Vec::new())
-        } else {
-            Scalar::null(struct_dtype.clone())
-        };
-        let len = 10;
-        let sparse_struct = Sparse::try_new(indices, patch_values, len, fill_scalar, &mut ctx)?;
+    let fill_scalar = if fill_valid {
+        Scalar::struct_(struct_dtype, Vec::new())
+    } else {
+        Scalar::null(struct_dtype)
+    };
+    let len = 10;
+    let sparse_struct = Sparse::try_new(indices, patch_values, len, fill_scalar, &mut ctx)?;
 
-        let valid = (0..len).map(|i| match i {
-            0 | 7 => true,
-            1 => false,
-            _ => fill_valid,
-        });
-        let expected = StructArray::try_new_with_dtype(
-            Vec::new(),
-            struct_fields.clone(),
-            len,
-            Validity::from_iter(valid),
-        )?;
+    let valid = (0..len).map(|i| match i {
+        0 | 7 => true,
+        1 => false,
+        _ => fill_valid,
+    });
+    let expected = StructArray::try_new_with_dtype(
+        Vec::new(),
+        struct_fields,
+        len,
+        Validity::from_iter(valid),
+    )?;
 
-        assert_arrays_eq!(sparse_struct, expected, &mut ctx);
-    }
+    assert_arrays_eq!(sparse_struct, expected, &mut ctx);
     Ok(())
 }
 
@@ -758,62 +759,59 @@ fn test_sparse_list_grows_offset_type() -> VortexResult<()> {
 /// Appending a sparse string array to either variable-binary builder must match its
 /// canonical decode exactly — across long, short (inlinable), and null fill values, null
 /// patch values, and a sliced array whose patch indices carry an offset.
-#[test]
-fn test_sparse_append_to_string_builders() -> VortexResult<()> {
+#[rstest]
+#[case::long_fill(Some("a fill value that is too long to inline"))]
+#[case::short_fill(Some("123"))]
+#[case::null_fill(None)]
+fn test_sparse_append_to_string_builders(#[case] fill: Option<&str>) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let long = "a patch value that is far too long to inline";
     let strings = <VarBinViewArray as FromIterator<_>>::from_iter([Some(long), None, Some("tiny")])
         .into_array();
-    for fill in [
-        Some("a fill value that is too long to inline"),
-        Some("123"),
+    let fill_scalar = match fill {
+        Some(value) => Scalar::from(value.to_owned()).into_nullable(),
+        None => Scalar::null(DType::Utf8(Nullable)),
+    };
+    let array = Sparse::try_new(
+        buffer![1u16, 4, 8].into_array(),
+        strings,
+        10,
+        fill_scalar,
+        &mut ctx,
+    )?
+    .into_array();
+
+    let expected_values = [
+        fill,
+        Some(long),
+        fill,
+        fill,
         None,
-    ] {
-        let fill_scalar = match fill {
-            Some(value) => Scalar::from(value.to_owned()).into_nullable(),
-            None => Scalar::null(DType::Utf8(Nullable)),
-        };
-        let array = Sparse::try_new(
-            buffer![1u16, 4, 8].into_array(),
-            strings.clone(),
-            10,
-            fill_scalar,
-            &mut ctx,
-        )?
-        .into_array();
+        fill,
+        fill,
+        fill,
+        Some("tiny"),
+        fill,
+    ];
+    for (candidate, range) in [(array.clone(), 0..10), (array.slice(1..9)?, 1..9)] {
+        let expected =
+            VarBinViewArray::from_iter_nullable_str(expected_values[range].iter().copied());
+        assert_arrays_eq!(candidate, expected, &mut ctx);
 
-        let expected_values = [
-            fill,
-            Some(long),
-            fill,
-            fill,
-            None,
-            fill,
-            fill,
-            fill,
-            Some("tiny"),
-            fill,
-        ];
-        for (candidate, range) in [(array.clone(), 0..10), (array.slice(1..9)?, 1..9)] {
-            let expected =
-                VarBinViewArray::from_iter_nullable_str(expected_values[range].iter().copied());
-            assert_arrays_eq!(candidate, expected, &mut ctx);
+        let mut view_builder = VarBinViewBuilder::with_capacity_in(
+            candidate.dtype().clone(),
+            4,
+            vortex_buffer::BufferAllocatorRef::statically_allocated(),
+        );
+        candidate.append_to_builder(&mut view_builder, &mut ctx)?;
+        assert_arrays_eq!(view_builder.finish_into_varbinview(), expected, &mut ctx);
 
-            let mut view_builder = VarBinViewBuilder::with_capacity_in(
-                candidate.dtype().clone(),
-                4,
-                vortex_buffer::BufferAllocatorRef::statically_allocated(),
-            );
-            candidate.append_to_builder(&mut view_builder, &mut ctx)?;
-            assert_arrays_eq!(view_builder.finish_into_varbinview(), expected, &mut ctx);
-
-            let mut varbin_builder = VarBinBuilder::<i32>::new_in(
-                candidate.dtype().clone(),
-                vortex_buffer::BufferAllocatorRef::static_ref(),
-            );
-            candidate.append_to_builder(&mut varbin_builder, &mut ctx)?;
-            assert_arrays_eq!(varbin_builder.finish_into_varbin(), expected, &mut ctx);
-        }
+        let mut varbin_builder = VarBinBuilder::<i32>::new_in(
+            candidate.dtype().clone(),
+            vortex_buffer::BufferAllocatorRef::static_ref(),
+        );
+        candidate.append_to_builder(&mut varbin_builder, &mut ctx)?;
+        assert_arrays_eq!(varbin_builder.finish_into_varbin(), expected, &mut ctx);
     }
     Ok(())
 }

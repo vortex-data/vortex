@@ -260,65 +260,60 @@ fn nulls_every_tenth() -> Validity {
     Validity::Array(BoolArray::from_iter((0..100).map(|i| i % 10 != 0)).into_array())
 }
 
-#[test]
-fn masked_constant_compresses_to_masked_constant() -> VortexResult<()> {
+#[rstest]
+#[case::u32(PrimitiveArray::new(buffer![7u32; 100], nulls_every_tenth()).into_array())]
+#[case::f64(PrimitiveArray::new(buffer![1.5f64; 100], nulls_every_tenth()).into_array())]
+#[case::bool(
+    BoolArray::new(BitBuffer::new_set(100), nulls_every_tenth()).into_array()
+)]
+#[case::utf8(
+    VarBinViewArray::from_iter_nullable_str((0..100).map(|i| (i % 10 != 0).then_some("abc")))
+        .into_array()
+)]
+#[case::decimal(
+    DecimalArray::new(buffer![5i64; 100], DecimalDType::new(10, 2), nulls_every_tenth(), &mut SESSION.create_execution_ctx())
+        .into_array()
+)]
+fn masked_constant_compresses_to_masked_constant(
+    #[case] array: ArrayRef,
+    #[values(false, true)] dictionary: bool,
+) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let arrays = [
-        PrimitiveArray::new(buffer![7u32; 100], nulls_every_tenth()).into_array(),
-        PrimitiveArray::new(buffer![1.5f64; 100], nulls_every_tenth()).into_array(),
-        BoolArray::new(BitBuffer::new_set(100), nulls_every_tenth()).into_array(),
-        VarBinViewArray::from_iter_nullable_str((0..100).map(|i| (i % 10 != 0).then_some("abc")))
-            .into_array(),
-        DecimalArray::new(
-            buffer![5i64; 100],
-            DecimalDType::new(10, 2),
-            nulls_every_tenth(),
-            &mut ctx,
-        )
-        .into_array(),
-    ];
-    for array in arrays {
-        for dictionary in [false, true] {
-            let compressor = if dictionary {
-                CascadingCompressor::new(vec![&IntDictScheme, &FloatDictScheme, &StringDictScheme])
-            } else {
-                empty_compressor()
-            };
-            let compressed = compressor.compress(&array, &mut ctx)?;
-            assert!(compressed.is::<Masked>());
-            assert!(compressed.children()[0].is::<Constant>());
-            assert_arrays_eq!(compressed, &array, &mut ctx);
-        }
-    }
+    let compressor = if dictionary {
+        CascadingCompressor::new(vec![&IntDictScheme, &FloatDictScheme, &StringDictScheme])
+    } else {
+        empty_compressor()
+    };
+    let compressed = compressor.compress(&array, &mut ctx)?;
+    assert!(compressed.is::<Masked>());
+    assert!(compressed.children()[0].is::<Constant>());
+    assert_arrays_eq!(compressed, array, &mut ctx);
     Ok(())
 }
 
-#[test]
-fn non_constant_valid_values_are_not_masked_constant() -> VortexResult<()> {
+#[rstest]
+#[case::values_differ(PrimitiveArray::new(
+    (0..100u32).collect::<Buffer<u32>>(),
+    nulls_every_tenth()
+))]
+#[case::signed_zeros(PrimitiveArray::new(
+    (0..100).map(|i| if i % 2 == 0 { 0.0f64 } else { -0.0 }).collect::<Buffer<f64>>(),
+    nulls_every_tenth()
+))]
+#[case::nan_among_equal_values(PrimitiveArray::new(
+    (0..100).map(|i| if i == 5 { f64::NAN } else { 1.5 }).collect::<Buffer<f64>>(),
+    nulls_every_tenth()
+))]
+fn non_constant_valid_values_are_not_masked_constant(
+    #[case] array: PrimitiveArray,
+) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let arrays = [
-        PrimitiveArray::new((0..100u32).collect::<Buffer<u32>>(), nulls_every_tenth()).into_array(),
-        PrimitiveArray::new(
-            (0..100)
-                .map(|i| if i % 2 == 0 { 0.0f64 } else { -0.0 })
-                .collect::<Buffer<f64>>(),
-            nulls_every_tenth(),
-        )
-        .into_array(),
-        PrimitiveArray::new(
-            (0..100)
-                .map(|i| if i == 5 { f64::NAN } else { 1.5 })
-                .collect::<Buffer<f64>>(),
-            nulls_every_tenth(),
-        )
-        .into_array(),
-    ];
-    for array in arrays {
-        let compressed = empty_compressor().compress(&array, &mut ctx)?;
-        assert!(!compressed.is::<Masked>());
-        assert!(!compressed.is::<Constant>());
-        assert_arrays_eq!(compressed, &array, &mut ctx);
-    }
+    let array = array.into_array();
+
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
+    assert!(!compressed.is::<Masked>());
+    assert!(!compressed.is::<Constant>());
+    assert_arrays_eq!(compressed, array, &mut ctx);
     Ok(())
 }
 
@@ -373,46 +368,43 @@ impl ExtVTable for FloatExtension {
     }
 }
 
-#[test]
-fn nullable_float_bit_patterns() -> VortexResult<()> {
+#[rstest]
+#[case::equal(1.5, 1.5, true)]
+#[case::nan_among_equal_values(1.5, f64::NAN, false)]
+#[case::equal_nans(f64::NAN, f64::NAN, true)]
+#[case::different_nan_payloads(f64::NAN, f64::from_bits(f64::NAN.to_bits() + 1), false)]
+#[case::signed_zeros(0.0, -0.0, false)]
+fn nullable_float_bit_patterns(
+    #[case] first: f64,
+    #[case] second: f64,
+    #[case] constant: bool,
+    #[values(false, true)] extension: bool,
+    #[values(false, true)] dictionary: bool,
+) -> VortexResult<()> {
+    let storage = PrimitiveArray::new(
+        (0..100)
+            .map(|i| if i == 5 { second } else { first })
+            .collect::<Buffer<_>>(),
+        nulls_every_tenth(),
+    )
+    .into_array();
+    let array = if extension {
+        let dtype = ExtDType::<FloatExtension>::try_new(0, storage.dtype().nullability())?;
+        ExtensionArray::new(dtype.erased(), storage).into_array()
+    } else {
+        storage
+    };
+    let compressor = if dictionary {
+        CascadingCompressor::new(vec![&FloatDictScheme])
+    } else {
+        empty_compressor()
+    };
     let mut ctx = SESSION.create_execution_ctx();
-    let cases = [
-        (1.5, 1.5, true),
-        (1.5, f64::NAN, false),
-        (f64::NAN, f64::NAN, true),
-        (f64::NAN, f64::from_bits(f64::NAN.to_bits() + 1), false),
-        (0.0, -0.0, false),
-    ];
-    for (first, second, constant) in cases {
-        for extension in [false, true] {
-            for dictionary in [false, true] {
-                let storage = PrimitiveArray::new(
-                    (0..100)
-                        .map(|i| if i == 5 { second } else { first })
-                        .collect::<Buffer<_>>(),
-                    nulls_every_tenth(),
-                )
-                .into_array();
-                let array = if extension {
-                    let dtype =
-                        ExtDType::<FloatExtension>::try_new(0, storage.dtype().nullability())?;
-                    ExtensionArray::new(dtype.erased(), storage).into_array()
-                } else {
-                    storage
-                };
-                let compressor = if dictionary {
-                    CascadingCompressor::new(vec![&FloatDictScheme])
-                } else {
-                    empty_compressor()
-                };
-                let compressed = compressor.compress(&array, &mut ctx)?;
-                assert_arrays_eq!(compressed, &array, &mut ctx);
-                assert_eq!(compressed.is::<Masked>(), constant);
-                if constant {
-                    assert!(compressed.children()[0].is::<Constant>());
-                }
-            }
-        }
+    let compressed = compressor.compress(&array, &mut ctx)?;
+    assert_arrays_eq!(compressed, array, &mut ctx);
+    assert_eq!(compressed.is::<Masked>(), constant);
+    if constant {
+        assert!(compressed.children()[0].is::<Constant>());
     }
     Ok(())
 }
@@ -431,215 +423,166 @@ fn extension_with_constant_storage() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn encoded_storage_constant_detection() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let cases = [
-        (
-            PrimitiveArray::from_option_iter([None, Some(1.5f64), Some(1.5)]).into_array(),
-            true,
-        ),
-        (
-            PrimitiveArray::from_option_iter([None, Some(1.5f64), Some(f64::NAN)]).into_array(),
-            false,
-        ),
-        (
-            PrimitiveArray::from_option_iter([None, Some(0.0f64), Some(-0.0)]).into_array(),
-            false,
-        ),
-        (
-            VarBinViewArray::from_iter_nullable_str([
-                None,
-                Some("abcdefghijklm"),
-                Some("abcdefghijklm"),
-            ])
-            .into_array(),
-            true,
-        ),
-        (
-            VarBinViewArray::from_iter_nullable_str([
-                None,
-                Some("abcdefghijklA"),
-                Some("abcdefghijklB"),
-            ])
-            .into_array(),
-            false,
-        ),
-        (
-            VarBinViewArray::from_iter(
-                [None, Some(b"\xffabcdefghijklA"), Some(b"\xffabcdefghijklA")],
-                DType::Binary(Nullability::Nullable),
-            )
-            .into_array(),
-            true,
-        ),
-        (
-            VarBinViewArray::from_iter(
-                [None, Some(b"\xffabcdefghijklA"), Some(b"\xffabcdefghijklB")],
-                DType::Binary(Nullability::Nullable),
-            )
-            .into_array(),
-            false,
-        ),
-    ];
+#[rstest]
+#[case::float(PrimitiveArray::from_option_iter([None, Some(1.5f64), Some(1.5)]).into_array(), true)]
+#[case::nan(PrimitiveArray::from_option_iter([None, Some(1.5f64), Some(f64::NAN)]).into_array(), false)]
+#[case::signed_zero(PrimitiveArray::from_option_iter([None, Some(0.0f64), Some(-0.0)]).into_array(), false)]
+#[case::utf8(VarBinViewArray::from_iter_nullable_str([None, Some("abcdefghijklm"), Some("abcdefghijklm")]).into_array(), true)]
+#[case::different_utf8(VarBinViewArray::from_iter_nullable_str([None, Some("abcdefghijklA"), Some("abcdefghijklB")]).into_array(), false)]
+#[case::binary(VarBinViewArray::from_iter(
+    [None, Some(b"\xffabcdefghijklA"), Some(b"\xffabcdefghijklA")],
+    DType::Binary(Nullability::Nullable),
+).into_array(), true)]
+#[case::different_binary(VarBinViewArray::from_iter(
+    [None, Some(b"\xffabcdefghijklA"), Some(b"\xffabcdefghijklB")],
+    DType::Binary(Nullability::Nullable),
+).into_array(), false)]
+fn encoded_storage_constant_detection(
+    #[case] values: ArrayRef,
+    #[case] constant: bool,
+) -> VortexResult<()> {
     let codes = PrimitiveArray::from_iter((0..100u32).map(|i| i % 3)).into_array();
-    for (values, constant) in cases {
-        let storage = DictArray::try_new(codes.clone(), values)?.into_array();
-        let array = if storage.dtype().is_float() {
-            let dtype = ExtDType::<FloatExtension>::try_new(0, storage.dtype().nullability())?;
-            ExtensionArray::new(dtype.erased(), storage).into_array()
-        } else {
-            storage
-        };
-        assert_eq!(
-            is_constant_for_compression(&array, true, &mut ctx)?,
-            constant
-        );
-        let compressed = empty_compressor().compress(&array, &mut ctx)?;
-        assert_arrays_eq!(compressed, array, &mut ctx);
-    }
+    let storage = DictArray::try_new(codes, values)?.into_array();
+    let array = if storage.dtype().is_float() {
+        let dtype = ExtDType::<FloatExtension>::try_new(0, storage.dtype().nullability())?;
+        ExtensionArray::new(dtype.erased(), storage).into_array()
+    } else {
+        storage
+    };
+    let mut ctx = SESSION.create_execution_ctx();
+
+    assert_eq!(
+        is_constant_for_compression(&array, true, &mut ctx)?,
+        constant
+    );
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
+    assert_arrays_eq!(compressed, array, &mut ctx);
     Ok(())
 }
 
-#[test]
-fn string_and_binary_constants() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let cases = [
-        ("", "", true),
-        ("abc", "abc", true),
-        ("abcdefghijkl", "abcdefghijkl", true),
-        ("abcdefghijklm", "abcdefghijklm", true),
-        ("abcdefghijkA", "abcdefghijkB", false),
-        ("abcdefghijklA", "abcdefghijklB", false),
-        ("Abcdefghijklm", "Bbcdefghijklm", false),
-        ("abcdefghijkl", "abcdefghijklm", false),
-        ("abc\0defghijkl", "abc\0defghijkl", true),
-    ];
-    for (first, second, constant) in cases {
-        for binary in [false, true] {
-            for nullable in [false, true] {
-                let nullability = Nullability::from(nullable);
-                let dtype = if binary {
-                    DType::Binary(nullability)
-                } else {
-                    DType::Utf8(nullability)
-                };
-                let array = VarBinViewArray::from_iter(
-                    (0..100).map(|i| {
-                        if nullable && i % 10 == 0 {
-                            None
-                        } else {
-                            Some(if i == 99 { second } else { first })
-                        }
-                    }),
-                    dtype,
-                )
-                .into_array();
-                assert_eq!(
-                    is_constant_for_compression(&array, true, &mut ctx)?,
-                    constant
-                );
-                let compressed =
-                    CascadingCompressor::new(vec![&StringDictScheme]).compress(&array, &mut ctx)?;
-                assert_arrays_eq!(compressed, &array, &mut ctx);
-                if constant {
-                    if nullable {
-                        assert!(compressed.is::<Masked>());
-                        assert!(compressed.children()[0].is::<Constant>());
-                    } else {
-                        assert!(compressed.is::<Constant>());
-                    }
-                }
+#[rstest]
+#[case::empty("", "", true)]
+#[case::inline("abc", "abc", true)]
+#[case::twelve_bytes("abcdefghijkl", "abcdefghijkl", true)]
+#[case::thirteen_bytes("abcdefghijklm", "abcdefghijklm", true)]
+#[case::different_inline_suffix("abcdefghijkA", "abcdefghijkB", false)]
+#[case::different_suffix("abcdefghijklA", "abcdefghijklB", false)]
+#[case::different_prefix("Abcdefghijklm", "Bbcdefghijklm", false)]
+#[case::different_lengths("abcdefghijkl", "abcdefghijklm", false)]
+#[case::embedded_zero("abc\0defghijkl", "abc\0defghijkl", true)]
+fn string_and_binary_constants(
+    #[case] first: &str,
+    #[case] second: &str,
+    #[case] constant: bool,
+    #[values(false, true)] binary: bool,
+    #[values(false, true)] nullable: bool,
+) -> VortexResult<()> {
+    let nullability = Nullability::from(nullable);
+    let dtype = if binary {
+        DType::Binary(nullability)
+    } else {
+        DType::Utf8(nullability)
+    };
+    let array = VarBinViewArray::from_iter(
+        (0..100).map(|i| {
+            if nullable && i % 10 == 0 {
+                None
+            } else {
+                Some(if i == 99 { second } else { first })
             }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn binary_references() -> VortexResult<()> {
+        }),
+        dtype,
+    )
+    .into_array();
     let mut ctx = SESSION.create_execution_ctx();
-    let value = b"\xff\0abcdefghijkl";
-    let data = [value.as_slice(), value.as_slice()].concat();
-    for (different_offsets, different_buffers) in [(false, false), (true, false), (false, true)] {
-        for nullable in [false, true] {
-            let views = (0..100)
-                .map(|i| {
-                    BinaryView::make_view(
-                        value,
-                        u32::from(different_buffers && i % 2 == 0),
-                        if different_offsets && i % 2 == 0 {
-                            14
-                        } else {
-                            0
-                        },
-                    )
-                })
-                .collect::<Buffer<_>>();
-            let validity = if nullable {
-                nulls_every_tenth()
-            } else {
-                Validity::NonNullable
-            };
-            let array = VarBinViewArray::try_new(
-                views,
-                Arc::from([
-                    ByteBuffer::from(data.clone()),
-                    ByteBuffer::from(data.clone()),
-                ]),
-                DType::Binary(Nullability::from(nullable)),
-                validity,
-                &mut ctx,
-            )?
-            .into_array()
-            .slice(1..99)?;
-            assert!(is_constant_for_compression(&array, true, &mut ctx)?);
-            let compressed = empty_compressor().compress(&array, &mut ctx)?;
-            assert_arrays_eq!(compressed, array, &mut ctx);
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn values_under_nulls_are_ignored() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let arrays = [
-        PrimitiveArray::new(
-            (0..100)
-                .map(|i| if i % 10 == 0 { 99i32 } else { 7 })
-                .collect::<Buffer<_>>(),
-            nulls_every_tenth(),
-        )
-        .into_array(),
-        BoolArray::new(
-            (0..100).map(|i| i % 10 != 0).collect::<BitBuffer>(),
-            nulls_every_tenth(),
-        )
-        .into_array(),
-        DecimalArray::new(
-            (0..100)
-                .map(|i| if i % 10 == 0 { 99i64 } else { 7 })
-                .collect::<Buffer<_>>(),
-            DecimalDType::new(10, 2),
-            nulls_every_tenth(),
-            &mut ctx,
-        )
-        .into_array(),
-    ];
-    for base in arrays {
-        for sliced in [false, true] {
-            let array = if sliced {
-                base.slice(1..99)?
-            } else {
-                base.clone()
-            };
-            assert!(is_constant_for_compression(&array, true, &mut ctx)?);
-            let compressed = empty_compressor().compress(&array, &mut ctx)?;
+    assert_eq!(
+        is_constant_for_compression(&array, true, &mut ctx)?,
+        constant
+    );
+    let compressed =
+        CascadingCompressor::new(vec![&StringDictScheme]).compress(&array, &mut ctx)?;
+    assert_arrays_eq!(compressed, array, &mut ctx);
+    if constant {
+        if nullable {
             assert!(compressed.is::<Masked>());
             assert!(compressed.children()[0].is::<Constant>());
-            assert_arrays_eq!(compressed, array, &mut ctx);
+        } else {
+            assert!(compressed.is::<Constant>());
         }
     }
+    Ok(())
+}
+
+#[rstest]
+#[case::shared_reference(false, false)]
+#[case::different_offsets(true, false)]
+#[case::different_buffers(false, true)]
+fn binary_references(
+    #[case] different_offsets: bool,
+    #[case] different_buffers: bool,
+    #[values(false, true)] nullable: bool,
+) -> VortexResult<()> {
+    let value = b"\xff\0abcdefghijkl";
+    let data = [value.as_slice(), value.as_slice()].concat();
+    let views = (0..100)
+        .map(|i| {
+            BinaryView::make_view(
+                value,
+                u32::from(different_buffers && i % 2 == 0),
+                if different_offsets && i % 2 == 0 {
+                    14
+                } else {
+                    0
+                },
+            )
+        })
+        .collect::<Buffer<_>>();
+    let validity = if nullable {
+        nulls_every_tenth()
+    } else {
+        Validity::NonNullable
+    };
+    let mut ctx = SESSION.create_execution_ctx();
+    let array = VarBinViewArray::try_new(
+        views,
+        Arc::from([ByteBuffer::from(data.clone()), ByteBuffer::from(data)]),
+        DType::Binary(Nullability::from(nullable)),
+        validity,
+        &mut ctx,
+    )?
+    .into_array()
+    .slice(1..99)?;
+    assert!(is_constant_for_compression(&array, true, &mut ctx)?);
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
+    assert_arrays_eq!(compressed, array, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::integer(PrimitiveArray::new(
+    (0..100).map(|i| if i % 10 == 0 { 99i32 } else { 7 }).collect::<Buffer<_>>(),
+    nulls_every_tenth(),
+).into_array())]
+#[case::boolean(BoolArray::new(
+    (0..100).map(|i| i % 10 != 0).collect::<BitBuffer>(),
+    nulls_every_tenth(),
+).into_array())]
+#[case::decimal(DecimalArray::new(
+    (0..100).map(|i| if i % 10 == 0 { 99i64 } else { 7 }).collect::<Buffer<_>>(),
+    DecimalDType::new(10, 2),
+    nulls_every_tenth(),
+    &mut SESSION.create_execution_ctx(),
+).into_array())]
+fn values_under_nulls_are_ignored(
+    #[case] array: ArrayRef,
+    #[values(false, true)] sliced: bool,
+) -> VortexResult<()> {
+    let array = if sliced { array.slice(1..99)? } else { array };
+    let mut ctx = SESSION.create_execution_ctx();
+    assert!(is_constant_for_compression(&array, true, &mut ctx)?);
+    let compressed = empty_compressor().compress(&array, &mut ctx)?;
+    assert!(compressed.is::<Masked>());
+    assert!(compressed.children()[0].is::<Constant>());
+    assert_arrays_eq!(compressed, array, &mut ctx);
     Ok(())
 }

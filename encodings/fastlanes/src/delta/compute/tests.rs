@@ -82,40 +82,45 @@ fn sliced(array: DeltaArray, range: Option<std::ops::Range<usize>>) -> VortexRes
     })
 }
 
-#[test]
-fn filter_matches_decoded() -> VortexResult<()> {
+#[rstest]
+#[case::sparse(vec![0, 1, 1023, 1024, 3500, 3999])]
+#[case::one_chunk((1024..2048).collect())]
+#[case::every_third((0..3000).step_by(3).collect())]
+fn filter_matches_decoded(
+    #[case] selected: Vec<usize>,
+    #[values(Deltas::Primitive, Deltas::BitPacked, Deltas::Patched)] deltas: Deltas,
+    #[values(false, true)] signed: bool,
+    #[values(None, Some(777..4777))] range: Option<std::ops::Range<usize>>,
+) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let selections = [
-        vec![0, 1, 1023, 1024, 3500, 3999],
-        (1024..2048).collect(),
-        (0..3000).step_by(3).collect(),
-    ];
-    for deltas in [Deltas::Primitive, Deltas::BitPacked, Deltas::Patched] {
-        for signed in [false, true] {
-            let (delta, input) = fixture(deltas, signed)?;
-            let input_ref = input.into_array();
-            for range in [None, Some(777..4777)] {
-                let array = sliced(delta.clone(), range.clone())?;
-                let expected_input = match range {
-                    Some(range) => input_ref.slice(range)?,
-                    None => input_ref.clone(),
-                };
-                for selected in &selections {
-                    let mask = Mask::from_indices(array.len(), selected.clone());
-                    let filtered =
-                        <Delta as FilterKernel>::filter(array.as_::<Delta>(), &mask, &mut ctx)?
-                            .vortex_expect("Delta filters a values mask");
-                    assert_arrays_eq!(filtered, expected_input.filter(mask)?, &mut ctx);
-                }
-            }
-        }
-    }
+    let (delta, input) = fixture(deltas, signed)?;
+    let array = sliced(delta, range.clone())?;
+    let expected_input = match range {
+        Some(range) => input.into_array().slice(range)?,
+        None => input.into_array(),
+    };
+    let mask = Mask::from_indices(array.len(), selected);
+    let filtered = <Delta as FilterKernel>::filter(array.as_::<Delta>(), &mask, &mut ctx)?
+        .vortex_expect("Delta filters a values mask");
+    assert_arrays_eq!(filtered, expected_input.filter(mask)?, &mut ctx);
     Ok(())
 }
 
-#[test]
-fn take_matches_decoded() -> VortexResult<()> {
+#[rstest]
+fn take_matches_decoded(
+    #[values(Deltas::Primitive, Deltas::BitPacked, Deltas::Patched)] deltas: Deltas,
+    #[values(false, true)] signed: bool,
+    #[values(None, Some(777..4777))] range: Option<std::ops::Range<usize>>,
+) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
+    let (delta, input) = fixture(deltas, signed)?;
+    let array = sliced(delta, range.clone())?;
+    let expected_input = match range {
+        Some(range) => input.into_array().slice(range)?,
+        None => input.into_array(),
+    };
+    // Out of order, revisiting chunks, with a repeated index and null indices. Few enough
+    // indices that the kernel groups them by chunk instead of decoding everything.
     let indices = PrimitiveArray::from_option_iter([
         Some(3999u32),
         Some(0),
@@ -128,22 +133,9 @@ fn take_matches_decoded() -> VortexResult<()> {
         Some(11),
     ])
     .into_array();
-    for deltas in [Deltas::Primitive, Deltas::BitPacked, Deltas::Patched] {
-        for signed in [false, true] {
-            let (delta, input) = fixture(deltas, signed)?;
-            let input_ref = input.into_array();
-            for range in [None, Some(777..4777)] {
-                let array = sliced(delta.clone(), range.clone())?;
-                let expected_input = match range {
-                    Some(range) => input_ref.slice(range)?,
-                    None => input_ref.clone(),
-                };
-                let taken = <Delta as TakeExecute>::take(array.as_::<Delta>(), &indices, &mut ctx)?
-                    .vortex_expect("Delta takes");
-                assert_arrays_eq!(taken, expected_input.take(indices.clone())?, &mut ctx);
-            }
-        }
-    }
+    let taken = <Delta as TakeExecute>::take(array.as_::<Delta>(), &indices, &mut ctx)?
+        .vortex_expect("Delta takes");
+    assert_arrays_eq!(taken, expected_input.take(indices)?, &mut ctx);
     Ok(())
 }
 

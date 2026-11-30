@@ -4,6 +4,7 @@
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -281,58 +282,51 @@ fn rle_with_indices(array: &PrimitiveArray, encoding: Indices) -> VortexResult<R
     )
 }
 
-#[test]
-fn decode_any_index_encoding() -> VortexResult<()> {
+#[rstest]
+fn decode_any_index_encoding(
+    #[values(
+        Indices::Primitive,
+        Indices::BitPacked,
+        Indices::BlockedBitPacked,
+        Indices::Delta
+    )]
+    encoding: Indices,
+    #[values((1, false), (8, true), (16, true), (8, false), (15, false), (64, false))] runs_of: (
+        usize,
+        bool,
+    ),
+    #[values(false, true)] nullable: bool,
+) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let len = 4 * FL_CHUNK_SIZE + 300;
-    for (max_run, fixed) in [
-        (1usize, false),
-        (8, true),
-        (16, true),
-        (8, false),
-        (15, false),
-        (64, false),
-    ] {
-        for nullable in [false, true] {
-            let expected = runs(len, max_run, fixed, nullable);
-            let expected_ref = expected.clone().into_array();
-            for encoding in [
-                Indices::Primitive,
-                Indices::BitPacked,
-                Indices::BlockedBitPacked,
-                Indices::Delta,
-            ] {
-                let rle = rle_with_indices(&expected, encoding)?.into_array();
-                assert_arrays_eq!(&rle, &expected_ref, &mut ctx);
-                for range in [0..len, 1024..3072, 1000..len - 100, 5..17, 2048..len] {
-                    assert_arrays_eq!(
-                        rle.slice(range.clone())?,
-                        expected_ref.slice(range)?,
-                        &mut ctx
-                    );
-                }
-            }
-        }
+    let (max_run, fixed) = runs_of;
+    let len = 10 * FL_CHUNK_SIZE + 300;
+    let expected = runs(len, max_run, fixed, nullable);
+    let rle = rle_with_indices(&expected, encoding)?.into_array();
+
+    assert_arrays_eq!(rle, expected, &mut ctx);
+    for range in [0..len, 1024..3072, 1000..5000, 5..17, 4096..len] {
+        assert_arrays_eq!(
+            rle.slice(range.clone())?,
+            expected.clone().into_array().slice(range)?,
+            &mut ctx
+        );
     }
     Ok(())
 }
 
-#[test]
-fn max_lane_index_is_exact() {
-    for (base, bits, expected) in [
-        (10u8, 0b0000_0111u8, 13usize),
-        (254, 0, 254),
-        (255, 0, 255),
-        (247, 0xFF, 255),
-        (250, 0xFF, 258),
-    ] {
-        let mut bases = [0u8; U8_LANES];
-        let mut deltas = [0u8; U8_LANES];
-        bases[77] = base;
-        deltas[77] = bits;
-        assert_eq!(max_lane_index(&bases, Some(&deltas)), expected);
-        assert_eq!(max_lane_index(&bases, None), usize::from(base));
-    }
+#[rstest]
+#[case::small(10, 0b0000_0111, 13)]
+#[case::exactly_254(254, 0, 254)]
+#[case::exactly_255(255, 0, 255)]
+#[case::saturates_to_255(247, 0xFF, 255)]
+#[case::past_255(250, 0xFF, 258)]
+fn max_lane_index_is_exact(#[case] base: u8, #[case] bits: u8, #[case] expected: usize) {
+    let mut bases = [0u8; U8_LANES];
+    let mut deltas = [0u8; U8_LANES];
+    bases[77] = base;
+    deltas[77] = bits;
+    assert_eq!(max_lane_index(&bases, Some(&deltas)), expected);
+    assert_eq!(max_lane_index(&bases, None), usize::from(base));
 }
 
 /// The compressor may store `values` and `values_idx_offsets` in any encoding, such as FastLanes

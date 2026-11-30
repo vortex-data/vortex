@@ -113,42 +113,30 @@ fn test_layout_example() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn test_roundtrip() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let cases = [
-        (PType::U64, vec![]),
-        (PType::U64, vec![42]),
-        (PType::U64, vec![0; 300]),
-        (PType::U64, vec![7; 300]),
-        (PType::U64, small(500, 3, 1)),
-        (PType::U64, (0..60).rev().collect()),
-        (PType::U64, (0..500).map(|i| i / 64 * 3).collect()),
-        (PType::U8, small(300, 7, 2)),
-        (
-            PType::U8,
-            (0..41)
-                .map(|i| match i {
-                    20 => 255,
-                    21 => 1,
-                    _ => 0,
-                })
-                .collect(),
-        ),
-        (PType::U16, small(500, 20, 3)),
-        (PType::U32, small(500, 40, 4)),
-        (PType::U16, [vec![3, 1000], vec![0; 68]].concat()),
-    ];
-    for (ptype, values) in cases {
-        let expected = primitive(ptype, &values);
-        let encoded = encode_as(ptype, &values)?
-            .ok_or_else(|| vortex_err!("{} values did not encode", values.len()))?
-            .into_array();
-        assert_eq!(encoded.dtype(), &DType::Primitive(ptype, NonNullable));
-        assert_arrays_eq!(&encoded, &expected, &mut ctx);
-        check_access(&encoded, &expected, 0x5EED)?;
-    }
-    Ok(())
+#[rstest]
+#[case::empty(PType::U64, vec![])]
+#[case::single(PType::U64, vec![42])]
+#[case::all_zeros(PType::U64, vec![0; 300])]
+#[case::all_equal(PType::U64, vec![7; 300])]
+#[case::unsorted(PType::U64, small(500, 3, 1))]
+#[case::decreasing(PType::U64, (0..60).rev().collect())]
+#[case::runs(PType::U64, (0..500).map(|i| i / 64 * 3).collect())]
+#[case::u8(PType::U8, small(300, 7, 2))]
+// The 1 takes the sum past 255, so `validate` checks each value, and 255 is the largest that fits.
+#[case::u8_max(PType::U8, (0..41).map(|i| match i { 20 => 255, 21 => 1, _ => 0 }).collect())]
+#[case::u16(PType::U16, small(500, 20, 3))]
+#[case::u32(PType::U32, small(500, 40, 4))]
+// A value of 1,000 that starts 4 bits into a byte, so reading it scans whole 512-bit chunks from an
+// offset.
+#[case::long_value(PType::U16, [vec![3, 1000], vec![0; 68]].concat())]
+fn test_roundtrip(#[case] ptype: PType, #[case] values: Vec<u64>) -> VortexResult<()> {
+    let expected = primitive(ptype, &values);
+    let encoded = encode_as(ptype, &values)?
+        .ok_or_else(|| vortex_err!("{} values did not encode", values.len()))?
+        .into_array();
+    assert_eq!(encoded.dtype(), &DType::Primitive(ptype, NonNullable));
+    assert_arrays_eq!(encoded, expected, &mut SESSION.create_execution_ctx());
+    check_access(&encoded, &expected, 0x5EED)
 }
 
 #[test]

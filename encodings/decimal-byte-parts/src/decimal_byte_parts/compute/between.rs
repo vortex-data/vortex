@@ -154,8 +154,15 @@ mod tests {
         .into_array()
     }
 
-    #[test]
-    fn msp_only_against_decimal_baseline() -> VortexResult<()> {
+    #[rstest]
+    #[case(StrictComparison::NonStrict, StrictComparison::NonStrict)]
+    #[case(StrictComparison::Strict, StrictComparison::NonStrict)]
+    #[case(StrictComparison::NonStrict, StrictComparison::Strict)]
+    #[case(StrictComparison::Strict, StrictComparison::Strict)]
+    fn msp_only_against_decimal_baseline(
+        #[case] lower_strict: StrictComparison,
+        #[case] upper_strict: StrictComparison,
+    ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let decimal_dtype = DecimalDType::new(10, 2);
         let values = buffer![100i32, 200, 300, 400, 500];
@@ -178,23 +185,11 @@ mod tests {
 
         let lower = bound(200, decimal_dtype, parts.len());
         let upper = bound(400, decimal_dtype, parts.len());
+        let options = opts(lower_strict, upper_strict);
 
-        for (lower_strict, upper_strict) in [
-            (StrictComparison::NonStrict, StrictComparison::NonStrict),
-            (StrictComparison::Strict, StrictComparison::NonStrict),
-            (StrictComparison::NonStrict, StrictComparison::Strict),
-            (StrictComparison::Strict, StrictComparison::Strict),
-        ] {
-            let options = opts(lower_strict, upper_strict);
-            let expected =
-                canonical
-                    .clone()
-                    .between(lower.clone(), upper.clone(), options.clone())?;
-            let actual = parts
-                .clone()
-                .between(lower.clone(), upper.clone(), options)?;
-            assert_arrays_eq!(actual, expected, &mut ctx);
-        }
+        let expected = canonical.between(lower.clone(), upper.clone(), options.clone())?;
+        let actual = parts.between(lower, upper, options)?;
+        assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())
     }
 

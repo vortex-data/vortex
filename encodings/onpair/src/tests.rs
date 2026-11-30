@@ -7,6 +7,7 @@ use hegel::TestCase;
 use hegel::generators as gs;
 use onpair::CompactDictionaryView;
 use prost::Message;
+use rstest::rstest;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -379,30 +380,34 @@ fn narrow_codes_offsets(arr: &crate::OnPairArray, target: PType) -> crate::OnPai
 
 /// Regression: the cascading compressor can narrow `codes_offsets` to `u16` or `u8`.
 #[cfg_attr(miri, ignore)]
-#[test]
-fn test_onpair_filter_with_narrowed_codes_offsets() -> vortex_error::VortexResult<()> {
+#[rstest]
+#[case::u16(200, PType::U16, 3)]
+#[case::u8(100, PType::U8, 2)]
+fn test_onpair_filter_with_narrowed_codes_offsets(
+    #[case] n: usize,
+    #[case] target: PType,
+    #[case] step: usize,
+) -> vortex_error::VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let mut filter_ctx = SESSION.create_execution_ctx();
-    for (n, target, step) in [(200usize, PType::U16, 3usize), (100, PType::U8, 2)] {
-        let strings: Vec<String> = (0..n).map(|i| format!("{i}")).collect();
-        let varbin = VarBinArray::from_iter(
-            strings.iter().map(|s| Some(s.as_bytes())),
-            DType::Utf8(Nullability::NonNullable),
-        );
-        let arr = compress_onpair(&varbin.into_array(), &mut ctx)?;
-        let arr = narrow_codes_offsets(&arr, target);
-        assert_eq!(arr.as_view().codes_offsets().dtype().as_ptype(), target);
+    let strings: Vec<String> = (0..n).map(|i| format!("{i}")).collect();
+    let varbin = VarBinArray::from_iter(
+        strings.iter().map(|s| Some(s.as_bytes())),
+        DType::Utf8(Nullability::NonNullable),
+    );
+    let arr = compress_onpair(&varbin.into_array(), &mut ctx)?;
+    let arr = narrow_codes_offsets(&arr, target);
+    assert_eq!(arr.as_view().codes_offsets().dtype().as_ptype(), target);
 
-        let mask = vortex_mask::Mask::from_iter((0..n).map(|i| i % step == 0));
-        let filtered = <OnPair as FilterKernel>::filter(arr.as_view(), &mask, &mut filter_ctx)?
-            .expect("OnPair filter must return Some");
-        assert!(filtered.is::<OnPair>());
-        assert_arrays_eq!(
-            filtered,
-            VarBinViewArray::from_iter_str(strings.iter().step_by(step)),
-            &mut ctx
-        );
-    }
+    let mask = vortex_mask::Mask::from_iter((0..n).map(|i| i % step == 0));
+    let filtered = <OnPair as FilterKernel>::filter(arr.as_view(), &mask, &mut filter_ctx)?
+        .expect("OnPair filter must return Some");
+    assert!(filtered.is::<OnPair>());
+    assert_arrays_eq!(
+        filtered,
+        VarBinViewArray::from_iter_str(strings.iter().step_by(step)),
+        &mut ctx
+    );
     Ok(())
 }
 
@@ -547,37 +552,38 @@ fn test_onpair_take_shares_dict() -> vortex_error::VortexResult<()> {
 }
 
 /// The take kernel ignores null indices, so their values may be anything, even out of bounds.
-#[test]
-fn test_dict_over_onpair_null_indices_out_of_bounds() -> vortex_error::VortexResult<()> {
+#[rstest]
+#[case::gather(300, 2_000, 1)]
+#[case::prefix(1_500, 40, 1)]
+#[case::scattered(1_500, 40, 47)]
+#[case::decode_all(1_500, 2_000, 1)]
+fn test_dict_over_onpair_null_indices_out_of_bounds(
+    #[case] len: u32,
+    #[case] range: u32,
+    #[case] stride: u32,
+) -> vortex_error::VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
+
     let input = take_input();
-    let arr = compress_onpair(&input.clone().into_array(), &mut ctx)?.into_array();
-    let input = input.into_array();
+    let arr = compress_onpair(&input.clone().into_array(), &mut ctx)?;
+    let valid = (0..len).map(|i| i % 3 != 0).collect::<Vec<_>>();
+    let selected = (0..len).map(|i| (i % range) * stride);
+    let values = selected
+        .clone()
+        .zip(&valid)
+        .map(|(row, &valid)| if valid { row } else { u32::MAX })
+        .collect::<BufferMut<u32>>();
+    let indices = PrimitiveArray::new(values.freeze(), Validity::from_iter(valid.iter().copied()))
+        .into_array();
+    let dict = DictArray::try_new(indices, arr.into_array())?.into_array();
 
-    for (len, range, stride) in [
-        (300u32, 2_000u32, 1u32),
-        (1_500, 40, 1),
-        (1_500, 40, 47),
-        (1_500, 2_000, 1),
-    ] {
-        let valid = (0..len).map(|i| i % 3 != 0).collect::<Vec<_>>();
-        let selected = (0..len).map(|i| (i % range) * stride);
-        let values = selected
-            .clone()
-            .zip(&valid)
-            .map(|(row, &valid)| if valid { row } else { u32::MAX })
-            .collect::<BufferMut<u32>>();
-        let indices =
-            PrimitiveArray::new(values.freeze(), Validity::from_iter(valid.iter().copied()))
-                .into_array();
-        let dict = DictArray::try_new(indices, arr.clone())?.into_array();
-
-        let in_bounds = selected
-            .zip(&valid)
-            .map(|(row, &valid)| valid.then_some(row));
-        let expected = input.take(PrimitiveArray::from_option_iter(in_bounds).into_array())?;
-        assert_arrays_eq!(dict, expected, &mut ctx);
-    }
+    let in_bounds = selected
+        .zip(&valid)
+        .map(|(row, &valid)| valid.then_some(row));
+    let expected = input
+        .into_array()
+        .take(PrimitiveArray::from_option_iter(in_bounds).into_array())?;
+    assert_arrays_eq!(dict, expected, &mut ctx);
     Ok(())
 }
 
@@ -642,43 +648,46 @@ fn test_sparse_dict_over_onpair_appends_to_builder() -> vortex_error::VortexResu
 
 /// Regression for #11420: the `onpair` crate grows the codes from empty, and the compressed array
 /// must not keep the spare capacity of their last growth.
-#[test]
-fn codes_buffer_has_little_spare_capacity() -> vortex_error::VortexResult<()> {
+#[rstest]
+#[case::str_len_64(64)]
+#[case::str_len_80(80)]
+#[case::str_len_160(160)]
+fn codes_buffer_has_little_spare_capacity(
+    #[case] str_len: usize,
+) -> vortex_error::VortexResult<()> {
+    let mut x: u64 = 1;
+    let strings: Vec<String> = (0..8192)
+        .map(|_| {
+            (0..str_len / 16)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    format!("{x:016x}")
+                })
+                .collect()
+        })
+        .collect();
+    let array = VarBinViewArray::from_iter_str(strings.iter().map(String::as_str)).into_array();
     let mut ctx = SESSION.create_execution_ctx();
-    for str_len in [64usize, 80, 160] {
-        let mut x: u64 = 1;
-        let strings: Vec<String> = (0..8192)
-            .map(|_| {
-                (0..str_len / 16)
-                    .map(|_| {
-                        x ^= x << 13;
-                        x ^= x >> 7;
-                        x ^= x << 17;
-                        format!("{x:016x}")
-                    })
-                    .collect()
-            })
-            .collect();
-        let array = VarBinViewArray::from_iter_str(strings.iter().map(String::as_str)).into_array();
-        let onpair = compress_onpair(&array, &mut ctx)?;
+    let onpair = compress_onpair(&array, &mut ctx)?;
 
-        let codes = onpair
-            .as_view()
-            .codes()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)?
-            .into_buffer::<u16>();
-        drop(onpair);
-        let codes = codes
-            .try_into_mut()
-            .map_err(|_| vortex_error::vortex_err!("codes buffer is still shared"))?;
-        let spare = codes.capacity() - codes.len();
-        assert!(
-            spare <= codes.len() / 4,
-            "{} codes have {spare} codes of spare capacity",
-            codes.len()
-        );
-    }
+    let codes = onpair
+        .as_view()
+        .codes()
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_buffer::<u16>();
+    drop(onpair);
+    let codes = codes
+        .try_into_mut()
+        .map_err(|_| vortex_error::vortex_err!("codes buffer is still shared"))?;
+    let spare = codes.capacity() - codes.len();
+    assert!(
+        spare <= codes.len() / 4,
+        "{} codes have {spare} codes of spare capacity",
+        codes.len()
+    );
     Ok(())
 }
 

@@ -176,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn test_widen_bitpacked_operations_and_aggregates() -> VortexResult<()> {
+    fn test_widen_bitpacked_operations() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let array = widen_bitpacked(PrimitiveArray::from_iter([0u8, 1, 3, 7]), 3)?;
 
@@ -206,34 +206,45 @@ mod tests {
             &[0, 1, 3, 7]
         );
 
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::sorted(PrimitiveArray::from_iter([0u8, 1, 3, 7]))]
+    #[case::constant(PrimitiveArray::from_iter([5u8, 5, 5, 5]))]
+    #[case::partially_valid(PrimitiveArray::from_option_iter([None, Some(6u8), Some(2), None]))]
+    fn test_widen_bitpacked_aggregates_match_canonical(
+        #[case] values: PrimitiveArray,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let canonical = widen_bitpacked(values.clone(), 3)?
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .into_array();
         let options = NumericalAggregateOpts::default();
-        for values in [
-            PrimitiveArray::from_iter([0u8, 1, 3, 7]),
-            PrimitiveArray::from_iter([5u8, 5, 5, 5]),
-            PrimitiveArray::from_option_iter([None, Some(6u8), Some(2), None]),
-        ] {
-            let canonical = widen_bitpacked(values.clone(), 3)?
-                .execute::<PrimitiveArray>(&mut ctx)?
-                .into_array();
-            let widen = || widen_bitpacked(values.clone(), 3);
-            assert_eq!(
-                min_max(&widen()?, &mut ctx, options)?,
-                min_max(&canonical, &mut ctx, options)?
-            );
-            assert_eq!(
-                is_constant(&widen()?, &mut ctx)?,
-                is_constant(&canonical, &mut ctx)?
-            );
-            assert_eq!(
-                is_sorted(&widen()?, &mut ctx)?,
-                is_sorted(&canonical, &mut ctx)?
-            );
-            assert_eq!(
-                is_strict_sorted(&widen()?, &mut ctx)?,
-                is_strict_sorted(&canonical, &mut ctx)?
-            );
-            assert_eq!(sum(&widen()?, &mut ctx)?, sum(&canonical, &mut ctx)?);
-        }
+
+        // Each aggregate gets a fresh `Widen`. A statistic cached by an earlier aggregate, such as
+        // the min and max that `min_max` caches, would otherwise answer a later one before its
+        // kernel runs.
+        let widen = || widen_bitpacked(values.clone(), 3);
+
+        assert_eq!(
+            min_max(&widen()?, &mut ctx, options)?,
+            min_max(&canonical, &mut ctx, options)?
+        );
+        assert_eq!(
+            is_constant(&widen()?, &mut ctx)?,
+            is_constant(&canonical, &mut ctx)?
+        );
+        assert_eq!(
+            is_sorted(&widen()?, &mut ctx)?,
+            is_sorted(&canonical, &mut ctx)?
+        );
+        assert_eq!(
+            is_strict_sorted(&widen()?, &mut ctx)?,
+            is_strict_sorted(&canonical, &mut ctx)?
+        );
+        assert_eq!(sum(&widen()?, &mut ctx)?, sum(&canonical, &mut ctx)?);
+
         Ok(())
     }
 }

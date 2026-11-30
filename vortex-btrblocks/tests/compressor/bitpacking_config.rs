@@ -5,6 +5,7 @@
 
 use std::sync::LazyLock;
 
+use rstest::rstest;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
@@ -82,48 +83,38 @@ fn bitpacking_only() -> BtrBlocksCompressorBuilder {
     BtrBlocksCompressorBuilder::empty().with_new_scheme(&BITPACKING_V1)
 }
 
-#[test]
-fn v2_selects_wire_format() -> VortexResult<()> {
-    let cases = [
-        ("drifting", drifting(), Some(bitpacked_v2_id())),
-        ("uniform", uniform(), Some(bitpacked_v1_id())),
-        (
-            "uniform_with_patches",
-            PrimitiveArray::from_iter(
-                (0..8192u32).map(|i| if i % 1024 == 0 { 1 << 20 } else { i % 128 }),
-            )
-            .into_array(),
-            Some(bitpacked_v1_id()),
-        ),
-        (
-            "native_u8",
-            PrimitiveArray::from_iter((128u8..=u8::MAX).cycle().take(8192)).into_array(),
-            None,
-        ),
-        (
-            "native_u32",
-            PrimitiveArray::from_iter((0..8192u32).map(|i| (1 << 31) + i)).into_array(),
-            None,
-        ),
-        (
-            "empty",
-            PrimitiveArray::from_iter(Vec::<u32>::new()).into_array(),
-            None,
-        ),
-    ];
-    for (name, array, expected_id) in cases {
-        let ids = compress_roundtrip(bitpacking_only(), &array)?;
-        assert_eq!(
-            ids.contains(&bitpacked_v1_id()),
-            expected_id == Some(bitpacked_v1_id()),
-            "case {name}"
-        );
-        assert_eq!(
-            ids.contains(&bitpacked_v2_id()),
-            expected_id == Some(bitpacked_v2_id()),
-            "case {name}"
-        );
-    }
+#[rstest]
+#[case::drifting(drifting(), Some(bitpacked_v2_id()))]
+#[case::uniform(uniform(), Some(bitpacked_v1_id()))]
+#[case::uniform_with_patches(
+    PrimitiveArray::from_iter(
+        (0..8192u32).map(|i| if i % 1024 == 0 { 1 << 20 } else { i % 128 }),
+    )
+    .into_array(),
+    Some(bitpacked_v1_id())
+)]
+#[case::native_u8(
+    PrimitiveArray::from_iter((128u8..=u8::MAX).cycle().take(8192)).into_array(),
+    None
+)]
+#[case::native_u32(
+    PrimitiveArray::from_iter((0..8192u32).map(|i| (1 << 31) + i)).into_array(),
+    None
+)]
+#[case::empty(PrimitiveArray::from_iter(Vec::<u32>::new()).into_array(), None)]
+fn v2_selects_wire_format(
+    #[case] array: ArrayRef,
+    #[case] expected_id: Option<ArrayId>,
+) -> VortexResult<()> {
+    let ids = compress_roundtrip(bitpacking_only(), &array)?;
+    assert_eq!(
+        ids.contains(&bitpacked_v1_id()),
+        expected_id == Some(bitpacked_v1_id())
+    );
+    assert_eq!(
+        ids.contains(&bitpacked_v2_id()),
+        expected_id == Some(bitpacked_v2_id())
+    );
     Ok(())
 }
 

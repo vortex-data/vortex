@@ -106,6 +106,7 @@ mod tests {
 
     use hegel::TestCase;
     use hegel::generators as gs;
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::assert_arrays_eq;
@@ -126,64 +127,76 @@ mod tests {
         session
     });
 
-    fn check_decode_shared_and_owned(
-        encoded: &PrimitiveArray,
-        expected: &PrimitiveArray,
-        ctx: &mut vortex_array::ExecutionCtx,
-    ) {
-        for shared in [false, true] {
-            let encoded = encoded.clone();
-            let kept = shared.then(|| {
-                let clone = encoded.clone();
-                let before = clone.buffer_handle().to_host_sync().to_vec();
-                (clone, before)
-            });
-
-            let decoded = zigzag_decode(encoded);
-            if let Some((clone, before)) = kept {
-                assert_eq!(clone.buffer_handle().to_host_sync().as_slice(), before);
-            }
-            assert_arrays_eq!(decoded, expected.clone(), ctx);
-        }
-    }
-
-    fn check_signed_boundaries<S, U>(
-        min: S,
-        max: S,
-        umax: U,
-        umax_m1: U,
-        ctx: &mut vortex_array::ExecutionCtx,
-    ) -> VortexResult<()>
-    where
-        S: NativePType + zigzag::ZigZag<UInt = U> + From<i8>,
-        U: NativePType + From<u8>,
-    {
-        let input =
-            PrimitiveArray::from_iter([min, max].into_iter().chain((-100i8..100).map(Into::into)));
-        let prefix = PrimitiveArray::from_iter([umax, umax_m1]);
+    #[rstest]
+    #[case::i8(
+        PrimitiveArray::from_iter([i8::MIN, i8::MAX].into_iter().chain(-100..100)),
+        PrimitiveArray::from_iter([u8::MAX, u8::MAX - 1]),
+    )]
+    #[case::i16(
+        PrimitiveArray::from_iter([i16::MIN, i16::MAX].into_iter().chain(-100..100)),
+        PrimitiveArray::from_iter([u16::MAX, u16::MAX - 1]),
+    )]
+    #[case::i32(
+        PrimitiveArray::from_iter([i32::MIN, i32::MAX].into_iter().chain(-100..100)),
+        PrimitiveArray::from_iter([u32::MAX, u32::MAX - 1]),
+    )]
+    #[case::i64(
+        PrimitiveArray::from_iter([i64::MIN, i64::MAX].into_iter().chain(-100..100)),
+        PrimitiveArray::from_iter([u64::MAX, u64::MAX - 1]),
+    )]
+    fn test_compress(
+        #[case] input: PrimitiveArray,
+        #[case] encoded_prefix: PrimitiveArray,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let compressed = zigzag_encode(input.as_view())?;
-        assert_arrays_eq!(compressed.encoded().slice(0..prefix.len())?, prefix, ctx);
-        assert_arrays_eq!(compressed.into_array(), input, ctx);
-
-        let encoded =
-            PrimitiveArray::from_iter([umax, 1u8.into(), 0u8.into(), 2u8.into(), umax_m1]);
-        let expected = PrimitiveArray::from_iter([min, (-1i8).into(), 0i8.into(), 1i8.into(), max]);
-        check_decode_shared_and_owned(&encoded, &expected, ctx);
+        assert_arrays_eq!(
+            compressed.encoded().slice(0..encoded_prefix.len())?,
+            encoded_prefix,
+            &mut ctx
+        );
+        assert_arrays_eq!(compressed.into_array(), input, &mut ctx);
         Ok(())
     }
 
-    #[test]
-    fn test_compress_and_decode_boundaries() -> VortexResult<()> {
+    #[rstest]
+    #[case::i8(
+        PrimitiveArray::from_iter([u8::MAX, 1, 0, 2, u8::MAX - 1]),
+        PrimitiveArray::from_iter([i8::MIN, -1, 0, 1, i8::MAX]),
+    )]
+    #[case::i16(
+        PrimitiveArray::from_iter([u16::MAX, 1, 0, 2, u16::MAX - 1]),
+        PrimitiveArray::from_iter([i16::MIN, -1, 0, 1, i16::MAX]),
+    )]
+    #[case::i32(
+        PrimitiveArray::from_iter([u32::MAX, 1, 0, 2, u32::MAX - 1]),
+        PrimitiveArray::from_iter([i32::MIN, -1, 0, 1, i32::MAX]),
+    )]
+    #[case::i64(
+        PrimitiveArray::from_iter([u64::MAX, 1, 0, 2, u64::MAX - 1]),
+        PrimitiveArray::from_iter([i64::MIN, -1, 0, 1, i64::MAX]),
+    )]
+    #[case::nullable_i32(
+        PrimitiveArray::from_option_iter([Some(9u32), None, Some(14), None]),
+        PrimitiveArray::from_option_iter([Some(-5i32), None, Some(7), None]),
+    )]
+    fn test_zigzag_decode(
+        #[case] encoded: PrimitiveArray,
+        #[case] expected: PrimitiveArray,
+        #[values(false, true)] shared: bool,
+    ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        check_signed_boundaries(i8::MIN, i8::MAX, u8::MAX, u8::MAX - 1, &mut ctx)?;
-        check_signed_boundaries(i16::MIN, i16::MAX, u16::MAX, u16::MAX - 1, &mut ctx)?;
-        check_signed_boundaries(i32::MIN, i32::MAX, u32::MAX, u32::MAX - 1, &mut ctx)?;
-        check_signed_boundaries(i64::MIN, i64::MAX, u64::MAX, u64::MAX - 1, &mut ctx)?;
-        check_decode_shared_and_owned(
-            &PrimitiveArray::from_option_iter([Some(9u32), None, Some(14), None]),
-            &PrimitiveArray::from_option_iter([Some(-5i32), None, Some(7), None]),
-            &mut ctx,
-        );
+        let kept = shared.then(|| {
+            let clone = encoded.clone();
+            let before = clone.buffer_handle().to_host_sync().to_vec();
+            (clone, before)
+        });
+
+        let decoded = zigzag_decode(encoded);
+        if let Some((clone, before)) = kept {
+            assert_eq!(clone.buffer_handle().to_host_sync().as_slice(), before);
+        }
+        assert_arrays_eq!(decoded, expected, &mut ctx);
         Ok(())
     }
 

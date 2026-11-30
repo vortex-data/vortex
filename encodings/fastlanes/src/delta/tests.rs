@@ -452,38 +452,29 @@ fn fused(array: &ArrayRef) -> bool {
     PackedDeltas::try_new(array.as_::<Delta>().deltas()).is_some()
 }
 
-#[test]
-fn delta_bitpacked_fused_global() -> VortexResult<()> {
+#[rstest]
+fn delta_bitpacked_fused_global(
+    #[values(PType::U8, PType::U16, PType::U32, PType::U64, PType::I32, PType::I64)] ptype: PType,
+    #[values(1, 1023, 1024, 3000)] len: usize,
+) -> VortexResult<()> {
     let mut ctx = session().create_execution_ctx();
-    for ptype in [
-        PType::U8,
-        PType::U16,
-        PType::U32,
-        PType::U64,
-        PType::I32,
-        PType::I64,
-    ] {
-        for len in [1usize, 1023, 1024, 3000] {
-            let source = monotone(ptype, len);
-            let array = delta_bitpacked(&source, &[1], &mut ctx)?.into_array();
-            assert!(fused(&array));
-            assert_arrays_eq!(array, source, &mut ctx);
-        }
-    }
+    let source = monotone(ptype, len);
+    let array = delta_bitpacked(&source, &[1], &mut ctx)?.into_array();
+    assert!(fused(&array));
+    assert_arrays_eq!(array, source, &mut ctx);
     Ok(())
 }
 
-#[test]
-fn delta_bitpacked_fused_values() -> VortexResult<()> {
+#[rstest]
+#[case::nullable(PrimitiveArray::from_option_iter(
+    (0..5000u32).map(|i| (i % 7 != 0).then_some(i / 2))
+))]
+#[case::signed_crossing_zero(PrimitiveArray::from_iter((-2500..2500i32).map(|i| i / 2)))]
+fn delta_bitpacked_fused_values(#[case] source: PrimitiveArray) -> VortexResult<()> {
     let mut ctx = session().create_execution_ctx();
-    for source in [
-        PrimitiveArray::from_option_iter((0..5000u32).map(|i| (i % 7 != 0).then_some(i / 2))),
-        PrimitiveArray::from_iter((-2500..2500i32).map(|i| i / 2)),
-    ] {
-        let array = delta_bitpacked(&source, &[1], &mut ctx)?.into_array();
-        assert!(fused(&array));
-        assert_arrays_eq!(array, source, &mut ctx);
-    }
+    let array = delta_bitpacked(&source, &[1], &mut ctx)?.into_array();
+    assert!(fused(&array));
+    assert_arrays_eq!(array, source, &mut ctx);
     Ok(())
 }
 
@@ -495,19 +486,23 @@ fn blocked_source() -> PrimitiveArray {
     }))
 }
 
-#[test]
-fn delta_bitpacked_fused_blocked() -> VortexResult<()> {
+#[rstest]
+#[case::fitting(&[2, 6, 10, 14], false)]
+// Width 0 of the third chunk does not fit its deltas, so that chunk is patched.
+#[case::patched_block(&[2, 6, 0, 14], true)]
+fn delta_bitpacked_fused_blocked(
+    #[case] bit_widths: &[u8],
+    #[case] patched: bool,
+) -> VortexResult<()> {
     let mut ctx = session().create_execution_ctx();
     let source = blocked_source();
-    for (bit_widths, patched) in [(&[2u8, 6, 10, 14][..], false), (&[2, 6, 0, 14][..], true)] {
-        let array = delta_bitpacked(&source, bit_widths, &mut ctx)?;
-        let bp = array.deltas().as_::<BitPacked>();
-        assert!(!bp.bit_widths().is_global());
-        assert_eq!(bp.patches().is_some(), patched);
-        let array = array.into_array();
-        assert!(fused(&array));
-        assert_arrays_eq!(array, &source, &mut ctx);
-    }
+    let array = delta_bitpacked(&source, bit_widths, &mut ctx)?;
+    let bp = array.deltas().as_::<BitPacked>();
+    assert!(!bp.bit_widths().is_global());
+    assert_eq!(bp.patches().is_some(), patched);
+    let array = array.into_array();
+    assert!(fused(&array));
+    assert_arrays_eq!(array, source, &mut ctx);
     Ok(())
 }
 
@@ -528,37 +523,32 @@ fn delta_bitpacked_patched() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn delta_bitpacked_fused_sliced() -> VortexResult<()> {
+#[rstest]
+#[case::within_chunk(10, 900)]
+#[case::across_chunks(1000, 3100)]
+#[case::chunk_aligned(1024, 3072)]
+#[case::past_patches(2100, 3999)]
+#[case::tail(3000, 4000)]
+fn delta_bitpacked_fused_sliced(
+    #[case] start: usize,
+    #[case] end: usize,
+    #[values(false, true)] patched: bool,
+) -> VortexResult<()> {
     let mut ctx = session().create_execution_ctx();
-    for patched in [false, true] {
-        let source = if patched {
-            PrimitiveArray::from_iter(
-                (0..4000u32).map(|i| if i % 1000 == 7 { i * 7 } else { i / 32 }),
-            )
-        } else {
-            monotone(PType::U32, 4000)
-        };
-        let array = delta_bitpacked(&source, &[1], &mut ctx)?;
-        assert_eq!(
-            array.deltas().as_::<BitPacked>().patches().is_some(),
-            patched
-        );
-        let array_ref = array.into_array();
-        let source_ref = source.into_array();
-        for (start, end) in [
-            (10usize, 900usize),
-            (1000, 3100),
-            (1024, 3072),
-            (2100, 3999),
-            (3000, 4000),
-        ] {
-            let sliced = array_ref.slice(start..end)?.optimize_ctx(&ctx)?;
-            assert_eq!(sliced.as_::<Delta>().offset(), start % FL_CHUNK_SIZE);
-            assert!(fused(&sliced));
-            assert_arrays_eq!(sliced, source_ref.slice(start..end)?, &mut ctx);
-        }
-    }
+    let source = if patched {
+        PrimitiveArray::from_iter((0..4000u32).map(|i| if i % 1000 == 7 { i * 7 } else { i / 32 }))
+    } else {
+        monotone(PType::U32, 4000)
+    };
+    let array = delta_bitpacked(&source, &[1], &mut ctx)?;
+    assert_eq!(
+        array.deltas().as_::<BitPacked>().patches().is_some(),
+        patched
+    );
+    let sliced = array.into_array().slice(start..end)?.optimize_ctx(&ctx)?;
+    assert_eq!(sliced.as_::<Delta>().offset(), start % FL_CHUNK_SIZE);
+    assert!(fused(&sliced));
+    assert_arrays_eq!(sliced, source.into_array().slice(start..end)?, &mut ctx);
     Ok(())
 }
 

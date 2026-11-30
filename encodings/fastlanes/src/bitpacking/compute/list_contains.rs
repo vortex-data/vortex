@@ -337,80 +337,76 @@ mod tests {
         array.clone().apply_bound(&expr)?.optimize_ctx(&SESSION)
     }
 
-    #[test]
-    fn test_bitpacked_u32_members() -> VortexResult<()> {
+    #[rstest]
+    #[case::m0(&[])]
+    #[case::m1(&[Some(3)])]
+    #[case::m2(&[Some(3), Some(11)])]
+    #[case::m3(&[Some(3), Some(11), Some(27)])]
+    #[case::m4(&[Some(3), Some(11), Some(27), Some(42)])]
+    #[case::m4_with_dups(&[Some(3), Some(3), Some(11), Some(27), Some(42), Some(11)])]
+    #[case::m5_fallback(&[Some(3), Some(11), Some(27), Some(42), Some(55)])]
+    #[case::out_of_domain(&[Some(200), Some(300), Some(400)])]
+    fn test_bitpacked_u32_members(#[case] members: &[Option<i64>]) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let prim = PrimitiveArray::from_iter((0..2500u32).map(|i| i % 64));
         let packed = bitpack_encode(&prim, 6, None, &mut ctx)?.into_array();
         let expected_arr = prim.into_array();
 
-        let member_sets: [&[Option<i64>]; 8] = [
-            &[],
-            &[Some(3)],
-            &[Some(3), Some(11)],
-            &[Some(3), Some(11), Some(27)],
-            &[Some(3), Some(11), Some(27), Some(42)],
-            &[Some(3), Some(3), Some(11), Some(27), Some(42), Some(11)],
-            &[Some(3), Some(11), Some(27), Some(42), Some(55)],
-            &[Some(200), Some(300), Some(400)],
-        ];
-        for members in member_sets {
-            for sql_null_semantics in [false, true] {
-                let opts = ListContainsOptions {
-                    sql_null_semantics,
-                    ..Default::default()
-                };
-                let list = make_list_scalar(PType::U32, members, Nullability::NonNullable);
-                let actual = eval_list_contains(&packed, list.clone(), opts)?;
-                let expected = eval_list_contains(&expected_arr, list, opts)?;
-                assert_arrays_eq!(actual, expected, &mut ctx);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_bitpacked_all_integer_types() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let len = 1200usize;
-        let cases = [
-            (PType::U8, 5u8),
-            (PType::U16, 7),
-            (PType::U32, 6),
-            (PType::U64, 6),
-            (PType::I8, 5),
-            (PType::I16, 6),
-            (PType::I32, 6),
-            (PType::I64, 6),
-        ];
-        let opts = ListContainsOptions {
-            sql_null_semantics: true,
-            ..Default::default()
-        };
-        for (ptype, bit_width) in cases {
-            let prim = match ptype {
-                PType::U8 => PrimitiveArray::from_iter((0..len).map(|i| (i % 30) as u8)),
-                PType::U16 => PrimitiveArray::from_iter((0..len).map(|i| (i % 100) as u16)),
-                PType::U32 => PrimitiveArray::from_iter((0..len).map(|i| (i % 60) as u32)),
-                PType::U64 => PrimitiveArray::from_iter((0..len).map(|i| (i % 60) as u64)),
-                PType::I8 => PrimitiveArray::from_iter((0..len).map(|i| (i % 30) as i8)),
-                PType::I16 => PrimitiveArray::from_iter((0..len).map(|i| (i % 60) as i16)),
-                PType::I32 => PrimitiveArray::from_iter((0..len).map(|i| (i % 60) as i32)),
-                PType::I64 => PrimitiveArray::from_iter((0..len).map(|i| (i % 60) as i64)),
-                _ => unreachable!(),
+        for sql_null_semantics in [false, true] {
+            let opts = ListContainsOptions {
+                sql_null_semantics,
+                ..Default::default()
             };
-            let packed = bitpack_encode(&prim, bit_width, None, &mut ctx)?.into_array();
-            let expected_arr = prim.into_array();
-            let members = if ptype.is_signed_int() {
-                vec![Some(-5), Some(0), Some(7), Some(19), Some(120)]
-            } else {
-                vec![Some(0), Some(7), Some(19), Some(120)]
-            };
-            let list = make_list_scalar(ptype, &members, Nullability::NonNullable);
+            let list = make_list_scalar(PType::U32, members, Nullability::NonNullable);
             let actual = eval_list_contains(&packed, list.clone(), opts)?;
             let expected = eval_list_contains(&expected_arr, list, opts)?;
             assert_arrays_eq!(actual, expected, &mut ctx);
         }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::u8(PType::U8, 5)]
+    #[case::u16(PType::U16, 7)]
+    #[case::u32(PType::U32, 6)]
+    #[case::u64(PType::U64, 6)]
+    #[case::i8(PType::I8, 5)]
+    #[case::i16(PType::I16, 6)]
+    #[case::i32(PType::I32, 6)]
+    #[case::i64(PType::I64, 6)]
+    fn test_bitpacked_all_integer_types(
+        #[case] ptype: PType,
+        #[case] bit_width: u8,
+    ) -> VortexResult<()> {
+        let len = 1200usize;
+        let prim = match ptype {
+            PType::U8 => PrimitiveArray::from_iter((0..len).map(|i| (i % 30) as u8)),
+            PType::U16 => PrimitiveArray::from_iter((0..len).map(|i| (i % 100) as u16)),
+            PType::U32 => PrimitiveArray::from_iter((0..len).map(|i| (i % 60) as u32)),
+            PType::U64 => PrimitiveArray::from_iter((0..len).map(|i| (i % 60) as u64)),
+            PType::I8 => PrimitiveArray::from_iter((0..len).map(|i| (i % 30) as i8)),
+            PType::I16 => PrimitiveArray::from_iter((0..len).map(|i| (i % 60) as i16)),
+            PType::I32 => PrimitiveArray::from_iter((0..len).map(|i| (i % 60) as i32)),
+            PType::I64 => PrimitiveArray::from_iter((0..len).map(|i| (i % 60) as i64)),
+            _ => unreachable!(),
+        };
+        let mut ctx = SESSION.create_execution_ctx();
+        let packed = bitpack_encode(&prim, bit_width, None, &mut ctx)?.into_array();
+        let expected_arr = prim.into_array();
+
+        let members = if ptype.is_signed_int() {
+            vec![Some(-5), Some(0), Some(7), Some(19), Some(120)]
+        } else {
+            vec![Some(0), Some(7), Some(19), Some(120)]
+        };
+        let list = make_list_scalar(ptype, &members, Nullability::NonNullable);
+        let opts = ListContainsOptions {
+            sql_null_semantics: true,
+            ..Default::default()
+        };
+        let actual = eval_list_contains(&packed, list.clone(), opts)?;
+        let expected = eval_list_contains(&expected_arr, list, opts)?;
+        assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())
     }
 

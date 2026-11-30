@@ -5,6 +5,7 @@
 
 use std::sync::LazyLock;
 
+use rstest::rstest;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
@@ -95,13 +96,16 @@ fn for_only() -> BtrBlocksCompressorBuilder {
         .with_new_scheme(&BITPACKING)
 }
 
-#[test]
-fn v2_serializes_varying_references_as_v2() -> VortexResult<()> {
-    for (array, expect_v2) in [(drifting(), true), (clustered(), false)] {
-        let ids = compress_roundtrip(for_only(), &array)?;
-        assert!(ids.contains(&for_v1_id()) != expect_v2);
-        assert_eq!(ids.contains(&for_v2_id()), expect_v2);
-    }
+#[rstest]
+#[case::drifting(drifting(), true)]
+#[case::clustered(clustered(), false)]
+fn v2_serializes_varying_references_as_v2(
+    #[case] array: ArrayRef,
+    #[case] expect_v2: bool,
+) -> VortexResult<()> {
+    let ids = compress_roundtrip(for_only(), &array)?;
+    assert!(ids.contains(&for_v1_id()) != expect_v2);
+    assert_eq!(ids.contains(&for_v2_id()), expect_v2);
     Ok(())
 }
 
@@ -151,15 +155,15 @@ fn cuda_preset_keeps_single_reference() -> VortexResult<()> {
 }
 
 /// FoR bit-packs its child with per-block widths exactly when `fastlanes.bitpacked.v2` is allowed.
-#[test]
-fn child_widths_follow_bitpacked_v2() -> VortexResult<()> {
-    for (builder, expect_v2) in [
-        (for_only(), true),
-        (for_only().only_cuda_compatible(), false),
-    ] {
-        let ids = compress_roundtrip(builder, &widening())?;
-        assert!(ids.contains(&for_v1_id()));
-        assert_eq!(ids.contains(&bitpacked_v2_id()), expect_v2);
-    }
+#[rstest]
+#[case::all_allowed(for_only(), true)]
+#[case::cuda(for_only().only_cuda_compatible(), false)]
+fn child_widths_follow_bitpacked_v2(
+    #[case] builder: BtrBlocksCompressorBuilder,
+    #[case] expect_v2: bool,
+) -> VortexResult<()> {
+    let ids = compress_roundtrip(builder, &widening())?;
+    assert!(ids.contains(&for_v1_id()));
+    assert_eq!(ids.contains(&bitpacked_v2_id()), expect_v2);
     Ok(())
 }

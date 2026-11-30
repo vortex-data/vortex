@@ -5,6 +5,7 @@
 
 use std::sync::LazyLock;
 
+use rstest::rstest;
 use vortex_array::Array;
 use vortex_array::ArrayParts;
 use vortex_array::ArrayRef;
@@ -115,124 +116,148 @@ fn test_lower_part_layout_i256() -> VortexResult<()> {
     Ok(())
 }
 
-/// `scalar_at` assembles one row without decoding the array, so it must agree with decoding
-/// across every combination of MSP width and lower-part count.
-#[test]
-fn test_scalar_at_matches_decoded_rows() -> VortexResult<()> {
+/// `scalar_at` assembles one row without decoding the array, so it must agree with decoding.
+#[rstest]
+fn test_scalar_at_matches_decoded_rows(
+    #[values(PType::I8, PType::I16, PType::I32, PType::I64)] msp_ptype: PType,
+    #[values(0, 1, 2, 3)] lower_part_count: usize,
+) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    for msp_ptype in [PType::I8, PType::I16, PType::I32, PType::I64] {
-        for lower_part_count in 0..=3 {
-            let dtype = DecimalDType::new(if lower_part_count <= 1 { 38 } else { 76 }, 0);
-            let msp = PrimitiveArray::new(
-                buffer![0i64, 1, -1],
-                Validity::from_iter([false, true, true]),
-            )
-            .into_array()
-            .cast(DType::Primitive(msp_ptype, Nullability::Nullable))?;
-            let msp = if msp_ptype == PType::I64 {
-                msp
-            } else {
-                widen_msp(msp, dtype)?
-            };
+    let dtype = DecimalDType::new(if lower_part_count <= 1 { 38 } else { 76 }, 0);
+    let msp = PrimitiveArray::new(
+        buffer![0i64, 1, -1],
+        Validity::from_iter([false, true, true]),
+    )
+    .into_array()
+    .cast(DType::Primitive(msp_ptype, Nullability::Nullable))?;
+    let msp = if msp_ptype == PType::I64 {
+        msp
+    } else {
+        widen_msp(msp, dtype)?
+    };
 
-            // Set the highest bit of each word to catch accidental sign extension. The low bits
-            // differ so a swapped word shows up too.
-            let lower = [(1u64 << 63) | 1, (1 << 63) | 2, (1 << 63) | 3]
-                .into_iter()
-                .take(lower_part_count)
-                .map(|word| buffer![0u64, word, word].into_array())
-                .collect();
-            let array = DecimalByteParts::try_new_with_lower_parts(msp, lower, dtype)?;
-            let decoded = array
-                .clone()
-                .into_array()
-                .execute::<DecimalArray>(&mut ctx)?;
+    // Set the highest bit of each word to catch accidental sign extension. The low bits differ, so
+    // a swapped word shows up too.
+    let lower = [(1u64 << 63) | 1, (1 << 63) | 2, (1 << 63) | 3]
+        .into_iter()
+        .take(lower_part_count)
+        .map(|word| buffer![0u64, word, word].into_array())
+        .collect();
+    let array = DecimalByteParts::try_new_with_lower_parts(msp, lower, dtype)?;
 
-            for row in 0..array.len() {
-                assert_eq!(
-                    array.execute_scalar(row, &mut ctx)?,
-                    decoded.execute_scalar(row, &mut ctx)?
-                );
-            }
-        }
+    let decoded = array
+        .clone()
+        .into_array()
+        .execute::<DecimalArray>(&mut ctx)?;
+
+    for row in 0..array.len() {
+        assert_eq!(
+            array.execute_scalar(row, &mut ctx)?,
+            decoded.execute_scalar(row, &mut ctx)?
+        );
     }
+
     Ok(())
 }
 
 #[test]
-fn test_rejects_invalid_parts_and_missing_slots() {
-    let invalid_parts = [
-        (
-            vec![buffer![1i64, 2, 3].into_array()],
+fn test_scalar_at_null_with_lower_parts() -> VortexResult<()> {
+    let array = i128_parts(
+        vec![1i128 << 100, 2, 3],
+        Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
+    )
+    .into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+    assert_eq!(
+        array.execute_scalar(0, &mut ctx)?,
+        Scalar::null(array.dtype().clone())
+    );
+    assert_eq!(
+        array.execute_scalar(1, &mut ctx)?,
+        Scalar::decimal(
+            DecimalValue::I128(2),
             DecimalDType::new(38, 2),
-            "lower part 0 dtype\n  left: i64\n right: u64",
-        ),
-        (
-            vec![PrimitiveArray::new(buffer![1u64, 2, 3], Validity::AllValid).into_array()],
-            DecimalDType::new(38, 2),
-            "lower part 0 dtype\n  left: u64?\n right: u64",
-        ),
-        (
-            vec![buffer![1u32, 2, 3].into_array()],
-            DecimalDType::new(38, 2),
-            "lower part 0 dtype\n  left: u32\n right: u64",
-        ),
-        (
-            vec![buffer![1u64, 2].into_array()],
-            DecimalDType::new(38, 2),
-            "length mismatch",
-        ),
-        (
-            vec![lower_part(), lower_part(), buffer![1i64, 2, 3].into_array()],
-            DecimalDType::new(76, 2),
-            "lower part 2 dtype\n  left: i64\n right: u64",
-        ),
-        (
-            vec![lower_part(), lower_part(), buffer![1u64, 2].into_array()],
-            DecimalDType::new(76, 2),
-            "lower part 2 length mismatch",
-        ),
-        (
-            vec![lower_part(), lower_part(), lower_part(), lower_part()],
-            DecimalDType::new(76, 2),
-            "expected 1..=4 slots, got 5",
-        ),
-        (
-            vec![lower_part()],
-            DecimalDType::new(18, 2),
-            "allows at most 0 lower parts, got 1",
-        ),
-        (
-            vec![lower_part(), lower_part(), lower_part()],
-            DecimalDType::new(38, 2),
-            "allows at most 1 lower parts, got 3",
-        ),
-    ];
-    for (lower_parts, decimal_dtype, expected_error) in invalid_parts {
-        let result = DecimalByteParts::try_new_with_lower_parts(msp(), lower_parts, decimal_dtype);
-        assert!(
-            result
-                .as_ref()
-                .is_err_and(|err| err.to_string().contains(expected_error)),
-            "expected {expected_error}, got {result:?}"
-        );
-    }
+            Nullability::Nullable
+        )
+    );
 
-    for slots in [
-        vec![],
-        vec![None],
-        vec![Some(msp()), None],
-        vec![Some(msp()), None, Some(lower_part())],
-    ] {
-        let parts = ArrayParts::new(
-            DecimalByteParts,
-            DType::Decimal(DecimalDType::new(76, 2), Nullability::NonNullable),
-            3,
-            DecimalBytePartsData,
-            slots.into_iter().collect(),
-        );
-        assert!(Array::try_from_parts(parts).is_err());
-    }
+    Ok(())
+}
+
+#[rstest]
+#[case::signed_lower_part(
+    vec![buffer![1i64, 2, 3].into_array()],
+    DecimalDType::new(38, 2),
+    "lower part 0 dtype\n  left: i64\n right: u64"
+)]
+#[case::nullable_lower_part(
+    vec![PrimitiveArray::new(buffer![1u64, 2, 3], Validity::AllValid).into_array()],
+    DecimalDType::new(38, 2),
+    "lower part 0 dtype\n  left: u64?\n right: u64"
+)]
+#[case::narrow_lower_part(
+    vec![buffer![1u32, 2, 3].into_array()],
+    DecimalDType::new(38, 2),
+    "lower part 0 dtype\n  left: u32\n right: u64"
+)]
+#[case::mismatched_length(
+    vec![buffer![1u64, 2].into_array()],
+    DecimalDType::new(38, 2),
+    "length mismatch"
+)]
+#[case::signed_last_part(
+    vec![lower_part(), lower_part(), buffer![1i64, 2, 3].into_array()],
+    DecimalDType::new(76, 2),
+    "lower part 2 dtype\n  left: i64\n right: u64"
+)]
+#[case::short_last_part(
+    vec![lower_part(), lower_part(), buffer![1u64, 2].into_array()],
+    DecimalDType::new(76, 2),
+    "lower part 2 length mismatch"
+)]
+#[case::too_many_parts(
+    vec![lower_part(), lower_part(), lower_part(), lower_part()],
+    DecimalDType::new(76, 2),
+    "expected 1..=4 slots, got 5"
+)]
+#[case::one_lower_part_at_p18(
+    vec![lower_part()],
+    DecimalDType::new(18, 2),
+    "allows at most 0 lower parts, got 1"
+)]
+#[case::three_lower_parts_at_p38(
+    vec![lower_part(), lower_part(), lower_part()],
+    DecimalDType::new(38, 2),
+    "allows at most 1 lower parts, got 3"
+)]
+fn test_rejects_invalid_parts(
+    #[case] lower_parts: Vec<ArrayRef>,
+    #[case] decimal_dtype: DecimalDType,
+    #[case] expected_error: &str,
+) {
+    let result = DecimalByteParts::try_new_with_lower_parts(msp(), lower_parts, decimal_dtype);
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|err| err.to_string().contains(expected_error)),
+        "expected {expected_error}, got {result:?}"
+    );
+}
+
+#[rstest]
+#[case::no_slots(vec![])]
+#[case::missing_msp(vec![None])]
+#[case::missing_lower(vec![Some(msp()), None])]
+#[case::gap_in_lower(vec![Some(msp()), None, Some(lower_part())])]
+fn test_rejects_missing_slots(#[case] slots: Vec<Option<ArrayRef>>) {
+    let parts = ArrayParts::new(
+        DecimalByteParts,
+        DType::Decimal(DecimalDType::new(76, 2), Nullability::NonNullable),
+        3,
+        DecimalBytePartsData,
+        slots.into_iter().collect(),
+    );
+    assert!(Array::try_from_parts(parts).is_err());
 }
 
 #[test]
@@ -268,35 +293,33 @@ fn test_unused_buffer_of_values_is_ignored_for_null_rows() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn test_msp_requires_logical_ptype() -> VortexResult<()> {
-    let cases = [
-        (2u8, PType::I8),
-        (4, PType::I16),
-        (9, PType::I32),
-        (18, PType::I64),
-        (38, PType::I64),
-        (76, PType::I64),
-    ];
-    for (precision, expected_ptype) in cases {
-        for stored_ptype in [PType::I8, PType::I16, PType::I32, PType::I64] {
-            for nullability in [Nullability::NonNullable, Nullability::Nullable] {
-                let decimal_dtype = DecimalDType::new(precision, 0);
-                let msp = ConstantArray::new(
-                    Scalar::default_value(&DType::Primitive(stored_ptype, nullability)),
-                    3,
-                )
-                .into_array();
-                let result = DecimalByteParts::try_new(msp.clone(), decimal_dtype);
-                assert_eq!(result.is_ok(), stored_ptype == expected_ptype);
+#[rstest]
+#[case::p2(2, PType::I8)]
+#[case::p4(4, PType::I16)]
+#[case::p9(9, PType::I32)]
+#[case::p18(18, PType::I64)]
+#[case::p38(38, PType::I64)]
+#[case::p76(76, PType::I64)]
+fn test_msp_requires_logical_ptype(
+    #[case] precision: u8,
+    #[case] expected_ptype: PType,
+    #[values(PType::I8, PType::I16, PType::I32, PType::I64)] stored_ptype: PType,
+    #[values(Nullability::NonNullable, Nullability::Nullable)] nullability: Nullability,
+) -> VortexResult<()> {
+    let decimal_dtype = DecimalDType::new(precision, 0);
+    let msp = ConstantArray::new(
+        Scalar::default_value(&DType::Primitive(stored_ptype, nullability)),
+        3,
+    )
+    .into_array();
+    let result = DecimalByteParts::try_new(msp.clone(), decimal_dtype);
+    assert_eq!(result.is_ok(), stored_ptype == expected_ptype);
 
-                if stored_ptype.byte_width() < expected_ptype.byte_width() {
-                    let msp = widen_msp(msp, decimal_dtype)?;
-                    let array = DecimalByteParts::try_new(msp, decimal_dtype)?;
-                    assert_eq!(array.dtype(), &DType::Decimal(decimal_dtype, nullability));
-                }
-            }
-        }
+    if stored_ptype.byte_width() < expected_ptype.byte_width() {
+        let msp = widen_msp(msp, decimal_dtype)?;
+        let array = DecimalByteParts::try_new(msp, decimal_dtype)?;
+        assert_eq!(array.dtype(), &DType::Decimal(decimal_dtype, nullability));
     }
+
     Ok(())
 }

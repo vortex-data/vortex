@@ -457,6 +457,7 @@ impl BitPacked for u64 {}
 mod tests {
     use std::mem::MaybeUninit;
 
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
@@ -468,76 +469,80 @@ mod tests {
     use crate::bitpacking::array::bitpack_compress::bitpack_primitive;
     use crate::test::SESSION;
 
-    #[test]
-    fn test_unpacked_chunks_partitions_without_overlap() -> VortexResult<()> {
-        let cases = [
-            (0usize, 0usize, None, 0usize, None),
-            (10, 0, None, 0, None),
-            (0, 500, Some(500), 0, None),
-            (0, 1024, None, 1, None),
-            (100, 500, Some(500), 0, None),
-            (100, 924, Some(924), 0, None),
-            (0, 2048, None, 2, None),
-            (0, 1500, None, 1, Some(476)),
-            (100, 1000, Some(924), 0, Some(76)),
-            (100, 2048, Some(924), 1, Some(100)),
-        ];
-        for (offset, len, expected_initial, expected_full_chunks, expected_trailer) in cases {
-            let total_chunks = (offset + len).div_ceil(CHUNK_SIZE);
-            let source: Vec<u32> = (0..total_chunks * CHUNK_SIZE).map(|i| i as u32).collect();
-            let packed = bitpack_primitive(&source, 12);
-            let expected = &source[offset..offset + len];
+    #[rstest]
+    #[case::empty(0, 0, None, 0, None)]
+    #[case::empty_with_offset(10, 0, None, 0, None)]
+    #[case::single_partial(0, 500, Some(500), 0, None)]
+    #[case::single_full_chunk(0, 1024, None, 1, None)]
+    #[case::single_chunk_offset_partial(100, 500, Some(500), 0, None)]
+    #[case::single_chunk_offset_to_end(100, 924, Some(924), 0, None)]
+    #[case::two_full_chunks(0, 2048, None, 2, None)]
+    #[case::full_and_trailer(0, 1500, None, 1, Some(476))]
+    #[case::header_and_trailer(100, 1000, Some(924), 0, Some(76))]
+    #[case::header_full_and_trailer(100, 2048, Some(924), 1, Some(100))]
+    fn test_unpacked_chunks_partitions_without_overlap(
+        #[case] offset: usize,
+        #[case] len: usize,
+        #[case] expected_initial: Option<usize>,
+        #[case] expected_full_chunks: usize,
+        #[case] expected_trailer: Option<usize>,
+    ) -> VortexResult<()> {
+        let total_chunks = (offset + len).div_ceil(CHUNK_SIZE);
+        let source: Vec<u32> = (0..total_chunks * CHUNK_SIZE).map(|i| i as u32).collect();
+        let packed = bitpack_primitive(&source, 12);
+        let expected = &source[offset..offset + len];
 
-            let mut scratch = [const { MaybeUninit::<u32>::uninit() }; CHUNK_SIZE];
-            let mut chunks = BitUnpackedChunks::try_new_with_strategy(
-                BitPackingStrategy,
-                packed.as_slice(),
-                12,
-                offset,
-                len,
-                &mut scratch,
-            )?;
+        let mut scratch = [const { MaybeUninit::<u32>::uninit() }; CHUNK_SIZE];
+        let mut chunks = BitUnpackedChunks::try_new_with_strategy(
+            BitPackingStrategy,
+            packed.as_slice(),
+            12,
+            offset,
+            len,
+            &mut scratch,
+        )?;
 
-            let mut collected = Vec::with_capacity(len);
-            let initial_len = chunks.initial().map(|slice| {
-                collected.extend_from_slice(slice);
-                slice.len()
-            });
-            assert_eq!(initial_len, expected_initial);
+        let mut collected = Vec::with_capacity(len);
+        let initial_len = chunks.initial().map(|slice| {
+            collected.extend_from_slice(slice);
+            slice.len()
+        });
+        assert_eq!(initial_len, expected_initial);
 
-            let mut full_count = 0;
-            {
-                let mut full = chunks.full_chunks();
-                while let Some(chunk) = full.next_chunk() {
-                    collected.extend_from_slice(chunk);
-                    full_count += 1;
-                }
+        let mut full_count = 0;
+        {
+            let mut full = chunks.full_chunks();
+            while let Some(chunk) = full.next_chunk() {
+                collected.extend_from_slice(chunk);
+                full_count += 1;
             }
-            assert_eq!(full_count, expected_full_chunks);
-
-            let trailer_len = chunks.trailer().map(|slice| {
-                collected.extend_from_slice(slice);
-                slice.len()
-            });
-            assert_eq!(trailer_len, expected_trailer);
-            assert_eq!(collected.as_slice(), expected);
-
-            let mut visited = Vec::with_capacity(len);
-            chunks.for_each_unpacked_chunk(|slice, range| {
-                assert_eq!(range, visited.len()..visited.len() + slice.len());
-                visited.extend_from_slice(slice);
-            });
-            assert_eq!(visited.as_slice(), expected);
-
-            let mut decoded = vec![MaybeUninit::<u32>::uninit(); len];
-            chunks.decode_into(&mut decoded);
-            // SAFETY: `decode_into` initialized all `len` elements.
-            let decoded: Vec<u32> = decoded
-                .into_iter()
-                .map(|v| unsafe { v.assume_init() })
-                .collect();
-            assert_eq!(decoded.as_slice(), expected);
         }
+        assert_eq!(full_count, expected_full_chunks);
+
+        let trailer_len = chunks.trailer().map(|slice| {
+            collected.extend_from_slice(slice);
+            slice.len()
+        });
+        assert_eq!(trailer_len, expected_trailer);
+        assert_eq!(collected.as_slice(), expected);
+
+        // Verify `for_each_unpacked_chunk` and `decode_into` produce the same elements.
+        let mut visited = Vec::with_capacity(len);
+        chunks.for_each_unpacked_chunk(|slice, range| {
+            assert_eq!(range, visited.len()..visited.len() + slice.len());
+            visited.extend_from_slice(slice);
+        });
+        assert_eq!(visited.as_slice(), expected);
+
+        let mut decoded = vec![MaybeUninit::<u32>::uninit(); len];
+        chunks.decode_into(&mut decoded);
+        // SAFETY: `decode_into` initialized all `len` elements.
+        let decoded: Vec<u32> = decoded
+            .into_iter()
+            .map(|v| unsafe { v.assume_init() })
+            .collect();
+        assert_eq!(decoded.as_slice(), expected);
+
         Ok(())
     }
 

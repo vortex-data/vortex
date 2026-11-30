@@ -122,6 +122,7 @@ mod tests {
 
     use hegel::TestCase;
     use hegel::generators as gs;
+    use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -198,44 +199,30 @@ mod tests {
     }
 
     #[cfg_attr(miri, ignore)]
-    #[test]
-    fn like_declines() -> VortexResult<()> {
+    #[rstest]
+    #[case::suffix("%profile", LikeOptions::default())]
+    #[case::underscore("http_%", LikeOptions::default())]
+    #[case::two_literals("%example%users%", LikeOptions::default())]
+    #[case::case_insensitive("example", LikeOptions { negated: false, case_insensitive: true })]
+    fn like_declines(#[case] pattern: &str, #[case] options: LikeOptions) -> VortexResult<()> {
         let array = compress(&values())?;
-        let cases = [
-            ("%profile", LikeOptions::default()),
-            ("http_%", LikeOptions::default()),
-            ("%example%users%", LikeOptions::default()),
-            (
-                "example",
-                LikeOptions {
-                    negated: false,
-                    case_insensitive: true,
-                },
-            ),
-        ];
-        for (pattern, options) in cases {
-            assert!(kernel_like(&array, pattern, options)?.is_none());
-        }
+        assert!(kernel_like(&array, pattern, options)?.is_none());
         Ok(())
     }
 
-    #[test]
-    fn parse_pattern() {
-        let cases = [
-            ("", Some(Pattern::Equals(b"".to_vec()))),
-            ("a\\%", Some(Pattern::Equals(b"a%".to_vec()))),
-            ("\\%a%", Some(Pattern::StartsWith(b"%a".to_vec()))),
-            ("%%a\\_%%", Some(Pattern::Contains(b"a_".to_vec()))),
-            ("%a\\", None),
-            ("%a\\\\%", Some(Pattern::Contains(b"a\\".to_vec()))),
-            ("a\\", Some(Pattern::Equals(b"a\\".to_vec()))),
-            ("%%%", Some(Pattern::Any)),
-            ("a%b", None),
-            ("a\\_%", Some(Pattern::StartsWith(b"a_".to_vec()))),
-        ];
-        for (pattern, expected) in cases {
-            assert_eq!(Pattern::parse(pattern.as_bytes()), expected);
-        }
+    #[rstest]
+    #[case("", Some(Pattern::Equals(b"".to_vec())))]
+    #[case("a\\%", Some(Pattern::Equals(b"a%".to_vec())))]
+    #[case("\\%a%", Some(Pattern::StartsWith(b"%a".to_vec())))]
+    #[case("%%a\\_%%", Some(Pattern::Contains(b"a_".to_vec())))]
+    #[case("%a\\", None)]
+    #[case("%a\\\\%", Some(Pattern::Contains(b"a\\".to_vec())))]
+    #[case("a\\", Some(Pattern::Equals(b"a\\".to_vec())))]
+    #[case("%%%", Some(Pattern::Any))]
+    #[case("a%b", None)]
+    #[case("a\\_%", Some(Pattern::StartsWith(b"a_".to_vec())))]
+    fn parse_pattern(#[case] pattern: &str, #[case] expected: Option<Pattern>) {
+        assert_eq!(Pattern::parse(pattern.as_bytes()), expected);
     }
 
     fn escape_like_literal(s: &str) -> String {

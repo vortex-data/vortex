@@ -423,8 +423,13 @@ mod tests {
 
     /// A null lhs value stays null, even when the constant is outside the range of the narrowed
     /// days storage type.
-    #[test]
-    fn compare_date_time_parts_null_out_of_range_days_constant() -> VortexResult<()> {
+    #[rstest]
+    #[case(Validity::AllInvalid, [None, None])]
+    #[case(Validity::from_iter([false, true]), [None, Some(true)])]
+    fn compare_date_time_parts_null_out_of_range_days_constant(
+        #[case] days_validity: Validity,
+        #[case] expected: [Option<bool>; 2],
+    ) -> VortexResult<()> {
         let session = VortexSession::empty();
         crate::initialize(&session);
         let mut ctx = session.create_execution_ctx();
@@ -437,21 +442,16 @@ mod tests {
             (-86_400_000i64).into(),
         );
         let rhs = ConstantArray::new(timestamp, 2).into_array();
-        for (days_validity, expected) in [
-            (Validity::AllInvalid, [None, None]),
-            (Validity::from_iter([false, true]), [None, Some(true)]),
-        ] {
-            let lhs = DateTimeParts::try_new(
-                rhs.dtype().with_nullability(Nullability::Nullable),
-                PrimitiveArray::new(buffer![20_677u16, 20_678u16], days_validity).into_array(),
-                buffer![0u16, 0u16].into_array(),
-                buffer![0u16, 0u16].into_array(),
-            )?
-            .into_array();
+        let lhs = DateTimeParts::try_new(
+            rhs.dtype().with_nullability(Nullability::Nullable),
+            PrimitiveArray::new(buffer![20_677u16, 20_678u16], days_validity).into_array(),
+            buffer![0u16, 0u16].into_array(),
+            buffer![0u16, 0u16].into_array(),
+        )?
+        .into_array();
 
-            let gt = lhs.compare(rhs.clone(), CompareOperator::Gt, CompareMode::TOTAL_ORDER)?;
-            assert_arrays_eq!(gt, BoolArray::from_iter(expected), &mut ctx);
-        }
+        let gt = lhs.compare(rhs, CompareOperator::Gt, CompareMode::TOTAL_ORDER)?;
+        assert_arrays_eq!(gt, BoolArray::from_iter(expected), &mut ctx);
         Ok(())
     }
 
@@ -513,73 +513,81 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ordering_matches_temporal() -> VortexResult<()> {
-        for (unit, divisor) in [
-            (TimeUnit::Seconds, 1i64),
-            (TimeUnit::Milliseconds, 1_000),
-            (TimeUnit::Nanoseconds, 1_000_000_000),
-        ] {
-            let day = 86_400 * divisor;
-            let values: Vec<i64> = vec![
-                -2 * day - 1,
-                -day - divisor,
-                -day,
-                -day + 1,
-                -divisor - 1,
-                -1,
-                0,
-                1,
-                divisor - 1,
-                divisor,
-                day - 1,
-                day,
-                day + divisor,
-                day + divisor + 1,
-                3 * day + 17 * divisor + 5,
-            ];
-            let mut constants = Vec::new();
-            for value in &values {
-                constants.extend([value - 1, *value, value + 1]);
-            }
-            constants.extend([-20_000 * day, 20_000 * day]);
-
-            assert_matches_temporal(
-                PrimitiveArray::from_iter(values.clone()),
-                unit,
-                constants.clone(),
-            )?;
-
-            let nullable = PrimitiveArray::from_option_iter(
-                values
-                    .iter()
-                    .enumerate()
-                    .map(|(i, value)| (i % 3 != 1).then_some(*value)),
-            );
-            assert_matches_temporal(nullable, unit, constants)?;
+    #[rstest]
+    #[case::seconds(TimeUnit::Seconds)]
+    #[case::milliseconds(TimeUnit::Milliseconds)]
+    #[case::nanoseconds(TimeUnit::Nanoseconds)]
+    fn ordering_matches_temporal(#[case] unit: TimeUnit) -> VortexResult<()> {
+        let divisor: i64 = match unit {
+            TimeUnit::Seconds => 1,
+            TimeUnit::Milliseconds => 1_000,
+            TimeUnit::Microseconds => 1_000_000,
+            TimeUnit::Nanoseconds => 1_000_000_000,
+            TimeUnit::Days => unreachable!(),
+        };
+        let day = 86_400 * divisor;
+        // Both signs, rows sharing a day or a second, and rows differing only in subseconds.
+        let values: Vec<i64> = vec![
+            -2 * day - 1,
+            -day - divisor,
+            -day,
+            -day + 1,
+            -divisor - 1,
+            -1,
+            0,
+            1,
+            divisor - 1,
+            divisor,
+            day - 1,
+            day,
+            day + divisor,
+            day + divisor + 1,
+            3 * day + 17 * divisor + 5,
+        ];
+        let mut constants = Vec::new();
+        for value in &values {
+            constants.extend([value - 1, *value, value + 1]);
         }
-        Ok(())
+        constants.extend([-20_000 * day, 20_000 * day]);
+
+        assert_matches_temporal(
+            PrimitiveArray::from_iter(values.clone()),
+            unit,
+            constants.clone(),
+        )?;
+
+        let nullable = PrimitiveArray::from_option_iter(
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, value)| (i % 3 != 1).then_some(*value)),
+        );
+        assert_matches_temporal(nullable, unit, constants)
     }
 
-    #[test]
-    fn test_storage_extremes_match_temporal() -> VortexResult<()> {
-        let values = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
-        for unit in [
-            TimeUnit::Seconds,
-            TimeUnit::Milliseconds,
-            TimeUnit::Microseconds,
-            TimeUnit::Nanoseconds,
-        ] {
-            assert_matches_temporal(PrimitiveArray::from_iter(values), unit, values)?;
-            let nullable = PrimitiveArray::from_option_iter(
-                values
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, value)| (i != 3).then_some(value)),
-            );
-            assert_matches_temporal(nullable, unit, values)?;
-        }
-        Ok(())
+    #[rstest]
+    #[case::seconds(TimeUnit::Seconds)]
+    #[case::milliseconds(TimeUnit::Milliseconds)]
+    #[case::microseconds(TimeUnit::Microseconds)]
+    #[case::nanoseconds(TimeUnit::Nanoseconds)]
+    fn test_storage_extremes_match_temporal(#[case] unit: TimeUnit) -> VortexResult<()> {
+        let values = [
+            i64::MIN,     // Smallest storage value.
+            i64::MIN + 1, // Same day as the minimum.
+            -1,           // Before the epoch.
+            0,            // Unix epoch.
+            1,            // After the epoch.
+            i64::MAX - 1, // Same day as the maximum.
+            i64::MAX,     // Largest storage value.
+        ];
+        assert_matches_temporal(PrimitiveArray::from_iter(values), unit, values)?;
+        let nullable = PrimitiveArray::from_option_iter(
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| (i != 3).then_some(value)),
+        );
+        assert_matches_temporal(nullable, unit, values)
     }
 
     #[rstest]

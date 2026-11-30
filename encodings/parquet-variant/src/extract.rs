@@ -1003,8 +1003,28 @@ mod tests {
 
     /// A struct or a list is extracted as the general kernel extracts it, from rows whose values
     /// at the path are objects, arrays, and neither, with fields and elements of every type.
-    #[test]
-    fn extracts_structs_and_lists_as_the_kernel_does() -> VortexResult<()> {
+    #[rstest]
+    #[case::struct_at_the_root(
+        "",
+        struct_of([
+            ("kind", utf8()),
+            ("time_us", int64()),
+            ("commit", struct_of([("collection", utf8()), ("rev", int64())])),
+        ])
+    )]
+    #[case::struct_at_a_path("commit", struct_of([("collection", utf8()), ("rev", int64()), ("absent", utf8())]))]
+    #[case::list_of_strings("tags", list_of(utf8()))]
+    #[case::list_of_integers("nums", list_of(int64()))]
+    #[case::list_of_structs("items", list_of(struct_of([("n", int64())])))]
+    #[case::list_in_a_struct("", struct_of([("tags", list_of(utf8())), ("kind", utf8())]))]
+    #[case::numeric_children("", struct_of([
+        ("time_us", DType::Primitive(PType::U32, Nullability::Nullable)),
+        ("nums", list_of(DType::Primitive(PType::F32, Nullability::Nullable))),
+    ]))]
+    fn extracts_structs_and_lists_as_the_kernel_does(
+        #[case] path: &str,
+        #[case] dtype: DType,
+    ) -> VortexResult<()> {
         let rows = vec![
             r#"{"kind":"commit","time_us":5,"commit":{"collection":"post","rev":1},"tags":["a","b"],"nums":[1,2.5,"x",null],"items":[{"n":1},{"n":"two"},3]}"#.to_string(),
             r#"{"kind":"identity","commit":"not an object","tags":"not a list","nums":[],"items":[]}"#.to_string(),
@@ -1014,74 +1034,47 @@ mod tests {
             "[1,2,3]".to_string(),
             large_object(),
         ];
-        let cases = [
-            (
-                "",
-                struct_of([
-                    ("kind", utf8()),
-                    ("time_us", int64()),
-                    (
-                        "commit",
-                        struct_of([("collection", utf8()), ("rev", int64())]),
-                    ),
-                ]),
-            ),
-            (
-                "commit",
-                struct_of([("collection", utf8()), ("rev", int64()), ("absent", utf8())]),
-            ),
-            ("tags", list_of(utf8())),
-            ("nums", list_of(int64())),
-            ("items", list_of(struct_of([("n", int64())]))),
-            ("", struct_of([("tags", list_of(utf8())), ("kind", utf8())])),
-            (
-                "",
-                struct_of([
-                    (
-                        "time_us",
-                        DType::Primitive(PType::U32, Nullability::Nullable),
-                    ),
-                    (
-                        "nums",
-                        list_of(DType::Primitive(PType::F32, Nullability::Nullable)),
-                    ),
-                ]),
-            ),
-        ];
-        let mut ctx = SESSION.create_execution_ctx();
-        for (path, dtype) in cases {
-            let (actual, expected) = extract_both(&rows, path, &dtype)?;
-            let actual = actual.ok_or_else(|| vortex_err!("{path} as {dtype} must be covered"))?;
-            assert_arrays_eq!(actual, expected, &mut ctx);
-        }
+
+        let (actual, expected) = extract_both(&rows, path, &dtype)?;
+
+        let actual = actual.ok_or_else(|| vortex_err!("{path} as {dtype} must be covered"))?;
+        assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
     /// A value that does not convert is a null, so non-nullable fields and elements are not
     /// covered, and neither are the dtypes the general kernel covers on its own.
-    #[test]
-    fn does_not_cover_non_nullable_or_uncovered_children() {
-        let dtypes = [
-            DType::Struct(
-                StructFields::from_iter([("a", DType::Utf8(Nullability::NonNullable))]),
-                Nullability::Nullable,
-            ),
-            DType::List(
-                Arc::new(DType::Utf8(Nullability::NonNullable)),
-                Nullability::Nullable,
-            ),
-            struct_of([("a", DType::Variant(Nullability::Nullable))]),
-            struct_of([]),
-        ];
-        for dtype in dtypes {
-            assert!(!covers(&dtype));
-        }
+    #[rstest]
+    #[case::non_nullable_field(DType::Struct(
+        StructFields::from_iter([("a", DType::Utf8(Nullability::NonNullable))]),
+        Nullability::Nullable,
+    ))]
+    #[case::non_nullable_element(DType::List(
+        Arc::new(DType::Utf8(Nullability::NonNullable)),
+        Nullability::Nullable,
+    ))]
+    #[case::uncovered_field(struct_of([("a", DType::Variant(Nullability::Nullable))]))]
+    #[case::struct_without_fields(struct_of([]))]
+    fn does_not_cover_non_nullable_or_uncovered_children(#[case] dtype: DType) {
+        assert!(!covers(&dtype));
     }
 
     /// Whatever is extracted in place is what the general kernel extracts.
-    #[test]
-    fn extracts_what_the_kernel_extracts() -> VortexResult<()> {
+    #[rstest]
+    #[case::field("kind", utf8())]
+    #[case::nested("commit.collection", utf8())]
+    #[case::deeply_nested("commit.record.text", utf8())]
+    #[case::integer("time_us", int64())]
+    #[case::nested_integer("commit.rev", int64())]
+    #[case::missing("absent", utf8())]
+    #[case::missing_nested("commit.absent", int64())]
+    #[case::field_of_a_large_object("f123", int64())]
+    fn extracts_what_the_kernel_extracts(
+        #[case] path: &str,
+        #[case] dtype: DType,
+    ) -> VortexResult<()> {
         let rows = vec![
+            // Short and long strings, and integers of every width.
             format!(
                 r#"{{"kind":"commit","time_us":1732206349000167,"commit":{{"collection":"post","rev":1,"record":{{"text":"{}"}}}}}}"#,
                 long_string()
@@ -1089,64 +1082,53 @@ mod tests {
             r#"{"kind":"identity","time_us":-70000,"commit":{"collection":"","rev":-300}}"#
                 .to_string(),
             r#"{"kind":"account","time_us":7,"commit":{"rev":3000000000}}"#.to_string(),
+            // An object without the field, a field that is not an object, and values that
+            // are not objects.
             r#"{"other":true}"#.to_string(),
             r#"{"kind":"commit","commit":"not an object"}"#.to_string(),
             r#""a string""#.to_string(),
             "[1,2,3]".to_string(),
             large_object(),
         ];
-        let cases = [
-            ("kind", utf8()),
-            ("commit.collection", utf8()),
-            ("commit.record.text", utf8()),
-            ("time_us", int64()),
-            ("commit.rev", int64()),
-            ("absent", utf8()),
-            ("commit.absent", int64()),
-            ("f123", int64()),
-        ];
-        let mut ctx = SESSION.create_execution_ctx();
-        for (path, dtype) in cases {
-            let (actual, expected) = extract_both(&rows, path, &dtype)?;
-            let actual = actual.ok_or_else(|| vortex_err!("{path} as {dtype} must be covered"))?;
-            assert_arrays_eq!(actual, expected, &mut ctx);
-        }
+
+        let (actual, expected) = extract_both(&rows, path, &dtype)?;
+
+        let actual = actual.ok_or_else(|| vortex_err!("{path} as {dtype} must be covered"))?;
+        assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
     /// A value of another type than the one asked for converts as the general kernel converts
     /// it, so a row of another type does not turn the extraction down.
-    #[test]
-    fn converts_as_the_kernel_does() -> VortexResult<()> {
-        let cases = [
-            (r#"{"a":1}"#, utf8()),
-            (r#"{"a":1.5}"#, utf8()),
-            (r#"{"a":true}"#, utf8()),
-            (r#"{"a":null}"#, utf8()),
-            (r#"{"a":{"b":"x"}}"#, utf8()),
-            (r#"{"a":["x"]}"#, utf8()),
-            (r#"{"a":"1"}"#, int64()),
-            (r#"{"a":null}"#, int64()),
-            (r#"{"a":true}"#, int64()),
-            (r#"{"a":1.5}"#, int64()),
-            (r#"{"a":12.00}"#, int64()),
-            (r#"{"a":-7.25}"#, int64()),
-            (r#"{"a":1e300}"#, int64()),
-            (r#"{"a":{"b":1}}"#, int64()),
-            (r#"{"a":[1]}"#, int64()),
-        ];
-        let mut ctx = SESSION.create_execution_ctx();
-        for (row, dtype) in cases {
-            let plain = if matches!(dtype, DType::Utf8(_)) {
-                r#"{"a":"x"}"#
-            } else {
-                r#"{"a":5}"#
-            };
-            let rows = vec![plain.to_string(), row.to_string(), plain.to_string()];
-            let (actual, expected) = extract_both(&rows, "a", &dtype)?;
-            let actual = actual.ok_or_else(|| vortex_err!("{row} as {dtype} must be covered"))?;
-            assert_arrays_eq!(actual, expected, &mut ctx);
-        }
+    #[rstest]
+    #[case::integer_as_string(r#"{"a":1}"#, utf8())]
+    #[case::double_as_string(r#"{"a":1.5}"#, utf8())]
+    #[case::boolean_as_string(r#"{"a":true}"#, utf8())]
+    #[case::null_as_string(r#"{"a":null}"#, utf8())]
+    #[case::object_as_string(r#"{"a":{"b":"x"}}"#, utf8())]
+    #[case::array_as_string(r#"{"a":["x"]}"#, utf8())]
+    #[case::string_as_integer(r#"{"a":"1"}"#, int64())]
+    #[case::null_as_integer(r#"{"a":null}"#, int64())]
+    #[case::boolean_as_integer(r#"{"a":true}"#, int64())]
+    #[case::fraction_as_integer(r#"{"a":1.5}"#, int64())]
+    #[case::whole_fraction_as_integer(r#"{"a":12.00}"#, int64())]
+    #[case::negative_fraction_as_integer(r#"{"a":-7.25}"#, int64())]
+    #[case::out_of_range_as_integer(r#"{"a":1e300}"#, int64())]
+    #[case::object_as_integer(r#"{"a":{"b":1}}"#, int64())]
+    #[case::array_as_integer(r#"{"a":[1]}"#, int64())]
+    fn converts_as_the_kernel_does(#[case] row: &str, #[case] dtype: DType) -> VortexResult<()> {
+        // Rows that are read without a conversion around the one that needs it.
+        let plain = if matches!(dtype, DType::Utf8(_)) {
+            r#"{"a":"x"}"#
+        } else {
+            r#"{"a":5}"#
+        };
+        let rows = vec![plain.to_string(), row.to_string(), plain.to_string()];
+
+        let (actual, expected) = extract_both(&rows, "a", &dtype)?;
+
+        let actual = actual.ok_or_else(|| vortex_err!("{row} as {dtype} must be covered"))?;
+        assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
@@ -1370,46 +1352,52 @@ mod tests {
     }
 
     /// Field ids, field offsets and dictionary offsets of every width read as one-byte ones do.
-    #[test]
-    fn reads_fields_of_every_width() -> VortexResult<()> {
+    #[rstest]
+    #[case::three_byte_ids(3, 1, 1)]
+    #[case::four_byte_ids(4, 1, 1)]
+    #[case::three_byte_offsets(1, 3, 1)]
+    #[case::four_byte_offsets(1, 4, 1)]
+    #[case::three_byte_dictionary(1, 1, 3)]
+    #[case::four_byte_dictionary(1, 1, 4)]
+    #[case::all_three_bytes(3, 3, 3)]
+    #[case::all_four_bytes(4, 4, 4)]
+    fn reads_fields_of_every_width(
+        #[case] id_width: usize,
+        #[case] offset_width: usize,
+        #[case] dictionary_width: usize,
+    ) -> VortexResult<()> {
+        let metadata = metadata_of_width(dictionary_width);
+        let value = object_of_widths(id_width, offset_width);
+        // The bytes are valid encoding.
+        Variant::try_new(&metadata, &value)?;
+        let metadata = VarBinViewArray::from_iter_bin([&metadata]);
+        let value = VarBinViewArray::from_iter_bin([&value]);
         let mut ctx = SESSION.create_execution_ctx();
-        for (id_width, offset_width, dictionary_width) in [
-            (3usize, 1usize, 1usize),
-            (4, 1, 1),
-            (1, 3, 1),
-            (1, 4, 1),
-            (1, 1, 3),
-            (1, 1, 4),
-            (3, 3, 3),
-            (4, 4, 4),
-        ] {
-            let metadata = metadata_of_width(dictionary_width);
-            let value = object_of_widths(id_width, offset_width);
-            Variant::try_new(&metadata, &value)?;
-            let metadata = VarBinViewArray::from_iter_bin([&metadata]);
-            let value = VarBinViewArray::from_iter_bin([&value]);
 
-            let a = extract(&metadata, &value, &Mask::new_true(1), &["a"], &utf8())
-                .ok_or_else(|| vortex_err!("a must be extracted in place"))?;
-            let b = extract(&metadata, &value, &Mask::new_true(1), &["b"], &int64())
-                .ok_or_else(|| vortex_err!("b must be extracted in place"))?;
+        let a = extract(&metadata, &value, &Mask::new_true(1), &["a"], &utf8())
+            .ok_or_else(|| vortex_err!("a must be extracted in place"))?;
+        let b = extract(&metadata, &value, &Mask::new_true(1), &["b"], &int64())
+            .ok_or_else(|| vortex_err!("b must be extracted in place"))?;
 
-            assert_arrays_eq!(
-                a,
-                VarBinViewArray::from_iter_nullable_str([Some("x")]),
-                &mut ctx
-            );
-            assert_arrays_eq!(b, PrimitiveArray::from_option_iter([Some(7i64)]), &mut ctx);
-        }
+        assert_arrays_eq!(
+            a,
+            VarBinViewArray::from_iter_nullable_str([Some("x")]),
+            &mut ctx
+        );
+        assert_arrays_eq!(b, PrimitiveArray::from_option_iter([Some(7i64)]), &mut ctx);
         Ok(())
     }
 
     /// An object whose fields are not sorted by name reads as it reads in Arrow, which searches the
     /// fields by name in halves. The fields of `{"c": 1, "a": 2, "b": 3}` are in that order, so
     /// the search does not find "c".
-    #[test]
-    fn reads_fields_not_sorted_by_name_as_arrow_does() -> VortexResult<()> {
+    #[rstest]
+    #[case::first("a")]
+    #[case::middle("b")]
+    #[case::out_of_order("c")]
+    fn reads_fields_not_sorted_by_name_as_arrow_does(#[case] path: &str) -> VortexResult<()> {
         let metadata: &[u8] = &[0x01, 3, 0, 1, 2, 3, b'a', b'b', b'c'];
+        // The header, the field ids of "c", "a" and "b", the field offsets, and three integers.
         let value = [
             &[OBJECT, 3][..],
             &[2, 0, 1],
@@ -1429,13 +1417,12 @@ mod tests {
             ],
             None,
         )?;
-        let arrow_variant = ArrowVariantArray::try_new(&storage)?;
-        let mut ctx = SESSION.create_execution_ctx();
-        for path in ["a", "b", "c"] {
-            let (actual, expected) = extract_both_variant(&arrow_variant, path, &int64())?;
-            let actual = actual.ok_or_else(|| vortex_err!("{path} must be extracted in place"))?;
-            assert_arrays_eq!(actual, expected, &mut ctx);
-        }
+
+        let (actual, expected) =
+            extract_both_variant(&ArrowVariantArray::try_new(&storage)?, path, &int64())?;
+
+        let actual = actual.ok_or_else(|| vortex_err!("{path} must be extracted in place"))?;
+        assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
@@ -1443,61 +1430,58 @@ mod tests {
     const METADATA_A: &[u8] = &[0x01, 1, 0, 1, b'a'];
 
     /// Bytes that are cut short or do not decode are not extracted, and do not panic.
-    #[test]
-    fn does_not_extract_bytes_that_do_not_decode() {
-        let cases: [(&[u8], &[u8], DType); 17] = [
-            (&[], &[0x02, 1, 0, 0, 2, 0x05, b'x'], utf8()),
-            (&[0x01, 1, 0], &[0x02, 1, 0, 0, 2, 0x05, b'x'], utf8()),
-            (METADATA_A, &[], utf8()),
-            (METADATA_A, &[0x02], utf8()),
-            (METADATA_A, &[0x02, 2, 0, 0, 2], utf8()),
-            (METADATA_A, &[0x02, 1, 0, 9, 10, 0x05, b'x'], utf8()),
-            (METADATA_A, &[0x02, 1, 0, 0, 2, 0x0D, b'x'], utf8()),
-            (METADATA_A, &[0x02, 1, 0, 0, 2, 0x05, 0xFF], utf8()),
-            (
-                METADATA_A,
-                &[0x02, 1, 0, 0, 6, LONG_STRING << 2, 9, 0, 0, 0, b'x'],
-                utf8(),
-            ),
-            (
-                METADATA_A,
-                &[0x02, 1, 0, 0, 3, BINARY << 2, 1, 0],
-                DType::Binary(Nullability::Nullable),
-            ),
-            (
-                METADATA_A,
-                &[0x02, 1, 0, 0, 6, BINARY << 2, 2, 0, 0, 0, 0xff],
-                DType::Binary(Nullability::Nullable),
-            ),
-            (
-                METADATA_A,
-                &[0x02, 1, 0, 0, 2, 0x05, 0xff],
-                DType::Bool(Nullability::Nullable),
-            ),
-            (METADATA_A, &[0x02, 1, 0, 0, 2, INT64 << 2, 1], int64()),
-            (METADATA_A, &[0x02, 1, 0, 0, 2, 7 << 2, 1], int64()),
-            (METADATA_A, &[0x02, 1, 0, 0, 1, 63 << 2], int64()),
-            (
-                METADATA_A,
-                &[0x02, 1, 0, 0, 3, 0x03, 2, 0],
-                list_of(int64()),
-            ),
-            (
-                METADATA_A,
-                &[0x02, 1, 0, 0, 3, 0x02, 1, 0],
-                struct_of([("a", int64())]),
-            ),
-        ];
-        for (metadata, value, dtype) in cases {
-            let extracted = extract(
-                &VarBinViewArray::from_iter_bin([metadata]),
-                &VarBinViewArray::from_iter_bin([value]),
-                &Mask::new_true(1),
-                &["a"],
-                &dtype,
-            );
-            assert!(extracted.is_none());
-        }
+    #[rstest]
+    #[case::empty_metadata(&[], &[0x02, 1, 0, 0, 2, 0x05, b'x'], utf8())]
+    #[case::metadata_without_names(&[0x01, 1, 0], &[0x02, 1, 0, 0, 2, 0x05, b'x'], utf8())]
+    #[case::empty_value(METADATA_A, &[], utf8())]
+    #[case::object_without_a_length(METADATA_A, &[0x02], utf8())]
+    #[case::object_without_its_fields(METADATA_A, &[0x02, 2, 0, 0, 2], utf8())]
+    #[case::offset_past_the_end(METADATA_A, &[0x02, 1, 0, 9, 10, 0x05, b'x'], utf8())]
+    #[case::short_string_past_the_end(METADATA_A, &[0x02, 1, 0, 0, 2, 0x0D, b'x'], utf8())]
+    #[case::short_string_not_utf8(METADATA_A, &[0x02, 1, 0, 0, 2, 0x05, 0xFF], utf8())]
+    #[case::long_string_past_the_end(
+        METADATA_A,
+        &[0x02, 1, 0, 0, 6, LONG_STRING << 2, 9, 0, 0, 0, b'x'],
+        utf8()
+    )]
+    #[case::binary_length_is_truncated(
+        METADATA_A,
+        &[0x02, 1, 0, 0, 3, BINARY << 2, 1, 0],
+        DType::Binary(Nullability::Nullable)
+    )]
+    #[case::binary_payload_is_truncated(
+        METADATA_A,
+        &[0x02, 1, 0, 0, 6, BINARY << 2, 2, 0, 0, 0, 0xff],
+        DType::Binary(Nullability::Nullable)
+    )]
+    #[case::boolean_cast_from_invalid_utf8(
+        METADATA_A,
+        &[0x02, 1, 0, 0, 2, 0x05, 0xff],
+        DType::Bool(Nullability::Nullable)
+    )]
+    #[case::integer_past_the_end(METADATA_A, &[0x02, 1, 0, 0, 2, INT64 << 2, 1], int64())]
+    #[case::double_past_the_end(METADATA_A, &[0x02, 1, 0, 0, 2, 7 << 2, 1], int64())]
+    #[case::unknown_primitive_type(METADATA_A, &[0x02, 1, 0, 0, 1, 63 << 2], int64())]
+    #[case::list_past_the_end(METADATA_A, &[0x02, 1, 0, 0, 3, 0x03, 2, 0], list_of(int64()))]
+    #[case::struct_field_past_the_end(
+        METADATA_A,
+        &[0x02, 1, 0, 0, 3, 0x02, 1, 0],
+        struct_of([("a", int64())])
+    )]
+    fn does_not_extract_bytes_that_do_not_decode(
+        #[case] metadata: &[u8],
+        #[case] value: &[u8],
+        #[case] dtype: DType,
+    ) {
+        let extracted = extract(
+            &VarBinViewArray::from_iter_bin([metadata]),
+            &VarBinViewArray::from_iter_bin([value]),
+            &Mask::new_true(1),
+            &["a"],
+            &dtype,
+        );
+
+        assert!(extracted.is_none());
     }
 
     /// Bytes cut short at every length, and with any bit of their start flipped, do not panic.

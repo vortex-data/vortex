@@ -316,10 +316,9 @@ mod tests {
         Ok((values.into_array().slice(range)?, sliced))
     }
 
-    #[test]
-    fn filter_matches_canonical() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let patterns = [
+    #[rstest]
+    fn filter_matches_canonical(
+        #[values(
             Pattern::Random(0.0005),
             Pattern::Random(0.01),
             Pattern::Random(0.05),
@@ -327,50 +326,51 @@ mod tests {
             Pattern::Random(0.5),
             Pattern::Runs,
             Pattern::Clustered,
-            Pattern::AllButOne,
-        ];
-        for range in [0..5000, 3..5000, 1000..4099, 1024..3072] {
-            let (values, bitpacked) = sliced_bitpacked(7000, range)?;
-            assert!(bitpacked.is::<BitPacked>());
-            for pattern in patterns {
-                let bits = selection(pattern, values.len());
-                for cached_slices in [false, true] {
-                    let mask = if cached_slices {
-                        Mask::from_slices(bits.len(), bits.set_slices().collect())
-                    } else {
-                        Mask::from_buffer(bits.clone())
-                    };
-                    let expected = values
-                        .filter(mask.clone())?
-                        .execute::<PrimitiveArray>(&mut ctx)?;
-                    let actual = bitpacked
-                        .filter(mask)?
-                        .execute::<PrimitiveArray>(&mut ctx)?;
-                    assert_arrays_eq!(actual, expected, &mut ctx);
-                }
-            }
-        }
+            Pattern::AllButOne
+        )]
+        pattern: Pattern,
+        #[values(0..5000, 3..5000, 1000..4099, 1024..3072)] range: Range<usize>,
+        #[values(false, true)] cached_slices: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let (values, bitpacked) = sliced_bitpacked(7000, range)?;
+        assert!(bitpacked.is::<BitPacked>());
+
+        let bits = selection(pattern, values.len());
+        let mask = if cached_slices {
+            Mask::from_slices(bits.len(), bits.set_slices().collect())
+        } else {
+            Mask::from_buffer(bits)
+        };
+
+        let expected = values
+            .filter(mask.clone())?
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        let actual = bitpacked
+            .filter(mask)?
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())
     }
 
     /// Checks every value width, since the number of selected values for which a chunk unpacks
     /// only those values depends on the width.
-    #[test]
-    fn filter_values_matches_expected_for_every_width() -> VortexResult<()> {
-        for pattern in [
+    #[rstest]
+    fn filter_values_matches_expected_for_every_width(
+        #[values(
             Pattern::Random(0.01),
             Pattern::Random(0.03),
             Pattern::Random(0.08),
             Pattern::Random(0.15),
             Pattern::Runs,
-            Pattern::Clustered,
-        ] {
-            check_filter_values::<u8>(pattern)?;
-            check_filter_values::<u16>(pattern)?;
-            check_filter_values::<u32>(pattern)?;
-            check_filter_values::<u64>(pattern)?;
-        }
-        Ok(())
+            Pattern::Clustered
+        )]
+        pattern: Pattern,
+    ) -> VortexResult<()> {
+        check_filter_values::<u8>(pattern)?;
+        check_filter_values::<u16>(pattern)?;
+        check_filter_values::<u32>(pattern)?;
+        check_filter_values::<u64>(pattern)
     }
 
     fn check_filter_values<T: NativePType + BitPacking + From<u8>>(
