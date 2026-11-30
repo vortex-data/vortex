@@ -314,8 +314,13 @@ impl ArrayParentReduceRule<Dict> for DictionaryScalarFnCodesPullUpRule {
         let new_values =
             ScalarFnArray::try_new(parent.scalar_fn().clone(), new_children)?.into_array();
 
-        let new_dict =
-            unsafe { DictArray::new_unchecked(array.codes().clone(), new_values) }.into_array();
+        // SAFETY: All siblings share the same codes and values length, so `array`'s
+        // `all_values_referenced` invariant holds for `new_values` as well.
+        let new_dict = unsafe {
+            DictArray::new_unchecked(array.codes().clone(), new_values)
+                .set_all_values_referenced(array.has_all_values_referenced())
+        }
+        .into_array();
 
         Ok(Some(new_dict))
     }
@@ -524,7 +529,10 @@ mod tests {
         let rhs = DictArray::try_new(codes, buffer![2i32, 9].into_array())?.into_array();
 
         let optimized = binary(lhs, rhs)?.into_array().optimize_ctx(&SESSION)?;
-        assert!(optimized.is::<Dict>());
+        assert_eq!(
+            optimized.as_::<Dict>().has_all_values_referenced(),
+            all_values_referenced
+        );
         let mut ctx = SESSION.create_execution_ctx();
         let result = optimized.execute::<Canonical>(&mut ctx)?;
         assert_arrays_eq!(result, expected, &mut ctx);

@@ -396,4 +396,43 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn test_mask_then_fill_null_skips_fallible_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let division = division_over_values(buffer![0u8, 0, 1, 2, 0, 1].into_array())?;
+
+        let filled = division
+            .mask(BoolArray::from_iter([false, false, true, true, false, true]).into_array())?
+            .fill_null(0i32)?
+            .optimize_ctx(&SESSION)?;
+
+        assert_arrays_eq!(
+            filled,
+            PrimitiveArray::from_iter([0i32, 0, 12, 6, 0, 12]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_mask_then_filter_preserves_fallible_code_error() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let codes = buffer![256u32, 0, 1, 1]
+            .into_array()
+            .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+        let fallible_values = ConstantArray::new(12i32, 2)
+            .into_array()
+            .numeric(buffer![1i32, 2].into_array(), NumericOperator::Div)?;
+        let dict = DictArray::try_new(codes, fallible_values)?.into_array();
+
+        let res = dict
+            .mask(BoolArray::from_iter([false, true, false, true]).into_array())?
+            .filter(Mask::from_iter([true, false, true, false]))?
+            .optimize_ctx(&SESSION)?
+            .execute::<Canonical>(&mut ctx);
+
+        assert!(res.is_err());
+        Ok(())
+    }
 }
