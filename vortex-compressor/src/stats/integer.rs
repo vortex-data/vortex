@@ -1007,6 +1007,36 @@ mod tests {
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
+    trait FromErasedStats: Sized {
+        fn from_erased(erased: &ErasedStats) -> &TypedStats<Self>;
+    }
+
+    macro_rules! impl_from_erased_stats {
+        ($($ty:ty => $variant:ident),* $(,)?) => {
+            $(
+                impl FromErasedStats for $ty {
+                    fn from_erased(erased: &ErasedStats) -> &TypedStats<Self> {
+                        match erased {
+                            ErasedStats::$variant(typed) => typed,
+                            other => panic!("expected {}, got {other:?}", stringify!($variant)),
+                        }
+                    }
+                }
+            )*
+        };
+    }
+
+    impl_from_erased_stats!(
+        u8 => U8,
+        u16 => U16,
+        u32 => U32,
+        u64 => U64,
+        i8 => I8,
+        i16 => I16,
+        i32 => I32,
+        i64 => I64,
+    );
+
     fn check_typed_int_against_naive<T>(
         values: Vec<T>,
         valid: Option<Vec<bool>>,
@@ -1016,6 +1046,7 @@ mod tests {
     ) -> VortexResult<()>
     where
         T: IntegerPType
+            + FromErasedStats
             + Hash
             + Eq
             + Ord
@@ -1058,8 +1089,18 @@ mod tests {
         let stats = typed_int_stats::<T>(&array, count_distinct, &mut ctx)?;
         assert_eq!(stats.value_count, valid_values.len() as u32);
         if !valid_values.is_empty() {
+            let typed = T::from_erased(stats.erased());
+            assert_eq!(typed.min, *valid_values.iter().min().unwrap());
+            assert_eq!(typed.max, *valid_values.iter().max().unwrap());
             assert_eq!(stats.run_count(), runs);
             assert_eq!(stats.average_run_length, valid_values.len() as u32 / runs);
+            let actual_distinct: Option<HashMap<T, u32>> = typed
+                .distinct()
+                .map(|d| d.distinct_values().iter().map(|(k, &c)| (k.0, c)).collect());
+            assert_eq!(
+                actual_distinct.as_ref(),
+                count_distinct.then_some(&expected)
+            );
             if count_distinct {
                 assert_eq!(stats.distinct_count(), Some(expected.len() as u32));
                 if let Some((top_val, top_count)) = stats.most_frequent_value_and_count() {
