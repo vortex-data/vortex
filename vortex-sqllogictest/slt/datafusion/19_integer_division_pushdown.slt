@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Unfiltered integer division pushdown: NULL / 0, valid divisors, 1 / 0 error, and i32::MIN / -1 overflow.
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, CAST(a AS INT) AS a, CAST(b AS INT) AS b
+    FROM (VALUES (0, NULL, 0), (1, 1, 1), (2, 2, 2), (3, 4, 2)) AS t(id, a, b)
+) TO '${WORK_DIR}/div_ok.vortex';
+
+query TT
+EXPLAIN SELECT id, a / b AS q FROM '${WORK_DIR}/div_ok.vortex';
+----
+logical_plan
+01)Projection: ${WORK_DIR}/div_ok.vortex.id, ${WORK_DIR}/div_ok.vortex.a / ${WORK_DIR}/div_ok.vortex.b AS q
+02)--TableScan: ${WORK_DIR}/div_ok.vortex projection=[id, a, b]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/div_ok.vortex]]}, projection=[id, a@1 / b@2 as q], file_type=vortex
+
+query II rowsort
+SELECT id, a / b AS q FROM '${WORK_DIR}/div_ok.vortex';
+----
+0 NULL
+1 1
+2 1
+3 2
+
+statement ok
+COPY (
+    SELECT CAST(0 AS INT) AS id, CAST(1 AS INT) AS a, CAST(0 AS INT) AS b
+) TO '${WORK_DIR}/div_zero.vortex';
+
+query TT
+EXPLAIN SELECT id, a / b AS q FROM '${WORK_DIR}/div_zero.vortex';
+----
+logical_plan
+01)Projection: ${WORK_DIR}/div_zero.vortex.id, ${WORK_DIR}/div_zero.vortex.a / ${WORK_DIR}/div_zero.vortex.b AS q
+02)--TableScan: ${WORK_DIR}/div_zero.vortex projection=[id, a, b]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/div_zero.vortex]]}, projection=[id, a@1 / b@2 as q], file_type=vortex
+
+statement error (?i)divi(de|sion) by zero
+SELECT id, a / b AS q FROM '${WORK_DIR}/div_zero.vortex';
+
+statement ok
+COPY (
+    SELECT CAST(0 AS INT) AS id, CAST(-2147483648 AS INT) AS a, CAST(-1 AS INT) AS b
+) TO '${WORK_DIR}/div_min_neg1.vortex';
+
+statement error integer division by zero or overflow in checked div
+SELECT id, a / b AS q FROM '${WORK_DIR}/div_min_neg1.vortex';

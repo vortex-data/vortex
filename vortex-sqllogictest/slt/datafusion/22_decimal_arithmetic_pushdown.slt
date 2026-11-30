@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Decimal128 arithmetic (+, -, *, /) projection pushdown.
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT
+        CAST(id AS INT) AS id,
+        CAST(a AS DECIMAL(12, 2)) AS a,
+        CAST(b AS DECIMAL(12, 2)) AS b
+    FROM (VALUES
+        (0, -12.00, -2.00),
+        (1, 0.00, 2.00),
+        (2, 12.00, 2.00),
+        (3, NULL, 0.00)
+    ) AS t(id, a, b)
+) TO '${TMP_FILE}';
+
+query TT
+EXPLAIN SELECT id, a + b AS add_r, a - b AS sub_r, a * b AS mul_r, a / b AS div_r
+FROM '${TMP_FILE}';
+----
+logical_plan
+01)Projection: ${TMP_FILE}.id, ${TMP_FILE}.a + ${TMP_FILE}.b AS add_r, ${TMP_FILE}.a - ${TMP_FILE}.b AS sub_r, ${TMP_FILE}.a * ${TMP_FILE}.b AS mul_r, ${TMP_FILE}.a / ${TMP_FILE}.b AS div_r
+02)--TableScan: ${TMP_FILE} projection=[id, a, b]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id, a@1 + b@2 as add_r, a@1 - b@2 as sub_r, a@1 * b@2 as mul_r, a@1 / b@2 as div_r], file_type=vortex
+
+query IRRRR rowsort
+SELECT id, a + b, a - b, a * b, a / b FROM '${TMP_FILE}';
+----
+0 -14.00 -10.00 24.0000 6.000000
+1 2.00 -2.00 0.0000 0.000000
+2 14.00 10.00 24.0000 6.000000
+3 NULL NULL NULL NULL

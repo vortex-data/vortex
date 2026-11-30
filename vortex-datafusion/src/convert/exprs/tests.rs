@@ -2218,6 +2218,7 @@ fn assert_encoded_comparison_matches(value_type: DataType, encoding: &str) -> an
         )
     };
     let encoded = match encoding {
+        "plain" => Arc::clone(&plain),
         "dictionary" => Arc::new(dictionary) as arrow_array::ArrayRef,
         "ree_int16" => run_ends(DataType::Int16)?,
         "ree_int32" => run_ends(DataType::Int32)?,
@@ -2278,8 +2279,8 @@ fn assert_encoded_comparison_matches(value_type: DataType, encoding: &str) -> an
     Ok(())
 }
 
-/// Filters on dictionary and run-end encoded columns of these value types evaluate the same in
-/// Vortex as in DataFusion (plain SQL column comparisons live in `15_predicates_and_pushdown.slt`).
+/// Filters on plain, dictionary, and run-end encoded columns of these value types evaluate the
+/// same in Vortex as in DataFusion.
 #[rstest]
 fn test_encoded_comparison_matches_datafusion(
     #[values(
@@ -2303,7 +2304,7 @@ fn test_encoded_comparison_matches_datafusion(
         DataType::BinaryView
     )]
     value_type: DataType,
-    #[values("dictionary", "ree_int32")] encoding: &str,
+    #[values("plain", "dictionary", "ree_int32")] encoding: &str,
 ) -> anyhow::Result<()> {
     assert_encoded_comparison_matches(value_type, encoding)
 }

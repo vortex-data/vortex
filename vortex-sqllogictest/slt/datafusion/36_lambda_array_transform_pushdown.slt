@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# DuckDB-dialect lambda array_transform projection & filter pushdown (and leftover/nested lambdas).
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET vortex.predicate_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.sql_parser.dialect = 'duckdb';
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, CAST(xs AS INT[]) AS xs
+    FROM (VALUES (1, [1, NULL, 2]), (2, [0, 0]), (3, NULL), (4, [])) AS t(id, xs)
+) TO '${WORK_DIR}/lambda_lists.vortex';
+
+statement ok
+CREATE EXTERNAL TABLE lambda_lists (id INT NOT NULL, xs INT[])
+STORED AS vortex
+LOCATION '${WORK_DIR}/lambda_lists.vortex';
+
+query TT
+EXPLAIN SELECT id FROM lambda_lists
+WHERE array_sum(array_transform(xs, lambda x: x + 1)) > 3;
+----
+logical_plan
+01)Projection: lambda_lists.id
+02)--Filter: array_sum(CAST(array_transform(lambda_lists.xs, (x) -> CAST(x AS Int64) + Int64(1)) AS List(Float64))) > Float64(3)
+03)----TableScan: lambda_lists projection=[id, xs], partial_filters=[array_sum(CAST(array_transform(lambda_lists.xs, (x) -> CAST(x AS Int64) + Int64(1)) AS List(Float64))) > Float64(3)]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/lambda_lists.vortex]]}, projection=[id], file_type=vortex, predicate: array_sum(CAST(array_transform(xs@1, (x) -> CAST(x@2 AS Int64) + 1) AS List(Float64))) > 3
+
+query TT
+EXPLAIN SELECT id, array_transform(xs, lambda x: x + 1) AS incremented FROM lambda_lists;
+----
+logical_plan
+01)Projection: lambda_lists.id, array_transform(lambda_lists.xs, (x) -> CAST(x AS Int64) + Int64(1)) AS incremented
+02)--TableScan: lambda_lists projection=[id, xs]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/lambda_lists.vortex]]}, projection=[id, array_transform(xs@1, (x) -> CAST(x@2 AS Int64) + 1) as incremented], file_type=vortex
+
+query IRR? rowsort
+SELECT
+    id,
+    array_sum(array_transform(xs, lambda x: x IS NOT NULL)) AS n_valid,
+    array_sum(xs) AS total,
+    array_transform(xs, lambda x: x + 1) AS incremented
+FROM lambda_lists;
+----
+1 2 3 [2, NULL, 3]
+2 2 0 [1, 1]
+3 NULL NULL NULL
+4 NULL NULL []
+
+query IRR? rowsort
+SELECT
+    id,
+    array_sum(array_transform(xs, lambda x: x = 0)) AS n_zero,
+    array_sum(xs) AS total,
+    array_transform(xs, lambda x: x + id) AS shifted
+FROM lambda_lists;
+----
+1 0 3 [2, NULL, 3]
+2 2 0 [2, 2]
+3 NULL NULL NULL
+4 NULL NULL []
+
+statement ok
+COPY (
+    SELECT id, xss FROM (VALUES (1, [[1, NULL], []]), (2, []), (3, NULL)) AS t(id, xss)
+) TO '${WORK_DIR}/nested_lambda.vortex';
+
+query I?? rowsort
+SELECT
+    id,
+    array_transform(xss, lambda x: array_transform(x, lambda y: y IS NOT NULL)) AS distinct_p,
+    array_transform(xss, lambda x: array_transform(x, lambda x: x IS NOT NULL)) AS shadowed_p
+FROM '${WORK_DIR}/nested_lambda.vortex';
+----
+1 [[true, false], []] [[true, false], []]
+2 [] []
+3 NULL NULL
+
+statement ok
+SET vortex.predicate_pushdown = false;
+
+statement ok
+SET vortex.projection_pushdown = false;
+
+statement ok
+CREATE EXTERNAL TABLE lambda_lists_no_push (id INT NOT NULL, xs INT[])
+STORED AS vortex
+LOCATION '${WORK_DIR}/lambda_lists.vortex';
+
+query I
+SELECT id FROM lambda_lists_no_push
+WHERE array_sum(array_transform(xs, lambda x: x + 1)) > 3;
+----
+1

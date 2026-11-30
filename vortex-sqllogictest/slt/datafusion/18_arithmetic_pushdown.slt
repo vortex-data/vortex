@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Integer arithmetic pushdown (+, -, *), aliases, TINYINT addition, and narrow cast overflow fallback.
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, CAST(a AS INT) AS a, CAST(b AS INT) AS b
+    FROM (VALUES (0, 2147483647, 0), (1, -2147483648, 0), (2, 1, 1), (3, 2, 2), (4, NULL, 0), (5, 4, 2)) AS t(id, a, b)
+) TO '${WORK_DIR}/arith.vortex';
+
+statement ok
+CREATE EXTERNAL TABLE pred_pushdown (id INT NOT NULL, a INT, b INT NOT NULL)
+STORED AS vortex
+LOCATION '${WORK_DIR}/arith.vortex'
+OPTIONS(projection_pushdown 'true', predicate_pushdown 'true');
+
+statement ok
+CREATE EXTERNAL TABLE pred_no_pushdown (id INT NOT NULL, a INT, b INT NOT NULL)
+STORED AS vortex
+LOCATION '${WORK_DIR}/arith.vortex'
+OPTIONS(projection_pushdown 'false', predicate_pushdown 'false');
+
+query TT
+EXPLAIN SELECT id, a + CAST(1 AS INT) AS n FROM pred_pushdown WHERE b * CAST(2 AS INT) = 4;
+----
+logical_plan
+01)Projection: pred_pushdown.id, pred_pushdown.a + Int32(1) AS n
+02)--Filter: pred_pushdown.b * Int32(2) = Int32(4)
+03)----TableScan: pred_pushdown projection=[id, a, b], partial_filters=[pred_pushdown.b * Int32(2) = Int32(4)]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/arith.vortex]]}, projection=[id, a@1 + 1 as n], file_type=vortex, predicate: b@2 * 2 = 4
+
+query IIIII rowsort
+SELECT
+    id,
+    a + CAST(1 AS INT) AS add_r,
+    a - CAST(1 AS INT) AS sub_r,
+    a * CAST(2 AS INT) AS mul_r,
+    abs(a) AS abs_r
+FROM pred_pushdown
+WHERE id > 1;
+----
+2 2 0 2 1
+3 3 1 4 2
+4 NULL NULL NULL NULL
+5 5 3 8 4
+
+query I rowsort
+SELECT id FROM pred_pushdown WHERE b * CAST(2 AS INT) = 4;
+----
+3
+5
+
+query I rowsort
+SELECT id FROM pred_no_pushdown WHERE b * CAST(2 AS INT) = 4;
+----
+3
+5
+
+# Addition pushdown on TINYINT.
+statement ok
+CREATE EXTERNAL TABLE tiny_add (a TINYINT NOT NULL)
+STORED AS vortex
+LOCATION '${WORK_DIR}/tiny_add/';
+
+statement ok
+INSERT INTO tiny_add VALUES (0), (1), (2), (3), (4);
+
+query III rowsort
+SELECT a, a + 5 AS five, a + 6 AS six FROM tiny_add WHERE a + 5 > 7;
+----
+3 8 9
+4 9 10
+
+# Narrow cast falls back cleanly (error on i32::MAX -> TINYINT).
+statement error (?i)(cast|overflow)
+SELECT id, CAST(a AS TINYINT) AS n FROM pred_pushdown;
+
+statement error (?i)(cast|overflow)
+SELECT id, CAST(a AS TINYINT) AS n FROM pred_no_pushdown;

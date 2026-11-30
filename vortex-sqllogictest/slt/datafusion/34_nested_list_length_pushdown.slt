@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Nested struct-of-list array_length projection pushdown with nullable parent.
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT
+        id,
+        CASE
+            WHEN id = 1 THEN named_struct('items', [1])
+            WHEN id = 2 THEN NULL
+            ELSE named_struct('items', CAST(NULL AS INT[]))
+        END AS payload
+    FROM (VALUES (1), (2), (3)) AS t(id)
+) TO '${TMP_FILE}';
+
+query TT
+EXPLAIN SELECT id, array_length(payload['items']) AS len FROM '${TMP_FILE}';
+----
+logical_plan
+01)Projection: ${TMP_FILE}.id, array_length(get_field(${TMP_FILE}.payload, Utf8("items"))) AS len
+02)--TableScan: ${TMP_FILE} projection=[id, payload]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id, array_length(get_field(payload@1, items)) as len], file_type=vortex
+
+query II rowsort
+SELECT id, array_length(payload['items']) FROM '${TMP_FILE}';
+----
+1 1
+2 NULL
+3 NULL

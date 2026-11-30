@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Float IN / NOT IN pushdown treats -0.0 and +0.0 as equal and matches NaN/Infinity like DataFusion.
+
+statement ok
+SET vortex.predicate_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT
+        id,
+        CAST(d AS DOUBLE) AS d,
+        CAST(f AS FLOAT) AS f
+    FROM (VALUES
+        (0, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+        (1, 0.0, 0.0),
+        (2, CAST('NaN' AS DOUBLE), CAST('NaN' AS FLOAT)),
+        (3, CAST('Infinity' AS DOUBLE), CAST('Infinity' AS FLOAT)),
+        (4, 1.0, 1.0),
+        (5, NULL, NULL),
+        (6, CAST('1.7976931348623157e308' AS DOUBLE), CAST(1.0 AS FLOAT))
+    ) AS t(id, d, f)
+) TO '${TMP_FILE}';
+
+query TT
+EXPLAIN SELECT id FROM '${TMP_FILE}'
+WHERE d IN (0.0, CAST('Infinity' AS DOUBLE), CAST('NaN' AS DOUBLE));
+----
+logical_plan
+01)Projection: ${TMP_FILE}.id
+02)--Filter: ${TMP_FILE}.d IN ([Float64(0), Float64(inf), Float64(NaN)])
+03)----TableScan: ${TMP_FILE} projection=[id, d], partial_filters=[${TMP_FILE}.d IN ([Float64(0), Float64(inf), Float64(NaN)])]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id], file_type=vortex, predicate: d@1 IN (SET) ([0, inf, NaN])
+
+query I rowsort
+SELECT id FROM '${TMP_FILE}'
+WHERE d IN (0.0, CAST('Infinity' AS DOUBLE), CAST('NaN' AS DOUBLE));
+----
+0
+1
+2
+3
+
+query I rowsort
+SELECT id FROM '${TMP_FILE}'
+WHERE d IN (CAST('-0.0' AS DOUBLE), 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+----
+0
+1
+4
+
+query I rowsort
+SELECT id FROM '${TMP_FILE}'
+WHERE d NOT IN (0.0, CAST('Infinity' AS DOUBLE), CAST('NaN' AS DOUBLE));
+----
+4
+6
+
+query I rowsort
+SELECT id FROM '${TMP_FILE}'
+WHERE f IN (CAST(0.0 AS FLOAT), CAST('Infinity' AS FLOAT), CAST('NaN' AS FLOAT));
+----
+0
+1
+2
+3

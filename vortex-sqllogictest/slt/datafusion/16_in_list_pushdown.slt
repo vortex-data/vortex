@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# IN / NOT IN projection and filter pushdown with NULLs and pushdown on/off.
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, CAST(a AS INT) AS a
+    FROM (VALUES (0, 2147483647), (1, -2147483648), (2, 1), (3, 2), (4, NULL), (5, 4)) AS t(id, a)
+) TO '${TMP_FILE}';
+
+statement ok
+CREATE EXTERNAL TABLE pred_pushdown (id INT NOT NULL, a INT)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(projection_pushdown 'true', predicate_pushdown 'true');
+
+statement ok
+CREATE EXTERNAL TABLE pred_no_pushdown (id INT NOT NULL, a INT)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(projection_pushdown 'false', predicate_pushdown 'false');
+
+query TT
+EXPLAIN SELECT id, a IN (1, 4, 5, 6, 7, NULL) AS member
+FROM pred_pushdown
+WHERE a NOT IN (1, 4, 5, 6, 7, 8);
+----
+logical_plan
+01)Projection: pred_pushdown.id, pred_pushdown.a IN ([Int32(1), Int32(4), Int32(5), Int32(6), Int32(7), Int32(NULL)]) AS member
+02)--Filter: pred_pushdown.a NOT IN ([Int32(1), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8)])
+03)----TableScan: pred_pushdown projection=[id, a], partial_filters=[pred_pushdown.a NOT IN ([Int32(1), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8)])]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id, a@1 IN (SET) ([1, 4, 5, 6, 7, NULL]) as member], file_type=vortex, predicate: a@1 NOT IN (SET) ([1, 4, 5, 6, 7, 8])
+
+query IB rowsort
+SELECT id, a IN (1, 4, 5, 6, 7, NULL) AS member FROM pred_pushdown;
+----
+0 NULL
+1 NULL
+2 true
+3 NULL
+4 NULL
+5 true
+
+query IB rowsort
+SELECT id, a IN (1, 4, 5, 6, 7, NULL) AS member FROM pred_no_pushdown;
+----
+0 NULL
+1 NULL
+2 true
+3 NULL
+4 NULL
+5 true
+
+query II rowsort
+SELECT id, a FROM pred_pushdown WHERE a NOT IN (1, 4, 5, 6, 7, 8);
+----
+0 2147483647
+1 -2147483648
+3 2
+
+query II rowsort
+SELECT id, a FROM pred_no_pushdown WHERE a NOT IN (1, 4, 5, 6, 7, 8);
+----
+0 2147483647
+1 -2147483648
+3 2

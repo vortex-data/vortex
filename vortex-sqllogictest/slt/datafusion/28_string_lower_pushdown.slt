@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# lower() equality, IN/NOT IN, and Unicode case folding filter pushdown.
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, s
+    FROM (VALUES
+        (0, 'GrEaT-LaKeS'), (1, 'ΟΣ'), (2, 'İÉx%_\\'), (3, 'aXb'),
+        (4, ''), (5, NULL), (6, 'prefix'), (7, 'suffix')
+    ) AS t(id, s)
+) TO '${TMP_FILE}';
+
+statement ok
+CREATE EXTERNAL TABLE str_pushdown (id INT NOT NULL, s VARCHAR)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(predicate_pushdown 'true');
+
+statement ok
+CREATE EXTERNAL TABLE str_no_pushdown (id INT NOT NULL, s VARCHAR)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(predicate_pushdown 'false');
+
+query TT
+EXPLAIN SELECT id FROM str_pushdown WHERE lower(s) = 'great-lakes';
+----
+logical_plan
+01)Projection: str_pushdown.id
+02)--Filter: lower(str_pushdown.s) = Utf8View("great-lakes")
+03)----TableScan: str_pushdown projection=[id, s], partial_filters=[lower(str_pushdown.s) = Utf8View("great-lakes")]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id], file_type=vortex, predicate: lower(s@1) = great-lakes
+
+query I
+SELECT id FROM str_pushdown WHERE lower(s) = 'great-lakes';
+----
+0
+
+query I
+SELECT id FROM str_pushdown WHERE 'ος' = lower(s);
+----
+1
+
+query I
+SELECT id FROM str_no_pushdown WHERE 'ος' = lower(s);
+----
+1
+
+query I
+SELECT id FROM str_pushdown WHERE lower(s) = 'i̇éx%_\\';
+----
+2
+
+query I
+SELECT id FROM str_pushdown WHERE lower(s) = NULL;
+----
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE lower(s) IN ('great-lakes', 'ος', NULL);
+----
+0
+1
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE lower(s) NOT IN ('great-lakes', 'ος');
+----
+2
+3
+4
+6
+7

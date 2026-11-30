@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Timestamp casts (truncation toward zero: -750_000 ns -> 0 ms) and coarser schema-adapter pushdown.
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET vortex.predicate_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT
+        id,
+        arrow_cast(ns, 'Timestamp(Nanosecond, Some("UTC"))') AS instant,
+        arrow_cast(ns, 'Timestamp(Nanosecond, None)') AS local_time
+    FROM (VALUES
+        (0, CAST(-750000 AS BIGINT)),
+        (1, CAST(0 AS BIGINT)),
+        (2, CAST(1000000000 AS BIGINT)),
+        (3, CAST(NULL AS BIGINT))
+    ) AS t(id, ns)
+) TO '${TMP_FILE}';
+
+query TT
+EXPLAIN SELECT id, CAST(instant AS BIGINT) AS ticks, CAST(local_time AS TIMESTAMP(3)) AS ms
+FROM '${TMP_FILE}';
+----
+logical_plan
+01)Projection: ${TMP_FILE}.id, CAST(${TMP_FILE}.instant AS Int64) AS ticks, CAST(${TMP_FILE}.local_time AS Timestamp(ms)) AS ms
+02)--TableScan: ${TMP_FILE} projection=[id, instant, local_time]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id, CAST(instant@1 AS Int64) as ticks, CAST(local_time@2 AS Timestamp(ms)) as ms], file_type=vortex
+
+query IIP rowsort
+SELECT id, CAST(instant AS BIGINT) AS ticks, CAST(local_time AS TIMESTAMP(3)) AS ms
+FROM '${TMP_FILE}';
+----
+0 -750000 1970-01-01T00:00:00
+1 0 1970-01-01T00:00:00
+2 1000000000 1970-01-01T00:00:01
+3 NULL NULL
+
+query I rowsort
+SELECT id FROM '${TMP_FILE}'
+WHERE CAST(local_time AS TIMESTAMP(3)) = TIMESTAMP '1970-01-01 00:00:00';
+----
+0
+1
+
+# Coarser nullable table schema over a finer timestamp file exercises schema-adapter cast pushdown.
+statement ok
+CREATE EXTERNAL TABLE ts_coarser (id BIGINT NOT NULL, local_time TIMESTAMP(3))
+STORED AS vortex
+LOCATION '${TMP_FILE}';
+
+query TT
+EXPLAIN SELECT id, local_time FROM ts_coarser
+WHERE local_time = TIMESTAMP '1970-01-01 00:00:00';
+----
+logical_plan
+01)Filter: ts_coarser.local_time = TimestampMillisecond(0, None)
+02)--TableScan: ts_coarser projection=[id, local_time], partial_filters=[ts_coarser.local_time = TimestampMillisecond(0, None)]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id, local_time], file_type=vortex, predicate: local_time@1 = 0
+
+query IP rowsort
+SELECT id, local_time FROM ts_coarser
+WHERE local_time = TIMESTAMP '1970-01-01 00:00:00';
+----
+0 1970-01-01T00:00:00
+1 1970-01-01T00:00:00

@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# LIKE / NOT LIKE / ILIKE / NOT ILIKE filter pushdown across Utf8View and plain Utf8 tables.
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, s
+    FROM (VALUES
+        (0, 'GrEaT-LaKeS'), (2, 'İÉx%_\\'), (5, NULL),
+        (6, 'prefix'), (7, 'suffix'), (8, '%_\\HEAD'), (9, 'XX\\head')
+    ) AS t(id, s)
+) TO '${TMP_FILE}';
+
+statement ok
+CREATE EXTERNAL TABLE str_pushdown (id INT NOT NULL, s VARCHAR)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(predicate_pushdown 'true');
+
+# Also register a plain Utf8 external table (map_string_types_to_utf8view = false).
+statement ok
+SET datafusion.sql_parser.map_string_types_to_utf8view = false;
+
+statement ok
+CREATE EXTERNAL TABLE str_utf8_pushdown (id INT NOT NULL, s VARCHAR)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(predicate_pushdown 'true');
+
+statement ok
+SET datafusion.sql_parser.map_string_types_to_utf8view = true;
+
+query TT
+SELECT arrow_typeof(s), (SELECT arrow_typeof(s) FROM str_utf8_pushdown WHERE id = 0)
+FROM str_pushdown WHERE id = 0;
+----
+Utf8View Utf8
+
+query TT
+EXPLAIN SELECT id FROM str_pushdown WHERE s LIKE '%fix';
+----
+logical_plan
+01)Projection: str_pushdown.id
+02)--Filter: str_pushdown.s LIKE Utf8View("%fix")
+03)----TableScan: str_pushdown projection=[id, s], partial_filters=[str_pushdown.s LIKE Utf8View("%fix")]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id], file_type=vortex, predicate: s@1 LIKE %fix
+
+query TT
+EXPLAIN SELECT id FROM str_pushdown WHERE s ILIKE '%head';
+----
+logical_plan
+01)Projection: str_pushdown.id
+02)--Filter: str_pushdown.s ILIKE Utf8View("%head")
+03)----TableScan: str_pushdown projection=[id, s], partial_filters=[str_pushdown.s ILIKE Utf8View("%head")]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id], file_type=vortex, predicate: s@1 ILIKE %head
+
+query TT
+EXPLAIN SELECT id FROM str_utf8_pushdown WHERE contains(lower(s), 'great');
+----
+logical_plan
+01)Projection: str_utf8_pushdown.id
+02)--Filter: contains(lower(str_utf8_pushdown.s), Utf8("great"))
+03)----TableScan: str_utf8_pushdown projection=[id, s], partial_filters=[contains(lower(str_utf8_pushdown.s), Utf8("great"))]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id], file_type=vortex, predicate: contains(lower(s@1), great)
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE s LIKE '%fix';
+----
+6
+7
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE s NOT LIKE '%fix';
+----
+0
+2
+8
+9
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE s ILIKE '%head';
+----
+8
+9
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE s NOT ILIKE '%head';
+----
+0
+2
+6
+7
+
+query I rowsort
+SELECT id FROM str_utf8_pushdown WHERE contains(lower(s), 'great') OR s LIKE '%fix' OR ends_with(lower(s), '%_\\');
+----
+0
+2
+6
+7

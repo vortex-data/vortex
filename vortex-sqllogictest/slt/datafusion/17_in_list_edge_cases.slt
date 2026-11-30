@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# IN / NOT IN edge cases (duplicates, NULL-only, column members, NOT over IN, unprojected CAST filter).
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, CAST(a AS INT) AS a, CAST(b AS INT) AS b
+    FROM (VALUES (0, 2147483647, 0), (1, -2147483648, 0), (2, 1, 1), (3, 2, 2), (4, NULL, 0), (5, 4, 2)) AS t(id, a, b)
+) TO '${TMP_FILE}';
+
+statement ok
+CREATE EXTERNAL TABLE pred_pushdown (id INT NOT NULL, a INT, b INT NOT NULL)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(projection_pushdown 'true', predicate_pushdown 'true');
+
+statement ok
+CREATE EXTERNAL TABLE pred_no_pushdown (id INT NOT NULL, a INT, b INT NOT NULL)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(projection_pushdown 'false', predicate_pushdown 'false');
+
+query II
+SELECT id, a FROM pred_pushdown WHERE a NOT IN (1, 4, 5, 6, 7, NULL);
+----
+
+query II
+SELECT id, a FROM pred_pushdown WHERE a IN (1, 1, NULL, NULL);
+----
+2 1
+
+query II
+SELECT id, a FROM pred_pushdown WHERE a IN (NULL);
+----
+
+query II
+SELECT id, a FROM pred_pushdown WHERE a NOT IN (NULL);
+----
+
+query II rowsort
+SELECT id, a FROM pred_pushdown WHERE a IN (b, 4, 5, 6, 7, 8);
+----
+2 1
+3 2
+5 4
+
+query II rowsort
+SELECT id, a FROM pred_no_pushdown WHERE a IN (b, 4, 5, 6, 7, 8);
+----
+2 1
+3 2
+5 4
+
+query IB rowsort
+SELECT id, NOT (a IN (1, 2, NULL)) AS n FROM pred_pushdown WHERE NOT (a = b);
+----
+0 NULL
+1 NULL
+5 NULL
+
+query I
+SELECT id FROM pred_pushdown WHERE CAST(a AS VARCHAR) = '1';
+----
+2

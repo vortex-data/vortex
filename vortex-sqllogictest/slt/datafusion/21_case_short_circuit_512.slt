@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# 512-row contiguous and interleaved CASE short-circuiting with non-canceling aggregates.
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT
+        i,
+        CASE i % 4 WHEN 0 THEN 0 WHEN 1 THEN 2 WHEN 2 THEN NULL ELSE -2 END AS inter,
+        CASE i / 128 WHEN 0 THEN 0 WHEN 1 THEN 2 WHEN 2 THEN NULL ELSE -2 END AS contig
+    FROM range(0, 512) AS t(i)
+) TO '${TMP_FILE}';
+
+query IIIIIIIIII
+SELECT
+    SUM(CASE WHEN inter <> 0 THEN 12 / inter ELSE 0 END),
+    SUM(ABS(CASE WHEN inter <> 0 THEN 12 / inter ELSE 0 END)),
+    MIN(CASE WHEN inter <> 0 THEN 12 / inter ELSE 0 END),
+    MAX(CASE WHEN inter <> 0 THEN 12 / inter ELSE 0 END),
+    COUNT(CASE WHEN inter <> 0 THEN 12 / inter ELSE 0 END),
+    SUM(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END),
+    SUM(ABS(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END)),
+    MIN(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END),
+    MAX(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END),
+    COUNT(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END)
+FROM '${TMP_FILE}';
+----
+0 1536 -6 6 512 0 1536 -6 6 384
