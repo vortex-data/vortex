@@ -17,6 +17,11 @@ mod common;
 
 use std::sync::LazyLock;
 
+use common::NUM_VALUES;
+use common::SHAPES;
+use common::Shape;
+use common::VALUES_PER_FRAME;
+use common::values;
 use divan::Bencher;
 use divan::counter::ItemsCount;
 use vortex_array::ArrayRef;
@@ -28,12 +33,6 @@ use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_session::VortexSession;
 use vortex_zstd::Zstd;
-
-use common::NUM_VALUES;
-use common::SHAPES;
-use common::Shape;
-use common::VALUES_PER_FRAME;
-use common::values;
 
 fn main() {
     LazyLock::force(&SESSION);

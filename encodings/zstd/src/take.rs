@@ -140,7 +140,9 @@ mod tests {
         let session = session();
         let mut ctx = session.create_execution_ctx();
         let values = if nullable {
-            PrimitiveArray::from_option_iter((0i32..60).map(|i| (!(8..18).contains(&i)).then_some(i)))
+            PrimitiveArray::from_option_iter(
+                (0i32..60).map(|i| (!(8..18).contains(&i)).then_some(i)),
+            )
         } else {
             PrimitiveArray::from_iter(0i32..60)
         };
@@ -149,7 +151,11 @@ mod tests {
         let plain = values.into_array().slice(3..48)?;
         for rows in [vec![9], vec![1, 5, 8, 41, 42]] {
             let indices = index_array(rows.into_iter().map(|row| row as u64).collect());
-            assert_arrays_eq!(encoded.clone().take(indices.clone())?, plain.clone().take(indices)?, &mut ctx);
+            assert_arrays_eq!(
+                encoded.clone().take(indices.clone())?,
+                plain.clone().take(indices)?,
+                &mut ctx
+            );
         }
         Ok(())
     }

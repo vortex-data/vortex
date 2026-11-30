@@ -106,7 +106,10 @@ impl Zstd {
                 if selection.all_true() {
                     return Ok(slice);
                 }
-                slice.execute::<Canonical>(ctx)?.into_array().filter(selection)
+                slice
+                    .execute::<Canonical>(ctx)?
+                    .into_array()
+                    .filter(selection)
             })
             .collect::<VortexResult<Vec<_>>>()?;
         if chunks.len() == 1 {
