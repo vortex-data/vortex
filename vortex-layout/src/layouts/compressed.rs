@@ -7,7 +7,6 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
-use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
@@ -35,15 +34,15 @@ use crate::sequence::SequentialStreamExt;
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
 
-    /// Returns if a scheme of this plugin can write `encoding` for `chunk`, without compressing
-    /// it, or `None` if the plugin cannot tell.
-    fn has_scheme_for(
+    /// Compresses a sample for an encoding decision. A plugin may skip materializing the result
+    /// when it knows the chosen scheme cannot produce any of the requested wire IDs.
+    fn probe_chunk(
         &self,
-        _chunk: &ArrayRef,
-        _encoding: &ArrayId,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<bool>> {
-        Ok(None)
+        chunk: &ArrayRef,
+        _encodings: &[ArrayId],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        self.compress_chunk(chunk, ctx).map(Some)
     }
 }
 
@@ -52,13 +51,13 @@ impl CompressorPlugin for Arc<dyn CompressorPlugin> {
         self.as_ref().compress_chunk(chunk, ctx)
     }
 
-    fn has_scheme_for(
+    fn probe_chunk(
         &self,
         chunk: &ArrayRef,
-        encoding: &ArrayId,
+        encodings: &[ArrayId],
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<bool>> {
-        self.as_ref().has_scheme_for(chunk, encoding, ctx)
+    ) -> VortexResult<Option<ArrayRef>> {
+        self.as_ref().probe_chunk(chunk, encodings, ctx)
     }
 }
 
@@ -76,14 +75,13 @@ impl CompressorPlugin for BtrBlocksCompressor {
         self.compress(chunk, ctx)
     }
 
-    fn has_scheme_for(
+    fn probe_chunk(
         &self,
         chunk: &ArrayRef,
-        encoding: &ArrayId,
+        encodings: &[ArrayId],
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<bool>> {
-        let canonical = chunk.clone().execute::<Canonical>(ctx)?;
-        Ok(Some(self.0.has_scheme_producing(&canonical, encoding)))
+    ) -> VortexResult<Option<ArrayRef>> {
+        self.probe_leaf(chunk, encodings, ctx)
     }
 }
 

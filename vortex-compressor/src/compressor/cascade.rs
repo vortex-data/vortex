@@ -36,6 +36,7 @@ use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
 use super::constant;
+use super::select::produces_any;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::EstimateScore;
@@ -175,6 +176,42 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         self.compress_with_ctx(array, CompressorContext::new(), exec_ctx)
+    }
+
+    /// Probes which encoding ordinary compression would choose for a leaf. Returns a compressed
+    /// sample when a winning scheme can produce one of the requested wire IDs, or a competing
+    /// trial needs its actual size. Other results may be omitted to save encoding the winner.
+    pub fn probe_leaf(
+        &self,
+        array: &ArrayRef,
+        encodings: &[ArrayId],
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let canonical = array
+            .clone()
+            .execute::<CanonicalValidity>(exec_ctx)?
+            .0
+            .compact(exec_ctx)?;
+        match canonical {
+            leaf @ (Canonical::Bool(_)
+            | Canonical::Primitive(_)
+            | Canonical::Decimal(_)
+            | Canonical::VarBinView(_)) => {
+                match self.choose_and_compress(
+                    leaf,
+                    None,
+                    Some(encodings),
+                    CompressorContext::new(),
+                    exec_ctx,
+                )? {
+                    Selection::Compressed(compressed) => Ok(Some(compressed)),
+                    Selection::Unchanged(..) => Ok(None),
+                }
+            }
+            other => self
+                .compress_canonical(other, CompressorContext::new(), exec_ctx)
+                .map(Some),
+        }
     }
 
     /// Compresses `array` starting from `compress_ctx`.
@@ -322,6 +359,7 @@ impl CascadingCompressor {
                 if let Selection::Compressed(compressed) = self.choose_and_compress(
                     Canonical::FixedSizeList(fsl_array.clone()),
                     Some(&FixedSizeListDenseScheme),
+                    None,
                     compress_ctx.clone(),
                     exec_ctx,
                 )? {
@@ -336,6 +374,7 @@ impl CascadingCompressor {
                 if let Selection::Compressed(compressed) = self.choose_and_compress(
                     Canonical::Extension(ext_array.clone()),
                     Some(&ExtensionStorageScheme),
+                    None,
                     compress_ctx.clone(),
                     exec_ctx,
                 )? {
@@ -391,7 +430,7 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        match self.choose_and_compress(leaf, None, compress_ctx.clone(), exec_ctx)? {
+        match self.choose_and_compress(leaf, None, None, compress_ctx.clone(), exec_ctx)? {
             Selection::Compressed(compressed) => Ok(compressed),
             Selection::Unchanged(array, null_count) => {
                 let canonical = array.execute::<Canonical>(exec_ctx)?;
@@ -427,6 +466,7 @@ impl CascadingCompressor {
         &self,
         canonical: Canonical,
         default_scheme: Option<&'static dyn Scheme>,
+        probe_encodings: Option<&[ArrayId]>,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Selection> {
@@ -441,6 +481,12 @@ impl CascadingCompressor {
         }
 
         let array: ArrayRef = canonical.into();
+
+        if probe_encodings
+            .is_some_and(|ids| !eligible_schemes.iter().any(|s| produces_any(*s, ids)))
+        {
+            return Ok(Selection::Unchanged(array, None));
+        }
 
         if array.is_empty() {
             return Ok(Selection::Unchanged(array, None));
@@ -492,6 +538,7 @@ impl CascadingCompressor {
 
         let Some(selected) = self.choose_best_scheme_with_output(
             &eligible_schemes,
+            probe_encodings,
             &data,
             compress_ctx.clone(),
             exec_ctx,
@@ -501,6 +548,15 @@ impl CascadingCompressor {
         };
         let winner = selected.scheme;
         let winner_estimate = selected.estimate;
+
+        // A measured trial can still beat the estimated winner. Compare actual sizes as usual
+        // in that case, even when the winner itself cannot produce a requested encoding.
+        if selected.output.is_none()
+            && probe_encodings.is_some_and(|ids| !produces_any(winner, ids))
+            && data.get::<TrialOutput>().is_none()
+        {
+            return Ok(Selection::unchanged(data));
+        }
 
         // Run the winning scheme's `encode` and compress the children it registers, unless an
         // estimate already produced its complete output. On failure, emit an ERROR event carrying

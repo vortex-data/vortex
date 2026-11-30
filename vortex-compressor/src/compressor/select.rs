@@ -3,11 +3,13 @@
 
 //! Scheme selection: estimating each eligible scheme and choosing the winner.
 
+use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 
 use super::ROOT_SCHEME_ID;
+use super::TrialOutput;
 use super::sample::estimate_with_sampling;
 use crate::CascadingCompressor;
 use crate::scheme::CompressionEstimate;
@@ -58,6 +60,14 @@ fn is_better_score(
     score.is_valid() && best.is_none_or(|(_, best_score, _)| score.beats(*best_score))
 }
 
+/// Whether a scheme declares any of the wire encodings requested by a probe.
+pub(super) fn produces_any(scheme: &dyn Scheme, ids: &[ArrayId]) -> bool {
+    scheme
+        .produced_encodings()
+        .iter()
+        .any(|id| ids.contains(id))
+}
+
 impl CascadingCompressor {
     #[cfg(test)]
     pub(super) fn choose_best_scheme(
@@ -68,7 +78,7 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<(&'static dyn Scheme, WinnerEstimate)>> {
         Ok(self
-            .choose_best_scheme_with_output(schemes, data, compress_ctx, exec_ctx)?
+            .choose_best_scheme_with_output(schemes, None, data, compress_ctx, exec_ctx)?
             .map(|selected| (selected.scheme, selected.estimate)))
     }
 
@@ -97,6 +107,7 @@ impl CascadingCompressor {
     pub(super) fn choose_best_scheme_with_output(
         &self,
         schemes: &[&'static dyn Scheme],
+        probe_encodings: Option<&[ArrayId]>,
         data: &ArrayAndStats,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
@@ -128,6 +139,21 @@ impl CascadingCompressor {
                     }
                 }
             }
+        }
+
+        // Once every requested scheme has skipped or lost to an immediate estimate, sampling
+        // unrelated schemes cannot bring it back into contention.
+        if let Some(ids) = probe_encodings
+            && !best
+                .as_ref()
+                .is_some_and(|(scheme, ..)| produces_any(*scheme, ids))
+            && !default.is_some_and(|scheme| produces_any(scheme, ids))
+            && !deferred
+                .iter()
+                .any(|(scheme, _)| produces_any(*scheme, ids))
+            && data.get::<TrialOutput>().is_none()
+        {
+            return Ok(None);
         }
 
         if let Some(default) = default {

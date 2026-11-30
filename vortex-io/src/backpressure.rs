@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -44,7 +45,7 @@ pub struct Backpressure {
 struct WriteState {
     written: Arc<AtomicU64>,
     buffered: AtomicU64,
-    scopes: Mutex<Vec<Arc<Scope>>>,
+    scopes: Mutex<Vec<Weak<Scope>>>,
     overall: Ratio,
     /// The uncompressed bytes of the chunks that were written as constants, which take no space.
     constant: AtomicU64,
@@ -113,7 +114,7 @@ impl Backpressure {
             write: Arc::new(WriteState {
                 written: Arc::default(),
                 buffered: AtomicU64::new(0),
-                scopes: Mutex::new(vec![Arc::clone(&scope)]),
+                scopes: Mutex::new(vec![Arc::downgrade(&scope)]),
                 overall: Ratio::default(),
                 constant: AtomicU64::new(0),
             }),
@@ -130,9 +131,14 @@ impl Backpressure {
         });
 
         let mut scopes = self.write.scopes.lock();
-        // Remove the scopes that no handle or reservation uses.
-        scopes.retain(|scope| Arc::strong_count(scope) > 1);
-        scopes.push(Arc::clone(&scope));
+        // Sweep only when the registry fills. Leave room for as many insertions as the
+        // sweep visited live scopes, so opening a wide table's columns takes linear work.
+        if scopes.len() == scopes.capacity() {
+            scopes.retain(|scope| scope.strong_count() != 0);
+            let additional = scopes.len().max(1);
+            scopes.reserve(additional);
+        }
+        scopes.push(Arc::downgrade(&scope));
         drop(scopes);
 
         Self {
@@ -157,6 +163,7 @@ impl Backpressure {
             .scopes
             .lock()
             .iter()
+            .filter_map(Weak::upgrade)
             .map(|scope| scope.pending.load(Ordering::Relaxed))
             .sum()
     }
@@ -186,6 +193,7 @@ impl Backpressure {
             .scopes
             .lock()
             .iter()
+            .filter_map(Weak::upgrade)
             .map(|scope| {
                 let pending = scope.pending.load(Ordering::Relaxed);
                 if pending == 0 {

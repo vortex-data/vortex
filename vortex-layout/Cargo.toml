@@ -63,7 +63,6 @@ arrow-array = { workspace = true }
 divan = { workspace = true }
 futures = { workspace = true, features = ["executor"] }
 goldenfile = { workspace = true }
-hegeltest = { workspace = true }
 insta = { workspace = true }
 mimalloc = { workspace = true }
 object_store = { workspace = true }

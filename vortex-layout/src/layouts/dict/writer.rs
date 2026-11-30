@@ -24,7 +24,6 @@ use futures::stream::iter;
 use futures::stream::once;
 use futures::try_join;
 use vortex_array::ArrayRef;
-use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
@@ -44,6 +43,8 @@ use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_decimal_byte_parts::DecimalByteParts;
 use vortex_decimal_byte_parts::DecimalBytePartsArraySlotsExt;
+use vortex_decimal_byte_parts::decimal_byte_parts_v1_id;
+use vortex_decimal_byte_parts::decimal_byte_parts_v2_id;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -58,7 +59,6 @@ use crate::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::compressed::CompressorPlugin;
 use crate::layouts::dict::DictLayout;
-use crate::layouts::dict::probe::probe_dictionary;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequenceId;
@@ -141,10 +141,8 @@ pub struct DictStrategy {
 }
 
 impl DictStrategy {
-    /// If `probe_compressor` has a dictionary scheme for a column, a cost model of one dictionary
-    /// pass over the probe sample decides. A compressor with no dictionary scheme skips the probe
-    /// and uses the inherited compression estimate. A compressor that does not advertise schemes
-    /// compresses the sample to decide.
+    /// Use the configured compressor's choice on the leading sample to decide whether to share a
+    /// dictionary across chunks. The cascading compressor can skip encoding an unrelated winner.
     pub fn new<Codes: LayoutStrategy, Values: LayoutStrategy, Fallback: LayoutStrategy>(
         codes: Codes,
         values: Values,
@@ -193,49 +191,36 @@ impl LayoutStrategy for DictStrategy {
         // Record it, so that the size estimate of the write has a ratio early. The codes have
         // a different form and ratio than the values, so keep the codes part of the probe for
         // the codes scopes.
-        let (codes_probe, initial_encoder) = match sample {
-            None => (None, None), // empty stream
-            Some(sample) => {
-                let mut exec_ctx = session.create_execution_ctx();
-                let sample = sample.execute::<Canonical>(&mut exec_ctx)?.into_array();
-                let probe_compressor = &self.probe_compressor;
-
-                match probe_compressor.has_scheme_for(&sample, &Dict.id(), &mut exec_ctx)? {
-                    Some(false) => (None, None),
-                    Some(true) => {
-                        let probe = probe_dictionary(&sample, &constraints, &mut exec_ctx)?;
-                        ctx.backpressure()
-                            .record_probe(probe.uncompressed_bytes, probe.estimated_bytes);
-                        let encoder = match probe.seed_values {
-                            Some(values) => {
-                                seed_encoder(&sample, &values, &constraints, &mut exec_ctx)?
-                            }
-                            None => None,
-                        };
-                        (probe.codes, encoder)
-                    }
-                    None => {
-                        let compressed = self
-                            .probe_compressor
-                            .compress_chunk(&sample, &mut exec_ctx)?;
-                        let sample_size =
-                            u64::try_from(uncompressed_size_in_bytes(&sample, &mut exec_ctx)?)
-                                .map_err(|e| vortex_err!("probe size does not fit in u64: {e}"))?;
-                        ctx.backpressure()
-                            .record_probe(sample_size, compressed.nbytes());
-
-                        let codes_probe = probe_dict_codes(&compressed).map(|codes| {
-                            let element_size = codes.dtype().element_size().unwrap_or(1) as u64;
-                            (codes.len() as u64 * element_size, codes.nbytes())
-                        });
-                        let initial_encoder = if codes_probe.is_some() {
-                            seed_encoder_from_sample(&sample, &constraints, &mut exec_ctx)?
-                        } else {
-                            None
-                        };
-                        (codes_probe, initial_encoder)
-                    }
-                }
+        let (codes_probe, initial_encoder) = {
+            let mut exec_ctx = session.create_execution_ctx();
+            // A single-part decimal may hold the dictionary under byte parts.
+            let encodings = [
+                Dict.id(),
+                decimal_byte_parts_v1_id(),
+                decimal_byte_parts_v2_id(),
+            ];
+            if let Some(sample) = sample
+                && let Some(compressed) =
+                    self.probe_compressor
+                        .probe_chunk(&sample, &encodings, &mut exec_ctx)?
+            {
+                let sample_size =
+                    u64::try_from(uncompressed_size_in_bytes(&sample, &mut exec_ctx)?)
+                        .map_err(|e| vortex_err!("probe size does not fit in u64: {e}"))?;
+                ctx.backpressure()
+                    .record_probe(sample_size, compressed.nbytes());
+                let codes_probe = probe_dict_codes(&compressed).map(|codes| {
+                    let element_size = codes.dtype().element_size().unwrap_or(1) as u64;
+                    (codes.len() as u64 * element_size, codes.nbytes())
+                });
+                let initial_encoder = if codes_probe.is_some() {
+                    seed_encoder_from_sample(&sample, &constraints, &mut exec_ctx)?
+                } else {
+                    None
+                };
+                (codes_probe, initial_encoder)
+            } else {
+                (None, None)
             }
         };
         let should_fallback = codes_probe.is_none();
@@ -661,22 +646,13 @@ fn seed_encoder_from_sample(
     let Some(sorted) = dict_encode_by_frequency_with_constraints(sample, constraints, ctx)? else {
         return Ok(None);
     };
-    seed_encoder(sample, sorted.values(), constraints, ctx)
-}
-
-fn seed_encoder(
-    sample: &ArrayRef,
-    values: &ArrayRef,
-    constraints: &DictConstraints,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<Box<dyn DictEncoder>>> {
-    if values.is_empty() {
+    if sorted.values().is_empty() {
         return Ok(None);
     }
 
     let mut encoder = dict_encoder_in(sample, constraints, ctx.allocator().clone());
-    let seeded = encoder.encode(values, ctx)?;
-    if seeded.len() < values.len() {
+    let seeded = encoder.encode(sorted.values(), ctx)?;
+    if seeded.len() < sorted.values().len() {
         return Ok(None);
     }
     Ok(Some(encoder))
@@ -801,40 +777,6 @@ mod tests {
     /// using the actual codes dtype from the array. When `max_len <= 255`, the dict encoder
     /// produces U8 codes, but the stream was incorrectly typed as U16, causing a dtype mismatch
     /// assertion failure in [`SequentialStreamAdapter`].
-    /// The probe counts a dictionary under byte parts with only a most significant part, also
-    /// under an integer `Widen` there, and does not count one next to lower parts.
-    #[rstest]
-    #[case::msp(false, false, true)]
-    #[case::widen_msp(true, false, true)]
-    #[case::lower_parts(false, true, false)]
-    fn probe_finds_dictionary_in_byte_parts(
-        #[case] widen: bool,
-        #[case] lower_part: bool,
-        #[case] expected: bool,
-    ) -> VortexResult<()> {
-        let codes = buffer![0u8, 1, 0, 1].into_array();
-        let msp = if widen {
-            let dict = DictArray::try_new(codes, buffer![100i16, -5].into_array())?.into_array();
-            WidenArray::try_new(dict, DType::Primitive(PType::I64, NonNullable))?.into_array()
-        } else {
-            DictArray::try_new(codes, buffer![100i64, -5].into_array())?.into_array()
-        };
-
-        let parts = if lower_part {
-            DecimalByteParts::try_new_with_lower_parts(
-                msp,
-                vec![buffer![0u64; 4].into_array()],
-                DecimalDType::new(38, 2),
-            )?
-        } else {
-            DecimalByteParts::try_new(msp, DecimalDType::new(18, 2))?
-        };
-
-        assert_eq!(probe_dict_codes(&parts.into_array()).is_some(), expected);
-
-        Ok(())
-    }
-
     #[tokio::test]
     async fn test_dict_transformer_uses_u8_for_small_dictionaries() -> VortexResult<()> {
         // Use max_len = 100 to force U8 codes (since 100 <= 255).
@@ -1069,6 +1011,40 @@ mod tests {
             PROBE_LEN.min(nchunks * chunk_len)
         );
         assert_arrays_eq!(actual, values, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    /// The probe counts a dictionary under byte parts with only a most significant part, also
+    /// under an integer `Widen` there, and does not count one next to lower parts.
+    #[rstest]
+    #[case::msp(false, false, true)]
+    #[case::widen_msp(true, false, true)]
+    #[case::lower_parts(false, true, false)]
+    fn probe_finds_dictionary_in_byte_parts(
+        #[case] widen: bool,
+        #[case] lower_part: bool,
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let codes = buffer![0u8, 1, 0, 1].into_array();
+        let msp = if widen {
+            let dict = DictArray::try_new(codes, buffer![100i16, -5].into_array())?.into_array();
+            WidenArray::try_new(dict, DType::Primitive(PType::I64, NonNullable))?.into_array()
+        } else {
+            DictArray::try_new(codes, buffer![100i64, -5].into_array())?.into_array()
+        };
+
+        let parts = if lower_part {
+            DecimalByteParts::try_new_with_lower_parts(
+                msp,
+                vec![buffer![0u64; 4].into_array()],
+                DecimalDType::new(38, 2),
+            )?
+        } else {
+            DecimalByteParts::try_new(msp, DecimalDType::new(18, 2))?
+        };
+
+        assert_eq!(probe_dict_codes(&parts.into_array()).is_some(), expected);
+
         Ok(())
     }
 

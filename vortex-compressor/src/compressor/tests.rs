@@ -476,7 +476,7 @@ impl Scheme for TrialStoringScheme {
     }
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
-        Vec::new()
+        vec![Dict.id()]
     }
 
     fn expected_compression_ratio(
@@ -884,6 +884,17 @@ fn callbacks_observe_samples_registered_after_them() -> VortexResult<()> {
 }
 
 #[test]
+fn probe_skips_encoding_an_unrelated_winner() -> VortexResult<()> {
+    // The dictionary scheme rejects distinct integers. HugeRatioScheme wins the estimate and
+    // has no encoder, so the probe would fail if it tried to materialize that winner.
+    let compressor = CascadingCompressor::new(vec![&IntDictScheme, &HugeRatioScheme]);
+    let array = PrimitiveArray::from_iter(0..8192i64).into_array();
+    let probe = compressor.probe_leaf(&array, &[Dict.id()], &mut SESSION.create_execution_ctx())?;
+    assert!(probe.is_none());
+    Ok(())
+}
+
+#[test]
 fn smaller_trial_output_replaces_an_overpromising_winner() -> VortexResult<()> {
     let compressor = CascadingCompressor::new(vec![&OverpromisingScheme, &TrialStoringScheme]);
     let array = PrimitiveArray::from_iter((0..1024i64).map(|value| value % 4)).into_array();
@@ -891,6 +902,11 @@ fn smaller_trial_output_replaces_an_overpromising_winner() -> VortexResult<()> {
 
     let compressed = compressor.compress(&array, &mut exec_ctx)?;
 
+    let probe = compressor
+        .probe_leaf(&array, &[Dict.id()], &mut exec_ctx)?
+        .ok_or_else(|| vortex_err!("dictionary trial was skipped"))?;
+    assert!(probe.is::<Dict>());
+    assert_arrays_eq!(probe, compressed, &mut exec_ctx);
     assert!(compressed.is::<Dict>());
     assert_arrays_eq!(compressed, array, &mut exec_ctx);
     Ok(())
