@@ -1480,4 +1480,55 @@ mod test {
         );
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
     }
+
+    #[test]
+    fn test_take_rejects_negative_i8_offset_when_unsigned_fits_elements() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = buffer![0i32; 300].into_array();
+        // `-56i8` reinterpreted as `u8` is `200`, which is `< 300`; `max_valid_offset` must clamp
+        // signed offset types to `i8::MAX` so negative values are still rejected.
+        let offsets = buffer![0i8, -56].into_array();
+        // SAFETY: structural invariants hold; offset values are intentionally malformed.
+        let list = unsafe { ListArray::new_unchecked(elements, offsets, Validity::NonNullable) };
+
+        let arbitrary_idx = buffer![0u32].into_array();
+        assert!(
+            list.clone()
+                .into_array()
+                .take(arbitrary_idx)?
+                .execute::<ListViewArray>(&mut ctx)
+                .is_err()
+        );
+
+        let pw_const = PiecewiseSequenceArray::try_new(
+            buffer![0u64].into_array(),
+            ConstantArray::new(1u64, 1).into_array(),
+            ConstantArray::new(1u64, 1).into_array(),
+            1,
+        )?
+        .into_array();
+        assert!(
+            list.clone()
+                .into_array()
+                .take(pw_const)?
+                .execute::<ListViewArray>(&mut ctx)
+                .is_err()
+        );
+
+        let pw_var = PiecewiseSequenceArray::try_new(
+            buffer![0u64].into_array(),
+            buffer![1u64].into_array(),
+            ConstantArray::new(1u64, 1).into_array(),
+            1,
+        )?
+        .into_array();
+        assert!(
+            list.into_array()
+                .take(pw_var)?
+                .execute::<ListViewArray>(&mut ctx)
+                .is_err()
+        );
+
+        Ok(())
+    }
 }

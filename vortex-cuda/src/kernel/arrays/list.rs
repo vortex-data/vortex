@@ -13,15 +13,15 @@ use vortex::array::arrays::ListViewArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::list::ListArrayExt;
 use vortex::array::arrays::list::ListArraySlotsExt;
-use vortex::array::arrays::list::validate_offset_slice_values;
 use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_integer_ptype;
 use vortex::array::validity::Validity;
 use vortex::buffer::Buffer;
-use vortex::dtype::IntegerPType;
+use vortex::dtype::NativePType;
 use vortex::dtype::Nullability;
 use vortex::error::VortexResult;
+use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_err;
 use vortex_cuda_driver::DeviceRepr;
@@ -93,7 +93,7 @@ impl CudaExecute for ListExecutor {
     }
 }
 
-async fn list_views_typed<O: DeviceRepr + IntegerPType>(
+async fn list_views_typed<O: DeviceRepr + NativePType>(
     offsets: PrimitiveArray,
     elements: ArrayRef,
     validity: Validity,
@@ -105,15 +105,17 @@ async fn list_views_typed<O: DeviceRepr + IntegerPType>(
         ..
     } = offsets.into_data_parts();
 
-    let host_offsets = Buffer::<O>::from_byte_buffer(offsets_buffer.try_to_host()?.await?);
-    validate_offset_slice_values(host_offsets.as_slice(), elements.len())?;
-
     let offsets_device = ctx.ensure_on_device(offsets_buffer)?;
     let offsets_view = offsets_device.cuda_view::<O>()?;
 
     let mut view_offsets = ctx.device_alloc::<O>(list_len)?;
     let mut view_sizes = ctx.device_alloc::<O>(list_len)?;
-    let list_len_u64 = list_len as u64;
+    let mut status = ctx.device_alloc::<u32>(1)?;
+    ctx.stream()
+        .memset_zeros(&mut status)
+        .map_err(|err| vortex_err!("Failed to zero list offset status buffer: {err}"))?;
+    let list_len_u64 = u64::try_from(list_len)?;
+    let elements_len_u64 = u64::try_from(elements.len())?;
 
     let offsets_ptype = O::PTYPE.to_string();
     let cuda_function = ctx.load_function_with_suffixes("list", &["views", &offsets_ptype])?;
@@ -121,8 +123,20 @@ async fn list_views_typed<O: DeviceRepr + IntegerPType>(
         args.arg(&offsets_view)
             .arg(&mut view_offsets)
             .arg(&mut view_sizes)
-            .arg(&list_len_u64);
+            .arg(&mut status)
+            .arg(&list_len_u64)
+            .arg(&elements_len_u64);
     })?;
+
+    let status_buf = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(status)?));
+    let status = Buffer::<u32>::from_byte_buffer(status_buf.try_to_host()?.await?)[0];
+    match status {
+        0 => {}
+        1 => vortex_bail!("List offsets must be non-negative"),
+        2 => vortex_bail!("List offsets must be monotonically non-decreasing"),
+        3 => vortex_bail!("List offset exceeds elements length {}", elements.len()),
+        status => vortex_bail!("Unexpected CUDA list offset validation status {status}"),
+    }
 
     let view_offsets = PrimitiveArray::from_buffer_handle(
         BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(view_offsets)?)),
