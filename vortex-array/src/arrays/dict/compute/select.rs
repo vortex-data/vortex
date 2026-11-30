@@ -85,7 +85,7 @@ pub(super) fn select_codes(
 }
 
 /// Returns whether the scalar function tree of `array` contains a fallible function.
-fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
+pub(in crate::arrays::dict) fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
     let Some(scalar_fn) = array.as_opt::<ScalarFn>() else {
         return false;
     };

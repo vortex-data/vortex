@@ -5,6 +5,7 @@ use std::hash::Hasher;
 
 use num_traits::AsPrimitive;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_panic;
 use vortex_mask::AllOr;
@@ -52,6 +53,7 @@ use crate::match_each_integer_ptype;
 use crate::match_each_varbin_builder;
 use crate::require_child;
 use crate::scalar::Scalar;
+use crate::validity::Validity;
 
 mod kernel;
 mod operations;
@@ -149,6 +151,36 @@ impl VTable for Dict {
                 Scalar::null(array.dtype().as_nullable()),
                 array.codes().len(),
             )));
+        }
+
+        if array.values().is_empty() {
+            let mask = array
+                .codes()
+                .validity()?
+                .execute_mask(array.codes().len(), ctx)?;
+            vortex_ensure!(
+                mask.all_false(),
+                "Cannot take non-null indices from an empty array"
+            );
+            return Ok(ExecutionResult::done(ConstantArray::new(
+                Scalar::null(array.dtype().as_nullable()),
+                array.codes().len(),
+            )));
+        }
+
+        if let Validity::Array(validity) = array.codes().validity()?
+            && super::compute::has_fallible_scalar_fn(&validity)
+        {
+            let mask = array
+                .codes()
+                .validity()?
+                .execute_mask(array.codes().len(), ctx)?;
+            if mask.all_false() {
+                return Ok(ExecutionResult::done(ConstantArray::new(
+                    Scalar::null(array.dtype().as_nullable()),
+                    array.codes().len(),
+                )));
+            }
         }
 
         let array = require_child!(array, array.values(), DictSlots::VALUES => AnyCanonical);
