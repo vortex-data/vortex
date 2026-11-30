@@ -52,6 +52,14 @@ pub(super) fn select_codes(
         return Ok(None);
     };
 
+    // Execute fallible code expressions before inspecting validity or filtering so that
+    // masking semantics match `Mask::execute` when `codes` itself can error.
+    let codes = if has_fallible_scalar_fn(&codes) {
+        codes.execute::<PrimitiveArray>(ctx)?.into_array()
+    } else {
+        codes
+    };
+
     let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
     match valid {
         Mask::AllFalse(_) => {
@@ -145,8 +153,10 @@ mod tests {
     use vortex_session::VortexSession;
 
     use crate::ArrayRef;
+    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
     use crate::arrays::ConstantArray;
     use crate::arrays::Dict;
     use crate::arrays::DictArray;
@@ -161,6 +171,8 @@ mod tests {
     use crate::dtype::PType;
     use crate::optimizer::ArrayOptimizer;
     use crate::scalar::NumericOperator;
+    use crate::scalar_fn::builtin::boolean::Boolean;
+    use crate::scalar_fn::builtin::operators::BooleanOperator;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -198,6 +210,26 @@ mod tests {
     #[case::take_null_index(
         |array: &ArrayRef| array.take(PrimitiveArray::from_option_iter([Some(2u32), None]).into_array()),
         PrimitiveArray::from_option_iter([Some(12i32), None]),
+    )]
+    #[case::mask(
+        |array: &ArrayRef| array.clone().mask(BoolArray::from_iter([false, false, true, true, false, true]).into_array()),
+        PrimitiveArray::from_option_iter([None, None, Some(12i32), Some(6), None, Some(12)]),
+    )]
+    #[case::mask_all_false(
+        |array: &ArrayRef| array.clone().mask(BoolArray::from_iter([false; 6]).into_array()),
+        PrimitiveArray::from_option_iter([None::<i32>; 6]),
+    )]
+    #[case::mask_lazy(
+        |array: &ArrayRef| {
+            let lazy_mask = Boolean::try_new(
+                BoolArray::from_iter([false, true, true, true, false, true]).into_array(),
+                BoolArray::from_iter([true, false, true, true, true, true]).into_array(),
+                BooleanOperator::And,
+            )?
+            .into_array();
+            array.clone().mask(lazy_mask)
+        },
+        PrimitiveArray::from_option_iter([None, None, Some(12i32), Some(6), None, Some(12)]),
     )]
     fn selection_skips_fallible_values_of_unselected_rows(
         #[case] select: fn(&ArrayRef) -> VortexResult<ArrayRef>,
@@ -283,6 +315,44 @@ mod tests {
             PrimitiveArray::from_option_iter([Some(12i32), None, Some(6)]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::partial_mask(BoolArray::from_iter([false, true, true]).into_array(), true)]
+    #[case::all_false_bool_mask(BoolArray::from_iter([false, false, false]).into_array(), true)]
+    #[case::constant_false_mask(ConstantArray::new(false, 3).into_array(), false)]
+    fn mask_with_fallible_codes_matches_mask_execute(
+        #[case] mask: ArrayRef,
+        #[case] should_err: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let codes = buffer![256u32, 0, 1]
+            .into_array()
+            .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+        let fallible_values = ConstantArray::new(12i32, 2)
+            .into_array()
+            .numeric(buffer![1i32, 2].into_array(), NumericOperator::Div)?;
+        let fallible_dict = DictArray::try_new(codes.clone(), fallible_values)?.into_array();
+
+        let fallible_res = fallible_dict
+            .mask(mask.clone())?
+            .optimize_ctx(&SESSION)?
+            .execute::<Canonical>(&mut ctx);
+        let direct_mask_res = codes
+            .mask(mask)?
+            .optimize_ctx(&SESSION)?
+            .execute::<Canonical>(&mut ctx);
+
+        assert_eq!(fallible_res.is_err(), should_err);
+        assert_eq!(direct_mask_res.is_err(), should_err);
+        if !should_err {
+            assert_arrays_eq!(
+                fallible_res?.into_array(),
+                PrimitiveArray::from_option_iter([None::<i32>; 3]),
+                &mut ctx
+            );
+        }
         Ok(())
     }
 }
