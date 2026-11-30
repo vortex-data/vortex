@@ -272,13 +272,15 @@ mod tests {
             let expected = input.slice(range)?.execute_arrow(Some(&field), &mut ctx)?;
             assert_eq!(trace.output.to_data(), expected.to_data());
             // CodSpeed disables tracing; normal tests check that export avoids executing
-            // the root encoding to an intermediate string view.
+            // the root string encoding to an intermediate string view. Boolean dictionaries
+            // used for validity may execute independently.
             #[cfg(not(codspeed))]
             assert!(
-                !trace
-                    .trace
-                    .to_string()
-                    .contains(&format!("execute encoding={}", encoded.encoding_id())),
+                !trace.trace.to_string().contains(&format!(
+                    "execute encoding={}({}",
+                    encoded.encoding_id(),
+                    encoded.dtype()
+                )),
                 "{}",
                 trace.trace,
             );

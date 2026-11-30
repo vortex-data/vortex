@@ -220,8 +220,7 @@ mod test {
         .into_array();
         for indices in [cast, chunked] {
             assert!(
-                <super::Bool as TakeExecute>::take(values.as_view(), &indices, &mut ctx)?
-                    .is_none()
+                <super::Bool as TakeExecute>::take(values.as_view(), &indices, &mut ctx)?.is_none()
             );
             let output = DictArray::try_new(indices, values.clone().into_array())?.into_array();
             assert_arrays_eq!(
