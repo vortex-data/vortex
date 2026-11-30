@@ -2689,9 +2689,13 @@ mod tests {
                 expected_array,
                 &mut SESSION.create_execution_ctx()
             );
-            assert_eq!(shared_source.file_schemas.len(), 1);
-            assert_eq!(shared_source.natural_splits.len(), 1);
-            assert_eq!(shared_source.layout_readers.len(), 1);
+            let caches = shared_source
+                .store_caches
+                .get(&ObjectStoreUrl::local_filesystem())
+                .expect("local filesystem store caches");
+            assert_eq!(caches.file_schemas.len(), 1);
+            assert_eq!(caches.natural_splits.len(), 1);
+            assert_eq!(caches.layout_readers.len(), 1);
         }
 
         Ok(())
@@ -2759,12 +2763,16 @@ mod tests {
             let mut exec_ctx = SESSION.create_execution_ctx();
             assert_arrays_eq!(control_b, expected_array, &mut exec_ctx);
             assert_arrays_eq!(actual_b, expected_array, &mut exec_ctx);
-            assert_eq!(shared_source.file_schemas.len(), 1);
+            let caches = shared_source
+                .store_caches
+                .get(&ObjectStoreUrl::local_filesystem())
+                .expect("local filesystem store caches");
+            assert_eq!(caches.file_schemas.len(), 1);
             if scan_v2 {
-                assert_eq!(shared_source.segment_sources.len(), 1);
-                assert_eq!(shared_source.scan_caches.len(), 1);
+                assert_eq!(caches.segment_sources.len(), 1);
+                assert_eq!(caches.scan_caches.len(), 1);
             } else {
-                assert_eq!(shared_source.layout_readers.len(), 1);
+                assert_eq!(caches.layout_readers.len(), 1);
             }
         }
 
@@ -2944,6 +2952,76 @@ mod tests {
         } else {
             assert_eq!(opener.layout_readers.len(), 1);
         }
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_reused_source_isolates_caches_across_object_stores(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
+        let store_a = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let store_b = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "part.vortex";
+        let batch_a = record_batch!(("a", Int32, vec![Some(1), Some(2)]))?;
+        let batch_b = record_batch!(("a", Int32, vec![Some(8), Some(9)]))?;
+        let size_a =
+            write_arrow_to_vortex(Arc::clone(&store_a), file_path, batch_a.clone()).await?;
+        let size_b =
+            write_arrow_to_vortex(Arc::clone(&store_b), file_path, batch_b.clone()).await?;
+        assert_eq!(size_a, size_b);
+
+        let shared_source = Arc::new(
+            VortexSource::new(TableSchema::from(batch_a.schema()), SESSION.clone()).with_options(
+                VortexTableOptions {
+                    scan_v2,
+                    ..Default::default()
+                },
+            ),
+        );
+        let config_a = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://store-a/")?,
+            Arc::clone(&shared_source) as Arc<dyn FileSource>,
+        )
+        .build();
+        let config_b = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://store-b/")?,
+            Arc::clone(&shared_source) as Arc<dyn FileSource>,
+        )
+        .build();
+
+        let opener_a = shared_source.create_file_opener(store_a, &config_a, 0)?;
+        let opener_b = shared_source.create_file_opener(store_b, &config_b, 0)?;
+
+        // Keep `stream_a` alive while opening `stream_b` with identical size, epoch timestamp,
+        // and no `e_tag`/`version` to prove per-store caches never collide across stores.
+        let file = PartitionedFile::new(file_path, size_a);
+        let stream_a = opener_a.open(file.clone())?.await?;
+        let stream_b = opener_b.open(file)?.await?;
+
+        let out_a = concat_batches(&batch_a.schema(), &stream_a.try_collect::<Vec<_>>().await?)?;
+        let out_b = concat_batches(&batch_b.schema(), &stream_b.try_collect::<Vec<_>>().await?)?;
+        let mut exec_ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(
+            SESSION
+                .arrow()
+                .from_arrow_array(Arc::clone(out_a.column(0)), batch_a.schema().field(0))?,
+            SESSION
+                .arrow()
+                .from_arrow_array(Arc::clone(batch_a.column(0)), batch_a.schema().field(0))?,
+            &mut exec_ctx
+        );
+        assert_arrays_eq!(
+            SESSION
+                .arrow()
+                .from_arrow_array(Arc::clone(out_b.column(0)), batch_b.schema().field(0))?,
+            SESSION
+                .arrow()
+                .from_arrow_array(Arc::clone(batch_b.column(0)), batch_b.schema().field(0))?,
+            &mut exec_ctx
+        );
+        assert_eq!(shared_source.store_caches.len(), 2);
 
         Ok(())
     }
