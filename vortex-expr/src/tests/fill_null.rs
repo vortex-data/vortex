@@ -259,36 +259,34 @@ fn evaluate_non_nullable_input() {
 
 /// Inputs with both valid and null rows execute for every non-zip dtype that `supports_dtype`
 /// accepts, with a nullable or a non-nullable fill value.
-#[test]
-fn supported_dtypes_fill_mixed_validity() -> VortexResult<()> {
-    let dtypes = [
-        DType::Bool(Nullability::Nullable),
-        DType::Primitive(PType::I32, Nullability::Nullable),
-        DType::Decimal(DecimalDType::new(19, 2), Nullability::Nullable),
-        DType::Utf8(Nullability::Nullable),
-        DType::Binary(Nullability::Nullable),
-        DType::Extension(Date::new(TimeUnit::Days, Nullability::Nullable).erased()),
-    ];
-    let mut ctx = SESSION.create_execution_ctx();
-    for dtype in dtypes {
-        assert!(FillNull::supports_dtype(&dtype), "{dtype}");
-        for fill_nullability in [Nullability::NonNullable, Nullability::Nullable] {
-            let fill = Scalar::default_value(&dtype.as_nonnullable())
-                .cast(&dtype.with_nullability(fill_nullability))?;
-            let mut builder = builder_with_capacity_in(&dtype, 2, ctx.allocator());
-            builder.append_scalar(&fill.cast(&dtype)?)?;
-            builder.append_null();
-            let filled = builder
-                .finish()
-                .fill_null(fill.clone())?
-                .execute::<Canonical>(&mut ctx)?
-                .into_array();
+#[rstest]
+#[case::bool(DType::Bool(Nullability::Nullable))]
+#[case::primitive(DType::Primitive(PType::I32, Nullability::Nullable))]
+#[case::decimal(DType::Decimal(DecimalDType::new(19, 2), Nullability::Nullable))]
+#[case::utf8(DType::Utf8(Nullability::Nullable))]
+#[case::binary(DType::Binary(Nullability::Nullable))]
+#[case::date(DType::Extension(Date::new(TimeUnit::Days, Nullability::Nullable).erased()))]
+fn supported_dtypes_fill_mixed_validity(
+    #[case] dtype: DType,
+    #[values(Nullability::NonNullable, Nullability::Nullable)] fill_nullability: Nullability,
+) -> VortexResult<()> {
+    assert!(FillNull::supports_dtype(&dtype), "{dtype}");
 
-            assert_eq!(filled.dtype(), fill.dtype(), "{dtype}");
-            assert_eq!(filled.execute_scalar(1, &mut ctx)?, fill, "{dtype}");
-            assert_arrays_eq!(filled, ConstantArray::new(fill, 2), &mut ctx);
-        }
-    }
+    let mut ctx = SESSION.create_execution_ctx();
+    let fill = Scalar::default_value(&dtype.as_nonnullable())
+        .cast(&dtype.with_nullability(fill_nullability))?;
+    let mut builder = builder_with_capacity_in(&dtype, 2, ctx.allocator());
+    builder.append_scalar(&fill.cast(&dtype)?)?;
+    builder.append_null();
+    let filled = builder
+        .finish()
+        .fill_null(fill.clone())?
+        .execute::<Canonical>(&mut ctx)?
+        .into_array();
+
+    assert_eq!(filled.dtype(), fill.dtype(), "{dtype}");
+    assert_eq!(filled.execute_scalar(1, &mut ctx)?, fill, "{dtype}");
+    assert_arrays_eq!(filled, ConstantArray::new(fill, 2), &mut ctx);
     Ok(())
 }
 

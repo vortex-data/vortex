@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 
 use hegel::TestCase;
 use hegel::generators as gs;
+use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
@@ -613,161 +614,91 @@ fn test_zone_pruning_soundness(tc: TestCase) {
     }
 }
 
-#[test]
-fn test_pruning_soundness_regressions() -> VortexResult<()> {
-    let full = StatMask::FULL;
-    let total = |op, l, r| compare_with_mode(op, CompareMode::TOTAL_ORDER, l, r);
+fn nested_f64_ext(n: Nullability) -> ExtDTypeRef {
+    ForeignExtDType::from_parts(*NESTED_EXT_ID, vec![], DType::Extension(f64_ext(n)))
+        .vortex_expect("valid nested f64 ext dtype")
+}
 
-    // 1. Chained float -> i32 -> i64 cast guards NaN on [1.0, NaN] and prunes [1.0, 2.0].
-    let chained = cast(
-        cast(col("f"), prim(PType::I32, NonNullable)),
-        prim(PType::I64, NonNullable),
-    );
-    let (f_chain, s_chain) = (
-        total(CompareOperator::Gt, chained.clone(), lit(5i64)),
-        total(CompareOperator::Gte, chained, lit(1i64)),
-    );
-    for (vals, finite) in [([1.0_f32, f32::NAN], false), ([1.0_f32, 2.0_f32], true)] {
-        let cols = vec![arrays::PrimitiveArray::from_iter(vals).into_array()];
-        let zone =
-            arrays::StructArray::try_new(FieldNames::from(["f"]), cols, 2, Validity::NonNullable)?
-                .into_array();
-        let (bf, bs) = (f_chain.bind(zone.dtype())?, s_chain.bind(zone.dtype())?);
-        assert_eq!(
-            eval_proof(bf.falsify(&SESSION)?.expect("falsifier"), &zone, full)?,
-            finite
-        );
-        assert_eq!(
-            eval_proof(bs.satisfy(&SESSION)?.expect("satisfier"), &zone, full)?,
-            finite
-        );
-        if finite {
-            check_soundness(&bf, &zone, full)?;
-            check_soundness(&bs, &zone, full)?;
-        }
+fn nested_ext_f64(v: f64, n: Nullability) -> Scalar {
+    Scalar::try_extension_ref(nested_f64_ext(n), ext_f64(v, n))
+        .vortex_expect("valid nested f64 ext scalar")
+}
+
+fn date_ext() -> ExtDTypeRef {
+    Date::new(TimeUnit::Days, NonNullable).erased()
+}
+
+fn date_scalar(d: i32) -> Scalar {
+    Scalar::try_extension_ref(date_ext(), Scalar::from(d)).vortex_expect("valid date scalar")
+}
+
+fn total_cmp(op: CompareOperator, lhs: Expression, rhs: Expression) -> Expression {
+    compare_with_mode(op, CompareMode::TOTAL_ORDER, lhs, rhs)
+}
+
+fn regression_between_opts() -> BetweenOptions {
+    BetweenOptions {
+        lower_strict: StrictComparison::NonStrict,
+        upper_strict: StrictComparison::Strict,
     }
+}
 
-    // 2. Float-backed Extension [Ext(1.0), Ext(NaN)] and nested Ext(Ext(NaN)) decline pruning;
-    // Date Extension, Between, PreparedSet/empty ListContains, and Lower still prune/satisfy.
-    let ext_ref = f64_ext(NonNullable);
-    let nested_ref =
-        ForeignExtDType::from_parts(*NESTED_EXT_ID, vec![], DType::Extension(ext_ref.clone()))?;
-    let date_ref = Date::new(TimeUnit::Days, NonNullable).erased();
+fn ext_f64_list() -> Scalar {
+    Scalar::list(
+        Arc::new(DType::Extension(f64_ext(NonNullable))),
+        vec![ext_f64(2.0, NonNullable), ext_f64(3.0, NonNullable)],
+        NonNullable,
+    )
+}
+
+fn empty_date_list() -> Scalar {
+    Scalar::list(Arc::new(DType::Extension(date_ext())), vec![], NonNullable)
+}
+
+fn prepared_set_date_contains(day: i32) -> Expression {
+    let list = Scalar::list(
+        Arc::new(DType::Extension(date_ext())),
+        vec![date_scalar(day)],
+        NonNullable,
+    );
+    let set = PreparedSet.new_expr(
+        PreparedSetData::try_new(list).vortex_expect("valid date list"),
+        Vec::<Expression>::new(),
+    );
+    ListContains.new_expr(ListContainsOptions::default(), [set, col("e_d")])
+}
+
+fn regression_zone() -> VortexResult<ArrayRef> {
     let ext_arr = arrays::ExtensionArray::new(
-        ext_ref.clone(),
+        f64_ext(NonNullable),
         arrays::PrimitiveArray::from_iter([1.0_f64, f64::NAN]).into_array(),
     )
     .into_array();
     let cols = vec![
         ext_arr.clone(),
-        arrays::ExtensionArray::new(nested_ref.clone(), ext_arr).into_array(),
+        arrays::ExtensionArray::new(nested_f64_ext(NonNullable), ext_arr).into_array(),
         arrays::ExtensionArray::new(
-            date_ref.clone(),
+            date_ext(),
             arrays::PrimitiveArray::from_iter([1i32, 2]).into_array(),
         )
         .into_array(),
         arrays::VarBinViewArray::from_iter_str(["Alpha", "Beta"]).into_array(),
     ];
-    let zone = arrays::StructArray::try_new(
+    Ok(arrays::StructArray::try_new(
         FieldNames::from(["e_f", "e_nested", "e_d", "s"]),
         cols,
         2,
         Validity::NonNullable,
     )?
-    .into_array();
-    let opts = BetweenOptions {
-        lower_strict: StrictComparison::NonStrict,
-        upper_strict: StrictComparison::Strict,
-    };
-    let ext_2 = ext_f64(2.0, NonNullable);
-    let ext_list = Scalar::list(
-        Arc::new(DType::Extension(ext_ref)),
-        vec![ext_2.clone(), ext_f64(3.0, NonNullable)],
-        NonNullable,
-    );
-    for expr in [
-        total(CompareOperator::Gt, col("e_f"), lit(ext_2.clone())),
-        total(
-            CompareOperator::NotEq,
-            col("e_f"),
-            lit(ext_f64(1.0, NonNullable)),
-        ),
-        compare_with_mode(
-            CompareOperator::Gte,
-            CompareMode::new(FloatOrder::Ieee754),
-            col("e_f"),
-            lit(ext_f64(0.0, NonNullable)),
-        ),
-        total(
-            CompareOperator::Gt,
-            col("e_nested"),
-            lit(Scalar::try_extension_ref(nested_ref, ext_2.clone())?),
-        ),
-        fn_expr::between(
-            col("e_f"),
-            lit(ext_2),
-            lit(ext_f64(5.0, NonNullable)),
-            opts.clone(),
-        ),
-        fn_expr::list_contains(lit(ext_list), col("e_f")),
-    ] {
-        let b = expr.bind(zone.dtype())?;
-        check_soundness(&b, &zone, full)?;
-        assert!(
-            b.falsify(&SESSION)?.is_none() && b.satisfy(&SESSION)?.is_none(),
-            "expected no proof for {b}"
-        );
-    }
-
-    let date_s = |d: i32| Scalar::try_extension_ref(date_ref.clone(), Scalar::from(d));
-    let (d1, d5, d10) = (date_s(1)?, date_s(5)?, date_s(10)?);
-    let dt_date = Arc::new(DType::Extension(date_ref));
-    let set = PreparedSet.new_expr(
-        PreparedSetData::try_new(Scalar::list(
-            Arc::clone(&dt_date),
-            vec![d10.clone()],
-            NonNullable,
-        ))?,
-        Vec::<Expression>::new(),
-    );
-    for expr in [
-        total(CompareOperator::Gt, col("e_d"), lit(d10.clone())),
-        fn_expr::between(col("e_d"), lit(d10.clone()), lit(d10), opts.clone()),
-        fn_expr::list_contains(lit(Scalar::list(dt_date, vec![], NonNullable)), col("e_d")),
-        ListContains.new_expr(ListContainsOptions::default(), [set, col("e_d")]),
-        total(CompareOperator::Gt, fn_expr::lower(col("s")), lit("z")),
-    ] {
-        let b = expr.bind(zone.dtype())?;
-        assert!(eval_proof(
-            b.falsify(&SESSION)?.expect("falsifier"),
-            &zone,
-            full
-        )?);
-        check_soundness(&b, &zone, full)?;
-    }
-    for expr in [
-        total(CompareOperator::Gte, col("e_d"), lit(d1.clone())),
-        fn_expr::between(col("e_d"), lit(d1), lit(d5), opts),
-        total(CompareOperator::Gte, fn_expr::lower(col("s")), lit("a")),
-    ] {
-        let b = expr.bind(zone.dtype())?;
-        assert!(eval_proof(
-            b.satisfy(&SESSION)?.expect("satisfier"),
-            &zone,
-            full
-        )?);
-        check_soundness(&b, &zone, full)?;
-    }
-    Ok(())
+    .into_array())
 }
 
-#[test]
-fn rewrites_pruning_structural_invariants() -> VortexResult<()> {
+fn structural_scope() -> DType {
     let nested = DType::Struct(
         StructFields::from_iter([("x", prim(PType::F32, Nullable))]),
         NonNullable,
     );
-    let scope = DType::Struct(
+    DType::Struct(
         StructFields::from_iter([
             ("a", prim(PType::I32, NonNullable)),
             ("f", prim(PType::F32, NonNullable)),
@@ -776,13 +707,125 @@ fn rewrites_pruning_structural_invariants() -> VortexResult<()> {
             ("n", nested),
         ]),
         NonNullable,
-    );
-    let stat = |e, s: Stat| vortex_expr::stats::stat(e, s.aggregate_fn().expect("stat agg"));
-    let falsify = |e: &Expression| e.bind(&scope)?.falsify(&SESSION);
-    let satisfy = |e: &Expression| e.bind(&scope)?.satisfy(&SESSION);
-    let bind = |e: Expression| e.bind(&scope);
+    )
+}
 
-    // >16 elements collapses to a single bounds check.
+fn stat_expr_for(e: Expression, s: Stat) -> Expression {
+    vortex_expr::stats::stat(e, s.aggregate_fn().expect("stat agg"))
+}
+
+/// Chained float -> i32 -> i64 cast guards NaN on [1.0, NaN] and prunes [1.0, 2.0].
+#[rstest]
+#[case::with_nan([1.0_f32, f32::NAN], false)]
+#[case::finite([1.0_f32, 2.0_f32], true)]
+fn chained_float_cast_nan_guard(#[case] vals: [f32; 2], #[case] finite: bool) -> VortexResult<()> {
+    let full = StatMask::FULL;
+    let chained = cast(
+        cast(col("f"), prim(PType::I32, NonNullable)),
+        prim(PType::I64, NonNullable),
+    );
+    let f_chain = total_cmp(CompareOperator::Gt, chained.clone(), lit(5i64));
+    let s_chain = total_cmp(CompareOperator::Gte, chained, lit(1i64));
+    let cols = vec![arrays::PrimitiveArray::from_iter(vals).into_array()];
+    let zone =
+        arrays::StructArray::try_new(FieldNames::from(["f"]), cols, 2, Validity::NonNullable)?
+            .into_array();
+    let (bf, bs) = (f_chain.bind(zone.dtype())?, s_chain.bind(zone.dtype())?);
+    assert_eq!(
+        eval_proof(bf.falsify(&SESSION)?.expect("falsifier"), &zone, full)?,
+        finite
+    );
+    assert_eq!(
+        eval_proof(bs.satisfy(&SESSION)?.expect("satisfier"), &zone, full)?,
+        finite
+    );
+    if finite {
+        check_soundness(&bf, &zone, full)?;
+        check_soundness(&bs, &zone, full)?;
+    }
+    Ok(())
+}
+
+/// Float-backed Extension [Ext(1.0), Ext(NaN)] and nested Ext(Ext(NaN)) decline pruning.
+#[rstest]
+#[case::gt_ext(total_cmp(CompareOperator::Gt, col("e_f"), lit(ext_f64(2.0, NonNullable))))]
+#[case::not_eq_ext(total_cmp(CompareOperator::NotEq, col("e_f"), lit(ext_f64(1.0, NonNullable))))]
+#[case::ieee_gte_ext(compare_with_mode(
+    CompareOperator::Gte,
+    CompareMode::new(FloatOrder::Ieee754),
+    col("e_f"),
+    lit(ext_f64(0.0, NonNullable)),
+))]
+#[case::gt_nested_ext(total_cmp(
+    CompareOperator::Gt,
+    col("e_nested"),
+    lit(nested_ext_f64(2.0, NonNullable)),
+))]
+#[case::between_ext(fn_expr::between(
+    col("e_f"),
+    lit(ext_f64(2.0, NonNullable)),
+    lit(ext_f64(5.0, NonNullable)),
+    regression_between_opts(),
+))]
+#[case::list_contains_ext(fn_expr::list_contains(lit(ext_f64_list()), col("e_f")))]
+fn float_extension_declines_pruning(#[case] expr: Expression) -> VortexResult<()> {
+    let zone = regression_zone()?;
+    let b = expr.bind(zone.dtype())?;
+    check_soundness(&b, &zone, StatMask::FULL)?;
+    assert!(
+        b.falsify(&SESSION)?.is_none() && b.satisfy(&SESSION)?.is_none(),
+        "expected no proof for {b}"
+    );
+    Ok(())
+}
+
+/// Date Extension, Between, PreparedSet/empty ListContains, and Lower still falsify.
+#[rstest]
+#[case::date_gt(total_cmp(CompareOperator::Gt, col("e_d"), lit(date_scalar(10))))]
+#[case::date_between(fn_expr::between(
+    col("e_d"),
+    lit(date_scalar(10)),
+    lit(date_scalar(10)),
+    regression_between_opts(),
+))]
+#[case::empty_list_contains(fn_expr::list_contains(lit(empty_date_list()), col("e_d")))]
+#[case::prepared_set_list_contains(prepared_set_date_contains(10))]
+#[case::lower_gt(total_cmp(CompareOperator::Gt, fn_expr::lower(col("s")), lit("z")))]
+fn non_float_extension_and_functions_falsify(#[case] expr: Expression) -> VortexResult<()> {
+    let zone = regression_zone()?;
+    let b = expr.bind(zone.dtype())?;
+    assert!(eval_proof(
+        b.falsify(&SESSION)?.expect("falsifier"),
+        &zone,
+        StatMask::FULL,
+    )?);
+    check_soundness(&b, &zone, StatMask::FULL)
+}
+
+/// Date Extension, Between, and Lower still satisfy.
+#[rstest]
+#[case::date_gte(total_cmp(CompareOperator::Gte, col("e_d"), lit(date_scalar(1))))]
+#[case::date_between(fn_expr::between(
+    col("e_d"),
+    lit(date_scalar(1)),
+    lit(date_scalar(5)),
+    regression_between_opts(),
+))]
+#[case::lower_gte(total_cmp(CompareOperator::Gte, fn_expr::lower(col("s")), lit("a")))]
+fn non_float_extension_and_functions_satisfy(#[case] expr: Expression) -> VortexResult<()> {
+    let zone = regression_zone()?;
+    let b = expr.bind(zone.dtype())?;
+    assert!(eval_proof(
+        b.satisfy(&SESSION)?.expect("satisfier"),
+        &zone,
+        StatMask::FULL,
+    )?);
+    check_soundness(&b, &zone, StatMask::FULL)
+}
+
+#[test]
+fn rewrites_large_list_contains_to_bounds() -> VortexResult<()> {
+    let scope = structural_scope();
     let elems = (0..20)
         .rev()
         .map(|v| Scalar::from(Some(v)))
@@ -790,91 +833,118 @@ fn rewrites_pruning_structural_invariants() -> VortexResult<()> {
         .collect();
     let big_list = Scalar::list(Arc::new(prim(PType::I32, Nullable)), elems, NonNullable);
     assert_eq!(
-        falsify(&fn_expr::list_contains(lit(big_list), col("a")))?,
-        Some(bind(vortex_expr::or(
-            vortex_expr::lt(stat(col("a"), Stat::Max), lit(Scalar::from(Some(0i32)))),
-            vortex_expr::gt(stat(col("a"), Stat::Min), lit(Scalar::from(Some(19i32))))
-        ))?)
+        fn_expr::list_contains(lit(big_list), col("a"))
+            .bind(&scope)?
+            .falsify(&SESSION)?,
+        Some(
+            vortex_expr::or(
+                vortex_expr::lt(
+                    stat_expr_for(col("a"), Stat::Max),
+                    lit(Scalar::from(Some(0i32))),
+                ),
+                vortex_expr::gt(
+                    stat_expr_for(col("a"), Stat::Min),
+                    lit(Scalar::from(Some(19i32))),
+                ),
+            )
+            .bind(&scope)?
+        )
     );
+    Ok(())
+}
 
-    // Like rewrites: prefix, escaped prefix, exact, and conservative declines.
-    let (s_min, s_max) = (stat(col("s"), Stat::Min), stat(col("s"), Stat::Max));
-    for (pat, exp) in [
-        (
-            "prefix%",
-            vortex_expr::or(
-                vortex_expr::gt_eq(s_min.clone(), lit("prefiy")),
-                vortex_expr::lt(s_max.clone(), lit("prefix")),
-            ),
-        ),
-        (
-            r"\%%",
-            vortex_expr::or(
-                vortex_expr::gt_eq(s_min.clone(), lit("&")),
-                vortex_expr::lt(s_max.clone(), lit("%")),
-            ),
-        ),
-        (
-            "exact",
-            vortex_expr::or(
-                vortex_expr::gt(s_min, lit("exact")),
-                vortex_expr::lt(s_max, lit("exact")),
-            ),
-        ),
-    ] {
-        assert_eq!(
-            falsify(&fn_expr::like(col("s"), lit(pat)))?,
-            Some(bind(exp)?)
-        );
-    }
-    let neg_like = Like.new_expr(
+#[rstest]
+#[case::prefix(
+    fn_expr::like(col("s"), lit("prefix%")),
+    Some(vortex_expr::or(
+        vortex_expr::gt_eq(stat_expr_for(col("s"), Stat::Min), lit("prefiy")),
+        vortex_expr::lt(stat_expr_for(col("s"), Stat::Max), lit("prefix")),
+    ))
+)]
+#[case::escaped_prefix(
+    fn_expr::like(col("s"), lit(r"\%%")),
+    Some(vortex_expr::or(
+        vortex_expr::gt_eq(stat_expr_for(col("s"), Stat::Min), lit("&")),
+        vortex_expr::lt(stat_expr_for(col("s"), Stat::Max), lit("%")),
+    ))
+)]
+#[case::exact(
+    fn_expr::like(col("s"), lit("exact")),
+    Some(vortex_expr::or(
+        vortex_expr::gt(stat_expr_for(col("s"), Stat::Min), lit("exact")),
+        vortex_expr::lt(stat_expr_for(col("s"), Stat::Max), lit("exact")),
+    ))
+)]
+#[case::suffix_declines(fn_expr::like(col("s"), lit("%suffix")), None)]
+#[case::negated_declines(
+    Like.new_expr(
         LikeOptions {
             negated: true,
             case_insensitive: false,
         },
         [col("s"), lit("exact")],
-    );
-    for e in [
-        fn_expr::like(col("s"), lit("%suffix")),
-        neg_like,
-        fn_expr::like(col("s"), col("s")),
-        fn_expr::like(col("s"), lit(Scalar::null(DType::Utf8(Nullable)))),
-    ] {
-        assert_eq!(falsify(&e)?, None);
-    }
+    ),
+    None,
+)]
+#[case::column_pattern_declines(fn_expr::like(col("s"), col("s")), None)]
+#[case::null_pattern_declines(
+    fn_expr::like(col("s"), lit(Scalar::null(DType::Utf8(Nullable)))),
+    None
+)]
+fn rewrites_like_falsifier(
+    #[case] expr: Expression,
+    #[case] expected: Option<Expression>,
+) -> VortexResult<()> {
+    let scope = structural_scope();
+    let expected = expected.map(|e| e.bind(&scope)).transpose()?;
+    assert_eq!(expr.bind(&scope)?.falsify(&SESSION)?, expected);
+    Ok(())
+}
 
-    // IsNan falsify & satisfy on nested nullable floats and NaN literals.
+#[test]
+fn rewrites_is_nan_falsifier_and_satisfier() -> VortexResult<()> {
+    let scope = structural_scope();
     let (nf, rc) = (get_item("x", col("n")), RowCount.new_expr(EmptyOptions, []));
     assert_eq!(
-        falsify(&fn_expr::is_nan(nf.clone()))?,
-        Some(bind(vortex_expr::or(
-            vortex_expr::eq(stat(nf.clone(), Stat::NaNCount), lit(0u64)),
-            vortex_expr::stats::all_non_nan(nf)
-        ))?)
+        fn_expr::is_nan(nf.clone())
+            .bind(&scope)?
+            .falsify(&SESSION)?,
+        Some(
+            vortex_expr::or(
+                vortex_expr::eq(stat_expr_for(nf.clone(), Stat::NaNCount), lit(0u64)),
+                vortex_expr::stats::all_non_nan(nf),
+            )
+            .bind(&scope)?
+        )
     );
     assert_eq!(
-        satisfy(&fn_expr::is_nan(col("f")))?,
-        Some(bind(vortex_expr::or(
-            vortex_expr::eq(stat(col("f"), Stat::NaNCount), rc.clone()),
-            vortex_expr::stats::all_nan(col("f"))
-        ))?)
+        fn_expr::is_nan(col("f")).bind(&scope)?.satisfy(&SESSION)?,
+        Some(
+            vortex_expr::or(
+                vortex_expr::eq(stat_expr_for(col("f"), Stat::NaNCount), rc.clone()),
+                vortex_expr::stats::all_nan(col("f")),
+            )
+            .bind(&scope)?
+        )
     );
     assert_eq!(
-        falsify(&fn_expr::is_nan(lit(f32::NAN)))?,
-        Some(bind(vortex_expr::or(
-            vortex_expr::eq(lit(1u64), lit(0u64)),
-            lit(false)
-        ))?)
+        fn_expr::is_nan(lit(f32::NAN))
+            .bind(&scope)?
+            .falsify(&SESSION)?,
+        Some(vortex_expr::or(vortex_expr::eq(lit(1u64), lit(0u64)), lit(false)).bind(&scope)?)
     );
     assert_eq!(
-        satisfy(&fn_expr::is_nan(lit(f32::NAN)))?,
-        Some(bind(vortex_expr::or(
-            vortex_expr::eq(lit(1u64), rc),
-            lit(true)
-        ))?)
+        fn_expr::is_nan(lit(f32::NAN))
+            .bind(&scope)?
+            .satisfy(&SESSION)?,
+        Some(vortex_expr::or(vortex_expr::eq(lit(1u64), rc), lit(true)).bind(&scope)?)
     );
+    Ok(())
+}
 
-    // DynamicComparison: int, float (all ops), and conservative decline for float Extension.
+#[test]
+fn rewrites_dynamic_comparison_int_and_extension() -> VortexResult<()> {
+    let scope = structural_scope();
     let dyn_gt = fn_expr::dynamic(
         CompareOperator::Gt,
         || Some(10i32.into()),
@@ -886,30 +956,14 @@ fn rewrites_pruning_structural_invariants() -> VortexResult<()> {
         .as_::<DynamicComparison>()
         .with_operator(CompareOperator::Lte, false);
     assert_eq!(
-        falsify(&dyn_gt)?,
-        Some(bind(
-            DynamicComparison.new_expr(opts, [stat(col("a"), Stat::Max)])
-        )?)
+        dyn_gt.bind(&scope)?.falsify(&SESSION)?,
+        Some(
+            DynamicComparison
+                .new_expr(opts, [stat_expr_for(col("a"), Stat::Max)])
+                .bind(&scope)?
+        )
     );
-    for op in [
-        CompareOperator::Gte,
-        CompareOperator::Lt,
-        CompareOperator::Lte,
-        CompareOperator::Eq,
-        CompareOperator::NotEq,
-    ] {
-        let e = fn_expr::dynamic(
-            op,
-            || Some(1.0f32.into()),
-            prim(PType::F32, NonNullable),
-            true,
-            col("f"),
-        );
-        assert_eq!(
-            falsify(&e)?.is_some(),
-            !matches!(op, CompareOperator::Eq | CompareOperator::NotEq)
-        );
-    }
+
     let dyn_ext = fn_expr::dynamic(
         CompareOperator::Gt,
         || ext_f64(2.0, NonNullable).into_value(),
@@ -917,6 +971,32 @@ fn rewrites_pruning_structural_invariants() -> VortexResult<()> {
         true,
         col("e_f"),
     );
-    assert_eq!(falsify(&dyn_ext)?, None);
+    assert_eq!(dyn_ext.bind(&scope)?.falsify(&SESSION)?, None);
+    Ok(())
+}
+
+#[rstest]
+#[case::gt(CompareOperator::Gt, true)]
+#[case::gte(CompareOperator::Gte, true)]
+#[case::lt(CompareOperator::Lt, true)]
+#[case::lte(CompareOperator::Lte, true)]
+#[case::eq(CompareOperator::Eq, false)]
+#[case::not_eq(CompareOperator::NotEq, false)]
+fn rewrites_dynamic_comparison_float_ops(
+    #[case] op: CompareOperator,
+    #[case] expects_falsifier: bool,
+) -> VortexResult<()> {
+    let scope = structural_scope();
+    let expr = fn_expr::dynamic(
+        op,
+        || Some(1.0f32.into()),
+        prim(PType::F32, NonNullable),
+        true,
+        col("f"),
+    );
+    assert_eq!(
+        expr.bind(&scope)?.falsify(&SESSION)?.is_some(),
+        expects_falsifier
+    );
     Ok(())
 }
