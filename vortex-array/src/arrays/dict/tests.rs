@@ -37,7 +37,7 @@ fn repeated_dictionary_codes_cross_blocks_and_skip_empty_runs() -> VortexResult<
     )?;
     let table = buffer![5u32, 9].into_array();
     let dict = DictArray::try_new(codes.into_array(), table)?.into_array();
-    let mut ctx = SESSION.create_execution_ctx().with_block_fusion(true);
+    let mut ctx = SESSION.create_execution_ctx();
     let actual = dict.execute::<PrimitiveArray>(&mut ctx)?;
     let expected = PrimitiveArray::from_iter(
         std::iter::repeat_n(5u32, 1025).chain(std::iter::repeat_n(9u32, 1047)),
@@ -59,7 +59,7 @@ fn repeated_dictionary_codes_check_declared_length() -> VortexResult<()> {
             declared_len,
         )?;
         let dict = DictArray::try_new(codes.into_array(), buffer![99u32].into_array())?;
-        let mut ctx = SESSION.create_execution_ctx().with_block_fusion(true);
+        let mut ctx = SESSION.create_execution_ctx();
         let err = dict
             .into_array()
             .execute::<PrimitiveArray>(&mut ctx)

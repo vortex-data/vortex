@@ -156,8 +156,7 @@ impl VTable for Dict {
             return Ok(ExecutionResult::done(Canonical::empty(&result_dtype)));
         }
 
-        if ctx.block_fusion_enabled()
-            && !array.codes().is::<Primitive>()
+        if !array.codes().is::<Primitive>()
             && let Some(source) = super::block::source(array.as_view())
         {
             let result = BlockProgram::new(source, array.dtype().as_ptype(), array.len())
@@ -230,7 +229,7 @@ impl VTable for Dict {
 
         let result = take_canonical(values.as_::<AnyCanonical>(), codes.as_::<Primitive>(), ctx)?
             .into_array();
-        if ctx.block_fusion_enabled() && super::block::can_source(&codes, &values) {
+        if super::block::can_source(&codes, &values) {
             super::take::propagate_take_stats(&values, &result, &codes)?;
         }
         Ok(ExecutionResult::done(result))

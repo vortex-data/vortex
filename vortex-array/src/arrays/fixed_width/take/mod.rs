@@ -128,8 +128,7 @@ pub(crate) fn take<V: FixedWidthArray>(
         vortex_bail!("Invalid indices dtype: {}", indices.dtype())
     }
 
-    if ctx.block_fusion_enabled()
-        && !indices.is::<Primitive>()
+    if !indices.is::<Primitive>()
         && let Some(values) = array.array().as_opt::<Primitive>()
         && let Some(result) = block::take_blocks(values, indices, ctx)?
     {

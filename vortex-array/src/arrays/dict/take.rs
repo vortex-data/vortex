@@ -204,9 +204,7 @@ where
         }
         // Dict::execute handles this lookup at the root. Leaving the dictionary intact lets
         // a waiting spine parent consume the lookup block by block.
-        if parent.len() > MAX_UNFUSED_LEN
-            && ctx.block_fusion_enabled()
-            && super::block::can_source(parent.codes(), array.array())
+        if parent.len() > MAX_UNFUSED_LEN && super::block::can_source(parent.codes(), array.array())
         {
             return Ok(None);
         }
