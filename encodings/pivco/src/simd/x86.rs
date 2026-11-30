@@ -5,7 +5,11 @@
 
 //! `x86_64` runtime-dispatched AVX2 + POPCNT SIMD decode kernels for `vortex-pivco`.
 
-#![expect(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
 
 use core::arch::x86_64::__m128i;
 use core::arch::x86_64::__m256i;
@@ -16,6 +20,8 @@ use core::arch::x86_64::_mm_cmpeq_epi8;
 use core::arch::x86_64::_mm_load_si128;
 use core::arch::x86_64::_mm_loadl_epi64;
 use core::arch::x86_64::_mm_loadu_si128;
+use core::arch::x86_64::_mm_min_epu8;
+use core::arch::x86_64::_mm_movemask_epi8;
 use core::arch::x86_64::_mm_mullo_epi16;
 use core::arch::x86_64::_mm_or_si128;
 use core::arch::x86_64::_mm_packus_epi16;
@@ -29,35 +35,48 @@ use core::arch::x86_64::_mm_shuffle_epi8;
 use core::arch::x86_64::_mm_slli_epi16;
 use core::arch::x86_64::_mm_slli_si128;
 use core::arch::x86_64::_mm_srli_epi16;
+use core::arch::x86_64::_mm_srli_si128;
 use core::arch::x86_64::_mm_srlv_epi32;
+use core::arch::x86_64::_mm_storel_epi64;
 use core::arch::x86_64::_mm_storeu_si128;
 use core::arch::x86_64::_mm_xor_si128;
 use core::arch::x86_64::_mm256_add_epi8;
 use core::arch::x86_64::_mm256_and_si256;
+use core::arch::x86_64::_mm256_andnot_si256;
 use core::arch::x86_64::_mm256_blend_epi32;
 use core::arch::x86_64::_mm256_blendv_epi8;
 use core::arch::x86_64::_mm256_broadcastq_epi64;
 use core::arch::x86_64::_mm256_broadcastsi128_si256;
 use core::arch::x86_64::_mm256_castsi128_si256;
+use core::arch::x86_64::_mm256_castsi256_si128;
 use core::arch::x86_64::_mm256_cmpeq_epi8;
+use core::arch::x86_64::_mm256_extracti128_si256;
 use core::arch::x86_64::_mm256_inserti128_si256;
 use core::arch::x86_64::_mm256_loadu_si256;
+use core::arch::x86_64::_mm256_madd_epi16;
+use core::arch::x86_64::_mm256_maddubs_epi16;
 use core::arch::x86_64::_mm256_movemask_epi8;
 use core::arch::x86_64::_mm256_or_si256;
 use core::arch::x86_64::_mm256_permute2x128_si256;
 use core::arch::x86_64::_mm256_set1_epi8;
+use core::arch::x86_64::_mm256_set1_epi16;
 use core::arch::x86_64::_mm256_set1_epi32;
+use core::arch::x86_64::_mm256_set1_epi64x;
 use core::arch::x86_64::_mm256_setr_epi8;
 use core::arch::x86_64::_mm256_setzero_si256;
 use core::arch::x86_64::_mm256_shuffle_epi8;
 use core::arch::x86_64::_mm256_srli_epi16;
+use core::arch::x86_64::_mm256_srli_epi64;
 use core::arch::x86_64::_mm256_storeu_si256;
+use core::arch::x86_64::_mm256_sub_epi8;
 use core::arch::x86_64::_mm256_unpackhi_epi8;
 use core::arch::x86_64::_mm256_unpacklo_epi8;
 use core::arch::x86_64::_mm256_xor_si256;
 use core::arch::x86_64::_popcnt64;
 use std::sync::LazyLock;
 
+use super::COMPRESS_LEFT_TAB;
+use super::COMPRESS_RIGHT_TAB;
 use super::POPCNT8;
 use super::X86_MERGE_SHUF0;
 use super::X86_MERGE_SHUF1;
@@ -568,4 +587,168 @@ pub(super) unsafe fn pack_64_bytes01_avx2(chunk64: &[u8]) -> u64 {
     let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(v0, one), one)) as u32;
     let m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(v1, one), one)) as u32;
     u64::from(m0) | (u64::from(m1) << 32)
+}
+
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn partition_ranks_avx2(
+    ranks: &[u8],
+    pivot_rank: u8,
+    bm_out: &mut [u8],
+    left_out: &mut [u8],
+    right_out: &mut [u8],
+) -> usize {
+    let len = ranks.len();
+    let vpivot = _mm_set1_epi8(pivot_rank as i8);
+    let r_ptr = ranks.as_ptr();
+    let l_dst = left_out.as_mut_ptr();
+    let r_dst = right_out.as_mut_ptr();
+    let mut lc = 0usize;
+    let mut rc = 0usize;
+    let mut idx = 0usize;
+
+    while idx + 16 <= len {
+        let vec = unsafe { _mm_loadu_si128(r_ptr.add(idx).cast()) };
+        // Unsigned `vec >= vpivot` iff `min_epu8(vec, vpivot) == vpivot`.
+        let cmp = _mm_cmpeq_epi8(_mm_min_epu8(vec, vpivot), vpivot);
+        let m16 = _mm_movemask_epi8(cmp) as u32;
+        let m0 = (m16 & 0xFF) as usize;
+        let m1 = ((m16 >> 8) & 0xFF) as usize;
+        bm_out[idx >> 3] = m0 as u8;
+        bm_out[(idx >> 3) + 1] = m1 as u8;
+
+        let l_shuf0 = unsafe { _mm_loadl_epi64(COMPRESS_LEFT_TAB.0[m0].as_ptr().cast()) };
+        let r_shuf0 = unsafe { _mm_loadl_epi64(COMPRESS_RIGHT_TAB.0[m0].as_ptr().cast()) };
+        unsafe {
+            _mm_storel_epi64(l_dst.add(lc).cast(), _mm_shuffle_epi8(vec, l_shuf0));
+            _mm_storel_epi64(r_dst.add(rc).cast(), _mm_shuffle_epi8(vec, r_shuf0));
+        }
+        let pop0 = usize::from(POPCNT8[m0]);
+        lc += 8 - pop0;
+        rc += pop0;
+
+        let vhi = _mm_srli_si128::<8>(vec);
+        let l_shuf1 = unsafe { _mm_loadl_epi64(COMPRESS_LEFT_TAB.0[m1].as_ptr().cast()) };
+        let r_shuf1 = unsafe { _mm_loadl_epi64(COMPRESS_RIGHT_TAB.0[m1].as_ptr().cast()) };
+        unsafe {
+            _mm_storel_epi64(l_dst.add(lc).cast(), _mm_shuffle_epi8(vhi, l_shuf1));
+            _mm_storel_epi64(r_dst.add(rc).cast(), _mm_shuffle_epi8(vhi, r_shuf1));
+        }
+        let pop1 = usize::from(POPCNT8[m1]);
+        lc += 8 - pop1;
+        rc += pop1;
+
+        idx += 16;
+    }
+
+    if idx < len {
+        bm_out[idx >> 3..len.div_ceil(8)].fill(0);
+        while idx < len {
+            let rank = ranks[idx];
+            if rank >= pivot_rank {
+                bm_out[idx >> 3] |= 1u8 << (idx & 7);
+                right_out[rc] = rank;
+                rc += 1;
+            } else {
+                left_out[lc] = rank;
+                lc += 1;
+            }
+            idx += 1;
+        }
+    }
+    rc
+}
+
+/// AVX2 `vpmaddubsw` + `vpmaddwd` flat packer (`avx2_pack.h:60-93`).
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn pack_flat_codes_avx2(
+    depth: u8,
+    ranks: &[u8],
+    base_rank: u8,
+    out: &mut [u8],
+) -> usize {
+    let len = ranks.len();
+    let total_bytes = out.len();
+    let r_ptr = ranks.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let vbase = _mm256_set1_epi8(base_rank as i8);
+    let vmask = _mm256_set1_epi8(((1u8 << depth) - 1) as i8);
+    let mut idx = 0usize;
+
+    match depth {
+        2 | 3 | 5 | 6 => {
+            let d_u32 = u32::from(depth);
+            let d_usize = usize::from(depth);
+            let c0 = _mm256_set1_epi16(((1i16 << d_u32) << 8) | 1);
+            let c1 = _mm256_set1_epi32(((1i32 << (2 * d_u32)) << 16) | 1);
+            let c3 = _mm256_set1_epi64x((1i64 << (4 * d_u32)) - 1);
+            let compact = match depth {
+                2 => _mm256_setr_epi8(
+                    0, 1, 8, 9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 8, 9, -1, -1,
+                    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                ),
+                3 => _mm256_setr_epi8(
+                    0, 1, 2, 8, 9, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 2, 8, 9, 10,
+                    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                ),
+                5 => _mm256_setr_epi8(
+                    0, 1, 2, 3, 4, 8, 9, 10, 11, 12, -1, -1, -1, -1, -1, -1, 0, 1, 2, 3, 4, 8, 9,
+                    10, 11, 12, -1, -1, -1, -1, -1, -1,
+                ),
+                _ => _mm256_setr_epi8(
+                    0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, -1, -1, -1, -1, 0, 1, 2, 3, 4, 5, 8, 9,
+                    10, 11, 12, 13, -1, -1, -1, -1,
+                ),
+            };
+            while idx + 32 <= len && ((idx * d_usize) >> 3) + 2 * d_usize + 16 <= total_bytes {
+                let cb = _mm256_and_si256(
+                    _mm256_sub_epi8(unsafe { _mm256_loadu_si256(r_ptr.add(idx).cast()) }, vbase),
+                    vmask,
+                );
+                let mut val = _mm256_maddubs_epi16(c0, cb);
+                val = _mm256_madd_epi16(val, c1);
+                let shifted = match depth {
+                    2 => _mm256_srli_epi64::<24>(val),
+                    3 => _mm256_srli_epi64::<20>(val),
+                    5 => _mm256_srli_epi64::<12>(val),
+                    _ => _mm256_srli_epi64::<8>(val),
+                };
+                val = _mm256_or_si256(_mm256_and_si256(val, c3), _mm256_andnot_si256(c3, shifted));
+                let out_y = _mm256_shuffle_epi8(val, compact);
+                let outpos = (idx * d_usize) >> 3;
+                unsafe {
+                    _mm_storeu_si128(out_ptr.add(outpos).cast(), _mm256_castsi256_si128(out_y));
+                    _mm_storeu_si128(
+                        out_ptr.add(outpos + 2 * d_usize).cast(),
+                        _mm256_extracti128_si256::<1>(out_y),
+                    );
+                }
+                idx += 32;
+            }
+        }
+        4 => {
+            let c0 = _mm256_set1_epi16((16 << 8) | 1);
+            let compact = _mm256_setr_epi8(
+                0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1, 0, 2, 4, 6, 8, 10, 12,
+                14, -1, -1, -1, -1, -1, -1, -1, -1,
+            );
+            while idx + 32 <= len {
+                let cb = _mm256_and_si256(
+                    _mm256_sub_epi8(unsafe { _mm256_loadu_si256(r_ptr.add(idx).cast()) }, vbase),
+                    vmask,
+                );
+                let packed = _mm256_shuffle_epi8(_mm256_maddubs_epi16(c0, cb), compact);
+                let outpos = idx >> 1;
+                unsafe {
+                    _mm_storel_epi64(out_ptr.add(outpos).cast(), _mm256_castsi256_si128(packed));
+                    _mm_storel_epi64(
+                        out_ptr.add(outpos + 8).cast(),
+                        _mm256_extracti128_si256::<1>(packed),
+                    );
+                }
+                idx += 32;
+            }
+        }
+        _ => {}
+    }
+    idx
 }
