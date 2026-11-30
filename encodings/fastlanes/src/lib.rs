@@ -74,7 +74,7 @@ pub fn initialize(session: &VortexSession) {
     } else {
         bitpacked.plugin(BitPackedPlugin)
     };
-    session.install(bitpacking::register(bitpacked));
+    session.install(with_bitpacked_kernels(bitpacked));
 
     session.arrays().register(Delta);
     session.arrays().register(FoRPlugin);
