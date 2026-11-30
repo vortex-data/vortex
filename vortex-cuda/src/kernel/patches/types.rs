@@ -150,6 +150,24 @@ pub(crate) async fn load_device_patches(
         .await?
         .into_primitive();
 
+    // Capture `indices_base` for free while `chunk_offsets` is still on the host; device-resident
+    // `chunk_offsets` stay `None` so unsliced loads derive the base on the GPU and only
+    // `slice_device_patches` performs a 1-element D2H read.
+    let indices_base = if let Some(host_buf) = chunk_offsets.as_host_opt() {
+        let first_chunk_offset = if n_chunks == 0 {
+            0
+        } else {
+            decode_first_chunk_offset(host_buf, chunk_offset_ptype)?
+        };
+        Some(
+            first_chunk_offset
+                .checked_add(offset_within_chunk)
+                .ok_or_else(|| vortex_err!("patch indices_base overflow"))?,
+        )
+    } else {
+        None
+    };
+
     // Ensure all on device
     let chunk_offsets = ctx.ensure_on_device(chunk_offsets)?;
     let indices = ctx.ensure_on_device(indices)?;
@@ -166,7 +184,7 @@ pub(crate) async fn load_device_patches(
         offset_within_chunk,
         num_patches,
         n_chunks,
-        indices_base: None,
+        indices_base,
     })
 }
 
@@ -447,6 +465,10 @@ mod tests {
         };
 
         let mut device_patches = load_device_patches(&patches_to_load, &mut cuda_ctx).await?;
+        assert_eq!(
+            device_patches.indices_base.is_none(),
+            device_resident_chunk_offsets
+        );
         slice_device_patches(range2.clone(), &mut device_patches).await?;
 
         let chunk_offsets =
