@@ -21,14 +21,14 @@ use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
 use vortex_compressor::scheme::Child;
+use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
+use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
-use vortex_fastlanes::BitPacked;
-use vortex_fastlanes::BitPackedSlots;
 use vortex_fastlanes::FL_CHUNK_SIZE;
 use vortex_fastlanes::bitpack_compress::bitpack_encode_unchecked;
 use vortex_fastlanes::bitpacked_v1_id;
@@ -38,6 +38,8 @@ use crate::CascadingCompressor;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::SchemeExt;
+use crate::schemes::integer::IntDictScheme;
 use crate::schemes::patches::KeptPatches;
 
 /// ALPRD (ALP with Real Double) encoding variant.
@@ -62,6 +64,15 @@ impl Scheme for ALPRDScheme {
     /// Children: left_parts=0.
     fn num_children(&self) -> usize {
         1
+    }
+
+    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
+        // `left_parts` already holds `RDEncoder` dictionary codes (`0..8`), so wrapping it in
+        // `IntDict` adds a redundant dictionary layer that slows down `filter` and `scalar_at`.
+        vec![DescendantExclusion {
+            excluded: IntDictScheme.id(),
+            children: ChildSelection::One(0),
+        }]
     }
 
     fn expected_compression_ratio(
@@ -103,7 +114,7 @@ impl Scheme for ALPRDScheme {
 }
 
 /// Encodes `data` with ALP-RD, cascading `left_parts` through child 0 only when `cascade_left` is
-/// `true` and otherwise pre-bitpacking `left_parts` directly.
+/// `true` and otherwise falling back to `RDEncoder`'s fixed-width bit-packing.
 fn encode_alprd(
     scheme: &dyn Scheme,
     data: &ArrayAndStats,
@@ -116,42 +127,6 @@ fn encode_alprd(
         PType::F64 => RDEncoder::new(primitive_array.as_slice::<f64>()),
         ptype => vortex_panic!("cannot ALPRD compress ptype {ptype}"),
     };
-
-    if !cascade_left {
-        let alp_rd = encoder.encode(primitive_array);
-        let dtype = alp_rd.dtype().clone();
-        let right_bit_width = alp_rd.right_bit_width();
-        let ALPRDDataParts {
-            left_parts,
-            left_parts_patches,
-            left_parts_dictionary,
-            right_parts,
-        } = ALPRDArrayOwnedExt::into_data_parts(alp_rd);
-        vortex_ensure!(
-            left_parts.is::<BitPacked>(),
-            "ALP-RD left parts are {}, not bit-packed",
-            left_parts.encoding_id()
-        );
-        let validity = left_parts.validity()?;
-
-        // The patches are of the left parts, not of the input, so they stay inside ALP-RD.
-        let (patches, keep) = KeptPatches::interior(scheme, 1, left_parts_patches, exec_ctx)?;
-        return Ok(Encoded::new(Vec::new(), keep, move |children, _| {
-            let left_parts = with_compressed_validity(left_parts, children.validity()?)?;
-            patches.build(children, |patches| {
-                Ok(vortex_alp::ALPRD::try_new(
-                    dtype,
-                    left_parts,
-                    left_parts_dictionary,
-                    right_parts,
-                    right_bit_width,
-                    patches,
-                )?
-                .into_array())
-            })
-        })
-        .with_validity(validity));
-    }
 
     let left_bit_width = encoder.left_bit_width();
     let alp_rd = encoder.encode_unpacked_left(primitive_array);
@@ -172,63 +147,61 @@ fn encode_alprd(
 
     // The patches are of the left parts, not of the input, so they stay inside ALP-RD.
     let (patches, keep) = KeptPatches::interior(scheme, 1, left_parts_patches, exec_ctx)?;
-    Ok(Encoded::new(
-        vec![Child::new(scheme, 0, left_parts.clone())],
-        keep,
-        move |children, _| {
+    let compress = if cascade_left {
+        vec![Child::new(scheme, 0, left_parts.clone())]
+    } else {
+        Vec::new()
+    };
+    Ok(Encoded::new(compress, keep, move |children, _| {
+        let compressed_left = if cascade_left {
             let [compressed_left] = children.compressed::<1>()?;
-            let fallback_validity = children.validity()?;
+            Some(compressed_left)
+        } else {
+            None
+        };
+        let fallback_validity = children.validity()?;
 
-            // FastLanes packs `FL_CHUNK_SIZE` (1024) elements per chunk into `128 * bw` bytes.
-            let packed_payload_bytes = (left_parts.len().div_ceil(FL_CHUNK_SIZE)
-                * (FL_CHUNK_SIZE / 8)
-                * usize::from(left_bit_width)) as u64;
-            let fallback_validity_bytes = match &fallback_validity {
-                Validity::Array(bitmap) => bitmap.nbytes(),
-                _ => 0,
-            };
-            let fallback_nbytes = packed_payload_bytes + fallback_validity_bytes;
+        // FastLanes packs `FL_CHUNK_SIZE` (1024) elements per chunk into `128 * bw` bytes.
+        let packed_payload_bytes = (left_parts.len().div_ceil(FL_CHUNK_SIZE)
+            * (FL_CHUNK_SIZE / 8)
+            * usize::from(left_bit_width)) as u64;
+        let fallback_validity_bytes = match &fallback_validity {
+            Validity::Array(bitmap) => bitmap.nbytes(),
+            _ => 0,
+        };
+        let fallback_nbytes = packed_payload_bytes + fallback_validity_bytes;
 
-            let left_parts = if !compressed_left.is_canonical()
-                && compressed_left.nbytes() < fallback_nbytes
-                && compressed_left.dtype() == left_parts.dtype()
+        let left_parts = match compressed_left {
+            Some(compressed_left)
+                if !compressed_left.is_canonical()
+                    && compressed_left.nbytes() < fallback_nbytes
+                    && compressed_left.dtype() == left_parts.dtype() =>
             {
                 compressed_left
-            } else {
+            }
+            _ => {
                 let primitive_left = left_parts.downcast::<Primitive>();
                 let fallback_primitive =
                     PrimitiveArray::new(primitive_left.to_buffer::<u16>(), fallback_validity);
                 // SAFETY: `RDEncoder` guarantees all left-part codes fit in `left_bit_width`.
                 unsafe { bitpack_encode_unchecked(fallback_primitive, left_bit_width)? }
                     .into_array()
-            };
+            }
+        };
 
-            patches.build(children, |patches| {
-                Ok(vortex_alp::ALPRD::try_new(
-                    dtype,
-                    left_parts,
-                    left_parts_dictionary,
-                    right_parts,
-                    right_bit_width,
-                    patches,
-                )?
-                .into_array())
-            })
-        },
-    )
+        patches.build(children, |patches| {
+            Ok(vortex_alp::ALPRD::try_new(
+                dtype,
+                left_parts,
+                left_parts_dictionary,
+                right_parts,
+                right_bit_width,
+                patches,
+            )?
+            .into_array())
+        })
+    })
     .with_validity(validity))
-}
-
-/// Puts `validity`, the compressed form of the validity of the bit-packed `left_parts`, in place of
-/// their own.
-fn with_compressed_validity(left_parts: ArrayRef, validity: Validity) -> VortexResult<ArrayRef> {
-    if left_parts.slots()[BitPackedSlots::VALIDITY_CHILD].is_none() {
-        // An all-valid or non-nullable validity has no bitmap, so compression leaves it as it is.
-        return Ok(left_parts);
-    }
-    let bitmap = validity.to_array(left_parts.len());
-    // SAFETY: the bitmap is a compressed form of the one it replaces, which holds the same values.
-    unsafe { left_parts.with_slot(BitPackedSlots::VALIDITY_CHILD, bitmap) }
 }
 
 #[cfg(test)]
@@ -408,8 +381,8 @@ mod tests {
             .as_opt::<ALPRD>()
             .expect("expected ALPRD in default mode");
         assert!(
-            !default_alprd.left_parts().is::<BitPacked>(),
-            "expected cascaded non-BitPacked left_parts in default mode, got {}",
+            default_alprd.left_parts().is::<RunEnd>(),
+            "expected RunEnd left_parts in default mode, got {}",
             default_alprd.left_parts().encoding_id()
         );
 
