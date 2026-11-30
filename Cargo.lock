@@ -11832,6 +11832,7 @@ version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
  "fsst-rs",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "prost 0.14.6",
@@ -11854,6 +11855,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-buffer 60.2.0",
  "codspeed-divan-compat",
+ "hegeltest",
  "insta",
  "itertools 0.14.0",
  "jiff 1.0.3",
@@ -11906,8 +11908,6 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-file",
- "vortex-fsst",
- "vortex-functions",
  "vortex-io",
  "vortex-json",
  "vortex-mask",
@@ -12529,12 +12529,15 @@ dependencies = [
 name = "vortex-zigzag"
 version = "0.1.0"
 dependencies = [
+ "codspeed-divan-compat",
+ "mimalloc",
  "num-traits",
  "rstest",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
  "vortex-error",
+ "vortex-fastlanes",
  "vortex-mask",
  "vortex-session",
  "zigzag",

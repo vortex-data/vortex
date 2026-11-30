@@ -292,14 +292,20 @@ impl<T> Buffer<T> {
 
     /// Create a `Buffer<T>` zero-copy from a `ByteBuffer`.
     ///
+    /// Empty buffers return an unbacked [`Self::empty_aligned`] regardless of pointer alignment.
+    ///
     /// ## Panics
     ///
-    /// Panics if the buffer is not aligned to the given alignment, if the length is not a multiple
-    /// of the size of `T`, or if the given alignment is not aligned to that of `T`.
+    /// Panics if the given alignment is not aligned to that of `T`, or (for non-empty buffers) if
+    /// the buffer is not aligned to the given alignment or its length is not a multiple of the
+    /// size of `T`.
     pub fn from_byte_buffer_aligned(buffer: ByteBuffer, alignment: Alignment) -> Self {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
         if !alignment.is_aligned_to(Alignment::of::<T>()) {
             incompatible_scalar_alignment(alignment, Alignment::of::<T>());
+        }
+        if buffer.is_empty() {
+            return Self::empty_aligned(alignment);
         }
         if !alignment.is_ptr_aligned(buffer.as_ptr()) {
             buffer_not_aligned(alignment);
@@ -317,14 +323,20 @@ impl<T> Buffer<T> {
 
     /// Create a `Buffer<T>` zero-copy from a `Bytes`.
     ///
+    /// Empty inputs return an unbacked [`Self::empty_aligned`] regardless of pointer alignment.
+    ///
     /// ## Panics
     ///
-    /// Panics if the buffer is not aligned to the size of `T`, or the length is not a multiple of
-    /// the size of `T`.
+    /// Panics if the given alignment is not aligned to that of `T`, or (for non-empty inputs) if
+    /// the buffer is not aligned to the given alignment or its length is not a multiple of the
+    /// size of `T`.
     pub fn from_bytes_aligned(bytes: Bytes, alignment: Alignment) -> Self {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
         if !alignment.is_aligned_to(Alignment::of::<T>()) {
             incompatible_scalar_alignment(alignment, Alignment::of::<T>());
+        }
+        if bytes.is_empty() {
+            return Self::empty_aligned(alignment);
         }
         if !alignment.is_ptr_aligned(bytes.as_ptr()) {
             bytes_not_aligned(alignment);
@@ -505,19 +517,14 @@ impl<T> Buffer<T> {
     /// it has been taken from.
     ///
     /// # Panics:
-    /// Requires that the given sub slice is in fact contained within the Bytes buffer; otherwise this function will panic.
-    /// Also requires that the given alignment aligns to the type of slice and is smaller or equal to the buffers alignment
+    /// Requires that the given sub slice is in fact contained within the buffer and that
+    /// `alignment` aligns to `T`; otherwise this function will panic.
+    /// Empty subsets return an unbacked [`Self::empty_aligned`]. For non-empty subsets,
+    /// `alignment` must also be smaller than or equal to the buffer's alignment and the subset
+    /// pointer must be aligned to `alignment`.
     pub fn slice_ref_with_alignment(&self, subset: &[T], alignment: Alignment) -> Self {
         if !alignment.is_aligned_to(Alignment::of::<T>()) {
             vortex_panic!("slice_ref alignment must at least align to type T")
-        }
-
-        if !self.alignment.is_aligned_to(alignment) {
-            vortex_panic!("slice_ref subset alignment must at least align to the buffer alignment")
-        }
-
-        if !alignment.is_ptr_aligned(subset.as_ptr()) {
-            vortex_panic!("slice_ref subset must be aligned to {:?}", alignment);
         }
 
         let start = self.as_ptr().addr();
@@ -528,6 +535,18 @@ impl<T> Buffer<T> {
             .vortex_expect("slice_ref address overflow");
         if subset_start < start || subset_end > end {
             vortex_panic!("slice_ref subset must be contained in the buffer");
+        }
+
+        if subset.is_empty() {
+            return Self::empty_aligned(alignment);
+        }
+
+        if !self.alignment.is_aligned_to(alignment) {
+            vortex_panic!("slice_ref subset alignment must at least align to the buffer alignment")
+        }
+
+        if !alignment.is_ptr_aligned(subset.as_ptr()) {
+            vortex_panic!("slice_ref subset must be aligned to {:?}", alignment);
         }
 
         Self {
@@ -799,6 +818,9 @@ where
         let length = value.len();
         let alignment = Alignment::of::<T>();
         if std::mem::needs_drop::<T>() {
+            if length == 0 {
+                return Self::empty_aligned(alignment);
+            }
             // Keep the typed owner so its elements are dropped.
             Self {
                 ptr: NonNull::new(value.as_ptr().cast_mut())
@@ -834,6 +856,14 @@ impl Buf for ByteBuffer {
 
     #[inline]
     fn advance(&mut self, cnt: usize) {
+        if cnt == 0 {
+            return;
+        }
+        assert!(cnt <= self.length, "cannot advance past the buffer length");
+        if cnt == self.length {
+            *self = Self::empty_aligned(self.alignment);
+            return;
+        }
         if !self.alignment.is_offset_aligned(cnt) {
             vortex_panic!(
                 "Cannot advance buffer by {} items, resulting alignment is not {}",
@@ -841,7 +871,6 @@ impl Buf for ByteBuffer {
                 self.alignment
             );
         }
-        assert!(cnt <= self.length, "cannot advance past the buffer length");
         // SAFETY: cnt is within the initialized byte range.
         self.ptr = unsafe { self.ptr.add(cnt) };
         self.length -= cnt;
@@ -1652,5 +1681,174 @@ mod test {
             },
             "cannot advance past the buffer length",
         );
+    }
+
+    #[rstest]
+    #[case::u32_align(Alignment::of::<u32>())]
+    #[case::align_8(Alignment::new(8))]
+    #[case::align_64(Alignment::new(64))]
+    fn test_from_bytes_aligned_empty_accepts_unaligned_and_drops_backing(
+        #[case] alignment: Alignment,
+    ) {
+        struct DropOwner {
+            data: Vec<u8>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl AsRef<[u8]> for DropOwner {
+            fn as_ref(&self) -> &[u8] {
+                &self.data[1..1]
+            }
+        }
+
+        impl Drop for DropOwner {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let from_new_u32 = Buffer::<u32>::from_bytes_aligned(Bytes::new(), alignment);
+        assert!(from_new_u32.is_empty());
+        assert_eq!(from_new_u32.alignment(), alignment);
+        assert!(from_new_u32.is_aligned(alignment));
+        assert!(from_new_u32.backing.is_none());
+
+        let from_new_u8 = ByteBuffer::from_bytes_aligned(Bytes::new(), alignment);
+        assert!(from_new_u8.is_empty());
+        assert_eq!(from_new_u8.alignment(), alignment);
+        assert!(from_new_u8.is_aligned(alignment));
+        assert!(from_new_u8.backing.is_none());
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let empty_unaligned = Bytes::from_owner(DropOwner {
+            data: vec![1, 2, 3, 4],
+            drops: Arc::clone(&drops),
+        });
+        assert!(empty_unaligned.is_empty());
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        let from_slice = Buffer::<u32>::from_bytes_aligned(empty_unaligned, alignment);
+        assert!(from_slice.is_empty());
+        assert_eq!(from_slice.alignment(), alignment);
+        assert!(from_slice.is_aligned(alignment));
+        assert!(from_slice.backing.is_none());
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[rstest]
+    #[case::u32_align(Alignment::of::<u32>())]
+    #[case::align_64(Alignment::new(64))]
+    fn test_from_byte_buffer_aligned_empty_unaligned_drops_backing(#[case] alignment: Alignment) {
+        let base = ByteBuffer::copy_from_aligned([0u8; 8], Alignment::new(8));
+        let mut empty_unaligned = base.slice_unaligned(1..5);
+        empty_unaligned.clear();
+        assert_eq!(Arc::strong_count(base.backing.as_ref().unwrap()), 2);
+
+        let typed = Buffer::<u32>::from_byte_buffer_aligned(empty_unaligned, alignment);
+        assert!(typed.is_empty());
+        assert_eq!(typed.alignment(), alignment);
+        assert!(typed.is_aligned(alignment));
+        assert!(typed.backing.is_none());
+        assert_eq!(Arc::strong_count(base.backing.as_ref().unwrap()), 1);
+    }
+
+    #[rstest]
+    #[case::unaligned_len(Alignment::none(), 3)]
+    #[case::misaligned_tail(Alignment::new(4), 5)]
+    #[case::aligned_len(Alignment::new(8), 8)]
+    fn test_buf_advance_to_exhaustion_releases_backing_and_stays_aligned(
+        #[case] alignment: Alignment,
+        #[case] len: usize,
+    ) {
+        let base = ByteBuffer::copy_from_aligned(vec![1u8; len], alignment);
+        let mut cursor = base.clone();
+        assert_eq!(Arc::strong_count(base.backing.as_ref().unwrap()), 2);
+
+        cursor.advance(len);
+        assert!(cursor.is_empty());
+        assert_eq!(cursor.alignment(), alignment);
+        assert!(cursor.is_aligned(alignment));
+        assert!(cursor.backing.is_none());
+        assert_eq!(Arc::strong_count(base.backing.as_ref().unwrap()), 1);
+
+        let typed = Buffer::<u32>::from_byte_buffer(cursor);
+        assert!(typed.is_empty());
+        assert!(typed.is_aligned(Alignment::of::<u32>()));
+    }
+
+    #[rstest]
+    #[case::start(0)]
+    #[case::unaligned_mid(3)]
+    #[case::end(16)]
+    fn test_slice_ref_with_alignment_empty_releases_backing(#[case] offset: usize) {
+        let buf = ByteBuffer::copy_from_aligned([0u8; 16], Alignment::new(8));
+        let empty = buf.slice_ref_with_alignment(&buf[offset..offset], Alignment::new(64));
+
+        assert!(empty.is_empty());
+        assert_eq!(empty.alignment(), Alignment::new(64));
+        assert!(empty.is_aligned(Alignment::new(64)));
+        assert!(empty.backing.is_none());
+        assert_eq!(Arc::strong_count(buf.backing.as_ref().unwrap()), 1);
+        assert!(buf.try_into_mut().is_ok());
+    }
+
+    #[test]
+    fn test_empty_invalid_scalar_alignment_and_oob_still_panic() {
+        assert_panics_with(
+            || {
+                drop(Buffer::<u32>::from_bytes_aligned(
+                    Bytes::new(),
+                    Alignment::new(2),
+                ));
+            },
+            "must be compatible with the scalar type's alignment",
+        );
+        assert_panics_with(
+            || {
+                drop(Buffer::<u32>::from_byte_buffer_aligned(
+                    ByteBuffer::empty(),
+                    Alignment::new(2),
+                ));
+            },
+            "must be compatible with the scalar type's alignment",
+        );
+        assert_panics_with(
+            || {
+                let buf = buffer![1u32, 2];
+                drop(buf.slice_ref_with_alignment(&buf[0..0], Alignment::new(2)));
+            },
+            "slice_ref alignment must at least align to type T",
+        );
+        assert_panics_with(
+            || {
+                let buf = ByteBuffer::copy_from([0u8; 16]);
+                let other = [0u8; 4];
+                drop(buf.slice_ref_with_alignment(&other[0..0], Alignment::new(8)));
+            },
+            "slice_ref subset must be contained in the buffer",
+        );
+        assert_panics_with(
+            || {
+                let buf = ByteBuffer::copy_from([0u8; 16]);
+                drop(buf.slice_ref_with_alignment(&[], Alignment::new(8)));
+            },
+            "slice_ref subset must be contained in the buffer",
+        );
+    }
+
+    #[test]
+    fn test_buf_advance_zero_preserves_backing_after_clear() {
+        let mut buf = ByteBuffer::copy_from([1u8, 2, 3, 4]);
+        buf.clear();
+        buf.advance(0);
+        assert!(buf.backing.is_some());
+        assert!(buf.try_into_mut().is_ok());
+    }
+
+    #[test]
+    fn test_from_empty_vec_needs_drop_has_no_backing() {
+        let empty = Buffer::from(Vec::<String>::new());
+        assert!(empty.is_empty());
+        assert!(empty.backing.is_none());
     }
 }

@@ -18,6 +18,8 @@ use vortex_array::arrays::patched::PatchedArraySlotsExt;
 use vortex_array::arrays::slice::SliceKernel;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
@@ -232,6 +234,29 @@ fn serde_roundtrip(
     let read = roundtrip(&array)?;
     assert_eq!(read.encoding_id(), BitPackedPlugin.id());
     assert_arrays_eq!(read, values.slice(range)?, &mut ctx);
+    Ok(())
+}
+
+/// A corrupt file can name a non-primitive dtype for a v1 BitPacked array, which must fail to
+/// decode rather than panic.
+#[test]
+fn v1_rejects_non_primitive_dtype() -> VortexResult<()> {
+    let mut ctx = PLUGIN_SESSION.create_execution_ctx();
+    let values = PrimitiveArray::from_iter(0u32..3).into_array();
+    let array = BitPackedData::encode(&values, 2, &mut ctx)?.into_array();
+    let array_ctx = ArrayContext::empty();
+    let mut bytes = ByteBufferMut::empty();
+    for buffer in array.serialize(&array_ctx, &PLUGIN_SESSION, &SerializeOptions::default())? {
+        bytes.extend_from_slice(&buffer);
+    }
+
+    let result = SerializedArray::try_from(bytes.freeze())?.decode(
+        &DType::Bool(Nullability::NonNullable),
+        array.len(),
+        &ReadContext::new(array_ctx.to_ids()),
+        &PLUGIN_SESSION,
+    );
+    assert!(result.is_err());
     Ok(())
 }
 
