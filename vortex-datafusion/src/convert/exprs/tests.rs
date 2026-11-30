@@ -631,6 +631,38 @@ fn test_in_list_ast_and_arrow_types() -> anyhow::Result<()> {
         assert_native_matches_with_session(&session, expr, large_batch.clone(), false)?;
     }
 
+    // Untyped `ScalarValue::Null` in IN-list (not coerced by SQL) matches DataFusion.
+    let untyped_null_batch =
+        arrow_array::record_batch!(("a", Int32, vec![Some(1), Some(2), None]))?;
+    for negated in [false, true] {
+        for mixed in [false, true] {
+            for literal_input in [false, true] {
+                let mut list: Vec<Arc<dyn PhysicalExpr>> =
+                    vec![Arc::new(df_expr::Literal::new(ScalarValue::Null))];
+                if mixed {
+                    list.push(Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(1)))));
+                }
+                let value: Arc<dyn PhysicalExpr> = if literal_input {
+                    Arc::new(df_expr::Literal::new(ScalarValue::Int32(None)))
+                } else {
+                    Arc::new(df_expr::Column::new("a", 0))
+                };
+                let expr = Arc::new(df_expr::InListExpr::try_new(
+                    value,
+                    list,
+                    negated,
+                    &untyped_null_batch.schema(),
+                )?);
+                assert_native_matches_with_session(
+                    &session,
+                    expr,
+                    untyped_null_batch.clone(),
+                    true,
+                )?;
+            }
+        }
+    }
+
     // All supported Arrow ScalarValue data types (including Decimal32/64/256 & Dictionary).
     let type_cases = [
         (
