@@ -149,6 +149,10 @@ mod tests {
     use vortex_arrow::ExecuteArrowExt;
 
     use super::*;
+    use crate::BenchmarkDataset;
+    use crate::CompactionStrategy;
+    use crate::Format;
+    use crate::conversions::convert_benchmark_to_vortex;
     use crate::jsonbench::Shredding;
     use crate::jsonbench::inferred::InferredWriter;
 
@@ -199,6 +203,40 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(actual.value(row))?,
                 serde_json::from_str::<serde_json::Value>(expected)?
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_inferred_conversion_shreds_untyped_parquet() -> anyhow::Result<()> {
+        crate::enable_unstable_bench_variant_edition();
+        for shredding in [Shredding::Inferred, Shredding::None] {
+            let dir = tempfile::tempdir()?;
+            let input = dir.path().join("events.json.gz");
+            let parquet_dir = dir.path().join(Format::Parquet.name());
+            std::fs::create_dir(&parquet_dir)?;
+            let mut gz = GzEncoder::new(File::create(&input)?, Compression::default());
+            gz.write_all(b"{\"k\":1}\n{\"k\":2}\n")?;
+            gz.finish()?;
+            convert_json_to_parquet(&input, &parquet_dir.join("events.parquet"), None)?;
+            let dataset = BenchmarkDataset::JsonBench {
+                n_rows: 2,
+                shredding,
+            };
+            convert_benchmark_to_vortex(dir.path(), CompactionStrategy::Default, &dataset).await?;
+            let output = dir
+                .path()
+                .join(Format::OnDiskVortex.name())
+                .join("events.vortex");
+            let file = crate::SESSION
+                .open_options()
+                .open_buffer(std::fs::read(output)?)?;
+            let tree = file.footer().layout().display_tree().to_string();
+            assert_eq!(
+                tree.contains("vortex.variant"),
+                shredding == Shredding::Inferred,
+                "{tree}"
             );
         }
         Ok(())
