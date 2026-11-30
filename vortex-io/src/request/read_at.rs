@@ -35,6 +35,9 @@ use crate::VortexReadAt;
 ///
 /// Every session starts each fetch's read as it is submitted and hands completions back as they
 /// finish, without blocking. Optional hints are declined.
+///
+/// TODO(#12160): merge with the scan's segment service into one byte-range service that coalesces,
+/// caches and honours hints, so opened files and segments share one read path.
 pub struct ReadAtIoService {
     read: Arc<dyn VortexReadAt>,
 }

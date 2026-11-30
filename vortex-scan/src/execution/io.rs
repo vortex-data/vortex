@@ -50,6 +50,8 @@ pub(crate) fn segment_ranges(locations: &[SegmentLocation]) -> SegmentRanges {
 }
 
 /// Serves splits from any [`SegmentSource`], by segment id.
+///
+/// TODO(#12160): merge with `ReadAtIoService` into one byte-range service.
 pub(crate) struct SegmentScanIo {
     segments: Arc<dyn SegmentSource>,
     ranges: SegmentRanges,
