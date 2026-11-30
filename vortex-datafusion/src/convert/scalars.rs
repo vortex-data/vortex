@@ -469,409 +469,395 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::u8_some(Scalar::from(42u8), ScalarValue::UInt8(Some(42)))]
-    #[case::u8_null(
-        Scalar::null(DType::Primitive(PType::U8, Nullability::Nullable)),
-        ScalarValue::UInt8(None)
-    )]
-    #[case::u16_some(Scalar::from(1234u16), ScalarValue::UInt16(Some(1234)))]
-    #[case::u16_null(
-        Scalar::null(DType::Primitive(PType::U16, Nullability::Nullable)),
-        ScalarValue::UInt16(None)
-    )]
-    #[case::u32_some(Scalar::from(123456u32), ScalarValue::UInt32(Some(123456)))]
-    #[case::u32_null(
-        Scalar::null(DType::Primitive(PType::U32, Nullability::Nullable)),
-        ScalarValue::UInt32(None)
-    )]
-    #[case::u64_some(Scalar::from(12345678u64), ScalarValue::UInt64(Some(12345678)))]
-    #[case::u64_null(
-        Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
-        ScalarValue::UInt64(None)
-    )]
-    #[case::i8_some(Scalar::from(-42i8), ScalarValue::Int8(Some(-42)))]
-    #[case::i8_null(
-        Scalar::null(DType::Primitive(PType::I8, Nullability::Nullable)),
-        ScalarValue::Int8(None)
-    )]
-    #[case::i16_some(Scalar::from(-1234i16), ScalarValue::Int16(Some(-1234)))]
-    #[case::i16_null(
-        Scalar::null(DType::Primitive(PType::I16, Nullability::Nullable)),
-        ScalarValue::Int16(None)
-    )]
-    #[case::i32_some(Scalar::from(-123456i32), ScalarValue::Int32(Some(-123456)))]
-    #[case::i32_null(
-        Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
-        ScalarValue::Int32(None)
-    )]
-    #[case::i64_some(Scalar::from(-12345678i64), ScalarValue::Int64(Some(-12345678)))]
-    #[case::i64_null(
-        Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
-        ScalarValue::Int64(None)
-    )]
-    #[case::f32_some(Scalar::from(1.5f32), ScalarValue::Float32(Some(1.5)))]
-    #[case::f32_null(
-        Scalar::null(DType::Primitive(PType::F32, Nullability::Nullable)),
-        ScalarValue::Float32(None)
-    )]
-    #[case::f64_some(Scalar::from(2.5f64), ScalarValue::Float64(Some(2.5)))]
-    #[case::f64_null(
-        Scalar::null(DType::Primitive(PType::F64, Nullability::Nullable)),
-        ScalarValue::Float64(None)
-    )]
-    fn test_primitive_to_datafusion(
-        #[case] vortex_scalar: Scalar,
-        #[case] expected_df_scalar: ScalarValue,
-    ) {
-        let result = vortex_scalar.try_to_df().unwrap();
-        assert_eq!(result, expected_df_scalar);
+    #[test]
+    fn test_scalars_to_datafusion() {
+        let cases = [
+            (Scalar::from(42u8), ScalarValue::UInt8(Some(42))),
+            (
+                Scalar::null(DType::Primitive(PType::U8, Nullability::Nullable)),
+                ScalarValue::UInt8(None),
+            ),
+            (Scalar::from(1234u16), ScalarValue::UInt16(Some(1234))),
+            (
+                Scalar::null(DType::Primitive(PType::U16, Nullability::Nullable)),
+                ScalarValue::UInt16(None),
+            ),
+            (Scalar::from(123456u32), ScalarValue::UInt32(Some(123456))),
+            (
+                Scalar::null(DType::Primitive(PType::U32, Nullability::Nullable)),
+                ScalarValue::UInt32(None),
+            ),
+            (
+                Scalar::from(12345678u64),
+                ScalarValue::UInt64(Some(12345678)),
+            ),
+            (
+                Scalar::null(DType::Primitive(PType::U64, Nullability::Nullable)),
+                ScalarValue::UInt64(None),
+            ),
+            (Scalar::from(-42i8), ScalarValue::Int8(Some(-42))),
+            (
+                Scalar::null(DType::Primitive(PType::I8, Nullability::Nullable)),
+                ScalarValue::Int8(None),
+            ),
+            (Scalar::from(-1234i16), ScalarValue::Int16(Some(-1234))),
+            (
+                Scalar::null(DType::Primitive(PType::I16, Nullability::Nullable)),
+                ScalarValue::Int16(None),
+            ),
+            (Scalar::from(-123456i32), ScalarValue::Int32(Some(-123456))),
+            (
+                Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
+                ScalarValue::Int32(None),
+            ),
+            (
+                Scalar::from(-12345678i64),
+                ScalarValue::Int64(Some(-12345678)),
+            ),
+            (
+                Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable)),
+                ScalarValue::Int64(None),
+            ),
+            (Scalar::from(1.5f32), ScalarValue::Float32(Some(1.5))),
+            (
+                Scalar::null(DType::Primitive(PType::F32, Nullability::Nullable)),
+                ScalarValue::Float32(None),
+            ),
+            (Scalar::from(2.5f64), ScalarValue::Float64(Some(2.5))),
+            (
+                Scalar::null(DType::Primitive(PType::F64, Nullability::Nullable)),
+                ScalarValue::Float64(None),
+            ),
+            (Scalar::from(true), ScalarValue::Boolean(Some(true))),
+            (Scalar::from(false), ScalarValue::Boolean(Some(false))),
+            (
+                Scalar::null(DType::Bool(Nullability::Nullable)),
+                ScalarValue::Boolean(None),
+            ),
+            (Scalar::null(DType::Null), ScalarValue::Null),
+            (
+                Scalar::from("hello"),
+                ScalarValue::Utf8(Some("hello".to_string())),
+            ),
+            (
+                Scalar::null(DType::Utf8(Nullability::Nullable)),
+                ScalarValue::Utf8(None),
+            ),
+            (
+                Scalar::binary(
+                    ByteBuffer::from(vec![1u8, 2, 3, 4]),
+                    Nullability::NonNullable,
+                ),
+                ScalarValue::Binary(Some(vec![1u8, 2, 3, 4])),
+            ),
+            (
+                Scalar::null(DType::Binary(Nullability::Nullable)),
+                ScalarValue::Binary(None),
+            ),
+            (
+                Scalar::decimal(
+                    DecimalValue::I32(1234),
+                    DecimalDType::new(5, 2),
+                    Nullability::NonNullable,
+                ),
+                ScalarValue::Decimal32(Some(1234), 5, 2),
+            ),
+            (
+                Scalar::null(DType::Decimal(
+                    DecimalDType::new(5, 2),
+                    Nullability::Nullable,
+                )),
+                ScalarValue::Decimal32(None, 5, 2),
+            ),
+            (
+                Scalar::decimal(
+                    DecimalValue::I64(12345),
+                    DecimalDType::new(10, 2),
+                    Nullability::NonNullable,
+                ),
+                ScalarValue::Decimal64(Some(12345), 10, 2),
+            ),
+            (
+                Scalar::null(DType::Decimal(
+                    DecimalDType::new(10, 2),
+                    Nullability::Nullable,
+                )),
+                ScalarValue::Decimal64(None, 10, 2),
+            ),
+            (
+                Scalar::decimal(
+                    DecimalValue::I128(12345),
+                    DecimalDType::new(20, 2),
+                    Nullability::NonNullable,
+                ),
+                ScalarValue::Decimal128(Some(12345), 20, 2),
+            ),
+            (
+                Scalar::null(DType::Decimal(
+                    DecimalDType::new(20, 2),
+                    Nullability::Nullable,
+                )),
+                ScalarValue::Decimal128(None, 20, 2),
+            ),
+            (
+                Scalar::decimal(
+                    DecimalValue::I256(i256::from(arrow_i256::from_i128(12345))),
+                    DecimalDType::new(50, 10),
+                    Nullability::NonNullable,
+                ),
+                ScalarValue::Decimal256(Some(arrow_i256::from_i128(12345)), 50, 10),
+            ),
+            (
+                Scalar::null(DType::Decimal(
+                    DecimalDType::new(50, 10),
+                    Nullability::Nullable,
+                )),
+                ScalarValue::Decimal256(None, 50, 10),
+            ),
+        ];
+
+        for (vortex_scalar, expected_df_scalar) in cases {
+            assert_eq!(vortex_scalar.try_to_df().unwrap(), expected_df_scalar);
+        }
     }
 
-    #[rstest]
-    #[case::bool_some(Scalar::from(true), ScalarValue::Boolean(Some(true)))]
-    #[case::bool_some_false(Scalar::from(false), ScalarValue::Boolean(Some(false)))]
-    #[case::bool_null(
-        Scalar::null(DType::Bool(Nullability::Nullable)),
-        ScalarValue::Boolean(None)
-    )]
-    #[case::null_type(Scalar::null(DType::Null), ScalarValue::Null)]
-    fn test_bool_and_null_to_datafusion(
-        #[case] vortex_scalar: Scalar,
-        #[case] expected_df_scalar: ScalarValue,
-    ) {
-        let result = vortex_scalar.try_to_df().unwrap();
-        assert_eq!(result, expected_df_scalar);
-    }
+    #[test]
+    fn test_from_datafusion_scalars_and_temporals() {
+        let scalar_cases = [
+            (ScalarValue::Null, Scalar::null(DType::Null)),
+            (ScalarValue::Boolean(Some(true)), Scalar::from(true)),
+            (
+                ScalarValue::Boolean(None),
+                Scalar::null(DType::Bool(Nullability::Nullable)),
+            ),
+            (ScalarValue::Int32(Some(42)), Scalar::from(42i32)),
+            (
+                ScalarValue::Int32(None),
+                Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
+            ),
+            (ScalarValue::Float64(Some(2.5)), Scalar::from(2.5f64)),
+            (
+                ScalarValue::Float64(None),
+                Scalar::null(DType::Primitive(PType::F64, Nullability::Nullable)),
+            ),
+            (
+                ScalarValue::Utf8(Some("test".to_string())),
+                Scalar::from("test"),
+            ),
+            (
+                ScalarValue::Utf8(None),
+                Scalar::null(DType::Utf8(Nullability::Nullable)),
+            ),
+            (
+                ScalarValue::Binary(Some(vec![1, 2, 3])),
+                Scalar::binary(ByteBuffer::from(vec![1u8, 2, 3]), Nullability::Nullable),
+            ),
+            (
+                ScalarValue::Binary(None),
+                Scalar::null(DType::Binary(Nullability::Nullable)),
+            ),
+            (
+                ScalarValue::Decimal128(Some(12345), 10, 2),
+                Scalar::decimal(
+                    DecimalValue::I128(12345),
+                    DecimalDType::new(10, 2),
+                    Nullability::Nullable,
+                ),
+            ),
+            (
+                ScalarValue::Decimal128(None, 10, 2),
+                Scalar::null(DType::Decimal(
+                    DecimalDType::new(10, 2),
+                    Nullability::Nullable,
+                )),
+            ),
+            (
+                ScalarValue::Decimal256(Some(arrow_i256::from_i128(12345)), 50, 10),
+                Scalar::decimal(
+                    DecimalValue::I256(i256::from(12345i64)),
+                    DecimalDType::new(50, 10),
+                    Nullability::Nullable,
+                ),
+            ),
+            (
+                ScalarValue::Decimal256(None, 50, 10),
+                Scalar::null(DType::Decimal(
+                    DecimalDType::new(50, 10),
+                    Nullability::Nullable,
+                )),
+            ),
+        ];
+        for (df_scalar, expected) in scalar_cases {
+            let result = from_df(&df_scalar);
+            assert_eq!(result.dtype(), expected.dtype());
+            assert_eq!(result, expected);
+            assert_eq!(result.is_null(), expected.is_null());
+        }
 
-    #[rstest]
-    #[case::utf8_some(Scalar::from("hello"), ScalarValue::Utf8(Some("hello".to_string())))]
-    #[case::utf8_null(
-        Scalar::null(DType::Utf8(Nullability::Nullable)),
-        ScalarValue::Utf8(None)
-    )]
-    #[case::binary_some(
-        Scalar::binary(ByteBuffer::from(vec![1u8, 2, 3, 4]), Nullability::NonNullable),
-        ScalarValue::Binary(Some(vec![1u8, 2, 3, 4]))
-    )]
-    #[case::binary_null(
-        Scalar::null(DType::Binary(Nullability::Nullable)),
-        ScalarValue::Binary(None)
-    )]
-    fn test_string_and_binary_to_datafusion(
-        #[case] vortex_scalar: Scalar,
-        #[case] expected_df_scalar: ScalarValue,
-    ) {
-        let result = vortex_scalar.try_to_df().unwrap();
-        assert_eq!(result, expected_df_scalar);
-    }
-
-    #[rstest]
-    #[case::decimal32_some(
-        Scalar::decimal(
-            DecimalValue::I32(1234),
-            DecimalDType::new(5, 2),
-            Nullability::NonNullable
-        ),
-        ScalarValue::Decimal32(Some(1234), 5, 2)
-    )]
-    #[case::decimal32_null(
-        Scalar::null(DType::Decimal(DecimalDType::new(5, 2), Nullability::Nullable)),
-        ScalarValue::Decimal32(None, 5, 2)
-    )]
-    #[case::decimal64_some(
-        Scalar::decimal(
-            DecimalValue::I64(12345),
-            DecimalDType::new(10, 2),
-            Nullability::NonNullable
-        ),
-        ScalarValue::Decimal64(Some(12345), 10, 2)
-    )]
-    #[case::decimal64_null(
-        Scalar::null(DType::Decimal(DecimalDType::new(10, 2), Nullability::Nullable)),
-        ScalarValue::Decimal64(None, 10, 2)
-    )]
-    #[case::decimal128_some(
-        Scalar::decimal(
-            DecimalValue::I128(12345),
-            DecimalDType::new(20, 2),
-            Nullability::NonNullable
-        ),
-        ScalarValue::Decimal128(Some(12345), 20, 2)
-    )]
-    #[case::decimal128_null(
-        Scalar::null(DType::Decimal(DecimalDType::new(20, 2), Nullability::Nullable)),
-        ScalarValue::Decimal128(None, 20, 2)
-    )]
-    #[case::decimal256_some(
-        Scalar::decimal(
-            DecimalValue::I256(i256::from(arrow_i256::from_i128(12345))),
-            DecimalDType::new(50, 10),
-            Nullability::NonNullable
-        ),
-        ScalarValue::Decimal256(Some(arrow_i256::from_i128(12345)), 50, 10)
-    )]
-    #[case::decimal256_null(
-        Scalar::null(DType::Decimal(DecimalDType::new(50, 10), Nullability::Nullable)),
-        ScalarValue::Decimal256(None, 50, 10)
-    )]
-    fn test_decimal_to_datafusion(
-        #[case] vortex_scalar: Scalar,
-        #[case] expected_df_scalar: ScalarValue,
-    ) {
-        let result = vortex_scalar.try_to_df().unwrap();
-        assert_eq!(result, expected_df_scalar);
-    }
-
-    #[rstest]
-    #[case::from_df_null(ScalarValue::Null, Scalar::null(DType::Null))]
-    #[case::from_df_bool_some(ScalarValue::Boolean(Some(true)), Scalar::from(true))]
-    #[case::from_df_bool_null(
-        ScalarValue::Boolean(None),
-        Scalar::null(DType::Bool(Nullability::Nullable))
-    )]
-    #[case::from_df_i32_some(ScalarValue::Int32(Some(42)), Scalar::from(42i32))]
-    #[case::from_df_i32_null(
-        ScalarValue::Int32(None),
-        Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable))
-    )]
-    #[case::from_df_f64_some(ScalarValue::Float64(Some(2.5)), Scalar::from(2.5f64))]
-    #[case::from_df_f64_null(
-        ScalarValue::Float64(None),
-        Scalar::null(DType::Primitive(PType::F64, Nullability::Nullable))
-    )]
-    #[case::from_df_utf8_some(ScalarValue::Utf8(Some("test".to_string())), Scalar::from("test"))]
-    #[case::from_df_utf8_null(
-        ScalarValue::Utf8(None),
-        Scalar::null(DType::Utf8(Nullability::Nullable))
-    )]
-    #[case::from_df_binary_some(ScalarValue::Binary(Some(vec![1, 2, 3])), Scalar::binary(ByteBuffer::from(vec![1u8, 2, 3]), Nullability::Nullable))]
-    #[case::from_df_binary_null(
-        ScalarValue::Binary(None),
-        Scalar::null(DType::Binary(Nullability::Nullable))
-    )]
-    fn test_from_datafusion_scalars(
-        #[case] df_scalar: ScalarValue,
-        #[case] expected_vortex: Scalar,
-    ) {
-        let result = from_df(&df_scalar);
-        assert_eq!(result.dtype(), expected_vortex.dtype());
-        assert_eq!(result, expected_vortex);
-        assert_eq!(result.is_null(), expected_vortex.is_null());
-    }
-
-    #[rstest]
-    #[case::decimal128_some(ScalarValue::Decimal128(Some(12345), 10, 2))]
-    #[case::decimal128_null(ScalarValue::Decimal128(None, 10, 2))]
-    #[case::decimal256_some(ScalarValue::Decimal256(Some(arrow_i256::from_i128(12345)), 50, 10))]
-    #[case::decimal256_null(ScalarValue::Decimal256(None, 50, 10))]
-    fn test_from_datafusion_decimals(#[case] df_scalar: ScalarValue) {
-        let result = from_df(&df_scalar);
-        let expected = match &df_scalar {
-            ScalarValue::Decimal128(value, ..) => value
-                .map(|_| {
-                    Scalar::decimal(
-                        DecimalValue::I128(12345),
-                        DecimalDType::new(10, 2),
-                        Nullability::Nullable,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    Scalar::null(DType::Decimal(
-                        DecimalDType::new(10, 2),
-                        Nullability::Nullable,
-                    ))
-                }),
-            ScalarValue::Decimal256(value, ..) => value
-                .map(|_| {
-                    Scalar::decimal(
-                        DecimalValue::I256(i256::from(12345i64)),
-                        DecimalDType::new(50, 10),
-                        Nullability::Nullable,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    Scalar::null(DType::Decimal(
-                        DecimalDType::new(50, 10),
-                        Nullability::Nullable,
-                    ))
-                }),
-            _ => unreachable!(),
-        };
-        assert_eq!(result.dtype(), expected.dtype());
-        assert_eq!(result, expected);
-    }
-
-    #[rstest]
-    #[case::date32(ScalarValue::Date32(Some(18628)))] // 2021-01-01
-    #[case::date64(ScalarValue::Date64(Some(1609459200000)))] // 2021-01-01 in milliseconds
-    #[case::time32_second(ScalarValue::Time32Second(Some(3661)))] // 01:01:01
-    #[case::time32_millisecond(ScalarValue::Time32Millisecond(Some(3661000)))] // 01:01:01
-    #[case::time64_microsecond(ScalarValue::Time64Microsecond(Some(3661000000)))] // 01:01:01
-    #[case::time64_nanosecond(ScalarValue::Time64Nanosecond(Some(3661000000000)))] // 01:01:01
-    #[case::timestamp_second(ScalarValue::TimestampSecond(Some(1609459200), None))]
-    #[case::timestamp_millisecond(ScalarValue::TimestampMillisecond(Some(1609459200000), None))]
-    #[case::timestamp_microsecond(ScalarValue::TimestampMicrosecond(Some(1609459200000000), None))]
-    #[case::timestamp_nanosecond(ScalarValue::TimestampNanosecond(
-        Some(1609459200000000000),
-        None
-    ))]
-    fn test_from_datafusion_temporals(#[case] df_scalar: ScalarValue) {
-        let result = from_df(&df_scalar);
-        let (dtype, value) = match df_scalar {
-            ScalarValue::Date32(_) => (
+        let temporal_cases = [
+            (
+                ScalarValue::Date32(Some(18628)),
                 Date::new(TimeUnit::Days, Nullability::Nullable).erased(),
                 Scalar::from(18628i32),
             ),
-            ScalarValue::Date64(_) => (
+            (
+                ScalarValue::Date64(Some(1609459200000)),
                 Date::new(TimeUnit::Milliseconds, Nullability::Nullable).erased(),
                 Scalar::from(1609459200000i64),
             ),
-            ScalarValue::Time32Second(_) => (
+            (
+                ScalarValue::Time32Second(Some(3661)),
                 Time::new(TimeUnit::Seconds, Nullability::Nullable).erased(),
                 Scalar::from(3661i32),
             ),
-            ScalarValue::Time32Millisecond(_) => (
+            (
+                ScalarValue::Time32Millisecond(Some(3661000)),
                 Time::new(TimeUnit::Milliseconds, Nullability::Nullable).erased(),
                 Scalar::from(3661000i32),
             ),
-            ScalarValue::Time64Microsecond(_) => (
+            (
+                ScalarValue::Time64Microsecond(Some(3661000000)),
                 Time::new(TimeUnit::Microseconds, Nullability::Nullable).erased(),
                 Scalar::from(3661000000i64),
             ),
-            ScalarValue::Time64Nanosecond(_) => (
+            (
+                ScalarValue::Time64Nanosecond(Some(3661000000000)),
                 Time::new(TimeUnit::Nanoseconds, Nullability::Nullable).erased(),
                 Scalar::from(3661000000000i64),
             ),
-            ScalarValue::TimestampSecond(..) => (
+            (
+                ScalarValue::TimestampSecond(Some(1609459200), None),
                 Timestamp::new(TimeUnit::Seconds, Nullability::Nullable).erased(),
                 Scalar::from(1609459200i64),
             ),
-            ScalarValue::TimestampMillisecond(..) => (
+            (
+                ScalarValue::TimestampMillisecond(Some(1609459200000), None),
                 Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased(),
                 Scalar::from(1609459200000i64),
             ),
-            ScalarValue::TimestampMicrosecond(..) => (
+            (
+                ScalarValue::TimestampMicrosecond(Some(1609459200000000), None),
                 Timestamp::new(TimeUnit::Microseconds, Nullability::Nullable).erased(),
                 Scalar::from(1609459200000000i64),
             ),
-            ScalarValue::TimestampNanosecond(..) => (
+            (
+                ScalarValue::TimestampNanosecond(Some(1609459200000000000), None),
                 Timestamp::new(TimeUnit::Nanoseconds, Nullability::Nullable).erased(),
                 Scalar::from(1609459200000000000i64),
             ),
-            _ => unreachable!(),
-        };
-        let expected = Scalar::try_new(DType::Extension(dtype), value.into_value()).unwrap();
-        assert_eq!(result.dtype(), expected.dtype());
-        assert_eq!(result, expected);
+        ];
+        for (df_scalar, dtype, value) in temporal_cases {
+            let result = from_df(&df_scalar);
+            let expected = Scalar::try_new(DType::Extension(dtype), value.into_value()).unwrap();
+            assert_eq!(result.dtype(), expected.dtype());
+            assert_eq!(result, expected);
+        }
     }
 
-    #[rstest]
-    #[case::u32(Scalar::from(42u32))]
-    #[case::i64(Scalar::from(-123i64))]
-    #[case::f64(Scalar::from(2.5f64))]
-    #[case::bool(Scalar::from(true))]
-    #[case::utf8(Scalar::from("hello world"))]
-    #[case::null_type(Scalar::null(DType::Null))]
-    #[case::null_i32(Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)))]
-    #[case::decimal128(Scalar::decimal(
-        DecimalValue::I128(12345),
-        DecimalDType::new(10, 2),
-        Nullability::NonNullable
-    ))]
-    #[case::binary(Scalar::binary(ByteBuffer::from(vec![1u8, 2, 3, 4, 5]), Nullability::NonNullable))]
-    fn test_round_trip_conversions(#[case] original: Scalar) {
-        let df_scalar = original.try_to_df().unwrap();
-        let round_trip = from_df(&df_scalar);
-        assert_eq!(round_trip, original);
+    #[test]
+    fn test_round_trip_null_and_storage_variants() {
+        for original in [
+            Scalar::from(42u32),
+            Scalar::from(-123i64),
+            Scalar::from(2.5f64),
+            Scalar::from(true),
+            Scalar::from("hello world"),
+            Scalar::null(DType::Null),
+            Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
+            Scalar::decimal(
+                DecimalValue::I128(12345),
+                DecimalDType::new(10, 2),
+                Nullability::NonNullable,
+            ),
+            Scalar::binary(
+                ByteBuffer::from(vec![1u8, 2, 3, 4, 5]),
+                Nullability::NonNullable,
+            ),
+        ] {
+            let df_scalar = original.try_to_df().unwrap();
+            let round_trip = from_df(&df_scalar);
+            assert_eq!(round_trip, original);
+            assert!(original.dtype().eq_ignore_nullability(round_trip.dtype()));
+            assert_eq!(original.is_null(), round_trip.is_null());
+        }
 
-        // Check that core types match (ignoring nullability differences that can occur in round-trip)
-        assert!(
-            original.dtype().eq_ignore_nullability(round_trip.dtype()),
-            "DType mismatch for scalar: {:?} vs {:?}",
-            original.dtype(),
-            round_trip.dtype()
-        );
+        for (vortex_null, expected_df_null) in [
+            (Scalar::null(DType::Null), ScalarValue::Null),
+            (
+                Scalar::null(DType::Bool(Nullability::Nullable)),
+                ScalarValue::Boolean(None),
+            ),
+            (
+                Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
+                ScalarValue::Int32(None),
+            ),
+            (
+                Scalar::null(DType::Primitive(PType::F64, Nullability::Nullable)),
+                ScalarValue::Float64(None),
+            ),
+            (
+                Scalar::null(DType::Utf8(Nullability::Nullable)),
+                ScalarValue::Utf8(None),
+            ),
+            (
+                Scalar::null(DType::Binary(Nullability::Nullable)),
+                ScalarValue::Binary(None),
+            ),
+            (
+                Scalar::null(DType::Decimal(
+                    DecimalDType::new(20, 2),
+                    Nullability::Nullable,
+                )),
+                ScalarValue::Decimal128(None, 20, 2),
+            ),
+            (
+                Scalar::null(DType::Decimal(
+                    DecimalDType::new(10, 2),
+                    Nullability::Nullable,
+                )),
+                ScalarValue::Decimal64(None, 10, 2),
+            ),
+            (
+                Scalar::null(DType::Decimal(
+                    DecimalDType::new(5, 2),
+                    Nullability::Nullable,
+                )),
+                ScalarValue::Decimal32(None, 5, 2),
+            ),
+        ] {
+            assert_eq!(vortex_null.try_to_df().unwrap(), expected_df_null);
+            let back = from_df(&expected_df_null);
+            assert!(back.is_null());
+            assert_eq!(back.dtype(), vortex_null.dtype());
+        }
 
-        assert_eq!(
-            original.is_null(),
-            round_trip.is_null(),
-            "Null status mismatch for scalar: {:?}",
-            original
-        );
-    }
+        for variant in [
+            ScalarValue::Utf8(Some("test string".to_string())),
+            ScalarValue::Utf8View(Some("test string".to_string())),
+            ScalarValue::LargeUtf8(Some("test string".to_string())),
+        ] {
+            let result = from_df(&variant);
+            assert_eq!(result.dtype(), &DType::Utf8(Nullability::NonNullable));
+            assert_eq!(result.as_utf8().value().unwrap().as_str(), "test string");
+        }
 
-    #[rstest]
-    #[case::null_type(Scalar::null(DType::Null), ScalarValue::Null)]
-    #[case::null_bool(
-        Scalar::null(DType::Bool(Nullability::Nullable)),
-        ScalarValue::Boolean(None)
-    )]
-    #[case::null_i32(
-        Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
-        ScalarValue::Int32(None)
-    )]
-    #[case::null_f64(
-        Scalar::null(DType::Primitive(PType::F64, Nullability::Nullable)),
-        ScalarValue::Float64(None)
-    )]
-    #[case::null_utf8(
-        Scalar::null(DType::Utf8(Nullability::Nullable)),
-        ScalarValue::Utf8(None)
-    )]
-    #[case::null_binary(
-        Scalar::null(DType::Binary(Nullability::Nullable)),
-        ScalarValue::Binary(None)
-    )]
-    #[case::null_decimal128(
-        Scalar::null(DType::Decimal(DecimalDType::new(20, 2), Nullability::Nullable)),
-        ScalarValue::Decimal128(None, 20, 2)
-    )]
-    #[case::null_decimal64(
-        Scalar::null(DType::Decimal(DecimalDType::new(10, 2), Nullability::Nullable)),
-        ScalarValue::Decimal64(None, 10, 2)
-    )]
-    #[case::null_decimal32(
-        Scalar::null(DType::Decimal(DecimalDType::new(5, 2), Nullability::Nullable)),
-        ScalarValue::Decimal32(None, 5, 2)
-    )]
-    fn test_null_handling(#[case] vortex_null: Scalar, #[case] expected_df_null: ScalarValue) {
-        // Test Vortex -> DataFusion
-        let df_result = vortex_null.try_to_df().unwrap();
-        assert_eq!(df_result, expected_df_null);
-
-        // Test DataFusion -> Vortex
-        let vortex_result = from_df(&expected_df_null);
-        assert!(vortex_result.is_null());
-        assert_eq!(vortex_result.dtype(), vortex_null.dtype());
-    }
-
-    #[rstest]
-    #[case::utf8(ScalarValue::Utf8(Some("test string".to_string())))]
-    #[case::utf8_view(ScalarValue::Utf8View(Some("test string".to_string())))]
-    #[case::large_utf8(ScalarValue::LargeUtf8(Some("test string".to_string())))]
-    fn test_utf8_variants(#[case] variant: ScalarValue) {
-        let result = from_df(&variant);
-        assert_eq!(result.dtype(), &DType::Utf8(Nullability::NonNullable));
-        assert_eq!(result.as_utf8().value().unwrap().as_str(), "test string");
-    }
-
-    #[rstest]
-    #[case::binary(ScalarValue::Binary(Some(vec![1u8, 2, 3, 4, 5])))]
-    #[case::binary_view(ScalarValue::BinaryView(Some(vec![1u8, 2, 3, 4, 5])))]
-    #[case::large_binary(ScalarValue::LargeBinary(Some(vec![1u8, 2, 3, 4, 5])))]
-    #[case::fixed_size_binary(ScalarValue::FixedSizeBinary(5, Some(vec![1u8, 2, 3, 4, 5])))]
-    fn test_binary_variants(#[case] variant: ScalarValue) {
-        let result = from_df(&variant);
-        assert_eq!(result.dtype(), &DType::Binary(Nullability::Nullable));
-        let result_bytes: Vec<u8> = result
-            .as_binary()
-            .value()
-            .cloned()
-            .unwrap()
-            .into_bytes()
-            .into();
-        assert_eq!(result_bytes, vec![1u8, 2, 3, 4, 5]);
+        for variant in [
+            ScalarValue::Binary(Some(vec![1u8, 2, 3, 4, 5])),
+            ScalarValue::BinaryView(Some(vec![1u8, 2, 3, 4, 5])),
+            ScalarValue::LargeBinary(Some(vec![1u8, 2, 3, 4, 5])),
+            ScalarValue::FixedSizeBinary(5, Some(vec![1u8, 2, 3, 4, 5])),
+        ] {
+            let result = from_df(&variant);
+            assert_eq!(result.dtype(), &DType::Binary(Nullability::Nullable));
+            let result_bytes: Vec<u8> = result
+                .as_binary()
+                .value()
+                .cloned()
+                .unwrap()
+                .into_bytes()
+                .into();
+            assert_eq!(result_bytes, vec![1u8, 2, 3, 4, 5]);
+        }
     }
 
     /// A DataFusion struct whose child field carries Arrow extension metadata: the struct dtype
@@ -1039,46 +1025,47 @@ mod tests {
         ScalarValue::RunEndEncoded(run_ends_field, values_field, Box::new(value))
     }
 
-    #[rstest]
-    #[case::null(ScalarValue::Null, Scalar::null(DType::Null))]
-    #[case::bool_some(ScalarValue::Boolean(Some(true)), Scalar::from(true))]
-    #[case::bool_null(
-        ScalarValue::Boolean(None),
-        Scalar::null(DType::Bool(Nullability::Nullable))
-    )]
-    #[case::i32_some(ScalarValue::Int32(Some(42)), Scalar::from(42i32))]
-    #[case::i32_null(
-        ScalarValue::Int32(None),
-        Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable))
-    )]
-    #[case::utf8_some(
-        ScalarValue::Utf8(Some("test".to_string())),
-        Scalar::from("test")
-    )]
-    #[case::utf8_null(
-        ScalarValue::Utf8(None),
-        Scalar::null(DType::Utf8(Nullability::Nullable))
-    )]
-    #[case::binary_some(
-        ScalarValue::Binary(Some(vec![1, 2, 3])),
-        Scalar::binary(ByteBuffer::from(vec![1u8, 2, 3]), Nullability::Nullable)
-    )]
-    #[case::decimal128_some(
-        ScalarValue::Decimal128(Some(12345), 10, 2),
-        Scalar::decimal(
-            DecimalValue::I128(12345),
-            DecimalDType::new(10, 2),
-            Nullability::Nullable
-        )
-    )]
-    fn test_run_end_encoded_from_datafusion(
-        #[case] inner: ScalarValue,
-        #[case] expected_vortex: Scalar,
-    ) {
-        let result = from_df(&run_end_encoded(inner));
-        assert_eq!(result.dtype(), expected_vortex.dtype());
-        assert_eq!(result, expected_vortex);
-        assert_eq!(result.is_null(), expected_vortex.is_null());
+    #[test]
+    fn test_run_end_encoded_from_datafusion() {
+        let cases = [
+            (ScalarValue::Null, Scalar::null(DType::Null)),
+            (ScalarValue::Boolean(Some(true)), Scalar::from(true)),
+            (
+                ScalarValue::Boolean(None),
+                Scalar::null(DType::Bool(Nullability::Nullable)),
+            ),
+            (ScalarValue::Int32(Some(42)), Scalar::from(42i32)),
+            (
+                ScalarValue::Int32(None),
+                Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
+            ),
+            (
+                ScalarValue::Utf8(Some("test".to_string())),
+                Scalar::from("test"),
+            ),
+            (
+                ScalarValue::Utf8(None),
+                Scalar::null(DType::Utf8(Nullability::Nullable)),
+            ),
+            (
+                ScalarValue::Binary(Some(vec![1, 2, 3])),
+                Scalar::binary(ByteBuffer::from(vec![1u8, 2, 3]), Nullability::Nullable),
+            ),
+            (
+                ScalarValue::Decimal128(Some(12345), 10, 2),
+                Scalar::decimal(
+                    DecimalValue::I128(12345),
+                    DecimalDType::new(10, 2),
+                    Nullability::Nullable,
+                ),
+            ),
+        ];
+        for (inner, expected_vortex) in cases {
+            let result = from_df(&run_end_encoded(inner));
+            assert_eq!(result.dtype(), expected_vortex.dtype());
+            assert_eq!(result, expected_vortex);
+            assert_eq!(result.is_null(), expected_vortex.is_null());
+        }
     }
 
     /// A run-end-encoded scalar whose values are themselves dictionary-encoded, mirroring the

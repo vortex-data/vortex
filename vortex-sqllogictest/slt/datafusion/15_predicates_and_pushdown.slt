@@ -1,0 +1,731 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Predicate pushdown, IN/NOT IN, CASE short-circuiting, arithmetic, casts, and
+# timestamp truncation across pushdown=true and pushdown=false (and Scan V1/V2
+# via the sqllogictest runner).
+
+include ../setup.slt.no
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET vortex.predicate_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+# --- Core predicate, IN/NOT IN, arithmetic, CASE short-circuiting, and NOT ---
+
+statement ok
+COPY (
+    SELECT
+        CAST(id AS INT) AS id,
+        CAST(a AS INT) AS a,
+        CAST(b AS INT) AS b
+    FROM (VALUES
+        (0, 2147483647, 0),
+        (1, -2147483648, 0),
+        (2, 1, 1),
+        (3, 2, 2),
+        (4, NULL, 0),
+        (5, 4, 2)
+    ) AS t(id, a, b)
+) TO '${WORK_DIR}/pred_data.vortex'
+STORED AS VORTEX;
+
+statement ok
+CREATE EXTERNAL TABLE pred_pushdown (id INT NOT NULL, a INT, b INT NOT NULL)
+STORED AS vortex
+LOCATION '${WORK_DIR}/pred_data.vortex'
+OPTIONS(projection_pushdown 'true', predicate_pushdown 'true');
+
+statement ok
+CREATE EXTERNAL TABLE pred_no_pushdown (id INT NOT NULL, a INT, b INT NOT NULL)
+STORED AS vortex
+LOCATION '${WORK_DIR}/pred_data.vortex'
+OPTIONS(projection_pushdown 'false', predicate_pushdown 'false');
+
+# Modulo stays residual in DataFusion (verified via EXPLAIN).
+query TT
+EXPLAIN SELECT id, a FROM pred_pushdown WHERE CAST(a % 2 AS BIGINT) = 0 ORDER BY id;
+----
+logical_plan
+01)Sort: pred_pushdown.id ASC NULLS LAST
+02)--Filter: CAST(pred_pushdown.a AS Int64) % Int64(2) = Int64(0)
+03)----TableScan: pred_pushdown projection=[id, a], partial_filters=[CAST(pred_pushdown.a AS Int64) % Int64(2) = Int64(0)]
+physical_plan
+01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+02)--FilterExec: CAST(a@1 AS Int64) % 2 = 0
+03)----DataSourceExec: file_groups={1 group: [[${WORK_DIR}/pred_data.vortex]]}, projection=[id, a], file_type=vortex
+
+query II
+SELECT id, a FROM pred_pushdown WHERE CAST(a % 2 AS BIGINT) = 0 ORDER BY id;
+----
+1 -2147483648
+3 2
+5 4
+
+query II
+SELECT id, a FROM pred_no_pushdown WHERE CAST(a % 2 AS BIGINT) = 0 ORDER BY id;
+----
+1 -2147483648
+3 2
+5 4
+
+# IN / NOT IN with values, NULLs, duplicates, singletons, untyped NULL, and column members.
+query TT
+EXPLAIN SELECT id, a IN (1, 4, 5, 6, 7, NULL) AS member FROM pred_pushdown WHERE a NOT IN (1, 4, 5, 6, 7, 8);
+----
+logical_plan
+01)Projection: pred_pushdown.id, pred_pushdown.a IN ([Int32(1), Int32(4), Int32(5), Int32(6), Int32(7), Int32(NULL)]) AS member
+02)--Filter: pred_pushdown.a NOT IN ([Int32(1), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8)])
+03)----TableScan: pred_pushdown projection=[id, a], partial_filters=[pred_pushdown.a NOT IN ([Int32(1), Int32(4), Int32(5), Int32(6), Int32(7), Int32(8)])]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/pred_data.vortex]]}, projection=[id, a@1 IN (SET) ([1, 4, 5, 6, 7, NULL]) as member], file_type=vortex, predicate: a@1 NOT IN (SET) ([1, 4, 5, 6, 7, 8])
+
+query IB
+SELECT id, a IN (1, 4, 5, 6, 7, NULL) AS member FROM pred_pushdown ORDER BY id;
+----
+0 NULL
+1 NULL
+2 true
+3 NULL
+4 NULL
+5 true
+
+query IB
+SELECT id, a IN (1, 4, 5, 6, 7, NULL) AS member FROM pred_no_pushdown ORDER BY id;
+----
+0 NULL
+1 NULL
+2 true
+3 NULL
+4 NULL
+5 true
+
+query II
+SELECT id, a FROM pred_pushdown WHERE a NOT IN (1, 4, 5, 6, 7, 8) ORDER BY id;
+----
+0 2147483647
+1 -2147483648
+3 2
+
+query II
+SELECT id, a FROM pred_no_pushdown WHERE a NOT IN (1, 4, 5, 6, 7, 8) ORDER BY id;
+----
+0 2147483647
+1 -2147483648
+3 2
+
+query II
+SELECT id, a FROM pred_pushdown WHERE a NOT IN (1, 4, 5, 6, 7, NULL) ORDER BY id;
+----
+
+query II
+SELECT id, a FROM pred_pushdown WHERE a IN (1, 1, NULL, NULL) ORDER BY id;
+----
+2 1
+
+query II
+SELECT id, a FROM pred_pushdown WHERE a IN (NULL) ORDER BY id;
+----
+
+query II
+SELECT id, a FROM pred_pushdown WHERE a NOT IN (NULL) ORDER BY id;
+----
+
+query II
+SELECT id, a FROM pred_pushdown WHERE a IN (b, 4, 5, 6, 7, 8) ORDER BY id;
+----
+2 1
+3 2
+5 4
+
+query II
+SELECT id, a FROM pred_no_pushdown WHERE a IN (b, 4, 5, 6, 7, 8) ORDER BY id;
+----
+2 1
+3 2
+5 4
+
+# Arithmetic pushdown in projection and filter (add, sub, mul, div, projection alias).
+query TT
+EXPLAIN SELECT id, a + CAST(1 AS INT) AS n FROM pred_pushdown WHERE b * CAST(2 AS INT) = 4;
+----
+logical_plan
+01)Projection: pred_pushdown.id, pred_pushdown.a + Int32(1) AS n
+02)--Filter: pred_pushdown.b * Int32(2) = Int32(4)
+03)----TableScan: pred_pushdown projection=[id, a, b], partial_filters=[pred_pushdown.b * Int32(2) = Int32(4)]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/pred_data.vortex]]}, projection=[id, a@1 + 1 as n], file_type=vortex, predicate: b@2 * 2 = 4
+
+query II
+SELECT id, a + CAST(1 AS INT) AS n FROM pred_pushdown WHERE id > 1 ORDER BY id;
+----
+2 2
+3 3
+4 NULL
+5 5
+
+query II
+SELECT id, a - CAST(1 AS INT) AS n FROM pred_pushdown WHERE id > 1 ORDER BY id;
+----
+2 0
+3 1
+4 NULL
+5 3
+
+query II
+SELECT id, a * CAST(2 AS INT) AS n FROM pred_pushdown WHERE id > 1 ORDER BY id;
+----
+2 2
+3 4
+4 NULL
+5 8
+
+query I
+SELECT id FROM pred_pushdown WHERE b * CAST(2 AS INT) = 4 ORDER BY id;
+----
+3
+5
+
+query I
+SELECT id FROM pred_no_pushdown WHERE b * CAST(2 AS INT) = 4 ORDER BY id;
+----
+3
+5
+
+query III
+SELECT id, a + CAST(1 AS INT) AS a, abs(a) AS b FROM pred_pushdown WHERE id > 1 ORDER BY id;
+----
+2 2 1
+3 3 2
+4 NULL NULL
+5 5 4
+
+# Addition pushdown on TINYINT.
+statement ok
+CREATE EXTERNAL TABLE tiny_add (a TINYINT NOT NULL)
+STORED AS vortex
+LOCATION '${WORK_DIR}/tiny_add/';
+
+statement ok
+INSERT INTO tiny_add VALUES (0), (1), (2), (3), (4);
+
+query III
+SELECT a, a + 5 AS five, a + 6 AS six FROM tiny_add WHERE a + 5 > 7 ORDER BY a;
+----
+3 8 9
+4 9 10
+
+# Narrow cast falls back cleanly (error on i32::MAX -> TINYINT).
+statement error
+SELECT id, CAST(a AS TINYINT) AS n FROM pred_pushdown ORDER BY id;
+
+statement error
+SELECT id, CAST(a AS TINYINT) AS n FROM pred_no_pushdown ORDER BY id;
+
+# Unfiltered integer division: NULL / 0, non-zero divisors, 1 / 0 error, and i32::MIN / -1 overflow.
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, CAST(a AS INT) AS a, CAST(b AS INT) AS b
+    FROM (VALUES (0, NULL, 0), (1, 1, 1), (2, 2, 2), (3, 4, 2)) AS t(id, a, b)
+) TO '${WORK_DIR}/div_ok.vortex'
+STORED AS VORTEX;
+
+query TT
+EXPLAIN SELECT id, a / b AS q FROM '${WORK_DIR}/div_ok.vortex';
+----
+logical_plan
+01)Projection: ${WORK_DIR}/div_ok.vortex.id, ${WORK_DIR}/div_ok.vortex.a / ${WORK_DIR}/div_ok.vortex.b AS q
+02)--TableScan: ${WORK_DIR}/div_ok.vortex projection=[id, a, b]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/div_ok.vortex]]}, projection=[id, a@1 / b@2 as q], file_type=vortex
+
+query II
+SELECT id, a / b AS q FROM '${WORK_DIR}/div_ok.vortex' ORDER BY id;
+----
+0 NULL
+1 1
+2 1
+3 2
+
+statement ok
+COPY (
+    SELECT CAST(0 AS INT) AS id, CAST(1 AS INT) AS a, CAST(0 AS INT) AS b
+) TO '${WORK_DIR}/div_zero.vortex'
+STORED AS VORTEX;
+
+query TT
+EXPLAIN SELECT id, a / b AS q FROM '${WORK_DIR}/div_zero.vortex';
+----
+logical_plan
+01)Projection: ${WORK_DIR}/div_zero.vortex.id, ${WORK_DIR}/div_zero.vortex.a / ${WORK_DIR}/div_zero.vortex.b AS q
+02)--TableScan: ${WORK_DIR}/div_zero.vortex projection=[id, a, b]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/div_zero.vortex]]}, projection=[id, a@1 / b@2 as q], file_type=vortex
+
+statement error
+SELECT id, a / b AS q FROM '${WORK_DIR}/div_zero.vortex';
+
+statement ok
+COPY (
+    SELECT CAST(0 AS INT) AS id, CAST(-2147483648 AS INT) AS a, CAST(-1 AS INT) AS b
+) TO '${WORK_DIR}/div_overflow.vortex'
+STORED AS VORTEX;
+
+statement error
+SELECT id, a / b AS q FROM '${WORK_DIR}/div_overflow.vortex';
+
+# CASE WHEN short-circuiting (avoids division by zero in untaken branches).
+query TT
+EXPLAIN SELECT id, CASE WHEN b <> 0 THEN 12 / b ELSE 0 END AS n FROM pred_pushdown;
+----
+logical_plan
+01)Projection: pred_pushdown.id, CASE WHEN pred_pushdown.b != Int32(0) THEN Int64(12) / CAST(pred_pushdown.b AS Int64) ELSE Int64(0) END AS n
+02)--TableScan: pred_pushdown projection=[id, b]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/pred_data.vortex]]}, projection=[id, CASE WHEN b@2 != 0 THEN 12 / CAST(b@2 AS Int64) ELSE 0 END as n], file_type=vortex
+
+query TT
+EXPLAIN SELECT id FROM pred_pushdown WHERE CASE WHEN b <> 0 THEN 12 / b ELSE 0 END = 6;
+----
+logical_plan
+01)Projection: pred_pushdown.id
+02)--Filter: CASE WHEN pred_pushdown.b != Int32(0) THEN Int64(12) / CAST(pred_pushdown.b AS Int64) ELSE Int64(0) END = Int64(6)
+03)----TableScan: pred_pushdown projection=[id, b], partial_filters=[CASE WHEN pred_pushdown.b != Int32(0) THEN Int64(12) / CAST(pred_pushdown.b AS Int64) ELSE Int64(0) END = Int64(6)]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/pred_data.vortex]]}, projection=[id], file_type=vortex, predicate: CASE WHEN b@2 != 0 THEN 12 / CAST(b@2 AS Int64) ELSE 0 END = 6
+
+query II
+SELECT id, CASE WHEN b <> 0 THEN 12 / b ELSE 0 END AS n FROM pred_pushdown ORDER BY id;
+----
+0 0
+1 0
+2 12
+3 6
+4 0
+5 6
+
+query II
+SELECT id, CASE WHEN b <> 0 THEN 12 / b ELSE 0 END AS n FROM pred_no_pushdown ORDER BY id;
+----
+0 0
+1 0
+2 12
+3 6
+4 0
+5 6
+
+query I
+SELECT id FROM pred_pushdown WHERE CASE WHEN b <> 0 THEN 12 / b ELSE 0 END = 6 ORDER BY id;
+----
+3
+5
+
+query II
+SELECT id, CASE WHEN b = 0 THEN 0 ELSE 12 / b END AS n FROM pred_pushdown ORDER BY id;
+----
+0 0
+1 0
+2 12
+3 6
+4 0
+5 6
+
+query II
+SELECT id, CASE WHEN b = 0 THEN 0 WHEN 12 / b > 1 THEN 12 / b ELSE 1 END AS n FROM pred_pushdown ORDER BY id;
+----
+0 0
+1 0
+2 12
+3 6
+4 0
+5 6
+
+query II
+SELECT id, CASE WHEN b <> 0 THEN 12 / b END AS n FROM pred_pushdown ORDER BY id;
+----
+0 NULL
+1 NULL
+2 12
+3 6
+4 NULL
+5 6
+
+query II
+SELECT id, CASE WHEN a > 2 THEN a END AS n FROM pred_pushdown ORDER BY id;
+----
+0 2147483647
+1 NULL
+2 NULL
+3 NULL
+4 NULL
+5 4
+
+statement error
+SELECT id, CASE WHEN b = 0 THEN 12 / b ELSE 0 END AS n FROM pred_pushdown ORDER BY id;
+
+statement error
+SELECT id, CASE WHEN b = 0 THEN 12 / b ELSE 0 END AS n FROM pred_no_pushdown ORDER BY id;
+
+# Larger 512-row contiguous and interleaved CASE short-circuiting.
+statement ok
+COPY (
+    SELECT
+        i,
+        CASE i % 4 WHEN 0 THEN 0 WHEN 1 THEN 2 WHEN 2 THEN NULL ELSE -2 END AS inter,
+        CASE i / 128 WHEN 0 THEN 0 WHEN 1 THEN 2 WHEN 2 THEN NULL ELSE -2 END AS contig
+    FROM range(0, 512) AS t(i)
+) TO '${WORK_DIR}/case_512.vortex'
+STORED AS VORTEX;
+
+query II
+SELECT
+    SUM(CASE WHEN inter <> 0 THEN 12 / inter ELSE 0 END),
+    SUM(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END)
+FROM '${WORK_DIR}/case_512.vortex';
+----
+0 0
+
+# NOT over IN / comparison / boolean column and unprojected CAST filter.
+query IB
+SELECT id, NOT (a IN (1, 2, NULL)) AS n FROM pred_pushdown WHERE NOT (a = b) ORDER BY id;
+----
+0 NULL
+1 NULL
+5 NULL
+
+query I
+SELECT id FROM pred_pushdown WHERE CAST(a AS VARCHAR) = '1' ORDER BY id;
+----
+2
+
+# Decimal128 arithmetic (+, -, *, /).
+statement ok
+COPY (
+    SELECT
+        CAST(id AS INT) AS id,
+        CAST(a AS DECIMAL(12, 2)) AS a,
+        CAST(b AS DECIMAL(12, 2)) AS b
+    FROM (VALUES
+        (0, -12.00, -2.00),
+        (1, 0.00, 2.00),
+        (2, 12.00, 2.00),
+        (3, NULL, 0.00)
+    ) AS t(id, a, b)
+) TO '${WORK_DIR}/dec_arith.vortex'
+STORED AS VORTEX;
+
+query TT
+EXPLAIN SELECT id, a + b AS add_r, a - b AS sub_r, a * b AS mul_r, a / b AS div_r FROM '${WORK_DIR}/dec_arith.vortex';
+----
+logical_plan
+01)Projection: ${WORK_DIR}/dec_arith.vortex.id, ${WORK_DIR}/dec_arith.vortex.a + ${WORK_DIR}/dec_arith.vortex.b AS add_r, ${WORK_DIR}/dec_arith.vortex.a - ${WORK_DIR}/dec_arith.vortex.b AS sub_r, ${WORK_DIR}/dec_arith.vortex.a * ${WORK_DIR}/dec_arith.vortex.b AS mul_r, ${WORK_DIR}/dec_arith.vortex.a / ${WORK_DIR}/dec_arith.vortex.b AS div_r
+02)--TableScan: ${WORK_DIR}/dec_arith.vortex projection=[id, a, b]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/dec_arith.vortex]]}, projection=[id, a@1 + b@2 as add_r, a@1 - b@2 as sub_r, a@1 * b@2 as mul_r, a@1 / b@2 as div_r], file_type=vortex
+
+query IRRRR
+SELECT id, a + b, a - b, a * b, a / b FROM '${WORK_DIR}/dec_arith.vortex' ORDER BY id;
+----
+0 -14.00 -10.00 24.0000 6.000000
+1 2.00 -2.00 0.0000 0.000000
+2 14.00 10.00 24.0000 6.000000
+3 NULL NULL NULL NULL
+
+# --- Float arithmetic, casts, and IN/NOT IN with signed zeros, NaN, Infinity, and DBL_MAX ---
+
+statement ok
+COPY (
+    SELECT
+        id,
+        CAST(d AS DOUBLE) AS d,
+        CAST(f AS FLOAT) AS f,
+        CAST(rhs AS DOUBLE) AS rhs
+    FROM (VALUES
+        (0, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT), 0.0),
+        (1, 0.0, 0.0, 2.0),
+        (2, CAST('NaN' AS DOUBLE), CAST('NaN' AS FLOAT), 0.0),
+        (3, CAST('Infinity' AS DOUBLE), CAST('Infinity' AS FLOAT), CAST('-Infinity' AS DOUBLE)),
+        (4, 1.0, 1.0, 2.0),
+        (5, NULL, NULL, 0.0),
+        (6, CAST('1.7976931348623157e308' AS DOUBLE), CAST(1.0 AS FLOAT), CAST('1.7976931348623157e308' AS DOUBLE))
+    ) AS t(id, d, f, rhs)
+) TO '${WORK_DIR}/float_ops.vortex'
+STORED AS VORTEX;
+
+query TT
+EXPLAIN SELECT id, d + rhs AS add_r, d - rhs AS sub_r, d * rhs AS mul_r, d / rhs AS div_r FROM '${WORK_DIR}/float_ops.vortex';
+----
+logical_plan
+01)Projection: ${WORK_DIR}/float_ops.vortex.id, ${WORK_DIR}/float_ops.vortex.d + ${WORK_DIR}/float_ops.vortex.rhs AS add_r, ${WORK_DIR}/float_ops.vortex.d - ${WORK_DIR}/float_ops.vortex.rhs AS sub_r, ${WORK_DIR}/float_ops.vortex.d * ${WORK_DIR}/float_ops.vortex.rhs AS mul_r, ${WORK_DIR}/float_ops.vortex.d / ${WORK_DIR}/float_ops.vortex.rhs AS div_r
+02)--TableScan: ${WORK_DIR}/float_ops.vortex projection=[id, d, rhs]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/float_ops.vortex]]}, projection=[id, d@1 + rhs@3 as add_r, d@1 - rhs@3 as sub_r, d@1 * rhs@3 as mul_r, d@1 / rhs@3 as div_r], file_type=vortex
+
+query IRRRR
+SELECT id, d + rhs, d - rhs, d * rhs, d / rhs FROM '${WORK_DIR}/float_ops.vortex' ORDER BY id;
+----
+0 0 0 0 NaN
+1 2 -2 0 0
+2 NaN NaN NaN NaN
+3 NaN Infinity -Infinity NaN
+4 3 -1 2 0.5
+5 NULL NULL NULL NULL
+6 Infinity 0 Infinity 1
+
+query IR
+SELECT id, CAST(f AS DOUBLE) FROM '${WORK_DIR}/float_ops.vortex' ORDER BY id;
+----
+0 0
+1 0
+2 NaN
+3 Infinity
+4 1
+5 NULL
+6 1
+
+# Float IN / NOT IN treats -0.0 and +0.0 as equal and matches NaN/Infinity like DataFusion.
+query TT
+EXPLAIN SELECT id FROM '${WORK_DIR}/float_ops.vortex' WHERE d IN (0.0, CAST('Infinity' AS DOUBLE), CAST('NaN' AS DOUBLE));
+----
+logical_plan
+01)Projection: ${WORK_DIR}/float_ops.vortex.id
+02)--Filter: ${WORK_DIR}/float_ops.vortex.d IN ([Float64(0), Float64(inf), Float64(NaN)])
+03)----TableScan: ${WORK_DIR}/float_ops.vortex projection=[id, d], partial_filters=[${WORK_DIR}/float_ops.vortex.d IN ([Float64(0), Float64(inf), Float64(NaN)])]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/float_ops.vortex]]}, projection=[id], file_type=vortex, predicate: d@1 IN (SET) ([0, inf, NaN])
+
+query I
+SELECT id FROM '${WORK_DIR}/float_ops.vortex'
+WHERE d IN (0.0, CAST('Infinity' AS DOUBLE), CAST('NaN' AS DOUBLE))
+ORDER BY id;
+----
+0
+1
+2
+3
+
+query I
+SELECT id FROM '${WORK_DIR}/float_ops.vortex'
+WHERE d IN (CAST('-0.0' AS DOUBLE), 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
+ORDER BY id;
+----
+0
+1
+4
+
+query I
+SELECT id FROM '${WORK_DIR}/float_ops.vortex'
+WHERE d NOT IN (0.0, CAST('Infinity' AS DOUBLE), CAST('NaN' AS DOUBLE))
+ORDER BY id;
+----
+4
+6
+
+query I
+SELECT id FROM '${WORK_DIR}/float_ops.vortex'
+WHERE f IN (CAST(0.0 AS FLOAT), CAST('Infinity' AS FLOAT), CAST('NaN' AS FLOAT))
+ORDER BY id;
+----
+0
+1
+2
+3
+
+# --- Numeric widening casts & CAST(id AS VARCHAR) (#6211) ---
+
+statement ok
+COPY (
+    SELECT
+        id,
+        b,
+        i8,
+        i64,
+        u8,
+        u32,
+        u64
+    FROM (VALUES
+        (1, true, CAST(-128 AS TINYINT), CAST(-9223372036854775808 AS BIGINT), CAST(255 AS TINYINT UNSIGNED), CAST(4294967295 AS INT UNSIGNED), CAST(18446744073709551615 AS BIGINT UNSIGNED)),
+        (2, false, CAST(127 AS TINYINT), CAST(9007199254740993 AS BIGINT), CAST(0 AS TINYINT UNSIGNED), CAST(0 AS INT UNSIGNED), CAST(9007199254740993 AS BIGINT UNSIGNED)),
+        (3, NULL, NULL, NULL, NULL, NULL, NULL)
+    ) AS t(id, b, i8, i64, u8, u32, u64)
+) TO '${WORK_DIR}/num_casts.vortex'
+STORED AS VORTEX;
+
+query TT
+EXPLAIN SELECT
+    id,
+    CAST(b AS DOUBLE) AS bd,
+    CAST(i8 AS DOUBLE) AS i8d,
+    CAST(i64 AS DOUBLE) AS i64d,
+    CAST(u64 AS DOUBLE) AS u64d,
+    CAST(u8 AS SMALLINT) AS u8s,
+    CAST(u32 AS BIGINT) AS u32l,
+    CAST(id AS BIGINT) AS id64
+FROM '${WORK_DIR}/num_casts.vortex';
+----
+logical_plan
+01)Projection: ${WORK_DIR}/num_casts.vortex.id, CAST(${WORK_DIR}/num_casts.vortex.b AS Float64) AS bd, CAST(${WORK_DIR}/num_casts.vortex.i8 AS Float64) AS i8d, CAST(${WORK_DIR}/num_casts.vortex.i64 AS Float64) AS i64d, CAST(${WORK_DIR}/num_casts.vortex.u64 AS Float64) AS u64d, CAST(${WORK_DIR}/num_casts.vortex.u8 AS Int16) AS u8s, CAST(${WORK_DIR}/num_casts.vortex.u32 AS Int64) AS u32l, CAST(${WORK_DIR}/num_casts.vortex.id AS Int64) AS id64
+02)--TableScan: ${WORK_DIR}/num_casts.vortex projection=[id, b, i8, i64, u8, u32, u64]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/num_casts.vortex]]}, projection=[id, CAST(b@1 AS Float64) as bd, CAST(i8@2 AS Float64) as i8d, CAST(i64@3 AS Float64) as i64d, CAST(u64@6 AS Float64) as u64d, CAST(u8@4 AS Int16) as u8s, CAST(u32@5 AS Int64) as u32l, id@0 as id64], file_type=vortex
+
+query IRRRRIII
+SELECT
+    id,
+    CAST(b AS DOUBLE),
+    CAST(i8 AS DOUBLE),
+    CAST(i64 AS DOUBLE),
+    CAST(u64 AS DOUBLE),
+    CAST(u8 AS SMALLINT),
+    CAST(u32 AS BIGINT),
+    CAST(id AS BIGINT) AS id64
+FROM '${WORK_DIR}/num_casts.vortex'
+ORDER BY id;
+----
+1 1 -128 -9223372036854776000 18446744073709552000 255 4294967295 1
+2 0 127 9007199254740992 9007199254740992 0 0 2
+3 NULL NULL NULL NULL NULL NULL 3
+
+query T
+SELECT CAST(id AS VARCHAR) FROM '${WORK_DIR}/num_casts.vortex' WHERE id = 1;
+----
+1
+
+query I
+SELECT id FROM '${WORK_DIR}/num_casts.vortex' WHERE CAST(id AS VARCHAR) = '1';
+----
+1
+
+# --- Timestamp casts (truncation toward zero: -750_000 ns -> 0 ms, not -1 ms) ---
+
+statement ok
+COPY (
+    SELECT
+        id,
+        arrow_cast(ns, 'Timestamp(Nanosecond, Some("UTC"))') AS instant,
+        arrow_cast(ns, 'Timestamp(Nanosecond, None)') AS local_time
+    FROM (VALUES
+        (0, CAST(-750000 AS BIGINT)),
+        (1, CAST(0 AS BIGINT)),
+        (2, CAST(1000000000 AS BIGINT)),
+        (3, CAST(NULL AS BIGINT))
+    ) AS t(id, ns)
+) TO '${WORK_DIR}/ts_casts.vortex'
+STORED AS VORTEX;
+
+query TT
+EXPLAIN SELECT
+    id,
+    CAST(instant AS BIGINT) AS ticks,
+    CAST(local_time AS TIMESTAMP(3)) AS ms
+FROM '${WORK_DIR}/ts_casts.vortex';
+----
+logical_plan
+01)Projection: ${WORK_DIR}/ts_casts.vortex.id, CAST(${WORK_DIR}/ts_casts.vortex.instant AS Int64) AS ticks, CAST(${WORK_DIR}/ts_casts.vortex.local_time AS Timestamp(ms)) AS ms
+02)--TableScan: ${WORK_DIR}/ts_casts.vortex projection=[id, instant, local_time]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/ts_casts.vortex]]}, projection=[id, CAST(instant@1 AS Int64) as ticks, CAST(local_time@2 AS Timestamp(ms)) as ms], file_type=vortex
+
+query IIP
+SELECT
+    id,
+    CAST(instant AS BIGINT) AS ticks,
+    CAST(local_time AS TIMESTAMP(3)) AS ms
+FROM '${WORK_DIR}/ts_casts.vortex'
+ORDER BY id;
+----
+0 -750000 1970-01-01T00:00:00
+1 0 1970-01-01T00:00:00
+2 1000000000 1970-01-01T00:00:01
+3 NULL NULL
+
+query I
+SELECT id FROM '${WORK_DIR}/ts_casts.vortex'
+WHERE CAST(local_time AS TIMESTAMP(3)) = TIMESTAMP '1970-01-01 00:00:00'
+ORDER BY id;
+----
+0
+1
+
+# Coarser nullable table schema over a finer timestamp file exercises schema-adapter cast pushdown.
+statement ok
+CREATE EXTERNAL TABLE ts_coarser (id BIGINT NOT NULL, local_time TIMESTAMP(3))
+STORED AS vortex
+LOCATION '${WORK_DIR}/ts_casts.vortex';
+
+query TT
+EXPLAIN SELECT id, local_time FROM ts_coarser
+WHERE local_time = TIMESTAMP '1970-01-01 00:00:00';
+----
+logical_plan
+01)Filter: ts_coarser.local_time = TimestampMillisecond(0, None)
+02)--TableScan: ts_coarser projection=[id, local_time], partial_filters=[ts_coarser.local_time = TimestampMillisecond(0, None)]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/ts_casts.vortex]]}, projection=[id, local_time], file_type=vortex, predicate: local_time@1 = 0
+
+query IP
+SELECT id, local_time FROM ts_coarser
+WHERE local_time = TIMESTAMP '1970-01-01 00:00:00'
+ORDER BY id;
+----
+0 1970-01-01T00:00:00
+1 1970-01-01T00:00:00
+
+# --- Multi-type comparisons and IN-lists across plain SQL types ---
+
+statement ok
+COPY (
+    SELECT
+        id,
+        CAST(v AS TINYINT) AS c_i8,
+        CAST(v AS SMALLINT) AS c_i16,
+        CAST(v AS INT) AS c_i32,
+        CAST(v AS BIGINT) AS c_i64,
+        CAST(v AS TINYINT UNSIGNED) AS c_u8,
+        CAST(v AS SMALLINT UNSIGNED) AS c_u16,
+        CAST(v AS INT UNSIGNED) AS c_u32,
+        CAST(v AS BIGINT UNSIGNED) AS c_u64,
+        CAST(v AS DECIMAL(10, 2)) AS c_dec,
+        (v = 1) AS c_bool,
+        arrow_cast(v, 'Date32') AS c_date,
+        arrow_cast(CAST(v AS BIGINT), 'Time64(Nanosecond)') AS c_time,
+        s AS c_utf8,
+        arrow_cast(s, 'LargeUtf8') AS c_large_utf8,
+        arrow_cast(s, 'Utf8View') AS c_utf8_view,
+        CAST(s AS BINARY) AS c_bin,
+        arrow_cast(CAST(s AS BINARY), 'LargeBinary') AS c_large_bin,
+        arrow_cast(CAST(s AS BINARY), 'BinaryView') AS c_bin_view
+    FROM (VALUES
+        (0, 1, 'x'),
+        (1, 1, 'x'),
+        (2, NULL, NULL),
+        (3, 2, 'y'),
+        (4, 2, 'y'),
+        (5, 1, 'x')
+    ) AS t(id, v, s)
+) TO '${WORK_DIR}/multi_type_cmp.vortex'
+STORED AS VORTEX;
+
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/multi_type_cmp.vortex'
+WHERE c_i8 = 1 AND c_i16 = 1 AND c_i32 = 1 AND c_i64 = 1
+  AND c_u8 = 1 AND c_u16 = 1 AND c_u32 = 1 AND c_u64 = 1
+  AND c_dec = CAST(1.00 AS DECIMAL(10, 2)) AND c_bool = true
+  AND c_date = arrow_cast(1, 'Date32')
+  AND c_time = arrow_cast(CAST(1 AS BIGINT), 'Time64(Nanosecond)')
+  AND c_utf8 = 'x' AND c_large_utf8 = 'x' AND c_utf8_view = 'x'
+  AND c_bin = CAST('x' AS BINARY) AND c_large_bin = arrow_cast(CAST('x' AS BINARY), 'LargeBinary')
+  AND c_bin_view = arrow_cast(CAST('x' AS BINARY), 'BinaryView');
+----
+3
+
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/multi_type_cmp.vortex'
+WHERE c_i32 IN (1, 3, 4, 2)
+  AND c_u64 IN (1, 3, 4, 2)
+  AND c_dec IN (CAST(1.00 AS DECIMAL(10, 2)), CAST(2.00 AS DECIMAL(10, 2)), CAST(3.00 AS DECIMAL(10, 2)), CAST(4.00 AS DECIMAL(10, 2)))
+  AND c_utf8 IN ('x', 'y', 'unused', 'other')
+  AND c_utf8_view IN ('x', 'y', 'unused', 'other')
+  AND c_large_utf8 IN ('x', 'y', 'unused', 'other')
+  AND c_bin IN (CAST('x' AS BINARY), CAST('y' AS BINARY), CAST('unused' AS BINARY), CAST('other' AS BINARY));
+----
+5
+
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/multi_type_cmp.vortex'
+WHERE c_utf8 NOT IN ('y', 'unused', 'other', 'z');
+----
+3

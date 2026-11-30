@@ -6,14 +6,16 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use anyhow::anyhow;
+use arrow_schema::Fields;
+use arrow_schema::extension::Uuid;
 use datafusion::arrow::array::Array;
 use datafusion::arrow::array::DictionaryArray;
+use datafusion::arrow::array::FixedSizeBinaryArray;
 use datafusion::arrow::array::Int32Array;
-use datafusion::arrow::array::ListArray;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::array::RunArray;
 use datafusion::arrow::array::StringArray;
-use datafusion::arrow::array::TimestampNanosecondArray;
+use datafusion::arrow::array::StructArray as ArrowStructArray;
 use datafusion::arrow::array::UInt32Array;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::datatypes::Field;
@@ -21,6 +23,7 @@ use datafusion::arrow::datatypes::Int32Type;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::datatypes::UInt32Type;
 use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::assert_batches_sorted_eq;
 use datafusion::datasource::provider::DefaultTableFactory;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
@@ -51,7 +54,6 @@ use insta::assert_snapshot;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
-use rstest::rstest;
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayRef;
 use vortex::array::EmptyMetadata;
@@ -84,6 +86,7 @@ use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::layout::layouts::table::TableStrategy;
 use vortex::session::VortexSession;
+use vortex_arrow::ArrowSessionExt;
 use vortex_json::Json;
 use vortex_tensor::fixed_shape_tensor::FixedShapeTensor;
 use vortex_tensor::fixed_shape_tensor::FixedShapeTensorMetadata;
@@ -97,13 +100,8 @@ use crate::convert::exprs::DefaultExpressionConverter;
 use crate::convert::exprs::ExpressionConverter;
 use crate::convert::exprs::ProcessedProjection;
 
-#[rstest]
 #[tokio::test]
-async fn test_public_row_index_filtered_projection(
-    #[values(false, true)] scan_v2: bool,
-    #[values(false, true)] projection_pushdown: bool,
-    #[values(false, true)] residual: bool,
-) -> anyhow::Result<()> {
+async fn test_public_row_index_filtered_projection() -> anyhow::Result<()> {
     let ctx = TestSessionContext::default();
     let batch = RecordBatch::try_from_iter(vec![
         (
@@ -123,86 +121,90 @@ async fn test_public_row_index_filtered_projection(
         ),
     ])?;
     ctx.write_arrow_batch("row-index.vortex", &batch).await?;
-    let unit = if residual {
-        arrow_schema::TimeUnit::Microsecond
-    } else {
-        arrow_schema::TimeUnit::Millisecond
-    };
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("value", DataType::Int32, false),
-        Field::new("ts", DataType::Timestamp(unit, None), true),
-        Field::new("missing", DataType::Int32, true),
-    ]));
-    let source = VortexSource::new(TableSchema::from(schema), VortexSession::default())
-        .with_options(crate::VortexTableOptions {
-            scan_v2,
-            projection_pushdown,
-            ..Default::default()
-        });
-    let native: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
-        Arc::new(df_expr::Column::new("value", 0)),
-        Operator::Gt,
-        Arc::new(df_expr::Literal::new(
-            datafusion_common::ScalarValue::Int32(Some(10)),
-        )),
-    ));
-    // The per-file adapter introduces an unsupported temporal cast only in residual cases.
-    let temporal: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
-        Arc::new(df_expr::Column::new("ts", 1)),
-        Operator::Eq,
-        Arc::new(df_expr::Literal::new(if residual {
-            datafusion_common::ScalarValue::TimestampMicrosecond(Some(1_000_000), None)
-        } else {
-            datafusion_common::ScalarValue::TimestampMillisecond(Some(1_000), None)
-        })),
-    ));
-    let source = source
-        .try_pushdown_filters(vec![native, temporal], &ConfigOptions::new())?
-        .updated_node
-        .expect("filters accepted");
-    let projection: ProjectionExprs = vec![
-        ProjectionExpr::new(crate::row_index(), "value"),
-        ProjectionExpr::new(Arc::new(df_expr::Column::new("value", 0)), "aliased_value"),
-        ProjectionExpr::new(Arc::new(df_expr::Column::new("missing", 2)), "missing"),
-    ]
-    .into();
-    let source = source
-        .try_pushdown_projection(&projection)?
-        .expect("projection accepted");
     let meta = ctx.store.head(&"row-index.vortex".into()).await?;
-    let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
-        .with_file(PartitionedFile::new("row-index.vortex", meta.size))
-        .build();
-    let plan = DataSourceExec::from_data_source(config);
-    let batches = collect(plan, ctx.session.task_ctx()).await?;
-    let result = concat_batches(&batches[0].schema(), &batches)?;
-    assert_eq!(
-        result.column(0).as_ref(),
-        &arrow_array::UInt64Array::from(vec![1, 3, 5])
-    );
-    assert_eq!(
-        result.column(1).as_ref(),
-        &Int32Array::from(vec![20, 40, 60])
-    );
-    assert_eq!(
-        result.column(2).as_ref(),
-        &Int32Array::from(vec![None, None, None])
-    );
-    assert!(!result.schema().field(0).is_nullable());
+
+    for scan_v2 in [false, true] {
+        for projection_pushdown in [false, true] {
+            for residual in [false, true] {
+                let unit = if residual {
+                    arrow_schema::TimeUnit::Microsecond
+                } else {
+                    arrow_schema::TimeUnit::Millisecond
+                };
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("value", DataType::Int32, false),
+                    Field::new("ts", DataType::Timestamp(unit, None), true),
+                    Field::new("missing", DataType::Int32, true),
+                ]));
+                let source = VortexSource::new(TableSchema::from(schema), VortexSession::default())
+                    .with_options(crate::VortexTableOptions {
+                        scan_v2,
+                        projection_pushdown,
+                        ..Default::default()
+                    });
+                let native: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
+                    Arc::new(df_expr::Column::new("value", 0)),
+                    Operator::Gt,
+                    Arc::new(df_expr::Literal::new(
+                        datafusion_common::ScalarValue::Int32(Some(10)),
+                    )),
+                ));
+                // The per-file adapter introduces an unsupported temporal cast only in residual cases.
+                let temporal: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
+                    Arc::new(df_expr::Column::new("ts", 1)),
+                    Operator::Eq,
+                    Arc::new(df_expr::Literal::new(if residual {
+                        datafusion_common::ScalarValue::TimestampMicrosecond(Some(1_000_000), None)
+                    } else {
+                        datafusion_common::ScalarValue::TimestampMillisecond(Some(1_000), None)
+                    })),
+                ));
+                let source = source
+                    .try_pushdown_filters(vec![native, temporal], &ConfigOptions::new())?
+                    .updated_node
+                    .expect("filters accepted");
+                let projection: ProjectionExprs = vec![
+                    ProjectionExpr::new(crate::row_index(), "value"),
+                    ProjectionExpr::new(
+                        Arc::new(df_expr::Column::new("value", 0)),
+                        "aliased_value",
+                    ),
+                    ProjectionExpr::new(Arc::new(df_expr::Column::new("missing", 2)), "missing"),
+                ]
+                .into();
+                let source = source
+                    .try_pushdown_projection(&projection)?
+                    .expect("projection accepted");
+                let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                    .with_file(PartitionedFile::new("row-index.vortex", meta.size))
+                    .build();
+                let plan = DataSourceExec::from_data_source(config);
+                let batches = collect(plan, ctx.session.task_ctx()).await?;
+                let result = concat_batches(&batches[0].schema(), &batches)?;
+                assert_eq!(
+                    result.column(0).as_ref(),
+                    &arrow_array::UInt64Array::from(vec![1, 3, 5])
+                );
+                assert_eq!(
+                    result.column(1).as_ref(),
+                    &Int32Array::from(vec![20, 40, 60])
+                );
+                assert_eq!(
+                    result.column(2).as_ref(),
+                    &Int32Array::from(vec![None, None, None])
+                );
+                assert!(!result.schema().field(0).is_nullable());
+            }
+        }
+    }
     Ok(())
 }
 
 fn make_session(
     object_store: Arc<dyn ObjectStore>,
     repartition_file_scans: bool,
-    scan_v2: bool,
 ) -> SessionContext {
-    let factory = Arc::new(
-        VortexFormatFactory::new().with_options(crate::VortexTableOptions {
-            scan_v2,
-            ..Default::default()
-        }),
-    );
+    let factory = Arc::new(VortexFormatFactory::new());
 
     let config = SessionConfig::new()
         .with_target_partitions(4)
@@ -253,158 +255,6 @@ fn batch_values(batches: &[RecordBatch]) -> Vec<i32> {
     }
 
     values
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_query_file(#[values(Some(1), None)] limit: Option<usize>) -> anyhow::Result<()> {
-    let ctx = TestSessionContext::default();
-
-    let session = VortexSession::default();
-
-    let strings = ChunkedArray::from_iter([
-        VarBinArray::from(vec!["ab", "foo", "bar", "baz"]).into_array(),
-        VarBinArray::from(vec!["ab", "foo", "bar", "baz"]).into_array(),
-    ])
-    .into_array();
-
-    let numbers = ChunkedArray::from_iter([
-        buffer![1u32, 2, 3, 4].into_array(),
-        buffer![5u32, 6, 7, 8].into_array(),
-    ])
-    .into_array();
-
-    let st = StructArray::try_new(
-        ["strings", "numbers"].into(),
-        vec![strings, numbers],
-        8,
-        Validity::NonNullable,
-    )?;
-
-    let mut writer = ObjectStoreWrite::new(Arc::clone(&ctx.store), &"test.vortex".into()).await?;
-
-    let summary = session
-        .write_options()
-        .write(&mut writer, st.into_array().to_array_stream())
-        .await?;
-
-    writer.shutdown().await?;
-
-    assert_eq!(summary.row_count(), 8);
-
-    let batches = ctx
-        .session
-        .sql("SELECT * from '/test.vortex'")
-        .await?
-        .limit(0, limit)?
-        .collect()
-        .await?;
-
-    let mut seen = std::collections::BTreeSet::new();
-    for batch in &batches {
-        assert_eq!(batch.num_columns(), 2);
-        for row in 0..batch.num_rows() {
-            let number = datafusion_common::ScalarValue::try_from_array(batch.column(1), row)?;
-            let datafusion_common::ScalarValue::UInt32(Some(number)) = number else {
-                panic!("expected non-null UInt32");
-            };
-            assert!((1..=8).contains(&number));
-            assert!(seen.insert(number), "duplicate row {number}");
-            let expected = ["ab", "foo", "bar", "baz"][(number as usize - 1) % 4];
-            assert_eq!(
-                datafusion_common::ScalarValue::try_from_array(batch.column(0), row)?,
-                datafusion_common::ScalarValue::Utf8View(Some(expected.to_owned()))
-            );
-        }
-    }
-    assert_eq!(seen.len(), limit.unwrap_or(8));
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_addition_pushdown() -> anyhow::Result<()> {
-    let ctx = TestSessionContext::default();
-
-    ctx.session
-        .sql(
-            "CREATE EXTERNAL TABLE written_data \
-                    (a TINYINT NOT NULL) \
-                STORED AS vortex \
-                LOCATION '/test/'",
-        )
-        .await?;
-
-    ctx.session
-        .sql("INSERT INTO written_data VALUES (0), (1), (2), (3), (4)")
-        .await?
-        .collect()
-        .await?;
-
-    let result = ctx
-        .session
-        .sql("SELECT a, a + 5 as five, a + 6 as six FROM written_data WHERE a + 5 > 7")
-        .await?
-        .collect()
-        .await?;
-
-    assert_snapshot!(pretty_format_batches(&result)?, @r"
-        +---+------+-----+
-        | a | five | six |
-        +---+------+-----+
-        | 3 | 8    | 9   |
-        | 4 | 9    | 10  |
-        +---+------+-----+
-        ");
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_octet_length_pushdown() -> anyhow::Result<()> {
-    let ctx = TestSessionContext::new(true);
-
-    ctx.session
-        .sql(
-            "CREATE EXTERNAL TABLE written_strings \
-                    (s VARCHAR NOT NULL) \
-                STORED AS vortex \
-                LOCATION '/strings/'",
-        )
-        .await?;
-
-    ctx.session
-        .sql("INSERT INTO written_strings VALUES ('a'), ('é'), ('abcd'), ('')")
-        .await?
-        .collect()
-        .await?;
-
-    let result = ctx
-        .session
-        .sql(
-            "SELECT s, octet_length(s) AS len \
-             FROM written_strings \
-             WHERE octet_length(s) > 1 \
-             ORDER BY s",
-        )
-        .await?
-        .collect()
-        .await?;
-
-    assert_eq!(
-        result[0].schema().field_with_name("len")?.data_type(),
-        &DataType::Int32
-    );
-    assert_snapshot!(pretty_format_batches(&result)?, @r"
-        +------+-----+
-        | s    | len |
-        +------+-----+
-        | abcd | 4   |
-        | é    | 2   |
-        +------+-----+
-        ");
-
-    Ok(())
 }
 
 /// The default converter, counting the projections it leaves wholly to DataFusion.
@@ -522,146 +372,6 @@ async fn test_lambda_projection_with_pushdown() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A filter on `array_transform` is evaluated by the Vortex scan when predicates are pushed down.
-#[rstest]
-#[tokio::test]
-async fn test_lambda_filter(
-    #[values(false, true)] pushdown: bool,
-    #[values(false, true)] scan_v2: bool,
-) -> anyhow::Result<()> {
-    let options = crate::VortexTableOptions {
-        scan_v2,
-        projection_pushdown: pushdown,
-        predicate_pushdown: pushdown,
-        ..Default::default()
-    };
-    let ctx = TestSessionContext::new_with_factory(Arc::new(
-        VortexFormatFactory::new().with_options(options),
-    ));
-    datafusion_functions_nested::register_all(&mut *ctx.session.state_ref().write())?;
-    ctx.session
-        .sql("SET datafusion.sql_parser.dialect = 'duckdb'")
-        .await?
-        .collect()
-        .await?;
-    let lists = ListArray::from_iter_primitive::<Int32Type, _, _>([
-        Some(vec![Some(1), None, Some(2)]),
-        Some(vec![Some(0), Some(0)]),
-        None,
-        Some(vec![]),
-    ]);
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new("xs", lists.data_type().clone(), true),
-    ]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int32Array::from_iter_values(0..4)),
-            Arc::new(lists),
-        ],
-    )?;
-    ctx.write_arrow_batch("lists.vortex", &batch).await?;
-    let table = ctx
-        .table_provider("lists", "/lists.vortex", schema.as_ref().clone())
-        .await?;
-    ctx.session.register_table("lists", table)?;
-
-    let df = ctx
-        .session
-        .sql(
-            "SELECT id FROM lists \
-             WHERE array_sum(array_transform(xs, lambda x: x + 1)) > 3 \
-             ORDER BY id",
-        )
-        .await?;
-    let plan = df.clone().create_physical_plan().await?;
-    assert_eq!(
-        filter_placement(plan.as_ref()).0,
-        !pushdown,
-        "{}",
-        DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
-    );
-    assert_eq!(batch_values(&df.collect().await?), [0]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn create_table_ordered_by() -> anyhow::Result<()> {
-    let ctx = TestSessionContext::default();
-
-    // Vortex
-    ctx.session
-        .sql(
-            "CREATE EXTERNAL TABLE my_tbl_vx \
-                (c1 VARCHAR NOT NULL, c2 INT NOT NULL) \
-                STORED AS vortex  \
-                WITH ORDER (c1 ASC)
-                LOCATION '/test/'",
-        )
-        .await?;
-
-    ctx.session
-        .sql("INSERT INTO my_tbl_vx VALUES ('air', 5), ('balloon', 42)")
-        .await?
-        .collect()
-        .await?;
-
-    ctx.session
-        .sql("INSERT INTO my_tbl_vx VALUES ('zebra', 5)")
-        .await?
-        .collect()
-        .await?;
-
-    ctx.session
-        .sql("INSERT INTO my_tbl_vx VALUES ('texas', 2000), ('alabama', 2000)")
-        .await?
-        .collect()
-        .await?;
-
-    let df = ctx
-        .session
-        .sql("SELECT * FROM my_tbl_vx ORDER BY c1 ASC limit 3")
-        .await?;
-
-    let physical_plan = ctx
-        .session
-        .state()
-        .create_physical_plan(df.logical_plan())
-        .await?;
-
-    insta::assert_snapshot!(DisplayableExecutionPlan::new(physical_plan.as_ref())
-                .tree_render().to_string(), @r"
-        ┌───────────────────────────┐
-        │  SortPreservingMergeExec  │
-        │    --------------------   │
-        │     c1 ASC NULLS LAST     │
-        │                           │
-        │          limit: 3         │
-        └─────────────┬─────────────┘
-        ┌─────────────┴─────────────┐
-        │       DataSourceExec      │
-        │    --------------------   │
-        │          files: 3         │
-        │       format: vortex      │
-        └───────────────────────────┘
-        ");
-
-    let r = df.collect().await?;
-
-    insta::assert_snapshot!(pretty_format_batches(&r)?.to_string(), @r"
-        +---------+------+
-        | c1      | c2   |
-        +---------+------+
-        | air     | 5    |
-        | alabama | 2000 |
-        | balloon | 42   |
-        +---------+------+
-        ");
-
-    Ok(())
-}
-
 /// Doc example: demonstrates creating, writing, reading, and filtering a Vortex table.
 #[tokio::test]
 async fn doc_example() -> anyhow::Result<()> {
@@ -732,90 +442,76 @@ async fn doc_example() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[rstest]
-#[tokio::test]
-async fn test_repartitioned_scan_matches_non_repartitioned_for_uneven_splits(
-    #[values(false, true)] scan_v2: bool,
-) -> anyhow::Result<()> {
-    let store = Arc::new(InMemory::new()) as _;
-    let session = VortexSession::default();
-    let path = object_store::path::Path::parse("/split-aligned-repartition.vortex")?;
-
-    let chunk_1_len = 2_000;
-    let chunk_2_len = 5_000;
-    let chunk_3_len = 6_000;
-    let row_count = chunk_1_len + chunk_2_len + chunk_3_len;
-
-    let chunk_1 = StructArray::try_new(
-        ["value"].into(),
-        vec![Buffer::from_iter(0_i32..chunk_1_len).into_array()],
-        usize::try_from(chunk_1_len)?,
-        Validity::NonNullable,
-    )?;
-    let chunk_2 = StructArray::try_new(
-        ["value"].into(),
-        vec![Buffer::from_iter(chunk_1_len..(chunk_1_len + chunk_2_len)).into_array()],
-        usize::try_from(chunk_2_len)?,
-        Validity::NonNullable,
-    )?;
-    let chunk_3 = StructArray::try_new(
-        ["value"].into(),
-        vec![Buffer::from_iter((chunk_1_len + chunk_2_len)..row_count).into_array()],
-        usize::try_from(chunk_3_len)?,
-        Validity::NonNullable,
-    )?;
-    let table = ChunkedArray::from_iter([
-        chunk_1.into_array(),
-        chunk_2.into_array(),
-        chunk_3.into_array(),
-    ])
-    .into_array();
-    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+async fn write_chunked_i32_table(
+    session: &VortexSession,
+    store: Arc<dyn ObjectStore>,
+    path: &object_store::path::Path,
+    chunk_lens: &[i32],
+) -> anyhow::Result<(u64, i32)> {
+    let mut start = 0i32;
+    let mut chunks = Vec::with_capacity(chunk_lens.len());
+    for &len in chunk_lens {
+        let end = start + len;
+        chunks.push(
+            StructArray::try_new(
+                ["value"].into(),
+                vec![Buffer::from_iter(start..end).into_array()],
+                usize::try_from(len)?,
+                Validity::NonNullable,
+            )?
+            .into_array(),
+        );
+        start = end;
+    }
+    let table = ChunkedArray::from_iter(chunks).into_array();
     let strategy: Arc<dyn LayoutStrategy> = Arc::new(TableStrategy::new(
-        Arc::clone(&flat),
+        Arc::new(FlatLayoutStrategy::default()),
         Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
     ));
-
-    let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path).await?;
+    let mut writer = ObjectStoreWrite::new(store, path).await?;
     let summary = session
         .write_options()
         .with_strategy(strategy)
-        .write(&mut writer, table.into_array().to_array_stream())
+        .write(&mut writer, table.to_array_stream())
         .await?;
     writer.shutdown().await?;
+    Ok((summary.size(), start))
+}
+
+#[tokio::test]
+async fn test_repartitioned_scan_matches_non_repartitioned_for_uneven_splits() -> anyhow::Result<()>
+{
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session = VortexSession::default();
+    let path = object_store::path::Path::parse("/split-aligned-repartition.vortex")?;
+    let (file_size, row_count) =
+        write_chunked_i32_table(&session, Arc::clone(&store), &path, &[2_000, 5_000, 6_000])
+            .await?;
 
     let reader = Arc::new(ObjectStoreReadAt::new(
         Arc::clone(&store),
-        path.clone(),
+        path,
         Handle::find().expect("tokio runtime should be available in tests"),
     ));
     let vxf = session
         .open_options()
-        .with_file_size(summary.size())
+        .with_file_size(file_size)
         .open_read(reader)
         .await?;
-    let split_ranges = vxf.splits()?;
-    let split_lengths = split_ranges
-        .iter()
-        .map(|range| range.end - range.start)
-        .collect::<Vec<_>>();
+    let split_lengths: Vec<_> = vxf.splits()?.iter().map(|r| r.end - r.start).collect();
+    assert!(split_lengths.len() > 1);
+    assert!(split_lengths.windows(2).any(|w| w[0] != w[1]));
 
-    assert!(split_ranges.len() > 1);
+    let serial_ctx = make_session(Arc::clone(&store), false);
+    let repartitioned_ctx = make_session(Arc::clone(&store), true);
     assert!(
-        split_lengths
-            .windows(2)
-            .any(|window| window[0] != window[1])
+        count_query_partitions(
+            &repartitioned_ctx,
+            "SELECT value FROM '/split-aligned-repartition.vortex'",
+        )
+        .await?
+            > 1
     );
-
-    let serial_ctx = make_session(Arc::clone(&store), false, scan_v2);
-    let repartitioned_ctx = make_session(Arc::clone(&store), true, scan_v2);
-    let repartitioned_partitions = count_query_partitions(
-        &repartitioned_ctx,
-        "SELECT value FROM '/split-aligned-repartition.vortex'",
-    )
-    .await?;
-
-    assert!(repartitioned_partitions > 1);
 
     let serial = serial_ctx
         .sql("SELECT value FROM '/split-aligned-repartition.vortex' ORDER BY value")
@@ -827,50 +523,23 @@ async fn test_repartitioned_scan_matches_non_repartitioned_for_uneven_splits(
         .await?
         .collect()
         .await?;
-    let serial_values = batch_values(&serial);
-    let repartitioned_values = batch_values(&repartitioned);
-    let expected = (0_i32..row_count).collect::<Vec<_>>();
-
-    assert_eq!(serial_values, expected);
-    assert_eq!(repartitioned_values, serial_values);
-
+    assert_eq!(
+        batch_values(&serial),
+        (0_i32..row_count).collect::<Vec<_>>()
+    );
+    assert_eq!(batch_values(&repartitioned), batch_values(&serial));
     Ok(())
 }
 
 /// With a scan concurrency of 0, a V2 scan runs every chunk on its own run as another root. Each
-/// root needs an IO session of its own: the run clears a root's session when the root retires, so
-/// a shared session left the remaining chunks waiting for reads that were never issued.
+/// root needs an IO session of its own so retiring one root does not stall remaining chunks.
 #[tokio::test]
 async fn v2_inline_chunks_read_through_their_own_sessions() -> anyhow::Result<()> {
-    let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let session = VortexSession::default();
     let path = object_store::path::Path::parse("/inline-chunks.vortex")?;
-
-    let chunk_len = 1_000_i32;
-    let chunk_count = 4;
-    let chunks = (0..chunk_count).map(|chunk| {
-        let start = chunk * chunk_len;
-        StructArray::try_new(
-            ["value"].into(),
-            vec![Buffer::from_iter(start..start + chunk_len).into_array()],
-            usize::try_from(chunk_len).expect("chunk length is positive"),
-            Validity::NonNullable,
-        )
-        .expect("chunk is a valid struct")
-        .into_array()
-    });
-    let table = ChunkedArray::from_iter(chunks).into_array();
-    let strategy: Arc<dyn LayoutStrategy> = Arc::new(TableStrategy::new(
-        Arc::new(FlatLayoutStrategy::default()),
-        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
-    ));
-    let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path).await?;
-    session
-        .write_options()
-        .with_strategy(strategy)
-        .write(&mut writer, table.to_array_stream())
-        .await?;
-    writer.shutdown().await?;
+    let (_, row_count) =
+        write_chunked_i32_table(&session, Arc::clone(&store), &path, &[1_000; 4]).await?;
 
     let factory = Arc::new(
         VortexFormatFactory::new().with_options(crate::VortexTableOptions {
@@ -896,41 +565,35 @@ async fn v2_inline_chunks_read_through_their_own_sessions() -> anyhow::Result<()
     })
     .await
     .map_err(|_| anyhow!("inline V2 scan did not finish"))??;
-
-    assert_eq!(
-        batch_values(&batches),
-        (0..chunk_count * chunk_len).collect::<Vec<_>>()
-    );
-
+    assert_eq!(batch_values(&batches), (0..row_count).collect::<Vec<_>>());
     Ok(())
 }
 
-/// Roundtrip an `arrow.uuid` extension column through a Vortex file: write the column directly
-/// via the session-aware Arrow→Vortex conversion, then `SELECT *` and assert both the field
-/// metadata and the underlying values survive the trip.
+/// Roundtrip top-level and nested-struct `arrow.uuid` extension columns through a Vortex file,
+/// verifying both extension metadata and values survive inference and scans.
 #[tokio::test]
 async fn arrow_uuid_extension_roundtrip() -> anyhow::Result<()> {
-    use arrow_schema::DataType;
-    use arrow_schema::Field;
-    use arrow_schema::Schema;
-    use arrow_schema::extension::Uuid;
-    use datafusion::arrow::array::FixedSizeBinaryArray;
-    use datafusion::arrow::array::RecordBatch;
-    use datafusion::assert_batches_sorted_eq;
-    use vortex_arrow::ArrowSessionExt;
-
     let ctx = TestSessionContext::default();
     let session = VortexSession::default();
     session.enable_edition(CORE_2026_08_3)?;
 
     let mut uuid_field = Field::new("id", DataType::FixedSizeBinary(16), false);
     uuid_field.try_with_extension_type(Uuid)?;
-    let schema = Arc::new(Schema::new(vec![uuid_field]));
+    let payload_fields = Fields::from(vec![uuid_field.clone()]);
+    let schema = Arc::new(Schema::new(vec![
+        uuid_field,
+        Field::new("payload", DataType::Struct(payload_fields.clone()), false),
+    ]));
 
-    let uuids = FixedSizeBinaryArray::try_from_iter(
+    let uuids: Arc<dyn Array> = Arc::new(FixedSizeBinaryArray::try_from_iter(
         [*b"0123456789abcdef", *b"fedcba9876543210"].into_iter(),
-    )?;
-    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(uuids)])?;
+    )?);
+    let payload = Arc::new(ArrowStructArray::new(
+        payload_fields,
+        vec![Arc::clone(&uuids)],
+        None,
+    ));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![uuids, payload])?;
     let array = session.arrow().from_arrow_record_batch(batch, &schema)?;
 
     let mut writer = ObjectStoreWrite::new(Arc::clone(&ctx.store), &"uuid.vortex".into()).await?;
@@ -942,103 +605,31 @@ async fn arrow_uuid_extension_roundtrip() -> anyhow::Result<()> {
 
     let result = ctx
         .session
-        .sql("SELECT * FROM '/uuid.vortex'")
+        .sql("SELECT id, payload FROM '/uuid.vortex'")
         .await?
         .collect()
         .await?;
-
     assert!(
         result[0]
             .schema_ref()
             .field(0)
             .has_valid_extension_type::<Uuid>()
     );
-
-    assert_batches_sorted_eq!(
-        [
-            "+----------------------------------+",
-            "| id                               |",
-            "+----------------------------------+",
-            "| 30313233343536373839616263646566 |",
-            "| 66656463626139383736353433323130 |",
-            "+----------------------------------+",
-        ],
-        &result
-    );
-
-    Ok(())
-}
-
-/// Same as [`arrow_uuid_extension_roundtrip`] but with the `arrow.uuid` field nested inside a
-/// top-level `Struct`, exercising recursive session-aware Field/Schema inference: if any layer
-/// falls back to the non-plugin canonical path, the inner field loses its extension metadata.
-#[tokio::test]
-async fn arrow_uuid_extension_roundtrip_nested_struct() -> anyhow::Result<()> {
-    use arrow_schema::DataType;
-    use arrow_schema::Field;
-    use arrow_schema::Fields;
-    use arrow_schema::Schema;
-    use arrow_schema::extension::Uuid;
-    use datafusion::arrow::array::Array;
-    use datafusion::arrow::array::FixedSizeBinaryArray;
-    use datafusion::arrow::array::RecordBatch;
-    use datafusion::arrow::array::StructArray as ArrowStructArray;
-    use datafusion::assert_batches_sorted_eq;
-    use vortex_arrow::ArrowSessionExt;
-
-    let ctx = TestSessionContext::default();
-    let session = VortexSession::default();
-    session.enable_edition(CORE_2026_08_3)?;
-
-    let mut inner_uuid_field = Field::new("id", DataType::FixedSizeBinary(16), false);
-    inner_uuid_field.try_with_extension_type(Uuid)?;
-    let payload_fields = Fields::from(vec![inner_uuid_field]);
-    let payload_field = Field::new("payload", DataType::Struct(payload_fields.clone()), false);
-    let schema = Arc::new(Schema::new(vec![payload_field]));
-
-    let uuids: Arc<dyn Array> = Arc::new(FixedSizeBinaryArray::try_from_iter(
-        [*b"0123456789abcdef", *b"fedcba9876543210"].into_iter(),
-    )?);
-    let payload_array = ArrowStructArray::new(payload_fields, vec![uuids], None);
-    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(payload_array)])?;
-    let array = session.arrow().from_arrow_record_batch(batch, &schema)?;
-
-    let mut writer =
-        ObjectStoreWrite::new(Arc::clone(&ctx.store), &"uuid_struct.vortex".into()).await?;
-    session
-        .write_options()
-        .write(&mut writer, array.to_array_stream())
-        .await?;
-    writer.shutdown().await?;
-
-    let result = ctx
-        .session
-        .sql("SELECT payload FROM '/uuid_struct.vortex'")
-        .await?
-        .collect()
-        .await?;
-
-    let read_payload = result[0].schema_ref().field(0);
-    let DataType::Struct(read_inner) = read_payload.data_type() else {
-        panic!(
-            "expected Struct payload, got {:?}",
-            read_payload.data_type()
-        );
+    let DataType::Struct(read_inner) = result[0].schema_ref().field(1).data_type() else {
+        panic!("expected Struct payload");
     };
     assert!(read_inner[0].has_valid_extension_type::<Uuid>());
-
     assert_batches_sorted_eq!(
         [
-            "+----------------------------------------+",
-            "| payload                                |",
-            "+----------------------------------------+",
-            "| {id: 30313233343536373839616263646566} |",
-            "| {id: 66656463626139383736353433323130} |",
-            "+----------------------------------------+",
+            "+----------------------------------+----------------------------------------+",
+            "| id                               | payload                                |",
+            "+----------------------------------+----------------------------------------+",
+            "| 30313233343536373839616263646566 | {id: 30313233343536373839616263646566} |",
+            "| 66656463626139383736353433323130 | {id: 66656463626139383736353433323130} |",
+            "+----------------------------------+----------------------------------------+",
         ],
         &result
     );
-
     Ok(())
 }
 
@@ -1221,106 +812,6 @@ async fn test_scan_null_file_in_extension_column() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[rstest]
-#[case::modulo("id, a", "CAST(a % 2 AS BIGINT) = 0")]
-#[case::in_list("id, a IN (1, 4, 5, 6, 7, NULL) AS member", "TRUE")]
-#[case::not_in("id, a", "a NOT IN (1, 4, 5, 6, 7, 8)")]
-#[case::null_list("id, a", "a NOT IN (1, 4, 5, 6, 7, NULL)")]
-#[case::column_list("id, a", "a IN (b, 4, 5, 6, 7, 8)")]
-// Overflow equivalence is deferred until Vortex matches DataFusion's arithmetic semantics.
-#[case::add("id, a + CAST(1 AS INT) AS n", "id > 1")]
-#[case::subtract("id, a - CAST(1 AS INT) AS n", "id > 1")]
-#[case::multiply("id, a * CAST(2 AS INT) AS n", "id > 1")]
-#[case::arithmetic_filter("id", "b * CAST(2 AS INT) = 4")]
-#[case::narrow_cast("id, CAST(a AS TINYINT) AS n", "TRUE")]
-#[case::case_branch("id, CASE WHEN b <> 0 THEN 12 / b ELSE 0 END AS n", "TRUE")]
-#[case::case_filter("id", "CASE WHEN b <> 0 THEN 12 / b ELSE 0 END = 6")]
-#[case::case_else("id, CASE WHEN b = 0 THEN 0 ELSE 12 / b END AS n", "TRUE")]
-#[case::case_later_condition(
-    "id, CASE WHEN b = 0 THEN 0 WHEN 12 / b > 1 THEN 12 / b ELSE 1 END AS n",
-    "TRUE"
-)]
-#[case::case_no_else("id, CASE WHEN b <> 0 THEN 12 / b END AS n", "TRUE")]
-#[case::case_selected_error("id, CASE WHEN b = 0 THEN 12 / b ELSE 0 END AS n", "TRUE")]
-#[case::not("id, NOT (a IN (1, 2, NULL)) AS n", "NOT (a = b)")]
-#[case::projection_alias("id, a + CAST(1 AS INT) AS a, abs(a) AS b", "id > 1")]
-#[case::unprojected("id", "CAST(a AS VARCHAR) = '1'")]
-#[case::decimal(
-    "id, CAST(a AS DECIMAL(12, 2)) + CAST(b AS DECIMAL(12, 2)) AS n",
-    "TRUE"
-)]
-#[tokio::test]
-async fn test_predicate_memtable_oracle(
-    #[case] projection: &str,
-    #[case] predicate: &str,
-    #[values(false, true)] pushdown: bool,
-    #[values(false, true)] scan_v2: bool,
-) -> anyhow::Result<()> {
-    let options = crate::VortexTableOptions {
-        scan_v2,
-        projection_pushdown: pushdown,
-        predicate_pushdown: pushdown,
-        ..Default::default()
-    };
-    let ctx = TestSessionContext::new_with_factory(Arc::new(
-        VortexFormatFactory::new().with_options(options),
-    ));
-    let batch = arrow_array::record_batch!(
-        ("id", Int32, vec![0, 1, 2, 3, 4, 5]),
-        (
-            "a",
-            Int32,
-            vec![
-                Some(i32::MAX),
-                Some(i32::MIN),
-                Some(1),
-                Some(2),
-                None,
-                Some(4)
-            ]
-        ),
-        ("b", Int32, vec![0, 0, 1, 2, 0, 2])
-    )?;
-    ctx.write_arrow_batch("oracle.vortex", &batch).await?;
-    let actual_table = ctx
-        .table_provider("actual", "/oracle.vortex", batch.schema().as_ref().clone())
-        .await?;
-    ctx.session.register_table("actual", actual_table)?;
-    ctx.session.register_table(
-        "oracle",
-        Arc::new(datafusion::datasource::MemTable::try_new(
-            batch.schema(),
-            vec![vec![batch]],
-        )?),
-    )?;
-    let actual = ctx
-        .session
-        .sql(&format!(
-            "SELECT {projection} FROM actual WHERE {predicate} ORDER BY id"
-        ))
-        .await?;
-    let expected = ctx
-        .session
-        .sql(&format!(
-            "SELECT {projection} FROM oracle WHERE {predicate} ORDER BY id"
-        ))
-        .await?;
-    assert_eq!(actual.schema().as_arrow(), expected.schema().as_arrow());
-    let schema = Arc::new(expected.schema().as_arrow().clone());
-    match (actual.collect().await, expected.collect().await) {
-        (Ok(actual), Ok(expected)) => {
-            let actual = concat_batches(&schema, &actual)?;
-            let expected = concat_batches(&schema, &expected)?;
-            assert_eq!(actual, expected);
-        }
-        (Err(_), Err(_)) => {}
-        (actual, expected) => anyhow::bail!(
-            "Vortex/MemTable mismatch for {projection} WHERE {predicate}: {actual:?} / {expected:?}"
-        ),
-    }
-    Ok(())
-}
-
 /// Returns whether `plan` filters rows in DataFusion and whether a Vortex scan accepted a
 /// predicate.
 fn filter_placement(plan: &dyn ExecutionPlan) -> (bool, bool) {
@@ -1338,38 +829,34 @@ fn filter_placement(plan: &dyn ExecutionPlan) -> (bool, bool) {
     (in_datafusion, in_scan)
 }
 
-/// Plans string functions over plain and dictionary-encoded label columns in SQL, as DataFusion
-/// coerces them, and checks where the filter runs and that the rows match an in-memory oracle.
-///
-/// DataFusion casts a plain dictionary argument of `contains`, `strpos`, `ends_with`, and the
-/// `LIKE` that constant `starts_with` becomes, to `Utf8`. That cast can overflow, so the filter
-/// stays in DataFusion, also when the dictionary comes from `lower`, which keeps the encoding.
-/// REE columns are cast to `Utf8View`, which cannot overflow, so their filters are pushed down.
-#[rstest]
-#[case::lower_eq("lower(labels) = 'comm_0'", true)]
-#[case::lower_unicode("lower(labels) = 'ος_1'", true)]
-#[case::contains("contains(labels, 'omm_')", false)]
-#[case::contains_lower("contains(lower(labels), 'comm_')", false)]
-#[case::contains_negated("NOT contains(labels, 'omm_')", false)]
-#[case::strpos("strpos(labels, 'm_1') > 0", false)]
-#[case::strpos_lower("strpos(lower(labels), 'm_1') > 0", false)]
-#[case::ends_with("ends_with(labels, '_1')", false)]
-#[case::starts_with("starts_with(labels, 'Comm')", false)]
-#[tokio::test]
-async fn test_string_function_filter_pushdown(
-    #[case] predicate: &str,
-    #[case] pushed_on_dictionary: bool,
-    #[values("utf8", "view", "dictionary", "runs")] encoding: &str,
-    #[values(false, true)] pushdown: bool,
-) -> anyhow::Result<()> {
-    let options = crate::VortexTableOptions {
-        predicate_pushdown: pushdown,
-        ..Default::default()
-    };
+async fn register_vortex_and_oracle(
+    batch: &RecordBatch,
+    table_schema: Arc<Schema>,
+    options: crate::VortexTableOptions,
+) -> anyhow::Result<TestSessionContext> {
     let ctx = TestSessionContext::new_with_factory(Arc::new(
         VortexFormatFactory::new().with_options(options),
     ));
-    let labels = DictionaryArray::<UInt32Type>::try_new(
+    ctx.write_arrow_batch("data.vortex", batch).await?;
+    let actual = ctx
+        .table_provider("actual", "/data.vortex", table_schema.as_ref().clone())
+        .await?;
+    ctx.session.register_table("actual", actual)?;
+    ctx.session.register_table(
+        "oracle",
+        Arc::new(datafusion::datasource::MemTable::try_new(
+            table_schema,
+            vec![vec![batch.clone()]],
+        )?),
+    )?;
+    Ok(ctx)
+}
+
+/// Verifies filter placement and MemTable equivalence for Arrow Dictionary and RunEndEncoded
+/// string columns (encodings that SQL DDL cannot declare directly).
+#[tokio::test]
+async fn test_encoded_string_filter_pushdown_and_ree_oracle() -> anyhow::Result<()> {
+    let dict_values = DictionaryArray::<UInt32Type>::try_new(
         UInt32Array::from(vec![
             Some(0),
             Some(1),
@@ -1383,335 +870,97 @@ async fn test_string_function_filter_pushdown(
             "comm_0", "Comm_1", "COMM_0", "other", "ΟΣ_1", "comm_1", "unused",
         ])),
     )?;
-    let runs =
-        RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2, 5, 6, 8, 11, 13, 14]), &labels)?;
-    let labels = cast(&runs, labels.data_type())?;
-    let labels: Arc<dyn Array> = match encoding {
-        "utf8" => cast(&labels, &DataType::Utf8)?,
-        "view" => cast(&labels, &DataType::Utf8View)?,
-        "dictionary" => labels,
-        "runs" => Arc::new(runs),
-        _ => unreachable!(),
-    };
-    let len = labels.len();
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new("labels", labels.data_type().clone(), true),
-    ]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int32Array::from_iter_values(0..i32::try_from(len)?)),
-            labels,
-        ],
+    let runs = RunArray::<Int32Type>::try_new(
+        &Int32Array::from(vec![2, 5, 6, 8, 11, 13, 14]),
+        &dict_values,
     )?;
-    ctx.write_arrow_batch("labels.vortex", &batch).await?;
-    let actual_table = ctx
-        .table_provider("actual", "/labels.vortex", schema.as_ref().clone())
-        .await?;
-    ctx.session.register_table("actual", actual_table)?;
-    ctx.session.register_table(
-        "oracle",
-        Arc::new(datafusion::datasource::MemTable::try_new(
-            schema,
-            vec![vec![batch]],
-        )?),
+    let dict_col = cast(&runs, dict_values.data_type())?;
+    let ree_plain = RunArray::<Int32Type>::try_new(
+        &Int32Array::from(vec![2, 5, 6, 8, 11, 13, 14]),
+        cast(&dict_values, &DataType::Utf8)?.as_ref(),
     )?;
 
-    let query = |table: &str| format!("SELECT id FROM {table} WHERE {predicate} ORDER BY id");
-    let actual = ctx.session.sql(&query("actual")).await?;
-    let plan = actual.clone().create_physical_plan().await?;
-    let pushed = pushdown && (encoding != "dictionary" || pushed_on_dictionary);
-    assert_eq!(
-        filter_placement(plan.as_ref()),
-        (!pushed, pushed),
-        "{}",
-        DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
-    );
-    let actual = batch_values(&actual.collect().await?);
-    let expected = batch_values(&ctx.session.sql(&query("oracle")).await?.collect().await?);
-    assert!(!expected.is_empty());
-    assert!(expected.len() < len);
-    assert_eq!(actual, expected);
-    Ok(())
-}
+    let string_fn_predicates = [
+        ("lower(labels) = 'comm_0'", true),
+        ("lower(labels) = 'ος_1'", true),
+        ("contains(labels, 'omm_')", false),
+        ("contains(lower(labels), 'comm_')", false),
+        ("NOT contains(labels, 'omm_')", false),
+        ("strpos(labels, 'm_1') > 0", false),
+        ("strpos(lower(labels), 'm_1') > 0", false),
+        ("ends_with(labels, '_1')", false),
+        ("starts_with(labels, 'Comm')", false),
+    ];
+    let ree_comparison_predicates = [
+        "labels = 'comm_0'",
+        "labels <> 'comm_0'",
+        "labels = 'comm_0' OR labels = 'other'",
+        "labels IN ('other', 'unused')",
+        "labels = 'comm_0' AND id > 0",
+    ];
 
-/// String comparisons on `REE<Dict<Utf8>>` (#10634) and `REE<Utf8>` columns are pushed into the
-/// scan and return the same rows as DataFusion.
-#[rstest]
-#[case::eq("ree = 'x'")]
-#[case::not_eq("ree <> 'x'")]
-#[case::or("ree = 'x' OR ree = 'y'")]
-#[case::in_list("ree IN ('y', 'unused')")]
-#[case::and("ree = 'x' AND id > 1")]
-#[tokio::test]
-async fn test_ree_predicate_memtable_oracle(
-    #[case] predicate: &str,
-    #[values(false, true)] pushdown: bool,
-    #[values(false, true)] dictionary: bool,
-) -> anyhow::Result<()> {
-    let options = crate::VortexTableOptions {
-        projection_pushdown: pushdown,
-        predicate_pushdown: pushdown,
-        ..Default::default()
-    };
-    let ctx = TestSessionContext::new_with_factory(Arc::new(
-        VortexFormatFactory::new().with_options(options),
-    ));
-    // Rows: x, x, NULL, y, y, x. The dictionary also holds a value no key references.
-    let values = DictionaryArray::<UInt32Type>::try_new(
-        UInt32Array::from(vec![Some(0), None, Some(1), Some(0)]),
-        Arc::new(StringArray::from(vec!["x", "y", "unused"])),
-    )?;
-    let values: Arc<dyn Array> = if dictionary {
-        Arc::new(values)
-    } else {
-        cast(&values, &DataType::Utf8)?
-    };
-    let ree = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2, 3, 5, 6]), values.as_ref())?;
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new("ree", ree.data_type().clone(), true),
-    ]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(Int32Array::from_iter_values(0..6)), Arc::new(ree)],
-    )?;
-    ctx.write_arrow_batch("ree.vortex", &batch).await?;
-    let actual_table = ctx
-        .table_provider("actual", "/ree.vortex", schema.as_ref().clone())
-        .await?;
-    ctx.session.register_table("actual", actual_table)?;
-    ctx.session.register_table(
-        "oracle",
-        Arc::new(datafusion::datasource::MemTable::try_new(
-            schema,
-            vec![vec![batch]],
-        )?),
-    )?;
+    let encodings: [(&str, Arc<dyn Array>); 3] = [
+        ("dictionary", dict_col),
+        ("ree_dict", Arc::new(runs)),
+        ("ree_utf8", Arc::new(ree_plain)),
+    ];
 
-    let query = |table: &str| format!("SELECT id FROM {table} WHERE {predicate} ORDER BY id");
-    let actual = ctx.session.sql(&query("actual")).await?;
-    let plan = actual.clone().create_physical_plan().await?;
-    assert_eq!(
-        filter_placement(plan.as_ref()),
-        (!pushdown, pushdown),
-        "{}",
-        DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
-    );
-    let actual = actual.collect().await?;
-    let expected = ctx.session.sql(&query("oracle")).await?.collect().await?;
-    assert_eq!(batch_values(&actual), batch_values(&expected));
-    Ok(())
-}
-
-/// Checks that each of `queries` returns the same rows from a Vortex file of `batch`, read as
-/// `table_schema`, as from an in-memory table that holds `batch` cast to `table_schema` by Arrow.
-/// Each query names its table `{table}`.
-async fn assert_matches_memtable(
-    batch: &RecordBatch,
-    table_schema: Arc<Schema>,
-    queries: &[&str],
-) -> anyhow::Result<()> {
-    let options = crate::VortexTableOptions {
-        projection_pushdown: true,
-        predicate_pushdown: true,
-        ..Default::default()
-    };
-    let ctx = TestSessionContext::new_with_factory(Arc::new(
-        VortexFormatFactory::new().with_options(options),
-    ));
-    ctx.write_arrow_batch("data.vortex", batch).await?;
-    let actual = ctx
-        .table_provider("actual", "/data.vortex", table_schema.as_ref().clone())
-        .await?;
-    ctx.session.register_table("actual", actual)?;
-
-    let columns = batch
-        .columns()
-        .iter()
-        .zip(table_schema.fields())
-        .map(|(column, field)| cast(column, field.data_type()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let oracle = RecordBatch::try_new(Arc::clone(&table_schema), columns)?;
-    ctx.session.register_table(
-        "oracle",
-        Arc::new(datafusion::datasource::MemTable::try_new(
-            table_schema,
-            vec![vec![oracle]],
-        )?),
-    )?;
-
-    for query in queries {
-        let actual = ctx.session.sql(&query.replace("{table}", "actual")).await?;
-        let expected = ctx.session.sql(&query.replace("{table}", "oracle")).await?;
-        let schema = Arc::new(expected.schema().as_arrow().clone());
-        assert_eq!(
-            concat_batches(&schema, &actual.collect().await?)?,
-            concat_batches(&schema, &expected.collect().await?)?,
-            "{query}"
-        );
+    for (encoding, labels) in encodings {
+        let len = labels.len();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("labels", labels.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..i32::try_from(len)?)),
+                labels,
+            ],
+        )?;
+        let predicates: Vec<(&str, bool)> = match encoding {
+            "dictionary" => string_fn_predicates.to_vec(),
+            "ree_dict" => string_fn_predicates
+                .iter()
+                .map(|&(p, _)| (p, true))
+                .chain(ree_comparison_predicates.iter().map(|&p| (p, true)))
+                .collect(),
+            "ree_utf8" => ree_comparison_predicates
+                .iter()
+                .map(|&p| (p, true))
+                .collect(),
+            _ => unreachable!(),
+        };
+        for pushdown in [false, true] {
+            let ctx = register_vortex_and_oracle(
+                &batch,
+                Arc::clone(&schema),
+                crate::VortexTableOptions {
+                    projection_pushdown: pushdown,
+                    predicate_pushdown: pushdown,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            for &(predicate, pushed_when_enabled) in &predicates {
+                let query =
+                    |table: &str| format!("SELECT id FROM {table} WHERE {predicate} ORDER BY id");
+                let actual = ctx.session.sql(&query("actual")).await?;
+                let plan = actual.clone().create_physical_plan().await?;
+                let pushed = pushdown && pushed_when_enabled;
+                assert_eq!(
+                    filter_placement(plan.as_ref()),
+                    (!pushed, pushed),
+                    "{encoding} pushdown={pushdown} predicate={predicate}:\n{}",
+                    DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
+                );
+                let actual = batch_values(&actual.collect().await?);
+                let expected =
+                    batch_values(&ctx.session.sql(&query("oracle")).await?.collect().await?);
+                assert!(!expected.is_empty() && expected.len() < len);
+                assert_eq!(actual, expected, "{encoding} predicate={predicate}");
+            }
+        }
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_timestamp_casts_match_memtable() -> anyhow::Result<()> {
-    let naive = TimestampNanosecondArray::from(vec![
-        Some(-750_000),      // Truncates to 0 ms, so the filter keeps it. A floor gives -1 ms.
-        Some(0),             // The filter keeps the epoch.
-        Some(1_000_000_000), // Truncates to 1,000 ms, so the filter drops it.
-        None,                // The filter drops a null.
-    ]);
-    let aware = naive.clone().with_timezone("UTC");
-    let batch = RecordBatch::try_from_iter([
-        (
-            "id",
-            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as Arc<dyn Array>,
-        ),
-        ("instant", Arc::new(aware)),
-        ("local_time", Arc::new(naive)),
-    ])?;
-
-    // With a filter, DataFusion evaluates a computed projection after the scan, so the projection
-    // gets its own query.
-    assert_matches_memtable(
-        &batch,
-        batch.schema(),
-        &[
-            "SELECT id, CAST(instant AS BIGINT) AS ticks, CAST(local_time AS TIMESTAMP(3)) AS ms \
-             FROM {table} ORDER BY id",
-            "SELECT id FROM {table} \
-             WHERE CAST(local_time AS TIMESTAMP(3)) = TIMESTAMP '1970-01-01 00:00:00' ORDER BY id",
-        ],
-    )
-    .await
-}
-
-/// A table that declares a coarser, nullable timestamp over a non-nullable file column makes
-/// DataFusion's schema adapter cast the file column on every read.
-#[tokio::test]
-async fn test_coarser_table_timestamp_matches_memtable() -> anyhow::Result<()> {
-    let file_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new(
-            "ts",
-            DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
-            false,
-        ),
-    ]));
-    let batch = RecordBatch::try_new(
-        file_schema,
-        vec![
-            Arc::new(Int32Array::from(vec![0, 1, 2])),
-            Arc::new(TimestampNanosecondArray::from(vec![
-                -750_000,      // Truncates to 0 ms, so the filter keeps it. A floor gives -1 ms.
-                0,             // The filter keeps the epoch.
-                1_000_000_000, // Truncates to 1,000 ms, so the filter drops it.
-            ])),
-        ],
-    )?;
-    let table_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new(
-            "ts",
-            DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
-            true,
-        ),
-    ]));
-
-    assert_matches_memtable(
-        &batch,
-        table_schema,
-        &["SELECT id, ts FROM {table} WHERE ts = TIMESTAMP '1970-01-01 00:00:00' ORDER BY id"],
-    )
-    .await
-}
-
-#[tokio::test]
-async fn test_projection_keeps_utf8_and_utf8view_aliases_separate() -> anyhow::Result<()> {
-    let options = crate::VortexTableOptions {
-        projection_pushdown: true,
-        ..Default::default()
-    };
-    let ctx = TestSessionContext::new_with_factory(Arc::new(
-        VortexFormatFactory::new().with_options(options),
-    ));
-    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(StringArray::from(vec![
-            Some("alpha"),
-            None,
-            Some("beta"),
-        ]))],
-    )?;
-    ctx.write_arrow_batch("mixed_utf8.vortex", &batch).await?;
-    let actual_table = ctx
-        .table_provider("actual", "/mixed_utf8.vortex", schema.as_ref().clone())
-        .await?;
-    ctx.session.register_table("actual", actual_table)?;
-    ctx.session.register_table(
-        "oracle",
-        Arc::new(datafusion::datasource::MemTable::try_new(
-            schema,
-            vec![vec![batch]],
-        )?),
-    )?;
-
-    let query =
-        |table: &str| format!("SELECT s AS plain, arrow_cast(s, 'Utf8View') AS view FROM {table}");
-    let actual = ctx.session.sql(&query("actual")).await?.collect().await?;
-    let expected = ctx.session.sql(&query("oracle")).await?.collect().await?;
-    assert_eq!(actual, expected);
-    Ok(())
-}
-
-/// The filter pins `lower(s)` to a literal, so the scan projects only that literal and no column.
-/// The scan must still return one row for each row that passes the filter.
-#[tokio::test]
-async fn test_projection_folded_to_literal_keeps_filtered_rows() -> anyhow::Result<()> {
-    let options = crate::VortexTableOptions {
-        projection_pushdown: true,
-        predicate_pushdown: true,
-        ..Default::default()
-    };
-    let ctx = TestSessionContext::new_with_factory(Arc::new(
-        VortexFormatFactory::new().with_options(options),
-    ));
-    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(StringArray::from(vec![
-            Some("A"),
-            Some("b"),
-            None,
-            Some("a"),
-            Some("B"),
-            Some("a"),
-        ]))],
-    )?;
-    ctx.write_arrow_batch("folded.vortex", &batch).await?;
-    let actual_table = ctx
-        .table_provider("actual", "/folded.vortex", schema.as_ref().clone())
-        .await?;
-    ctx.session.register_table("actual", actual_table)?;
-    ctx.session.register_table(
-        "oracle",
-        Arc::new(datafusion::datasource::MemTable::try_new(
-            schema,
-            vec![vec![batch]],
-        )?),
-    )?;
-
-    let query = |table: &str| format!("SELECT lower(s) AS out FROM {table} WHERE lower(s) = 'a'");
-    let actual = ctx.session.sql(&query("actual")).await?.collect().await?;
-    let expected = ctx.session.sql(&query("oracle")).await?.collect().await?;
-
-    assert_eq!(
-        pretty_format_batches(&actual)?.to_string(),
-        pretty_format_batches(&expected)?.to_string()
-    );
-    assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     Ok(())
 }

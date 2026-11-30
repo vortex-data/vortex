@@ -302,47 +302,25 @@ mod test {
 
     #[tokio::test]
     async fn test_async_stream_chunked() {
-        let array = buffer![1i32, 2, 3, 4, 5, 6, 7, 8, 9, 10].into_array();
-        let ipc_buffer = array
-            .to_array_stream()
-            .into_ipc(&SESSION)
-            .collect_to_buffer()
-            .await
-            .unwrap();
+        for (array, chunk_size) in [
+            (buffer![1i32, 2, 3, 4, 5, 6, 7, 8, 9, 10].into_array(), 3),
+            (buffer![42i64, -1, 0, i64::MAX, i64::MIN].into_array(), 1),
+        ] {
+            let ipc_buffer = array
+                .to_array_stream()
+                .into_ipc(&SESSION)
+                .collect_to_buffer()
+                .await
+                .unwrap();
 
-        let chunked = ChunkedReader {
-            inner: Cursor::new(ipc_buffer),
-            chunk_size: 3,
-        };
-
-        let reader = AsyncIPCReader::try_new(chunked, &SESSION).await.unwrap();
-
-        let result = reader.read_all().await.unwrap();
-        let expected = buffer![1i32, 2, 3, 4, 5, 6, 7, 8, 9, 10].into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-    }
-
-    /// Test with 1-byte chunks to stress-test partial read handling.
-    #[tokio::test]
-    async fn test_async_stream_single_byte_chunks() {
-        let array = buffer![42i64, -1, 0, i64::MAX, i64::MIN].into_array();
-        let ipc_buffer = array
-            .to_array_stream()
-            .into_ipc(&SESSION)
-            .collect_to_buffer()
-            .await
-            .unwrap();
-
-        let chunked = ChunkedReader {
-            inner: Cursor::new(ipc_buffer),
-            chunk_size: 1,
-        };
-
-        let reader = AsyncIPCReader::try_new(chunked, &SESSION).await.unwrap();
-
-        let result = reader.read_all().await.unwrap();
-        let expected = buffer![42i64, -1, 0, i64::MAX, i64::MIN].into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+            let chunked = ChunkedReader {
+                inner: Cursor::new(ipc_buffer),
+                chunk_size,
+            };
+            let reader = AsyncIPCReader::try_new(chunked, &SESSION).await.unwrap();
+            let result = reader.read_all().await.unwrap();
+            assert_arrays_eq!(result, array, &mut SESSION.create_execution_ctx());
+        }
     }
 
     #[tokio::test]

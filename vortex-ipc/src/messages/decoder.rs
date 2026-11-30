@@ -185,20 +185,32 @@ impl MessageDecoder {
 #[cfg(test)]
 mod tests {
     use bytes::BytesMut;
+    use hegel::Generator;
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use vortex_array::ArrayRef;
     use vortex_array::ArrayVTable;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::Widen;
     use vortex_array::arrays::WidenArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::dtype::StructFields;
     use vortex_array::validity::Validity;
+    use vortex_buffer::Alignment;
+    use vortex_buffer::ByteBuffer;
+    use vortex_buffer::ByteBufferMut;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_panic;
 
@@ -206,6 +218,7 @@ mod tests {
     use crate::messages::EncoderMessage;
     use crate::messages::MessageEncoder;
     use crate::test::SESSION;
+    use crate::test::assert_io_error_kind;
 
     fn write_and_read(expected: &ArrayRef) {
         let mut ipc_bytes = BytesMut::new();
@@ -274,5 +287,209 @@ mod tests {
         assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
 
         Ok(())
+    }
+
+    enum ExpectedMessage {
+        Array(ArrayRef),
+        Buffer(ByteBuffer),
+        DType(DType),
+    }
+
+    fn draw_message(tc: &TestCase) -> ExpectedMessage {
+        match tc.draw(gs::integers::<u8>().min_value(0).max_value(2)) {
+            0 => {
+                let null = Nullability::from(tc.draw(gs::booleans()));
+                let dtype = match tc.draw(gs::integers::<u8>().min_value(0).max_value(4)) {
+                    0 => DType::Bool(null),
+                    1 => DType::Primitive(PType::I32, null),
+                    2 => DType::Utf8(null),
+                    3 => DType::Decimal(DecimalDType::new(10, 2), null),
+                    _ => DType::Struct(
+                        StructFields::from_iter([
+                            ("a", DType::Primitive(PType::I64, Nullability::Nullable)),
+                            ("b", DType::Utf8(Nullability::NonNullable)),
+                        ]),
+                        null,
+                    ),
+                };
+                ExpectedMessage::DType(dtype)
+            }
+            1 => {
+                let alignment =
+                    Alignment::from_exponent(tc.draw(gs::integers::<u8>().max_value(6)));
+                let payload = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(96));
+                let mut buf = ByteBufferMut::with_capacity_aligned(payload.len(), alignment);
+                buf.extend_from_slice(&payload);
+                ExpectedMessage::Buffer(buf.freeze())
+            }
+            _ => {
+                let len = tc.draw(gs::integers::<usize>().max_value(16));
+                let arr = match tc.draw(gs::integers::<u8>().max_value(3)) {
+                    0 => PrimitiveArray::from_option_iter(
+                        tc.draw(
+                            gs::vecs(gs::optional(
+                                gs::integers::<i32>().min_value(-100).max_value(100),
+                            ))
+                            .min_size(len)
+                            .max_size(len),
+                        ),
+                    )
+                    .into_array(),
+                    1 => BoolArray::from_iter(
+                        tc.draw(
+                            gs::vecs(gs::optional(gs::booleans()))
+                                .min_size(len)
+                                .max_size(len),
+                        ),
+                    )
+                    .into_array(),
+                    2 => VarBinViewArray::from_iter_nullable_str(
+                        tc.draw(
+                            gs::vecs(gs::optional(
+                                gs::sampled_from(vec!["", "a", "hello", "vortex-ipc-payload"])
+                                    .map(str::to_owned),
+                            ))
+                            .min_size(len)
+                            .max_size(len),
+                        ),
+                    )
+                    .into_array(),
+                    _ => ConstantArray::new(
+                        tc.draw(gs::integers::<i32>().min_value(-50).max_value(50)),
+                        len,
+                    )
+                    .into_array(),
+                };
+                ExpectedMessage::Array(arr)
+            }
+        }
+    }
+
+    fn encode_messages(messages: &[ExpectedMessage]) -> VortexResult<(Vec<u8>, Vec<usize>)> {
+        let mut encoder = MessageEncoder::new(SESSION.clone());
+        let mut stream = Vec::new();
+        let mut boundaries = vec![0];
+        for msg in messages {
+            let encoded = match msg {
+                ExpectedMessage::Array(a) => encoder.encode(EncoderMessage::Array(a))?,
+                ExpectedMessage::Buffer(b) => encoder.encode(EncoderMessage::Buffer(b))?,
+                ExpectedMessage::DType(d) => encoder.encode(EncoderMessage::DType(d))?,
+            };
+            for part in encoded {
+                stream.extend_from_slice(part.as_ref());
+            }
+            boundaries.push(stream.len());
+        }
+        Ok((stream, boundaries))
+    }
+
+    fn decode_with_chunks(
+        stream: &[u8],
+        chunk_sizes: &[usize],
+    ) -> VortexResult<(Vec<DecoderMessage>, MessageDecoder, usize)> {
+        let mut decoder = MessageDecoder::default();
+        let mut buf = BytesMut::new();
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        let mut idx = 0usize;
+        let fallback = chunk_sizes
+            .iter()
+            .rev()
+            .copied()
+            .find(|&n| n > 0)
+            .unwrap_or(1);
+
+        while offset < stream.len() {
+            let step = chunk_sizes.get(idx).copied().unwrap_or(fallback);
+            idx += 1;
+            let end = (offset + step).min(stream.len());
+            buf.extend_from_slice(&stream[offset..end]);
+            offset = end;
+
+            loop {
+                match decoder.read_next(&mut buf)? {
+                    PollRead::Some(msg) => out.push(msg),
+                    PollRead::NeedMore(needed) => {
+                        assert!(needed > buf.len());
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((out, decoder, buf.len()))
+    }
+
+    fn assert_messages_match(
+        actual: Vec<DecoderMessage>,
+        expected: &[ExpectedMessage],
+    ) -> VortexResult<()> {
+        assert_eq!(actual.len(), expected.len());
+        let mut exec_ctx = SESSION.create_execution_ctx();
+        for (act, exp) in actual.into_iter().zip(expected) {
+            match (act, exp) {
+                (DecoderMessage::DType(fb), ExpectedMessage::DType(exp_dtype)) => {
+                    assert_eq!(&DType::from_flatbuffer(fb, &SESSION)?, exp_dtype);
+                }
+                (DecoderMessage::Buffer(buf), ExpectedMessage::Buffer(exp_buf)) => {
+                    assert_eq!(buf.as_slice(), exp_buf.as_slice());
+                    assert_eq!(buf.alignment(), exp_buf.alignment());
+                    assert_eq!(buf.as_ptr() as usize % usize::from(exp_buf.alignment()), 0);
+                }
+                (
+                    DecoderMessage::Array((parts, ctx, row_count)),
+                    ExpectedMessage::Array(exp_arr),
+                ) => {
+                    assert_eq!(row_count, exp_arr.len());
+                    let decoded = parts.decode(exp_arr.dtype(), row_count, &ctx, &SESSION)?;
+                    assert_arrays_eq!(decoded, exp_arr, &mut exec_ctx);
+                }
+                (act, _) => vortex_panic!("decoded message variant mismatch: {act:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[hegel::test(test_cases = 25)]
+    fn decoder_chunk_split_and_truncation_invariance(tc: TestCase) {
+        let count = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+        let messages: Vec<ExpectedMessage> = (0..count).map(|_| draw_message(&tc)).collect();
+        let (stream, boundaries) = encode_messages(&messages).vortex_expect("encode IPC stream");
+        let chunk_sizes = tc.draw(
+            gs::vecs(gs::integers::<usize>().min_value(0).max_value(64))
+                .min_size(1)
+                .max_size(16),
+        );
+
+        let (decoded, decoder, remaining) =
+            decode_with_chunks(&stream, &chunk_sizes).vortex_expect("decode chunked IPC stream");
+        assert_eq!(remaining, 0);
+        decoder
+            .finish_eof(remaining)
+            .vortex_expect("clean EOF after full stream");
+        assert_messages_match(decoded, &messages).vortex_expect("decoded messages match");
+
+        let cut = tc.draw(
+            gs::integers::<usize>()
+                .min_value(0)
+                .max_value(stream.len() - 1),
+        );
+        let (prefix_decoded, prefix_decoder, prefix_remaining) =
+            decode_with_chunks(&stream[..cut], &chunk_sizes)
+                .vortex_expect("decode truncated prefix");
+        let completed_count = boundaries.partition_point(|&b| b <= cut) - 1;
+        assert_messages_match(prefix_decoded, &messages[..completed_count])
+            .vortex_expect("completed prefix messages match");
+
+        if boundaries.binary_search(&cut).is_ok() {
+            assert_eq!(prefix_remaining, 0);
+            prefix_decoder
+                .finish_eof(prefix_remaining)
+                .vortex_expect("clean EOF at message boundary");
+        } else {
+            let err = prefix_decoder
+                .finish_eof(prefix_remaining)
+                .expect_err("mid-message truncation must fail finish_eof");
+            assert_io_error_kind(&err, io::ErrorKind::UnexpectedEof);
+        }
     }
 }

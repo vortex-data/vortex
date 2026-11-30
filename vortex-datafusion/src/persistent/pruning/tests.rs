@@ -302,108 +302,104 @@ async fn cached_decisions_match_datafusion(#[values(false, true)] dynamic: bool)
     Ok(())
 }
 
-#[rstest]
-#[case::cached_none(true, 10, 5, false, true)]
-#[case::tightening(false, 30, 20, false, true)]
-#[case::broader_snapshot(false, -1, 5, true, false)]
 #[tokio::test]
-async fn custom_snapshots_are_refreshed_for_each_file(
-    #[case] initially_true: bool,
-    #[case] updated_bound: i32,
-    #[case] maximum: i32,
-    #[case] initial_pruned: bool,
-    #[case] updated_pruned: bool,
-    #[values(false, true)] versioned: bool,
-    #[values(false, true)] with_builtin_dynamic: bool,
-) -> DFResult<()> {
-    let cache = Arc::new(FilePruningCache::default());
-    let initial = if initially_true {
-        lit(true)
-    } else {
-        greater_than(10)
-    };
-    let custom = Arc::new(CustomSnapshotExpr {
-        state: RwLock::new((1, initial)),
-        versioned,
-    });
-    let custom_expression = Arc::clone(&custom) as PhysicalExprRef;
-    let expression = if with_builtin_dynamic {
-        Arc::new(BinaryExpr::new(
-            custom_expression,
-            Operator::And,
-            dynamic_filter(lit(true)),
-        )) as PhysicalExprRef
-    } else {
-        custom_expression
-    };
-    let first = file(maximum);
-    let mut second = first.clone();
-    second.object_meta.location = "second.vortex".into();
-    assert_eq!(
-        initial_file_check(&cache, &expression, &first).await?,
-        initial_pruned
-    );
-    custom.update(greater_than(updated_bound));
-    assert_eq!(
-        initial_file_check(&cache, &expression, &second).await?,
-        updated_pruned
-    );
+async fn custom_snapshots_are_refreshed_for_each_file() -> DFResult<()> {
+    for (initially_true, updated_bound, maximum, initial_pruned, updated_pruned) in [
+        (true, 10, 5, false, true),
+        (false, 30, 20, false, true),
+        (false, -1, 5, true, false),
+    ] {
+        for versioned in [false, true] {
+            for with_builtin_dynamic in [false, true] {
+                let cache = Arc::new(FilePruningCache::default());
+                let initial = if initially_true {
+                    lit(true)
+                } else {
+                    greater_than(10)
+                };
+                let custom = Arc::new(CustomSnapshotExpr {
+                    state: RwLock::new((1, initial)),
+                    versioned,
+                });
+                let custom_expression = Arc::clone(&custom) as PhysicalExprRef;
+                let expression = if with_builtin_dynamic {
+                    Arc::new(BinaryExpr::new(
+                        custom_expression,
+                        Operator::And,
+                        dynamic_filter(lit(true)),
+                    )) as PhysicalExprRef
+                } else {
+                    custom_expression
+                };
+                let first = file(maximum);
+                let mut second = first.clone();
+                second.object_meta.location = "second.vortex".into();
+                assert_eq!(
+                    initial_file_check(&cache, &expression, &first).await?,
+                    initial_pruned
+                );
+                custom.update(greater_than(updated_bound));
+                assert_eq!(
+                    initial_file_check(&cache, &expression, &second).await?,
+                    updated_pruned
+                );
+            }
+        }
+    }
     Ok(())
 }
 
-#[rstest]
-#[case::already_rejected(5, 30, true, true)]
-#[case::newly_rejected(20, 30, false, true)]
-#[case::still_matches(40, 30, false, false)]
-#[case::newly_matches(5, 1, true, false)]
 #[tokio::test]
-async fn nested_dynamic_filters_use_current_bounds_for_each_file(
-    #[case] maximum: i32,
-    #[case] new_bound: i32,
-    #[case] initial_pruned: bool,
-    #[case] updated_pruned: bool,
-    #[values(false, true)] hidden_from_start: bool,
-) -> DFResult<()> {
-    let cache = Arc::new(FilePruningCache::default());
-    let inner = Arc::new(DynamicFilterPhysicalExpr::new(vec![lit(0)], lit(10)));
-    let body = Arc::new(BinaryExpr::new(
-        column(),
-        Operator::Gt,
-        Arc::clone(&inner) as PhysicalExprRef,
-    )) as PhysicalExprRef;
-    let outer = dynamic_filter(if hidden_from_start {
-        Arc::clone(&body)
-    } else {
-        greater_than(10)
-    });
-    let expression = Arc::clone(&outer) as PhysicalExprRef;
-    let file = file(maximum);
-    assert_eq!(
-        initial_file_check(&cache, &expression, &file).await?,
-        initial_pruned
-    );
-    if !hidden_from_start {
-        outer.update(body)?;
-        assert_eq!(
-            initial_file_check(&cache, &expression, &file).await?,
-            initial_pruned
-        );
+async fn nested_dynamic_filters_use_current_bounds_for_each_file() -> DFResult<()> {
+    for (maximum, new_bound, initial_pruned, updated_pruned) in [
+        (5, 30, true, true),
+        (20, 30, false, true),
+        (40, 30, false, false),
+        (5, 1, true, false),
+    ] {
+        for hidden_from_start in [false, true] {
+            let cache = Arc::new(FilePruningCache::default());
+            let inner = Arc::new(DynamicFilterPhysicalExpr::new(vec![lit(0)], lit(10)));
+            let body = Arc::new(BinaryExpr::new(
+                column(),
+                Operator::Gt,
+                Arc::clone(&inner) as PhysicalExprRef,
+            )) as PhysicalExprRef;
+            let outer = dynamic_filter(if hidden_from_start {
+                Arc::clone(&body)
+            } else {
+                greater_than(10)
+            });
+            let expression = Arc::clone(&outer) as PhysicalExprRef;
+            let file = file(maximum);
+            assert_eq!(
+                initial_file_check(&cache, &expression, &file).await?,
+                initial_pruned
+            );
+            if !hidden_from_start {
+                outer.update(body)?;
+                assert_eq!(
+                    initial_file_check(&cache, &expression, &file).await?,
+                    initial_pruned
+                );
+            }
+            inner.update(lit(new_bound))?;
+            let mut next_file = file;
+            next_file.object_meta.location = "next.vortex".into();
+            let mut reference = datafusion_pruning::FilePruner::try_new(
+                Arc::clone(&expression),
+                &schema(),
+                &next_file,
+                Count::new(),
+            )
+            .vortex_expect("file has statistics");
+            assert_eq!(reference.should_prune()?, updated_pruned);
+            assert_eq!(
+                initial_file_check(&cache, &expression, &next_file).await?,
+                updated_pruned
+            );
+        }
     }
-    inner.update(lit(new_bound))?;
-    let mut next_file = file;
-    next_file.object_meta.location = "next.vortex".into();
-    let mut reference = datafusion_pruning::FilePruner::try_new(
-        Arc::clone(&expression),
-        &schema(),
-        &next_file,
-        Count::new(),
-    )
-    .vortex_expect("file has statistics");
-    assert_eq!(reference.should_prune()?, updated_pruned);
-    assert_eq!(
-        initial_file_check(&cache, &expression, &next_file).await?,
-        updated_pruned
-    );
     Ok(())
 }
 

@@ -28,61 +28,65 @@ fn bounds_stats(value: &DFScalarValue) -> VortexResult<(StatsSet, DType)> {
     Ok((stats, scalar.dtype().clone()))
 }
 
-#[rstest]
-#[case::boolean(DFScalarValue::Boolean(Some(true)))]
-#[case::signed(DFScalarValue::Int32(Some(7)))]
-#[case::unsigned(DFScalarValue::UInt64(Some(7)))]
-#[case::string(DFScalarValue::Utf8(Some("TN".into())))]
-#[case::binary(DFScalarValue::Binary(Some(vec![0, 255])))]
-#[case::decimal(DFScalarValue::Decimal128(Some(123), 12, 2))]
-#[case::date(DFScalarValue::Date32(Some(123)))]
-#[case::time(DFScalarValue::Time64Microsecond(Some(123)))]
-#[case::timestamp(DFScalarValue::TimestampNanosecond(Some(123), None))]
-fn exact_non_float_bounds_prove_constant(#[case] value: DFScalarValue) -> VortexResult<()> {
-    let (stats, dtype) = bounds_stats(&value)?;
-    assert_eq!(
-        stats_set_to_df(&stats, &dtype)?.distinct_count,
-        Precision::Exact(1)
-    );
+#[test]
+fn exact_non_float_bounds_prove_constant() -> VortexResult<()> {
+    for value in [
+        DFScalarValue::Boolean(Some(true)),
+        DFScalarValue::Int32(Some(7)),
+        DFScalarValue::UInt64(Some(7)),
+        DFScalarValue::Utf8(Some("TN".into())),
+        DFScalarValue::Binary(Some(vec![0, 255])),
+        DFScalarValue::Decimal128(Some(123), 12, 2),
+        DFScalarValue::Date32(Some(123)),
+        DFScalarValue::Time64Microsecond(Some(123)),
+        DFScalarValue::TimestampNanosecond(Some(123), None),
+    ] {
+        let (stats, dtype) = bounds_stats(&value)?;
+        assert_eq!(
+            stats_set_to_df(&stats, &dtype)?.distinct_count,
+            Precision::Exact(1)
+        );
+    }
     Ok(())
 }
 
-#[rstest]
-#[case::no_nans(VortexPrecision::Exact(0u64), Precision::Exact(1))]
-#[case::mixed_nans(VortexPrecision::Exact(1u64), Precision::Absent)]
-#[case::inexact_nans(VortexPrecision::Inexact(0u64), Precision::Absent)]
-#[case::unknown_nans(VortexPrecision::Absent, Precision::Absent)]
-fn float_bounds_require_exact_zero_nan_count(
-    #[values(
+#[test]
+fn float_bounds_require_exact_zero_nan_count() -> VortexResult<()> {
+    for value in [
         DFScalarValue::Float16(Some(f16::from_f32(7.0))),
         DFScalarValue::Float32(Some(7.0)),
-        DFScalarValue::Float64(Some(7.0))
-    )]
-    value: DFScalarValue,
-    #[case] nan_count: VortexPrecision<u64>,
-    #[case] expected: Precision<usize>,
-) -> VortexResult<()> {
-    let (mut stats, dtype) = bounds_stats(&value)?;
-    stats.set(Stat::NaNCount, nan_count.map(ScalarValue::from));
-    assert_eq!(stats_set_to_df(&stats, &dtype)?.distinct_count, expected);
+        DFScalarValue::Float64(Some(7.0)),
+    ] {
+        for (nan_count, expected) in [
+            (VortexPrecision::Exact(0u64), Precision::Exact(1)),
+            (VortexPrecision::Exact(1u64), Precision::Absent),
+            (VortexPrecision::Inexact(0u64), Precision::Absent),
+            (VortexPrecision::Absent, Precision::Absent),
+        ] {
+            let (mut stats, dtype) = bounds_stats(&value)?;
+            stats.set(Stat::NaNCount, nan_count.map(ScalarValue::from));
+            assert_eq!(stats_set_to_df(&stats, &dtype)?.distinct_count, expected);
+        }
+    }
     Ok(())
 }
 
-#[rstest]
-fn unknown_statistics_cannot_prove_constant(
-    #[values(Stat::Min, Stat::Max, Stat::NullCount)] stat: Stat,
-    #[values(true, false)] missing: bool,
-) -> VortexResult<()> {
-    let (mut stats, dtype) = bounds_stats(&DFScalarValue::Int32(Some(7)))?;
-    if missing {
-        stats.clear(stat);
-    } else {
-        stats.set(stat, stats.get(stat).into_inexact());
+#[test]
+fn unknown_statistics_cannot_prove_constant() -> VortexResult<()> {
+    for stat in [Stat::Min, Stat::Max, Stat::NullCount] {
+        for missing in [true, false] {
+            let (mut stats, dtype) = bounds_stats(&DFScalarValue::Int32(Some(7)))?;
+            if missing {
+                stats.clear(stat);
+            } else {
+                stats.set(stat, stats.get(stat).into_inexact());
+            }
+            assert_eq!(
+                stats_set_to_df(&stats, &dtype)?.distinct_count,
+                Precision::Absent
+            );
+        }
     }
-    assert_eq!(
-        stats_set_to_df(&stats, &dtype)?.distinct_count,
-        Precision::Absent
-    );
     Ok(())
 }
 

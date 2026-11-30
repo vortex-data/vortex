@@ -1,0 +1,349 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# String function filter/projection pushdown (octet_length, lower, contains,
+# strpos, starts_with, ends_with, LIKE/ILIKE), Utf8/Utf8View aliasing, and
+# filter-pinned literal folding across Scan V1 and Scan V2.
+
+include ../setup.slt.no
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET vortex.predicate_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+# --- octet_length projection and filter pushdown ---
+
+statement ok
+CREATE EXTERNAL TABLE strings_octet (s VARCHAR NOT NULL)
+STORED AS vortex
+LOCATION '${WORK_DIR}/strings_octet/';
+
+statement ok
+INSERT INTO strings_octet VALUES ('a'), ('é'), ('abcd'), ('');
+
+query TT
+EXPLAIN SELECT s, octet_length(s) AS len FROM strings_octet WHERE octet_length(s) > 1;
+----
+logical_plan
+01)Projection: strings_octet.s, octet_length(strings_octet.s) AS len
+02)--Filter: octet_length(strings_octet.s) > Int32(1)
+03)----TableScan: strings_octet projection=[s], partial_filters=[octet_length(strings_octet.s) > Int32(1)]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/strings_octet/<slt:ignore>_0.vortex]]}, projection=[s, octet_length(s@0) as len], file_type=vortex, predicate: octet_length(s@0) > 1
+
+query TIT
+SELECT s, octet_length(s) AS len, arrow_typeof(octet_length(s))
+FROM strings_octet
+WHERE octet_length(s) > 1
+ORDER BY s;
+----
+abcd 4 Int32
+é 2 Int32
+
+# --- String functions (lower, contains, strpos, starts_with, ends_with, LIKE/ILIKE) ---
+
+statement ok
+COPY (
+    SELECT
+        CAST(id AS INT) AS id,
+        s,
+        arrow_cast(s, 'Utf8View') AS sv,
+        needle
+    FROM (VALUES
+        (0, 'GrEaT-LaKeS', 'great'),
+        (1, 'ΟΣ', 'ς'),
+        (2, 'İÉx%_\\', '%_\\'),
+        (3, 'aXb', '_'),
+        (4, '', ''),
+        (5, NULL, ''),
+        (6, 'prefix', NULL),
+        (7, 'suffix', 'fix'),
+        (8, '%_\\HEAD', '%_\\'),
+        (9, 'XX\\head', '%_\\'),
+        (10, '', 'x')
+    ) AS t(id, s, needle)
+) TO '${WORK_DIR}/str_funcs.vortex'
+STORED AS VORTEX;
+
+statement ok
+CREATE EXTERNAL TABLE str_pushdown (id INT NOT NULL, s VARCHAR, sv VARCHAR, needle VARCHAR)
+STORED AS vortex
+LOCATION '${WORK_DIR}/str_funcs.vortex'
+OPTIONS(predicate_pushdown 'true');
+
+statement ok
+CREATE EXTERNAL TABLE str_no_pushdown (id INT NOT NULL, s VARCHAR, sv VARCHAR, needle VARCHAR)
+STORED AS vortex
+LOCATION '${WORK_DIR}/str_funcs.vortex'
+OPTIONS(predicate_pushdown 'false');
+
+# Verify lower/contains/starts_with/ends_with/strpos pushdown into DataSourceExec.
+query TT
+EXPLAIN SELECT id FROM str_pushdown WHERE contains(lower(s), 'great') ORDER BY id;
+----
+logical_plan
+01)Sort: str_pushdown.id ASC NULLS LAST
+02)--Projection: str_pushdown.id
+03)----Filter: contains(lower(str_pushdown.s), Utf8("great"))
+04)------TableScan: str_pushdown projection=[id, s], partial_filters=[contains(lower(str_pushdown.s), Utf8("great"))]
+physical_plan
+01)SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[${WORK_DIR}/str_funcs.vortex]]}, projection=[id], file_type=vortex, predicate: contains(lower(s@1), great)
+
+query I
+SELECT id FROM str_pushdown WHERE lower(s) = 'great-lakes' ORDER BY id;
+----
+0
+
+query I
+SELECT id FROM str_pushdown WHERE 'ος' = lower(s) ORDER BY id;
+----
+1
+
+query I
+SELECT id FROM str_no_pushdown WHERE 'ος' = lower(s) ORDER BY id;
+----
+1
+
+query I
+SELECT id FROM str_pushdown WHERE lower(s) = 'i̇éx%_\\' ORDER BY id;
+----
+2
+
+query I
+SELECT id FROM str_pushdown WHERE lower(s) = NULL ORDER BY id;
+----
+
+query I
+SELECT id FROM str_pushdown WHERE lower(s) IN ('great-lakes', 'ος', NULL) ORDER BY id;
+----
+0
+1
+
+query I
+SELECT id FROM str_pushdown WHERE lower(s) NOT IN ('great-lakes', 'ος') ORDER BY id;
+----
+2
+3
+4
+6
+7
+8
+9
+10
+
+query II
+SELECT id, strpos(lower(s), needle) FROM str_pushdown ORDER BY id;
+----
+0 1
+1 2
+2 5
+3 0
+4 1
+5 NULL
+6 NULL
+7 4
+8 1
+9 0
+10 0
+
+query I
+SELECT id FROM str_pushdown WHERE strpos(lower(s), '%_\\') > 0 ORDER BY id;
+----
+2
+8
+
+query I
+SELECT id FROM str_pushdown WHERE contains(s, 'X') ORDER BY id;
+----
+3
+9
+
+query I
+SELECT id FROM str_pushdown WHERE contains(lower(s), 'great') ORDER BY id;
+----
+0
+
+query I
+SELECT id FROM str_pushdown WHERE NOT contains(lower(s), 'σ') ORDER BY id;
+----
+0
+1
+2
+3
+4
+6
+7
+8
+9
+10
+
+query I
+SELECT id FROM str_pushdown WHERE contains(lower(s), '%_\\') ORDER BY id;
+----
+2
+8
+
+query I
+SELECT id FROM str_pushdown WHERE contains(s, '') ORDER BY id;
+----
+0
+1
+2
+3
+4
+6
+7
+8
+9
+10
+
+query I
+SELECT id FROM str_pushdown WHERE starts_with(lower(s), '%_\\') ORDER BY id;
+----
+8
+
+query I
+SELECT id FROM str_pushdown WHERE ends_with(lower(s), 'fix') ORDER BY id;
+----
+6
+7
+
+query I
+SELECT id FROM str_pushdown WHERE ends_with(lower(s), '%_\\') ORDER BY id;
+----
+2
+
+query I
+SELECT id FROM str_no_pushdown WHERE ends_with(lower(s), '%_\\') ORDER BY id;
+----
+2
+
+# LIKE / NOT LIKE / ILIKE / NOT ILIKE.
+query I
+SELECT id FROM str_pushdown WHERE s LIKE '%fix' ORDER BY id;
+----
+6
+7
+
+query I
+SELECT id FROM str_pushdown WHERE s NOT LIKE '%fix' ORDER BY id;
+----
+0
+1
+2
+3
+4
+8
+9
+10
+
+query I
+SELECT id FROM str_pushdown WHERE s ILIKE '%head' ORDER BY id;
+----
+8
+9
+
+query I
+SELECT id FROM str_pushdown WHERE s NOT ILIKE '%head' ORDER BY id;
+----
+0
+1
+2
+3
+4
+6
+7
+10
+
+# LargeUtf8 strpos with multi-byte Unicode characters.
+statement ok
+COPY (
+    SELECT
+        id,
+        arrow_cast(s, 'LargeUtf8') AS s,
+        arrow_cast(needle, 'LargeUtf8') AS needle
+    FROM (VALUES
+        (0, 'é📊hello', 'h'),
+        (1, NULL, ''),
+        (2, '', 'x')
+    ) AS t(id, s, needle)
+) TO '${WORK_DIR}/large_utf8_pos.vortex'
+STORED AS VORTEX;
+
+query II
+SELECT id, strpos(s, needle) FROM '${WORK_DIR}/large_utf8_pos.vortex' ORDER BY id;
+----
+0 3
+1 NULL
+2 0
+
+# --- Projection preserves distinct Utf8 vs Utf8View aliases in one pushed-down scan ---
+
+statement ok
+SET datafusion.sql_parser.map_string_types_to_utf8view = false;
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, CAST(s AS VARCHAR) AS s
+    FROM (VALUES (0, 'alpha'), (1, NULL), (2, 'beta')) AS t(id, s)
+) TO '${WORK_DIR}/utf8_alias.vortex'
+STORED AS VORTEX;
+
+statement ok
+CREATE EXTERNAL TABLE utf8_alias (id INT NOT NULL, s VARCHAR)
+STORED AS vortex
+LOCATION '${WORK_DIR}/utf8_alias.vortex';
+
+query TT
+EXPLAIN SELECT id, s AS plain, arrow_cast(s, 'Utf8View') AS view FROM utf8_alias;
+----
+logical_plan
+01)Projection: utf8_alias.id, utf8_alias.s AS plain, CAST(utf8_alias.s AS Utf8View) AS view
+02)--TableScan: utf8_alias projection=[id, s]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/utf8_alias.vortex]]}, projection=[id, s@1 as plain, CAST(s@1 AS Utf8View) as view], file_type=vortex
+
+query ITTTT
+SELECT
+    id,
+    s AS plain,
+    arrow_cast(s, 'Utf8View') AS view,
+    arrow_typeof(s),
+    arrow_typeof(arrow_cast(s, 'Utf8View'))
+FROM utf8_alias
+ORDER BY id;
+----
+0 alpha alpha Utf8 Utf8View
+1 NULL NULL Utf8 Utf8View
+2 beta beta Utf8 Utf8View
+
+statement ok
+SET datafusion.sql_parser.map_string_types_to_utf8view = true;
+
+# --- Filter-pinned projection folded to literal retains filtered row count ---
+
+statement ok
+COPY (
+    SELECT s FROM (VALUES ('A'), ('b'), (NULL), ('a'), ('B'), ('a')) AS t(s)
+) TO '${WORK_DIR}/fold_lit.vortex'
+STORED AS VORTEX;
+
+query TT
+EXPLAIN SELECT lower(s) AS out FROM '${WORK_DIR}/fold_lit.vortex' WHERE lower(s) = 'a';
+----
+logical_plan
+01)Projection: lower(${WORK_DIR}/fold_lit.vortex.s) AS out
+02)--Filter: lower(${WORK_DIR}/fold_lit.vortex.s) = Utf8View("a")
+03)----TableScan: ${WORK_DIR}/fold_lit.vortex projection=[s], partial_filters=[lower(${WORK_DIR}/fold_lit.vortex.s) = Utf8View("a")]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/fold_lit.vortex]]}, projection=[lower(s@0) as out], file_type=vortex, predicate: lower(s@0) = a
+
+query T
+SELECT lower(s) AS out FROM '${WORK_DIR}/fold_lit.vortex' WHERE lower(s) = 'a';
+----
+a
+a
+a
