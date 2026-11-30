@@ -36,15 +36,13 @@ use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex_cuda_driver::CudaFunction;
-use vortex_cuda_driver::DevicePtr;
 use vortex_cuda_driver::DeviceRepr;
 use vortex_cuda_driver::LaunchConfig;
 use vortex_cuda_driver::PushKernelArg;
-use vortex_cuda_driver::SyncOnDrop;
 use vortex_cuda_driver::sys::CUdevice_attribute;
 
-use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
+use crate::CudaReadGuards;
 use crate::executor::CudaExecutionCtx;
 
 pub(crate) mod plan_builder;
@@ -489,23 +487,13 @@ impl MaterializedPlan {
         };
 
         // The packed dispatch plan stores raw input/patch pointers, so those buffers are not
-        // passed through `LaunchArgs` as `CudaView`s. Record reads explicitly so their drops are
-        // ordered after this kernel launch on `stream`. The read records borrow from the views,
-        // so keep both alive until after the kernel is enqueued.
-        let device_buffer_views = self
-            .device_buffers
-            .iter()
-            .map(|buffer| buffer.cuda_view::<u8>())
-            .collect::<VortexResult<Vec<_>>>()?;
+        // passed through `LaunchArgs` as `CudaView`s. Track reads explicitly across launch so
+        // cross-stream frees wait for this kernel to finish reading them.
         let stream = ctx.stream().clone();
-        let device_buffer_read_records = device_buffer_views
-            .iter()
-            .map(|view| {
-                view.device_ptr(&stream)
-                    .map(|(_, record)| record)
-                    .map_err(|e| vortex_err!("dynamic dispatch input pointer: {e}"))
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
+        let mut guards = CudaReadGuards::with_capacity(self.device_buffers.len());
+        for buffer in &self.device_buffers {
+            guards.track_read(buffer, &stream)?;
+        }
 
         let array_len_u64 = len as u64;
 
@@ -514,15 +502,7 @@ impl MaterializedPlan {
             args.arg(&array_len_u64);
             args.arg(self.dispatch_plan.kernel_param());
         });
-
-        let finish_result = SyncOnDrop::finish_all(device_buffer_read_records)
-            .map_err(|e| vortex_err!("dynamic dispatch buffer tracking: {e}"));
-        launch_result.inspect_err(|_| {
-            if let Err(error) = &finish_result {
-                tracing::error!(%error, "Failed to track dynamic dispatch buffers after launch failure");
-            }
-        })?;
-        finish_result?;
+        guards.finish_after(launch_result, "dynamic dispatch buffers")?;
 
         let output = CudaDeviceBuffer::new(output)?;
         Ok(Canonical::Primitive(PrimitiveArray::from_buffer_handle(
@@ -701,7 +681,7 @@ mod tests {
         let cuda_ctx = CudaSession::create_execution_ctx(&cuda_session())?;
         let packed = bitpacked.packed().clone();
         let device_input = cuda_ctx.ensure_on_device(packed)?;
-        let input_ptr = device_input.cuda_device_ptr(cuda_ctx.stream())?;
+        let (input_ptr, read_guard) = device_input.cuda_device_ptr(cuda_ctx.stream())?;
 
         let scalar_ops: Vec<ScalarOp> = references
             .iter()
@@ -718,6 +698,7 @@ mod tests {
         );
 
         let actual = run_dynamic_dispatch_plan(&cuda_ctx, len, &plan, SMEM_TILE_SIZE * 4)?;
+        read_guard.finish()?;
         assert_eq!(actual, expected);
 
         Ok(())
@@ -3646,6 +3627,79 @@ mod tests {
         let actual =
             run_dynamic_dispatch_plan(&cuda_ctx, len, &plan.dispatch_plan, plan.shared_mem_bytes)?;
         assert_eq!(actual, values);
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_fused_dict_sliced_bitpacked_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::from_iter((0..1_400u32).map(|i| i % 13)).into_array();
+        let sliced = BitPacked::encode(&values, 4, &mut ctx)?
+            .into_array()
+            .slice(600..1_300)?;
+        let codes = PrimitiveArray::from_iter(0..700u32).into_array();
+        let dict = DictArray::try_new(codes, sliced)?.into_array();
+
+        let actual = decode_fused(&dict).await?;
+        assert_arrays_eq!(actual, dict, &mut ctx);
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_fused_dict_sliced_bitpacked_values_with_patches() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut raw: Vec<u32> = (0..1_400u32).map(|i| i % 13).collect();
+        raw[700] = 100_000;
+        raw[1_100] = 100_001;
+        let bp = BitPacked::encode(&PrimitiveArray::from_iter(raw).into_array(), 4, &mut ctx)?;
+        assert!(bp.patches().is_some());
+        let sliced = bp.into_array().slice(600..1_300)?;
+        let codes = PrimitiveArray::from_iter(0..700u32).into_array();
+        let dict = DictArray::try_new(codes, sliced)?.into_array();
+
+        let actual = decode_fused(&dict).await?;
+        assert_arrays_eq!(actual, dict, &mut ctx);
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_fused_dict_sliced_bitpacked_values_with_for() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::from_iter((0..1_400u32).map(|i| i % 13)).into_array();
+        let sliced = BitPacked::encode(&values, 4, &mut ctx)?
+            .into_array()
+            .slice(600..1_300)?;
+        let for_values = FoR::try_new(sliced, 100u32.into())?.into_array();
+        let codes = PrimitiveArray::from_iter(0..700u32).into_array();
+        let dict = DictArray::try_new(codes, for_values)?.into_array();
+
+        let actual = decode_fused(&dict).await?;
+        assert_arrays_eq!(actual, dict, &mut ctx);
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_fused_runend_sliced_bitpacked_inputs() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ends = PrimitiveArray::from_iter(1..=1_164u16).into_array();
+        let ends_sliced = BitPacked::encode(&ends, 11, &mut ctx)?
+            .into_array()
+            .slice(700..1_100)?;
+
+        let mut raw_values: Vec<u32> = (0..714u32).map(|i| i % 13).collect();
+        raw_values[300] = 100_000;
+        raw_values[500] = 100_001;
+        let values_bp = BitPacked::encode(
+            &PrimitiveArray::from_iter(raw_values).into_array(),
+            4,
+            &mut ctx,
+        )?;
+        assert!(values_bp.patches().is_some());
+        let values_sliced = values_bp.into_array().slice(250..650)?;
+
+        let re = RunEnd::new(ends_sliced, values_sliced, &mut ctx).into_array();
+        let actual = decode_fused(&re).await?;
+        assert_arrays_eq!(actual, re, &mut ctx);
         Ok(())
     }
 }

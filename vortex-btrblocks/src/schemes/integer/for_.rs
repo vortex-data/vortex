@@ -377,17 +377,6 @@ impl Scheme for FoRScheme {
             }),
         )
     }
-
-    #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} compresses through Scheme::encode", self.scheme_name())
-    }
 }
 
 /// Returns true when compressing `RunEnd.ends` or `Sparse.indices`, where `scalar_at` binary

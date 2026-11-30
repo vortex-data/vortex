@@ -161,8 +161,11 @@ jobs:
 
           # Use only the first match. More than one match gives a multi-line value,
           # and a multi-line value can add outputs of its own.
-          TARGET=$(grep -oP '(?<=\*\*Target\*\*: `)[^`]+' "$BODY_FILE" | head -n 1 || true)
-          CRASH_FILE=$(grep -oP '(?<=\*\*Crash File\*\*: `)[^`]+' "$BODY_FILE" | head -n 1 || true)
+          TARGET=$(jq -r '.title // ""' "$WORK_DIR/issue.json" |
+            sed -n 's/^Fuzzing Crash: .* in \([a-z0-9_]*\)$/\1/p' |
+            head -n 1)
+          CRASH_FILE=$(grep -oP '(\*\*)?Crash File(\*\*)?: `\K[^`]+' \
+            "$BODY_FILE" | head -n 1 || true)
           ARTIFACT_URL=$(grep -oP 'https://[^\s)]+/artifacts/[0-9]+' "$BODY_FILE" | head -n 1 || true)
 
           # The target must be the name of a fuzz target in this repository.
@@ -758,12 +761,12 @@ jobs:
             state="❌ failed"
             detail=$(cat <<'EOF'
           The attempt could not start, because this issue does not have the crash details it
-          needs. It reads these lines from the issue body, in the format that the fuzz
-          pipeline's report uses:
+          needs. It reads the target from the issue title and these lines from
+          the issue body, in the format that the fuzz pipeline's report uses:
 
           ```
-          **Target**: `<fuzz target>`
-          **Crash File**: `<crash file name>`
+          Fuzzing Crash: <error> in <fuzz target>
+          Crash File: `<crash file name>`
           https://github.com/<owner>/<repo>/actions/runs/<run>/artifacts/<id>
           ```
           EOF
