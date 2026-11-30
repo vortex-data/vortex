@@ -46,7 +46,6 @@ use vortex_sparse::Sparse;
 use vortex_sparse::SparseExt as _;
 
 use crate::ArrayAndStats;
-use crate::CascadingCompressor;
 use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
@@ -196,8 +195,8 @@ pub(crate) fn encode_null_dominated_sparse(
 /// Private sampling wrapper for null-dominated `Sparse` schemes (`integer::SparseScheme` and
 /// `float::NullDominatedSparseScheme`).
 ///
-/// Must never be registered as a compressor scheme: `expected_compression_ratio` and `compress`
-/// are `unimplemented!`, and this type is only evaluated via `estimate_with_sample`.
+/// Must never be registered as a compressor scheme: `expected_compression_ratio` is
+/// `unimplemented!`, and this type is only evaluated via `estimate_with_sample`.
 ///
 /// Forces explicit null-fill encoding on the sample for `integer::SparseScheme` (which otherwise
 /// picks a value fill if a sample has more repeats of one value than nulls; float `encode` already
@@ -251,17 +250,6 @@ impl Scheme for NullDominatedSparseSampleScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         encode_null_dominated_sparse(self, data.array(), Some(self.full_idx_ptype), exec_ctx)
-    }
-
-    #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} compresses through Scheme::encode", self.scheme_name())
     }
 }
 
@@ -350,6 +338,7 @@ pub(crate) mod test_utils {
             compress_ctx: CompressorContext,
             exec_ctx: &mut ExecutionCtx,
         ) -> VortexResult<ArrayRef> {
+            #[expect(deprecated, reason = "forwards to wrapped schemes not yet on `encode`")]
             self.0.compress(compressor, data, compress_ctx, exec_ctx)
         }
     }
