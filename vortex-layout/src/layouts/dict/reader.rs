@@ -176,6 +176,7 @@ fn is_safe_on_values(node: &BoundExpression, nullable_codes: bool) -> bool {
     let Some(scalar_fn) = node.as_scalar() else {
         return true;
     };
+
     let signature = scalar_fn.signature();
     if nullable_codes && !signature.is_strict() {
         return false;
@@ -436,6 +437,7 @@ impl LayoutReader for DictReader {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::sync::Arc;
     use std::sync::LazyLock;
     use std::sync::atomic::AtomicUsize;
@@ -458,6 +460,7 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::dict::DictArrayExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
@@ -467,9 +470,6 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
-    use vortex_array::extension::datetime::TemporalRounding;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::scalar::NumericOperator;
     use vortex_array::session::ArraySession;
     use vortex_array::validity::Validity;
@@ -493,8 +493,6 @@ mod tests {
     use vortex_expr::pack;
     use vortex_expr::root;
     use vortex_functions::expr::byte_length;
-    use vortex_functions::expr::change_time_unit;
-    use vortex_functions::expr::ext_storage;
     use vortex_functions::expr::is_null;
     use vortex_functions::expr::like;
     use vortex_io::runtime::Handle;
@@ -959,29 +957,6 @@ mod tests {
         assert_eq!(inner, None);
     }
 
-    /// A negative-cost function over a child that is unsafe to evaluate on every value stays
-    /// above the dictionary.
-    #[rstest]
-    #[case::fallible_child(
-        // An exact unit change fails on a timestamp that is not whole seconds.
-        ext_storage(change_time_unit(root(), TimeUnit::Seconds, TemporalRounding::Exact)),
-        DType::Extension(Timestamp::new(TimeUnit::Nanoseconds, Nullability::Nullable).erased()),
-    )]
-    #[case::non_strict_child(
-        // `fill_null` gives a null code a value, which a pushed-down result would lose.
-        byte_length(fill_null(root(), lit("x"))),
-        DType::Utf8(Nullability::Nullable),
-    )]
-    fn split_expr_keeps_unsafe_subtree(
-        #[case] expr: Expression,
-        #[case] dtype: DType,
-    ) -> VortexResult<()> {
-        let (outer, inner) = split_bound(expr.clone(), &dtype)?;
-        assert_eq!(outer, expr.bind(&dtype)?);
-        assert_eq!(inner, None);
-        Ok(())
-    }
-
     #[test]
     fn split_expr_pushes_lossless_cast_with_non_nullable_codes() -> VortexResult<()> {
         // A cast that only widens nullability cannot fail, and no code is null.
@@ -1266,31 +1241,54 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_dict_reader_projection_skips_unreferenced_fallible_values() -> VortexResult<()> {
+    /// A negative-cost function over a child that is unsafe to evaluate on every value stays above
+    /// the dictionary, so the projection returns what evaluating each row returns.
+    #[rstest]
+    #[case::fallible_child(
+        // Rows 1..4 use only the values 1 and 2, so the unused 0 must not reach the division.
+        buffer![0i32, 1, 2].into_array(),
+        buffer![0u8, 1, 2, 1].into_array(),
+        1..4,
+        get_item(
+            "q",
+            pack(
+                [("q", numeric(NumericOperator::Div, lit(12i32), root()))],
+                Nullability::NonNullable,
+            ),
+        ),
+        buffer![12i32, 6, 12].into_array(),
+    )]
+    #[case::non_strict_child(
+        // `fill_null` gives the row of the null code a value, which a result on the values loses.
+        VarBinViewArray::from_iter_str(["a", "bc"]).into_array(),
+        PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]).into_array(),
+        0..3,
+        byte_length(fill_null(root(), lit("x"))),
+        buffer![1u64, 1, 2].into_array(),
+    )]
+    fn test_dict_reader_projection_keeps_unsafe_subtree_above_dictionary(
+        #[case] values: ArrayRef,
+        #[case] codes: ArrayRef,
+        #[case] row_range: Range<u64>,
+        #[case] expr: Expression,
+        #[case] expected: ArrayRef,
+    ) -> VortexResult<()> {
         block_on(|handle| async move {
             let session = session_with_handle(handle);
             let mut ctx = session.create_execution_ctx();
             let segments = Arc::new(TestSegments::default());
-            let values =
-                write_flat_layout(buffer![0i32, 1, 2].into_array(), &segments, &session).await?;
-            let codes =
-                write_flat_layout(buffer![0u8, 1, 2, 1].into_array(), &segments, &session).await?;
+            let values = write_flat_layout(values, &segments, &session).await?;
+            let codes = write_flat_layout(codes, &segments, &session).await?;
             let layout =
                 DictLayout::new_with_all_values_referenced(values, codes, true).into_layout();
             let reader =
                 layout.new_reader("dict".into(), segments, &session, &Default::default())?;
 
-            // `get_item` alone could run on the values, but the division below it cannot.
-            let quotient = numeric(NumericOperator::Div, lit(12i32), root());
-            let expr = get_item("q", pack([("q", quotient)], Nullability::NonNullable))
-                .bind(reader.dtype())?;
-
-            // Range 1..4 only references values 1 and 2, so the unused 0 must not trigger div-by-0.
+            let expr = expr.bind(reader.dtype())?;
             let projected = reader
-                .projection_evaluation(&(1..4), &expr, MaskFuture::new_true(3))?
+                .projection_evaluation(&row_range, &expr, MaskFuture::new_true(expected.len()))?
                 .await?;
-            assert_arrays_eq!(projected, buffer![12i32, 6, 12].into_array(), &mut ctx);
+            assert_arrays_eq!(projected, expected, &mut ctx);
             Ok(())
         })
     }
