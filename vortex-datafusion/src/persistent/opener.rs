@@ -1687,6 +1687,13 @@ mod tests {
         let data = stream.try_collect::<Vec<_>>().await?;
         assert_eq!(data.iter().map(|rb| rb.num_rows()).sum::<usize>(), 3);
         assert_eq!(concat_batches(&batch.schema(), &data)?, batch);
+        let second_entry = cache
+            .get(file.path())
+            .ok_or_else(|| anyhow::anyhow!("footer missing from cache after second open"))?;
+        assert!(Arc::ptr_eq(
+            &entry.file_metadata,
+            &second_entry.file_metadata
+        ));
 
         Ok(())
     }
