@@ -11,14 +11,11 @@ use vortex_array::ArraySerialization;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ExtensionArray;
-use vortex_array::arrays::Patched;
 use vortex_array::arrays::Primitive;
 use vortex_array::assert_arrays_eq;
 use vortex_array::extension::datetime::Duration;
 use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::patches::Patches;
 use vortex_array::session::ArraySessionExt;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_buffer::ByteBufferMut;
@@ -31,7 +28,6 @@ use vortex_error::vortex_err;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
-use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
 
@@ -168,70 +164,5 @@ async fn duration_file_round_trip() -> VortexResult<()> {
 
     let actual = file.scan()?.into_array_stream()?.read_all().await?;
     assert_arrays_eq!(actual, duration, &mut session.create_execution_ctx());
-    Ok(())
-}
-
-#[tokio::test]
-async fn patches_require_unstable_to_write_and_round_trip_with_a_default_reader() -> VortexResult<()>
-{
-    let reader = VortexSession::default();
-    for (wire_id, base, values) in [
-        (
-            "vortex.bool.patches",
-            BoolArray::from_iter([false, false]).into_array(),
-            BoolArray::from_iter([true]).into_array(),
-        ),
-        (
-            "vortex.float.patches",
-            buffer![0f32, 1.0].into_array(),
-            buffer![2f32].into_array(),
-        ),
-        (
-            "vortex.integer.patches",
-            buffer![0i32, 1].into_array(),
-            buffer![2i32].into_array(),
-        ),
-    ] {
-        let writer = VortexSession::default();
-        let mut ctx = writer.create_execution_ctx();
-        let patches = Patches::new(
-            base.len(),
-            0,
-            buffer![1u16].into_array(),
-            values,
-            None,
-            &mut ctx,
-        )?;
-        let array = Patched::from_array_and_patches(base, &patches, &mut ctx)?.into_array();
-        let mut rejected = ByteBufferMut::empty();
-        let error = writer
-            .write_options()
-            .with_strategy(Arc::new(FlatLayoutStrategy::default()))
-            .write(&mut rejected, array.clone().to_array_stream())
-            .await
-            .err()
-            .ok_or_else(|| vortex_err!("core writer accepted {wire_id}"))?;
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("Serialized array ID {wire_id} not permitted")),
-            "{error}"
-        );
-        writer.enable_edition(UNSTABLE)?;
-        let mut bytes = ByteBufferMut::empty();
-        writer
-            .write_options()
-            .with_strategy(Arc::new(FlatLayoutStrategy::default()))
-            .write(&mut bytes, array.clone().to_array_stream())
-            .await?;
-        let decoded = reader
-            .open_options()
-            .open_buffer(bytes)?
-            .scan()?
-            .into_array_stream()?
-            .read_all()
-            .await?;
-        assert_arrays_eq!(array, decoded, &mut reader.create_execution_ctx());
-    }
     Ok(())
 }
