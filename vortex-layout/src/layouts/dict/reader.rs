@@ -286,6 +286,9 @@ impl LayoutReader for DictReader {
         let session = self.session.clone();
 
         if !is_infallible_expr(expr) {
+            let total_row_count = self.layout.row_count();
+            let is_full_range = row_range.start == 0 && row_range.end == total_row_count;
+            let layout_all_values_referenced = self.layout.has_all_values_referenced();
             let values_eval = self.values_array();
             let expr = expr.detach_identity();
             return Ok(MaskFuture::new(mask.len(), async move {
@@ -297,13 +300,21 @@ impl LayoutReader for DictReader {
                 }
 
                 let mut ctx = session.create_execution_ctx();
-                let active_codes = if mask.all_true() {
-                    codes
+                let selected = if mask.all_true() {
+                    if layout_all_values_referenced && is_full_range {
+                        // SAFETY: `codes` covers every row of an all-values-referenced layout
+                        // with no masked-out rows, so every dictionary value is referenced.
+                        unsafe {
+                            DictArray::new_unchecked(codes, values).set_all_values_referenced(true)
+                        }
+                        .into_array()
+                    } else {
+                        values.take(codes)?
+                    }
                 } else {
-                    codes.filter(mask.clone())?
+                    values.take(codes.filter(mask.clone())?)?
                 };
-                let dict_mask = values
-                    .take(active_codes)?
+                let dict_mask = selected
                     .apply_bound(&expr)?
                     .fill_null(false)?
                     .execute::<Mask>(&mut ctx)?;
