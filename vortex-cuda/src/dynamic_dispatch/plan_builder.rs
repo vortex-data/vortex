@@ -540,11 +540,13 @@ static PLAN_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 /// the stage's logical type is narrower.
 ///
 /// `BITUNPACK` input stages unpack full FastLanes blocks (`SMEM_TILE_SIZE` = 1024
-/// elements) covering `(element_offset % SMEM_TILE_SIZE) + len` elements, so they
-/// reserve `ceil(((element_offset % SMEM_TILE_SIZE) + len) / SMEM_TILE_SIZE) ×
-/// SMEM_TILE_SIZE × max(final_width, output_elem_bytes)` bytes, and downstream
-/// stages read starting at `smem_byte_offset + (element_offset % SMEM_TILE_SIZE) ×
-/// output_elem_bytes`.
+/// elements) starting at `smem_byte_offset` and then skip
+/// `element_offset % SMEM_TILE_SIZE` elements, so they reserve
+/// `((element_offset % SMEM_TILE_SIZE) + len) × max(final_width, output_elem_bytes)`
+/// bytes, and downstream stages read starting at
+/// `smem_byte_offset + (element_offset % SMEM_TILE_SIZE) × output_elem_bytes`.
+/// Any trailing partial-chunk overflow (< `SMEM_TILE_SIZE` elements) is absorbed
+/// by subsequent stages and the scratch region (`SMEM_TILE_SIZE` ≥ `FL_CHUNK_SIZE`).
 pub struct FusedPlan {
     /// Stages in kernel execution order; all but the last decode into
     /// shared memory, the last decodes into global memory.
@@ -1206,9 +1208,11 @@ impl FusedPlan {
     /// Add a stage that decodes fully into shared memory before the output
     /// stage runs, returning the byte offset where its decoded elements start.
     ///
-    /// `BITUNPACK` stages unpack full FastLanes chunks at `smem_byte_offset`
-    /// and shift `smem_out` past `element_offset % SMEM_TILE_SIZE`, so this
-    /// reserves all unpacked chunks and returns the shifted read offset.
+    /// `BITUNPACK` stages unpack starting at `smem_byte_offset` and shift
+    /// `smem_out` past `element_offset % SMEM_TILE_SIZE`, so this reserves the
+    /// leading sub-chunk prefix plus `len` and returns the shifted read offset.
+    /// Trailing partial-chunk overflow (< `SMEM_TILE_SIZE` elements) is absorbed
+    /// by subsequent stages and the output scratch tile.
     fn push_smem_stage(&mut self, spec: Stage, len: u32) -> u32 {
         let smem_byte_offset = self.smem_byte_cursor;
         // The kernel's execute_input_stage<T> always writes T-wide elements
@@ -1236,12 +1240,11 @@ impl FusedPlan {
         let final_elem_bytes = tag_to_ptype(final_ptype).byte_width() as u32;
         let elem_bytes = final_elem_bytes.max(output_elem_bytes);
         let elem_count = match spec.bitunpack_element_offset() {
-            // `bitunpack_typed` writes full `SMEM_TILE_SIZE` (1024-element) FastLanes chunks
-            // covering both the leading `element_offset % SMEM_TILE_SIZE` prefix and `len`.
-            Some(element_offset) => u64::from(len)
-                .saturating_add(u64::from(element_offset))
-                .div_ceil(u64::from(SMEM_TILE_SIZE))
-                .saturating_mul(u64::from(SMEM_TILE_SIZE)),
+            // `execute_input_stage` advances `smem_out` past `element_offset % SMEM_TILE_SIZE`
+            // after unpacking, so reserve the leading prefix plus `len`. Any trailing
+            // partial-chunk overflow (< `SMEM_TILE_SIZE` elements) is absorbed by subsequent
+            // stages and the output scratch tile.
+            Some(element_offset) => u64::from(len).saturating_add(u64::from(element_offset)),
             None => u64::from(len),
         };
         let bytes = elem_count.saturating_mul(u64::from(elem_bytes));
@@ -1316,11 +1319,11 @@ mod tests {
 
     #[rstest]
     #[case::empty_zero_offset(0, 0, 4, 0)]
-    #[case::single_elem_zero_offset(1, 0, 4, SMEM_TILE_SIZE * 4)]
-    #[case::empty_nonzero_offset(0, 5, 4, SMEM_TILE_SIZE * 4)]
-    #[case::exact_single_chunk_boundary(1, 1023, 4, SMEM_TILE_SIZE * 4)]
-    #[case::crosses_chunk_boundary(2, 1023, 4, 2 * SMEM_TILE_SIZE * 4)]
-    #[case::crosses_chunk_boundary_u64(600, 500, 8, 2 * SMEM_TILE_SIZE * 8)]
+    #[case::unsliced_zero_offset(10_500, 0, 4, 10_500 * 4)]
+    #[case::empty_nonzero_offset(0, 5, 4, 5 * 4)]
+    #[case::exact_single_chunk_boundary(1, 1023, 4, 1024 * 4)]
+    #[case::crosses_chunk_boundary(2, 1023, 4, 1025 * 4)]
+    #[case::crosses_chunk_boundary_u64(600, 500, 8, 1100 * 8)]
     #[case::saturates_on_overflow(u32::MAX, 500, 8, u32::MAX)]
     fn test_smem_stage_bytes_bitunpack(
         #[case] len: u32,
@@ -1336,16 +1339,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::single_chunk(300, 200, false, false, 1)]
-    #[case::crosses_chunk_boundary(600, 600, false, false, 2)]
-    #[case::crosses_chunk_boundary_with_patches(600, 600, true, false, 2)]
-    #[case::crosses_chunk_boundary_with_for(600, 600, false, true, 2)]
+    #[case::unsliced(0, 200, false, false)]
+    #[case::single_chunk(300, 200, false, false)]
+    #[case::crosses_chunk_boundary(600, 600, false, false)]
+    #[case::crosses_chunk_boundary_with_patches(600, 600, true, false)]
+    #[case::crosses_chunk_boundary_with_for(600, 600, false, true)]
     fn test_dict_sliced_bitpacked_values_smem_offsets_and_reservation(
         #[case] slice_start: usize,
         #[case] slice_len: usize,
         #[case] with_patches: bool,
         #[case] with_for: bool,
-        #[case] expected_chunks: u32,
     ) -> VortexResult<()> {
         let mut ctx = PLAN_SESSION.create_execution_ctx();
         let total_len = slice_start + slice_len + 128;
@@ -1380,7 +1383,7 @@ mod tests {
 
         let elem_bytes = PType::U32.byte_width() as u32;
         let expected_offset = (slice_start as u32) % SMEM_TILE_SIZE;
-        let expected_stage_bytes = expected_chunks * SMEM_TILE_SIZE * elem_bytes;
+        let expected_stage_bytes = (expected_offset + slice_len as u32) * elem_bytes;
 
         assert_eq!(plan.stages.len(), 2);
         let (values_stage, values_smem_offset, values_len) = &plan.stages[0];
@@ -1455,8 +1458,8 @@ mod tests {
         };
 
         let elem_bytes = PType::U32.byte_width() as u32;
-        let ends_reserved = 2 * SMEM_TILE_SIZE * elem_bytes;
-        let values_reserved = SMEM_TILE_SIZE * elem_bytes;
+        let ends_reserved = (ends_slice_start as u32 + num_runs as u32) * elem_bytes;
+        let values_reserved = (values_slice_start as u32 + num_runs as u32) * elem_bytes;
 
         assert_eq!(plan.stages.len(), 3);
         assert_eq!(plan.stages[0].1, 0);
@@ -1516,7 +1519,7 @@ mod tests {
 
         let elem_bytes = PType::U32.byte_width() as u32;
         let ends_reserved = num_runs as u32 * elem_bytes;
-        let values_reserved = SMEM_TILE_SIZE * elem_bytes;
+        let values_reserved = (values_slice_start as u32 + num_runs as u32) * elem_bytes;
 
         assert_eq!(plan.stages[0].1, 0);
         assert_eq!(plan.stages[1].1, ends_reserved);
@@ -1538,8 +1541,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::u32_10_vs_11_chunks(PType::U32, 10_000, 500)]
-    #[case::u64_4_vs_5_chunks(PType::U64, 4_000, 500)]
+    #[case::u32_prefix_pushes_over_limit(PType::U32, 10_800, 500)]
+    #[case::u64_prefix_pushes_over_limit(PType::U64, 4_800, 500)]
     fn test_sliced_bitpacked_input_stage_exceeds_shared_mem_limit(
         #[case] ptype: PType,
         #[case] slice_len: usize,
@@ -1563,8 +1566,8 @@ mod tests {
             DispatchPlan::Fused(_)
         ));
 
-        // Shifting by `slice_offset` pushes `(offset % 1024) + len` across an extra FastLanes
-        // chunk boundary, exceeding the 48 KB per-block shared memory limit.
+        // Shifting by `slice_offset` adds `offset % 1024` prefix elements,
+        // exceeding the 48 KB per-block shared memory limit.
         let shifted =
             SliceArray::new(values_bp, slice_offset..slice_offset + slice_len).into_array();
         let dict_shifted = DictArray::try_new(codes, shifted)?.into_array();
