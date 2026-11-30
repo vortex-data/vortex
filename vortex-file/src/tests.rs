@@ -3582,6 +3582,51 @@ async fn dict_layout_can_be_disabled() -> VortexResult<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn opaque_compressor_keeps_dict_layout_enabled() -> VortexResult<()> {
+    let n = 32_768;
+    let values: Vec<&str> = (0..n).map(|i| ["alpha", "beta", "gamma"][i % 3]).collect();
+    let strings = VarBinArray::from(values).into_array();
+
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .exclude_schemes([StringDictScheme.id()])
+        .build();
+
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_strategy(
+            crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+                .with_compressor(compressor.clone())
+                .build(),
+        )
+        .write(&mut buf, strings.clone().to_array_stream())
+        .await?;
+    assert!(
+        layout_has_dict(summary.footer().layout().as_ref()),
+        "with_compressor should keep outer dict layouts enabled by default"
+    );
+
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_strategy(
+            crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+                .with_compressor(compressor)
+                .with_dict_layout(false)
+                .build(),
+        )
+        .write(&mut buf, strings.to_array_stream())
+        .await?;
+    assert!(
+        !layout_has_dict(summary.footer().layout().as_ref()),
+        "with_dict_layout(false) should disable outer dict layouts for opaque compressors"
+    );
+
+    Ok(())
+}
+
 #[rstest]
 #[case::embedded_dtype(false)]
 #[case::external_dtype(true)]

@@ -235,6 +235,10 @@ impl WriteStrategyBuilder {
     ///
     /// The compressor is used as-is for both data and stats compression. Use this when the
     /// compressor is already fully configured and should not be modified by the builder.
+    ///
+    /// Outer shared dictionary layouts remain enabled for all supported data types regardless of
+    /// the plugin's internal schemes; call [`Self::with_dict_layout`] with `false` to disable
+    /// them.
     pub fn with_compressor<C: CompressorPlugin>(mut self, compressor: C) -> Self {
         self.compressor = CompressorConfig::Opaque(Arc::new(compressor));
         self
