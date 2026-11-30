@@ -54,6 +54,20 @@ pub(crate) static X86_MERGE_SHUF1: AlignedU8Table8 = build_x86_merge_shuf1();
 /// Expands 1 byte (`8` bits) into `8` mask bytes (`0xFF` if bit is `1`, `0x00` if `0`).
 static MERGE_BITS_TAB: AlignedU8Table8 = build_merge_bits_tab();
 
+/// Compresses the indices `0..8` where `(mask >> j) & 1 == 0` (left partition).
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    target_arch = "x86_64"
+))]
+pub(super) static COMPRESS_LEFT_TAB: AlignedU8Table8 = build_compress_tab(false);
+
+/// Compresses the indices `0..8` where `(mask >> j) & 1 == 1` (right partition).
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    target_arch = "x86_64"
+))]
+pub(super) static COMPRESS_RIGHT_TAB: AlignedU8Table8 = build_compress_tab(true);
+
 /// Precomputed byte popcount table (`0..=8`), avoiding GPR->SIMD round-trips on `aarch64`.
 pub(super) static POPCNT8: [u8; 256] = build_popcnt8();
 
@@ -163,6 +177,29 @@ const fn build_merge_bits_tab() -> AlignedU8Table8 {
         let mut bit = 0usize;
         while bit < 8 {
             tab[mask][bit] = if ((mask >> bit) & 1) != 0 { 0xFF } else { 0x00 };
+            bit += 1;
+        }
+        mask += 1;
+    }
+    AlignedU8Table8(tab)
+}
+
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    target_arch = "x86_64"
+))]
+const fn build_compress_tab(want_one: bool) -> AlignedU8Table8 {
+    let mut tab = [[0u8; 8]; 256];
+    let mut mask = 0usize;
+    while mask < 256 {
+        let mut out_idx = 0usize;
+        let mut bit = 0usize;
+        while bit < 8 {
+            let is_one = ((mask >> bit) & 1) != 0;
+            if is_one == want_one {
+                tab[mask][out_idx] = bit as u8;
+                out_idx += 1;
+            }
             bit += 1;
         }
         mask += 1;
@@ -796,7 +833,7 @@ pub(super) fn unpack_flat_tail_scalar(
     }
 }
 
-/// Top-down partition for encoder: splits `ranks[..n]` by `rank >= pivot_rank`, writing the
+/// Top-down SIMD partition for encoder: splits `ranks[..n]` by `rank >= pivot_rank`, writing the
 /// `ceil(n/8)`-byte bitmap into `bm_out`, left ranks (`< pivot_rank`) into `left_out`, and right
 /// ranks (`>= pivot_rank`) into `right_out`. Returns `k_right`.
 #[inline]
@@ -807,6 +844,34 @@ pub(crate) fn partition_ranks_by_pivot(
     left_out: &mut [u8],
     right_out: &mut [u8],
 ) -> usize {
+    let len = ranks.len();
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if len >= 16
+            && bm_out.len() >= len.div_ceil(8)
+            && left_out.len() >= len + 8
+            && right_out.len() >= len + 8
+        {
+            // SAFETY: `cfg` guarantees NEON and output slices have >= 8 bytes trailing slack.
+            return unsafe {
+                neon::partition_ranks_neon(ranks, pivot_rank, bm_out, left_out, right_out)
+            };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16
+            && bm_out.len() >= len.div_ceil(8)
+            && left_out.len() >= len + 8
+            && right_out.len() >= len + 8
+            && x86::features().avx2
+        {
+            // SAFETY: Runtime CPUID verified `avx2`.
+            return unsafe {
+                x86::partition_ranks_avx2(ranks, pivot_rank, bm_out, left_out, right_out)
+            };
+        }
+    }
     partition_ranks_scalar(ranks, pivot_rank, bm_out, left_out, right_out)
 }
 
@@ -849,6 +914,35 @@ pub(crate) fn pack_flat_codes(depth: u8, ranks: &[u8], base_rank: u8, dst: &mut 
     let depth_usize = usize::from(depth);
     let start_len = dst.len();
     let nbytes = (len * depth_usize).div_ceil(8);
+    dst.resize(start_len + nbytes, 0);
+    let out = &mut dst[start_len..];
+
+    let mut done = 0usize;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if len >= 16 {
+            // SAFETY: `cfg` guarantees NEON and all SIMD stores stay within `out[..nbytes]`.
+            done = unsafe { neon::pack_flat_codes_neon(depth, ranks, base_rank, out) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 32 && x86::features().avx2 {
+            // SAFETY: Runtime CPUID verified `avx2`.
+            done = unsafe { x86::pack_flat_codes_avx2(depth, ranks, base_rank, out) };
+        }
+    }
+    if done < len {
+        pack_flat_codes_tail_scalar(depth, ranks, done, base_rank, out);
+    }
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn pack_flat_codes_scalar(depth: u8, ranks: &[u8], base_rank: u8, dst: &mut Vec<u8>) {
+    let depth_usize = usize::from(depth);
+    let start_len = dst.len();
+    let nbytes = (ranks.len() * depth_usize).div_ceil(8);
     dst.resize(start_len + nbytes, 0);
     pack_flat_codes_tail_scalar(depth, ranks, 0, base_rank, &mut dst[start_len..]);
 }
