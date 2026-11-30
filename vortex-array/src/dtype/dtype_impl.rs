@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use DType::*;
 use itertools::Itertools;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 
@@ -324,7 +323,7 @@ impl DType {
 
     /// Returns the number of bytes occupied by a single scalar of this fixed-width type.
     ///
-    /// For non-fixed-width types, return None.
+    /// Returns `None` for variable-width types and sizes that exceed [`usize::MAX`].
     ///
     /// [`Bool`] is defined as 1 even though a Vortex array may pack Booleans to one bit per element.
     pub fn element_size(&self) -> Option<usize> {
@@ -336,18 +335,11 @@ impl DType {
             FixedSizeBinary(size, _) => Some(*size as usize),
             Utf8(_) | Binary(_) | List(..) | Map(..) => None,
             FixedSizeList(elem_dtype, list_size, _) => {
-                elem_dtype.element_size().map(|s| s * *list_size as usize)
+                elem_dtype.element_size()?.checked_mul(*list_size as usize)
             }
-            Struct(fields, ..) => {
-                let mut sum = 0_usize;
-                for f in fields.fields() {
-                    let element_size = f.element_size()?;
-                    sum = sum
-                        .checked_add(element_size)
-                        .vortex_expect("sum of field sizes is bigger than usize");
-                }
-                Some(sum)
-            }
+            Struct(fields, ..) => fields
+                .field_dtypes()
+                .try_fold(0usize, |sum, field| sum.checked_add(field.element_size()?)),
             Union(..) => None,
             Variant(_) => None,
             Extension(ext) => ext.storage_dtype().element_size(),

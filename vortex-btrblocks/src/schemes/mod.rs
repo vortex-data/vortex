@@ -152,6 +152,7 @@ pub(crate) mod test_utils {
             compress_ctx: CompressorContext,
             exec_ctx: &mut ExecutionCtx,
         ) -> VortexResult<ArrayRef> {
+            #[expect(deprecated, reason = "forwards to wrapped schemes not yet on `encode`")]
             self.0.compress(compressor, data, compress_ctx, exec_ctx)
         }
     }

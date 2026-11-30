@@ -254,7 +254,7 @@ impl ArrayRef {
                 // On the way up, a canonical child of a spine parent starts a block program
                 // instead of being put back, and the chain is driven in place of the parents
                 // that extend it.
-                if done_canonical && ctx.block_fusion && current_builder.is_none() {
+                if done_canonical && current_builder.is_none() {
                     match try_fuse(&mut stack, current_array, ctx)? {
                         Ok(driven) => {
                             current_array = driven;
@@ -433,7 +433,7 @@ impl ArrayRef {
             // block program from it, extend it with each spine parent above that can, and drive
             // it in their place. This edge had its execute_parent probes in 2a and 2b, so fusing
             // skips no kernel.
-            if ctx.block_fusion && current_builder.is_none() {
+            if current_builder.is_none() {
                 match try_fuse(&mut stack, current_array, ctx)? {
                     Ok(driven) => {
                         current_array = driven;
@@ -471,9 +471,8 @@ impl ArrayRef {
                     // On the way down, check everything about fusing this slot that does not need
                     // it executed. A slot that cannot fuse is an ordinary `ExecuteSlot`, so the
                     // way up spends nothing on it.
-                    let fuse = ctx.block_fusion
-                        && current_builder.is_none()
-                        && spine_can_fuse(&stack, &array, i, kernels);
+                    let fuse =
+                        current_builder.is_none() && spine_can_fuse(&stack, &array, i, kernels);
                     (current_array, current_builder) = push_frame(
                         &mut stack,
                         &mut optimizer,
@@ -688,8 +687,6 @@ pub struct ExecutionCtx {
     kernels: Arc<ContextKernels>,
     // OnceLock avoids snapshotting the aggregate kernels when a context does not aggregate.
     aggregate_kernels: OnceLock<AggregateKernels>,
-    // Whether `execute_until` fuses primitive encoding chains block by block.
-    block_fusion: bool,
     #[cfg(debug_assertions)]
     id: usize,
     #[cfg(debug_assertions)]
@@ -714,7 +711,6 @@ impl ExecutionCtx {
             allocator: OnceLock::new(),
             kernels,
             aggregate_kernels: OnceLock::new(),
-            block_fusion: true,
             #[cfg(debug_assertions)]
             id: {
                 static EXEC_CTX_ID: AtomicUsize = AtomicUsize::new(0);
@@ -758,13 +754,6 @@ impl ExecutionCtx {
     pub(crate) fn aggregate_kernels(&self) -> &AggregateKernels {
         self.aggregate_kernels
             .get_or_init(|| self.session.aggregate_fns().kernels_snapshot())
-    }
-
-    /// Enable or disable block fusion of primitive encoding chains, which is on by default. See
-    /// [`crate::block`].
-    pub fn with_block_fusion(mut self, enabled: bool) -> Self {
-        self.block_fusion = enabled;
-        self
     }
 
     /// Set the allocator for this execution context.

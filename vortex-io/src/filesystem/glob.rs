@@ -40,7 +40,13 @@ impl dyn FileSystem + '_ {
         let glob_pattern = glob::Pattern::new(pattern)
             .map_err(|e| vortex_err!("Invalid glob pattern '{}': {}", pattern, e))?;
 
-        let listing_prefix = glob_list_prefix(pattern).trim_end_matches('/');
+        let raw_prefix = glob_list_prefix(pattern);
+        let trimmed_prefix = raw_prefix.trim_end_matches('/');
+        let listing_prefix = if trimmed_prefix.is_empty() && !raw_prefix.is_empty() {
+            "/"
+        } else {
+            trimmed_prefix
+        };
 
         tracing::debug!(
             "Performing glob with pattern '{}' and listing prefix '{}'",
@@ -92,6 +98,7 @@ mod tests {
 
     use async_trait::async_trait;
     use futures::TryStreamExt;
+    use parking_lot::Mutex;
     use vortex_error::vortex_panic;
 
     use super::*;
@@ -248,5 +255,71 @@ mod tests {
     #[test]
     fn test_validate_glob_escaped_bracket() {
         assert!(validate_glob("path\\[test].txt").is_err());
+    }
+
+    #[derive(Debug)]
+    struct RecordingListFileSystem {
+        recorded_prefixes: Mutex<Vec<String>>,
+        paths: Vec<&'static str>,
+    }
+
+    #[async_trait]
+    impl FileSystem for RecordingListFileSystem {
+        fn list(&self, prefix: &str) -> BoxStream<'_, VortexResult<FileListing>> {
+            self.recorded_prefixes.lock().push(prefix.to_string());
+            let items: Vec<_> = self
+                .paths
+                .iter()
+                .filter(|p| {
+                    if prefix.is_empty() {
+                        !p.starts_with('/')
+                    } else {
+                        p.starts_with(prefix)
+                    }
+                })
+                .map(|p| {
+                    Ok(FileListing {
+                        path: (*p).to_string(),
+                        size: Some(1),
+                    })
+                })
+                .collect();
+            stream::iter(items).boxed()
+        }
+
+        async fn head(&self, _path: &str) -> VortexResult<Option<FileListing>> {
+            vortex_panic!("head() should not be called")
+        }
+
+        async fn open_read(&self, _path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
+            vortex_panic!("open_read() should not be called")
+        }
+
+        async fn delete(&self, _path: &str) -> VortexResult<()> {
+            vortex_panic!("delete() should not be called")
+        }
+    }
+
+    #[tokio::test]
+    async fn test_glob_preserves_root_slash_and_empty_listing_prefix() -> VortexResult<()> {
+        let fs = RecordingListFileSystem {
+            recorded_prefixes: Mutex::new(Vec::new()),
+            paths: vec![
+                "/data-01/part.vortex",
+                "/other/skip.txt",
+                "a.vortex",
+                "notes.txt",
+            ],
+        };
+        let fs_dyn: &dyn FileSystem = &fs;
+
+        let abs: Vec<_> = fs_dyn.glob("/data-*/part.vortex")?.try_collect().await?;
+        let rel: Vec<_> = fs_dyn.glob("*.vortex")?.try_collect().await?;
+        assert_eq!(abs.len(), 1);
+        assert_eq!(abs[0].path, "/data-01/part.vortex");
+        assert_eq!(rel.len(), 1);
+        assert_eq!(rel[0].path, "a.vortex");
+        assert_eq!(*fs.recorded_prefixes.lock(), vec!["/", ""]);
+        Ok(())
     }
 }
