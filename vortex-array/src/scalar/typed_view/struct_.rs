@@ -10,12 +10,14 @@ use std::hash::Hash;
 use std::hash::Hasher;
 
 use itertools::Itertools;
+use smallvec::SmallVec;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::dtype::DType;
 use crate::dtype::FieldName;
@@ -306,22 +308,15 @@ pub(crate) fn map_struct_cast_fields(
     source: &StructFields,
     target: &StructFields,
 ) -> Vec<Option<usize>> {
-    let mut used = vec![false; source.nfields()];
+    let mut positions: HashMap<&FieldName, SmallVec<[usize; 1]>> =
+        HashMap::with_capacity(source.nfields());
+    for (i, name) in source.names().as_ref().iter().enumerate().rev() {
+        positions.entry(name).or_default().push(i);
+    }
     target
         .names()
         .iter()
-        .map(|target_name| {
-            let src_idx = source
-                .names()
-                .iter()
-                .enumerate()
-                .find(|&(i, name)| !used[i] && name == target_name)
-                .map(|(i, _)| i);
-            if let Some(i) = src_idx {
-                used[i] = true;
-            }
-            src_idx
-        })
+        .map(|target_name| positions.get_mut(target_name).and_then(SmallVec::pop))
         .collect()
 }
 
