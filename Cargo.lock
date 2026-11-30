@@ -12189,7 +12189,9 @@ dependencies = [
 name = "vortex-pivco"
 version = "0.1.0"
 dependencies = [
+ "codspeed-divan-compat",
  "hegeltest",
+ "mimalloc",
  "num-traits",
  "prost 0.14.6",
  "rand 0.10.4",

@@ -18,6 +18,7 @@ use core::arch::aarch64::vaddq_u16;
 use core::arch::aarch64::vand_u8;
 use core::arch::aarch64::vandq_u8;
 use core::arch::aarch64::vandq_u16;
+use core::arch::aarch64::vcgeq_u8;
 use core::arch::aarch64::vcnt_u8;
 use core::arch::aarch64::vcntq_u8;
 use core::arch::aarch64::vcombine_u8;
@@ -26,12 +27,15 @@ use core::arch::aarch64::vdupq_n_u8;
 use core::arch::aarch64::vdupq_n_u16;
 use core::arch::aarch64::vdupq_n_u32;
 use core::arch::aarch64::vdupq_n_u64;
+use core::arch::aarch64::vget_high_u8;
 use core::arch::aarch64::vget_lane_u64;
 use core::arch::aarch64::vget_low_s8;
 use core::arch::aarch64::vget_low_u8;
+use core::arch::aarch64::vgetq_lane_u32;
 use core::arch::aarch64::vld1_u8;
 use core::arch::aarch64::vld1q_s8;
 use core::arch::aarch64::vld1q_s16;
+use core::arch::aarch64::vld1q_s32;
 use core::arch::aarch64::vld1q_u8;
 use core::arch::aarch64::vmovn_u16;
 use core::arch::aarch64::vmvn_u8;
@@ -48,6 +52,9 @@ use core::arch::aarch64::vreinterpretq_u8_u16;
 use core::arch::aarch64::vreinterpretq_u8_u32;
 use core::arch::aarch64::vreinterpretq_u8_u64;
 use core::arch::aarch64::vreinterpretq_u16_u8;
+use core::arch::aarch64::vreinterpretq_u32_u8;
+use core::arch::aarch64::vreinterpretq_u32_u16;
+use core::arch::aarch64::vreinterpretq_u64_u32;
 use core::arch::aarch64::vsetq_lane_u8;
 use core::arch::aarch64::vsetq_lane_u16;
 use core::arch::aarch64::vsetq_lane_u32;
@@ -55,16 +62,21 @@ use core::arch::aarch64::vsetq_lane_u64;
 use core::arch::aarch64::vshl_u8;
 use core::arch::aarch64::vshlq_u8;
 use core::arch::aarch64::vshlq_u16;
+use core::arch::aarch64::vshlq_u32;
 use core::arch::aarch64::vshrq_n_u8;
+use core::arch::aarch64::vshrq_n_u64;
 use core::arch::aarch64::vst1_u8;
 use core::arch::aarch64::vst1q_u8;
 use core::arch::aarch64::vst2q_u8;
 use core::arch::aarch64::vst4q_u8;
+use core::arch::aarch64::vsubq_u8;
 use core::arch::aarch64::vtbl1_u8;
 use core::arch::aarch64::vtstq_u8;
 use core::arch::aarch64::vzip1q_u8;
 use core::arch::aarch64::vzip2q_u8;
 
+use super::COMPRESS_LEFT_TAB;
+use super::COMPRESS_RIGHT_TAB;
 use super::G_MERGE_SHUF0;
 use super::G_MERGE_SHUF1;
 use super::POPCNT8;
@@ -709,4 +721,298 @@ pub(super) unsafe fn pack_64_bytes01_neon(chunk64: &[u8]) -> u64 {
     let u0 = vpaddq_u8(t0, t1);
     let packed = vget_low_u8(vpaddq_u8(u0, u0));
     vget_lane_u64::<0>(vreinterpret_u64_u8(packed))
+}
+
+/// NEON SIMD flat packers for `D in 2..=6` (`neon.h:1189-1291` + `neon_pack.h`).
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn pack_flat_codes_neon(
+    depth: u8,
+    ranks: &[u8],
+    base_rank: u8,
+    out: &mut [u8],
+) -> usize {
+    let len = ranks.len();
+    let total_bytes = out.len();
+    let r_ptr = ranks.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let mut idx = 0usize;
+
+    match depth {
+        2 => {
+            static SHIFTS_D2: [i8; 16] = [0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6];
+            let sh = unsafe { vld1q_s8(SHIFTS_D2.as_ptr()) };
+            let b85 = vdupq_n_u8(85u8.wrapping_mul(base_rank));
+            while idx + 64 <= len {
+                let b0 = vshlq_u8(unsafe { vld1q_u8(r_ptr.add(idx)) }, sh);
+                let b1 = vshlq_u8(unsafe { vld1q_u8(r_ptr.add(idx + 16)) }, sh);
+                let b2 = vshlq_u8(unsafe { vld1q_u8(r_ptr.add(idx + 32)) }, sh);
+                let b3 = vshlq_u8(unsafe { vld1q_u8(r_ptr.add(idx + 48)) }, sh);
+                let folded = vpaddq_u8(vpaddq_u8(b0, b1), vpaddq_u8(b2, b3));
+                unsafe { vst1q_u8(out_ptr.add(idx >> 2), vsubq_u8(folded, b85)) };
+                idx += 64;
+            }
+            while idx + 16 <= len {
+                let b0 = vshlq_u8(unsafe { vld1q_u8(r_ptr.add(idx)) }, sh);
+                let s1 = vpaddq_u8(b0, b0);
+                let s2 = vsubq_u8(vpaddq_u8(s1, s1), b85);
+                let packed4 = vgetq_lane_u32::<0>(vreinterpretq_u32_u8(s2));
+                unsafe {
+                    out_ptr
+                        .add(idx >> 2)
+                        .cast::<u32>()
+                        .write_unaligned(packed4.to_le())
+                };
+                idx += 16;
+            }
+        }
+        3 => {
+            static SHIFTS_P: [i8; 16] = [0, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3];
+            static SHIFTS_1: [i8; 16] = [2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0];
+            static SHIFTS_2: [i16; 8] = [2, -2, 2, -2, 2, -2, 2, -2];
+            static SHIFTS_4: [i32; 4] = [4, -4, 4, -4];
+            static COMPACT_D6: [u8; 16] = [
+                1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 0xFF, 0xFF, 0xFF, 0xFF,
+            ];
+            let shp = unsafe { vld1q_s8(SHIFTS_P.as_ptr()) };
+            let b9 = vdupq_n_u8(9u8.wrapping_mul(base_rank));
+            let s1 = unsafe { vld1q_s8(SHIFTS_1.as_ptr()) };
+            let s2 = unsafe { vld1q_s16(SHIFTS_2.as_ptr()) };
+            let s3 = unsafe { vld1q_s32(SHIFTS_4.as_ptr()) };
+            let compact = unsafe { vld1q_u8(COMPACT_D6.as_ptr()) };
+            while idx + 32 <= len && ((idx * 3) >> 3) + 16 <= total_bytes {
+                let b0 = vshlq_u8(unsafe { vld1q_u8(r_ptr.add(idx)) }, shp);
+                let b1 = vshlq_u8(unsafe { vld1q_u8(r_ptr.add(idx + 16)) }, shp);
+                let pair = vsubq_u8(vpaddq_u8(b0, b1), b9);
+                let w16 = vreinterpretq_u16_u8(vshlq_u8(pair, s1));
+                let w32 = vreinterpretq_u32_u16(vshlq_u16(w16, s2));
+                let w64 = vreinterpretq_u64_u32(vshlq_u32(w32, s3));
+                unsafe {
+                    vst1q_u8(
+                        out_ptr.add((idx * 3) >> 3),
+                        vqtbl1q_u8(vreinterpretq_u8_u64(w64), compact),
+                    );
+                }
+                idx += 32;
+            }
+        }
+        4 => {
+            static SHIFTS_D4: [i8; 16] = [0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4];
+            let sh = unsafe { vld1q_s8(SHIFTS_D4.as_ptr()) };
+            let b17 = vdupq_n_u8(17u8.wrapping_mul(base_rank));
+            while idx + 32 <= len {
+                let b0 = vshlq_u8(unsafe { vld1q_u8(r_ptr.add(idx)) }, sh);
+                let b1 = vshlq_u8(unsafe { vld1q_u8(r_ptr.add(idx + 16)) }, sh);
+                unsafe { vst1q_u8(out_ptr.add(idx >> 1), vsubq_u8(vpaddq_u8(b0, b1), b17)) };
+                idx += 32;
+            }
+            while idx + 16 <= len {
+                let b0 = vshlq_u8(unsafe { vld1q_u8(r_ptr.add(idx)) }, sh);
+                let folded = vsubq_u8(vpaddq_u8(b0, b0), b17);
+                unsafe { vst1_u8(out_ptr.add(idx >> 1), vget_low_u8(folded)) };
+                idx += 16;
+            }
+        }
+        5 => {
+            static SH1: [i8; 16] = [3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0];
+            static SH2: [i16; 8] = [3, -3, 3, -3, 3, -3, 3, -3];
+            static SH3: [i32; 4] = [6, -6, 6, -6];
+            static COMPACT: [u8; 16] = [
+                1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ];
+            let s1 = unsafe { vld1q_s8(SH1.as_ptr()) };
+            let s2 = unsafe { vld1q_s16(SH2.as_ptr()) };
+            let s3 = unsafe { vld1q_s32(SH3.as_ptr()) };
+            let compact = unsafe { vld1q_u8(COMPACT.as_ptr()) };
+            let vbase = vdupq_n_u8(base_rank);
+            let vmask = vdupq_n_u8(0x1F);
+            while idx + 16 <= len && ((idx * 5) >> 3) + 16 <= total_bytes {
+                let cb = vandq_u8(vsubq_u8(unsafe { vld1q_u8(r_ptr.add(idx)) }, vbase), vmask);
+                let w16 = vreinterpretq_u16_u8(vshlq_u8(cb, s1));
+                let w32 = vreinterpretq_u32_u16(vshlq_u16(w16, s2));
+                let w64 = vshrq_n_u64::<4>(vreinterpretq_u64_u32(vshlq_u32(w32, s3)));
+                unsafe {
+                    vst1q_u8(
+                        out_ptr.add((idx * 5) >> 3),
+                        vqtbl1q_u8(vreinterpretq_u8_u64(w64), compact),
+                    );
+                }
+                idx += 16;
+            }
+        }
+        6 => {
+            static SH1: [i8; 16] = [2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0];
+            static SH2: [i16; 8] = [2, -2, 2, -2, 2, -2, 2, -2];
+            static SH3: [i32; 4] = [4, -4, 4, -4];
+            static COMPACT: [u8; 16] = [
+                1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 0xFF, 0xFF, 0xFF, 0xFF,
+            ];
+            let s1 = unsafe { vld1q_s8(SH1.as_ptr()) };
+            let s2 = unsafe { vld1q_s16(SH2.as_ptr()) };
+            let s3 = unsafe { vld1q_s32(SH3.as_ptr()) };
+            let compact = unsafe { vld1q_u8(COMPACT.as_ptr()) };
+            let vbase = vdupq_n_u8(base_rank);
+            let vmask = vdupq_n_u8(0x3F);
+            while idx + 16 <= len && ((idx * 6) >> 3) + 16 <= total_bytes {
+                let cb = vandq_u8(vsubq_u8(unsafe { vld1q_u8(r_ptr.add(idx)) }, vbase), vmask);
+                let w16 = vreinterpretq_u16_u8(vshlq_u8(cb, s1));
+                let w32 = vreinterpretq_u32_u16(vshlq_u16(w16, s2));
+                let w64 = vreinterpretq_u64_u32(vshlq_u32(w32, s3));
+                unsafe {
+                    vst1q_u8(
+                        out_ptr.add((idx * 6) >> 3),
+                        vqtbl1q_u8(vreinterpretq_u8_u64(w64), compact),
+                    );
+                }
+                idx += 16;
+            }
+        }
+        _ => {}
+    }
+    idx
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn masks64v_ge_neon(
+    v0: uint8x16_t,
+    v1: uint8x16_t,
+    v2: uint8x16_t,
+    v3: uint8x16_t,
+    vpivot: uint8x16_t,
+    vweights: uint8x16_t,
+) -> uint8x8_t {
+    let w0 = vandq_u8(vcgeq_u8(v0, vpivot), vweights);
+    let w1 = vandq_u8(vcgeq_u8(v1, vpivot), vweights);
+    let w2 = vandq_u8(vcgeq_u8(v2, vpivot), vweights);
+    let w3 = vandq_u8(vcgeq_u8(v3, vpivot), vweights);
+    let t0 = vpaddq_u8(w0, w1);
+    let t1 = vpaddq_u8(w2, w3);
+    let u0 = vpaddq_u8(t0, t1);
+    vget_low_u8(vpaddq_u8(u0, u0))
+}
+
+/// 64-wide NEON encoder partition (`neon.h:1004-1166`).
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn partition_ranks_neon(
+    ranks: &[u8],
+    pivot_rank: u8,
+    bm_out: &mut [u8],
+    left_out: &mut [u8],
+    right_out: &mut [u8],
+) -> usize {
+    let len = ranks.len();
+    let vpivot = vdupq_n_u8(pivot_rank);
+    let vweights = unsafe { vld1q_u8(BIT_WEIGHTS_16.as_ptr()) };
+    let r_ptr = ranks.as_ptr();
+    let bm_ptr = bm_out.as_mut_ptr();
+    let l_dst = left_out.as_mut_ptr();
+    let r_dst = right_out.as_mut_ptr();
+
+    let mut lc = 0usize;
+    let mut rc = 0usize;
+    let mut idx = 0usize;
+
+    while idx + 64 <= len {
+        let v0 = unsafe { vld1q_u8(r_ptr.add(idx)) };
+        let v1 = unsafe { vld1q_u8(r_ptr.add(idx + 16)) };
+        let v2 = unsafe { vld1q_u8(r_ptr.add(idx + 32)) };
+        let v3 = unsafe { vld1q_u8(r_ptr.add(idx + 48)) };
+        let mv = unsafe { masks64v_ge_neon(v0, v1, v2, v3, vpivot, vweights) };
+        let mask_word = vget_lane_u64::<0>(vreinterpret_u64_u8(mv));
+        unsafe {
+            bm_ptr
+                .add(idx >> 3)
+                .cast::<u64>()
+                .write_unaligned(mask_word.to_le())
+        };
+
+        let halves: [uint8x8_t; 8] = [
+            vget_low_u8(v0),
+            vget_high_u8(v0),
+            vget_low_u8(v1),
+            vget_high_u8(v1),
+            vget_low_u8(v2),
+            vget_high_u8(v2),
+            vget_low_u8(v3),
+            vget_high_u8(v3),
+        ];
+        for (slot, chunk) in halves.into_iter().enumerate() {
+            let m8 = ((mask_word >> (slot * 8)) & 0xFF) as usize;
+            unsafe {
+                vst1_u8(
+                    l_dst.add(lc),
+                    vtbl1_u8(chunk, vld1_u8(COMPRESS_LEFT_TAB.0[m8].as_ptr())),
+                );
+                vst1_u8(
+                    r_dst.add(rc),
+                    vtbl1_u8(chunk, vld1_u8(COMPRESS_RIGHT_TAB.0[m8].as_ptr())),
+                );
+            }
+            let pop = usize::from(POPCNT8[m8]);
+            lc += 8 - pop;
+            rc += pop;
+        }
+        idx += 64;
+    }
+
+    while idx + 16 <= len {
+        let vec = unsafe { vld1q_u8(r_ptr.add(idx)) };
+        let weighted = vandq_u8(vcgeq_u8(vec, vpivot), vweights);
+        let p1 = vpaddq_u8(weighted, weighted);
+        let p2 = vpaddq_u8(p1, p1);
+        let p3 = vpaddq_u8(p2, p2);
+        let m16 = vget_lane_u64::<0>(vreinterpret_u64_u8(vget_low_u8(p3))) as u16;
+        let m0 = usize::from(m16 & 0xFF);
+        let m1 = usize::from(m16 >> 8);
+        bm_out[idx >> 3] = m0 as u8;
+        bm_out[(idx >> 3) + 1] = m1 as u8;
+
+        let vlo = vget_low_u8(vec);
+        let vhi = vget_high_u8(vec);
+        unsafe {
+            vst1_u8(
+                l_dst.add(lc),
+                vtbl1_u8(vlo, vld1_u8(COMPRESS_LEFT_TAB.0[m0].as_ptr())),
+            );
+            vst1_u8(
+                r_dst.add(rc),
+                vtbl1_u8(vlo, vld1_u8(COMPRESS_RIGHT_TAB.0[m0].as_ptr())),
+            );
+        }
+        let pop0 = usize::from(POPCNT8[m0]);
+        lc += 8 - pop0;
+        rc += pop0;
+
+        unsafe {
+            vst1_u8(
+                l_dst.add(lc),
+                vtbl1_u8(vhi, vld1_u8(COMPRESS_LEFT_TAB.0[m1].as_ptr())),
+            );
+            vst1_u8(
+                r_dst.add(rc),
+                vtbl1_u8(vhi, vld1_u8(COMPRESS_RIGHT_TAB.0[m1].as_ptr())),
+            );
+        }
+        let pop1 = usize::from(POPCNT8[m1]);
+        lc += 8 - pop1;
+        rc += pop1;
+        idx += 16;
+    }
+
+    if idx < len {
+        bm_out[idx >> 3..len.div_ceil(8)].fill(0);
+        while idx < len {
+            let rank = ranks[idx];
+            if rank >= pivot_rank {
+                bm_out[idx >> 3] |= 1u8 << (idx & 7);
+                right_out[rc] = rank;
+                rc += 1;
+            } else {
+                left_out[lc] = rank;
+                lc += 1;
+            }
+            idx += 1;
+        }
+    }
+    rc
 }
