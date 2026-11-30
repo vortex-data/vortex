@@ -45,6 +45,7 @@ use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBinView;
 use crate::arrays::listview::ListViewArraySlotsExt;
+#[cfg(debug_assertions)]
 use crate::arrays::primitive::integer_is_strict_sorted;
 use crate::arrays::runend::compress::runend_decode_decimal;
 use crate::arrays::runend::compress::runend_decode_primitive;
