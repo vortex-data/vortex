@@ -751,6 +751,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::arrays::WidenArray;
@@ -766,8 +767,8 @@ mod tests {
     use vortex_array::session::ArraySession;
     use vortex_btrblocks::BtrBlocksCompressorBuilder;
     use vortex_btrblocks::schemes::string::StringDictScheme;
+    use vortex_buffer::buffer;
     use vortex_decimal_byte_parts::DecimalByteParts;
-    use vortex_decimal_byte_parts::DecimalBytePartsArraySlotsExt;
     use vortex_error::VortexResult;
     use vortex_expr::root;
     use vortex_io::runtime::single::block_on;
@@ -781,6 +782,7 @@ mod tests {
     use super::DictionaryChunk;
     use super::DictionaryTransformer;
     use super::dict_encode_stream;
+    use super::probe_dict_codes;
     use crate::LayoutStrategy;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::dict::Dict;
@@ -799,6 +801,40 @@ mod tests {
     /// using the actual codes dtype from the array. When `max_len <= 255`, the dict encoder
     /// produces U8 codes, but the stream was incorrectly typed as U16, causing a dtype mismatch
     /// assertion failure in [`SequentialStreamAdapter`].
+    /// The probe counts a dictionary under byte parts with only a most significant part, also
+    /// under an integer `Widen` there, and does not count one next to lower parts.
+    #[rstest]
+    #[case::msp(false, false, true)]
+    #[case::widen_msp(true, false, true)]
+    #[case::lower_parts(false, true, false)]
+    fn probe_finds_dictionary_in_byte_parts(
+        #[case] widen: bool,
+        #[case] lower_part: bool,
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let codes = buffer![0u8, 1, 0, 1].into_array();
+        let msp = if widen {
+            let dict = DictArray::try_new(codes, buffer![100i16, -5].into_array())?.into_array();
+            WidenArray::try_new(dict, DType::Primitive(PType::I64, NonNullable))?.into_array()
+        } else {
+            DictArray::try_new(codes, buffer![100i64, -5].into_array())?.into_array()
+        };
+
+        let parts = if lower_part {
+            DecimalByteParts::try_new_with_lower_parts(
+                msp,
+                vec![buffer![0u64; 4].into_array()],
+                DecimalDType::new(38, 2),
+            )?
+        } else {
+            DecimalByteParts::try_new(msp, DecimalDType::new(18, 2))?
+        };
+
+        assert_eq!(probe_dict_codes(&parts.into_array()).is_some(), expected);
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_dict_transformer_uses_u8_for_small_dictionaries() -> VortexResult<()> {
         // Use max_len = 100 to force U8 codes (since 100 <= 255).
