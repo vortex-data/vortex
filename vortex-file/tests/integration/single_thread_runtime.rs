@@ -6,8 +6,6 @@
 //! on `SingleThreadRuntime`, the runtime used where no thread pool or JavaScript event loop is
 //! available, such as WebAssembly.
 
-#![expect(clippy::tests_outside_test_module)]
-
 use futures::TryStreamExt;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
@@ -30,9 +28,7 @@ use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
-mod common;
-
-use common::enable_all_registered_array_encodings;
+use crate::common::enable_all_registered_array_encodings;
 
 const ROWS: usize = 16_384;
 

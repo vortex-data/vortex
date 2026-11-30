@@ -887,4 +887,168 @@ fn to_screaming_snake_case(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use quote::quote;
+    use syn::ItemStruct;
+    use syn::Path;
+
+    use super::RESERVED_FIELD_NAMES;
+    use super::expand_array_slots;
+    use super::to_screaming_snake_case;
+
+    fn expand(encoding: &str, item: proc_macro2::TokenStream) -> syn::Result<syn::File> {
+        let encoding: Path = syn::parse_str(encoding)?;
+        let item_struct: ItemStruct = syn::parse2(item)?;
+        let tokens = expand_array_slots(encoding, item_struct)?;
+        syn::parse2(tokens)
+    }
+
+    #[test]
+    fn expands_valid_slot_layouts() {
+        let valid_cases = [
+            (
+                "crate::encodings::Patched",
+                quote! {
+                    pub struct PatchedSlots {
+                        #[slot(2)]
+                        pub(crate) patch_values: Option<vortex_array::ArrayRef>,
+                        /// Kept doc attribute.
+                        #[slot(0)]
+                        pub inner: ArrayRef,
+                        #[slot(1)]
+                        pub r#type: std::option::Option<ArrayRef>,
+                    }
+                },
+            ),
+            (
+                "Chunked",
+                quote! {
+                    pub struct ChunkedSlots {
+                        #[slot(1..)]
+                        pub chunks: std::vec::Vec<vortex_array::ArrayRef>,
+                        #[slot(0)]
+                        pub chunk_offsets: ArrayRef,
+                    }
+                },
+            ),
+            (
+                "Union",
+                quote! {
+                    pub struct UnionSlots {
+                        #[slot(0..)]
+                        pub children: Vec<ArrayRef>,
+                    }
+                },
+            ),
+            ("Null", quote! { pub struct NullSlots {} }),
+        ];
+
+        for (encoding, item) in valid_cases {
+            let file = expand(encoding, item).expect("valid slot struct should expand");
+            assert!(!file.items.is_empty());
+        }
+
+        assert_eq!(to_screaming_snake_case("camelCase"), "CAMEL_CASE");
+        assert_eq!(to_screaming_snake_case("v2Data"), "V2_DATA");
+    }
+
+    #[test]
+    fn rejects_invalid_slot_definitions() {
+        let invalid_cases = [
+            (
+                quote! { pub struct FooSlots<T> { #[slot(0)] pub a: ArrayRef } },
+                "does not support generic slot structs",
+            ),
+            (
+                quote! { pub struct FooSlots(ArrayRef); },
+                "requires a struct with named fields",
+            ),
+            (
+                quote! { pub struct FooSlots { pub child: ArrayRef } },
+                "is missing a `#[slot(N)]` attribute",
+            ),
+            (
+                quote! { pub struct FooSlots { #[slot(0)] #[slot(1)] pub child: ArrayRef } },
+                "has more than one `#[slot(..)]` attribute",
+            ),
+            (
+                quote! { pub struct FooSlots { #[slot(0..1)] pub child: Vec<ArrayRef> } },
+                "expected `#[slot(N)]` or `#[slot(N..)]`",
+            ),
+            (
+                quote! { pub struct FooSlots { #[slot(abc)] pub child: ArrayRef } },
+                "expected integer literal",
+            ),
+            (
+                quote! { pub struct FooSlots { #[slot(0)] pub children: Vec<ArrayRef> } },
+                "must be annotated `#[slot(0..)]`",
+            ),
+            (
+                quote! { pub struct FooSlots { #[slot(0..)] pub child: ArrayRef } },
+                "annotate it `#[slot(0)]`",
+            ),
+            (
+                quote! {
+                    pub struct FooSlots {
+                        #[slot(0..)] pub first: Vec<ArrayRef>,
+                        #[slot(1..)] pub second: Vec<ArrayRef>,
+                    }
+                },
+                "allows at most one variadic tail",
+            ),
+            (
+                quote! {
+                    pub struct FooSlots {
+                        #[slot(0)] pub first: ArrayRef,
+                        #[slot(0)] pub second: ArrayRef,
+                    }
+                },
+                "claimed by both `first` and `second`",
+            ),
+            (
+                quote! {
+                    pub struct FooSlots {
+                        #[slot(0)] pub first: ArrayRef,
+                        #[slot(2)] pub third: ArrayRef,
+                    }
+                },
+                "no field claims slot index 1",
+            ),
+            (
+                quote! {
+                    pub struct FooSlots {
+                        #[slot(0)] pub first: ArrayRef,
+                        #[slot(2..)] pub tail: Vec<ArrayRef>,
+                    }
+                },
+                "must start at slot index 1",
+            ),
+            (
+                quote! { pub struct FooSlots { #[slot(0)] pub child: u32 } },
+                "fields must be ArrayRef, Option<ArrayRef>, or Vec<ArrayRef>",
+            ),
+            (
+                quote! { pub struct FooSlots { #[slot(0)] pub child: Option<u32> } },
+                "fields must be ArrayRef, Option<ArrayRef>, or Vec<ArrayRef>",
+            ),
+            (
+                quote! { pub struct FooSlots { #[slot(0)] pub child: &ArrayRef } },
+                "fields must be ArrayRef, Option<ArrayRef>, or Vec<ArrayRef>",
+            ),
+            (
+                quote! { pub struct FooSlots { #[slot(0)] pub child: Option } },
+                "fields must be ArrayRef, Option<ArrayRef>, or Vec<ArrayRef>",
+            ),
+            (
+                quote! { pub struct FooSlots { #[slot(0)] pub r#validity: ArrayRef } },
+                "shadows `ArrayView::validity`",
+            ),
+        ];
+
+        for (item, expected) in invalid_cases {
+            let err = expand("Foo", item).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}`, got `{err}`");
+        }
+        assert!(RESERVED_FIELD_NAMES.contains(&"validity"));
+    }
+}
