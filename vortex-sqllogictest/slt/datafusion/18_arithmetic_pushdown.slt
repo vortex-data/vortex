@@ -48,6 +48,17 @@ WHERE id > 1;
 4 NULL NULL NULL NULL
 5 5 3 8 4
 
+# Output aliases colliding with source column names still read the source columns.
+query III rowsort
+SELECT id, a + CAST(1 AS INT) AS a, b * CAST(2 AS INT) AS b
+FROM pred_pushdown
+WHERE id > 1;
+----
+2 2 2
+3 3 4
+4 NULL 0
+5 5 4
+
 query I rowsort
 SELECT id FROM pred_pushdown WHERE b * CAST(2 AS INT) = 4;
 ----
@@ -64,10 +75,23 @@ SELECT id FROM pred_no_pushdown WHERE b * CAST(2 AS INT) = 4;
 statement ok
 CREATE EXTERNAL TABLE tiny_add (a TINYINT NOT NULL)
 STORED AS vortex
-LOCATION '${WORK_DIR}/tiny_add/';
+LOCATION '${WORK_DIR}/tiny_add/'
+OPTIONS(projection_pushdown 'true', predicate_pushdown 'true');
 
 statement ok
 INSERT INTO tiny_add VALUES (0), (1), (2), (3), (4);
+
+query TT
+EXPLAIN SELECT a, a + 5 AS five, a + 6 AS six FROM tiny_add WHERE a + 5 > 7;
+----
+logical_plan
+01)Projection: tiny_add.a, __common_expr_1 + Int64(5) AS five, __common_expr_1 + Int64(6) AS six
+02)--Projection: CAST(tiny_add.a AS Int64) AS __common_expr_1, tiny_add.a
+03)----Filter: CAST(tiny_add.a AS Int64) + Int64(5) > Int64(7)
+04)------TableScan: tiny_add projection=[a], partial_filters=[CAST(tiny_add.a AS Int64) + Int64(5) > Int64(7)]
+physical_plan
+01)ProjectionExec: expr=[a@1 as a, __common_expr_1@0 + 5 as five, __common_expr_1@0 + 6 as six]
+02)--DataSourceExec: file_groups={1 group: [[${WORK_DIR}/tiny_add/<slt:ignore>_0.vortex]]}, projection=[CAST(a@0 AS Int64) as __common_expr_1, a], file_type=vortex, predicate: CAST(a@0 AS Int64) + 5 > 7
 
 query III rowsort
 SELECT a, a + 5 AS five, a + 6 AS six FROM tiny_add WHERE a + 5 > 7;

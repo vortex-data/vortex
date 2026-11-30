@@ -2281,6 +2281,9 @@ fn assert_encoded_comparison_matches(value_type: DataType, encoding: &str) -> an
 
 /// Filters on plain, dictionary, and run-end encoded columns of these value types evaluate the
 /// same in Vortex as in DataFusion.
+///
+/// Justified >20 cases (18 types x 3 encodings = 54): each type exercises a distinct Vortex
+/// comparison/cast kernel path across plain, dictionary, and REE physical encodings.
 #[rstest]
 fn test_encoded_comparison_matches_datafusion(
     #[values(

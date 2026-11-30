@@ -36,6 +36,12 @@ logical_plan
 03)----TableScan: lambda_lists projection=[id, xs], partial_filters=[array_sum(CAST(array_transform(lambda_lists.xs, (x) -> CAST(x AS Int64) + Int64(1)) AS List(Float64))) > Float64(3)]
 physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/lambda_lists.vortex]]}, projection=[id], file_type=vortex, predicate: array_sum(CAST(array_transform(xs@1, (x) -> CAST(x@2 AS Int64) + 1) AS List(Float64))) > 3
 
+query I
+SELECT id FROM lambda_lists
+WHERE array_sum(array_transform(xs, lambda x: x + 1)) > 3;
+----
+1
+
 query TT
 EXPLAIN SELECT id, array_transform(xs, lambda x: x + 1) AS incremented FROM lambda_lists;
 ----
