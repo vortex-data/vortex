@@ -20,8 +20,8 @@ use vortex::expr::traversal::Transformed;
 use vortex::extension::datetime::AnyTemporal;
 use vortex::extension::datetime::TemporalMetadata;
 use vortex::scalar::Scalar;
-use vortex::scalar_fn::fns::dynamic::DynamicComparison;
-use vortex::scalar_fn::fns::literal::Literal;
+use vortex::functions::dynamic::DynamicComparison;
+use vortex::scalar_fn::builtin::literal::Literal;
 
 /// Gives the timestamp literals and dynamic values in `expr` the time zone of the zoned timestamp
 /// that they are compared with. `scope` is the dtype that `expr` is evaluated over.
@@ -130,8 +130,8 @@ mod tests {
     use vortex::extension::datetime::TimestampOptions;
     use vortex::scalar::Scalar;
     use vortex::scalar::ScalarValue;
-    use vortex::scalar_fn::fns::between::BetweenOptions;
-    use vortex::scalar_fn::fns::between::StrictComparison;
+    use vortex::functions::between::BetweenOptions;
+    use vortex::functions::between::StrictComparison;
 
     use super::align_time_zones;
 

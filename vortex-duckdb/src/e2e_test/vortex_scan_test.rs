@@ -636,11 +636,8 @@ fn test_vortex_scan_zoned_timestamp_filters(
 ) {
     let file = RUNTIME.block_on(write_zoned_timestamp_file(tz));
 
-    let actual = scan_vortex_file_single_row::<i64, i64>(
-        file,
-        &format!("SELECT {projection} FROM ? {clause}"),
-        0,
-    );
+    let actual =
+        query_i64_column(&file.path().to_string_lossy(), &format!("SELECT {projection} FROM ? {clause}")).unwrap();
 
-    assert_eq!(actual, expected);
+    assert_eq!(actual, vec![expected]);
 }
