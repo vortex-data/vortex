@@ -1,0 +1,81 @@
+# Comments on a PR when a merge-queue run of its checks fails.
+#
+# The merge queue runs CI on a temporary `gh-readonly-queue/<base>/pr-<N>-<sha>` commit, not on the
+# PR head, so its check runs never appear on the PR. When one fails GitHub only notes in the timeline
+# that the PR was removed from the queue, with no link to the failure. This workflow posts the failed
+# jobs on the PR so the author sees why.
+#
+# It runs from the default branch with the base repository's token, reads only run metadata, and
+# never checks out code.
+
+name: Merge Queue Failure Report
+
+on:
+  workflow_run:
+    workflows:
+      - "Linters and Tests"
+      - "CUDA"
+      - "Codspeed Benchmarking"
+      - "REUSE Compliance Check"
+      - "Typo check"
+      - "PR Labels"
+    types: [completed]
+
+permissions: { }
+
+jobs:
+  report:
+    if: >-
+      github.event.workflow_run.event == 'merge_group'
+      && github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read  # to list the failed jobs of the merge-queue run
+      pull-requests: write  # to comment on the PR
+    steps:
+      - name: Comment the failed jobs on the PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -Eeu -o pipefail
+
+          # The queue branch is `gh-readonly-queue/<base>/pr-<N>-<base sha>`: the PR that the entry
+          # would merge is the last one in the group.
+          if [[ ! "$HEAD_BRANCH" =~ ^gh-readonly-queue/(.+)/pr-([0-9]+)-[0-9a-f]+$ ]]; then
+            echo "Not a merge-queue branch: $HEAD_BRANCH"
+            exit 0
+          fi
+          BASE="${BASH_REMATCH[1]}"
+          PR_NUMBER="${BASH_REMATCH[2]}"
+
+          FAILED_JOBS=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out")
+                  | "- [\(.name)](\(.html_url))"')
+
+          {
+            echo "### Merge queue: \`${WORKFLOW_NAME}\` failed"
+            echo
+            echo "This PR was removed from the merge queue because [${WORKFLOW_NAME}](${RUN_URL}) failed"
+            echo "on \`${HEAD_SHA:0:10}\`, this PR merged onto the latest \`${BASE}\` and any PRs ahead of it"
+            echo "in the queue. These checks do not appear on the PR itself."
+            echo
+            if [[ -n "$FAILED_JOBS" ]]; then
+              echo "Failed jobs:"
+              echo
+              echo "$FAILED_JOBS"
+              echo
+            fi
+            echo "If the PR's own checks pass, the failure usually comes from a change that landed on"
+            echo "\`${BASE}\` since the PR branched: merge \`${BASE}\` into the PR to reproduce it."
+          } > body.md
+
+          gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F body=@body.md > /dev/null
+          echo "Commented on #${PR_NUMBER}"
