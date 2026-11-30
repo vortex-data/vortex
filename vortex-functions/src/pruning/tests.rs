@@ -239,20 +239,13 @@ fn col_dtype(ty: u8) -> DType {
 fn draw_scalar(tc: &TestCase, ty: u8) -> Scalar {
     match ty {
         0 => Scalar::from(Some(draw_f32(tc))),
-        1 => Scalar::from(Some(if tc.draw(gs::booleans()) {
-            1.0e50
-        } else {
-            f64::from(draw_f32(tc))
+        1 => Scalar::from(Some(match draw_u8(tc, 4) {
+            0 => 1.0e50,
+            1 => -1.0e50,
+            _ => f64::from(draw_f32(tc)),
         })),
         2 => Scalar::from(Some(draw_i32(tc))),
-        3 => ext_f64(
-            match draw_u8(tc, 4) {
-                0 => 1.0e50,
-                1 => -1.0e50,
-                _ => f64::from(draw_f32(tc)),
-            },
-            Nullable,
-        ),
+        3 => ext_f64(f64::from(draw_f32(tc)), Nullable),
         4 => Scalar::utf8(draw_str(tc), Nullable),
         5 => {
             let v = pick_or(tc, &[-999_999_999, 999_999_999, 0, -100, 100], |tc| {
@@ -309,6 +302,7 @@ fn draw_zone(tc: &TestCase) -> VortexResult<ArrayRef> {
     let cols = vec![
         draw_col(tc, len, 2)?,
         draw_col(tc, len, 0)?,
+        draw_col(tc, len, 1)?,
         draw_col(tc, len, 6)?,
         draw_col(tc, len, 4)?,
         draw_col(tc, len, 5)?,
@@ -317,7 +311,7 @@ fn draw_zone(tc: &TestCase) -> VortexResult<ArrayRef> {
         opt_n,
     ];
     Ok(arrays::StructArray::try_new(
-        FieldNames::from(["i", "f", "b", "s", "d", "e_f", "n", "opt_n"]),
+        FieldNames::from(["i", "f", "f64", "b", "s", "d", "e_f", "n", "opt_n"]),
         cols,
         len,
         Validity::NonNullable,
@@ -367,13 +361,14 @@ fn draw_typed(tc: &TestCase, ty: u8) -> Expression {
                 cast(col("f"), prim(PType::F64, Nullable)),
                 prim(PType::F32, Nullable),
             ),
-            5 => cast(fn_expr::ext_storage(col("e_f")), prim(PType::F32, Nullable)),
+            5 => cast(col("f64"), prim(PType::F32, Nullable)),
             _ => draw_lit(tc, 0),
         },
-        1 => match draw_u8(tc, 3) {
-            0 => cast(col("f"), prim(PType::F64, Nullable)),
-            1 => cast(col("i"), prim(PType::F64, Nullable)),
-            2 => fn_expr::ext_storage(col("e_f")),
+        1 => match draw_u8(tc, 4) {
+            0 => col("f64"),
+            1 => cast(col("f"), prim(PType::F64, Nullable)),
+            2 => cast(col("i"), prim(PType::F64, Nullable)),
+            3 => fn_expr::ext_storage(col("e_f")),
             _ => draw_lit(tc, 1),
         },
         2 => match draw_u8(tc, 3) {
