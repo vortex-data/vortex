@@ -14,10 +14,6 @@ use vortex_error::vortex_err;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::array::ArrayView;
-use crate::arrays::Extension;
-use crate::arrays::scalar_fn::ExactScalarFn;
-use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
 use crate::extension::datetime::AnyTemporal;
 use crate::extension::datetime::TemporalMetadata;
@@ -25,10 +21,7 @@ use crate::extension::datetime::TimeUnit;
 use crate::extension::datetime::check_time_of_day;
 use crate::extension::datetime::map_counts;
 use crate::extension::datetime::map_scalar_count;
-use crate::kernel::ExecuteParentKernel;
-use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
-use crate::scalar_fn::builtin::cast::Cast;
 
 /// An exact conversion between two built-in temporal dtypes.
 ///
@@ -42,38 +35,6 @@ pub(crate) struct TemporalCast {
     source_count: SourceCount,
     /// The number of target units in one unit of the source count.
     factor: i64,
-}
-
-/// Executes the casts that [`TemporalCast::classify`] selects, and declares them supported.
-///
-/// It is registered for [`Cast`] on `Extension`, the way an extension type in another crate adds
-/// the casts it supports.
-#[derive(Debug)]
-pub(crate) struct TemporalCastKernel;
-
-impl ExecuteParentKernel<Extension> for TemporalCastKernel {
-    type Parent = ExactScalarFn<Cast>;
-
-    fn execute_parent(
-        &self,
-        array: ArrayView<'_, Extension>,
-        parent: ScalarFnArrayView<'_, Cast>,
-        _child_idx: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        let target = parent.options;
-        let Some(cast) = TemporalCast::classify(array.dtype(), target) else {
-            return Ok(None);
-        };
-        cast.cast_array(array.array().clone(), target, ctx).map(Some)
-    }
-
-    fn supports(&self, _supports: SupportsFn<'_>, target: &DType, children: &[DType]) -> bool {
-        match children {
-            [source] => TemporalCast::classify(source, target).is_some(),
-            _ => false,
-        }
-    }
 }
 
 /// How a [`TemporalCast`] reads the count that it multiplies from a source value.

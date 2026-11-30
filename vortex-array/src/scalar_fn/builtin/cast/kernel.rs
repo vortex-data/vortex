@@ -5,8 +5,10 @@ use vortex_error::VortexResult;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayView;
 use crate::array::VTable;
+use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
@@ -61,12 +63,12 @@ pub trait CastKernel: VTable {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>>;
 
-    /// Returns whether [`cast`](Self::cast) converts `source` to `target`, when `Self` is the
-    /// canonical encoding of `source` and the dtypes differ.
+    /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`, when `Self`
+    /// is the canonical encoding of `source`.
     ///
-    /// This is the one place a cast's support is declared: [`CastExecuteAdaptor`] answers
-    /// [`ExecuteParentKernel::supports`] with it. `supports` answers for nested dtypes, such as
-    /// the elements of a list; [`cast_supported`] asks it about a nested cast.
+    /// [`CastExecuteAdaptor`] answers [`ExecuteParentKernel::supports`] with it, so registering
+    /// the adaptor registers the cast's support. [`Cast`] declares the identity and temporal
+    /// casts itself. `supports` answers for nested casts, such as a list's elements.
     fn supports(_supports: SupportsFn<'_>, _source: &DType, _target: &DType) -> bool {
         false
     }
@@ -120,19 +122,31 @@ where
         <V as CastKernel>::cast(array, dtype, ctx)
     }
 
-    fn supports(&self, supports: SupportsFn<'_>, target: &DType, children: &[DType]) -> bool {
-        match children {
-            // The identity cast, which `execute_parent` returns unchanged.
-            [source] => source == target || <V as CastKernel>::supports(supports, source, target),
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        match (cast_target(parent), children) {
+            (Some(target), [source]) => <V as CastKernel>::supports(supports, source, target),
             _ => false,
         }
     }
 }
 
+/// The target dtype of a cast parent: the options of the `Cast` bound to the `ScalarFn` encoding.
+pub(crate) fn cast_target(parent: &ArrayDataRef) -> Option<&DType> {
+    parent.as_opt::<ScalarFn>()?.scalar_fn().as_opt::<Cast>()
+}
+
 /// Returns whether a cast from `source` to `target` is supported. Implementations of
 /// [`CastKernel::supports`] call this for the dtypes nested in theirs.
 pub(crate) fn cast_supported(supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
-    supports(&Cast.bind(target.clone()), &[source.clone()])
+    supports(
+        &ArrayDataRef::from(&Cast.bind(target.clone())),
+        std::slice::from_ref(source),
+    )
 }
 
 #[cfg(test)]
@@ -198,11 +212,7 @@ mod tests {
     #[case::null_to_nullable(DType::Null, DType::Primitive(PType::I32, Nullable), true)]
     #[case::null_to_non_nullable(DType::Null, int(PType::I32), false)]
     #[case::list_elements(list(int(PType::I32)), list(int(PType::I64)), true)]
-    #[case::list_elements_unsupported(
-        list(int(PType::I32)),
-        list(DType::Utf8(NonNullable)),
-        false
-    )]
+    #[case::list_elements_unsupported(list(int(PType::I32)), list(DType::Utf8(NonNullable)), false)]
     #[case::fixed_size_list_size(
         fixed_size_list(int(PType::I32), 2),
         fixed_size_list(int(PType::I64), 3),

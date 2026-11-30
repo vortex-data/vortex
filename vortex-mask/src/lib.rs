@@ -214,7 +214,8 @@ impl Mask {
     /// on the mask so they need not be recomputed from the buffer.
     ///
     /// `slices` must be sorted, non-overlapping `(start, end)` ranges that cover exactly the set
-    /// bits of `buffer`. This is only checked in debug builds.
+    /// bits of `buffer`. Adjacent ranges are coalesced so cached slices contain one range per
+    /// maximal true run. This is only checked in debug builds.
     pub fn from_buffer_with_slices(buffer: BitBuffer, slices: Vec<(usize, usize)>) -> Self {
         let len = buffer.len();
         #[cfg(debug_assertions)]
@@ -242,6 +243,8 @@ impl Mask {
         if true_count == len {
             return Self::AllTrue(len);
         }
+
+        let slices = Self::coalesce_slices(slices);
 
         Self::Values(Arc::new(MaskValues {
             buffer,
@@ -312,12 +315,15 @@ impl Mask {
 
     /// Create a new [`Mask`] from a [`Vec<(usize, usize)>`] where each range
     /// represents a contiguous range of true values.
+    ///
+    /// Adjacent ranges are coalesced so cached slices contain one range per maximal true run.
     pub fn from_slices(len: usize, vec: Vec<(usize, usize)>) -> Self {
         Self::check_slices(len, &vec);
         Self::from_slices_unchecked(len, vec)
     }
 
     fn from_slices_unchecked(len: usize, slices: Vec<(usize, usize)>) -> Self {
+        let slices = Self::coalesce_slices(slices);
         let true_count = slices.iter().map(|(b, e)| e - b).sum();
         if true_count == 0 {
             return Self::AllFalse(len);
@@ -338,6 +344,22 @@ impl Mask {
             true_count,
             density: true_count as f64 / len as f64,
         }))
+    }
+
+    /// Merge adjacent runs (`prev.1 == next.0`) in place so cached slices are canonical.
+    fn coalesce_slices(mut slices: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        let mut write = 0;
+        for read in 0..slices.len() {
+            let (start, end) = slices[read];
+            if write > 0 && slices[write - 1].1 == start {
+                slices[write - 1].1 = end;
+            } else {
+                slices[write] = (start, end);
+                write += 1;
+            }
+        }
+        slices.truncate(write);
+        slices
     }
 
     #[allow(clippy::inline_always)]
@@ -626,7 +648,7 @@ impl Mask {
         }
     }
 
-    /// Return the slices representation of the mask.
+    /// Return the slices representation of the mask as sorted, maximal (non-adjacent) true runs.
     #[inline]
     pub fn slices(&self) -> AllOr<&[(usize, usize)]> {
         match &self {
@@ -830,7 +852,8 @@ impl MaskValues {
         self.indices.get().map(Vec::as_slice)
     }
 
-    /// Constructs a slices vector from one of the other representations.
+    /// Return the slices representation of the mask as sorted, maximal (non-adjacent) true runs,
+    /// computing and caching it from the buffer on first access.
     #[inline]
     pub fn slices(&self) -> &[(usize, usize)] {
         self.slices.get_or_init(|| {
@@ -842,7 +865,8 @@ impl MaskValues {
         })
     }
 
-    /// Returns cached true-value ranges when this mask already has them materialized.
+    /// Returns cached maximal (non-adjacent) true-value ranges when this mask already has them
+    /// materialized.
     ///
     /// Unlike [`Self::slices`], this does not build the slice vector from another
     /// representation.

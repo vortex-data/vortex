@@ -10,6 +10,7 @@ use crate::ArrayRef;
 use crate::ArrayView;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::array::ArrayDataRef;
 use crate::arrays::ConstantArray;
 use crate::arrays::Struct;
 use crate::arrays::StructArray;
@@ -26,6 +27,7 @@ use crate::scalar::Scalar;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::cast::cast_supported;
+use crate::scalar_fn::builtin::cast::cast_target;
 
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
@@ -53,8 +55,13 @@ impl ExecuteParentKernel<Struct> for StructCastKernel {
         struct_cast(array, dtype, ctx)
     }
 
-    fn supports(&self, supports: SupportsFn<'_>, target: &DType, children: &[DType]) -> bool {
-        let [source] = children else {
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        let (Some(target), [source]) = (cast_target(parent), children) else {
             return false;
         };
         if source == target {

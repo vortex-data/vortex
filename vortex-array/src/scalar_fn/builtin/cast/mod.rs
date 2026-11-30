@@ -10,7 +10,6 @@ use std::fmt::Formatter;
 pub use kernel::*;
 use prost::Message;
 pub(crate) use temporal::TemporalCast;
-pub(crate) use temporal::TemporalCastKernel;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -51,6 +50,14 @@ use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
+
+/// Returns whether a cast from `from` to `to` cannot fail on a non-null value.
+pub fn casts_non_null_values_losslessly(from: &DType, to: &DType) -> bool {
+    match (from, to) {
+        (DType::Primitive(from, _), DType::Primitive(to, _)) => from.casts_losslessly_to(*to),
+        (from, to) => from.as_nullable() == to.as_nullable(),
+    }
+}
 
 /// Checks that a cast involving an extension dtype changes only its top-level nullability or
 /// creates typed nulls of a nullable dtype from an untyped [`DType::Null`].
@@ -197,6 +204,14 @@ impl ScalarFnVTable for Cast {
             check_extension_cast(source, dtype)?;
         }
         Ok(dtype.clone())
+    }
+
+    fn supports(&self, target: &DType, args: &[DType]) -> bool {
+        // What `execute` handles itself; the canonical encodings' cast kernels declare the rest.
+        match args {
+            [source] => source == target || TemporalCast::classify(source, target).is_some(),
+            _ => false,
+        }
     }
 
     fn execute(

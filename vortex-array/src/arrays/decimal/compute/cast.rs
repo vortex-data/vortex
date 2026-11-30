@@ -88,9 +88,7 @@ impl CastReduce for Decimal {
 impl CastKernel for Decimal {
     fn supports(_supports: SupportsFn<'_>, _source: &DType, target: &DType) -> bool {
         // The only float target is F64.
-        target.is_decimal()
-            || target.is_int()
-            || matches!(target, DType::Primitive(PType::F64, _))
+        target.is_decimal() || target.is_int() || matches!(target, DType::Primitive(PType::F64, _))
     }
 
     fn cast(
