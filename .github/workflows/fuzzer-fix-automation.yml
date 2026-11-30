@@ -440,18 +440,13 @@ jobs:
             the last review, and keep scratch files under `${{ env.WORK_DIR }}`. You cannot
             commit, push or open a pull request yourself.
 
-            Maintainers follow your work on the issue, and the run can stop at its turn
-            limit. Write each comment to a file under `${{ env.WORK_DIR }}` and post it with
-            `gh issue comment ${{ env.ISSUE_NUMBER }} --body-file <file>`:
-
-            1. After the analysis: the root cause, the crash location, and the code at that
-               location in fenced blocks.
-            2. At the end: the full changed functions, the regression test, the commands you
-               ran with their results, and the reviewer's last verdict with its findings. If
-               you did not fix the crash, explain why a person must fix it and the approach
-               that you suggest.
-
-            Each comment must be complete without the other.
+            Maintainers read your result on the issue. At the end, write one comment to a
+            file under `${{ env.WORK_DIR }}` and post it with
+            `gh issue comment ${{ env.ISSUE_NUMBER }} --body-file <file>`. It holds the root
+            cause, the crash location with its code in fenced blocks, the full changed
+            functions, the regression test, the commands you ran with their results, and
+            the reviewer's last verdict with its findings. If you did not fix the crash,
+            explain why a person must fix it and the approach that you suggest.
           # Opus 5.5 defaults to medium effort. This job runs rarely and a wrong fix
           # costs a maintainer's review, so it runs at high. The review skill sets
           # its own model, effort and tools in .claude/skills/fuzz-fix-review/SKILL.md.
@@ -803,7 +798,7 @@ jobs:
             detail="The fix session failed before it changed any code. The run has the cause; its summary lists the session's turns and any denied tool calls."
           elif [ "$CLAUDE_OUTCOME" = success ] && [ "$CRASH_REPRODUCED" = true ] && [ "$HAS_CHANGES" = false ]; then
             state="❌ no fix"
-            detail="The session changed no code. Its comments on this issue explain why a person needs to fix the crash."
+            detail="The session changed no code. Its comment on this issue explains why a person needs to fix the crash."
           else
             state="❌ failed"
             fix_state=retry
