@@ -2,8 +2,10 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use rstest::rstest;
+use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::Accumulator;
+use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::ExtensionStoragePushdown;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
@@ -21,12 +23,12 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
+use crate::arrays::TemporalArray;
 use crate::datetime::Date;
 use crate::datetime::Duration;
 use crate::datetime::Time;
 use crate::datetime::TimeUnit;
 use crate::datetime::Timestamp;
-use crate::arrays::TemporalArray;
 
 static SESSION: std::sync::LazyLock<VortexSession> = std::sync::LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -39,10 +41,16 @@ fn pushes_down_into_storage() -> VortexResult<()> {
     let session = VortexSession::empty();
     let aggregate = ExtensionStoragePushdown::new(MinMax, Timestamp);
     session.aggregate_fns().register(aggregate.clone());
-    assert!(session.aggregate_fns().find_plugin(&aggregate.id()).is_some());
+    assert!(
+        session
+            .aggregate_fns()
+            .find_plugin(&aggregate.id())
+            .is_some()
+    );
 
     let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
-    let storage = PrimitiveArray::from_option_iter([Some(3_000i64), None, Some(1_000)]).into_array();
+    let storage =
+        PrimitiveArray::from_option_iter([Some(3_000i64), None, Some(1_000)]).into_array();
     let array = ExtensionArray::new(ext_dtype.clone(), storage.clone()).into_array();
 
     let mut ctx = session.create_execution_ctx();
@@ -198,7 +206,8 @@ fn is_sorted_over_timestamps(
 fn min_max_over_dates_matches_storage() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let ext_dtype = Date::new(TimeUnit::Days, Nullability::Nullable).erased();
-    let storage = PrimitiveArray::from_option_iter([Some(20i32), None, Some(-3), Some(7)]).into_array();
+    let storage =
+        PrimitiveArray::from_option_iter([Some(20i32), None, Some(-3), Some(7)]).into_array();
     let array = ExtensionArray::new(ext_dtype.clone(), storage.clone()).into_array();
 
     let mut acc = Accumulator::try_new(

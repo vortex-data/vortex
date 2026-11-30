@@ -759,11 +759,8 @@ mod tests {
     fn element_size_extension() {
         assert_eq!(
             DType::Extension(
-                crate::extension::tests::extension_dtype(
-                    vec![],
-                    DType::Primitive(PType::I32, NonNullable),
-                )
-                .expect("build foreign extension dtype"),
+                extension_dtype(vec![], DType::Primitive(PType::I32, NonNullable),)
+                    .expect("build foreign extension dtype"),
             )
             .element_size(),
             Some(4)

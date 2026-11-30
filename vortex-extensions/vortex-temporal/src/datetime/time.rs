@@ -170,14 +170,13 @@ impl ExtVTable for Time {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use vortex_error::VortexResult;
-
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::dtype::extension::ExtDTypePlugin;
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
+    use vortex_error::VortexResult;
 
     use crate::datetime::Time;
     use crate::datetime::TimeUnit;
@@ -221,13 +220,14 @@ mod tests {
     fn display_time_scalar() {
         let dtype = DType::Extension(Time::new(TimeUnit::Seconds, Nullable).erased());
 
-        let scalar = Scalar::new(
+        let scalar = Scalar::try_new(
             dtype.clone(),
             Some(ScalarValue::Primitive(PValue::I32(3661))),
-        );
+        )
+        .unwrap();
         assert_eq!(format!("{}", scalar.as_extension()), "01:01:01");
 
-        let scalar = Scalar::new(dtype, Some(ScalarValue::Primitive(PValue::I32(0))));
+        let scalar = Scalar::try_new(dtype, Some(ScalarValue::Primitive(PValue::I32(0)))).unwrap();
         assert_eq!(format!("{}", scalar.as_extension()), "00:00:00");
     }
 

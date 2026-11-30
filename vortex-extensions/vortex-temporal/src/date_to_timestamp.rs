@@ -87,7 +87,7 @@ impl ScalarFnVTable for DateToTimestamp {
         );
 
         Ok(DType::Extension(
-            Timestamp::try_new(options.unit, input.nullability())?.erased(),
+            Timestamp::try_new_with_tz(options.unit, None, input.nullability())?.erased(),
         ))
     }
 
@@ -109,7 +109,7 @@ impl ScalarFnVTable for DateToTimestamp {
         let source_unit = *source_unit;
 
         let target = DType::Extension(
-            Timestamp::try_new(options.unit, input.dtype().nullability())?.erased(),
+            Timestamp::try_new_with_tz(options.unit, None, input.dtype().nullability())?.erased(),
         );
         let units_per_day = options.unit.units_per_day();
         map_counts(input, &target, ctx, |value| {

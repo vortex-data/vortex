@@ -338,17 +338,18 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_expr::ArrayExprExt;
+    use vortex_expr::ScalarFnExprExt;
     use vortex_expr::get_item;
     use vortex_expr::lit;
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
-    use crate::datetime::TimeUnit;
-    use crate::datetime::Timestamp;
     use super::ReplaceTimeZone;
     use super::ReplaceTimeZoneOptions;
     use super::replace;
     use super::resolve_zone;
+    use crate::datetime::TimeUnit;
+    use crate::datetime::Timestamp;
     use crate::expr::replace_time_zone;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -481,11 +482,7 @@ mod tests {
         let micros = Scalar::primitive(1_704_153_600_000_000i64, Nullability::Nullable);
         let expr = replace_time_zone(
             lit(Scalar::extension_ref(timestamp(source), micros)),
-            lit("earliest"),
-            ReplaceTimeZoneOptions {
-                time_zone: target.map(Into::into),
-                null_on_non_existent: false,
-            },
+            target,
         );
         let scope = DType::Struct(StructFields::empty(), Nullability::NonNullable);
         let optimized = expr.bind(&scope)?.optimize()?;
@@ -542,14 +539,14 @@ mod tests {
         let array =
             StructArray::from_fields(&[("t", input.into_array()), ("p", policies.into_array())])?
                 .into_array();
-        let result = array.apply(&replace_time_zone(
-            get_item("t", root()),
-            get_item("p", root()),
+        let expr = ReplaceTimeZone.new_expr(
             ReplaceTimeZoneOptions {
                 time_zone: Some("America/New_York".into()),
                 null_on_non_existent: false,
             },
-        ))?;
+            [get_item("t", root()), get_item("p", root())],
+        );
+        let result = array.apply(&expr)?;
 
         let expected = ExtensionArray::new(
             timestamp(Some("America/New_York")),
@@ -579,13 +576,12 @@ mod tests {
             Timestamp::new(unit, Nullability::Nullable).erased(),
             PrimitiveArray::from_option_iter([Some(0i64), Some(value)]).into_array(),
         );
-        let expr = replace_time_zone(
-            root(),
-            lit("raise"),
+        let expr = ReplaceTimeZone.new_expr(
             ReplaceTimeZoneOptions {
                 time_zone: target.map(Into::into),
                 null_on_non_existent: false,
             },
+            [root(), lit("raise")],
         );
         let mut ctx = SESSION.create_execution_ctx();
         let result = input

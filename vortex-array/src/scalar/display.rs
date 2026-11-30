@@ -40,10 +40,7 @@ mod tests {
     use crate::dtype::PType;
     use crate::dtype::StructFields;
     use crate::dtype::UnionVariants;
-    use crate::scalar::PValue;
     use crate::scalar::Scalar;
-    use crate::scalar::ScalarValue;
-
 
     #[test]
     fn display_bool() {
@@ -245,5 +242,4 @@ mod tests {
             "variant(42u32)"
         );
     }
-
 }

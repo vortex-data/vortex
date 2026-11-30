@@ -23,10 +23,11 @@ fn display_time() {
     assert_eq!(
         format!(
             "{}",
-            Scalar::new(
+            Scalar::try_new(
                 dtype,
                 Some(ScalarValue::Primitive(PValue::I32(3 * MINUTES + 25)))
             )
+            .unwrap()
         ),
         "00:03:25"
     );
@@ -39,21 +40,25 @@ fn display_date() {
     assert_eq!(
         format!(
             "{}",
-            Scalar::new(dtype.clone(), Some(ScalarValue::Primitive(PValue::I32(25))))
+            Scalar::try_new(dtype.clone(), Some(ScalarValue::Primitive(PValue::I32(25)))).unwrap()
         ),
         "1970-01-26"
     );
     assert_eq!(
         format!(
             "{}",
-            Scalar::new(dtype.clone(), Some(ScalarValue::Primitive(PValue::I32(365))))
+            Scalar::try_new(
+                dtype.clone(),
+                Some(ScalarValue::Primitive(PValue::I32(365)))
+            )
+            .unwrap()
         ),
         "1971-01-01"
     );
     assert_eq!(
         format!(
             "{}",
-            Scalar::new(dtype, Some(ScalarValue::Primitive(PValue::I32(365 * 4))))
+            Scalar::try_new(dtype, Some(ScalarValue::Primitive(PValue::I32(365 * 4)))).unwrap()
         ),
         "1973-12-31"
     );
@@ -66,12 +71,13 @@ fn display_local_timestamp() {
     assert_eq!(
         format!(
             "{}",
-            Scalar::new(
+            Scalar::try_new(
                 dtype,
                 Some(ScalarValue::Primitive(PValue::I64(
                     (3 * DAYS + 2 * HOURS + 5 * MINUTES + 10) as i64
                 )))
             )
+            .unwrap()
         ),
         "1970-01-04T02:05:10Z"
     );
@@ -87,19 +93,20 @@ fn display_zoned_timestamp() {
     assert_eq!(
         format!(
             "{}",
-            Scalar::new(dtype.clone(), Some(ScalarValue::Primitive(PValue::I64(0))))
+            Scalar::try_new(dtype.clone(), Some(ScalarValue::Primitive(PValue::I64(0)))).unwrap()
         ),
         "1970-01-01T10:00:00+10:00[Pacific/Guam]"
     );
     assert_eq!(
         format!(
             "{}",
-            Scalar::new(
+            Scalar::try_new(
                 dtype,
                 Some(ScalarValue::Primitive(PValue::I64(
                     (3 * DAYS + 2 * HOURS + 5 * MINUTES + 10) as i64
                 )))
             )
+            .unwrap()
         ),
         "1970-01-04T12:05:10+10:00[Pacific/Guam]"
     );

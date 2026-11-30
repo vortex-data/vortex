@@ -4,12 +4,12 @@
 use std::sync::LazyLock;
 
 use rstest::rstest;
+use vortex_array::ArrayEq;
 use vortex_array::EqMode;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
-use vortex_array::hash::ArrayEq;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;

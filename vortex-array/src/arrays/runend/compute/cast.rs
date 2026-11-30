@@ -70,10 +70,8 @@ mod tests {
     #[test]
     fn test_cast_runend_ignores_unreferenced_null_extension() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let ext_dtype = extension_dtype(
-            vec![0],
-            DType::Primitive(PType::I64, Nullability::Nullable),
-        )?;
+        let ext_dtype =
+            extension_dtype(vec![0], DType::Primitive(PType::I64, Nullability::Nullable))?;
         let values = ExtensionArray::try_new(
             ext_dtype,
             PrimitiveArray::from_option_iter([None, Some(5i64)]).into_array(),

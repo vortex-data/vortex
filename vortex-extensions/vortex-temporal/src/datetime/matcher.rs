@@ -4,11 +4,11 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
-use vortex_error::VortexResult;
-
 use vortex_array::dtype::extension::ExtDTypeRef;
 use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::dtype::extension::Matcher;
+use vortex_error::VortexResult;
+
 use crate::datetime::Date;
 use crate::datetime::Duration;
 use crate::datetime::Time;

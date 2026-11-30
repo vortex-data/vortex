@@ -299,13 +299,12 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
-    use vortex_error::VortexResult;
-
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
+    use vortex_error::VortexResult;
 
     use crate::datetime::TimeUnit;
     use crate::datetime::Timestamp;
@@ -394,7 +393,8 @@ mod tests {
     fn display_timestamp_scalar() {
         // Local (no timezone) timestamp.
         let local_dtype = DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullable).erased());
-        let scalar = Scalar::new(local_dtype, Some(ScalarValue::Primitive(PValue::I64(0))));
+        let scalar =
+            Scalar::try_new(local_dtype, Some(ScalarValue::Primitive(PValue::I64(0)))).unwrap();
         assert_eq!(format!("{}", scalar.as_extension()), "1970-01-01T00:00:00Z");
 
         // Zoned timestamp.
@@ -406,7 +406,8 @@ mod tests {
             )
             .erased(),
         );
-        let scalar = Scalar::new(zoned_dtype, Some(ScalarValue::Primitive(PValue::I64(0))));
+        let scalar =
+            Scalar::try_new(zoned_dtype, Some(ScalarValue::Primitive(PValue::I64(0)))).unwrap();
         assert_eq!(
             format!("{}", scalar.as_extension()),
             "1969-12-31T19:00:00-05:00[America/New_York]"

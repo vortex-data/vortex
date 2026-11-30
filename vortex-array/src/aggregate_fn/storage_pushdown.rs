@@ -60,7 +60,6 @@ use crate::scalar::Scalar;
 /// Partial states can only be combined when the aggregate, options, and full input dtype match.
 /// This includes extension metadata, so partials with different metadata must not be combined even
 /// if their storage dtypes match.
-///
 #[derive(Clone, Debug)]
 pub struct ExtensionStoragePushdown<A: AggregateFnVTable, E: ExtVTable> {
     aggregate: A,

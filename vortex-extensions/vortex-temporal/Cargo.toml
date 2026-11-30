@@ -16,12 +16,16 @@ version = { workspace = true }
 jiff = { workspace = true }
 num_enum = { workspace = true }
 prost = { workspace = true }
+serde = { workspace = true, optional = true, features = ["derive"] }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
+
+[features]
+serde = ["dep:serde"]
 
 [lints]
 workspace = true

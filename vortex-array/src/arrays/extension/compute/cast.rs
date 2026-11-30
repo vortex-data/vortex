@@ -59,8 +59,8 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::StructFields;
-    use crate::executor::VortexSessionExecute;
     use crate::dtype::extension::ExtDTypeRef;
+    use crate::executor::VortexSessionExecute;
     use crate::extension::tests::extension_dtype as make_extension_dtype;
     use crate::scalar::Scalar;
     use crate::scalar_fn::ScalarFnVTableExt;

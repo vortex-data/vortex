@@ -50,7 +50,6 @@ impl<V: ExtVTable + Default> ExtDType<V> {
     /// Reconstructs a dtype from stored metadata and its complete storage dtype.
     ///
     /// See [`try_from_storage_with_vtable`](Self::try_from_storage_with_vtable) for the checks.
-    ///
     pub fn try_from_storage(
         stored_metadata: V::StoredMetadata,
         storage_dtype: DType,

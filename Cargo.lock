@@ -12424,6 +12424,7 @@ dependencies = [
  "num_enum",
  "prost 0.14.6",
  "rstest",
+ "serde",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",

@@ -20,19 +20,13 @@ mod tests {
     use crate::scalar::ScalarValue;
 
     fn i32_extension() -> ExtDTypeRef {
-        extension_dtype(
-            vec![0],
-            DType::Primitive(PType::I32, Nullability::Nullable),
-        )
-        .expect("build foreign extension dtype")
+        extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))
+            .expect("build foreign extension dtype")
     }
 
     fn i64_extension() -> ExtDTypeRef {
-        extension_dtype(
-            vec![1],
-            DType::Primitive(PType::I64, Nullability::Nullable),
-        )
-        .expect("build foreign extension dtype")
+        extension_dtype(vec![1], DType::Primitive(PType::I64, Nullability::Nullable))
+            .expect("build foreign extension dtype")
     }
 
     #[rstest]
@@ -42,7 +36,7 @@ mod tests {
             DType::Bool(Nullability::Nullable),
             DType::Primitive(PType::I32, Nullability::Nullable),
             DType::Extension(i32_extension()),
-            DType::Extension(i64_extension()),
+            DType::Extension(i64_extension())
         )]
         source_dtype: DType,
         #[values(
@@ -50,7 +44,7 @@ mod tests {
             DType::Bool(Nullability::Nullable),
             DType::Primitive(PType::I32, Nullability::Nullable),
             DType::Extension(i32_extension()),
-            DType::Extension(i64_extension()),
+            DType::Extension(i64_extension())
         )]
         target_dtype: DType,
     ) -> VortexResult<()> {

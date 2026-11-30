@@ -54,8 +54,6 @@ use crate::scalar_fn::builtin::compare::scalar_cmp;
 use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::scalar_fn::builtin::operators::FloatOrder;
-use crate::test_harness::ExpectedOutcome;
-use crate::test_harness::assert_execution_paths;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -428,6 +426,10 @@ fn test_empty_list() {
     assert_arrays_eq!(result, BoolArray::from_iter([Some(true); 3]), ctx);
 }
 
+fn execute_compare_test(lhs: ArrayRef, rhs: ArrayRef, op: CompareOperator) -> ArrayRef {
+    lhs.compare(rhs, op, CompareMode::TOTAL_ORDER).unwrap()
+}
+
 #[test]
 fn comparison_uses_execution_allocator() -> VortexResult<()> {
     let (allocator, allocations) = counting_allocator();
@@ -711,10 +713,7 @@ fn test_extension_comparison_checks_dtypes_before_fast_paths(
     #[case] len: usize,
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let dtype = extension_dtype(
-        vec![],
-        DType::Primitive(PType::I64, Nullability::Nullable),
-    )?;
+    let dtype = extension_dtype(vec![], DType::Primitive(PType::I64, Nullability::Nullable))?;
     let lhs = ExtensionArray::new(
         dtype,
         ConstantArray::new(Scalar::primitive(1000i64, Nullability::Nullable), len).into_array(),
@@ -742,17 +741,16 @@ fn test_extension_comparison_checks_dtypes_before_fast_paths(
 
 #[test]
 fn test_null_scalar_comparison_requires_matching_dtypes() -> VortexResult<()> {
-    let dtype = extension_dtype(
-        vec![],
-        DType::Primitive(PType::I64, Nullability::Nullable),
-    )?;
+    let dtype = extension_dtype(vec![], DType::Primitive(PType::I64, Nullability::Nullable))?;
 
-    assert!(scalar_cmp(
-        &Scalar::null(DType::Extension(dtype)),
-        &Scalar::from(1000i64),
-        CompareOperator::Eq
-    )
-    .is_err());
+    assert!(
+        scalar_cmp(
+            &Scalar::null(DType::Extension(dtype)),
+            &Scalar::from(1000i64),
+            CompareOperator::Eq
+        )
+        .is_err()
+    );
     Ok(())
 }
 

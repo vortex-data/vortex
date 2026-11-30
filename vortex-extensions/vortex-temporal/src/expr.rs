@@ -10,6 +10,7 @@ use std::sync::Arc;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_expr::Expression;
 use vortex_expr::ScalarFnExprExt;
+use vortex_expr::lit;
 
 use crate::change_time_unit::ChangeTimeUnit;
 use crate::change_time_unit::ChangeTimeUnitOptions;
@@ -86,14 +87,12 @@ pub fn timestamp_to_time(input: Expression) -> Expression {
 /// Change the time zone of a [`Timestamp`] while preserving its local clock time.
 ///
 /// [`Timestamp`]: crate::datetime::Timestamp
-pub fn replace_time_zone(
-    input: Expression,
-    time_zone: Option<impl Into<Arc<str>>>,
-) -> Expression {
+pub fn replace_time_zone(input: Expression, time_zone: Option<impl Into<Arc<str>>>) -> Expression {
     ReplaceTimeZone.new_expr(
         ReplaceTimeZoneOptions {
             time_zone: time_zone.map(Into::into),
+            null_on_non_existent: false,
         },
-        [input],
+        [input, lit("raise")],
     )
 }

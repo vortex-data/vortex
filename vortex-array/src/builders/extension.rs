@@ -150,6 +150,7 @@ impl ArrayBuilder for ExtensionBuilder {
 mod tests {
     use std::sync::LazyLock;
 
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -161,17 +162,14 @@ mod tests {
     use crate::dtype::PType;
     use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
-    use vortex_error::VortexResult;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
     fn test_append_scalar() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let ext_dtype = extension_dtype(
-            vec![0],
-            DType::Primitive(PType::I32, Nullability::Nullable),
-        )?;
+        let ext_dtype =
+            extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))?;
 
         let mut builder =
             ExtensionBuilder::new_in(ext_dtype.clone(), BufferAllocatorRef::static_ref());
@@ -187,10 +185,7 @@ mod tests {
         builder.append_scalar(&ext_scalar2).unwrap();
 
         // Test appending null value.
-        let null_storage = Scalar::null(DType::Primitive(
-            crate::dtype::PType::I32,
-            Nullability::Nullable,
-        ));
+        let null_storage = Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable));
         let null_scalar = Scalar::extension_ref(ext_dtype.clone(), null_storage);
         builder.append_scalar(&null_scalar).unwrap();
 

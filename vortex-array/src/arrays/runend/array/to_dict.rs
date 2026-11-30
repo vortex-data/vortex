@@ -148,7 +148,7 @@ mod tests {
             DType::Primitive(PType::I64, storage.dtype().nullability()),
         )?;
 
-        Ok(ExtensionArray::try_new(ext_dtype.erased(), storage)?.into_array())
+        Ok(ExtensionArray::try_new(ext_dtype, storage)?.into_array())
     }
 
     #[rstest]

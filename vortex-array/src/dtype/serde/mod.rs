@@ -27,7 +27,6 @@ mod coherence_tests {
 
     use crate::dtype::DType;
     use crate::dtype::Nullability;
-    use crate::dtype::generate::draw_dtype;
     use crate::dtype::proto::dtype as pb;
     #[cfg(feature = "serde")]
     use crate::dtype::serde::DTypeSerde;
@@ -252,11 +251,8 @@ mod tests {
 
         // Verify variant indices match `Serialize` order: Extension = 9, Variant = 10, Union = 11.
         let ext = DType::Extension(
-            extension_dtype(
-                vec![0],
-                DType::Primitive(PType::I64, Nullability::Nullable),
-            )
-            .expect("build foreign extension dtype"),
+            extension_dtype(vec![0], DType::Primitive(PType::I64, Nullability::Nullable))
+                .expect("build foreign extension dtype"),
         );
         assert_tokens(
             &SessionDType(ext.clone()),
@@ -443,10 +439,8 @@ mod tests {
 
     #[test]
     fn test_serde_ext_dtype_ref_roundtrip() -> VortexResult<()> {
-        let registered: ExtDTypeRef = extension_dtype(
-            vec![2],
-            DType::Primitive(PType::I64, Nullability::Nullable),
-        )?;
+        let registered: ExtDTypeRef =
+            extension_dtype(vec![2], DType::Primitive(PType::I64, Nullability::Nullable))?;
         let json = serde_json::to_string(&registered).map_err(std::io::Error::from)?;
         let mut de = serde_json::Deserializer::from_str(&json);
         let restored = DTypeSerde::<ExtDTypeRef>::new(&FOREIGN_SESSION)
@@ -604,11 +598,8 @@ mod tests {
         assert_eq!(
             decoded,
             DType::Extension(
-                extension_dtype(
-                    vec![0],
-                    DType::Primitive(PType::I64, Nullability::Nullable),
-                )
-                .expect("build foreign extension dtype")
+                extension_dtype(vec![0], DType::Primitive(PType::I64, Nullability::Nullable),)
+                    .expect("build foreign extension dtype")
             )
         );
     }

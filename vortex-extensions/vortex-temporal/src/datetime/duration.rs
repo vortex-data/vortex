@@ -140,8 +140,6 @@ impl ExtVTable for Duration {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use vortex_error::VortexResult;
-
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::dtype::extension::ExtDTypePlugin;
@@ -149,6 +147,7 @@ mod tests {
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
+    use vortex_error::VortexResult;
 
     use crate::datetime::Duration;
     use crate::datetime::TimeUnit;

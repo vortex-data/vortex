@@ -141,14 +141,13 @@ impl ExtVTable for Date {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use vortex_error::VortexResult;
-
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::dtype::extension::ExtDTypePlugin;
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
+    use vortex_error::VortexResult;
 
     use crate::datetime::Date;
     use crate::datetime::DateValue;
@@ -190,10 +189,12 @@ mod tests {
     fn display_date_scalar() {
         let dtype = DType::Extension(Date::new(TimeUnit::Days, Nullable).erased());
 
-        let scalar = Scalar::new(dtype.clone(), Some(ScalarValue::Primitive(PValue::I32(0))));
+        let scalar =
+            Scalar::try_new(dtype.clone(), Some(ScalarValue::Primitive(PValue::I32(0)))).unwrap();
         assert_eq!(format!("{}", scalar.as_extension()), "1970-01-01");
 
-        let scalar = Scalar::new(dtype, Some(ScalarValue::Primitive(PValue::I32(365))));
+        let scalar =
+            Scalar::try_new(dtype, Some(ScalarValue::Primitive(PValue::I32(365)))).unwrap();
         assert_eq!(format!("{}", scalar.as_extension()), "1971-01-01");
     }
 

@@ -123,7 +123,10 @@ impl ScalarFnVTable for ChangeTimeUnit {
             .ok_or_else(|| vortex_err!("Expected a temporal dtype, got {input}"))?;
         let source_unit = metadata.time_unit();
         let unit = options.unit;
-        vortex_ensure!(unit != source_unit, "Expected a different unit than {source_unit}");
+        vortex_ensure!(
+            unit != source_unit,
+            "Expected a different unit than {source_unit}"
+        );
 
         let nullability = input.nullability();
         let target = match metadata {
@@ -161,7 +164,7 @@ impl ScalarFnVTable for ChangeTimeUnit {
         } else {
             target_nanos / source_nanos
         };
-        let convert = |value| {
+        let convert = |value: i64| {
             if finer {
                 value.checked_mul(factor).ok_or_else(|| {
                     vortex_err!(
@@ -287,11 +290,7 @@ mod tests {
         let session = VortexSession::empty();
         crate::initialize(&session);
         let source = Timestamp::new(TimeUnit::Seconds, NON_NULLABLE).erased();
-        let input = ExtensionArray::try_new(
-            source,
-            buffer![i64::MAX].into_array(),
-        )?
-        .into_array();
+        let input = ExtensionArray::try_new(source, buffer![i64::MAX].into_array())?.into_array();
         let operation = change_time_unit(root(), TimeUnit::Milliseconds, TemporalRounding::Exact);
         assert_execution_paths(
             &[input],
@@ -389,11 +388,8 @@ mod tests {
         crate::initialize(&session);
         let input = ExtensionArray::try_new(
             Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased(),
-            PrimitiveArray::new(
-                buffer![1i64, i64::MAX],
-                Validity::from_iter([true, false]),
-            )
-            .into_array(),
+            PrimitiveArray::new(buffer![1i64, i64::MAX], Validity::from_iter([true, false]))
+                .into_array(),
         )?
         .into_array();
         let expected = ExtensionArray::try_new(

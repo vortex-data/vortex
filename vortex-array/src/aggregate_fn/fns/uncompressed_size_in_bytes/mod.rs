@@ -768,10 +768,8 @@ mod tests {
     #[test]
     fn extension_matches_materialized_size() -> VortexResult<()> {
         let storage = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array();
-        let ext_dtype = extension_dtype(
-            vec![0],
-            DType::Primitive(PType::I32, Nullability::Nullable),
-        )?;
+        let ext_dtype =
+            extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))?;
         let array = ExtensionArray::new(ext_dtype, storage).into_array();
 
         assert_eq!(

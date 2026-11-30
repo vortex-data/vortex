@@ -224,9 +224,7 @@ fn builder_reuses_its_allocator_after_finish() {
     3,
     Nullability::NonNullable
 ))]
-#[case::extension(DType::Extension(
-    extension_i64()
-))]
+#[case::extension(DType::Extension(extension_i64()))]
 fn test_append_zeros_matches_default_value(#[case] dtype: DType) {
     let num_elements = 5;
 
@@ -327,14 +325,8 @@ fn test_append_zeros_matches_default_value(#[case] dtype: DType) {
     ]),
     Nullability::NonNullable
 ), 3)]
-#[case::extension(
-    DType::Extension(extension_i64()),
-    1
-)]
-#[case::extension_multiple(
-    DType::Extension(extension_i64()),
-    3
-)]
+#[case::extension(DType::Extension(extension_i64()), 1)]
+#[case::extension_multiple(DType::Extension(extension_i64()), 3)]
 #[should_panic(expected = "non-nullable")]
 fn test_append_nulls_panics_on_non_nullable(#[case] dtype: DType, #[case] count: usize) {
     let mut builder = builder_with_capacity_in(&dtype, count, BufferAllocatorRef::static_ref());
@@ -580,15 +572,9 @@ fn test_to_canonical_struct() {
 #[test]
 fn test_to_canonical_extension() {
     let mut ctx = SESSION.create_execution_ctx();
-    let dtype =
-        DType::Extension(extension_i64());
+    let dtype = DType::Extension(extension_i64());
     let expected = [0i64, 1, 2, 3, 4]
-        .map(|value| {
-            Scalar::extension_ref(
-                extension_i64(),
-                Scalar::from(value),
-            )
-        })
+        .map(|value| Scalar::extension_ref(extension_i64(), Scalar::from(value)))
         .to_vec();
     compare_to_canonical_methods(&dtype, &expected, &mut ctx, |builder| {
         let ext_dtype = match &dtype {
@@ -733,9 +719,7 @@ fn test_to_canonical_f32() {
     3,
     Nullability::Nullable
 ))]
-#[case::extension_non_nullable(DType::Extension(
-    extension_i64()
-))]
+#[case::extension_non_nullable(DType::Extension(extension_i64()))]
 fn test_append_scalar_comprehensive(#[case] dtype: DType) {
     let num_elements = 3;
     let mut builder =

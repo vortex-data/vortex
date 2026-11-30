@@ -9,7 +9,6 @@ pub(crate) use divisible_int::Divisor;
 
 mod opaque;
 pub(crate) use opaque::Opaque;
-
 use vortex_error::VortexResult;
 
 use crate::dtype::DType;
@@ -18,6 +17,9 @@ use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ForeignExtDType;
 
 #[expect(clippy::disallowed_methods, reason = "test-only ID")]
-pub(crate) fn extension_dtype(metadata: Vec<u8>, storage_dtype: DType) -> VortexResult<ExtDTypeRef> {
+pub(crate) fn extension_dtype(
+    metadata: Vec<u8>,
+    storage_dtype: DType,
+) -> VortexResult<ExtDTypeRef> {
     ForeignExtDType::from_parts(ExtId::new("test.generic"), metadata, storage_dtype)
 }

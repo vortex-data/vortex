@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn test_extension_round_trip() -> vortex_error::VortexResult<()> {
+    fn test_extension_round_trip() -> VortexResult<()> {
         let ext_dtype = DType::Extension(extension_dtype(
             vec![0],
             DType::Primitive(PType::I64, Nullability::Nullable),

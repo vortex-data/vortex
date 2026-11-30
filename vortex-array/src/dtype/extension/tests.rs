@@ -17,7 +17,6 @@ use vortex_session::registry::CachedId;
 
 use super::ExtDType;
 use super::ExtDTypePlugin;
-use super::ExtDTypeRef;
 use super::ExtId;
 use super::ExtVTable;
 use super::ForeignExtDType;
