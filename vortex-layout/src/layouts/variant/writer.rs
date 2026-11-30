@@ -29,7 +29,6 @@ use vortex_functions::variant_get::VariantGetOptions;
 use vortex_functions::variant_get::VariantPath;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
-use vortex_utils::aliases::hash_set::HashSet;
 
 use super::CORE;
 use super::SHREDDED;
@@ -202,13 +201,14 @@ fn is_complete(core: &ArrayRef, shredded: &ArrayRef, ctx: &mut ExecutionCtx) -> 
     }
     if shredded.dtype().is_struct() {
         let object = shredded.clone().execute::<StructArray>(ctx)?;
-        let mut nested = Vec::new();
         for (name, field) in object.names().iter().zip(object.iter_unmasked_fields()) {
             if matches!(
                 field.dtype(),
                 DType::Struct(..) | DType::List(..) | DType::FixedSizeList(..)
             ) {
-                nested.push(name);
+                if !residual_absent(core, name, ctx)? {
+                    return Ok(false);
+                }
                 continue;
             }
             let present = field.validity()?.execute_mask(field.len(), ctx)?;
@@ -217,11 +217,7 @@ fn is_complete(core: &ArrayRef, shredded: &ArrayRef, ctx: &mut ExecutionCtx) -> 
                 return Ok(false);
             }
         }
-        return match nested.as_slice() {
-            [] => Ok(true),
-            [name] => residual_absent(core, name, ctx),
-            names => nested_residuals_absent(core, names, ctx),
-        };
+        return Ok(true);
     }
     Ok(!matches!(
         shredded.dtype(),
@@ -242,31 +238,4 @@ fn residual_absent(
         .validity()?
         .execute_mask(values.len(), ctx)?
         .all_false())
-}
-
-/// Inspect each residual object once when several shredded containers could overlap it.
-fn nested_residuals_absent(
-    core: &ArrayRef,
-    names: &[&FieldName],
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<bool> {
-    let names: HashSet<&str> = names.iter().map(|name| name.as_ref()).collect();
-    let mut probe = core.repeated_probe();
-    for row in 0..core.len() {
-        let scalar = probe.execute_scalar(row, ctx)?;
-        let mut payload = Some(&scalar);
-        while let Some(variant) = payload.and_then(|s| s.as_variant_opt()) {
-            payload = variant.value();
-        }
-        if let Some(object) = payload.and_then(|s| s.as_struct_opt())
-            && !object.is_null()
-            && object
-                .names()
-                .iter()
-                .any(|name| names.contains(name.as_ref()))
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
