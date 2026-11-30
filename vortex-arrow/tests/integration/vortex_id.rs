@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-#![expect(clippy::tests_outside_test_module)]
-
 //! Tests for the Arrow export and import of an extension type without an Arrow plugin. Such a type
 //! exports its storage, plus Arrow extension metadata that holds its Vortex ID.
 

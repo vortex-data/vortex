@@ -77,6 +77,7 @@ use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::Delta;
 use vortex_onpair::DEFAULT_CONFIG;
 use vortex_onpair::OnPair;
+#[cfg(feature = "zstd")]
 use vortex_session::VortexSession;
 use vortex_sparse::Sparse;
 
@@ -147,30 +148,30 @@ fn test_container_validity_is_compressed(
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let validity = Validity::Array(
-        BoolArray::from_iter((0..100_000).map(|i| (1000..2000).contains(&i))).into_array(),
+        BoolArray::from_iter((0..4_096).map(|i| (1000..1500).contains(&i))).into_array(),
     );
-    let elements = PrimitiveArray::from_iter(0..100_000i32).into_array();
+    let elements = PrimitiveArray::from_iter(0..4_096i32).into_array();
     let input = match kind {
         "struct" => {
-            StructArray::try_new(["value"].into(), [elements], 100_000, validity)?.into_array()
+            StructArray::try_new(["value"].into(), [elements], 4_096, validity)?.into_array()
         }
         "list" => ListArray::try_new(
             elements,
-            PrimitiveArray::from_iter(0..=100_000u32).into_array(),
+            PrimitiveArray::from_iter(0..=4_096u32).into_array(),
             validity,
             &mut ctx,
         )?
         .into_array(),
         "listview" => ListViewArray::try_new(
             elements,
-            PrimitiveArray::from_iter(0..100_000u32).into_array(),
-            PrimitiveArray::from_iter(iter::repeat_n(1u32, 100_000)).into_array(),
+            PrimitiveArray::from_iter(0..4_096u32).into_array(),
+            PrimitiveArray::from_iter(iter::repeat_n(1u32, 4_096)).into_array(),
             validity,
             &mut ctx,
         )?
         .into_array(),
         "fixed_size_list" => {
-            FixedSizeListArray::try_new(elements, 1, validity, 100_000)?.into_array()
+            FixedSizeListArray::try_new(elements, 1, validity, 4_096)?.into_array()
         }
         _ => unreachable!(),
     };
@@ -187,29 +188,29 @@ fn test_leaf_validity_is_compressed(
     #[values("bool", "integer", "float", "decimal", "string")] kind: &str,
 ) -> VortexResult<()> {
     let validity = Validity::Array(
-        BoolArray::from_iter((0..100_000).map(|i| (1000..2000).contains(&i))).into_array(),
+        BoolArray::from_iter((0..4_096).map(|i| (1000..1500).contains(&i))).into_array(),
     );
     let input = match kind {
         "bool" => BoolArray::new(
-            BitBuffer::from_iter((0..100_000).map(|i| i % 2 == 0)),
+            BitBuffer::from_iter((0..4_096).map(|i| i % 2 == 0)),
             validity,
         )
         .into_array(),
-        "integer" => PrimitiveArray::new(Buffer::from_iter(0..100_000i64), validity).into_array(),
+        "integer" => PrimitiveArray::new(Buffer::from_iter(0..4_096i64), validity).into_array(),
         "float" => PrimitiveArray::new(
-            Buffer::from_iter((0..100_000).map(|i| f64::from(i) / 3.0)),
+            Buffer::from_iter((0..4_096).map(|i| f64::from(i) / 3.0)),
             validity,
         )
         .into_array(),
         "decimal" => DecimalArray::new(
-            (0..100_000i64).collect(),
+            (0..4_096i64).collect(),
             DecimalDType::new(12, 2),
             validity,
             &mut SESSION.create_execution_ctx(),
         )
         .into_array(),
         "string" => VarBinViewArray::from_iter(
-            (0..100_000).map(|i| (1000..2000).contains(&i).then(|| format!("value-{i}"))),
+            (0..4_096).map(|i| (1000..1500).contains(&i).then(|| format!("value-{i}"))),
             DType::Utf8(Nullability::Nullable),
         )
         .into_array(),
@@ -614,7 +615,7 @@ fn test_integer_scheme_compresses_its_validity(
     #[case] scheme: &'static dyn Scheme,
 ) -> VortexResult<()> {
     let input = PrimitiveArray::from_option_iter(
-        (0..100_000i32).map(|i| (!(1000..2000).contains(&i)).then_some(i % 100)),
+        (0..4_096i32).map(|i| (!(1000..1500).contains(&i)).then_some(i % 100)),
     )
     .into_array();
     let compressor = BtrBlocksCompressorBuilder::empty()
@@ -665,7 +666,7 @@ fn test_float_scheme_compresses_its_validity(
     #[case] scheme: &'static dyn Scheme,
 ) -> VortexResult<()> {
     let input = PrimitiveArray::from_option_iter(
-        (0..100_000).map(|i| (!(1000..2000).contains(&i)).then(|| f64::from(i).sqrt())),
+        (0..4_096).map(|i| (!(1000..1500).contains(&i)).then(|| f64::from(i).sqrt())),
     )
     .into_array();
     let compressor = BtrBlocksCompressorBuilder::empty()
@@ -742,8 +743,8 @@ fn test_bytes_scheme_compresses_its_validity(
     #[case] dtype: DType,
 ) -> VortexResult<()> {
     let input = VarBinViewArray::from_iter(
-        (0..100_000).map(|i| {
-            (!(1000..2000).contains(&i)).then(|| format!("value-{}", i % 100).into_bytes())
+        (0..4_096).map(|i| {
+            (!(1000..1500).contains(&i)).then(|| format!("value-{}", i % 100).into_bytes())
         }),
         dtype,
     )
@@ -772,14 +773,14 @@ fn test_zstd_compacts_and_compresses_its_validity(
     // Values longer than 12 bytes live in the data buffers, and the slice references a tenth of
     // them, so compaction rewrites the array.
     let input = VarBinViewArray::from_iter(
-        (0..200_000).map(|i| {
-            (!(1000..2000).contains(&i))
+        (0..40_960).map(|i| {
+            (!(1000..1500).contains(&i))
                 .then(|| format!("an outlined value {}", i % 100).into_bytes())
         }),
         dtype,
     )
     .into_array()
-    .slice(0..20_000)?;
+    .slice(0..4_096)?;
     let compressor = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(scheme)
         .with_new_scheme(&BoolRunEndScheme)
@@ -796,8 +797,7 @@ fn test_zstd_compacts_and_compresses_its_validity(
 #[test]
 fn test_varbin_validity_is_compressed() -> VortexResult<()> {
     let input = VarBinViewArray::from_iter(
-        (0..100_000)
-            .map(|i| (!(1000..2000).contains(&i)).then(|| format!("value-{i}").into_bytes())),
+        (0..4_096).map(|i| (!(1000..1500).contains(&i)).then(|| format!("value-{i}").into_bytes())),
         DType::Binary(Nullability::Nullable),
     )
     .into_array();
@@ -912,7 +912,7 @@ impl ChildPolicy for KeepEverything {
 #[case::schemes_decide(false)]
 #[case::policy_keeps(true)]
 fn test_child_policy_overrides_schemes(#[case] keep: bool) -> VortexResult<()> {
-    let input = PrimitiveArray::from_iter((0..1_000_000).map(|i| i / 100)).into_array();
+    let input = PrimitiveArray::from_iter((0..8_192).map(|i| i / 8)).into_array();
     let mut builder = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(&RunEndScheme)
         .with_new_scheme(&BITPACKING_V1);

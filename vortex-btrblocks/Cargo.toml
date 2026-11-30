@@ -48,7 +48,7 @@ insta = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness-hegel"] }
-vortex-parquet-variant = { workspace = true }
+vortex-parquet-variant = { path = "../encodings/parquet-variant" }
 
 [features]
 pco = ["dep:pco", "dep:vortex-pco"]
