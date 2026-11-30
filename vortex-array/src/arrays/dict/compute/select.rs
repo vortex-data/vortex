@@ -6,7 +6,6 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_mask::MaskValuesRef;
 
-use super::cast::casts_non_null_values_losslessly;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
@@ -24,6 +23,7 @@ use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::casts_non_null_values_losslessly;
 use crate::validity::Validity;
 
 /// Returns the rows of `array` that `codes` select.

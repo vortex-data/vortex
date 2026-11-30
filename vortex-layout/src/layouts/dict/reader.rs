@@ -19,6 +19,8 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::builtin::cast::casts_non_null_values_losslessly;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -166,9 +168,18 @@ impl DictReader {
 fn is_infallible_expr(expr: &BoundExpression) -> bool {
     let mut infallible = true;
     pre_order_visit_down(expr, |node: &BoundExpression| {
-        infallible &= node
-            .as_scalar()
-            .is_none_or(|scalar_fn| scalar_fn.signature().is_infallible());
+        infallible &= node.as_scalar().is_none_or(|scalar_fn| {
+            if scalar_fn.signature().is_infallible() {
+                return true;
+            }
+            if !scalar_fn.is::<Cast>() {
+                return false;
+            }
+            let from = node.children()[0].dtype();
+            let to = node.dtype();
+            let null_safe = to.is_nullable() || !from.is_nullable();
+            null_safe && casts_non_null_values_losslessly(from, to)
+        });
         Ok(if infallible {
             TraversalOrder::Continue
         } else {
@@ -466,6 +477,7 @@ mod tests {
     use crate::arrays::shared::Shared;
     use crate::layouts::dict::DictLayout;
     use crate::layouts::dict::reader::PUSHDOWN_ANNOTATION;
+    use crate::layouts::dict::reader::is_infallible_expr;
     use crate::layouts::dict::reader::split_expression_for_pushdown;
     use crate::layouts::dict::writer::DictLayoutOptions;
     use crate::layouts::dict::writer::DictStrategy;
@@ -1155,5 +1167,46 @@ mod tests {
             assert_eq!(masked_result, input_mask);
             Ok(())
         })
+    }
+
+    #[test]
+    fn test_is_infallible_expr_accepts_lossless_null_safe_casts() -> VortexResult<()> {
+        let non_null_i32 = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let nullable_i32 = DType::Primitive(PType::I32, Nullability::Nullable);
+
+        // Widening cast keeps the cached per-value path.
+        let widening = gt(
+            cast(
+                root(),
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            ),
+            lit(10i64),
+        )
+        .bind(&non_null_i32)?;
+        assert!(is_infallible_expr(&widening));
+
+        // Narrowing cast is fallible and must take the active-row path.
+        let narrowing = gt(
+            cast(
+                root(),
+                DType::Primitive(PType::U8, Nullability::NonNullable),
+            ),
+            lit(10u8),
+        )
+        .bind(&non_null_i32)?;
+        assert!(!is_infallible_expr(&narrowing));
+
+        // Nullable-to-non-nullable cast is fallible.
+        let drop_nulls = gt(
+            cast(
+                root(),
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            ),
+            lit(10i64),
+        )
+        .bind(&nullable_i32)?;
+        assert!(!is_infallible_expr(&drop_nulls));
+
+        Ok(())
     }
 }
