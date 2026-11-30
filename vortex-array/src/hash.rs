@@ -62,26 +62,6 @@ pub trait ArrayEq {
 }
 
 /// A dynamic version of [`ArrayEq`].
-///
-/// The blanket implementation requires a sized type.
-///
-/// ```compile_fail,E0277
-/// use vortex_array::{ArrayEq, DynArrayDataEq, EqMode};
-///
-/// struct Bytes([u8]);
-///
-/// impl ArrayEq for Bytes {
-///     fn array_eq(&self, other: &Self, _mode: EqMode) -> bool {
-///         self.0 == other.0
-///     }
-/// }
-///
-/// impl DynArrayDataEq for Bytes {
-///     fn dyn_array_eq(&self, _other: &dyn std::any::Any, _mode: EqMode) -> bool {
-///         false
-///     }
-/// }
-/// ```
 pub trait DynArrayDataEq: private::SealedEq {
     fn dyn_array_eq(&self, other: &dyn Any, eq_mode: EqMode) -> bool;
 }

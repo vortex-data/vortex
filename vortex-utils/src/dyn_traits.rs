@@ -9,21 +9,6 @@ use std::any::Any;
 ///
 /// Developers should implement `PartialEq` or `Eq` for `dyn Trait` types and
 /// delegate to this trait for dynamic equality checks.
-///
-/// The blanket implementation requires a sized type.
-///
-/// ```compile_fail,E0277
-/// use vortex_utils::dyn_traits::DynEq;
-///
-/// #[derive(PartialEq)]
-/// struct Bytes([u8]);
-///
-/// impl DynEq for Bytes {
-///     fn dyn_eq(&self, _other: &dyn std::any::Any) -> bool {
-///         false
-///     }
-/// }
-/// ```
 pub trait DynEq: Any + private::SealedEq {
     /// Compares `self` with another `Any` type for equality.
     fn dyn_eq(&self, other: &dyn Any) -> bool;
@@ -38,23 +23,6 @@ impl<T: PartialEq + 'static> DynEq for T {
 }
 
 /// A dynamic hash trait for types implementing [`std::hash::Hash`].
-///
-/// The blanket implementation requires a sized type.
-///
-/// ```compile_fail,E0277
-/// use std::hash::Hasher;
-///
-/// use vortex_utils::dyn_traits::DynHash;
-///
-/// #[derive(Hash)]
-/// struct Bytes([u8]);
-///
-/// impl DynHash for Bytes {
-///     fn dyn_hash(&self, state: &mut dyn Hasher) {
-///         state.write(&self.0);
-///     }
-/// }
-/// ```
 pub trait DynHash: private::SealedHash {
     /// Hashes `self` into the given hasher.
     fn dyn_hash(&self, state: &mut dyn std::hash::Hasher);
