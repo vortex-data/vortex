@@ -192,10 +192,10 @@ where
     }
 }
 
-/// Determines which engines a file runs on from its path: a `duckdb/` directory
-/// is DuckDB-only, a `datafusion/` directory is DataFusion-only, else both.
-fn engines_for(path: &Path) -> (bool, bool) {
-    let in_dir = |dir: &str| path.components().any(|c| c.as_os_str() == dir);
+/// Determines which engines a file runs on from its `SLT_ROOT`-relative path:
+/// a `duckdb/` directory is DuckDB-only, a `datafusion/` directory is DataFusion-only, else both.
+fn engines_for(rel: &Path) -> (bool, bool) {
+    let in_dir = |dir: &str| rel.components().any(|c| c.as_os_str() == dir);
     let datafusion = !in_dir("duckdb");
     let duckdb = !in_dir("datafusion");
     (datafusion, duckdb)
@@ -212,17 +212,17 @@ const GENERATED_DATASETS: &[(&str, &str)] = &[
     ("job", "job/data/cast_info"),
 ];
 
-/// Whether `path` belongs to one of the generated benchmark suites.
-fn is_generated_dataset(path: &Path) -> bool {
+/// Whether `rel` (relative to `SLT_ROOT`) belongs to one of the generated benchmark suites.
+fn is_generated_dataset(rel: &Path) -> bool {
     GENERATED_DATASETS
         .iter()
-        .any(|(dir, _)| path.components().any(|c| c.as_os_str() == *dir))
+        .any(|(dir, _)| rel.components().any(|c| c.as_os_str() == *dir))
 }
 
-/// Whether `path` belongs to a generated-data suite whose data is absent.
-fn missing_generated_data(path: &Path) -> bool {
+/// Whether `rel` (relative to `SLT_ROOT`) belongs to a generated-data suite whose data is absent.
+fn missing_generated_data(rel: &Path) -> bool {
     GENERATED_DATASETS.iter().any(|(dir, fixture)| {
-        path.components().any(|c| c.as_os_str() == *dir)
+        rel.components().any(|c| c.as_os_str() == *dir)
             && !["vortex", "parquet"]
                 .into_iter()
                 .all(|format| SLT_ROOT.join(format!("{fixture}.{format}")).exists())
@@ -233,14 +233,11 @@ fn missing_generated_data(path: &Path) -> bool {
 /// reference engine per file (DuckDB for `duckdb/` files, DataFusion otherwise).
 fn complete_files(args: &Arguments, files: &[PathBuf], slt_root: &Path) -> anyhow::Result<()> {
     for path in files {
-        if missing_generated_data(path) {
+        let rel = path.strip_prefix(slt_root).unwrap_or(path);
+        if missing_generated_data(rel) {
             continue;
         }
-        let name = path
-            .strip_prefix(slt_root)
-            .unwrap_or(path)
-            .display()
-            .to_string();
+        let name = rel.display().to_string();
         if let Some(filter) = &args.filter
             && !name.contains(filter)
         {
@@ -249,7 +246,7 @@ fn complete_files(args: &Arguments, files: &[PathBuf], slt_root: &Path) -> anyho
 
         // A `duckdb/` file completes from DuckDB; DataFusion is the reference for
         // everything else (including files that also run on DuckDB).
-        if path.components().any(|c| c.as_os_str() == "duckdb") {
+        if rel.components().any(|c| c.as_os_str() == "duckdb") {
             let test_name = format!("slt::duckdb::{name}");
             drive_duckdb(
                 path,
@@ -297,21 +294,18 @@ fn main() -> anyhow::Result<ExitCode> {
 
     let mut trials = Vec::new();
     for path in files {
-        let (run_datafusion, run_duckdb) = engines_for(&path);
+        let rel = path.strip_prefix(SLT_ROOT.as_path()).unwrap_or(&path);
+        let (run_datafusion, run_duckdb) = engines_for(rel);
         // Generated-data trials (TPC-H, TPC-DS, ClickBench, StatPopGen, JOB) are ignored (rather
         // than removed) when the data is absent, so `--list` and the run summary
         // still account for them.
-        let ignored = missing_generated_data(&path);
-        let scan_versions: &[ScanVersion] = if is_generated_dataset(&path) {
+        let ignored = missing_generated_data(rel);
+        let scan_versions: &[ScanVersion] = if is_generated_dataset(rel) {
             &[ScanVersion::V1]
         } else {
             &[ScanVersion::V1, ScanVersion::V2]
         };
-        let name = path
-            .strip_prefix(SLT_ROOT.as_path())
-            .unwrap_or(&path)
-            .display()
-            .to_string();
+        let name = rel.display().to_string();
 
         for &scan_version in scan_versions {
             let prefix = match scan_version {
