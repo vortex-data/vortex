@@ -23,7 +23,7 @@ pub(crate) const MERGE_OVERREAD: usize = 16;
 #[repr(align(16))]
 pub(super) struct AlignedI8Table(pub(super) [[i8; 16]; 256]);
 
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(target_arch = "x86_64")]
 #[repr(align(16))]
 pub(crate) struct AlignedU8Table16(pub(crate) [[u8; 16]; 256]);
 
@@ -42,13 +42,13 @@ pub(super) static G_MERGE_SHUF1: AlignedI8Table = build_merge_shuf1();
 /// Low-byte shuffle table for `x86_64` AVX2 PSHUFB-complement + OR merge (`x86.h:120`):
 /// bytes `0..8` hold `r_idx` (for bit=1) or `255 - l_idx` (for bit=0, MSB=1 zeroes in `pshufb`);
 /// bytes `8..16` replicate `popcnt(m_lo)`.
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) static X86_MERGE_SHUF0: AlignedU8Table16 = build_x86_merge_shuf0();
 
 /// High-byte shuffle table for `x86_64` AVX2 PSHUFB-complement + OR merge (`x86.h:121`):
 /// bytes `0..8` hold `r_idx` (for bit=1) or `247 - l_idx` (for bit=0); adding `popcnt(m_lo)` yields
 /// `pop + r_idx` for bit=1 and `255 - ((8 - pop) + l_idx)` for bit=0 so `^ 0xFF` indexes `L16`.
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) static X86_MERGE_SHUF1: AlignedU8Table8 = build_x86_merge_shuf1();
 
 /// Expands 1 byte (`8` bits) into `8` mask bytes (`0xFF` if bit is `1`, `0x00` if `0`).
@@ -105,7 +105,7 @@ const fn build_merge_shuf1() -> AlignedI8Table {
     AlignedI8Table(tab)
 }
 
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(target_arch = "x86_64")]
 const fn build_x86_merge_shuf0() -> AlignedU8Table16 {
     let mut tab = [[0u8; 16]; 256];
     let mut mask = 0usize;
@@ -133,7 +133,7 @@ const fn build_x86_merge_shuf0() -> AlignedU8Table16 {
     AlignedU8Table16(tab)
 }
 
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(target_arch = "x86_64")]
 const fn build_x86_merge_shuf1() -> AlignedU8Table8 {
     let mut tab = [[0u8; 8]; 256];
     let mut mask = 0usize;

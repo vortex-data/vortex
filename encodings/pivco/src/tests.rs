@@ -58,8 +58,6 @@ use crate::pow2_bin::MAX_SYMS;
 use crate::pow2_bin::encode_pow2_bin;
 use crate::pow2_bin::sym_max_value;
 use crate::simd::MERGE_OVERREAD;
-use crate::simd::X86_MERGE_SHUF0;
-use crate::simd::X86_MERGE_SHUF1;
 use crate::simd::merge_cst_cst;
 use crate::simd::merge_cst_cst_scalar;
 use crate::simd::merge_cst_vec;
@@ -1645,51 +1643,29 @@ fn test_simd_unpack_flat_codes_match_scalar() {
 }
 
 #[test]
-fn test_x86_merge_pshufb_tables_exhaustive_16bit() {
-    let left: [u8; 16] = std::array::from_fn(|i| 10 + i as u8);
-    let right: [u8; 16] = std::array::from_fn(|i| 100 + i as u8);
+fn test_simd_merge_exhaustive_16bit() {
+    let mut left = [0u8; 16 + MERGE_OVERREAD];
+    let mut right = [0u8; 16 + MERGE_OVERREAD];
+    for i in 0..16 {
+        left[i] = 10 + i as u8;
+        right[i] = 100 + i as u8;
+    }
 
+    let mut actual = [0u8; 16];
+    let mut expected = [0u8; 16];
     for mask in 0u32..=0xFFFF {
-        let lo = (mask & 0xFF) as usize;
-        let hi = (mask >> 8) as usize;
-        let shuf0 = X86_MERGE_SHUF0.0[lo];
-        let shuf1 = X86_MERGE_SHUF1.0[hi];
+        let bm = [(mask & 0xFF) as u8, (mask >> 8) as u8];
 
-        let mut merged = [0u8; 16];
-        for i in 0..8 {
-            merged[i] = shuf0[i];
-            merged[i + 8] = shuf0[i + 8].wrapping_add(shuf1[i]);
-        }
+        merge_vec_vec_scalar(&bm, 16, &left, &right, &mut expected);
+        merge_vec_vec(&bm, 16, &left, &right, &mut actual);
+        assert_eq!(actual, expected, "vec_vec mask={mask:#06x}");
 
-        let mut actual = [0u8; 16];
-        for i in 0..16 {
-            let idx_r = merged[i];
-            let idx_l = merged[i] ^ 0xFF;
-            let vr = if (idx_r & 0x80) != 0 {
-                0
-            } else {
-                right[(idx_r & 0x0F) as usize]
-            };
-            let vl = if (idx_l & 0x80) != 0 {
-                0
-            } else {
-                left[(idx_l & 0x0F) as usize]
-            };
-            actual[i] = vr | vl;
-        }
+        merge_cst_vec_scalar(&bm, 16, 42, &right, &mut expected);
+        merge_cst_vec(&bm, 16, 42, &right, &mut actual);
+        assert_eq!(actual, expected, "cst_vec mask={mask:#06x}");
 
-        let mut expected = [0u8; 16];
-        let mut lc = 0usize;
-        let mut rc = 0usize;
-        for (i, slot) in expected.iter_mut().enumerate() {
-            if ((mask >> i) & 1) != 0 {
-                *slot = right[rc];
-                rc += 1;
-            } else {
-                *slot = left[lc];
-                lc += 1;
-            }
-        }
-        assert_eq!(actual, expected, "mask={mask:#06x}");
+        merge_vec_cst_scalar(&bm, 16, &left, 99, &mut expected);
+        merge_vec_cst(&bm, 16, &left, 99, &mut actual);
+        assert_eq!(actual, expected, "vec_cst mask={mask:#06x}");
     }
 }
