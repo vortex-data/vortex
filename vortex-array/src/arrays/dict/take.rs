@@ -6,7 +6,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
 use super::Dict;
-use super::compute::has_fallible_scalar_fn;
+use super::compute::contains_fallible_scalar_fn;
 use crate::ArrayRef;
 use crate::Canonical;
 use crate::ExecutionCtx;
@@ -82,17 +82,6 @@ fn short_circuit<V: VTable>(array: ArrayView<'_, V>, indices: &ArrayRef) -> Opti
     None
 }
 
-/// Returns whether evaluating `codes` or its array-backed validity can fail.
-fn has_fallible_codes(codes: &ArrayRef) -> VortexResult<bool> {
-    if has_fallible_scalar_fn(codes) {
-        return Ok(true);
-    }
-    Ok(matches!(
-        codes.validity()?,
-        Validity::Array(validity) if has_fallible_scalar_fn(&validity)
-    ))
-}
-
 #[derive(Default, Debug)]
 pub struct TakeReduceAdaptor<V>(pub V);
 
@@ -114,7 +103,7 @@ where
         }
         let codes = parent.codes();
         if !codes.is_empty()
-            && (has_fallible_codes(codes)?
+            && (contains_fallible_scalar_fn(codes)
                 || (array.is_empty() && !codes.validity()?.definitely_all_null()))
         {
             return Ok(None);
@@ -152,7 +141,7 @@ where
         }
         let codes = parent.codes();
         let codes = if !codes.is_empty()
-            && (has_fallible_codes(codes)?
+            && (contains_fallible_scalar_fn(codes)
                 || (array.is_empty() && !codes.validity()?.definitely_all_null()))
         {
             let executed = codes.clone().execute::<PrimitiveArray>(ctx)?;
@@ -262,6 +251,7 @@ mod tests {
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
+    use crate::arrays::ChunkedArray;
     use crate::arrays::ConstantArray;
     use crate::arrays::MaskedArray;
     use crate::arrays::PrimitiveArray;
@@ -330,6 +320,15 @@ mod tests {
         )?
         .into_array();
         let taken = target.take(masked_bad_validity)?.optimize_ctx(&SESSION)?;
+        assert!(taken.execute::<Canonical>(&mut ctx).is_err());
+
+        let chunked_overflow = ChunkedArray::try_new(
+            vec![buffer![256u32, 0].into_array()],
+            DType::Primitive(PType::U32, Nullability::NonNullable),
+        )?
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+        let taken = target.take(chunked_overflow)?.optimize_ctx(&SESSION)?;
         assert!(taken.execute::<Canonical>(&mut ctx).is_err());
 
         Ok(())

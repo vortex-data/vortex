@@ -169,7 +169,7 @@ impl VTable for Dict {
         }
 
         let array = if let Validity::Array(validity) = array.codes().validity()?
-            && super::compute::has_fallible_scalar_fn(&validity)
+            && super::compute::contains_fallible_scalar_fn(&validity)
         {
             let mask = Validity::Array(validity).execute_mask(array.codes().len(), ctx)?;
             if mask.all_false() {
