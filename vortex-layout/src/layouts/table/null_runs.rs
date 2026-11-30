@@ -26,7 +26,7 @@ use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
 // Bound the rows a downstream writer might materialize at once, even for an all-null stream.
-pub(super) const MAX_NULL_RUN_ROWS: usize = 1024 * 1024;
+const MAX_NULL_RUN_ROWS: usize = 1024 * 1024;
 
 fn supports_null_runs(dtype: &DType) -> bool {
     match dtype {
@@ -42,6 +42,7 @@ fn supports_null_runs(dtype: &DType) -> bool {
 }
 
 fn is_absent(chunk: &ArrayRef) -> bool {
+    // Merging needs the physical struct fields, including values hidden by the parent validity.
     !chunk.is_empty()
         && chunk
             .as_opt::<Struct>()
@@ -116,9 +117,9 @@ pub(super) fn coalesce_null_structs(
 mod tests {
     use futures::FutureExt;
     use futures::StreamExt;
+    use futures::TryStreamExt;
     use futures::stream;
     use vortex_array::IntoArray;
-    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::validity::Validity;
     use vortex_error::VortexResult;
@@ -131,29 +132,22 @@ mod tests {
     use crate::test::SESSION;
 
     #[test]
-    fn full_null_run_is_ready_while_input_is_pending() -> VortexResult<()> {
-        let absent = |len| {
-            StructArray::try_from_iter_with_validity(
-                [("value", ConstantArray::new(0i32, len))],
-                Validity::AllInvalid,
-            )
-            .map(IntoArray::into_array)
-        };
-        let first = absent(MAX_NULL_RUN_ROWS - 1)?;
-        let dtype = first.dtype().clone();
+    fn null_runs_flush_at_the_row_limit_while_input_is_pending() -> VortexResult<()> {
+        let limit = MAX_NULL_RUN_ROWS;
+        let batches = [limit - 1, 2, limit - 2].map(|len| {
+            StructArray::new(Default::default(), [], len, Validity::AllInvalid).into_array()
+        });
+        let dtype = batches[0].dtype().clone();
         let mut ptr = SequenceId::root();
-        let input = [first, absent(1)?].map(|batch| Ok((ptr.advance(), batch)));
-        let input = stream::iter(input).chain(stream::pending());
-        let mut output = coalesce_null_structs(
-            SequentialStreamAdapter::new(dtype, input).sendable(),
-            &SESSION,
-        );
-        let (_, full) = output
-            .next()
+        let input = stream::iter(batches.map(|batch| Ok((ptr.advance(), batch))));
+        let input = SequentialStreamAdapter::new(dtype, input.chain(stream::pending())).sendable();
+        let lengths = coalesce_null_structs(input, &SESSION)
+            .map_ok(|(_, batch)| batch.len())
+            .take(2)
+            .try_collect::<Vec<_>>()
             .now_or_never()
-            .expect("full run should be ready")
-            .expect("expected a batch")?;
-        assert_eq!(full.len(), MAX_NULL_RUN_ROWS);
+            .expect("a full run must not wait for another batch")?;
+        assert_eq!(lengths, [limit - 1, limit]);
         Ok(())
     }
 }

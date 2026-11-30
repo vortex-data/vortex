@@ -124,8 +124,11 @@ use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex_layout::layouts::constant::ConstantStrategy;
 use vortex_layout::layouts::file_stats::AggregateStats;
+use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::scan::scan_builder::ScanBuilder;
@@ -2455,34 +2458,43 @@ async fn write_read_roundtrip(array: ArrayRef) -> VortexResult<ArrayRef> {
 }
 
 #[tokio::test]
-async fn sparse_nested_struct_runs_roundtrip() -> VortexResult<()> {
-    // Hidden rows contain physical values, and visible groups have both child and leaf nulls.
-    let leaf = PrimitiveArray::from_option_iter([Some(23i32), None, Some(47)]);
-    let inner = StructArray::try_from_iter_with_validity(
-        [
-            ("value", leaf.into_array()),
-            ("required", buffer![1i32, 2, 3].into_array()),
-        ],
-        Validity::from_iter([true, true, false]),
-    )?
-    .into_array();
-    let chunk = |validity| {
-        StructArray::try_from_iter_with_validity([("inner", inner.clone())], validity)
+async fn sparse_nested_struct_runs_preserve_constant_fields() -> VortexResult<()> {
+    let batch = |float, validity| {
+        let float = PrimitiveArray::from_option_iter([float; 2]);
+        let inner = StructArray::try_from_iter_with_validity(
+            [
+                ("float", float.into_array()),
+                ("required", ConstantArray::new(7i32, 2).into_array()),
+            ],
+            Validity::from_iter([true, false]),
+        )?;
+        StructArray::try_from_iter_with_validity([("inner", inner)], validity)
             .map(IntoArray::into_array)
     };
-    let absent = chunk(Validity::AllInvalid)?;
-    let visible = chunk(Validity::from_iter([true, true, true]))?;
-    let input = ChunkedArray::from_iter([
-        absent.clone(),
-        absent.clone(),
-        visible.clone(),
-        absent.clone(),
-        visible,
-        absent.clone(),
-        absent,
-    ])
-    .into_array();
-    let actual = write_read_roundtrip(input.clone()).await?;
+    let present = batch(Some(0.0f64), Validity::AllValid)?;
+    let absent = batch(None, Validity::AllInvalid)?;
+    let input =
+        ChunkedArray::from_iter([absent.clone(), present, absent.clone(), absent]).into_array();
+
+    // Validity records one chunk per batch. A constant leaf gets one flat layout for all batches.
+    let chunked = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
+    let constant = ConstantStrategy::new(chunked.clone(), FlatLayoutStrategy::default());
+    let strategy = TableStrategy::new(Arc::new(chunked), Arc::new(constant));
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(Arc::new(strategy))
+        .write(&mut buf, input.to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let root = file.footer().layout();
+    assert_eq!(root.slot(0)?.expect("validity").children()?.len(), 3);
+    let inner = root.slot(1)?.expect("inner");
+    for slot in [1, 2] {
+        assert!(inner.slot(slot)?.expect("field").is::<Flat>());
+    }
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
     assert_arrays_eq!(actual, input, &mut SESSION.create_execution_ctx());
     Ok(())
 }
