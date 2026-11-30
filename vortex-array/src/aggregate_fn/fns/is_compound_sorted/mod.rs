@@ -70,6 +70,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 use crate::ArrayRef;
 use crate::Columnar;
 use crate::ExecutionCtx;
+use crate::IntoArray;
 use crate::aggregate_fn::AggregateArgs;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnVTable;
@@ -314,6 +315,9 @@ fn check_chunk_sortedness(sort_fields: &[ArrayRef], ctx: &mut ExecutionCtx) -> V
             }
         }
 
+        // Decode once for both prev/next. Otherwise every comparison decodes each of them again.
+        let field = field.clone().execute::<Columnar>(ctx)?.into_array();
+
         // Align each row with the next row. For city in the example above:
         // pair:      (0,1)    (1,2)    (2,3)    (3,4)
         // previous:  Berlin   Munich   Lyon     Paris
@@ -321,22 +325,22 @@ fn check_chunk_sortedness(sort_fields: &[ArrayRef], ctx: &mut ExecutionCtx) -> V
         let previous = field.slice(0..pair_count)?;
         let next = field.slice(1..len)?;
 
-        // For each pair, mark whether the previous and next values are non-null.
+        // For each pair, mark whether the previous value is valid and whether the next one is null.
         let previous_valid = previous.validity()?.execute_mask(pair_count, ctx)?;
-        let next_valid = next.validity()?.execute_mask(pair_count, ctx)?;
+        let next_null = !next.validity()?.execute_mask(pair_count, ctx)?;
 
         // Otherwise, this field only constrains pairs tied on all earlier fields.
         if !all_pairs_tied {
             // Given that `IsCompoundSorted` uses only `ASC` and `NULLS` first,
             // a valid value followed by null is also a violation.
-            let null_violation = &previous_valid & &!&next_valid;
+            let null_violation = &previous_valid & &next_null;
             let out_of_order = previous
                 .binary(next.clone(), Operator::Gt)?
                 .execute::<BoolArray>(ctx)?
                 .to_mask_fill_null_false(ctx)
                 | &null_violation;
 
-            if (&tied & &out_of_order).true_count() != 0 {
+            if (out_of_order & &tied).true_count() != 0 {
                 return Ok(false);
             }
 
@@ -347,7 +351,7 @@ fn check_chunk_sortedness(sort_fields: &[ArrayRef], ctx: &mut ExecutionCtx) -> V
 
         // Later fields matter only for pairs that are also equal on this field.
         // Both values are null when neither side is valid.
-        let both_null = !(&previous_valid | &next_valid);
+        let both_null = !&previous_valid & &next_null;
         let equal_pairs = previous
             .binary(next, Operator::Eq)?
             .execute::<BoolArray>(ctx)?
@@ -597,7 +601,7 @@ impl AggregateFnVTable for IsCompoundSorted {
             .partial_dtype
             .as_struct_fields_opt()
             .and_then(|fields| fields.field_by_index(1))
-            .vortex_expect("IsCompoundSorted partial contains the first key dtype");
+            .vortex_expect("IsCompoundSorted partial contains the `first` key dtype");
 
         let first = Scalar::struct_(
             key_dtype.clone(),
@@ -843,7 +847,11 @@ mod tests {
         let mut chunks_boundaries = Vec::new();
         let mut last_index = 0;
         for _ in 1..chunks_count {
-            let end = tc.draw(gs::integers::<usize>().min_value(last_index).max_value(rows_count));
+            let end = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(last_index)
+                    .max_value(rows_count),
+            );
             chunks_boundaries.push(last_index..end);
             last_index = end;
         }
@@ -852,8 +860,7 @@ mod tests {
         let combine_partials = tc.draw(gs::booleans());
 
         let mut ctx = SESSION.create_execution_ctx();
-        let mut acc =
-            Accumulator::try_new(IsCompoundSorted, options.clone(), dtype.clone())?;
+        let mut acc = Accumulator::try_new(IsCompoundSorted, options.clone(), dtype.clone())?;
         for boundaries in chunks_boundaries {
             let batch = array.slice(boundaries)?;
             if combine_partials {
