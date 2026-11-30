@@ -23,7 +23,7 @@ fn list_files_impl(file_paths: &mut Vec<PathBuf>, path: impl AsRef<Path>) -> any
     for entry in read_dir {
         let entry = entry?;
 
-        if entry.metadata()?.is_dir() {
+        if entry.file_type()?.is_dir() {
             list_files_impl(file_paths, entry.path())?;
         } else {
             let path = entry.path();
