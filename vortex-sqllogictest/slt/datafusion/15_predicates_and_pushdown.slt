@@ -219,10 +219,10 @@ SELECT a, a + 5 AS five, a + 6 AS six FROM tiny_add WHERE a + 5 > 7 ORDER BY a;
 4 9 10
 
 # Narrow cast falls back cleanly (error on i32::MAX -> TINYINT).
-statement error
+statement error (?i)(cast|overflow)
 SELECT id, CAST(a AS TINYINT) AS n FROM pred_pushdown ORDER BY id;
 
-statement error
+statement error (?i)(cast|overflow)
 SELECT id, CAST(a AS TINYINT) AS n FROM pred_no_pushdown ORDER BY id;
 
 # Unfiltered integer division: NULL / 0, non-zero divisors, 1 / 0 error, and i32::MIN / -1 overflow.
@@ -263,7 +263,7 @@ logical_plan
 02)--TableScan: ${WORK_DIR}/div_zero.vortex projection=[id, a, b]
 physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/div_zero.vortex]]}, projection=[id, a@1 / b@2 as q], file_type=vortex
 
-statement error
+statement error (?i)divi(de|sion) by zero
 SELECT id, a / b AS q FROM '${WORK_DIR}/div_zero.vortex';
 
 statement ok
@@ -272,7 +272,7 @@ COPY (
 ) TO '${WORK_DIR}/div_overflow.vortex'
 STORED AS VORTEX;
 
-statement error
+statement error (?i)overflow
 SELECT id, a / b AS q FROM '${WORK_DIR}/div_overflow.vortex';
 
 # CASE WHEN short-circuiting (avoids division by zero in untaken branches).
@@ -359,10 +359,10 @@ SELECT id, CASE WHEN a > 2 THEN a END AS n FROM pred_pushdown ORDER BY id;
 4 NULL
 5 4
 
-statement error
+statement error (?i)divi(de|sion) by zero
 SELECT id, CASE WHEN b = 0 THEN 12 / b ELSE 0 END AS n FROM pred_pushdown ORDER BY id;
 
-statement error
+statement error (?i)divi(de|sion) by zero
 SELECT id, CASE WHEN b = 0 THEN 12 / b ELSE 0 END AS n FROM pred_no_pushdown ORDER BY id;
 
 # Larger 512-row contiguous and interleaved CASE short-circuiting.
@@ -376,13 +376,21 @@ COPY (
 ) TO '${WORK_DIR}/case_512.vortex'
 STORED AS VORTEX;
 
-query II
+query IIIIIIIIII
 SELECT
     SUM(CASE WHEN inter <> 0 THEN 12 / inter ELSE 0 END),
-    SUM(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END)
+    SUM(ABS(CASE WHEN inter <> 0 THEN 12 / inter ELSE 0 END)),
+    MIN(CASE WHEN inter <> 0 THEN 12 / inter ELSE 0 END),
+    MAX(CASE WHEN inter <> 0 THEN 12 / inter ELSE 0 END),
+    COUNT(CASE WHEN inter <> 0 THEN 12 / inter ELSE 0 END),
+    SUM(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END),
+    SUM(ABS(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END)),
+    MIN(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END),
+    MAX(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END),
+    COUNT(CASE WHEN contig = 0 THEN 0 ELSE 12 / contig END)
 FROM '${WORK_DIR}/case_512.vortex';
 ----
-0 0
+0 1536 -6 6 512 0 1536 -6 6 384
 
 # NOT over IN / comparison / boolean column and unprojected CAST filter.
 query IB

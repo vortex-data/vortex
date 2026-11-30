@@ -203,8 +203,14 @@ async fn test_public_row_index_filtered_projection() -> anyhow::Result<()> {
 fn make_session(
     object_store: Arc<dyn ObjectStore>,
     repartition_file_scans: bool,
+    scan_v2: bool,
 ) -> SessionContext {
-    let factory = Arc::new(VortexFormatFactory::new());
+    let factory = Arc::new(
+        VortexFormatFactory::new().with_options(crate::VortexTableOptions {
+            scan_v2,
+            ..Default::default()
+        }),
+    );
 
     let config = SessionConfig::new()
         .with_target_partitions(4)
@@ -502,32 +508,34 @@ async fn test_repartitioned_scan_matches_non_repartitioned_for_uneven_splits() -
     assert!(split_lengths.len() > 1);
     assert!(split_lengths.windows(2).any(|w| w[0] != w[1]));
 
-    let serial_ctx = make_session(Arc::clone(&store), false);
-    let repartitioned_ctx = make_session(Arc::clone(&store), true);
-    assert!(
-        count_query_partitions(
-            &repartitioned_ctx,
-            "SELECT value FROM '/split-aligned-repartition.vortex'",
-        )
-        .await?
-            > 1
-    );
+    for scan_v2 in [false, true] {
+        let serial_ctx = make_session(Arc::clone(&store), false, scan_v2);
+        let repartitioned_ctx = make_session(Arc::clone(&store), true, scan_v2);
+        assert!(
+            count_query_partitions(
+                &repartitioned_ctx,
+                "SELECT value FROM '/split-aligned-repartition.vortex'",
+            )
+            .await?
+                > 1
+        );
 
-    let serial = serial_ctx
-        .sql("SELECT value FROM '/split-aligned-repartition.vortex' ORDER BY value")
-        .await?
-        .collect()
-        .await?;
-    let repartitioned = repartitioned_ctx
-        .sql("SELECT value FROM '/split-aligned-repartition.vortex' ORDER BY value")
-        .await?
-        .collect()
-        .await?;
-    assert_eq!(
-        batch_values(&serial),
-        (0_i32..row_count).collect::<Vec<_>>()
-    );
-    assert_eq!(batch_values(&repartitioned), batch_values(&serial));
+        let serial = serial_ctx
+            .sql("SELECT value FROM '/split-aligned-repartition.vortex' ORDER BY value")
+            .await?
+            .collect()
+            .await?;
+        let repartitioned = repartitioned_ctx
+            .sql("SELECT value FROM '/split-aligned-repartition.vortex' ORDER BY value")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            batch_values(&serial),
+            (0_i32..row_count).collect::<Vec<_>>()
+        );
+        assert_eq!(batch_values(&repartitioned), batch_values(&serial));
+    }
     Ok(())
 }
 
