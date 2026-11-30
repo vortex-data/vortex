@@ -338,7 +338,10 @@ impl<'a> ConversionStep<'a> {
         ctx: &ConvertibleCtx<'_>,
         recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
     ) -> DFResult<Option<Expression>> {
-        finish_recursive(self.children, ctx, recur, self.finish)
+        let Some(children) = convert_children(self.children, recur)? else {
+            return Ok(None);
+        };
+        (self.finish)(children, ctx)
     }
 }
 
@@ -455,26 +458,18 @@ impl<'a, T: BuiltInConverter<'a>> Convertible<'a> for T {
         let Some((children, state)) = recognize_builtin::<Self>(expr, ctx)? else {
             return Ok(None);
         };
-        finish_recursive(children, ctx, recur, |children, ctx| {
-            optional(state.construct(children, ctx))
-        })
+        let Some(children) = convert_children(children, recur)? else {
+            return Ok(None);
+        };
+        optional(state.construct(children, ctx))
     }
 }
 
-fn finish_recursive<'a>(
+fn convert_children<'a>(
     children: Vec<Scoped<'a>>,
-    ctx: &ConvertibleCtx<'_>,
     recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
-    finish: impl FnOnce(Vec<Expression>, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
-) -> DFResult<Option<Expression>> {
-    let Some(children) = children
-        .into_iter()
-        .map(recur)
-        .collect::<DFResult<Option<Vec<_>>>>()?
-    else {
-        return Ok(None);
-    };
-    finish(children, ctx)
+) -> DFResult<Option<Vec<Expression>>> {
+    children.into_iter().map(recur).collect()
 }
 
 fn recognize_builtin<'a, T: BuiltInConverter<'a>>(

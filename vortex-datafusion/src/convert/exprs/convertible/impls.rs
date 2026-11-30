@@ -91,7 +91,7 @@ use super::ConvertibleFixedArity;
 use super::MustConvert;
 use super::Scoped;
 use super::Unsupported;
-use super::finish_recursive;
+use super::convert_children;
 use super::optional;
 use super::recognize_builtin;
 use crate::convert::exprs::column_field;
@@ -175,9 +175,10 @@ pub fn default_convert_recursive<'a>(
         ($($rule:ident,)*) => {
             $(
                 if let Some((children, state)) = recognize_builtin::<$rule>(expr, ctx)? {
-                    return finish_recursive(children, ctx, &mut recur, |children, ctx| {
-                        optional(state.construct(children, ctx))
-                    });
+                    return match convert_children(children, &mut recur)? {
+                        Some(children) => optional(state.construct(children, ctx)),
+                        None => Ok(None),
+                    };
                 }
             )*
         };
