@@ -335,10 +335,6 @@ fn unpack_chunks<
     let offset = usize::from(bp.offset());
     // SAFETY: `T::Physical` is `T` with the same size and alignment, and the unpack is the same
     // wrapping addition in two's complement whichever signedness `T` has.
-    #[expect(
-        clippy::transmute_ptr_to_ptr,
-        reason = "preserve the slice length when reinterpreting uninitialized physical values"
-    )]
     let output =
         unsafe { mem::transmute::<&mut [MaybeUninit<T>], &mut [MaybeUninit<T::Physical>]>(output) };
     let mut scratch = [const { MaybeUninit::<T::Physical>::uninit() }; FL_CHUNK_SIZE];
@@ -379,10 +375,6 @@ fn unpack_chunks<
 ///
 /// `packed` must hold one chunk at `bit_width`, and `dst` must have room for a full chunk.
 #[inline]
-#[expect(
-    clippy::transmute_ptr_to_ptr,
-    reason = "FastLanes 0.8.3 takes a typed slice for fused FoR unpacking"
-)]
 unsafe fn unfor_pack_into<T: FoR>(
     bit_width: usize,
     packed: &[T],

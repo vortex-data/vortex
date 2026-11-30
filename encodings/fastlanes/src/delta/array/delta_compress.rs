@@ -65,10 +65,6 @@ where
     // Loop over all full 1024-element chunks.
     let transpose = TransposeKernel::transpose(Level::new());
     let mut transposed: [T; FL_CHUNK_SIZE] = [T::default(); FL_CHUNK_SIZE];
-    #[expect(
-        clippy::transmute_ptr_to_ptr,
-        reason = "FastLanes 0.8.3 takes a typed array for delta output"
-    )]
     let mut process_chunk = |input: &[T; FL_CHUNK_SIZE], output: &mut [MaybeUninit<T>; 1024]| {
         transpose.apply(input, &mut transposed);
         bases.extend_from_slice(&transposed[0..T::LANES]);

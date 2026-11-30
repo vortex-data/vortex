@@ -73,10 +73,6 @@ where
 
     let (chunks, remainder) = values.as_chunks::<FL_CHUNK_SIZE>();
 
-    #[expect(
-        clippy::transmute_ptr_to_ptr,
-        reason = "FastLanes 0.8.3 takes typed arrays for RLE values and indices"
-    )]
     let mut process_chunk =
         |input: &[T; FL_CHUNK_SIZE], rle_idxs: &mut [mem::MaybeUninit<u16>; FL_CHUNK_SIZE]| {
             // SAFETY: NativeValue is repr(transparent)

@@ -355,14 +355,16 @@ impl From<Ref> for BinaryView {
 
 impl PartialEq for BinaryView {
     fn eq(&self, other: &Self) -> bool {
-        self.as_u128() == other.as_u128()
+        let a = unsafe { std::mem::transmute::<&BinaryView, &u128>(self) };
+        let b = unsafe { std::mem::transmute::<&BinaryView, &u128>(other) };
+        a == b
     }
 }
 impl Eq for BinaryView {}
 
 impl Hash for BinaryView {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_u128().hash(state);
+        unsafe { std::mem::transmute::<&BinaryView, &u128>(self) }.hash(state);
     }
 }
 

@@ -176,10 +176,6 @@ where
     let (out_buf, _) = buffer.spare_capacity_mut().as_chunks_mut::<FL_CHUNK_SIZE>();
     // SAFETY: `MaybeUninit<T>` and `T` have the same layout, and every chunk below is written
     // in full before the buffer is read.
-    #[expect(
-        clippy::transmute_ptr_to_ptr,
-        reason = "FastLanes 0.8.3 takes typed output arrays for RLE decoding"
-    )]
     let out_buf: &mut [[V; FL_CHUNK_SIZE]] = unsafe { std::mem::transmute(out_buf) };
 
     let indices = rle.indices;
