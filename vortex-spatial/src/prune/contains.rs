@@ -59,19 +59,19 @@ impl StatsRewriteRule for SpatialContainsPrune {
             // Every row's box lies inside the aggregate box. If even that union cannot cover
             // the constant, no individual geometry can contain it.
             [
-                gt(field("xmin"), lit(query.min().x)),
-                gt(field("ymin"), lit(query.min().y)),
-                lt(field("xmax"), lit(query.max().x)),
-                lt(field("ymax"), lit(query.max().y)),
+                gt(field("xmin"), lit(query.min().x))?,
+                gt(field("ymin"), lit(query.min().y))?,
+                lt(field("xmax"), lit(query.max().x))?,
+                lt(field("ymax"), lit(query.max().y))?,
             ]
         } else {
             // The union may extend outside the constant while some rows remain inside it.
             // Only strict separation proves every row is outside; touching boxes must scan.
             [
-                gt(field("xmin"), lit(query.max().x)),
-                gt(field("ymin"), lit(query.max().y)),
-                lt(field("xmax"), lit(query.min().x)),
-                lt(field("ymax"), lit(query.min().y)),
+                gt(field("xmin"), lit(query.max().x))?,
+                gt(field("ymin"), lit(query.max().y))?,
+                lt(field("xmax"), lit(query.min().x))?,
+                lt(field("ymax"), lit(query.min().y))?,
             ]
         };
         let [xmin, ymin, xmax, ymax] = outside;

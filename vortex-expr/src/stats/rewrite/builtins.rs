@@ -25,7 +25,6 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::bound::and;
-use crate::bound::and_collect;
 use crate::bound::cast;
 use crate::bound::compare_with_mode;
 use crate::bound::eq;
@@ -260,7 +259,10 @@ fn compare_falsify<P: NonNanProof>(
     // The statistics are bounds in total order. Each other float order is a coarser order that
     // total order refines, so these bounds stay valid when the stat comparisons use the mode of
     // the predicate.
-    let cmp = |operator, a, b| compare_with_mode(operator, options.compare_mode(), a, b);
+    let cmp = |operator, a, b| {
+        compare_with_mode(operator, options.compare_mode(), a, b)
+            .vortex_expect("min and max preserve the operand dtype of the bound comparison")
+    };
 
     Ok(match options.operator() {
         CompareOperator::Eq => {
@@ -368,7 +370,10 @@ fn compare_satisfy(
     let rhs = expr.child(1);
 
     // As in `compare_falsify`, the total-order bounds stay valid in the mode of the predicate.
-    let cmp = |operator, a, b| compare_with_mode(operator, options.compare_mode(), a, b);
+    let cmp = |operator, a, b| {
+        compare_with_mode(operator, options.compare_mode(), a, b)
+            .vortex_expect("min and max preserve the operand dtype of the bound comparison")
+    };
 
     let value_predicate = match options.operator() {
         CompareOperator::Gt => min(lhs, session)
@@ -388,15 +393,14 @@ fn compare_satisfy(
     let Some(value_predicate) = value_predicate else {
         return Ok(None);
     };
-    let Some(null_checks) = [lhs, rhs]
-        .into_iter()
-        .map(|operand| null_count(operand, session).map(|count| eq(count, lit(0u64))))
-        .collect::<Option<Vec<_>>>()
+    let (Some(lhs_nulls), Some(rhs_nulls)) = (null_count(lhs, session), null_count(rhs, session))
     else {
         return Ok(None);
     };
-    let guarded = and_collect(null_checks.into_iter().chain([value_predicate]))
-        .vortex_expect("at least one predicate");
+    let guarded = and(
+        and(eq(lhs_nulls, lit(0u64))?, eq(rhs_nulls, lit(0u64))?),
+        value_predicate,
+    );
     with_non_nan_guards::<NanCountProof>([lhs, rhs], guarded, session)
 }
 
@@ -434,7 +438,9 @@ impl StatsRewriteRule for IsNotNullNullCountStatsRewrite {
         expr: &BoundExpression,
         session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
-        Ok(null_count(expr.child(0), session).map(|null_count| eq(null_count, row_count())))
+        null_count(expr.child(0), session)
+            .map(|null_count| eq(null_count, row_count()))
+            .transpose()
     }
 
     fn satisfy(
@@ -442,7 +448,9 @@ impl StatsRewriteRule for IsNotNullNullCountStatsRewrite {
         expr: &BoundExpression,
         session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
-        Ok(null_count(expr.child(0), session).map(|null_count| eq(null_count, lit(0u64))))
+        null_count(expr.child(0), session)
+            .map(|null_count| eq(null_count, lit(0u64)))
+            .transpose()
     }
 }
 
@@ -743,13 +751,23 @@ mod tests {
 
         // Float comparisons also require a NaNCount == 0 guard.
         assert_rewrite_eq!(
-            satisfy(&gt(col("f"), lit(1.0f32)))?,
+            satisfy(&compare_with_mode(
+                CompareOperator::Gt,
+                CompareMode::TOTAL_ORDER,
+                col("f"),
+                lit(1.0f32)
+            ))?,
             Some(and(
                 eq(stat(col("f"), Stat::NaNCount), lit(0u64)),
                 cmp_satisfier(
                     stat(col("f"), Stat::NullCount),
                     lit(0u64),
-                    gt(stat(col("f"), Stat::Min), lit(1.0f32)),
+                    compare_with_mode(
+                        CompareOperator::Gt,
+                        CompareMode::TOTAL_ORDER,
+                        stat(col("f"), Stat::Min),
+                        lit(1.0f32)
+                    ),
                 ),
             ))
         );

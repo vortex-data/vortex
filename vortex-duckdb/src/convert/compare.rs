@@ -4,8 +4,7 @@
 //! Comparisons with the float semantics of DuckDB.
 //!
 //! DuckDB makes `-0.0` equal to `+0.0`, makes all `NaN` values equal, and orders `NaN` above all
-//! other values. By default, Vortex compares the bits of floats, so each comparison that DuckDB
-//! pushes down uses [`compare_mode`]. DuckDB does not apply a pushed table filter again, so
+//! other values. Each comparison that DuckDB pushes down uses [`compare_mode`]. DuckDB does not apply a pushed table filter again, so
 //! a comparison with other semantics would add or drop rows.
 
 use vortex::dtype::DType;

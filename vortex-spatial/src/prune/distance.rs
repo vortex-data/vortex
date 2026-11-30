@@ -16,12 +16,9 @@ use vortex_expr::stats::rewrite::StatsRewriteRule;
 use vortex_session::VortexSession;
 
 use super::aabb_stat;
+use super::compare_bounds;
 use super::geometry_and_constant;
-use super::gt;
-use super::gt_eq;
 use super::lit;
-use super::lt;
-use super::lt_eq;
 use super::max_dist_sq;
 use super::min_dist_sq;
 use super::query_aabb;
@@ -58,7 +55,7 @@ impl StatsRewriteRule for SpatialDistancePrune {
         // radius, the proof needs an order in which `-0.0 = +0.0`.
         let zeros_equal = matches!(
             options.compare_mode().float_order(),
-            FloatOrder::ZerosEqual | FloatOrder::Canonical | FloatOrder::Ieee754
+            Some(FloatOrder::ZerosEqual | FloatOrder::Canonical | FloatOrder::Ieee754)
         );
         if !zeros_equal && !options.compare_mode().is_total_order() {
             return Ok(None);
@@ -168,11 +165,19 @@ fn distance_prune_proof(
     }
     Some(match op {
         // Beyond the threshold: even the nearest the box can be exceeds `r`.
-        CompareOperator::Lte => gt(min_dist_sq(&aabb, query), lit(r2_hi)),
-        CompareOperator::Lt => gt_eq(min_dist_sq(&aabb, query), lit(r2_hi)),
+        CompareOperator::Lte => {
+            compare_bounds(CompareOperator::Gt, min_dist_sq(&aabb, query), lit(r2_hi))
+        }
+        CompareOperator::Lt => {
+            compare_bounds(CompareOperator::Gte, min_dist_sq(&aabb, query), lit(r2_hi))
+        }
         // Within the threshold: even the farthest the box can be is below `r`.
-        CompareOperator::Gte => lt(max_dist_sq(&aabb, query), lit(r2_lo)),
-        CompareOperator::Gt => lt_eq(max_dist_sq(&aabb, query), lit(r2_lo)),
+        CompareOperator::Gte => {
+            compare_bounds(CompareOperator::Lt, max_dist_sq(&aabb, query), lit(r2_lo))
+        }
+        CompareOperator::Gt => {
+            compare_bounds(CompareOperator::Lte, max_dist_sq(&aabb, query), lit(r2_lo))
+        }
         _ => return None,
     })
 }
@@ -194,9 +199,8 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_expr::BoundExpression;
     use vortex_expr::ScalarFnExprExt;
-    use vortex_expr::gt_eq;
+    use vortex_expr::compare_with_mode;
     use vortex_expr::lit;
-    use vortex_expr::lt_eq;
     use vortex_expr::root;
     use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
     use vortex_expr::stats::rewrite::StatsRewriteRule;
@@ -218,7 +222,11 @@ mod tests {
         geom_first: bool,
         radius: impl Into<Scalar>,
     ) -> VortexResult<Option<BoundExpression>> {
-        falsify_distance_in(operator.into(), geom_first, radius)
+        falsify_distance_in(
+            CompareOptions::new(operator, CompareMode::TOTAL_ORDER),
+            geom_first,
+            radius,
+        )
     }
 
     /// As [`falsify_distance`], with the full options of the comparison.
@@ -330,7 +338,10 @@ mod tests {
         let null_query = Scalar::null(scope.as_nullable());
         let distance = SpatialDistance.new_expr(EmptyOptions, [root(), lit(null_query)]);
         let predicate = Compare
-            .new_expr(CompareOperator::Lte.into(), [distance, lit(0.5f64)])
+            .new_expr(
+                CompareOptions::new(CompareOperator::Lte, CompareMode::TOTAL_ORDER),
+                [distance, lit(0.5f64)],
+            )
             .bind(&scope)?;
 
         assert!(
@@ -438,7 +449,10 @@ mod tests {
             for query in &queries {
                 let distance = SpatialDistance.new_expr(EmptyOptions, [root(), lit(query.clone())]);
                 let predicate = Compare
-                    .new_expr(operator.into(), [distance, lit(1.0f64)])
+                    .new_expr(
+                        CompareOptions::new(operator, CompareMode::TOTAL_ORDER),
+                        [distance, lit(1.0f64)],
+                    )
                     .bind(&scope)?;
                 assert!(
                     SpatialDistancePrune
@@ -532,7 +546,10 @@ mod tests {
         let geometry = point_column(vec![0.0], vec![0.0])?.execute_scalar(0, &mut ctx)?;
         let scope = geometry.dtype().clone();
         let distance = SpatialDistance.new_expr(EmptyOptions, [root(), lit(geometry.clone())]);
-        let predicate = Compare.new_expr(CompareOperator::Lte.into(), [distance, lit(geometry)]);
+        let predicate = Compare.new_expr(
+            CompareOptions::new(CompareOperator::Lte, CompareMode::TOTAL_ORDER),
+            [distance, lit(geometry)],
+        );
         let error = predicate
             .bind(&scope)
             .expect_err("a geometry scalar cannot be compared with a numeric distance");
@@ -554,7 +571,12 @@ mod tests {
         let scope = DType::Primitive(PType::F64, Nullability::NonNullable);
         let origin = point_column(vec![0.0], vec![0.0])?.execute_scalar(0, &mut ctx)?;
         let distance = SpatialDistance.new_expr(EmptyOptions, [root(), lit(origin)]);
-        let predicate = lt_eq(distance, lit(0.5f64));
+        let predicate = compare_with_mode(
+            CompareOperator::Lte,
+            CompareMode::TOTAL_ORDER,
+            distance,
+            lit(0.5f64),
+        );
         assert!(predicate.bind(&scope).is_err());
         Ok(())
     }
@@ -565,7 +587,13 @@ mod tests {
         let session = spatial_session();
         let scope = point_column(vec![0.0], vec![0.0])?.dtype().clone();
 
-        let predicate = lt_eq(lit(1.0f64), lit(2.0f64)).bind(&scope)?;
+        let predicate = compare_with_mode(
+            CompareOperator::Lte,
+            CompareMode::TOTAL_ORDER,
+            lit(1.0f64),
+            lit(2.0f64),
+        )
+        .bind(&scope)?;
         assert!(
             SpatialDistancePrune
                 .falsify(&predicate, &session)?
@@ -589,7 +617,12 @@ mod tests {
 
         let origin = point_column(vec![0.0], vec![0.0])?.execute_scalar(0, &mut ctx)?;
         let distance = SpatialDistance.new_expr(EmptyOptions, [root(), lit(origin)]);
-        let predicate = lt_eq(distance, lit(0.5f64));
+        let predicate = compare_with_mode(
+            CompareOperator::Lte,
+            CompareMode::TOTAL_ORDER,
+            distance,
+            lit(0.5f64),
+        );
         let proof = predicate
             .bind(&point_dtype)?
             .falsify(&session)?
@@ -615,7 +648,12 @@ mod tests {
 
         let origin = point_column(vec![0.0], vec![0.0])?.execute_scalar(0, &mut ctx)?;
         let distance = SpatialDistance.new_expr(EmptyOptions, [root(), lit(origin)]);
-        let predicate = lt_eq(distance, lit(1.0f64));
+        let predicate = compare_with_mode(
+            CompareOperator::Lte,
+            CompareMode::TOTAL_ORDER,
+            distance,
+            lit(1.0f64),
+        );
         let proof = predicate
             .bind(&point_dtype)?
             .falsify(&session)?
@@ -648,10 +686,15 @@ mod tests {
 
         let origin = point_column(vec![0.0], vec![0.0])?.execute_scalar(0, &mut ctx)?;
         let distance = SpatialDistance.new_expr(EmptyOptions, [root(), lit(origin)]);
-        let proof = gt_eq(distance, lit(2.0f64))
-            .bind(&point_dtype)?
-            .falsify(&session)?
-            .expect("distance filter should be falsifiable");
+        let proof = compare_with_mode(
+            CompareOperator::Gte,
+            CompareMode::TOTAL_ORDER,
+            distance,
+            lit(2.0f64),
+        )
+        .bind(&point_dtype)?
+        .falsify(&session)?
+        .expect("distance filter should be falsifiable");
 
         // Chunk 0 (within 2) is pruned for `>= 2`; chunk 1 (beyond 2) is kept.
         let mask = zone_map.prune(&proof, &session)?;
@@ -669,10 +712,15 @@ mod tests {
 
         let origin = point_column(vec![0.0], vec![0.0])?.execute_scalar(0, &mut ctx)?;
         let distance = SpatialDistance.new_expr(EmptyOptions, [root(), lit(origin)]);
-        let proof = lt_eq(distance, lit(0.5f64))
-            .bind(&point_dtype)?
-            .falsify(&session)?
-            .expect("distance filter should be falsifiable");
+        let proof = compare_with_mode(
+            CompareOperator::Lte,
+            CompareMode::TOTAL_ORDER,
+            distance,
+            lit(0.5f64),
+        )
+        .bind(&point_dtype)?
+        .falsify(&session)?
+        .expect("distance filter should be falsifiable");
 
         let mask = zone_map.prune(&proof, &session)?;
         assert_eq!(mask.iter().collect::<Vec<bool>>(), vec![false, false]);

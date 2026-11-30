@@ -27,6 +27,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::builtin::pack::Pack;
 use vortex_array::scalar_fn::builtin::pack::PackOptions;
 use vortex_error::VortexExpect;
+use vortex_error::VortexResult;
 use vortex_utils::iter::ReduceBalancedIterExt;
 
 use crate::BoundExpression;
@@ -140,11 +141,10 @@ pub fn var(name: impl Into<FieldName>) -> Expression {
 
 // ---- Binary operators ----
 
-/// Creates a comparison with the given operator.
+/// Creates a comparison whose operand dtype must contain no floats.
+/// Use [`compare_with_mode`] to specify a float order.
 pub fn compare(operator: CompareOperator, lhs: Expression, rhs: Expression) -> Expression {
-    Compare
-        .try_new_expr(operator.into(), [lhs, rhs])
-        .vortex_expect("Failed to create compare expression")
+    compare_with_mode(operator, CompareMode::UNSPECIFIED, lhs, rhs)
 }
 
 /// Creates a bound comparison with the given operator.
@@ -152,10 +152,8 @@ pub fn bound_compare(
     operator: CompareOperator,
     lhs: BoundExpression,
     rhs: BoundExpression,
-) -> BoundExpression {
-    Compare
-        .try_new_bound_expr(operator.into(), [lhs, rhs])
-        .vortex_expect("compare expressions must have compatible operand dtypes")
+) -> VortexResult<BoundExpression> {
+    bound_compare_with_mode(operator, CompareMode::UNSPECIFIED, lhs, rhs)
 }
 
 /// Creates a Kleene boolean expression with the given operator.
@@ -205,8 +203,18 @@ pub fn bound_numeric(
 /// assert_eq!(expr.to_string(), "(($.x + 1i32) > 10i32)");
 /// ```
 pub fn binary(operator: impl Into<BinaryOperator>, lhs: Expression, rhs: Expression) -> Expression {
+    binary_with_mode(operator, CompareMode::UNSPECIFIED, lhs, rhs)
+}
+
+/// Creates a binary expression with a float order for comparison operators.
+pub fn binary_with_mode(
+    operator: impl Into<BinaryOperator>,
+    mode: CompareMode,
+    lhs: Expression,
+    rhs: Expression,
+) -> Expression {
     match operator.into() {
-        BinaryOperator::Compare(operator) => compare(operator, lhs, rhs),
+        BinaryOperator::Compare(operator) => compare_with_mode(operator, mode, lhs, rhs),
         BinaryOperator::Boolean(operator) => boolean(operator, lhs, rhs),
         BinaryOperator::Numeric(operator) => numeric(operator, lhs, rhs),
     }
@@ -214,7 +222,7 @@ pub fn binary(operator: impl Into<BinaryOperator>, lhs: Expression, rhs: Express
 
 /// Creates a comparison that orders floats in the given [`CompareMode`].
 ///
-/// [`eq`] and the other comparison builders use [`CompareMode::TOTAL_ORDER`].
+/// [`eq`] and the other comparison shorthands leave the float order unspecified.
 ///
 /// A comparison with a literal uses the total order for each type that the literal's dtype does
 /// not contain, such as floats for an integer literal, because that order cannot change the
@@ -243,10 +251,14 @@ pub fn bound_compare_with_mode(
     compare_mode: CompareMode,
     lhs: BoundExpression,
     rhs: BoundExpression,
-) -> BoundExpression {
-    Compare
-        .try_new_bound_expr(CompareOptions::new(operator, compare_mode), [lhs, rhs])
-        .vortex_expect("comparisons must have matching operand dtypes")
+) -> VortexResult<BoundExpression> {
+    let mode = [&lhs, &rhs]
+        .into_iter()
+        .find_map(|child| child.as_opt::<Literal>())
+        .map_or(compare_mode, |scalar| {
+            compare_mode.for_dtype(scalar.dtype())
+        });
+    Compare.try_new_bound_expr(CompareOptions::new(operator, mode), [lhs, rhs])
 }
 
 /// Create a new [`Compare`] using the [`Eq`](CompareOperator::Eq) operator.
@@ -273,13 +285,11 @@ pub fn bound_compare_with_mode(
 /// );
 /// ```
 pub fn eq(lhs: Expression, rhs: Expression) -> Expression {
-    Compare
-        .try_new_expr(CompareOperator::Eq.into(), [lhs, rhs])
-        .vortex_expect("Failed to create Eq comparison expression")
+    compare(CompareOperator::Eq, lhs, rhs)
 }
 
 /// Creates a bound equality expression.
-pub fn bound_eq(lhs: BoundExpression, rhs: BoundExpression) -> BoundExpression {
+pub fn bound_eq(lhs: BoundExpression, rhs: BoundExpression) -> VortexResult<BoundExpression> {
     bound_compare(CompareOperator::Eq, lhs, rhs)
 }
 
@@ -307,13 +317,11 @@ pub fn bound_eq(lhs: BoundExpression, rhs: BoundExpression) -> BoundExpression {
 /// );
 /// ```
 pub fn not_eq(lhs: Expression, rhs: Expression) -> Expression {
-    Compare
-        .try_new_expr(CompareOperator::NotEq.into(), [lhs, rhs])
-        .vortex_expect("Failed to create NotEq comparison expression")
+    compare(CompareOperator::NotEq, lhs, rhs)
 }
 
 /// Creates a bound inequality expression.
-pub fn bound_not_eq(lhs: BoundExpression, rhs: BoundExpression) -> BoundExpression {
+pub fn bound_not_eq(lhs: BoundExpression, rhs: BoundExpression) -> VortexResult<BoundExpression> {
     bound_compare(CompareOperator::NotEq, lhs, rhs)
 }
 
@@ -341,13 +349,11 @@ pub fn bound_not_eq(lhs: BoundExpression, rhs: BoundExpression) -> BoundExpressi
 /// );
 /// ```
 pub fn gt_eq(lhs: Expression, rhs: Expression) -> Expression {
-    Compare
-        .try_new_expr(CompareOperator::Gte.into(), [lhs, rhs])
-        .vortex_expect("Failed to create Gte comparison expression")
+    compare(CompareOperator::Gte, lhs, rhs)
 }
 
 /// Creates a bound greater-than-or-equal expression.
-pub fn bound_gt_eq(lhs: BoundExpression, rhs: BoundExpression) -> BoundExpression {
+pub fn bound_gt_eq(lhs: BoundExpression, rhs: BoundExpression) -> VortexResult<BoundExpression> {
     bound_compare(CompareOperator::Gte, lhs, rhs)
 }
 
@@ -375,13 +381,11 @@ pub fn bound_gt_eq(lhs: BoundExpression, rhs: BoundExpression) -> BoundExpressio
 /// );
 /// ```
 pub fn gt(lhs: Expression, rhs: Expression) -> Expression {
-    Compare
-        .try_new_expr(CompareOperator::Gt.into(), [lhs, rhs])
-        .vortex_expect("Failed to create Gt comparison expression")
+    compare(CompareOperator::Gt, lhs, rhs)
 }
 
 /// Creates a bound greater-than expression.
-pub fn bound_gt(lhs: BoundExpression, rhs: BoundExpression) -> BoundExpression {
+pub fn bound_gt(lhs: BoundExpression, rhs: BoundExpression) -> VortexResult<BoundExpression> {
     bound_compare(CompareOperator::Gt, lhs, rhs)
 }
 
@@ -409,13 +413,11 @@ pub fn bound_gt(lhs: BoundExpression, rhs: BoundExpression) -> BoundExpression {
 /// );
 /// ```
 pub fn lt_eq(lhs: Expression, rhs: Expression) -> Expression {
-    Compare
-        .try_new_expr(CompareOperator::Lte.into(), [lhs, rhs])
-        .vortex_expect("Failed to create Lte comparison expression")
+    compare(CompareOperator::Lte, lhs, rhs)
 }
 
 /// Creates a bound less-than-or-equal expression.
-pub fn bound_lt_eq(lhs: BoundExpression, rhs: BoundExpression) -> BoundExpression {
+pub fn bound_lt_eq(lhs: BoundExpression, rhs: BoundExpression) -> VortexResult<BoundExpression> {
     bound_compare(CompareOperator::Lte, lhs, rhs)
 }
 
@@ -443,13 +445,11 @@ pub fn bound_lt_eq(lhs: BoundExpression, rhs: BoundExpression) -> BoundExpressio
 /// );
 /// ```
 pub fn lt(lhs: Expression, rhs: Expression) -> Expression {
-    Compare
-        .try_new_expr(CompareOperator::Lt.into(), [lhs, rhs])
-        .vortex_expect("Failed to create Lt comparison expression")
+    compare(CompareOperator::Lt, lhs, rhs)
 }
 
 /// Creates a bound less-than expression.
-pub fn bound_lt(lhs: BoundExpression, rhs: BoundExpression) -> BoundExpression {
+pub fn bound_lt(lhs: BoundExpression, rhs: BoundExpression) -> VortexResult<BoundExpression> {
     bound_compare(CompareOperator::Lt, lhs, rhs)
 }
 

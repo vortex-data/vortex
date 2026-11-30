@@ -9,7 +9,7 @@ use vortex::dtype::FieldName;
 use vortex::error::VortexExpect;
 use vortex::expr::Expression;
 use vortex::expr::and_collect;
-use vortex::expr::binary;
+use vortex::expr::binary_with_mode;
 use vortex::expr::get_item;
 use vortex::expr::is_null;
 use vortex::expr::list_contains;
@@ -21,6 +21,7 @@ use vortex::expr::select;
 use vortex::scalar::NumericOperator;
 use vortex::scalar_fn::builtin::operators::BinaryOperator;
 use vortex::scalar_fn::builtin::operators::BooleanOperator;
+use vortex::scalar_fn::builtin::operators::CompareMode;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 
 use crate::box_wrapper;
@@ -251,7 +252,12 @@ pub unsafe extern "C" fn vx_expression_binary(
 ) -> *mut vx_expression {
     let lhs = vx_expression::as_ref(lhs).clone();
     let rhs = vx_expression::as_ref(rhs).clone();
-    vx_expression::new(binary(BinaryOperator::from(operator), lhs, rhs))
+    vx_expression::new(binary_with_mode(
+        BinaryOperator::from(operator),
+        CompareMode::TOTAL_ORDER,
+        lhs,
+        rhs,
+    ))
 }
 
 /// Create a logical NOT of the child expression.

@@ -98,16 +98,8 @@ pub struct ShreddingSpecField {
 }
 /// How a type-specific comparison orders the values in its domain.
 ///
-/// The mode holds one order for each type with more than one useful order. Only the float order is
-/// required. A reader fails when the float order is absent, and when it finds an order that it does
-/// not know. So a reader that knows this field never compares in another order than the writer
-/// asked for. Readers that predate this field, which include 0.95.0 and earlier, drop the mode and
-/// compare floats in total order.
-///
-/// To add the order of another type, add a variant to `TypeOrder.order`. The new entry is optional:
-/// when it is absent, the comparison orders that type as it did before the entry existed. A writer
-/// emits the entry only when the operands contain that type, so that the comparisons of other types
-/// stay readable. An older reader decodes the variant as an empty `TypeOrder` and fails.
+/// A comparison requires a float order when its operands contain floats. An empty mode
+/// leaves that order unspecified. Readers reject unknown and duplicate type orders.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompareMode {
     /// One entry for each type. A type has at most one entry.
@@ -183,8 +175,7 @@ pub mod compare_mode {
 pub struct CompareOpts {
     #[prost(enumeration = "compare_opts::CompareOp", tag = "1")]
     pub op: i32,
-    /// How the comparison orders values. Options written before the mode existed have none, and
-    /// compare in total order.
+    /// An absent mode leaves the float order unspecified.
     #[prost(message, optional, tag = "2")]
     pub mode: ::core::option::Option<CompareMode>,
 }

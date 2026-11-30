@@ -370,7 +370,7 @@ mod tests {
         )?;
 
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-        let proof = eq(root(dtype), lit(42i64))
+        let proof = eq(root(dtype), lit(42i64))?
             .falsify(&session)?
             .ok_or_else(|| vortex_error::vortex_err!("equality should have a bloom falsifier"))?;
 
@@ -391,10 +391,10 @@ mod tests {
             options: BloomOptions::default(),
         };
 
-        let non_literal = eq(root(dtype.clone()), root(dtype.clone()));
+        let non_literal = eq(root(dtype.clone()), root(dtype.clone()))?;
         assert!(rule.falsify(&non_literal, &session)?.is_none());
 
-        let null_literal = eq(root(dtype.clone()), lit(Scalar::null(dtype)));
+        let null_literal = eq(root(dtype.clone()), lit(Scalar::null(dtype)))?;
         assert!(rule.falsify(&null_literal, &session)?.is_none());
         Ok(())
     }
@@ -406,7 +406,7 @@ mod tests {
         register(&session, options);
 
         let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-        let proof = eq(root(dtype.clone()), lit(42i64))
+        let proof = eq(root(dtype.clone()), lit(42i64))?
             .falsify(&session)?
             .ok_or_else(|| vortex_error::vortex_err!("equality should have a bloom falsifier"))?;
 

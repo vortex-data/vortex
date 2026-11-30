@@ -1557,7 +1557,6 @@ mod tests {
 
     /// A mode that this version cannot read fails the read, as it does for a comparison.
     #[rstest]
-    #[case::no_float_order(vec![], "compare mode has no float order")]
     #[case::unknown_type(
         vec![pb::compare_mode::TypeOrder { order: None }],
         "compare mode has the order of an unknown type"

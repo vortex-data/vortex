@@ -77,6 +77,8 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::expr::ArrayExprExt;
 use vortex::expr::between;
+use vortex::expr::compare_with_mode;
+use vortex::expr::eq;
 use vortex::expr::proto::ExprSerializeProtoExt;
 use vortex::extension::datetime::TimeUnit;
 use vortex::functions::between::BetweenOptions;
@@ -84,7 +86,6 @@ use vortex::functions::between::StrictComparison;
 use vortex::functions::list_contains::ListContains;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::builtin::cast::Cast;
-use vortex::scalar_fn::builtin::compare::Compare;
 use vortex::scalar_fn::builtin::literal::Literal;
 use vortex::scalar_fn::builtin::numeric::Numeric;
 use vortex::session::registry::CachedId;
@@ -1493,10 +1494,7 @@ fn test_unsupported_field_is_declined_only_when_referenced(
         ));
         assert_eq!(
             convert(expr, &schema)?,
-            Compare.new_expr(
-                CompareOperator::Eq.into(),
-                [get_item("id", root()), lit(42i32)]
-            ),
+            eq(get_item("id", root()), lit(42i32)),
         );
     }
     Ok(())

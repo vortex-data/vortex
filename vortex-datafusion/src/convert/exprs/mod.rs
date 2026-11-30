@@ -51,11 +51,10 @@ use vortex::dtype::StructFields;
 use vortex::expr::Expression;
 use vortex::expr::Lambda;
 use vortex::expr::ScalarFnExprExt;
-use vortex::expr::binary;
+use vortex::expr::binary_with_mode;
 use vortex::expr::byte_length;
 use vortex::expr::cast;
 use vortex::expr::change_time_unit;
-use vortex::expr::compare_with_mode;
 use vortex::expr::ext_storage;
 use vortex::expr::get_item;
 use vortex::expr::in_list_of_with_mode;
@@ -490,12 +489,7 @@ impl DefaultExpressionConverter {
                 }
             }
 
-            return Ok(match operator {
-                BinaryOperator::Compare(operator) => {
-                    compare_with_mode(operator, DATAFUSION_MODE, left, right)
-                }
-                operator => binary(operator, left, right),
-            });
+            return Ok(binary_with_mode(operator, DATAFUSION_MODE, left, right));
         }
 
         if let Some(col_expr) = expr.downcast_ref::<df_expr::Column>() {
