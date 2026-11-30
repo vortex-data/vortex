@@ -174,8 +174,8 @@ mod tests {
     use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
     use rstest::rstest;
     use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::TimeUnit;
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::TimeUnit;
     use vortex_error::VortexResult;
 
     use super::*;

@@ -41,7 +41,7 @@ use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::TemporalArray;
+use vortex_temporal::arrays::TemporalArray;
 use vortex_array::arrays::VarBin;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::patched::PatchedArraySlotsExt;
@@ -51,7 +51,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::extension::datetime::TimeUnit;
+use vortex_temporal::datetime::TimeUnit;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -586,6 +586,7 @@ fn test_cuda_binary_zstd_follows_editions(
 
     // The CUDA preset enables both Zstd schemes; the edition filter must choose between them.
     let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
     vortex_zstd::initialize(&session);
     for family in EDITION_FAMILIES {
         session.editions().declare_family(family)?;

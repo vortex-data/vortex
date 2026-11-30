@@ -9,7 +9,7 @@
 //! `vortex_array::scalar_fn::builtin`. This crate holds struct projection and merging ([`select`],
 //! [`merge`]), null checks ([`is_null`]), conditionals
 //! ([`case_when`], [`zip`]), list functions ([`list_length`], [`list_sum`], [`list_transform`]),
-//! [`byte_length`], [`ext_storage`] and [`replace_time_zone`], string functions ([`lower`],
+//! [`byte_length`] and [`ext_storage`], string functions ([`lower`],
 //! [`strpos`]), string and range predicates ([`like`], [`between`], [`list_contains`],
 //! [`is_nan`]) and the scan-time [`dynamic`] and
 //! [`dynamic_expression`] functions, whose value changes during a scan, along with their
@@ -28,8 +28,6 @@ pub mod between;
 pub mod builtins;
 pub mod byte_length;
 pub mod case_when;
-pub mod change_time_unit;
-pub mod convert_time_zone;
 pub mod dynamic;
 pub mod dynamic_expression;
 pub mod expr;
@@ -47,11 +45,8 @@ pub mod lower;
 pub mod lower_bound;
 pub mod merge;
 pub mod pruning;
-pub mod replace_time_zone;
 pub mod select;
 pub mod strpos;
-pub mod timestamp_to_date;
-pub mod timestamp_to_time;
 pub mod variant_get;
 pub mod variant_pack;
 pub mod zip;
@@ -71,8 +66,6 @@ pub fn initialize(session: &VortexSession) {
     let scalar_fns = session.scalar_fns();
     scalar_fns.register(byte_length::ByteLength);
     scalar_fns.register(case_when::CaseWhen);
-    scalar_fns.register(change_time_unit::ChangeTimeUnit);
-    scalar_fns.register(convert_time_zone::ConvertTimeZone);
     scalar_fns.register(ext_storage::ExtStorage);
     scalar_fns.register(is_nan::IsNan);
     scalar_fns.register(is_null::IsNull);
@@ -80,11 +73,8 @@ pub fn initialize(session: &VortexSession) {
     scalar_fns.register(list_sum::ListSum);
     scalar_fns.register(lower::Lower);
     scalar_fns.register(merge::Merge);
-    scalar_fns.register(replace_time_zone::ReplaceTimeZone);
     scalar_fns.register(select::Select);
     scalar_fns.register(strpos::Strpos);
-    scalar_fns.register(timestamp_to_date::TimestampToDate);
-    scalar_fns.register(timestamp_to_time::TimestampToTime);
     scalar_fns.register(variant_pack::VariantPack);
 }
 

@@ -4,6 +4,13 @@
 use std::fmt;
 
 use jiff::Span;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::dtype::extension::ExtDType;
+use vortex_array::dtype::extension::ExtId;
+use vortex_array::dtype::extension::ExtVTable;
+use vortex_array::scalar::ScalarValue;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -11,14 +18,7 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_session::registry::CachedId;
 
-use crate::dtype::DType;
-use crate::dtype::Nullability;
-use crate::dtype::PType;
-use crate::dtype::extension::ExtDType;
-use crate::dtype::extension::ExtId;
-use crate::dtype::extension::ExtVTable;
-use crate::extension::datetime::TimeUnit;
-use crate::scalar::ScalarValue;
+use crate::datetime::TimeUnit;
 
 /// Time DType.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -172,14 +172,15 @@ mod tests {
     use rstest::rstest;
     use vortex_error::VortexResult;
 
-    use crate::dtype::DType;
-    use crate::dtype::Nullability::Nullable;
-    use crate::dtype::extension::ExtDTypePlugin;
-    use crate::extension::datetime::Time;
-    use crate::extension::datetime::TimeUnit;
-    use crate::scalar::PValue;
-    use crate::scalar::Scalar;
-    use crate::scalar::ScalarValue;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::dtype::extension::ExtDTypePlugin;
+    use vortex_array::scalar::PValue;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
+
+    use crate::datetime::Time;
+    use crate::datetime::TimeUnit;
 
     #[rstest]
     #[case::microseconds(TimeUnit::Microseconds, i64::MAX)]
@@ -232,7 +233,7 @@ mod tests {
 
     #[test]
     fn deserialize_empty_metadata_returns_error() {
-        use crate::dtype::extension::ExtVTable;
+        use vortex_array::dtype::extension::ExtVTable;
 
         let vtable = Time;
         assert!(vtable.deserialize_metadata(&[]).is_err());
@@ -240,7 +241,7 @@ mod tests {
 
     #[test]
     fn deserialize_invalid_tag_returns_error() {
-        use crate::dtype::extension::ExtVTable;
+        use vortex_array::dtype::extension::ExtVTable;
 
         let vtable = Time;
         // 0xFF is not a valid TimeUnit tag.

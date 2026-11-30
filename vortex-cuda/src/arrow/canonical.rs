@@ -1413,7 +1413,7 @@ mod tests {
     use vortex::array::arrays::NullArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
-    use vortex::array::arrays::TemporalArray;
+    use vortex::temporal::arrays::TemporalArray;
     use vortex::array::arrays::VarBinArray;
     use vortex::array::arrays::VarBinViewArray;
     use vortex::array::arrays::WidenArray;
@@ -1473,7 +1473,11 @@ mod tests {
     use crate::session::CudaSession;
     use crate::session::VarBinExportLayout;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex::temporal::initialize(&session);
+        session
+    });
 
     fn device_bool(
         bits: BitBuffer,

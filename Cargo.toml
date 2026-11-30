@@ -15,6 +15,7 @@ members = [
     "vortex-array",
     "vortex-functions",
     "vortex-expr",
+    "vortex-extensions/vortex-temporal",
     "vortex-arrow",
     "vortex-row",
     "vortex-tensor",
@@ -339,6 +340,7 @@ vortex-session = { version = "0.1.0", path = "./vortex-session", default-feature
 vortex-sparse = { version = "0.1.0", path = "./encodings/sparse", default-features = false }
 vortex-spatial = { version = "0.1.0", path = "./vortex-spatial", default-features = false }
 vortex-tensor = { version = "0.1.0", path = "./vortex-tensor", default-features = false }
+vortex-temporal = { version = "0.1.0", path = "./vortex-extensions/vortex-temporal", default-features = false }
 vortex-utils = { version = "0.1.0", path = "./vortex-utils", default-features = false }
 vortex-uuid = { version = "0.1.0", path = "./encodings/uuid", default-features = false }
 vortex-zigzag = { version = "0.1.0", path = "./encodings/zigzag", default-features = false }

@@ -60,8 +60,8 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::Nullability;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
@@ -72,6 +72,7 @@ mod tests {
         let session = VortexSession::empty();
         vortex_array::initialize(&session);
         crate::initialize(&session);
+        vortex_temporal::initialize(&session);
         session
     });
 

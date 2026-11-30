@@ -11,7 +11,7 @@ use vortex::array::arrays::FixedSizeListArray;
 use vortex::array::arrays::ListViewArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::StructArray;
-use vortex::array::arrays::TemporalArray;
+use vortex::temporal::arrays::TemporalArray;
 use vortex::array::arrays::decimal::check_precision;
 use vortex::array::arrays::decimal::copy_to_canonical_width;
 use vortex::array::buffer::BufferHandle;
@@ -504,7 +504,11 @@ mod tests {
     use crate::duckdb::LogicalType;
     use crate::duckdb::Vector;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex::temporal::initialize(&session);
+        session
+    });
 
     /// Builds a DuckDB decimal vector of `precision` and scale 0 that holds `slots`, and marks
     /// `null_rows` as null. Each slot is written at the DuckDB storage width of `precision`.

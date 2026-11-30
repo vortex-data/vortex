@@ -60,6 +60,7 @@ vortex-tensor = { workspace = true, optional = true }
 vortex-utils = { workspace = true, features = ["dashmap"] }
 vortex-zigzag = { workspace = true }
 vortex-zstd = { workspace = true, optional = true }
+vortex-temporal = { workspace = true }
 
 [dev-dependencies]
 allocator-api2 = { workspace = true }

@@ -5,7 +5,7 @@
 //!
 //! `cast` performs only the temporal conversions that are exact for every valid value. A coarser
 //! unit can drop part of a count, so the caller selects a [`TemporalRounding`] through
-//! `vortex_functions::expr::change_time_unit` instead.
+//! `vortex_temporal::expr::change_time_unit` instead.
 
 use std::fmt;
 

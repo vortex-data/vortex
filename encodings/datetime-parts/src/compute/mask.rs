@@ -34,9 +34,9 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::arrays::TemporalArray;
+    use vortex_temporal::arrays::TemporalArray;
     use vortex_array::compute::conformance::mask::test_mask_conformance;
-    use vortex_array::extension::datetime::TimeUnit;
+    use vortex_temporal::datetime::TimeUnit;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;

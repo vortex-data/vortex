@@ -3,20 +3,20 @@
 
 use std::fmt;
 
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::dtype::extension::ExtDType;
+use vortex_array::dtype::extension::ExtId;
+use vortex_array::dtype::extension::ExtVTable;
+use vortex_array::scalar::ScalarValue;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_session::registry::CachedId;
 
-use crate::dtype::DType;
-use crate::dtype::Nullability;
-use crate::dtype::PType;
-use crate::dtype::extension::ExtDType;
-use crate::dtype::extension::ExtId;
-use crate::dtype::extension::ExtVTable;
-use crate::extension::datetime::TimeUnit;
-use crate::scalar::ScalarValue;
+use crate::datetime::TimeUnit;
 
 /// The Unix epoch date (1970-01-01).
 const EPOCH: jiff::civil::Date = jiff::civil::Date::constant(1970, 1, 1);
@@ -143,15 +143,16 @@ mod tests {
     use rstest::rstest;
     use vortex_error::VortexResult;
 
-    use crate::dtype::DType;
-    use crate::dtype::Nullability::Nullable;
-    use crate::dtype::extension::ExtDTypePlugin;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::DateValue;
-    use crate::extension::datetime::TimeUnit;
-    use crate::scalar::PValue;
-    use crate::scalar::Scalar;
-    use crate::scalar::ScalarValue;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::dtype::extension::ExtDTypePlugin;
+    use vortex_array::scalar::PValue;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
+
+    use crate::datetime::Date;
+    use crate::datetime::DateValue;
+    use crate::datetime::TimeUnit;
 
     #[test]
     fn test_read_rejects_non_primitive_storage() {
@@ -207,7 +208,7 @@ mod tests {
 
     #[test]
     fn deserialize_empty_metadata_returns_error() {
-        use crate::dtype::extension::ExtVTable;
+        use vortex_array::dtype::extension::ExtVTable;
 
         let vtable = Date;
         assert!(vtable.deserialize_metadata(&[]).is_err());
@@ -215,7 +216,7 @@ mod tests {
 
     #[test]
     fn deserialize_invalid_tag_returns_error() {
-        use crate::dtype::extension::ExtVTable;
+        use vortex_array::dtype::extension::ExtVTable;
 
         let vtable = Date;
         // 0xFF is not a valid TimeUnit tag.

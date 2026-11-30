@@ -21,10 +21,6 @@ use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
-use vortex_array::extension::datetime::TimestampOptions;
-use vortex_array::extension::datetime::resolve_time_zone as resolve_zone;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
@@ -42,6 +38,11 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+
+use crate::datetime::TimeUnit;
+use crate::datetime::Timestamp;
+use crate::datetime::TimestampOptions;
+use crate::datetime::resolve_time_zone as resolve_zone;
 
 /// Timezone replacement options. The ambiguity policy is a UTF-8 expression child.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -331,8 +332,6 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::StructFields;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::ScalarFnVTable;
     use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -344,6 +343,8 @@ mod tests {
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
+    use crate::datetime::TimeUnit;
+    use crate::datetime::Timestamp;
     use super::ReplaceTimeZone;
     use super::ReplaceTimeZoneOptions;
     use super::replace;

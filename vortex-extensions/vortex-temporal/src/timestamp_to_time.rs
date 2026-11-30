@@ -9,11 +9,6 @@
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
-use vortex_array::extension::datetime::Time;
-use vortex_array::extension::datetime::Timestamp;
-use vortex_array::extension::datetime::local_count;
-use vortex_array::extension::datetime::map_counts;
-use vortex_array::extension::datetime::resolve_time_zone;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -25,6 +20,12 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+
+use crate::datetime::Time;
+use crate::datetime::Timestamp;
+use crate::datetime::local_count;
+use crate::datetime::map_counts;
+use crate::datetime::resolve_time_zone;
 
 /// Extract the local time of day of a [`Timestamp`] as a [`Time`] in the same unit.
 ///
@@ -112,9 +113,6 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::dtype::Nullability;
-    use vortex_array::extension::datetime::Time;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_buffer::buffer;
@@ -125,6 +123,9 @@ mod tests {
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
+    use crate::datetime::Time;
+    use crate::datetime::TimeUnit;
+    use crate::datetime::Timestamp;
     use crate::expr::timestamp_to_time;
 
     #[test]

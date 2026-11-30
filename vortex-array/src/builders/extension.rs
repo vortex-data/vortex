@@ -158,28 +158,32 @@ mod tests {
     use crate::assert_arrays_eq;
     use crate::builders::ArrayBuilder;
     use crate::dtype::Nullability;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::TimeUnit;
+    use crate::dtype::PType;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
+    use vortex_error::VortexResult;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
-    fn test_append_scalar() {
+    fn test_append_scalar() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let ext_dtype = Date::new(TimeUnit::Days, Nullability::Nullable).erased();
+        let ext_dtype = extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I32, Nullability::Nullable),
+        )?;
 
         let mut builder =
             ExtensionBuilder::new_in(ext_dtype.clone(), BufferAllocatorRef::static_ref());
 
         // Test appending a valid extension value.
         let storage1 = Scalar::from(Some(42i32));
-        let ext_scalar1 = Scalar::extension::<Date>(TimeUnit::Days, storage1);
+        let ext_scalar1 = Scalar::extension_ref(ext_dtype.clone(), storage1);
         builder.append_scalar(&ext_scalar1).unwrap();
 
         // Test appending another value.
         let storage2 = Scalar::from(Some(84i32));
-        let ext_scalar2 = Scalar::extension::<Date>(TimeUnit::Days, storage2);
+        let ext_scalar2 = Scalar::extension_ref(ext_dtype.clone(), storage2);
         builder.append_scalar(&ext_scalar2).unwrap();
 
         // Test appending null value.
@@ -187,7 +191,7 @@ mod tests {
             crate::dtype::PType::I32,
             Nullability::Nullable,
         ));
-        let null_scalar = Scalar::extension::<Date>(TimeUnit::Days, null_storage);
+        let null_scalar = Scalar::extension_ref(ext_dtype.clone(), null_storage);
         builder.append_scalar(&null_scalar).unwrap();
 
         let array = builder.finish_into_extension();
@@ -203,5 +207,6 @@ mod tests {
         let mut builder = ExtensionBuilder::new_in(ext_dtype, BufferAllocatorRef::static_ref());
         let wrong_scalar = Scalar::from(true);
         assert!(builder.append_scalar(&wrong_scalar).is_err());
+        Ok(())
     }
 }

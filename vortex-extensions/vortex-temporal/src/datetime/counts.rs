@@ -3,11 +3,23 @@
 
 //! Apply a per-count conversion to a temporal array or scalar.
 //!
-//! Each temporal conversion that changes the stored counts, whether an exact `cast` or a named
-//! function such as `vortex_functions::expr::change_time_unit`, maps each count on its
-//! own and writes the result in the storage width of the target type. This module owns that
-//! plumbing, so that each conversion supplies only its per-count arithmetic.
+//! Named temporal conversions map each count independently and write the result in the storage
+//! width of the target type. This module owns that plumbing, so each operation supplies only its
+//! per-count arithmetic.
 
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::extension::ExtensionArrayExt;
+use vortex_array::canonical::Canonical;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::NativePType;
+use vortex_array::dtype::PType;
+use vortex_array::dtype::extension::ExtDTypeRef;
+use vortex_array::scalar::Scalar;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexError;
@@ -16,20 +28,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
 use vortex_mask::Mask;
-
-use crate::ArrayRef;
-use crate::ExecutionCtx;
-use crate::IntoArray;
-use crate::arrays::ConstantArray;
-use crate::arrays::ExtensionArray;
-use crate::arrays::PrimitiveArray;
-use crate::arrays::extension::ExtensionArrayExt;
-use crate::canonical::Canonical;
-use crate::dtype::DType;
-use crate::dtype::NativePType;
-use crate::dtype::PType;
-use crate::dtype::extension::ExtDTypeRef;
-use crate::scalar::Scalar;
 
 /// Apply `convert` to each valid count of a temporal array, and return an array of `target`.
 ///

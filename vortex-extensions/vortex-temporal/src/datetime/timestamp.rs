@@ -8,6 +8,13 @@ use std::sync::Arc;
 
 use jiff::fmt::temporal::DateTimeParser;
 use jiff::tz::TimeZone;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::dtype::extension::ExtDType;
+use vortex_array::dtype::extension::ExtId;
+use vortex_array::dtype::extension::ExtVTable;
+use vortex_array::scalar::ScalarValue;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -16,14 +23,7 @@ use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
 
-use crate::dtype::DType;
-use crate::dtype::Nullability;
-use crate::dtype::PType;
-use crate::dtype::extension::ExtDType;
-use crate::dtype::extension::ExtId;
-use crate::dtype::extension::ExtVTable;
-use crate::extension::datetime::TimeUnit;
-use crate::scalar::ScalarValue;
+use crate::datetime::TimeUnit;
 
 /// A timestamp stored as an `i64` count of seconds, milliseconds, microseconds, or nanoseconds.
 ///
@@ -301,13 +301,14 @@ mod tests {
     use rstest::rstest;
     use vortex_error::VortexResult;
 
-    use crate::dtype::DType;
-    use crate::dtype::Nullability::Nullable;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
-    use crate::scalar::PValue;
-    use crate::scalar::Scalar;
-    use crate::scalar::ScalarValue;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::scalar::PValue;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
+
+    use crate::datetime::TimeUnit;
+    use crate::datetime::Timestamp;
 
     #[test]
     fn validate_timestamp_scalar() -> VortexResult<()> {
@@ -414,7 +415,7 @@ mod tests {
 
     #[test]
     fn deserialize_empty_metadata_returns_error() {
-        use crate::dtype::extension::ExtVTable;
+        use vortex_array::dtype::extension::ExtVTable;
 
         let vtable = Timestamp;
         assert!(vtable.deserialize_metadata(&[]).is_err());
@@ -422,7 +423,7 @@ mod tests {
 
     #[test]
     fn deserialize_too_short_metadata_returns_error() {
-        use crate::dtype::extension::ExtVTable;
+        use vortex_array::dtype::extension::ExtVTable;
 
         let vtable = Timestamp;
         // Only 2 bytes - too short for the required 3-byte header.
@@ -431,7 +432,7 @@ mod tests {
 
     #[test]
     fn deserialize_truncated_timezone_returns_error() {
-        use crate::dtype::extension::ExtVTable;
+        use vortex_array::dtype::extension::ExtVTable;
 
         let vtable = Timestamp;
         // Valid tag (0x00 = Nanoseconds), tz_len = 10 (little-endian: [0x0A, 0x00]),

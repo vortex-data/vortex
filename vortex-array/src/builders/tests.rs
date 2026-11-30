@@ -59,12 +59,19 @@ use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::dtype::extension::ExtDTypeRef;
 use crate::dtype::half::f16;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
+use crate::extension::tests::extension_dtype;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+fn extension_i64() -> ExtDTypeRef {
+    extension_dtype(
+        vec![0],
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+    )
+    .expect("build foreign extension dtype")
+}
 
 #[derive(Debug)]
 struct CountingAllocator {
@@ -218,7 +225,7 @@ fn builder_reuses_its_allocator_after_finish() {
     Nullability::NonNullable
 ))]
 #[case::extension(DType::Extension(
-    Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()
+    extension_i64()
 ))]
 fn test_append_zeros_matches_default_value(#[case] dtype: DType) {
     let num_elements = 5;
@@ -321,11 +328,11 @@ fn test_append_zeros_matches_default_value(#[case] dtype: DType) {
     Nullability::NonNullable
 ), 3)]
 #[case::extension(
-    DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()),
+    DType::Extension(extension_i64()),
     1
 )]
 #[case::extension_multiple(
-    DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()),
+    DType::Extension(extension_i64()),
     3
 )]
 #[should_panic(expected = "non-nullable")]
@@ -574,11 +581,11 @@ fn test_to_canonical_struct() {
 fn test_to_canonical_extension() {
     let mut ctx = SESSION.create_execution_ctx();
     let dtype =
-        DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased());
+        DType::Extension(extension_i64());
     let expected = [0i64, 1, 2, 3, 4]
         .map(|value| {
             Scalar::extension_ref(
-                Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
+                extension_i64(),
                 Scalar::from(value),
             )
         })
@@ -727,7 +734,7 @@ fn test_to_canonical_f32() {
     Nullability::Nullable
 ))]
 #[case::extension_non_nullable(DType::Extension(
-    Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()
+    extension_i64()
 ))]
 fn test_append_scalar_comprehensive(#[case] dtype: DType) {
     let num_elements = 3;
@@ -1077,7 +1084,7 @@ fn test_append_scalar_repeated_same_instance() {
 )]
 #[case::extension_storage(
     ExtensionArray::new(
-        Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
+        extension_i64(),
         ConstantArray::new(
             Scalar::primitive(0i64, Nullability::NonNullable),
             CHUNK_LEN,

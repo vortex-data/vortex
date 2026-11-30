@@ -434,8 +434,8 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
     use vortex_error::VortexExpect;
     use vortex_io::runtime::Handle;
     use vortex_io::runtime::single::block_on;
@@ -454,7 +454,11 @@ mod tests {
     use crate::sequence::SequenceId;
     use crate::session::LayoutSession;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
+        session
+    });
 
     #[rstest]
     #[case::variant(DType::Variant(Nullability::Nullable))]
@@ -464,6 +468,7 @@ mod tests {
     ))]
     fn zone_maps_hold_no_variant_state(#[case] dtype: DType) {
         let session = VortexSession::empty().with::<LayoutSession>();
+        vortex_temporal::initialize(&session);
         let accumulator =
             AggregateStatsAccumulator::new(&dtype, &default_zoned_aggregate_fns(&dtype, &session));
         for aggregate_fn in accumulator.aggregate_fns().iter() {
@@ -604,7 +609,9 @@ mod tests {
         Timestamp::new(TimeUnit::Microseconds, Nullability::Nullable).erased(),
     ))]
     fn default_aggregates_never_record_sum(#[case] dtype: DType) {
-        let aggregate_fns = default_zoned_aggregate_fns(&dtype, &VortexSession::empty());
+        let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
+        let aggregate_fns = default_zoned_aggregate_fns(&dtype, &session);
 
         assert!(
             aggregate_fns

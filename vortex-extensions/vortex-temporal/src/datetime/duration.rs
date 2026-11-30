@@ -3,20 +3,20 @@
 
 use std::fmt;
 
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::dtype::extension::ExtDType;
+use vortex_array::dtype::extension::ExtId;
+use vortex_array::dtype::extension::ExtVTable;
+use vortex_array::scalar::ScalarValue;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_session::registry::CachedId;
 
-use crate::dtype::DType;
-use crate::dtype::Nullability;
-use crate::dtype::PType;
-use crate::dtype::extension::ExtDType;
-use crate::dtype::extension::ExtId;
-use crate::dtype::extension::ExtVTable;
-use crate::extension::datetime::TimeUnit;
-use crate::scalar::ScalarValue;
+use crate::datetime::TimeUnit;
 
 /// A signed duration stored as an `i64` count of seconds, milliseconds, microseconds, or
 /// nanoseconds.
@@ -142,15 +142,16 @@ mod tests {
     use rstest::rstest;
     use vortex_error::VortexResult;
 
-    use crate::dtype::DType;
-    use crate::dtype::Nullability::Nullable;
-    use crate::dtype::extension::ExtDTypePlugin;
-    use crate::dtype::extension::ExtVTable;
-    use crate::extension::datetime::Duration;
-    use crate::extension::datetime::TimeUnit;
-    use crate::scalar::PValue;
-    use crate::scalar::Scalar;
-    use crate::scalar::ScalarValue;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::dtype::extension::ExtDTypePlugin;
+    use vortex_array::dtype::extension::ExtVTable;
+    use vortex_array::scalar::PValue;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
+
+    use crate::datetime::Duration;
+    use crate::datetime::TimeUnit;
 
     #[test]
     fn validate_duration_scalar() -> VortexResult<()> {

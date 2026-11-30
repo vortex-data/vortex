@@ -21,7 +21,7 @@ use vortex::array::VortexSessionExecute;
 use vortex::array::aggregate_fn::session::AggregateFnSession;
 use vortex::array::arrays::DictArray;
 use vortex::array::arrays::PrimitiveArray;
-use vortex::array::arrays::TemporalArray;
+use vortex::temporal::arrays::TemporalArray;
 use vortex::array::arrays::VarBinArray;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::array::arrays::WidenArray;

@@ -6,7 +6,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::ProbeState;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::IntegerPType;
-use vortex_array::extension::datetime::Timestamp;
+use vortex_temporal::datetime::Timestamp;
 use vortex_array::scalar::Scalar;
 use vortex_array::vtable::OperationsVTable;
 use vortex_error::VortexResult;
@@ -107,7 +107,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::dtype::Nullability;
-    use vortex_array::extension::datetime::TimeUnit;
+    use vortex_temporal::datetime::TimeUnit;
     use vortex_buffer::buffer;
     use vortex_session::VortexSession;
 

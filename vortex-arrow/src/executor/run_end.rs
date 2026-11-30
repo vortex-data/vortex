@@ -254,8 +254,8 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::TimeUnit;
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::TimeUnit;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
@@ -271,6 +271,7 @@ mod tests {
     #[track_caller]
     fn check_temporal_run_end_round_trip(len: usize, sliced: bool) -> VortexResult<()> {
         let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
         let arrow = session.arrow();
         let mut ctx = session.create_execution_ctx();
         let dtype = Date::new(TimeUnit::Days, Nullability::NonNullable).erased();

@@ -16,11 +16,14 @@ pub use serde::*;
 
 #[cfg(test)]
 mod coherence_tests {
+    use std::sync::LazyLock;
+
     use hegel::TestCase;
     use hegel::generators as gs;
     #[cfg(feature = "serde")]
     use serde::de::DeserializeSeed;
     use vortex_error::VortexExpect;
+    use vortex_session::VortexSession;
 
     use crate::dtype::DType;
     use crate::dtype::Nullability;
@@ -28,47 +31,26 @@ mod coherence_tests {
     use crate::dtype::proto::dtype as pb;
     #[cfg(feature = "serde")]
     use crate::dtype::serde::DTypeSerde;
-    use crate::dtype::test::SESSION;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::Duration;
-    use crate::extension::datetime::Time;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype;
     use crate::flatbuffers::FlatBuffer;
     use crate::flatbuffers::WriteFlatBufferExt;
 
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        session.allow_unknown();
+        session
+    });
+
     fn draw_extended_dtype(tc: &TestCase) -> DType {
-        const UNITS: [TimeUnit; 4] = [
-            TimeUnit::Nanoseconds,
-            TimeUnit::Microseconds,
-            TimeUnit::Milliseconds,
-            TimeUnit::Seconds,
-        ];
         let nullability = Nullability::from(tc.draw(gs::booleans()));
-        match tc.draw(gs::integers::<u8>().max_value(7)) {
-            0 => {
-                let unit = UNITS[tc.draw(gs::integers::<usize>().max_value(UNITS.len() - 1))];
-                DType::Extension(Duration::new(unit, nullability).erased())
-            }
-            1 => {
-                let unit = if tc.draw(gs::booleans()) {
-                    TimeUnit::Days
-                } else {
-                    TimeUnit::Milliseconds
-                };
-                DType::Extension(Date::new(unit, nullability).erased())
-            }
-            2 => {
-                let unit = UNITS[tc.draw(gs::integers::<usize>().max_value(UNITS.len() - 1))];
-                let tz = tc.draw(gs::booleans()).then(|| "UTC".into());
-                DType::Extension(Timestamp::new_with_tz(unit, tz, nullability).erased())
-            }
-            3 => {
-                let unit = UNITS[tc.draw(gs::integers::<usize>().max_value(UNITS.len() - 1))];
-                DType::Extension(Time::new(unit, nullability).erased())
-            }
-            _ => draw_dtype(tc, 2),
-        }
+        let metadata = vec![tc.draw(gs::integers::<u8>())];
+        DType::Extension(
+            extension_dtype(
+                metadata,
+                DType::Primitive(crate::dtype::PType::I64, nullability),
+            )
+            .vortex_expect("build foreign extension dtype"),
+        )
     }
 
     fn assert_roundtrip_coherence(dtype: &DType) {
@@ -128,6 +110,8 @@ mod coherence_tests {
 #[cfg(test)]
 #[cfg(feature = "serde")]
 mod tests {
+    use std::sync::LazyLock;
+
     use rstest::rstest;
     use serde::Deserialize;
     use serde::Deserializer;
@@ -151,9 +135,13 @@ mod tests {
     use crate::dtype::extension::ExtId;
     use crate::dtype::extension::ForeignExtDType;
     use crate::dtype::serde::DTypeSerde;
-    use crate::dtype::test::SESSION;
-    use crate::extension::datetime::Duration;
-    use crate::extension::datetime::TimeUnit;
+    use crate::extension::tests::extension_dtype;
+
+    static FOREIGN_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        session.allow_unknown();
+        session
+    });
 
     #[derive(Debug, PartialEq)]
     struct SessionDType(DType);
@@ -166,7 +154,7 @@ mod tests {
 
     impl<'de> Deserialize<'de> for SessionDType {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            DTypeSerde::<DType>::new(&SESSION)
+            DTypeSerde::<DType>::new(&FOREIGN_SESSION)
                 .deserialize(deserializer)
                 .map(Self)
         }
@@ -263,8 +251,13 @@ mod tests {
         );
 
         // Verify variant indices match `Serialize` order: Extension = 9, Variant = 10, Union = 11.
-        let ext =
-            DType::Extension(Duration::new(TimeUnit::Seconds, Nullability::Nullable).erased());
+        let ext = DType::Extension(
+            extension_dtype(
+                vec![0],
+                DType::Primitive(PType::I64, Nullability::Nullable),
+            )
+            .expect("build foreign extension dtype"),
+        );
         assert_tokens(
             &SessionDType(ext.clone()),
             &[
@@ -277,7 +270,7 @@ mod tests {
                     len: 3,
                 },
                 Token::Str("id"),
-                Token::Str("vortex.duration"),
+                Token::Str("test.generic"),
                 Token::Str("storage_dtype"),
                 Token::TupleVariant {
                     name: "DType",
@@ -292,7 +285,7 @@ mod tests {
                 Token::TupleVariantEnd,
                 Token::Str("metadata"),
                 Token::Seq { len: Some(1) },
-                Token::U8(u8::from(TimeUnit::Seconds)),
+                Token::U8(0),
                 Token::SeqEnd,
                 Token::StructEnd,
             ],
@@ -308,7 +301,7 @@ mod tests {
                     len: 3,
                 },
                 Token::Str("id"),
-                Token::Str("vortex.duration"),
+                Token::Str("test.generic"),
                 Token::Str("storage_dtype"),
                 Token::TupleVariant {
                     name: "DType",
@@ -323,7 +316,7 @@ mod tests {
                 Token::TupleVariantEnd,
                 Token::Str("metadata"),
                 Token::Seq { len: Some(1) },
-                Token::U8(u8::from(TimeUnit::Seconds)),
+                Token::U8(0),
                 Token::SeqEnd,
                 Token::StructEnd,
             ],
@@ -450,11 +443,13 @@ mod tests {
 
     #[test]
     fn test_serde_ext_dtype_ref_roundtrip() -> VortexResult<()> {
-        let registered: ExtDTypeRef =
-            Duration::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
+        let registered: ExtDTypeRef = extension_dtype(
+            vec![2],
+            DType::Primitive(PType::I64, Nullability::Nullable),
+        )?;
         let json = serde_json::to_string(&registered).map_err(std::io::Error::from)?;
         let mut de = serde_json::Deserializer::from_str(&json);
-        let restored = DTypeSerde::<ExtDTypeRef>::new(&SESSION)
+        let restored = DTypeSerde::<ExtDTypeRef>::new(&FOREIGN_SESSION)
             .deserialize(&mut de)
             .map_err(std::io::Error::from)?;
         assert_eq!(restored, registered);
@@ -572,7 +567,7 @@ mod tests {
     fn test_serde_positional_records() {
         let mut de =
             serde_json::Deserializer::from_str(r#"{"Struct":[[["name"],[{"Utf8":false}]],true]}"#);
-        let decoded = DTypeSerde::<DType>::new(&SESSION)
+        let decoded = DTypeSerde::<DType>::new(&FOREIGN_SESSION)
             .deserialize(&mut de)
             .unwrap();
         assert_eq!(
@@ -599,8 +594,8 @@ mod tests {
         );
 
         let ext_json = format!(
-            r#"{{"Extension":["vortex.duration",{{"Primitive":["i64",true]}},[{}]]}}"#,
-            u8::from(TimeUnit::Seconds),
+            r#"{{"Extension":["test.generic",{{"Primitive":["i64",true]}},[{}]]}}"#,
+            0,
         );
         let mut de = serde_json::Deserializer::from_str(&ext_json);
         let decoded = DTypeSerde::<DType>::new(&SESSION)
@@ -608,7 +603,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             decoded,
-            DType::Extension(Duration::new(TimeUnit::Seconds, Nullability::Nullable).erased())
+            DType::Extension(
+                extension_dtype(
+                    vec![0],
+                    DType::Primitive(PType::I64, Nullability::Nullable),
+                )
+                .expect("build foreign extension dtype")
+            )
         );
     }
 

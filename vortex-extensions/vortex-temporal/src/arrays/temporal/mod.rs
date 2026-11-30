@@ -8,24 +8,24 @@
 
 use std::sync::Arc;
 
+use vortex_array::ArrayRef;
+use vortex_array::IntoArray;
+use vortex_array::arrays::Extension;
+use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::extension::ExtensionArrayExt;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::extension::ExtDTypeRef;
 use vortex_error::VortexError;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 
-use crate::ArrayRef;
-use crate::IntoArray;
-use crate::arrays::Extension;
-use crate::arrays::ExtensionArray;
-use crate::arrays::extension::ExtensionArrayExt;
-use crate::dtype::DType;
-use crate::dtype::extension::ExtDTypeRef;
-use crate::extension::datetime::AnyTemporal;
-use crate::extension::datetime::Date;
-use crate::extension::datetime::Duration;
-use crate::extension::datetime::TemporalMetadata;
-use crate::extension::datetime::Time;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
+use crate::datetime::AnyTemporal;
+use crate::datetime::Date;
+use crate::datetime::Duration;
+use crate::datetime::TemporalMetadata;
+use crate::datetime::Time;
+use crate::datetime::TimeUnit;
+use crate::datetime::Timestamp;
 
 /// An array wrapper for primitive values that have an associated temporal meaning.
 ///

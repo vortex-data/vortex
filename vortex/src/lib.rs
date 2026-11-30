@@ -111,6 +111,8 @@ pub mod expr {
     pub use vortex_expr::*;
     #[doc(no_inline)]
     pub use vortex_functions::expr::*;
+    #[doc(no_inline)]
+    pub use vortex_temporal::expr::*;
 
     /// Statistics, stat expressions, and statistics-based pruning rewrites.
     pub mod stats {
@@ -212,6 +214,18 @@ pub mod error {
 pub mod extension {
     #[doc(no_inline)]
     pub use vortex_array::extension::*;
+
+    /// Temporal extension dtypes and metadata.
+    pub mod datetime {
+        #[doc(no_inline)]
+        pub use vortex_temporal::datetime::*;
+    }
+}
+
+/// Temporal extension arrays, types, operations, and expression constructors.
+pub mod temporal {
+    #[doc(no_inline)]
+    pub use vortex_temporal::*;
 }
 
 #[cfg(feature = "files")]
@@ -416,6 +430,7 @@ impl VortexSessionDefault for VortexSession {
             .with::<RuntimeSession>();
         vortex_expr::initialize(&session);
         vortex_functions::initialize(&session);
+        vortex_temporal::initialize(&session);
         #[cfg(feature = "parquet-variant")]
         vortex_parquet_variant::initialize(&session);
         vortex_uuid::initialize(&session);

@@ -20,7 +20,7 @@ use vortex_array::ExecutionResult;
 use vortex_array::IntoArray;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
-use vortex_array::arrays::TemporalArray;
+use vortex_temporal::arrays::TemporalArray;
 use vortex_array::block::BlockOp;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;

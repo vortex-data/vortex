@@ -38,8 +38,8 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::UnionVariants;
 use vortex_array::dtype::half::f16;
 use vortex_array::dtype::i256;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::TimeUnit;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::TimeUnit;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
@@ -54,7 +54,11 @@ use crate::compute_row_sizes_with_options;
 use crate::convert_columns;
 use crate::convert_columns_with_options;
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
+    session
+});
 
 fn collect_row_bytes(array: &ListViewArray) -> Vec<Vec<u8>> {
     let mut ctx = SESSION.create_execution_ctx();

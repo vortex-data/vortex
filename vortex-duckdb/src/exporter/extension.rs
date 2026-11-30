@@ -3,7 +3,7 @@
 
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::ExtensionArray;
-use vortex::array::arrays::TemporalArray;
+use vortex::temporal::arrays::TemporalArray;
 use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::extension::datetime::AnyTemporal;
 use vortex::array::extension::datetime::Duration;

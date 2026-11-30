@@ -29,10 +29,6 @@ use crate::dtype::Nullability;
 use crate::dtype::Nullability::NonNullable;
 use crate::dtype::Nullability::Nullable;
 use crate::dtype::PType;
-use crate::extension::datetime::Date;
-use crate::extension::datetime::Time;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
 
@@ -207,33 +203,6 @@ fn test_read_of_storage_without_non_nullable_form(#[case] declared: DType, #[cas
     assert!(result.is_err_and(|error| error.to_string().contains(expected)));
 }
 
-/// [`ExtDType::try_with_vtable`] validates the metadata before it asks for the storage
-/// declaration, so a time unit that [`Date`] or [`Time`] does not support returns an error
-/// instead of a panic.
-#[rstest]
-#[case::date_seconds(
-    Date::try_new(TimeUnit::Seconds, NonNullable).map(ExtDType::erased),
-    "Date time unit must be days or milliseconds, got s"
-)]
-#[case::date_microseconds(
-    Date::try_new(TimeUnit::Microseconds, NonNullable).map(ExtDType::erased),
-    "Date time unit must be days or milliseconds, got µs"
-)]
-#[case::date_nanoseconds(
-    Date::try_new(TimeUnit::Nanoseconds, NonNullable).map(ExtDType::erased),
-    "Date time unit must be days or milliseconds, got ns"
-)]
-#[case::time_days(
-    Time::try_new(TimeUnit::Days, NonNullable).map(ExtDType::erased),
-    "Time time unit must be finer than days, got days"
-)]
-fn test_unsupported_time_unit_returns_error(
-    #[case] result: VortexResult<ExtDTypeRef>,
-    #[case] expected: &str,
-) {
-    assert!(result.is_err_and(|error| error.to_string().contains(expected)));
-}
-
 /// Foreign metadata normalizes outer nullability and preserves nested nullability, so equality
 /// and hashing that ignore nullability still distinguish different nested storage declarations.
 #[rstest]
@@ -263,43 +232,6 @@ fn test_foreign_dtype_ignores_only_top_level_nullability(
     }
 
     Ok(())
-}
-
-#[rstest]
-#[case::compact(false)]
-#[case::pretty(true)]
-fn test_debug_preserves_metadata(#[case] pretty: bool) -> VortexResult<()> {
-    let dtype =
-        Timestamp::try_new_with_tz(TimeUnit::Milliseconds, Some("UTC".into()), Nullable)?.erased();
-    let output = if pretty {
-        format!("{dtype:#?}")
-    } else {
-        format!("{dtype:?}")
-    };
-
-    assert!(output.starts_with("ExtDType {"), "{output}");
-    assert!(output.contains("metadata: TimestampOptions {"), "{output}");
-    assert!(output.contains("unit: Milliseconds"), "{output}");
-    assert_eq!(
-        output.contains("metadata: TimestampOptions {\n"),
-        pretty,
-        "{output}"
-    );
-    assert_eq!(output.matches("UTC").count(), 1, "{output}");
-
-    Ok(())
-}
-
-#[test]
-fn storage_construction_validates_before_declaration() {
-    let storage = DType::Primitive(PType::I32, NonNullable);
-    let error = ExtDType::<Date>::try_from_storage(TimeUnit::Seconds, storage)
-        .expect_err("Date rejects seconds before requesting its storage declaration");
-    assert!(
-        error
-            .to_string()
-            .contains("Date time unit must be days or milliseconds")
-    );
 }
 
 /// Null storage supports nullable construction and rejects non-nullable requests without panicking.

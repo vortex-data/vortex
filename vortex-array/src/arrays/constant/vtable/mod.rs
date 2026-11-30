@@ -406,8 +406,7 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::StructFields;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::TimeUnit;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -746,7 +745,11 @@ mod tests {
 
     #[test]
     fn test_extension_constant_append() -> VortexResult<()> {
-        let scalar = Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(Some(42i32)));
+        let dtype = extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+        )?;
+        let scalar = Scalar::extension_ref(dtype, Scalar::from(Some(42i32)));
         assert_append_matches_canonical(ConstantArray::new(scalar, 5))
     }
 
@@ -755,7 +758,11 @@ mod tests {
     #[test]
     fn test_extension_constant_append_keeps_storage_constant() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let scalar = Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(Some(42i32)));
+        let dtype = extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+        )?;
+        let scalar = Scalar::extension_ref(dtype, Scalar::from(Some(42i32)));
         let array = ConstantArray::new(scalar.clone(), 1_000);
 
         let mut builder = builder_with_capacity_in(

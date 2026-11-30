@@ -85,6 +85,7 @@ vortex-cuda = { workspace = true, optional = true }
 
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [lints]
 workspace = true

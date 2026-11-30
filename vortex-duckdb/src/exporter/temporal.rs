@@ -3,7 +3,7 @@
 
 use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
-use vortex::array::arrays::TemporalArray;
+use vortex::temporal::arrays::TemporalArray;
 use vortex::error::VortexResult;
 
 use crate::duckdb::VectorRef;
@@ -47,7 +47,7 @@ pub(crate) fn new_exporter(
 mod tests {
     use vortex::array::IntoArray as _;
     use vortex::array::VortexSessionExecute;
-    use vortex::array::arrays::TemporalArray;
+    use vortex::temporal::arrays::TemporalArray;
     use vortex::buffer::buffer;
     use vortex::extension::datetime::TimeUnit;
 

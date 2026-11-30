@@ -24,6 +24,7 @@ vortex-compute = { workspace = true }
 vortex-error = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-utils = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }

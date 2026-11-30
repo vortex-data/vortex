@@ -314,8 +314,7 @@ mod tests {
     use crate::dtype::proto::dtype::d_type::DtypeType;
     use crate::dtype::proto::dtype::field::FieldType;
     use crate::dtype::test::SESSION;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype;
 
     fn round_trip_dtype(dtype: &DType) -> DType {
         let pb_dtype = pb::DType::try_from(dtype).unwrap();
@@ -463,11 +462,14 @@ mod tests {
     }
 
     #[test]
-    fn test_extension_round_trip() {
-        let ext_dtype =
-            DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullability::Nullable).erased());
+    fn test_extension_round_trip() -> vortex_error::VortexResult<()> {
+        let ext_dtype = DType::Extension(extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I64, Nullability::Nullable),
+        )?);
         let converted = round_trip_dtype(&ext_dtype);
         assert_eq!(ext_dtype, converted);
+        Ok(())
     }
 
     #[test]

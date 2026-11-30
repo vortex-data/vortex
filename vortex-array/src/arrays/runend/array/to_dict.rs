@@ -106,8 +106,7 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
 
     #[track_caller]
@@ -143,11 +142,10 @@ mod tests {
         )
     }
 
-    fn timestamp_values(storage: ArrayRef) -> VortexResult<ArrayRef> {
-        let ext_dtype = Timestamp::try_new_with_tz(
-            TimeUnit::Microseconds,
-            Some("UTC".into()),
-            storage.dtype().nullability(),
+    fn extension_values(storage: ArrayRef) -> VortexResult<ArrayRef> {
+        let ext_dtype = extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I64, storage.dtype().nullability()),
         )?;
 
         Ok(ExtensionArray::try_new(ext_dtype.erased(), storage)?.into_array())
@@ -248,7 +246,7 @@ mod tests {
     #[rstest]
     #[case::structure(struct_values)]
     #[case::fixed_size_list(fixed_size_list_values)]
-    #[case::extension(timestamp_values)]
+    #[case::extension(extension_values)]
     fn fallback_preserves_dtype(
         #[case] wrap: fn(ArrayRef) -> VortexResult<ArrayRef>,
         #[values(false, true)] empty: bool,

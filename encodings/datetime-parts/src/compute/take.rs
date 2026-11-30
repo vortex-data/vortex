@@ -100,9 +100,9 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::arrays::TemporalArray;
+    use vortex_temporal::arrays::TemporalArray;
     use vortex_array::compute::conformance::take::test_take_conformance;
-    use vortex_array::extension::datetime::TimeUnit;
+    use vortex_temporal::datetime::TimeUnit;
     use vortex_buffer::buffer;
     use vortex_session::VortexSession;
 

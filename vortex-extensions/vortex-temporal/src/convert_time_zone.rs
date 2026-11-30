@@ -18,8 +18,6 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::dtype::DType;
-use vortex_array::extension::datetime::Timestamp;
-use vortex_array::extension::datetime::TimestampOptions;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
@@ -32,6 +30,9 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+
+use crate::datetime::Timestamp;
+use crate::datetime::TimestampOptions;
 
 /// Options for [`ConvertTimeZone`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -150,8 +151,6 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::extension::ExtDTypeRef;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_buffer::buffer;
@@ -162,6 +161,8 @@ mod tests {
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
+    use crate::datetime::TimeUnit;
+    use crate::datetime::Timestamp;
     use crate::expr::convert_time_zone;
 
     fn zoned(zone: &str, nullability: Nullability) -> ExtDTypeRef {
@@ -203,7 +204,9 @@ mod tests {
             )?
             .into_array(),
         )?;
-        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
 
         let result = input
             .into_array()

@@ -13,12 +13,9 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::Nullability;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::scalar::Scalar;
@@ -81,14 +78,6 @@ fn i64_lt(bencher: Bencher) {
         needle().into(),
         CompareOperator::Lt,
     );
-}
-
-#[divan::bench]
-fn timestamp_gte(bencher: Bencher) {
-    let dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
-    let array = ExtensionArray::new(dtype.clone(), ints().into_array()).into_array();
-    let constant = Scalar::extension_ref(dtype, needle().into());
-    bench_compare(bencher, array, constant, CompareOperator::Gte);
 }
 
 #[divan::bench]

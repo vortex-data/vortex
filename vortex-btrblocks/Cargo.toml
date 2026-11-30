@@ -39,6 +39,7 @@ vortex-sparse = { workspace = true }
 vortex-utils = { workspace = true }
 vortex-zigzag = { workspace = true }
 vortex-zstd = { workspace = true, optional = true }
+vortex-temporal = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
