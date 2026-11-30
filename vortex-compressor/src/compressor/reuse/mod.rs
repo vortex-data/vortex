@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 
 use super::cascade::exact_uncompressed_size;
 use super::plan::CompressionPlan;
@@ -69,7 +70,10 @@ pub struct PlanReuse {
 
 impl Default for PlanReuse {
     fn default() -> Self {
-        Self::new(PlanReuseOptions::default())
+        Self {
+            options: PlanReuseOptions::default(),
+            state: Mutex::new(PlanReuseMode::Shared(None)),
+        }
     }
 }
 
@@ -141,20 +145,16 @@ enum Step {
 }
 
 impl PlanReuse {
-    /// Creates an empty `PlanReuse` with the given options.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the ratio deviation is outside the half-open interval `[0, 1)`.
-    pub fn new(options: PlanReuseOptions) -> Self {
-        assert!(
+    /// Creates an empty plan cache, rejecting ratio deviations outside `[0, 1)`.
+    pub fn try_new(options: PlanReuseOptions) -> VortexResult<Self> {
+        vortex_ensure!(
             (0.0..1.0).contains(&options.max_ratio_deviation),
             "ratio deviation must be in [0, 1)"
         );
-        Self {
+        Ok(Self {
             options,
-            state: Mutex::new(PlanReuseMode::Shared(None)),
-        }
+            ..Self::default()
+        })
     }
 
     /// Returns `true` if a plan has been recorded for replay.

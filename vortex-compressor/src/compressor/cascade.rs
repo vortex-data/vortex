@@ -619,10 +619,6 @@ impl CascadingCompressor {
 
         let data = ArrayAndStats::new(array, merged_opts);
 
-        if eligible_schemes.is_empty() {
-            return Ok(Selection::unchanged(data));
-        }
-
         let Some(selected) = self.choose_best_scheme_with_output(
             eligible_schemes,
             &data,

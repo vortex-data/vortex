@@ -132,12 +132,12 @@ struct PlanReuseTurn {
 }
 
 impl PlanReuseScope {
-    fn get_or_create(&self, dtype: &DType, options: PlanReuseOptions) -> Arc<PlanReuse> {
+    fn get_or_create(&self, dtype: &DType, initial: PlanReuse) -> Arc<PlanReuse> {
         Arc::clone(
             self.reuse
                 .lock()
                 .entry(dtype.clone())
-                .or_insert_with(|| Arc::new(PlanReuse::new(options))),
+                .or_insert_with(|| Arc::new(initial)),
         )
     }
 
@@ -289,9 +289,10 @@ impl LayoutStrategy for CompressingStrategy {
                 .await;
         };
 
+        let initial = PlanReuse::try_new(options)?;
         let (reuse, turn) = match ctx.plan_reuse_scope() {
-            Some(scope) => (scope.get_or_create(&dtype, options), scope.take_turn()),
-            None => (Arc::new(PlanReuse::new(options)), None),
+            Some(scope) => (scope.get_or_create(&dtype, initial), scope.take_turn()),
+            None => (Arc::new(initial), None),
         };
         let concurrency = self.concurrency.max(1);
         let compressed_stream = try_stream! {

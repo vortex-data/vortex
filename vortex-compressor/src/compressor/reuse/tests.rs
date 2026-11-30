@@ -152,10 +152,10 @@ fn ratio_drop_selects_again() -> VortexResult<()> {
 fn challenges_after_limit() -> VortexResult<()> {
     let _lock = LOCK.lock();
     let compressor = compressor();
-    let reuse = PlanReuse::new(PlanReuseOptions {
+    let reuse = PlanReuse::try_new(PlanReuseOptions {
         challenge_after: Some(1),
         ..PlanReuseOptions::default()
-    });
+    })?;
 
     let (_, estimates) = compress_counting(&compressor, &low_cardinality(0), &reuse)?;
     assert!(estimates > 0);
@@ -340,10 +340,10 @@ fn detached_chunks_commit_in_order() -> VortexResult<()> {
         &DetachedRootBScheme,
         &CompetitorScheme,
     ]);
-    let reuse = PlanReuse::new(PlanReuseOptions {
+    let reuse = PlanReuse::try_new(PlanReuseOptions {
         challenge_after: None,
         ..PlanReuseOptions::default()
-    });
+    })?;
     let input = low_cardinality(0);
 
     // Chunk 0 establishes IntDictScheme as the initial cached plan.
@@ -396,10 +396,10 @@ fn detached_chunks_commit_in_order() -> VortexResult<()> {
 fn detached_waves_preserve_challenge_cadence() -> VortexResult<()> {
     let _lock = LOCK.lock();
     let compressor = compressor();
-    let reuse = PlanReuse::new(PlanReuseOptions {
+    let reuse = PlanReuse::try_new(PlanReuseOptions {
         challenge_after: Some(8),
         ..PlanReuseOptions::default()
-    });
+    })?;
 
     // Establish the initial plan from chunk 0 (as the layout writer does before wave batching).
     let chunk0 = reuse.next_chunk();
@@ -786,10 +786,10 @@ fn child_replan_persists_across_compress_reusing() -> VortexResult<()> {
         &ChildBScheme,
         &CompetitorScheme,
     ]);
-    let reuse = PlanReuse::new(PlanReuseOptions {
+    let reuse = PlanReuse::try_new(PlanReuseOptions {
         max_ratio_deviation: 0.1,
         challenge_after: None,
-    });
+    })?;
     let input = low_cardinality(0);
 
     // Chunk 0 plans CascadeRootScheme -> ChildAScheme.
@@ -835,10 +835,10 @@ fn child_deviation_keeps_smaller_and_preserves_winning_subtree() -> VortexResult
         &GrandchildAScheme,
         &GrandchildBScheme,
     ]);
-    let reuse = PlanReuse::new(PlanReuseOptions {
+    let reuse = PlanReuse::try_new(PlanReuseOptions {
         max_ratio_deviation: 0.1,
         challenge_after: None,
-    });
+    })?;
     let input = low_cardinality(0);
     let mut ctx = SESSION.create_execution_ctx();
 
@@ -923,4 +923,15 @@ fn child_deviation_keeps_smaller_and_preserves_winning_subtree() -> VortexResult
     assert_eq!(GRANDCHILD_FALLBACK_CALLS.load(Ordering::SeqCst), 1);
 
     Ok(())
+}
+
+#[test]
+fn rejects_invalid_ratio_deviation() {
+    for value in [-0.01, 1.0, f64::NAN] {
+        let options = PlanReuseOptions {
+            max_ratio_deviation: value,
+            ..PlanReuseOptions::default()
+        };
+        assert!(PlanReuse::try_new(options).is_err());
+    }
 }
