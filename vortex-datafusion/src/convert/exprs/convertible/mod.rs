@@ -165,34 +165,12 @@ impl<'a> ConvertibleCtx<'a> {
         }
     }
 
-    /// Imports a literal, using `operand_field` only when the literal has no extension metadata.
+    /// Imports one scalar through the session's Arrow plugins.
     ///
-    /// The literal keeps its Arrow dtype, so different storage types or timestamp units still fail
-    /// the comparison's dtype check. Explicit metadata, including an unknown extension, is preserved.
-    /// The inherited extension name and payload both come from `operand_field`, including an absent
-    /// payload, so the import cannot combine metadata from two different types.
-    pub fn import_literal_for_operand(
-        &self,
-        literal: &df_expr::Literal,
-        operand_field: &Field,
-    ) -> DFResult<Option<Scalar>> {
-        let field = literal.return_field(self.schema)?;
-        if field.extension_type_name().is_some() || operand_field.extension_type_name().is_none() {
-            return self.import_literal(literal, &field);
-        }
-
-        let mut field = field.as_ref().clone();
-        for key in [EXTENSION_TYPE_NAME_KEY, EXTENSION_TYPE_METADATA_KEY] {
-            field.metadata_mut().remove(key);
-            if let Some(value) = operand_field.metadata().get(key) {
-                field.metadata_mut().insert(key, value.clone());
-            }
-        }
-
-        self.import_literal(literal, &field)
-    }
-
-    /// Imports one scalar through the session's Arrow plugins, preserving `field`'s metadata.
+    /// If the literal has no extension name, it can inherit the extension name and payload
+    /// from `type_hint`. Inheriting a name with no payload clears any stale payload on the literal.
+    /// The literal keeps its Arrow storage type and any explicitly named extension, including
+    /// unknown extensions.
     ///
     /// A literal that the plugins reject stays in DataFusion, including when a plugin accepts the
     /// field but rejects the value.
@@ -203,8 +181,23 @@ impl<'a> ConvertibleCtx<'a> {
     pub fn import_literal(
         &self,
         literal: &df_expr::Literal,
-        field: &Field,
+        type_hint: Option<&Field>,
     ) -> DFResult<Option<Scalar>> {
+        let mut field = literal.return_field(self.schema)?;
+        if let Some(hint) = type_hint
+            && field.extension_type_name().is_none()
+            && hint.extension_type_name().is_some()
+        {
+            let metadata = Arc::make_mut(&mut field).metadata_mut();
+            for key in [EXTENSION_TYPE_NAME_KEY, EXTENSION_TYPE_METADATA_KEY] {
+                if let Some(value) = hint.metadata().get(key) {
+                    metadata.insert(key, value.clone());
+                } else {
+                    metadata.remove(key);
+                }
+            }
+        }
+        let field = field.as_ref();
         let array = literal.value().to_array()?;
         if array.len() != 1 {
             return Err(exec_datafusion_err!(

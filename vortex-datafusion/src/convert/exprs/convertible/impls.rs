@@ -307,7 +307,7 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
                         "Wrong number of converted binary operands: {n}"
                     ));
                 };
-                let Some(right) = ctx.import_literal_for_operand(&right.0, &right.1)? else {
+                let Some(right) = ctx.import_literal(&right.0, Some(&right.1))? else {
                     return Ok(None);
                 };
                 let right = lit(right);
@@ -319,7 +319,7 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
                         "Wrong number of converted binary operands: {n}"
                     ));
                 };
-                let Some(left) = ctx.import_literal_for_operand(&left.0, &left.1)? else {
+                let Some(left) = ctx.import_literal(&left.0, Some(&left.1))? else {
                     return Ok(None);
                 };
                 let left = lit(left);
@@ -459,13 +459,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLiteral {
         ctx: &Ctx,
         type_hint: Option<&Field>,
     ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
-        let scalar = match type_hint {
-            Some(field) => ctx.import_literal_for_operand(expr, field)?,
-            None => {
-                let field = expr.return_field(ctx.schema)?;
-                ctx.import_literal(expr, &field)?
-            }
-        };
+        let scalar = ctx.import_literal(expr, type_hint)?;
         Ok(scalar.map(|scalar| (Vec::new(), Self { scalar })))
     }
 
@@ -779,7 +773,7 @@ impl<'a> BuiltInConverter<'a> for ConvertInList {
         let elements = literals
             .flatten()
             .unique()
-            .map(|literal| ctx.import_literal_for_operand(literal, &field))
+            .map(|literal| ctx.import_literal(literal, Some(&field)))
             .collect::<DFResult<Option<Vec<_>>>>()?;
 
         let mut children = vec![Child::new(expr.expr())];
