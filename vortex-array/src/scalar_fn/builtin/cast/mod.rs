@@ -10,7 +10,6 @@ use std::fmt::Formatter;
 pub use kernel::*;
 use prost::Message;
 pub(crate) use temporal::TemporalCast;
-pub(crate) use temporal::TemporalCastSupport;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
