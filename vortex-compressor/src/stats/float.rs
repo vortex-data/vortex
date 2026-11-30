@@ -236,8 +236,7 @@ where
             runs += u32::from(count_transitions(&prev, chunk));
             prev = chunk[63];
         }
-        // Floats are not forward filled like integers, since a filled NaN would add a run.
-        // The valid values are gathered first, so their changes are counted branch-free.
+        // Gather the valid values first so transitions are counted branch-free over valid rows.
         _ => {
             let mut gathered = *chunk;
             let mut n = 0;
