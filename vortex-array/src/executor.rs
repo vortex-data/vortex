@@ -42,6 +42,7 @@ use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::block::BlockOp;
 use crate::block::FusedChain;
 use crate::block::MAX_UNFUSED_LEN;
+use crate::block::edits_output;
 use crate::block::fusable_ptype;
 use crate::builders::ArrayBuilder;
 use crate::builders::builder_with_capacity_in;
@@ -525,7 +526,9 @@ fn try_fuse(
     // building the source.
     let standalone = op.fuse_standalone(child.len())
         || stack.iter().rev().nth(1).is_some_and(|frame| frame.fuse);
-    if !standalone && !op.prefers_output() {
+    let parent = &stack.last().vortex_expect("the op's frame").parent_array;
+    let edits_output = edits_output(op.as_ref()) && fusable_ptype(parent) == fusable_ptype(&child);
+    if !standalone && !edits_output {
         stack.last_mut().vortex_expect("the op's frame").fuse = false;
         return Ok(Err(child));
     }
