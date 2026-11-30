@@ -19,10 +19,15 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::serde::SerializeOptions;
+use vortex_array::serde::SerializedArray;
 use vortex_array::validity::Validity;
+use vortex_arrow::ArrowSessionExt;
+use vortex_arrow::ExecuteArrowExt;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_session::registry::ReadContext;
 
 use crate::Pco;
 use crate::PcoArrayExt;
@@ -66,6 +71,46 @@ fn test_compress_decompress() {
         PrimitiveArray::from_iter(Vec::<i32>::new()),
         &mut ctx
     );
+}
+
+#[test]
+fn test_serde() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let data: PrimitiveArray = (0i32..1_000_000).collect();
+    let pco = Pco::from_primitive(data.as_view(), 3, 100, &mut ctx)?.into_array();
+
+    let context = ArrayContext::empty();
+
+    let bytes = pco
+        .serialize(
+            &context,
+            &SESSION,
+            &SerializeOptions {
+                offset: 0,
+                include_padding: true,
+            },
+        )?
+        .into_iter()
+        .flat_map(|x| x.into_iter())
+        .collect::<BufferMut<u8>>()
+        .freeze();
+
+    let parts = SerializedArray::try_from(bytes)?;
+    let decoded = parts.decode(
+        &DType::Primitive(PType::I32, Nullability::NonNullable),
+        1_000_000,
+        &ReadContext::new(context.to_ids()),
+        &SESSION,
+    )?;
+    let data_type = SESSION.arrow().to_arrow_field("", data.dtype())?;
+    let pco_arrow = pco.execute_arrow(Some(&data_type), &mut ctx)?;
+    let decoded_arrow = decoded.execute_arrow(Some(&data_type), &mut ctx)?;
+    let expected_arrow = data
+        .into_array()
+        .execute_arrow(Some(&data_type), &mut ctx)?;
+    assert_eq!(pco_arrow.as_ref(), expected_arrow.as_ref());
+    assert_eq!(decoded_arrow.as_ref(), expected_arrow.as_ref());
+    Ok(())
 }
 
 #[test]

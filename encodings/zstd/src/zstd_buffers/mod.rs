@@ -752,6 +752,37 @@ mod tests {
     }
 
     #[test]
+    fn test_scalar_at_and_repeated_probe() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        for input in [
+            make_primitive_array(),
+            make_nullable_primitive_array(),
+            make_varbinview_array(),
+            make_nullable_varbinview_array(),
+        ] {
+            let compressed = ZstdBuffers::compress(&input, 3, &SESSION)?.into_array();
+
+            for i in 0..input.len() {
+                assert_eq!(
+                    compressed.execute_scalar(i, &mut ctx)?,
+                    input.execute_scalar(i, &mut ctx)?,
+                    "scalar_at row {i}"
+                );
+            }
+
+            let mut probe = compressed.repeated_probe();
+            for i in (0..input.len()).rev() {
+                assert_eq!(
+                    probe.execute_scalar(i, &mut ctx)?,
+                    input.execute_scalar(i, &mut ctx)?,
+                    "repeated_probe row {i}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_decode_plan_happy_path() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         for input in [

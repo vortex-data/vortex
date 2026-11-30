@@ -32,7 +32,14 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::compute::conformance::cast::test_cast_conformance;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::optimizer::ArrayOptimizer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::ZigZagArray;
@@ -43,6 +50,37 @@ mod tests {
         crate::initialize(&session);
         session
     });
+
+    #[test]
+    fn test_cast_zigzag_preserves_encoding() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::from_iter([-100i32, -50, 0, 25, 100]);
+        let zigzag = zigzag_encode(values.as_view())?;
+
+        let widened = zigzag
+            .clone()
+            .into_array()
+            .cast(DType::Primitive(PType::I64, Nullability::NonNullable))?
+            .optimize_ctx(&SESSION)?;
+        assert_eq!(widened.encoding_id().as_ref(), "vortex.zigzag");
+        assert_arrays_eq!(
+            widened,
+            PrimitiveArray::from_iter([-100i64, -50, 0, 25, 100]),
+            &mut ctx
+        );
+
+        let narrowed = zigzag
+            .into_array()
+            .cast(DType::Primitive(PType::I16, Nullability::NonNullable))?
+            .optimize_ctx(&SESSION)?;
+        assert_eq!(narrowed.encoding_id().as_ref(), "vortex.zigzag");
+        assert_arrays_eq!(
+            narrowed,
+            PrimitiveArray::from_iter([-100i16, -50, 0, 25, 100]),
+            &mut ctx
+        );
+        Ok(())
+    }
 
     #[rstest]
     #[case(zigzag_encode(PrimitiveArray::from_iter([-100i32, -50, -1, 0, 1, 50, 100]).as_view()).unwrap())]

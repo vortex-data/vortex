@@ -1546,18 +1546,13 @@ mod tests {
                 ));
             }
         };
-        let sample_lengths = |total: usize| {
-            (0..total.min(128))
-                .chain((128..total.saturating_sub(16)).step_by(17))
-                .chain(total.saturating_sub(16).max(128.min(total))..total)
-        };
         let (metadata, value) = (metadata.resolved_views(), value.resolved_views());
         for idx in 0..rows.len() {
             let (metadata, value) = (metadata.bytes(idx), value.bytes(idx));
-            for len in sample_lengths(value.len()) {
+            for len in 0..value.len() {
                 extract_damaged(metadata, &value[..len]);
             }
-            for len in sample_lengths(metadata.len()) {
+            for len in 0..metadata.len() {
                 extract_damaged(&metadata[..len], value);
             }
             for bit in 0..value.len().min(64) * 8 {

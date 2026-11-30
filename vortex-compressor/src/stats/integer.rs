@@ -1122,6 +1122,54 @@ mod tests {
         });
     }
 
+    /// Deterministic boundary matrix covering lengths 1, 64, and 40 chunks + tail across all
+    /// integer widths and run-length, range, null-pattern, distinct-count, and cached-bounds axes.
+    #[test]
+    fn test_integer_stats_boundary_matrix() -> VortexResult<()> {
+        for ptype in [
+            PType::U8,
+            PType::U16,
+            PType::U32,
+            PType::U64,
+            PType::I8,
+            PType::I16,
+            PType::I32,
+            PType::I64,
+        ] {
+            for len in [1usize, 64, 64 * 40 + 17] {
+                for run_len in [1usize, 3, 100] {
+                    for range in [5i64, 300, 1_000_000] {
+                        let raw: Vec<i64> = (0..len)
+                            .map(|i| ((i / run_len) as i64).wrapping_mul(7919) % range - range / 3)
+                            .collect();
+                        for null_every in [None, Some(2usize), Some(9), Some(1000)] {
+                            let valid = null_every.map(|n| {
+                                (0..len)
+                                    .map(|i| i % n != 0 && !(128..192).contains(&i))
+                                    .collect::<Vec<_>>()
+                            });
+                            for (count_distinct, cached_bounds) in
+                                [(false, false), (false, true), (true, false), (true, true)]
+                            {
+                                match_each_integer_ptype!(ptype, |T| {
+                                    let values: Vec<T> = raw.iter().map(|&x| x as T).collect();
+                                    check_typed_int_against_naive(
+                                        values,
+                                        valid.clone(),
+                                        0,
+                                        count_distinct,
+                                        cached_bounds,
+                                    )?;
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_integer_stats_edge_cases() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
