@@ -369,7 +369,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_aggregateFromReadable(
             throw_runtime!("null session pointer");
         }
         // SAFETY: Java keeps the Session that owns this pointer reachable through the call.
-        let session = unsafe { session_ref(session_ptr) };
+        let session = unsafe { session_ref(session_ptr) }?;
         let file = open_readable_file(env, session, &readable, &name, length, false)?;
         let kinds = env.convert_byte_array(&kinds)?;
         let count = columns.len(env)?;
