@@ -29,7 +29,6 @@ use vortex_fuzz::RUNTIME;
 use vortex_fuzz::SESSION;
 use vortex_fuzz::file::FuzzFileAction;
 use vortex_fuzz::file::has_duplicate_field_names;
-use vortex_fuzz::file::has_nullable_struct;
 use vortex_fuzz::variant::VariantRow;
 
 // The default WriteStrategyBuilder row block size.
@@ -103,8 +102,7 @@ impl FileRoundTrip {
                 (array, split_at, None, None, SESSION.write_options())
             }
         };
-        if has_nullable_struct(array_data.dtype()) || has_duplicate_field_names(array_data.dtype())
-        {
+        if has_duplicate_field_names(array_data.dtype()) {
             return false;
         }
 
