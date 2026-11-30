@@ -69,12 +69,8 @@ def parse_issue(issue: dict) -> FuzzerIssue | None:
     body = issue.get("body", "")
 
     target_match = re.search(r" in (\w+)$", issue.get("title", "").strip())
-    crash_file_match = re.search(
-        r"(?:\*\*)?Crash File(?:\*\*)?:\s*`([^`]+)`", body
-    )
-    artifact_url_match = re.search(
-        r"(?:\*\*)?Crash Artifact(?:\*\*)?:\s*(https://\S+)", body
-    )
+    crash_file_match = re.search(r"(?:\*\*)?Crash File(?:\*\*)?:\s*`([^`]+)`", body)
+    artifact_url_match = re.search(r"(?:\*\*)?Crash Artifact(?:\*\*)?:\s*(https://\S+)", body)
 
     if not target_match or not crash_file_match:
         return None
