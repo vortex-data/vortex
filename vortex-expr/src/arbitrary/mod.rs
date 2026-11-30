@@ -32,6 +32,8 @@
 //! }
 //! ```
 
+use std::iter;
+
 use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
 use vortex_array::dtype::DType;
@@ -44,7 +46,6 @@ use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 
 use crate::Expression;
@@ -207,11 +208,9 @@ impl Synthesizer {
         self
     }
 
-    /// Ids of the scalar functions this synthesizer can produce, leaves included.
+    /// Ids of the scalar functions this synthesizer can produce: the literal leaf and every hook.
     pub fn function_ids(&self) -> impl Iterator<Item = ScalarFnId> + '_ {
-        [ScalarFnVTable::id(&Literal), ScalarFnVTable::id(&GetItem)]
-            .into_iter()
-            .chain(self.hooks.iter().map(|hook| hook.fn_id()))
+        iter::once(ScalarFnVTable::id(&Literal)).chain(self.hooks.iter().map(|hook| hook.fn_id()))
     }
 
     /// Field paths of the scope with their dtypes.
@@ -403,6 +402,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::scalar_fn::builtin::get_item::GetItem;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
 
@@ -451,6 +451,16 @@ mod tests {
             .collect()
     }
 
+    /// Whether `expr` reads a field of a synthesized struct, rather than of a scope path.
+    fn reads_computed_field(expr: &Expression) -> bool {
+        let computed = expr.as_opt::<GetItem>().is_some()
+            && !expr
+                .children()
+                .iter()
+                .all(|child| child.is_root() || child.as_opt::<GetItem>().is_some());
+        computed || expr.children().iter().any(reads_computed_field)
+    }
+
     fn collect_ids(expr: &Expression, ids: &mut BTreeSet<String>) {
         if let Expression::Scalar { scalar_fn, .. } = expr {
             ids.insert(scalar_fn.id().to_string());
@@ -465,6 +475,7 @@ mod tests {
         let scope = scope();
         let synthesizer = Synthesizer::new(&scope).with_fallible();
         let mut ids = BTreeSet::new();
+        let mut computed_field = false;
         for seed in 0..500usize {
             let bytes = entropy(seed as u64);
             let mut u = Unstructured::new(&bytes);
@@ -479,7 +490,9 @@ mod tests {
             assert_eq!(expr.return_dtype(&scope)?, target, "{expr}");
             assert_eq!(expr.bind(&scope)?.dtype(), &target, "{expr}");
             collect_ids(&expr, &mut ids);
+            computed_field |= reads_computed_field(&expr);
         }
+        assert!(computed_field, "get_item never read a synthesized struct");
         for id in synthesizer.function_ids() {
             assert!(
                 ids.contains(id.as_str()),
