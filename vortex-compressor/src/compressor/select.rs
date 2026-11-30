@@ -17,6 +17,7 @@ use crate::scheme::EstimateScore;
 use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
+use crate::scheme::SchemeId;
 use crate::stats::ArrayAndStats;
 use crate::trace;
 
@@ -198,6 +199,14 @@ impl CascadingCompressor {
                 output: default_output,
             }),
         })
+    }
+
+    /// Returns `true` if `id` is registered on this compressor and is not excluded under `ctx`.
+    pub fn is_scheme_allowed(&self, id: SchemeId, ctx: &CompressorContext) -> bool {
+        let Some(&scheme) = self.schemes.iter().find(|s| s.id() == id) else {
+            return false;
+        };
+        !self.is_excluded(scheme, ctx)
     }
 
     // TODO(connor): Lots of room for optimization here.

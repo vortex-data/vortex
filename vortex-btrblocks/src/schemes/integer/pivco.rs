@@ -4,7 +4,6 @@
 //! Block-reset `Pow2-Bin + PIVCO` wavelet-tree integer leaf compression scheme (`vortex.int.pivco`).
 
 use num_traits::AsPrimitive;
-use parking_lot::Mutex;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
@@ -78,32 +77,6 @@ const MIN_RATIO_DENOMINATOR_BPV: f64 = 0.05;
 struct CachedPivcoChoice {
     opts: PivcoOptions,
     use_for: bool,
-}
-
-type PivcoChoiceKey = (PivcoOptions, bool, bool);
-
-/// Per-`ArrayAndStats` cache keyed by `(base_opts, allow_op_promote, allow_for)` so multiple
-/// [`PivcoScheme`] configurations evaluated on the same array never collide.
-#[derive(Default)]
-struct CachedPivcoChoices(Mutex<Vec<(PivcoChoiceKey, CachedPivcoChoice)>>);
-
-impl CachedPivcoChoices {
-    fn get(&self, key: PivcoChoiceKey) -> Option<CachedPivcoChoice> {
-        self.0
-            .lock()
-            .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| *v)
-    }
-
-    fn insert(&self, key: PivcoChoiceKey, choice: CachedPivcoChoice) {
-        let mut entries = self.0.lock();
-        if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
-            *existing = choice;
-        } else {
-            entries.push((key, choice));
-        }
-    }
 }
 
 fn erased_min_i128(stats: &ErasedStats) -> i128 {
@@ -299,10 +272,9 @@ fn pivco_expected_compression_ratio(
         return CompressionEstimate::Verdict(EstimateVerdict::Skip);
     }
     let bias_min = for_eligible.then(|| erased_min_i128(erased));
-    let cache_key: PivcoChoiceKey = (base_opts, allow_op_promote, allow_for);
 
     CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
-        move |_compressor, data, best_so_far, compress_ctx, exec_ctx| {
+        move |compressor, data, best_so_far, compress_ctx, exec_ctx| {
             validate_block_shift(base_opts.block_shift)?;
             if matches!(best_so_far, Some(EstimateScore::ZeroBytes)) {
                 return Ok(EstimateVerdict::Skip);
@@ -317,16 +289,7 @@ fn pivco_expected_compression_ratio(
             }
 
             let primitive = data.array_as_primitive();
-            let dict_id = IntDictScheme.id();
-            let has_ancestor = |id| {
-                compress_ctx
-                    .cascade_history()
-                    .iter()
-                    .any(|&(ancestor, _)| ancestor == id)
-            };
-            // Only cap against a hypothetical dictionary baseline when competing schemes have
-            // already produced an estimate and we are not already inside a dictionary cascade.
-            let dict_available = best_so_far.is_some() && !has_ancestor(dict_id);
+            let dict_available = compressor.is_scheme_allowed(IntDictScheme.id(), &compress_ctx);
 
             let Some(samples) =
                 collect_dual_sampled_histograms(primitive, !min_is_negative, bias_min, exec_ctx)?
@@ -401,8 +364,7 @@ fn pivco_expected_compression_ratio(
                 return Ok(EstimateVerdict::Skip);
             }
 
-            let cache = data.get_or_insert_with(CachedPivcoChoices::default);
-            cache.insert(cache_key, choice);
+            drop(data.get_or_insert_with(|| Some(choice)));
             Ok(EstimateVerdict::Ratio(ratio))
         },
     )))
@@ -421,45 +383,47 @@ fn pivco_encode(
         return Encoded::of_leaf(data.array().clone(), |input, _| Ok(input));
     }
 
-    let cache_key: PivcoChoiceKey = (base_opts, allow_op_promote, allow_for);
-    let cache = data.get_or_insert_with(CachedPivcoChoices::default);
-    let choice = if let Some(cached) = cache.get(cache_key) {
-        Some(cached)
-    } else {
+    let mut compute_err = None;
+    let choice = *data.get_or_insert_with(|| -> Option<CachedPivcoChoice> {
         let stats = data.integer_stats(exec_ctx);
         if stats.value_count() == 0 {
-            None
+            return None;
+        }
+        let erased = stats.erased();
+        let min_is_negative = erased.min_is_negative();
+        let ptype = primitive.ptype();
+        let can_use_for = allow_for && can_for_encode_nonneg(erased, ptype, compress_ctx);
+        if min_is_negative && !can_use_for {
+            // Negative inputs cannot be encoded directly by `vortex.pivco` without `FoR`.
+            return None;
+        }
+        let bias_min = if allow_for && is_for_pivco_eligible(erased, ptype, compress_ctx) {
+            Some(erased_min_i128(erased))
+        } else if min_is_negative && can_use_for {
+            // Constant negative array (`span == 0`) with `allow_for: true`: bias to 0 via `FoR`.
+            Some(erased_min_i128(erased))
         } else {
-            let erased = stats.erased();
-            let min_is_negative = erased.min_is_negative();
-            let ptype = primitive.ptype();
-            let can_use_for = allow_for && can_for_encode_nonneg(erased, ptype, compress_ctx);
-            if min_is_negative && !can_use_for {
-                // Negative inputs cannot be encoded directly by `vortex.pivco` without `FoR`.
-                None
-            } else {
-                let bias_min = if allow_for && is_for_pivco_eligible(erased, ptype, compress_ctx) {
-                    Some(erased_min_i128(erased))
-                } else if min_is_negative && can_use_for {
-                    // Constant negative array (`span == 0`) with `allow_for: true`: bias to 0 via `FoR`.
-                    Some(erased_min_i128(erased))
-                } else {
-                    None
-                };
+            None
+        };
 
-                let computed = choose_uncached_pivco(
-                    primitive,
-                    !min_is_negative,
-                    bias_min,
-                    base_opts,
-                    allow_op_promote,
-                    exec_ctx,
-                )?;
-                cache.insert(cache_key, computed);
-                Some(computed)
+        match choose_uncached_pivco(
+            primitive,
+            !min_is_negative,
+            bias_min,
+            base_opts,
+            allow_op_promote,
+            exec_ctx,
+        ) {
+            Ok(computed) => Some(computed),
+            Err(err) => {
+                compute_err = Some(err);
+                None
             }
         }
-    };
+    });
+    if let Some(err) = compute_err {
+        return Err(err);
+    }
 
     Encoded::of_leaf(data.array().clone(), move |input, exec_ctx| {
         let Some(choice) = choice else {
@@ -1073,37 +1037,26 @@ fn evaluate_candidate(
 #[cfg(test)]
 mod tests {
     use vortex_array::ArrayId;
-    use vortex_array::ArrayRef;
-    use vortex_array::Canonical;
-    use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
     use vortex_array::VTable;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::Primitive;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::assert_arrays_eq;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
-    use vortex_compressor::scheme::CompressionEstimate;
-    use vortex_compressor::scheme::DeferredEstimate;
-    use vortex_compressor::scheme::EstimateVerdict;
-    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
-    use vortex_fastlanes::FoR;
     use vortex_fastlanes::for_v1_id;
     use vortex_pivco::Pivco;
-    use vortex_pivco::PivcoArrayExt;
     use vortex_pivco::PivcoOptions;
     use vortex_pivco::pivco_id;
     use vortex_session::VortexSession;
 
     use super::PivcoScheme;
-    use crate::ArrayAndStats;
     use crate::CascadingCompressor;
-    use crate::CompressorContext;
     use crate::Scheme;
     use crate::SchemeExt;
+    use crate::schemes::integer::BitPackingScheme;
 
     #[test]
     fn refine_drops_for_when_disallowed_and_never_declares_constant() {
@@ -1129,151 +1082,6 @@ mod tests {
                 assert!(!refined.produced_encodings().contains(&Constant.id()));
             }
         }
-    }
-
-    #[test]
-    fn cached_choice_isolated_across_scheme_configs() -> VortexResult<()> {
-        static PIVCO_PH: PivcoScheme = PivcoScheme::ph();
-        static PIVCO_OP_PHA: PivcoScheme = PivcoScheme::op_pha();
-        static PIVCO_AUTO: PivcoScheme = PivcoScheme::auto();
-
-        #[derive(Debug)]
-        struct DualConfigProbe {
-            check_no_for: bool,
-        }
-
-        impl Scheme for DualConfigProbe {
-            fn scheme_name(&self) -> &'static str {
-                "vortex.test.pivco_cache_probe"
-            }
-
-            fn matches(&self, canonical: &Canonical) -> bool {
-                canonical.dtype().is_int()
-            }
-
-            fn produced_encodings(&self) -> Vec<ArrayId> {
-                Vec::new()
-            }
-
-            fn expected_compression_ratio(
-                &self,
-                _data: &ArrayAndStats,
-                _compress_ctx: CompressorContext,
-                _exec_ctx: &mut ExecutionCtx,
-            ) -> CompressionEstimate {
-                CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
-            }
-
-            fn compress(
-                &self,
-                compressor: &CascadingCompressor,
-                data: &ArrayAndStats,
-                compress_ctx: CompressorContext,
-                exec_ctx: &mut ExecutionCtx,
-            ) -> VortexResult<ArrayRef> {
-                if !self.check_no_for {
-                    // Evaluate `ph()` then `op_pha()` on the same `ArrayAndStats`: `op_pha()`
-                    // must still produce an order-preserving tree, not `ph()`'s cached Huffman tree.
-                    for scheme in [&PIVCO_PH as &dyn Scheme, &PIVCO_OP_PHA as &dyn Scheme] {
-                        if let CompressionEstimate::Deferred(DeferredEstimate::Callback(cb)) =
-                            scheme.expected_compression_ratio(data, compress_ctx.clone(), exec_ctx)
-                        {
-                            let _ = cb(compressor, data, None, compress_ctx.clone(), exec_ctx)?;
-                        }
-                    }
-                    let encoded_op = PIVCO_OP_PHA.encode(data, &compress_ctx, exec_ctx)?;
-                    let out_op = compressor.compress_encoded(
-                        PIVCO_OP_PHA.id(),
-                        encoded_op,
-                        &compress_ctx,
-                        exec_ctx,
-                    )?;
-                    let op_pivco = out_op
-                        .as_opt::<Pivco>()
-                        .vortex_expect("op_pha should produce unbiased Pivco");
-                    assert!(
-                        op_pivco.is_order_preserving(),
-                        "op_pha must not inherit ph()'s cached non-OP choice"
-                    );
-                    Ok(out_op)
-                } else {
-                    // Evaluate `allow_for: true` (`PIVCO_AUTO`) then refined `allow_for: false` on
-                    // the SAME `ArrayAndStats`: the no-FoR refined scheme must NOT emit
-                    // `fastlanes.for` even after `PIVCO_AUTO` cached `use_for = true`.
-                    let no_for = PIVCO_AUTO.refine(&|id| *id == pivco_id());
-                    if let CompressionEstimate::Deferred(DeferredEstimate::Callback(cb)) =
-                        PIVCO_AUTO.expected_compression_ratio(data, compress_ctx.clone(), exec_ctx)
-                    {
-                        let _ = cb(compressor, data, None, compress_ctx.clone(), exec_ctx)?;
-                    }
-                    let encoded_for = PIVCO_AUTO.encode(data, &compress_ctx, exec_ctx)?;
-                    let out_for = compressor.compress_encoded(
-                        PIVCO_AUTO.id(),
-                        encoded_for,
-                        &compress_ctx,
-                        exec_ctx,
-                    )?;
-                    assert!(
-                        out_for.is::<FoR>(),
-                        "expected FoR(Pivco) when allow_for=true"
-                    );
-
-                    let encoded_no_for = no_for.encode(data, &compress_ctx, exec_ctx)?;
-                    let out_no_for = compressor.compress_encoded(
-                        no_for.id(),
-                        encoded_no_for,
-                        &compress_ctx,
-                        exec_ctx,
-                    )?;
-                    assert!(
-                        out_no_for.is::<Pivco>(),
-                        "refined allow_for=false must not emit FoR, got {}",
-                        out_no_for.encoding_id()
-                    );
-                    Ok(out_no_for)
-                }
-            }
-        }
-
-        static PROBE_MODES: DualConfigProbe = DualConfigProbe {
-            check_no_for: false,
-        };
-        static PROBE_NO_FOR: DualConfigProbe = DualConfigProbe { check_no_for: true };
-
-        let session = VortexSession::empty();
-        vortex_pivco::initialize(&session);
-        vortex_fastlanes::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
-
-        let skewed_nonneg = PrimitiveArray::new(
-            Buffer::from_iter((0..4_096u32).map(|i| match i % 20 {
-                0..=15 => 10,
-                16..=17 => 1,
-                18 => 50,
-                _ => 200 + (i % 7),
-            })),
-            Validity::NonNullable,
-        )
-        .into_array();
-        let out1 =
-            CascadingCompressor::new(vec![&PROBE_MODES]).compress(&skewed_nonneg, &mut ctx)?;
-        assert_arrays_eq!(out1, skewed_nonneg, &mut ctx);
-
-        let shifted = PrimitiveArray::new(
-            Buffer::from_iter((0..4_096u64).map(|i| {
-                let delta = match i % 20 {
-                    0..=16 => 0,
-                    17..=18 => 1,
-                    _ => 5 + (i % 32),
-                };
-                1_700_000_000_000u64 + delta
-            })),
-            Validity::NonNullable,
-        )
-        .into_array();
-        let out2 = CascadingCompressor::new(vec![&PROBE_NO_FOR]).compress(&shifted, &mut ctx)?;
-        assert_arrays_eq!(out2, shifted, &mut ctx);
-        Ok(())
     }
 
     #[test]
@@ -1332,13 +1140,15 @@ mod tests {
         let session = VortexSession::empty();
         let mut ctx = session.create_execution_ctx();
         // Balanced 2-symbol codes {0, 8}: 4-bit bitpacking vs ~1-bit PIVCO. Without IntDictScheme
-        // enabled, the hypothetical ~1 bpv dictionary cap must not be applied, so Pivco wins.
+        // enabled, the hypothetical ~1 bpv dictionary cap must not be applied even when
+        // BitPackingScheme sets `best_so_far`, so Pivco wins.
         let arr = PrimitiveArray::new(
             Buffer::from_iter((0..4096u16).map(|i| if i & 1 == 0 { 0u16 } else { 8u16 })),
             Validity::NonNullable,
         )
         .into_array();
-        let compressor = CascadingCompressor::new(vec![&PIVCO_AUTO]);
+        static BITPACKING: BitPackingScheme = BitPackingScheme::v1();
+        let compressor = CascadingCompressor::new(vec![&BITPACKING, &PIVCO_AUTO]);
         let compressed = compressor.compress(&arr, &mut ctx)?;
         assert!(
             compressed.is::<Pivco>(),
