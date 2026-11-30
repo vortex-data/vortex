@@ -521,8 +521,9 @@ fn try_fuse(
         return Ok(Err(child));
     };
     // An op that declines a program on its own still fuses under a fusing grandparent, or when
-    // it edits the output that a source decodes into directly. Decide what can be decided before
-    // building the source.
+    // it edits the output that a source decodes into directly. The grandparent's frame already
+    // says whether it has an op: it was built when this op's array reached it as a spine child.
+    // Decide what can be decided before building the source.
     let standalone = op.fuse_standalone(child.len())
         || stack.iter().rev().nth(1).is_some_and(|frame| frame.fuse);
     let parent = &stack.last().vortex_expect("the op's frame").parent_array;
