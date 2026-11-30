@@ -35,7 +35,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
-use super::CompressionProbe;
 use super::constant;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
@@ -180,8 +179,8 @@ impl CascadingCompressor {
         self.compress_with_ctx(array, CompressorContext::new(), exec_ctx)
     }
 
-    /// Runs ordinary scheme selection on a sample. For a leaf whose winning scheme cannot
-    /// produce any of the requested wire IDs, returns its estimated size when available.
+    /// Returns the compressed byte count and the encoded sample when materialized. For a leaf
+    /// whose winning scheme cannot produce a requested wire ID, the byte count may be an estimate.
     /// Competing measured trials still compare actual sizes, and nested arrays compress normally.
     ///
     /// # Errors
@@ -192,13 +191,13 @@ impl CascadingCompressor {
         array: &ArrayRef,
         encodings: &[ArrayId],
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<CompressionProbe> {
+    ) -> VortexResult<(u64, Option<ArrayRef>)> {
         let canonical = array
             .clone()
             .execute::<CanonicalValidity>(exec_ctx)?
             .0
             .compact(exec_ctx)?;
-        match canonical {
+        let compressed = match canonical {
             leaf @ (Canonical::Bool(_)
             | Canonical::Primitive(_)
             | Canonical::Decimal(_)
@@ -210,19 +209,16 @@ impl CascadingCompressor {
                     CompressorContext::new(),
                     exec_ctx,
                 )? {
-                    Selection::Compressed(compressed) => {
-                        Ok(CompressionProbe::Compressed(compressed))
+                    Selection::Compressed(compressed) => compressed,
+                    Selection::Estimated(bytes) => return Ok((bytes, None)),
+                    Selection::Unchanged(array, _) => {
+                        return Ok((exact_uncompressed_size(&array, exec_ctx)?, None));
                     }
-                    Selection::Estimated(bytes) => Ok(CompressionProbe::EstimatedBytes(bytes)),
-                    Selection::Unchanged(array, _) => Ok(CompressionProbe::EstimatedBytes(
-                        exact_uncompressed_size(&array, exec_ctx)?,
-                    )),
                 }
             }
-            other => self
-                .compress_canonical(other, CompressorContext::new(), exec_ctx)
-                .map(CompressionProbe::Compressed),
-        }
+            other => self.compress_canonical(other, CompressorContext::new(), exec_ctx)?,
+        };
+        Ok((compressed.nbytes(), Some(compressed)))
     }
 
     /// Compresses `array` starting from `compress_ctx`.

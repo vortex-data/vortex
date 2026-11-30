@@ -41,7 +41,6 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
-use vortex_btrblocks::CompressionProbe;
 use vortex_decimal_byte_parts::DecimalByteParts;
 use vortex_decimal_byte_parts::DecimalBytePartsArraySlotsExt;
 use vortex_decimal_byte_parts::decimal_byte_parts_v1_id;
@@ -201,17 +200,14 @@ impl LayoutStrategy for DictStrategy {
                 decimal_byte_parts_v2_id(),
             ];
             if let Some(sample) = sample {
-                let probe =
+                let (compressed_size, compressed) =
                     self.probe_compressor
                         .probe_chunk(&sample, &encodings, &mut exec_ctx)?;
                 let sample_size =
                     u64::try_from(uncompressed_size_in_bytes(&sample, &mut exec_ctx)?)
                         .map_err(|e| vortex_err!("probe size does not fit in u64: {e}"))?;
-                ctx.backpressure().record_probe(sample_size, probe.nbytes());
-                let codes = match probe {
-                    CompressionProbe::Compressed(compressed) => probe_dict_codes(&compressed),
-                    CompressionProbe::EstimatedBytes(_) => None,
-                };
+                ctx.backpressure().record_probe(sample_size, compressed_size);
+                let codes = compressed.as_ref().and_then(probe_dict_codes);
                 let codes_probe = codes.map(|codes| {
                     let element_size = codes.dtype().element_size().unwrap_or(1) as u64;
                     (codes.len() as u64 * element_size, codes.nbytes())

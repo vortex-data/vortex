@@ -13,7 +13,6 @@ use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSiz
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
-pub use vortex_btrblocks::CompressionProbe;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
@@ -35,8 +34,8 @@ use crate::sequence::SequentialStreamExt;
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
 
-    /// Compresses a sample for an encoding decision. A plugin may skip materializing the result
-    /// when it knows the chosen scheme cannot produce any of the requested wire IDs.
+    /// Returns the compressed byte count and the encoded sample when materialized. A plugin may
+    /// return a size estimate alone if the chosen scheme cannot produce any requested wire ID.
     ///
     /// # Errors
     ///
@@ -46,9 +45,9 @@ pub trait CompressorPlugin: Send + Sync + 'static {
         chunk: &ArrayRef,
         _encodings: &[ArrayId],
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<CompressionProbe> {
-        self.compress_chunk(chunk, ctx)
-            .map(CompressionProbe::Compressed)
+    ) -> VortexResult<(u64, Option<ArrayRef>)> {
+        let compressed = self.compress_chunk(chunk, ctx)?;
+        Ok((compressed.nbytes(), Some(compressed)))
     }
 }
 
@@ -62,7 +61,7 @@ impl CompressorPlugin for Arc<dyn CompressorPlugin> {
         chunk: &ArrayRef,
         encodings: &[ArrayId],
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<CompressionProbe> {
+    ) -> VortexResult<(u64, Option<ArrayRef>)> {
         self.as_ref().probe_chunk(chunk, encodings, ctx)
     }
 }
@@ -86,7 +85,7 @@ impl CompressorPlugin for BtrBlocksCompressor {
         chunk: &ArrayRef,
         encodings: &[ArrayId],
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<CompressionProbe> {
+    ) -> VortexResult<(u64, Option<ArrayRef>)> {
         self.probe_leaf(chunk, encodings, ctx)
     }
 }

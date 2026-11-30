@@ -18,7 +18,6 @@ pub(crate) use sample::estimate_compression_ratio_with_sampling;
 pub use sample::sample_aligned_chunks;
 pub(crate) use sample::sample_slices;
 pub(crate) use structural::leaf_validity_slot;
-use vortex_array::ArrayRef;
 
 use crate::builtins::IntDictScheme;
 use crate::scheme::ChildPolicy;
@@ -32,25 +31,6 @@ use crate::scheme::SchemeId;
 pub(crate) const ROOT_SCHEME_ID: SchemeId = SchemeId {
     name: "vortex.compressor.root",
 };
-
-/// What scheme selection learned about a sample while probing for particular encodings.
-#[derive(Debug)]
-pub enum CompressionProbe {
-    /// The compressor materialized the winning scheme or a competing trial.
-    Compressed(ArrayRef),
-    /// Estimated compressed bytes, or the uncompressed size when no scheme won.
-    EstimatedBytes(u64),
-}
-
-impl CompressionProbe {
-    /// Compressed bytes of the sample, measured when an encoded array is available.
-    pub fn nbytes(&self) -> u64 {
-        match self {
-            Self::Compressed(array) => array.nbytes(),
-            Self::EstimatedBytes(bytes) => *bytes,
-        }
-    }
-}
 
 /// The main compressor type implementing cascading adaptive compression.
 ///
