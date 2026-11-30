@@ -28,6 +28,8 @@ use crate::plan::PlanSlots;
 use crate::plan::PlanVTable;
 
 pub(crate) mod execute;
+pub(crate) mod lengths;
+pub(crate) mod pushdown;
 
 const ELEMENTS: usize = 0;
 const OFFSETS: usize = 1;

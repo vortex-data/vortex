@@ -13,6 +13,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
+use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -32,8 +33,24 @@ use crate::execution::operators::UNBOUNDED;
 use crate::execution::operators::join_inlet;
 use crate::plan::PlanRef;
 
-const OFFSETS: usize = 0;
+pub(super) const OFFSETS_INLET: usize = 0;
 const VALIDITY: usize = 1;
+
+/// Joins `inlet` as `len + 1` non-decreasing `u64` list offsets.
+pub(super) fn stored_offsets(
+    cx: &mut Cx<'_>,
+    inlet: usize,
+    offsets_dtype: &DType,
+    len: usize,
+) -> VortexResult<Buffer<u64>> {
+    let raw = join_inlet(cx, inlet, offsets_dtype)?
+        .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+        .execute::<PrimitiveArray>(cx.exec())?;
+    let raw = raw.into_buffer::<u64>();
+    vortex_ensure_eq!(raw.len(), len + 1);
+    vortex_ensure!(raw.as_slice().is_sorted(), "List offsets decrease");
+    Ok(raw)
+}
 
 /// Assembles the lists a mask selects in two rounds of reads.
 ///
@@ -95,12 +112,8 @@ impl ListSource {
     /// hold: their output offsets, and the mask of those elements over the element rows they
     /// span. The mask is `None` when they hold no element.
     fn plan(&self, cx: &mut Cx<'_>) -> VortexResult<(Lists, Option<(u64, Mask)>)> {
-        let raw = join_inlet(cx, OFFSETS, &self.offsets_dtype)?
-            .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-            .execute::<PrimitiveArray>(cx.exec())?;
-        let raw = raw.as_slice::<u64>();
-        vortex_ensure_eq!(raw.len(), self.mask.len() + 1);
-        vortex_ensure!(raw.is_sorted(), "List offsets decrease");
+        let raw = stored_offsets(cx, OFFSETS_INLET, &self.offsets_dtype, self.mask.len())?;
+        let raw = raw.as_slice();
         let validity = if self.nullability.is_nullable() {
             Some(join_inlet(
                 cx,
