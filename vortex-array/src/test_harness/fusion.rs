@@ -54,8 +54,8 @@ pub fn fusion_trace(array: ArrayRef, session: &VortexSession) -> VortexResult<St
 }
 
 /// The fusion steps of a rendered trace: each slot request (`ExecuteSpine` for a spine,
-/// `ExecuteSlot` otherwise), `fuse start`, `fuse extend` and `drive`, and how each op ran over the
-/// first block. Each `drive` line is one fused chain, and an op over its leaf's own buffer shows
+/// `ExecuteSlot` otherwise), `fuse start`, `fuse extend`, `fuse absorb` and `drive`, and how each
+/// op ran over the first block. Each `drive` line is one fused chain, and an op over its leaf's own buffer shows
 /// `leaf -> leaf`.
 pub fn fusion_lines(trace: &str) -> String {
     trace
