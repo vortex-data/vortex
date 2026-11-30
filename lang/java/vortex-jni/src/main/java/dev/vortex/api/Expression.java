@@ -560,8 +560,8 @@ public final class Expression {
             return new Expression(NativeExpression.literalList(
                     nativePointers(elements), elementType.nativePointer(), elementsNullable, false));
         } finally {
-            Reference.reachabilityFence(elements);
             Reference.reachabilityFence(elementType);
+            Reference.reachabilityFence(elements);
         }
     }
 
@@ -672,8 +672,8 @@ public final class Expression {
             return new Expression(NativeExpression.literalFixedSizeList(
                     nativePointers(elements), elementType.nativePointer(), elementsNullable, elements.length, false));
         } finally {
-            Reference.reachabilityFence(elements);
             Reference.reachabilityFence(elementType);
+            Reference.reachabilityFence(elements);
         }
     }
 
@@ -740,10 +740,10 @@ public final class Expression {
                     valuesNullable,
                     false));
         } finally {
-            Reference.reachabilityFence(keys);
-            Reference.reachabilityFence(values);
             Reference.reachabilityFence(keyType);
             Reference.reachabilityFence(valueType);
+            Reference.reachabilityFence(keys);
+            Reference.reachabilityFence(values);
         }
     }
 

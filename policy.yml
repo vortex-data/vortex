@@ -15,13 +15,11 @@ policy:
         disapprove:
           comments:
             - ":-1:"
-            - "-1"
             - "👎"
           github_review: true
         revoke:
           comments:
             - ":+1:"
-            - "+1"
             - "👍"
           github_review: true
     requires:
@@ -34,7 +32,6 @@ approval_defaults:
     methods:
       comments:
         - ":+1:"
-        - "+1"
         - "👍"
       comment_patterns: []
       github_review: true

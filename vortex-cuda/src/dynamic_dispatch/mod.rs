@@ -3629,4 +3629,77 @@ mod tests {
         assert_eq!(actual, values);
         Ok(())
     }
+
+    #[crate::test]
+    async fn test_fused_dict_sliced_bitpacked_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::from_iter((0..1_400u32).map(|i| i % 13)).into_array();
+        let sliced = BitPacked::encode(&values, 4, &mut ctx)?
+            .into_array()
+            .slice(600..1_300)?;
+        let codes = PrimitiveArray::from_iter(0..700u32).into_array();
+        let dict = DictArray::try_new(codes, sliced)?.into_array();
+
+        let actual = decode_fused(&dict).await?;
+        assert_arrays_eq!(actual, dict, &mut ctx);
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_fused_dict_sliced_bitpacked_values_with_patches() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut raw: Vec<u32> = (0..1_400u32).map(|i| i % 13).collect();
+        raw[700] = 100_000;
+        raw[1_100] = 100_001;
+        let bp = BitPacked::encode(&PrimitiveArray::from_iter(raw).into_array(), 4, &mut ctx)?;
+        assert!(bp.patches().is_some());
+        let sliced = bp.into_array().slice(600..1_300)?;
+        let codes = PrimitiveArray::from_iter(0..700u32).into_array();
+        let dict = DictArray::try_new(codes, sliced)?.into_array();
+
+        let actual = decode_fused(&dict).await?;
+        assert_arrays_eq!(actual, dict, &mut ctx);
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_fused_dict_sliced_bitpacked_values_with_for() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::from_iter((0..1_400u32).map(|i| i % 13)).into_array();
+        let sliced = BitPacked::encode(&values, 4, &mut ctx)?
+            .into_array()
+            .slice(600..1_300)?;
+        let for_values = FoR::try_new(sliced, 100u32.into())?.into_array();
+        let codes = PrimitiveArray::from_iter(0..700u32).into_array();
+        let dict = DictArray::try_new(codes, for_values)?.into_array();
+
+        let actual = decode_fused(&dict).await?;
+        assert_arrays_eq!(actual, dict, &mut ctx);
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_fused_runend_sliced_bitpacked_inputs() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ends = PrimitiveArray::from_iter(1..=1_164u16).into_array();
+        let ends_sliced = BitPacked::encode(&ends, 11, &mut ctx)?
+            .into_array()
+            .slice(700..1_100)?;
+
+        let mut raw_values: Vec<u32> = (0..714u32).map(|i| i % 13).collect();
+        raw_values[300] = 100_000;
+        raw_values[500] = 100_001;
+        let values_bp = BitPacked::encode(
+            &PrimitiveArray::from_iter(raw_values).into_array(),
+            4,
+            &mut ctx,
+        )?;
+        assert!(values_bp.patches().is_some());
+        let values_sliced = values_bp.into_array().slice(250..650)?;
+
+        let re = RunEnd::new(ends_sliced, values_sliced, &mut ctx).into_array();
+        let actual = decode_fused(&re).await?;
+        assert_arrays_eq!(actual, re, &mut ctx);
+        Ok(())
+    }
 }
