@@ -379,9 +379,10 @@ async fn open_lazy_file(
     }
 
     if file.mapped_path.is_some() {
-        let _ = file.mapped.set(vxf.clone());
+        drop(file.mapped.set(vxf.clone()));
     } else {
-        file.footer_cache.insert(file.cache_index, vxf.footer().clone());
+        file.footer_cache
+            .insert(file.cache_index, vxf.footer().clone());
     }
 
     Ok(vxf)
