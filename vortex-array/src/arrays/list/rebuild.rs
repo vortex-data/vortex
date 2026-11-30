@@ -7,6 +7,8 @@ use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 use vortex_mask::AllOr;
 use vortex_mask::Mask;
 
@@ -17,12 +19,25 @@ use crate::arrays::ListArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::list::ListArrayExt;
 use crate::arrays::list::ListArraySlotsExt;
+use crate::arrays::list::checked_offset_to_usize;
+use crate::arrays::list::validate_offset_slice_values;
 use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::dtype::IntegerPType;
 use crate::dtype::PType;
+use crate::match_each_integer_ptype;
 use crate::match_each_unsigned_integer_ptype;
 use crate::optimizer::ArrayOptimizer;
 use crate::validity::Validity;
+
+fn validate_and_endpoints<P: IntegerPType>(
+    offsets: &[P],
+    elements_len: usize,
+) -> VortexResult<(usize, usize)> {
+    validate_offset_slice_values(offsets, elements_len)?;
+    let first = checked_offset_to_usize(offsets[0])?;
+    let last = checked_offset_to_usize(offsets[offsets.len() - 1])?;
+    Ok((first, last))
+}
 
 impl ListArray {
     /// Compacts the [`ListArray`] to only the elements that valid lists reference: nothing before
@@ -33,16 +48,24 @@ impl ListArray {
     /// is.
     pub fn compact(&self, ctx: &mut ExecutionCtx) -> VortexResult<ListArray> {
         let validity = self.list_validity();
-        if validity.definitely_no_nulls()
-            && self.offset_at(0, ctx)? == 0
-            && self.offset_at(self.len(), ctx)? == self.elements().len()
-        {
+        let offsets = self.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+        vortex_ensure_eq!(
+            offsets.len(),
+            self.len() + 1,
+            "ListArray must have one more offset than lists"
+        );
+        let elements_len = self.elements().len();
+        let (first, last) = match_each_integer_ptype!(offsets.ptype(), |P| {
+            validate_and_endpoints(offsets.as_slice::<P>(), elements_len)?
+        });
+
+        if validity.definitely_no_nulls() && first == 0 && last == elements_len {
             return Ok(self.clone());
         }
 
-        let offsets = self.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         let offsets_ptype = offsets.ptype();
-        // Offsets are never negative, so they are rebuilt unsigned and reinterpreted back.
+        // All offsets were validated non-negative above, so they can be rebuilt unsigned and
+        // reinterpreted back without changing any value.
         let offsets = offsets.reinterpret_cast(offsets_ptype.to_unsigned());
         let valid = validity.execute_mask(self.len(), ctx)?;
         match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
@@ -112,6 +135,26 @@ pub(crate) fn drop_unreferenced_elements<O: IntegerPType>(
     null_runs: &[(usize, usize)],
     allocator: &BufferAllocatorRef,
 ) -> VortexResult<(ArrayRef, BufferMut<O>)> {
+    vortex_ensure!(
+        end <= elements.len(),
+        "List end offset {end} exceeds elements length {}",
+        elements.len()
+    );
+    if let (Some(&first_start), Some(&last_start)) = (starts.first(), starts.last()) {
+        vortex_ensure!(
+            first_start >= O::zero(),
+            "List start offset {first_start} must be non-negative"
+        );
+        vortex_ensure!(
+            starts.windows(2).all(|w| w[0] <= w[1]),
+            "List offsets must be sorted"
+        );
+        vortex_ensure!(
+            checked_offset_to_usize(last_start)? <= end,
+            "List start offset {last_start} exceeds end offset {end}"
+        );
+    }
+
     let start_of = |index: usize| starts.get(index).map_or(end, |start| start.as_());
     let first = start_of(0);
     // The ranges of elements kept, counted from the first list's start.

@@ -4,6 +4,8 @@
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 
 use crate::ArrayRef;
 use crate::Canonical;
@@ -20,6 +22,7 @@ use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
 use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::arrays::list::ListArrayExt;
 use crate::arrays::list::ListArraySlotsExt;
+use crate::arrays::list::checked_offset_to_usize;
 use crate::arrays::listview::ListViewArrayExt;
 use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::listview::ListViewRebuildMode;
@@ -35,9 +38,14 @@ use crate::optimizer::ArrayOptimizer;
 /// The output `ListViewArray` will be zero-copyable back to a `ListArray`, and additionally it will
 /// not have any leading or trailing garbage data.
 pub fn list_view_from_list(list: ListArray, ctx: &mut ExecutionCtx) -> VortexResult<ListViewArray> {
-    // If the list is empty, create an empty `ListViewArray` with the same offset `DType` as the
-    // input.
+    // If the list is empty, validate the single offset entry and create an empty `ListViewArray`.
     if list.is_empty() {
+        let first = list.offset_at(0, ctx)?;
+        vortex_ensure!(
+            first <= list.elements().len(),
+            "Max offset {first} is beyond the length of the elements array {}",
+            list.elements().len()
+        );
         return Ok(Canonical::empty(list.dtype()).into_listview());
     }
 
@@ -49,22 +57,28 @@ pub fn list_view_from_list(list: ListArray, ctx: &mut ExecutionCtx) -> VortexRes
     // `reset_offsets` can leave a lazy subtraction in the offsets slot, which both the `sizes` below
     // and the view's own offsets read. Execute it once here so that it does not run per reader.
     let list_offsets = list.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+    vortex_ensure_eq!(
+        list_offsets.len(),
+        list.len() + 1,
+        "ListArray must have one more offset than lists"
+    );
 
-    // Create `sizes` array by computing differences between consecutive offsets.
+    // Create `sizes` array by computing differences between consecutive offsets while validating
+    // that offsets are non-negative, monotonically non-decreasing, and within `elements.len()`.
     // We use the same `DType` for the sizes as the `offsets` array to ensure compatibility.
+    let elements_len = list.elements().len();
     let sizes = match_each_integer_ptype!(list_offsets.ptype(), |O| {
-        build_sizes_from_offsets::<O>(&list_offsets, ctx.allocator())?
+        build_sizes_from_offsets::<O>(&list_offsets, elements_len, ctx.allocator())?
     });
 
     // We need to slice the `offsets` to remove the last element (`ListArray` has `n + 1` offsets).
-    debug_assert_eq!(list_offsets.len(), list.len() + 1);
     let adjusted_offsets = list_offsets
         .into_array()
         .slice(0..list.len())?
         .optimize_ctx(ctx)?;
 
-    // SAFETY: Since everything came from an existing valid `ListArray`, and the `sizes` were
-    // derived from valid and in-order `offsets`, we know these fields are valid.
+    // SAFETY: `build_sizes_from_offsets` validated that every offset is non-negative, monotonic,
+    // and `<= elements_len`, and derived each size as `offsets[i + 1] - offsets[i]`.
     // We also just came directly from a `ListArray`, so we know this is zero-copyable.
     Ok(unsafe {
         ListViewArray::new_unchecked(
@@ -77,15 +91,24 @@ pub fn list_view_from_list(list: ListArray, ctx: &mut ExecutionCtx) -> VortexRes
     })
 }
 
-/// Builds a sizes array by computing differences between consecutive offsets.
-///
-/// `offsets` **must** be the `n + 1` sorted offsets of a non-empty `ListArray` of `n` rows.
+/// Builds a sizes array by computing differences between consecutive offsets, validating in the same
+/// pass that `0 <= offsets[i] <= offsets[i + 1] <= elements_len`.
 fn build_sizes_from_offsets<O: IntegerPType>(
     offsets: &PrimitiveArray,
+    elements_len: usize,
     allocator: &BufferAllocatorRef,
 ) -> VortexResult<ArrayRef> {
     let offsets_slice = offsets.as_slice::<O>();
-    debug_assert!(offsets_slice.is_sorted());
+    vortex_ensure!(
+        !offsets_slice.is_empty(),
+        "Offsets must have at least one element, [0] for an empty list"
+    );
+    vortex_ensure!(
+        offsets_slice[0] >= O::zero(),
+        "offsets minimum {} outside valid range [0, {}]",
+        offsets_slice[0],
+        offsets_slice[offsets_slice.len() - 1]
+    );
 
     let len = offsets_slice.len() - 1;
     let mut sizes_builder =
@@ -96,9 +119,24 @@ fn build_sizes_from_offsets<O: IntegerPType>(
 
     // Compute sizes as the difference between consecutive offsets.
     for i in 0..len {
-        let size = offsets_slice[i + 1] - offsets_slice[i];
-        sizes_range.set_value(i, size);
+        let start = offsets_slice[i];
+        let end = offsets_slice[i + 1];
+        vortex_ensure!(
+            start <= end,
+            "offsets must be sorted, but offset {start} at index {i} is greater than \
+             offset {end} at index {}",
+            i + 1
+        );
+        // `0 <= offsets_slice[0] <= start <= end`, so `end - start` cannot underflow or overflow.
+        sizes_range.set_value(i, end - start);
     }
+
+    let last = checked_offset_to_usize(offsets_slice[len])?;
+    vortex_ensure!(
+        last <= elements_len,
+        "Max offset {} is beyond the length of the elements array {elements_len}",
+        offsets_slice[len]
+    );
 
     // SAFETY: We have initialized all values in the range.
     unsafe {

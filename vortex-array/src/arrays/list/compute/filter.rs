@@ -3,11 +3,12 @@
 
 use std::ops::Range;
 
-use num_traits::Zero;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 use vortex_mask::Mask;
 use vortex_mask::MaskIter;
 use vortex_mask::MaskValuesRef;
@@ -23,6 +24,8 @@ use crate::arrays::ListArray;
 use crate::arrays::filter::FilterKernel;
 use crate::arrays::list::ListArrayExt;
 use crate::arrays::list::ListArraySlotsExt;
+use crate::arrays::list::checked_list_range;
+use crate::arrays::list::checked_offset_to_usize;
 use crate::dtype::IntegerPType;
 use crate::match_each_integer_ptype;
 use crate::validity::Validity;
@@ -53,23 +56,38 @@ const N_REFERENCED_UNSELECTED_ELEMENTS_THRESHOLD: usize = 1024;
 fn element_range_from_offsets<O: IntegerPType>(
     offsets: &[O],
     selection: &MaskValuesRef,
-) -> (Range<usize>, bool) {
-    let referenced_elements_range = offsets[0].as_()..offsets[offsets.len() - 1].as_();
+    elements_len: usize,
+) -> VortexResult<(Range<usize>, bool)> {
+    let ref_start = checked_offset_to_usize(offsets[0])?;
+    let ref_end = checked_offset_to_usize(offsets[offsets.len() - 1])?;
 
     let selected_indices = selection.indices();
     let first_selected_sublist_index = selected_indices[0];
     let last_selected_sublist_index = selected_indices[selected_indices.len() - 1];
-    let selected_elements_range =
-        offsets[first_selected_sublist_index].as_()..offsets[last_selected_sublist_index + 1].as_();
+    let sel_start = checked_offset_to_usize(offsets[first_selected_sublist_index])?;
+    let sel_end = checked_offset_to_usize(offsets[last_selected_sublist_index + 1])?;
+
+    vortex_ensure!(
+        ref_start <= sel_start && sel_start <= sel_end && sel_end <= ref_end,
+        "List offsets must be sorted, but endpoint range {ref_start}..{ref_end} does not contain \
+         selected range {sel_start}..{sel_end}"
+    );
+    vortex_ensure!(
+        ref_end <= elements_len,
+        "List offset {ref_end} exceeds elements length {elements_len}"
+    );
+
+    let referenced_elements_range = ref_start..ref_end;
+    let selected_elements_range = sel_start..sel_end;
     let trimmed_element_count = referenced_elements_range.len() - selected_elements_range.len();
 
     if trimmed_element_count >= N_REFERENCED_UNSELECTED_ELEMENTS_THRESHOLD
         && trimmed_element_count.saturating_mul(PERCENTAGE_REFERENCED_UNSELECTED_ELEMENTS_THRESHOLD)
             >= referenced_elements_range.len()
     {
-        (selected_elements_range, true)
+        Ok((selected_elements_range, true))
     } else {
-        (referenced_elements_range, false)
+        Ok((referenced_elements_range, false))
     }
 }
 
@@ -134,6 +152,50 @@ fn process_element_range(
     }
 }
 
+fn filter_offsets<O: IntegerPType>(
+    offsets: &[O],
+    array_len: usize,
+    elements_len: usize,
+    selection: &MaskValuesRef,
+) -> VortexResult<(ArrayRef, Range<usize>, bool, Mask)> {
+    vortex_ensure_eq!(
+        offsets.len(),
+        array_len + 1,
+        "ListArray must have one more offset than lists"
+    );
+
+    let mut new_offsets = BufferMut::<O>::with_capacity(selection.true_count() + 1);
+    let mut offset = O::zero();
+    unsafe { new_offsets.push_unchecked(offset) };
+
+    let mut prev_end = 0usize;
+    for &idx in selection.indices() {
+        let (start, end) = checked_list_range(offsets[idx], offsets[idx + 1], elements_len)?;
+        vortex_ensure!(
+            prev_end <= start,
+            "List offsets must be sorted, but previous end offset {prev_end} exceeds start \
+             offset {start} at index {idx}"
+        );
+        prev_end = end;
+        let size = offsets[idx + 1] - offsets[idx];
+        offset += size;
+        unsafe { new_offsets.push_unchecked(offset) };
+    }
+
+    // TODO(ngates): for very dense masks, there may be no point in filtering the elements,
+    //  and instead we should construct a view against the unfiltered elements.
+    let (element_range, range_is_subinterval) =
+        element_range_from_offsets::<O>(offsets, selection, elements_len)?;
+    let element_mask = element_mask_from_offsets::<O>(offsets, selection, &element_range);
+
+    Ok((
+        new_offsets.freeze().into_array(),
+        element_range,
+        range_is_subinterval,
+        element_mask,
+    ))
+}
+
 impl FilterKernel for List {
     fn filter(
         array: ArrayView<'_, List>,
@@ -160,34 +222,18 @@ impl FilterKernel for List {
 
         // TODO(ngates): for ultra-sparse masks, we don't need to optimize the entire offsets.
         let offsets = array.offsets().clone();
+        let array_len = array.len();
+        let elements_len = array.elements().len();
 
         let (new_offsets, element_range, range_is_subinterval, element_mask) =
             match_each_integer_ptype!(offsets.dtype().as_ptype(), |O| {
                 let offsets_buffer = offsets.execute::<Buffer<O>>(ctx)?;
-                let offsets = offsets_buffer.as_slice();
-                let mut new_offsets = BufferMut::<O>::with_capacity(selection.true_count() + 1);
-
-                let mut offset = O::zero();
-                unsafe { new_offsets.push_unchecked(offset) };
-                for idx in selection.indices() {
-                    let size = offsets[idx + 1] - offsets[*idx];
-                    offset += size;
-                    unsafe { new_offsets.push_unchecked(offset) };
-                }
-
-                // TODO(ngates): for very dense masks, there may be no point in filtering the elements,
-                //  and instead we should construct a view against the unfiltered elements.
-                let (element_range, range_is_subinterval) =
-                    element_range_from_offsets::<O>(offsets, selection);
-                let element_mask =
-                    element_mask_from_offsets::<O>(offsets, selection, &element_range);
-
-                (
-                    new_offsets.freeze().into_array(),
-                    element_range,
-                    range_is_subinterval,
-                    element_mask,
-                )
+                filter_offsets(
+                    offsets_buffer.as_slice(),
+                    array_len,
+                    elements_len,
+                    selection,
+                )?
             });
 
         let new_elements = if range_is_subinterval {
@@ -223,7 +269,8 @@ mod tests {
         };
 
         let offsets = [10u32, 20010, 40010, 60010, 80010, 100010];
-        let (range, range_is_subinterval) = element_range_from_offsets(&offsets, &selection);
+        let (range, range_is_subinterval) =
+            element_range_from_offsets(&offsets, &selection, 100010)?;
         let element_mask = element_mask_from_offsets(&offsets, &selection, &range);
 
         assert_eq!(range, 40010..60010);
@@ -240,7 +287,8 @@ mod tests {
         };
 
         let offsets = [10u32, 20010, 40010, 60010, 80010, 100010];
-        let (range, range_is_subinterval) = element_range_from_offsets(&offsets, &selection);
+        let (range, range_is_subinterval) =
+            element_range_from_offsets(&offsets, &selection, 100010)?;
         let element_mask = element_mask_from_offsets(&offsets, &selection, &range);
 
         assert_eq!(range, 20010..80010);
@@ -261,7 +309,7 @@ mod tests {
         };
 
         let offsets = [10u32, 20, 30, 40, 50, 60];
-        let (range, range_is_subinterval) = element_range_from_offsets(&offsets, &selection);
+        let (range, range_is_subinterval) = element_range_from_offsets(&offsets, &selection, 60)?;
         let element_mask = element_mask_from_offsets(&offsets, &selection, &range);
 
         assert_eq!(range, 10..60);
@@ -280,7 +328,7 @@ mod tests {
 
         let offsets = [0u32, 512, 1024];
         assert_eq!(
-            element_range_from_offsets(&offsets, &selection),
+            element_range_from_offsets(&offsets, &selection, 1024)?,
             (0..1024, false)
         );
         Ok(())
@@ -294,7 +342,7 @@ mod tests {
         let offsets = (0..=100).map(|index| index * 1000).collect::<Vec<u32>>();
 
         assert_eq!(
-            element_range_from_offsets(&offsets, &selection),
+            element_range_from_offsets(&offsets, &selection, 100_000)?,
             (0..100_000, false)
         );
         Ok(())
@@ -308,7 +356,7 @@ mod tests {
         let offsets = (0..=100).map(|index| index * 1000).collect::<Vec<u32>>();
 
         assert_eq!(
-            element_range_from_offsets(&offsets, &selection),
+            element_range_from_offsets(&offsets, &selection, 100_000)?,
             (0..95_000, true)
         );
         Ok(())
@@ -321,7 +369,8 @@ mod tests {
         };
 
         let offsets = [10u32, 20010, 40010, 60010, 80010, 100010];
-        let (range, range_is_subinterval) = element_range_from_offsets(&offsets, &selection);
+        let (range, range_is_subinterval) =
+            element_range_from_offsets(&offsets, &selection, 100010)?;
         let element_mask = element_mask_from_offsets(&offsets, &selection, &range);
 
         assert_eq!(range, 10..100010);

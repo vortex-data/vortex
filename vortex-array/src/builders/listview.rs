@@ -30,6 +30,7 @@ use crate::arrays::ListView;
 use crate::arrays::ListViewArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::list::ListArraySlotsExt;
+use crate::arrays::list::validate_offset_slice_values;
 use crate::arrays::listview::ListViewArrayExt;
 use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::builders::ArrayBuilder;
@@ -328,18 +329,10 @@ impl<O: OffsetBuilderPType, S: OffsetBuilderPType> ListViewBuilder<O, S> {
             return Ok(());
         }
 
-        self.nulls.append_validity(array.validity()?, array.len());
-
         let offsets = array.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         match_each_integer_ptype!(offsets.ptype(), |OffsetType| {
-            extend_from_list(
-                self,
-                array.elements(),
-                offsets.as_slice::<OffsetType>(),
-                ctx,
-            )?
-        });
-        Ok(())
+            extend_from_list(self, array, offsets.as_slice::<OffsetType>(), ctx)
+        })
     }
 
     /// Appends the values of a [`ListView`]-encoded `array` to this builder.
@@ -536,7 +529,7 @@ impl<O: OffsetBuilderPType, S: OffsetBuilderPType> ArrayBuilder for ListViewBuil
 /// offset differences.
 fn extend_from_list<O, S, OffsetType>(
     builder: &mut ListViewBuilder<O, S>,
-    elements: &ArrayRef,
+    array: ArrayView<'_, List>,
     offsets: &[OffsetType],
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()>
@@ -545,7 +538,15 @@ where
     S: OffsetBuilderPType,
     OffsetType: IntegerPType,
 {
-    let num_lists = offsets.len() - 1;
+    let num_lists = array.len();
+    vortex_ensure_eq!(
+        offsets.len(),
+        num_lists + 1,
+        "ListArray must have one more offset than lists"
+    );
+    let elements = array.elements();
+    validate_offset_slice_values(offsets, elements.len())?;
+
     let first: usize = offsets[0].as_();
     let last: usize = offsets[num_lists].as_();
 
@@ -558,11 +559,13 @@ where
         "appending this list would cause an offset overflow"
     );
 
+    let validity = array.validity()?;
     if last > first {
         builder
             .elements_builder
             .append_array(&elements.slice(first..last)?, ctx)?;
     }
+    builder.nulls.append_validity(validity, num_lists);
 
     builder.offsets_builder.reserve_exact(num_lists);
     builder.sizes_builder.reserve_exact(num_lists);

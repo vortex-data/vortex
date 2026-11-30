@@ -4,12 +4,12 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use num_traits::AsPrimitive;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
 use crate::ArrayRef;
@@ -23,6 +23,7 @@ use crate::arrays::ListView;
 use crate::arrays::ListViewArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::list::ListArraySlotsExt;
+use crate::arrays::list::validate_offset_slice_values;
 use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::listview::ListViewRebuildMode;
 use crate::builders::ArrayBuilder;
@@ -218,38 +219,10 @@ impl<O: OffsetBuilderPType> ListBuilder<O> {
             return Ok(());
         }
 
-        self.nulls.append_validity(array.validity()?, array.len());
-
-        let num_lists = array.len();
         let offsets = array.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         match_each_integer_ptype!(offsets.ptype(), |OffsetType| {
-            let offsets = offsets.as_slice::<OffsetType>();
-            let first: usize = offsets[0].as_();
-            let last: usize = offsets[num_lists].as_();
-
-            // Lists in a `ListArray` are contiguous, so the referenced elements can be appended
-            // in bulk and the offsets rebased onto this builder's elements.
-            let elements_base = self.elements_builder.len();
-            if last > first {
-                self.elements_builder
-                    .append_array(&array.elements().slice(first..last)?, ctx)?;
-            }
-
-            self.offsets_builder.reserve_exact(num_lists);
-            let mut offsets_range = self.offsets_builder.uninit_range(num_lists);
-            for i in 0..num_lists {
-                let end: usize = offsets[i + 1].as_();
-                offsets_range.set_value(
-                    i,
-                    O::from_usize(end - first + elements_base)
-                        .vortex_expect("Failed to convert offset"),
-                );
-            }
-            // SAFETY: We have initialized all `num_lists` values, and since the `offsets` array is
-            // non-nullable, we are done.
-            unsafe { offsets_range.finish() };
-        });
-        Ok(())
+            extend_from_list(self, array, offsets.as_slice::<OffsetType>(), ctx)
+        })
     }
 
     /// Appends the values of a [`ListView`]-encoded `array` to this builder.
@@ -296,6 +269,58 @@ impl<O: OffsetBuilderPType> ListBuilder<O> {
         });
         Ok(())
     }
+}
+
+/// Appends `ListArray`-layout lists (`n + 1` cumulative offsets) into a [`ListBuilder`].
+fn extend_from_list<O, OffsetType>(
+    builder: &mut ListBuilder<O>,
+    array: ArrayView<'_, List>,
+    offsets: &[OffsetType],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()>
+where
+    O: OffsetBuilderPType,
+    OffsetType: IntegerPType,
+{
+    let num_lists = array.len();
+    vortex_ensure_eq!(
+        offsets.len(),
+        num_lists + 1,
+        "ListArray must have one more offset than lists"
+    );
+    validate_offset_slice_values(offsets, array.elements().len())?;
+
+    let first: usize = offsets[0].as_();
+    let last: usize = offsets[num_lists].as_();
+    let elements_base = builder.elements_builder.len();
+    let new_elements_len = elements_base
+        .checked_add(last - first)
+        .ok_or_else(|| vortex_err!("ListBuilder elements length overflow"))?;
+    O::from_usize(new_elements_len).ok_or_else(|| {
+        vortex_err!("ListBuilder offset {new_elements_len} overflows offset type")
+    })?;
+
+    let validity = array.validity()?;
+    if last > first {
+        builder
+            .elements_builder
+            .append_array(&array.elements().slice(first..last)?, ctx)?;
+    }
+    builder.nulls.append_validity(validity, num_lists);
+
+    builder.offsets_builder.reserve_exact(num_lists);
+    let mut offsets_range = builder.offsets_builder.uninit_range(num_lists);
+    for i in 0..num_lists {
+        let end: usize = offsets[i + 1].as_();
+        offsets_range.set_value(
+            i,
+            O::from_usize(end - first + elements_base).vortex_expect("Failed to convert offset"),
+        );
+    }
+    // SAFETY: We have initialized all `num_lists` values, and since the `offsets` array is
+    // non-nullable, we are done.
+    unsafe { offsets_range.finish() };
+    Ok(())
 }
 
 /// Appends the lists of a zero-copy-to-list [`ListViewArray`] (`n` offsets and sizes) into a

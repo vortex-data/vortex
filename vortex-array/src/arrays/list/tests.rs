@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 use rstest::rstest;
 use vortex_buffer::BitBuffer;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
@@ -20,13 +21,20 @@ use crate::ArrayContext;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
+use crate::arrays::BoolArray;
+use crate::arrays::ChunkedArray;
+use crate::arrays::ConstantArray;
 use crate::arrays::FilterArray;
 use crate::arrays::List;
+use crate::arrays::ListViewArray;
+use crate::arrays::PiecewiseSequenceArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::listview::list_view_from_list;
 use crate::assert_arrays_eq;
 use crate::builders::ArrayBuilder;
 use crate::builders::ListBuilder;
+use crate::builders::ListViewBuilder;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType::I32;
@@ -439,7 +447,7 @@ fn test_offset_to_0() {
         Arc::new(I32.into()),
         Nullability::NonNullable,
         5,
-        vortex_buffer::BufferAllocatorRef::static_ref(),
+        BufferAllocatorRef::static_ref(),
     );
     builder
         .append_value(
@@ -1284,5 +1292,162 @@ fn decode_rejects_offsets_with_forged_statistics() -> VortexResult<()> {
     );
 
     assert!(result.is_err_and(|err| err.to_string().contains("sorted")));
+    Ok(())
+}
+
+#[test]
+fn test_unsorted_offsets_across_chunk_boundaries() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let n = 140u32;
+    let elements = PrimitiveArray::from_iter(0..n).into_array();
+    let sorted: Vec<u32> = (0..=n).collect();
+    ListArray::try_new(
+        elements.clone(),
+        PrimitiveArray::from_iter(sorted.iter().copied()).into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+
+    for bad_idx in [0usize, 63, 64, 127, 128, 138] {
+        let mut bad = sorted.clone();
+        bad.swap(bad_idx, bad_idx + 1);
+        let err = ListArray::try_new(
+            elements.clone(),
+            PrimitiveArray::from_iter(bad).into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )
+        .expect_err("unsorted offsets must fail validation");
+        assert!(
+            err.to_string().contains(&format!("at index {bad_idx}")),
+            "expected error naming index {bad_idx}, got: {err}"
+        );
+    }
+    Ok(())
+}
+
+/// Every `ListArray` consumer must return a `VortexError` (never panic or underflow) when given a
+/// `ListArray::new_unchecked` whose offset values are negative, unsorted, or out of bounds.
+#[rstest]
+#[case::negative_start(buffer![-1i32, 1, 2, 4].into_array(), 0)]
+#[case::negative_interior(buffer![0i32, -1, 2, 4].into_array(), 0)]
+#[case::unsorted_interior(buffer![0u32, 3, 1, 4].into_array(), 1)]
+#[case::out_of_bounds(buffer![0u32, 2, 99, 100].into_array(), 1)]
+fn test_unchecked_malformed_offsets_rejected_by_consumers(
+    #[case] bad_offsets: ArrayRef,
+    #[case] bad_row: usize,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = buffer![10i32, 20, 30, 40].into_array();
+    // SAFETY: structural invariants (non-nullable integer offsets of length 4) hold; offset values
+    // are intentionally malformed to simulate an untrusted file read.
+    let list = unsafe {
+        ListArray::new_unchecked(elements.clone(), bad_offsets.clone(), Validity::NonNullable)
+    };
+    let nullable_validity = Validity::Array(BoolArray::from_iter([true, true, false]).into_array());
+    // SAFETY: structural invariants hold; validity matches the 3 list rows.
+    let nullable_list =
+        unsafe { ListArray::new_unchecked(elements, bad_offsets, nullable_validity) };
+
+    assert!(list.list_elements_at(bad_row, &mut ctx).is_err());
+    assert!(
+        list.clone()
+            .into_array()
+            .execute_scalar(bad_row, &mut ctx)
+            .is_err()
+    );
+
+    assert!(list_view_from_list(list.clone(), &mut ctx).is_err());
+    assert!(
+        list.clone()
+            .into_array()
+            .execute::<ListViewArray>(&mut ctx)
+            .is_err()
+    );
+    assert!(
+        ChunkedArray::try_new(vec![list.clone().into_array()], list.dtype().clone())?
+            .into_array()
+            .execute::<ListViewArray>(&mut ctx)
+            .is_err()
+    );
+
+    assert!(list.compact(&mut ctx).is_err());
+    assert!(nullable_list.compact(&mut ctx).is_err());
+
+    let elem_dtype = Arc::new(DType::Primitive(I32, Nullability::NonNullable));
+    let mut list_builder = ListBuilder::<u32>::new_in(
+        Arc::clone(&elem_dtype),
+        Nullability::NonNullable,
+        BufferAllocatorRef::static_ref(),
+    );
+    assert!(
+        list_builder
+            .append_list_array(list.as_view(), &mut ctx)
+            .is_err()
+    );
+    assert_eq!(list_builder.len(), 0);
+
+    let mut listview_builder = ListViewBuilder::<u32, u32>::with_capacity_in(
+        elem_dtype,
+        Nullability::NonNullable,
+        4,
+        BufferAllocatorRef::static_ref(),
+    );
+    assert!(
+        listview_builder
+            .append_list_array(list.as_view(), &mut ctx)
+            .is_err()
+    );
+    assert_eq!(listview_builder.len(), 0);
+
+    // Arbitrary take (non-piecewise) touching the malformed row.
+    let take_indices = buffer![u32::try_from(bad_row)?].into_array();
+    assert!(
+        list.clone()
+            .into_array()
+            .take(take_indices)?
+            .execute::<ListViewArray>(&mut ctx)
+            .is_err()
+    );
+
+    // Piecewise take (constant-length and variable-length) across both non-nullable and nullable.
+    let pw_const = PiecewiseSequenceArray::try_new(
+        buffer![0u64].into_array(),
+        ConstantArray::new(2u64, 1).into_array(),
+        ConstantArray::new(1u64, 1).into_array(),
+        2,
+    )?
+    .into_array();
+    let pw_var = PiecewiseSequenceArray::try_new(
+        buffer![0u64].into_array(),
+        buffer![2u64].into_array(),
+        ConstantArray::new(1u64, 1).into_array(),
+        2,
+    )?
+    .into_array();
+    for target in [&list, &nullable_list] {
+        for indices in [&pw_const, &pw_var] {
+            assert!(
+                target
+                    .clone()
+                    .into_array()
+                    .take(indices.clone())?
+                    .execute::<ListViewArray>(&mut ctx)
+                    .is_err()
+            );
+        }
+    }
+
+    // Filter with both a dense prefix mask and a sparse gap mask (where `[0, 3, 1, 4]` has
+    // individually valid rows 0 and 2 that overlap).
+    for mask in [Mask::from_indices(3, [0, 1]), Mask::from_indices(3, [0, 2])] {
+        assert!(
+            FilterArray::new(list.clone().into_array(), mask)
+                .into_array()
+                .execute::<ListViewArray>(&mut ctx)
+                .is_err()
+        );
+    }
+
     Ok(())
 }

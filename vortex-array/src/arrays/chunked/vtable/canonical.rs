@@ -4,6 +4,7 @@
 use num_traits::AsPrimitive;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 
 use crate::ArrayRef;
@@ -25,11 +26,13 @@ use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::chunked::array::ChunkedSlots;
 use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::arrays::list::ListArraySlotsExt;
+use crate::arrays::list::validate_offset_slice_values;
 use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::struct_::StructArrayExt;
 use crate::builders::ArrayBuilder;
 use crate::builders::VariantBuilder;
 use crate::dtype::DType;
+use crate::dtype::IntegerPType;
 use crate::match_each_integer_ptype;
 use crate::matcher::Matcher;
 use crate::validity::Validity;
@@ -181,17 +184,19 @@ fn list_window(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ElementWindow> {
     let chunk_offsets = list.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+    vortex_ensure_eq!(
+        chunk_offsets.len(),
+        list.len() + 1,
+        "ListArray must have one more offset than lists"
+    );
+    let elements_len = list.elements().len();
     match_each_integer_ptype!(chunk_offsets.ptype(), |O| {
-        for ((out, size), pair) in offsets_out
-            .iter_mut()
-            .zip(sizes_out.iter_mut())
-            .zip(chunk_offsets.as_slice::<O>().windows(2))
-        {
-            let start: u64 = pair[0].as_();
-            let end: u64 = pair[1].as_();
-            *out = start;
-            *size = end - start;
-        }
+        fill_list_window(
+            chunk_offsets.as_slice::<O>(),
+            elements_len,
+            offsets_out,
+            sizes_out,
+        )?
     });
 
     let last = offsets_out.len() - 1;
@@ -201,6 +206,26 @@ fn list_window(
         end: offsets_out[last] + sizes_out[last],
         zero_copy_to_list: true,
     })
+}
+
+fn fill_list_window<O: IntegerPType + AsPrimitive<u64>>(
+    offsets: &[O],
+    elements_len: usize,
+    offsets_out: &mut [u64],
+    sizes_out: &mut [u64],
+) -> VortexResult<()> {
+    validate_offset_slice_values(offsets, elements_len)?;
+    for ((out, size), pair) in offsets_out
+        .iter_mut()
+        .zip(sizes_out.iter_mut())
+        .zip(offsets.windows(2))
+    {
+        let start: u64 = pair[0].as_();
+        let end: u64 = pair[1].as_();
+        *out = start;
+        *size = end - start;
+    }
+    Ok(())
 }
 
 /// Writes the `u64` offsets and sizes of a [`ListView`] chunk and returns its element window.

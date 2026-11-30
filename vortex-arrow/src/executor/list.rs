@@ -28,7 +28,9 @@ use vortex_array::matcher::Matcher;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 
 use crate::ArrowExportOptions;
 use crate::ExecuteArrowExt;
@@ -105,8 +107,10 @@ fn list_to_list<O: OffsetSizeTrait + NativePType>(
         .into_primitive()
         .to_buffer::<O>();
 
-    // SAFETY: `ListArray` guarantees its offsets are non-empty, non-negative and sorted. The
-    // checked cast keeps every value, so the order stays the same.
+    validate_arrow_offsets(offsets.as_slice(), array.len(), array.elements().len())?;
+
+    // SAFETY: `validate_arrow_offsets` verified that `offsets` is non-empty, starts at `>= 0`,
+    // is monotonically non-decreasing, and ends within `array.elements().len()`.
     let offsets = unsafe { offsets.into_arrow_offset_buffer_unchecked() };
 
     let elements = array.elements().clone().execute_arrow_with_options(
@@ -121,13 +125,68 @@ fn list_to_list<O: OffsetSizeTrait + NativePType>(
 
     let null_buffer = to_arrow_null_buffer(array.validity()?, array.len(), ctx)?;
 
-    // TODO(ngates): use new_unchecked when it is added to arrow-rs.
-    Ok(Arc::new(GenericListArray::<O>::new(
+    Ok(Arc::new(GenericListArray::<O>::try_new(
         Arc::clone(elements_field),
         offsets,
         elements,
         null_buffer,
-    )))
+    )?))
+}
+
+/// Validates that `offsets` satisfies Arrow `OffsetBuffer` and `GenericListArray` invariants:
+/// length `expected_len + 1`, non-negative, monotonically non-decreasing, and bounded by
+/// `elements_len`.
+fn validate_arrow_offsets<O: OffsetSizeTrait + NativePType>(
+    offsets: &[O],
+    expected_len: usize,
+    elements_len: usize,
+) -> VortexResult<()> {
+    vortex_ensure_eq!(
+        offsets.len(),
+        expected_len + 1,
+        "ListArray must have one more offset than lists"
+    );
+    if !is_sorted_chunked(offsets)
+        && let Some(idx) = offsets.windows(2).position(|w| w[0] > w[1])
+    {
+        vortex_bail!(
+            "List offsets must be sorted, but offset {} at index {idx} exceeds offset {} at index {}",
+            offsets[idx],
+            offsets[idx + 1],
+            idx + 1
+        );
+    }
+    let zero = O::usize_as(0);
+    let first = offsets[0];
+    let last = offsets[expected_len];
+    vortex_ensure!(
+        first >= zero,
+        "List start offset {first} must be non-negative"
+    );
+    vortex_ensure!(
+        last.as_usize() <= elements_len,
+        "List max offset {last} exceeds elements length {elements_len}"
+    );
+    Ok(())
+}
+
+fn is_sorted_chunked<O: OffsetSizeTrait>(slice: &[O]) -> bool {
+    const CHUNK: usize = 64;
+    if slice.len() < 2 {
+        return true;
+    }
+    let (lhs_chunks, lhs_rem) = slice[..slice.len() - 1].as_chunks::<CHUNK>();
+    let (rhs_chunks, rhs_rem) = slice[1..].as_chunks::<CHUNK>();
+    for (a, b) in lhs_chunks.iter().zip(rhs_chunks.iter()) {
+        let mut sorted = true;
+        for i in 0..CHUNK {
+            sorted &= a[i] <= b[i];
+        }
+        if !sorted {
+            return false;
+        }
+    }
+    lhs_rem.iter().zip(rhs_rem).all(|(a, b)| a <= b)
 }
 
 fn list_view_zctl<O: OffsetSizeTrait + NativePType>(
@@ -641,5 +700,35 @@ mod tests {
         assert_eq!(arrow_array.len(), 0);
         assert_eq!(arrow_array.data_type(), &arrow_dt);
         Ok(())
+    }
+
+    #[rstest]
+    #[case::negative_interior(buffer![0i32, -1, 2, 4].into_array())]
+    #[case::unsorted_interior(buffer![0u32, 3, 1, 4].into_array())]
+    #[case::out_of_bounds(buffer![0u32, 2, 99, 100].into_array())]
+    fn list_to_list_rejects_malformed_unchecked_offsets(
+        #[case] bad_offsets: vortex_array::ArrayRef,
+    ) {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = buffer![10i32, 20, 30, 40].into_array();
+        // SAFETY: structural invariants hold; offset values are intentionally malformed to simulate
+        // an untrusted file read.
+        let list =
+            unsafe { ListArray::new_unchecked(elements, bad_offsets, Validity::NonNullable) };
+
+        let item_field = Field::new("item", DataType::Int32, false);
+        for arrow_dt in [
+            DataType::List(item_field.clone().into()),
+            DataType::LargeList(item_field.into()),
+        ] {
+            let result = list
+                .clone()
+                .into_array()
+                .execute_arrow(Some(&Field::new("", arrow_dt, false)), &mut ctx);
+            assert!(
+                result.is_err(),
+                "malformed list offsets must fail Arrow export"
+            );
+        }
     }
 }

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 
 use crate::ExecutionCtx;
@@ -36,6 +37,15 @@ impl OperationsVTable<List> for List {
         let mut elements = state
             .slot(ListSlots::ELEMENTS)?
             .ok_or_else(|| vortex_err!("List elements slot is missing"))?;
+        let elements_len = elements.array().len();
+        vortex_ensure!(
+            start <= end,
+            "List offsets must be sorted, but start offset {start} exceeds end offset {end} at index {index}"
+        );
+        vortex_ensure!(
+            end <= elements_len,
+            "List offset {end} exceeds elements length {elements_len}"
+        );
         let scalars = (start..end)
             .map(|i| elements.execute_scalar(i, ctx))
             .collect::<VortexResult<Vec<_>>>()?;
@@ -66,6 +76,7 @@ fn offset_at(
         .ok_or_else(|| vortex_err!("List offsets slot is missing"))?
         .execute_scalar(index, ctx)?
         .as_primitive()
-        .as_::<usize>()
-        .ok_or_else(|| vortex_err!("offset value does not fit in usize"))
+        .as_opt::<usize>()
+        .flatten()
+        .ok_or_else(|| vortex_err!("List offset must be non-negative and fit in usize"))
 }
