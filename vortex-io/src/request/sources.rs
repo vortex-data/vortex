@@ -88,25 +88,34 @@ impl Inner {
             .ok_or_else(|| vortex_err!("{id} is not registered with this plan's sources"))
     }
 
-    /// The open of `target`, started on first use and shared by every later open of its key.
+    /// The open of `target`, started on first use and shared by every later open of its key
+    /// until it fails, so a later open of a failed key retries.
     fn open(self: &Arc<Self>, target: &OpenTarget) -> SharedOpen {
         let key = Arc::clone(target.0.key());
         self.opens
             .lock()
-            .entry(key)
+            .entry(Arc::clone(&key))
             .or_insert_with(|| {
                 // Weak, so a pending open does not keep the registry that stores it alive.
                 let inner = Arc::downgrade(self);
                 target
                     .0
                     .open_service()
-                    .and_then(move |io| async move {
+                    .map(move |opened| {
                         let inner = inner
                             .upgrade()
                             .ok_or_else(|| vortex_err!("Sources were dropped while opening"))?;
-                        let id = mint();
-                        inner.insert(id, io);
-                        Ok(id)
+                        match opened {
+                            Ok(io) => {
+                                let id = mint();
+                                inner.insert(id, io);
+                                Ok(id)
+                            }
+                            Err(err) => {
+                                inner.opens.lock().remove(&key);
+                                Err(err)
+                            }
+                        }
                     })
                     .map_err(Arc::new)
                     .boxed()

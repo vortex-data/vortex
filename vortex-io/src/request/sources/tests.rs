@@ -204,6 +204,13 @@ fn a_failed_open_fails_the_request() -> VortexResult<()> {
     let error = session.wait()?.result.err().map(|err| err.to_string());
     assert!(error.is_some_and(|err| err.contains("gone") && err.contains("no such file")));
     assert!(sources.is_empty());
+
+    // The failure is not cached: opening the key again retries.
+    session.submit(
+        IoOwnerId(0),
+        vec![open(&sources, 1, ReadAtOpenable::new("gone", bytes(3)))],
+    )?;
+    assert!(matches!(session.wait()?.result?, IoResult::Opened(_)));
     Ok(())
 }
 
