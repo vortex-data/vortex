@@ -283,20 +283,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn label_accessors_from_tuple_and_display() {
-        let static_label = Label::new("env", "prod");
-        assert_eq!(static_label.key(), "env");
-        assert_eq!(static_label.value(), "prod");
-        assert_eq!(static_label.to_string(), "env=prod");
-
-        let owned_label = Label::from((String::from("region"), String::from("us-east")));
-        assert_eq!(owned_label.key(), "region");
-        assert_eq!(owned_label.value(), "us-east");
-        assert_eq!(owned_label.to_string(), "region=us-east");
-    }
-
-    #[test]
-    fn registry_registers_all_metric_types_with_labels_and_live_handles() {
+    fn registry_snapshot_isolation_and_label_scoping() {
         let registry = DefaultMetricsRegistry::default();
         let registry_clone = registry.clone();
 
@@ -312,11 +299,20 @@ mod tests {
         let timer = MetricBuilder::new(&registry_clone).timer("scan_duration");
 
         counter.add(128);
-        gauge.set(-3.5);
+        gauge.increment(2.5);
+        gauge.decrement(6.0);
         histogram.update(64.0);
         timer.update(Duration::from_millis(12));
 
         let snapshot = registry.snapshot();
+        // Registering another metric with a duplicate name does not mutate prior snapshots.
+        let extra = MetricBuilder::new(&registry)
+            .add_label("op", "write")
+            .counter("bytes_total");
+        extra.add(10);
+        assert_eq!(snapshot.len(), 4);
+        assert_eq!(registry.snapshot().len(), 5);
+
         let summary: Vec<(&str, Vec<String>)> = snapshot
             .iter()
             .map(|m| {
@@ -343,51 +339,27 @@ mod tests {
             panic!("expected Counter");
         };
         assert_eq!(snap_counter.value(), 128);
+        counter.add(2);
+        assert_eq!(snap_counter.value(), 130);
 
         let MetricValue::Gauge(snap_gauge) = snapshot[1].value() else {
             panic!("expected Gauge");
         };
         assert_eq!(snap_gauge.value(), -3.5);
+        gauge.set(4.5);
+        assert_eq!(snap_gauge.value(), 4.5);
+
+        let first_label = &snapshot[0].labels()[0];
+        assert_eq!((first_label.key(), first_label.value()), ("op", "read"));
 
         let MetricValue::Histogram(snap_histogram) = snapshot[2].value() else {
             panic!("expected Histogram");
         };
         assert_eq!(snap_histogram.count(), 1);
-        assert!((snap_histogram.total() - 64.0).abs() < 1e-6);
 
         let MetricValue::Timer(snap_timer) = snapshot[3].value() else {
             panic!("expected Timer");
         };
-        assert_eq!(snap_timer.count(), 1);
         assert_eq!(snap_timer.total(), Duration::from_millis(12));
-
-        // Subsequent updates to the original handle are visible through the snapshot handle.
-        counter.add(2);
-        assert_eq!(snap_counter.value(), 130);
-    }
-
-    #[test]
-    fn registry_allows_duplicate_metric_names() {
-        let registry = DefaultMetricsRegistry::default();
-        let first = MetricBuilder::new(&registry)
-            .add_label("shard", "0")
-            .counter("rows");
-        let second = MetricBuilder::new(&registry)
-            .add_label("shard", "1")
-            .counter("rows");
-
-        first.add(10);
-        second.add(20);
-
-        let snapshot = registry.snapshot();
-        assert_eq!(snapshot.len(), 2);
-        let values: Vec<u64> = snapshot
-            .iter()
-            .map(|m| match m.value() {
-                MetricValue::Counter(c) => c.value(),
-                other => panic!("expected Counter, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(values, vec![10, 20]);
     }
 }

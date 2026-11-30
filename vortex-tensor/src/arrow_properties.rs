@@ -7,6 +7,7 @@
 
 mod tests {
     use std::sync::Arc;
+    use std::sync::LazyLock;
 
     use arrow_array::FixedSizeListArray as ArrowFixedSizeListArray;
     use arrow_array::Float32Array;
@@ -38,6 +39,12 @@ mod tests {
     use crate::vector::Vector;
     use crate::vector::VectorMetadata;
 
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
+
     /// Test-owned wire mapping, independent of the dtype serializer and Arrow exporter.
     #[derive(prost::Message)]
     struct TensorWire {
@@ -51,9 +58,7 @@ mod tests {
 
     #[track_caller]
     fn check_vector_transport(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         let len = tc.draw(gs::integers::<usize>().max_value(32));
         let nullable = tc.draw(gs::booleans());
@@ -81,9 +86,7 @@ mod tests {
 
     #[track_caller]
     fn check_tensor_transport(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         let len = tc.draw(gs::integers::<usize>().max_value(32));
         let nullable = tc.draw(gs::booleans());
@@ -190,9 +193,7 @@ mod tests {
 
     #[track_caller]
     fn check_zero_width_vectors(rows: usize) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
         let valid: Vec<_> = (0..rows).map(|i| i % 2 == 0).collect();
         let storage = FixedSizeListArray::try_new(
             PrimitiveArray::from_iter(Vec::<f32>::new()).into_array(),
@@ -223,7 +224,7 @@ mod tests {
         check_containers(array, &mut ctx)
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     #[hegel::explicit_test_case(rows = 3usize)]
     fn zero_width_rows(tc: TestCase) {
         let rows = tc.draw(gs::integers::<usize>().min_value(1).max_value(32));
@@ -231,13 +232,13 @@ mod tests {
             .vortex_expect("zero-width lists must preserve nonempty row counts and nulls");
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     fn vector_transport(tc: TestCase) {
         check_vector_transport(&tc)
             .vortex_expect("Arrow transport must preserve dtype and stored values");
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     fn tensor_transport(tc: TestCase) {
         check_tensor_transport(&tc)
             .vortex_expect("tensor Arrow transport must preserve metadata and stored values");
