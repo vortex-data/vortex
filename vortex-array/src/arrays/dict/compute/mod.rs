@@ -28,11 +28,11 @@ impl TakeExecute for Dict {
     fn take(
         array: ArrayView<'_, Dict>,
         indices: &ArrayRef,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let codes = array.codes().take(indices.clone())?;
 
-        Ok(Some(select_codes(array, codes)?))
+        select_codes(array, codes, Some(ctx))
     }
 }
 
@@ -60,6 +60,7 @@ mod test {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType::I32;
+    use crate::scalar_fn::builtin::operators::CompareMode;
     use crate::scalar_fn::builtin::operators::CompareOperator;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -173,7 +174,11 @@ mod test {
         use crate::arrays::BoolArray;
         let sliced = sliced_dict_array();
         let compared = sliced
-            .compare(ConstantArray::new(42, 3).into_array(), CompareOperator::Eq)
+            .compare(
+                ConstantArray::new(42, 3).into_array(),
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
 
         let expected = BoolArray::from_iter([Some(false), None, Some(true)]);

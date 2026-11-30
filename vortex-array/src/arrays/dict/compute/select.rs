@@ -1,45 +1,87 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
+use vortex_mask::MaskValuesRef;
 
 use super::cast::casts_non_null_values_losslessly;
 use crate::ArrayRef;
+use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
 use crate::arrays::DictArray;
+use crate::arrays::MaskedArray;
+use crate::arrays::PrimitiveArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::builtins::ArrayBuiltins;
+use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::cast::Cast;
+use crate::validity::Validity;
 
 /// Returns the rows of `array` that `codes` select.
 ///
 /// Fallible scalar functions in the values run only on the selected rows, so that unreferenced
 /// values cannot fail.
-pub(super) fn select_codes(array: ArrayView<'_, Dict>, codes: ArrayRef) -> VortexResult<ArrayRef> {
+/// During reduction, defer nullable codes to the execution kernel so it can read their validity.
+pub(super) fn select_codes(
+    array: ArrayView<'_, Dict>,
+    codes: ArrayRef,
+    ctx: Option<&mut ExecutionCtx>,
+) -> VortexResult<Option<ArrayRef>> {
     let values = array.values();
 
     if !has_fallible_scalar_fn(values) {
         // SAFETY: Selection preserves the code type and bounds. `new_unchecked` resets
         // `all_values_referenced`.
         let selected = unsafe { DictArray::new_unchecked(codes, values.clone()) };
-        return Ok(selected.into_array());
+        return Ok(Some(selected.into_array()));
     }
 
-    let selected = take_through_scalar_fns(values, &codes)?;
-
-    if codes.dtype().is_nullable() {
-        let valid_codes = codes.is_not_null()?;
-        return selected.mask(valid_codes);
+    if !codes.dtype().is_nullable() {
+        return take_through_scalar_fns(values, &codes).map(Some);
     }
+    let Some(ctx) = ctx else {
+        return Ok(None);
+    };
 
-    Ok(selected)
+    let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
+    match valid {
+        Mask::AllFalse(_) => {
+            let null = Scalar::null(values.dtype().as_nullable());
+            Ok(Some(ConstantArray::new(null, codes.len()).into_array()))
+        }
+        Mask::AllTrue(_) => {
+            let codes = codes.cast(codes.dtype().as_nonnullable())?;
+            let selected = take_through_scalar_fns(values, &codes)?;
+            if selected.dtype().is_nullable() {
+                return Ok(Some(selected));
+            }
+            let nullable = MaskedArray::try_new(selected, Validity::AllValid, ctx)?;
+            Ok(Some(nullable.into_array()))
+        }
+        Mask::Values(mask) => {
+            // A null code selects no value. Evaluate only the valid rows, then restore the gaps.
+            let compact_codes = codes
+                .filter(Mask::Values(MaskValuesRef::clone(&mask)))?
+                .cast(codes.dtype().as_nonnullable())?;
+            let selected = take_through_scalar_fns(values, &compact_codes)?;
+            let mut positions = BufferMut::<u64>::zeroed_in(codes.len(), ctx.allocator().clone());
+            for (rank, row) in mask.bit_buffer().set_indices().enumerate() {
+                positions[row] = rank as u64;
+            }
+            let indices =
+                PrimitiveArray::new(positions.freeze(), Validity::Array(mask.into_array()));
+            selected.take(indices.into_array()).map(Some)
+        }
+    }
 }
 
 /// Returns whether the scalar function tree of `array` contains a fallible function.
@@ -195,6 +237,34 @@ mod tests {
             PrimitiveArray::from_iter([10i64, 20, 20]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::mixed([Some(0), None], [Some(42), None])]
+    #[case::all_null([None, None], [None, None])]
+    #[case::all_valid([Some(2), Some(0)], [Some(7), Some(42)])]
+    fn nullable_take_of_nonnullable_narrowing_cast(
+        #[case] indices: [Option<u32>; 2],
+        #[case] expected: [Option<i8>; 2],
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // SAFETY: The codes reference all three values, including the out-of-range value.
+        let dict = unsafe {
+            DictArray::try_new(
+                buffer![1u8, 0, 2].into_array(),
+                buffer![1000i32, 42, 7].into_array(),
+            )?
+            .set_all_values_referenced(true)
+        };
+        let cast = dict
+            .into_array()
+            .cast(DType::Primitive(PType::I8, Nullability::NonNullable))?
+            .optimize_ctx(&SESSION)?;
+        assert!(cast.as_::<Dict>().values().is::<ScalarFn>());
+
+        let taken = cast.take(PrimitiveArray::from_option_iter(indices).into_array())?;
+        assert_arrays_eq!(taken, PrimitiveArray::from_option_iter(expected), &mut ctx);
         Ok(())
     }
 

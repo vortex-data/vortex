@@ -38,9 +38,12 @@ use super::segment_target;
 use crate::execution::filter_expr::FilterExpr;
 use crate::execution::pipeline::Scan;
 use crate::execution::pipeline::Split;
+use crate::plan::Eval;
 use crate::plan::FilterPlan;
 use crate::plan::PlanRef;
+use crate::plan::RowIdx;
 use crate::plan::Zoned;
+use crate::plan::builtins::zoned::contains_stat_fn;
 use crate::plan::optimize;
 use crate::plan::plan_row_idx_expression;
 use crate::planning::planner::Planner;
@@ -81,11 +84,11 @@ impl FilterPlans {
             .conjuncts()
             .iter()
             .map(|expr| {
-                let plan = optimize(
+                // Keep the selection visible to the predicate's leaves when planning reads.
+                optimize(
                     plan_row_idx_expression(expr.clone(), root.clone(), session)?,
                     session,
-                )?;
-                Ok(FilterPlan::new(plan).into_plan())
+                )
             })
             .collect::<VortexResult<_>>()?;
         let pruning = expression
@@ -151,7 +154,8 @@ impl FilterPlans {
     }
 }
 
-/// A pruning plan must not fetch data when its requested statistics are unavailable.
+/// A pruning plan must not fetch data, materialize row indices, or execute unresolved statistics
+/// when its requested statistics are unavailable.
 fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
     if plan
         .as_opt::<Zoned>()
@@ -159,7 +163,12 @@ fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
     {
         return Ok(true);
     }
-    if plan.is_data_source() {
+    if plan.is_data_source() || plan.is::<RowIdx>() {
+        return Ok(false);
+    }
+    if let Some(eval) = plan.as_opt::<Eval>()
+        && contains_stat_fn(eval.expression())?
+    {
         return Ok(false);
     }
     for child in plan.children() {
@@ -374,9 +383,18 @@ impl Planner for FilterPlanner {
                 );
                 continue;
             }
+            let predicate = self.filter.predicates[index].clone();
+            // For dense selections, evaluate the vectorized predicate before gathering rows.
+            let predicate = if !selected.mask.all_true()
+                && selected.mask.true_count().saturating_mul(2) >= selected.mask.len()
+            {
+                FilterPlan::new(predicate).into_plan()
+            } else {
+                predicate
+            };
             let scan = Scan::try_new(
                 self.scan.session.clone(),
-                self.filter.predicates[index].clone(),
+                predicate,
                 vec![Split {
                     rows: selected.scope.rows.clone(),
                     mask: selected.mask.clone(),

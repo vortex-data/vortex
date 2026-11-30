@@ -97,3 +97,20 @@ impl BitBufferMeta {
         (self.offset + self.len).div_ceil(8)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::BitBufferMeta;
+
+    #[rstest]
+    #[case::empty(0, 0, 0)]
+    #[case::empty_with_offset(3, 0, 1)]
+    #[case::ends_on_byte(3, 5, 1)]
+    #[case::ends_past_byte(3, 6, 2)]
+    #[case::whole_word(0, 64, 8)]
+    fn test_byte_len(#[case] offset: usize, #[case] len: usize, #[case] expected: usize) {
+        assert_eq!(BitBufferMeta::new(offset, len).byte_len(), expected);
+    }
+}

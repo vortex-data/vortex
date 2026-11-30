@@ -8,6 +8,7 @@ use vortex_error::VortexResult;
 
 use super::select::select_codes;
 use crate::ArrayRef;
+use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::Constant;
@@ -16,6 +17,7 @@ use crate::arrays::Dict;
 use crate::arrays::DictArray;
 use crate::arrays::Primitive;
 use crate::arrays::dict::DictArraySlotsExt;
+use crate::arrays::slice::SliceKernel;
 use crate::arrays::slice::SliceReduce;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
@@ -24,23 +26,41 @@ use crate::stats::Stat;
 
 impl SliceReduce for Dict {
     fn slice(array: ArrayView<'_, Self>, range: Range<usize>) -> VortexResult<Option<ArrayRef>> {
-        if let Some(code) = array.codes().as_opt::<Constant>() {
-            return slice_constant_code(array, code.scalar(), range.len());
-        }
-
-        let sliced_code = if let Some(codes) = array.codes().as_typed::<Primitive>() {
-            let sliced_code = <Primitive as SliceReduce>::slice(codes, range)?
-                .vortex_expect("Primitive SliceReduce should always return Some");
-            // Because we specialize the primitive branch here, we have to make sure to handle the stat inheritance
-            inherit_selection_stats(array.codes(), &sliced_code);
-            sliced_code
-        } else {
-            array.codes().slice(range)?
-        };
-
-        // TODO(joe): if the range is size 1 replace with a constant array
-        Ok(Some(select_codes(array, sliced_code)?))
+        slice_dict(array, range, None)
     }
+}
+
+impl SliceKernel for Dict {
+    fn slice(
+        array: ArrayView<'_, Dict>,
+        range: Range<usize>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        slice_dict(array, range, Some(ctx))
+    }
+}
+
+fn slice_dict(
+    array: ArrayView<'_, Dict>,
+    range: Range<usize>,
+    ctx: Option<&mut ExecutionCtx>,
+) -> VortexResult<Option<ArrayRef>> {
+    if let Some(code) = array.codes().as_opt::<Constant>() {
+        return slice_constant_code(array, code.scalar(), range.len());
+    }
+
+    let sliced_code = if let Some(codes) = array.codes().as_typed::<Primitive>() {
+        let sliced_code = <Primitive as SliceReduce>::slice(codes, range)?
+            .vortex_expect("Primitive SliceReduce should always return Some");
+        // Because we specialize the primitive branch here, we have to make sure to handle the stat inheritance
+        inherit_selection_stats(array.codes(), &sliced_code);
+        sliced_code
+    } else {
+        array.codes().slice(range)?
+    };
+
+    // TODO(joe): if the range is size 1 replace with a constant array
+    select_codes(array, sliced_code, ctx)
 }
 
 /// Copies the stats of `source` that hold for any order-preserving selection of its rows, such as a

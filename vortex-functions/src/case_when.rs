@@ -502,6 +502,7 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::scalar_fn::VecExecutionArgs;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
@@ -760,6 +761,7 @@ mod tests {
             .compare(
                 ConstantArray::new(0i32, 4).into_array(),
                 CompareOperator::Gt,
+                CompareMode::TOTAL_ORDER,
             )?;
         let result = CaseWhen.execute(
             &CaseWhenOptions {
@@ -816,6 +818,7 @@ mod tests {
         let condition = dict.compare(
             ConstantArray::new(0i32, 6).into_array(),
             CompareOperator::NotEq,
+            CompareMode::TOTAL_ORDER,
         )?;
         let division = ConstantArray::new(12i32, 6)
             .into_array()

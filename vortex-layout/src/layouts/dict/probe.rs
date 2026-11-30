@@ -17,7 +17,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::builders::dict::DictConstraints;
-use vortex_array::builders::dict::dict_encode_with_constraints;
+use vortex_array::builders::dict::dict_encode_by_frequency_with_constraints;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
 use vortex_array::match_each_unsigned_integer_ptype;
@@ -39,8 +39,9 @@ const FLOAT_RATIO: f64 = 2.0;
 const RUN_END_BITS: f64 = 32.0;
 
 /// The result of a probe of a sample.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct DictProbe {
+    pub(super) seed_values: Option<ArrayRef>,
     /// The bytes of the uncompressed sample.
     pub(super) uncompressed_bytes: u64,
     /// The estimated compressed bytes of the sample.
@@ -61,6 +62,7 @@ pub(super) fn probe_dictionary(
         uncompressed_bytes,
         estimated_bytes: whole_bytes(estimate),
         codes: None,
+        seed_values: None,
     };
 
     if sample.all_invalid(ctx)? {
@@ -80,9 +82,7 @@ pub(super) fn probe_dictionary(
         max_bytes: constraints.max_bytes,
         max_len: constraints.max_len.min(sample.len() / 2 + 1),
     };
-    let dict = dict_encode_with_constraints(sample, &constraints, ctx)?;
-
-    if dict.len() != sample.len() {
+    let Some(dict) = dict_encode_by_frequency_with_constraints(sample, &constraints, ctx)? else {
         let estimate = match sample.dtype() {
             DType::Utf8(_) | DType::Binary(_) => string_bytes(rows, string_payload(sample, ctx)?),
             DType::Primitive(ptype, _) if ptype.is_float() => uncompressed_bytes as f64,
@@ -92,7 +92,7 @@ pub(super) fn probe_dictionary(
             },
         };
         return Ok(plain(estimate));
-    }
+    };
 
     let values = dict.values().clone();
     let entries = values.len() as u64;
@@ -144,6 +144,7 @@ pub(super) fn probe_dictionary(
     Ok(DictProbe {
         uncompressed_bytes,
         estimated_bytes: whole_bytes(dict_estimate),
+        seed_values: Some(values),
         codes: Some((codes_bytes, whole_bytes(codes_estimate))),
     })
 }
@@ -224,10 +225,14 @@ mod tests {
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::builders::dict::DictConstraints;
+    use vortex_array::dtype::DecimalDType;
     use vortex_array::session::ArraySession;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
@@ -271,6 +276,10 @@ mod tests {
 
     #[rstest]
     #[case::sequence(PrimitiveArray::from_iter(0i64..4096).into_array(), Some(0), false)]
+    #[case::repeated_floats(PrimitiveArray::from_iter((0..1024).map(|i| [0.25, 3.75][i % 2])).into_array(), None, true)]
+    #[case::nullable_strings(VarBinViewArray::from_iter_nullable_str([Some("long category a"), None, Some("long category b")].into_iter().cycle().take(1024)).into_array(), None, true)]
+    #[case::nullable_binary(VarBinViewArray::from_iter_nullable_bin([Some(&b"abc"[..]), None, Some(&b"def"[..])].into_iter().cycle().take(1024)).into_array(), None, true)]
+    #[case::decimal(DecimalArray::new(Buffer::from_iter([12i32, 9500].into_iter().cycle().take(1024)), DecimalDType::new(9, 2), Validity::NonNullable, &mut SESSION.create_execution_ctx()).into_array(), None, true)]
     #[case::distinct_floats(
         PrimitiveArray::from_iter((0..4096).map(|i| f64::from(i).sqrt())).into_array(),
         Some(32768),
