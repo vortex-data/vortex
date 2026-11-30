@@ -271,7 +271,7 @@ fn host_copies_check_copied_slices() -> Result<(), DriverError> {
 }
 
 #[test]
-fn clone_htod_allocates_the_copied_slice_length() -> Result<(), DriverError> {
+fn test_clone_htod_allocates_the_copied_slice_length() -> Result<(), DriverError> {
     let Some((_context, stream, _)) = streams() else {
         return Ok(());
     };
