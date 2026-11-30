@@ -1,6 +1,6 @@
 `cargo fuzz` instruments all crates, including external dependencies, which is
-unreasonable for perfomance reasons. Therefore we run the following script which
-instruments only vortex crates for fuzzing:
+unreasonable for performance reasons. Therefore we run the following script
+which instruments only vortex crates for fuzzing:
 
 ```sh
 NIGHTLY_TOOLCHAIN=<toolchain> FUZZ_TARGET=file_corruption \
