@@ -12195,6 +12195,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "memmap2",
+ "moka",
  "object_store 0.14.2",
  "parking_lot 0.12.5",
  "prost 0.14.6",

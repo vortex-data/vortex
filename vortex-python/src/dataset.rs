@@ -21,6 +21,7 @@ use futures::stream;
 use futures::stream::BoxStream;
 use glob::MatchOptions;
 use glob::Pattern;
+use moka::sync::Cache;
 use object_store::ObjectStore;
 use pyo3::exceptions::PyIndexError;
 use pyo3::exceptions::PyTypeError;
@@ -157,10 +158,10 @@ struct DatasetFile {
     /// The local path to memory-map, if the dataset memory-maps its files.
     mapped_path: Option<PathBuf>,
 
-    /// What the first open of the file keeps for the later opens.
-    ///
-    /// Each scan clones the source, and `for_file` clones the file, so the clones share this.
-    kept: Arc<OnceLock<KeptFile>>,
+    /// Shared by scans and per-file views of this dataset.
+    footer_cache: Cache<usize, Footer>,
+    cache_index: usize,
+    mapped: Arc<OnceLock<VortexFile>>,
 
     /// The view of the dataset's segment cache for this file, if the dataset has one.
     ///
@@ -173,6 +174,8 @@ impl DatasetFile {
         fs: FileSystemRef,
         listing: FileListing,
         memory_map: bool,
+        footer_cache: Cache<usize, Footer>,
+        cache_index: usize,
         segment_cache: Option<FileSegmentCache>,
     ) -> Self {
         let mapped_path = memory_map.then(|| PathBuf::from(&listing.path));
@@ -181,7 +184,9 @@ impl DatasetFile {
             fs,
             listing,
             mapped_path,
-            kept: Arc::default(),
+            footer_cache,
+            cache_index,
+            mapped: Arc::default(),
             segment_cache,
         }
     }
@@ -191,18 +196,6 @@ impl DatasetFile {
 ///
 /// This is the same as the private cache of `vortex.open`.
 const DATASET_SEGMENT_CACHE_BYTES: u64 = 256 << 20;
-
-/// What a dataset keeps of a file after its first open, so that a later open reads no footer.
-#[derive(Clone)]
-enum KeptFile {
-    /// The footer. Each scan opens the file again with it, so a dataset of many files does not
-    /// hold a file handle for each file.
-    Footer(Footer),
-
-    /// The memory-mapped file. A map holds no file handle, and it reads segments from the page
-    /// cache, so the dataset keeps the file itself.
-    MemoryMapped(VortexFile),
-}
 
 #[derive(Clone)]
 struct ScanParams {
@@ -354,10 +347,11 @@ async fn open_lazy_file(
     expected_dtype: Option<&DType>,
     first_name: &str,
 ) -> VortexResult<VortexFile> {
-    match file.kept.get() {
-        Some(KeptFile::MemoryMapped(vxf)) => return Ok(vxf.clone()),
-        Some(KeptFile::Footer(footer)) => return open_lazy_read(file, Some(footer.clone())).await,
-        None => {}
+    if let Some(mapped) = file.mapped.get() {
+        return Ok(mapped.clone());
+    }
+    if let Some(footer) = file.footer_cache.get(&file.cache_index) {
+        return open_lazy_read(file, Some(footer)).await;
     }
 
     let vxf = match &file.mapped_path {
@@ -384,14 +378,11 @@ async fn open_lazy_file(
         );
     }
 
-    let kept = match file.mapped_path {
-        Some(_) => KeptFile::MemoryMapped(vxf.clone()),
-        None => KeptFile::Footer(vxf.footer().clone()),
-    };
-
-    // Two scans can open the file at the same time. Both opens are correct, so the first one to
-    // finish is kept.
-    drop(file.kept.set(kept));
+    if file.mapped_path.is_some() {
+        let _ = file.mapped.set(vxf.clone());
+    } else {
+        file.footer_cache.insert(file.cache_index, vxf.footer().clone());
+    }
 
     Ok(vxf)
 }
@@ -1013,6 +1004,13 @@ async fn discover_sources(
         vortex_bail!("a dataset needs at least one source");
     }
 
+    // Use the same 100 MiB footer budget as the multi-file reader.
+    let footer_cache = Cache::builder()
+        .max_capacity(100 << 20)
+        .weigher(|_: &usize, footer: &Footer| {
+            u32::try_from(footer.approx_byte_size().unwrap_or(10 * 1024).max(1)).unwrap_or(u32::MAX)
+        })
+        .build();
     let mut files = Vec::new();
     for source in &sources {
         let found = discover_source(source, store.clone(), expand).await?;
@@ -1026,7 +1024,14 @@ async fn discover_sources(
                 .as_ref()
                 .map(|cache| cache.for_file(files.len().to_string()));
 
-            files.push(DatasetFile::new(fs, listing, memory_map, file_cache));
+            files.push(DatasetFile::new(
+                fs,
+                listing,
+                memory_map,
+                footer_cache.clone(),
+                files.len(),
+                file_cache,
+            ));
         }
     }
 

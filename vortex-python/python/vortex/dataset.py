@@ -733,8 +733,8 @@ def open_dataset(
     the scan of each file. Reads keep up to ``concurrency`` splits in flight across file boundaries,
     so a dataset of many small files is read as concurrently as one large file. Opening the dataset
     reads only the footer of the first file; the remaining files open lazily when scanned. The
-    dataset keeps the footer of each file that it opened, so a later scan of the file reads no
-    footer. The files must not change while the dataset reads them.
+    dataset caches opened footers up to an estimated 100 MiB. Later scans reread evicted
+    footers. With ``memory_map=True``, opened mappings and their footers live with the dataset. The files must not change while the dataset reads them.
 
     Parameters
     ----------
