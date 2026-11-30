@@ -29,6 +29,7 @@ mod tests {
 
     use futures::AsyncRead;
     use futures::StreamExt;
+    use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -177,86 +178,98 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resumable_io_error_preserves_progress() -> VortexResult<()> {
+    #[rstest]
+    fn resumable_io_error_preserves_progress(
+        #[values(ReaderKind::Sync, ReaderKind::Async)] mode: ReaderKind,
+        #[values(io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut)] kind: io::ErrorKind,
+        #[values(FaultOffset::Length, FaultOffset::Header, FaultOffset::Body)] offset: FaultOffset,
+    ) -> VortexResult<()> {
         let (array, bytes, header_len) = encoded_test_array()?;
-        for mode in [ReaderKind::Sync, ReaderKind::Async] {
-            for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
-                for offset in [FaultOffset::Length, FaultOffset::Header, FaultOffset::Body] {
-                    let mut messages = mode.open(FaultyReader::new(
-                        bytes.clone(),
-                        vec![(offset.byte_pos(header_len), kind)],
-                    ));
-                    let err = messages
-                        .next()
-                        .vortex_expect("expected transport error")
-                        .unwrap_err();
-                    assert_io_error_kind(&err, kind);
-                    assert_decodes_to(messages.next(), &array)?;
-                    assert!(messages.next().is_none());
-                }
-            }
-        }
+        let mut messages = mode.open(FaultyReader::new(
+            bytes,
+            vec![(offset.byte_pos(header_len), kind)],
+        ));
+
+        let err = messages
+            .next()
+            .vortex_expect("expected transport error")
+            .unwrap_err();
+        assert_io_error_kind(&err, kind);
+        assert_decodes_to(messages.next(), &array)?;
+        assert!(messages.next().is_none());
         Ok(())
     }
 
-    #[test]
-    fn interrupted_read_retries_and_preserves_progress() -> VortexResult<()> {
+    #[rstest]
+    fn interrupted_read_retries_and_preserves_progress(
+        #[values(ReaderKind::Sync, ReaderKind::Async)] mode: ReaderKind,
+    ) -> VortexResult<()> {
         let (array, bytes, header_len) = encoded_test_array()?;
-        for mode in [ReaderKind::Sync, ReaderKind::Async] {
-            let mut messages = mode.open(FaultyReader::new(
-                bytes.clone(),
-                vec![
-                    (
-                        FaultOffset::Length.byte_pos(header_len),
-                        io::ErrorKind::Interrupted,
-                    ),
-                    (
-                        FaultOffset::Header.byte_pos(header_len),
-                        io::ErrorKind::Interrupted,
-                    ),
-                    (
-                        FaultOffset::Body.byte_pos(header_len),
-                        io::ErrorKind::Interrupted,
-                    ),
-                ],
-            ));
-            assert_decodes_to(messages.next(), &array)?;
-            assert!(messages.next().is_none());
-        }
+        let mut messages = mode.open(FaultyReader::new(
+            bytes,
+            vec![
+                (
+                    FaultOffset::Length.byte_pos(header_len),
+                    io::ErrorKind::Interrupted,
+                ),
+                (
+                    FaultOffset::Header.byte_pos(header_len),
+                    io::ErrorKind::Interrupted,
+                ),
+                (
+                    FaultOffset::Body.byte_pos(header_len),
+                    io::ErrorKind::Interrupted,
+                ),
+            ],
+        ));
+
+        assert_decodes_to(messages.next(), &array)?;
+        assert!(messages.next().is_none());
         Ok(())
     }
 
-    #[test]
-    fn io_error_during_fill_is_terminal() -> VortexResult<()> {
+    #[rstest]
+    fn io_error_during_fill_is_terminal(
+        #[values(ReaderKind::Sync, ReaderKind::Async)] mode: ReaderKind,
+        #[values(FaultOffset::Length, FaultOffset::Header, FaultOffset::Body)] offset: FaultOffset,
+    ) -> VortexResult<()> {
         let (_, bytes, header_len) = encoded_test_array()?;
-        for mode in [ReaderKind::Sync, ReaderKind::Async] {
-            for offset in [FaultOffset::Length, FaultOffset::Header, FaultOffset::Body] {
-                let reader = FaultyReader::new(
-                    bytes.clone(),
-                    vec![(offset.byte_pos(header_len), io::ErrorKind::BrokenPipe)],
-                );
-                let calls = Arc::clone(&reader.calls);
-                let mut messages = mode.open(reader);
+        let reader = FaultyReader::new(
+            bytes,
+            vec![(offset.byte_pos(header_len), io::ErrorKind::BrokenPipe)],
+        );
+        let calls = Arc::clone(&reader.calls);
+        let mut messages = mode.open(reader);
 
-                let err = messages
-                    .next()
-                    .vortex_expect("expected io error")
-                    .unwrap_err();
-                assert_io_error_kind(&err, io::ErrorKind::BrokenPipe);
+        let err = messages
+            .next()
+            .vortex_expect("expected io error")
+            .unwrap_err();
+        assert_io_error_kind(&err, io::ErrorKind::BrokenPipe);
 
-                let calls_after_err = calls.load(Ordering::SeqCst);
-                assert!(messages.next().is_none());
-                assert!(messages.next().is_none());
-                assert_eq!(calls.load(Ordering::SeqCst), calls_after_err);
-            }
-        }
+        let calls_after_err = calls.load(Ordering::SeqCst);
+        assert!(messages.next().is_none());
+        assert!(messages.next().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), calls_after_err);
         Ok(())
     }
 
-    #[test]
-    fn short_reads_truncation_and_multi_chunk_framing() -> VortexResult<()> {
-        let (array, full, header_len) = encoded_test_array()?;
+    #[rstest]
+    fn single_byte_short_reads_decode_cleanly(
+        #[values(ReaderKind::Sync, ReaderKind::Async)] mode: ReaderKind,
+    ) -> VortexResult<()> {
+        let (array, full, _) = encoded_test_array()?;
+        let mut messages = mode.open(FaultyReader::new(full, vec![]));
+        assert_decodes_to(messages.next(), &array)?;
+        assert!(messages.next().is_none());
+        Ok(())
+    }
+
+    #[rstest]
+    fn truncated_frame_returns_eof_and_terminates(
+        #[values(ReaderKind::Sync, ReaderKind::Async)] mode: ReaderKind,
+    ) -> VortexResult<()> {
+        let (_, full, header_len) = encoded_test_array()?;
         let body_len = full.len() - 4 - header_len;
         let cut_points = [
             2,
@@ -266,38 +279,39 @@ mod tests {
             4 + header_len + body_len / 2,
         ];
 
-        for mode in [ReaderKind::Sync, ReaderKind::Async] {
-            // Single-byte short reads decode cleanly.
-            let mut messages = mode.open(FaultyReader::new(full.clone(), vec![]));
-            assert_decodes_to(messages.next(), &array)?;
-            assert!(messages.next().is_none());
-
-            // Truncated streams error once with UnexpectedEof and terminate.
-            for cut in cut_points {
-                let mut messages = mode.open(FaultyReader::new(full[..cut].to_vec(), vec![]));
-                let err = messages
-                    .next()
-                    .vortex_expect("expected error on truncated frame")
-                    .unwrap_err();
-                assert_io_error_kind(&err, io::ErrorKind::UnexpectedEof);
-                assert!(messages.next().is_none());
-                assert!(messages.next().is_none());
-            }
-
-            // Huge length prefix on short stream returns UnexpectedEof without OOM.
-            let mut messages = mode.open(FaultyReader::new(
-                vec![0xff, 0xff, 0xff, 0xff, 0x00, 0x01],
-                vec![],
-            ));
+        for cut in cut_points {
+            let mut messages = mode.open(FaultyReader::new(full[..cut].to_vec(), vec![]));
             let err = messages
                 .next()
                 .vortex_expect("expected error on truncated frame")
                 .unwrap_err();
             assert_io_error_kind(&err, io::ErrorKind::UnexpectedEof);
             assert!(messages.next().is_none());
+            assert!(messages.next().is_none());
         }
+        Ok(())
+    }
 
-        // Multi-chunk frame exceeding MAX_READ_CHUNK decodes cleanly in both sync and async readers.
+    #[rstest]
+    fn huge_length_prefix_on_short_stream_returns_eof_without_oom(
+        #[values(ReaderKind::Sync, ReaderKind::Async)] mode: ReaderKind,
+    ) {
+        let mut messages = mode.open(FaultyReader::new(
+            vec![0xff, 0xff, 0xff, 0xff, 0x00, 0x01],
+            vec![],
+        ));
+        let err = messages
+            .next()
+            .vortex_expect("expected error on truncated frame")
+            .unwrap_err();
+        assert_io_error_kind(&err, io::ErrorKind::UnexpectedEof);
+        assert!(messages.next().is_none());
+    }
+
+    #[rstest]
+    fn multi_chunk_frame_decodes_cleanly(
+        #[values(ReaderKind::Sync, ReaderKind::Async)] mode: ReaderKind,
+    ) -> VortexResult<()> {
         let large = PrimitiveArray::from_iter(0i32..20_000).into_array();
         let mut encoder = MessageEncoder::new(SESSION.clone());
         let large_bytes: Vec<u8> = encoder
@@ -308,16 +322,21 @@ mod tests {
             .collect();
         assert!(large_bytes.len() > MAX_READ_CHUNK);
 
-        let mut sync_reader = SyncMessageReader::new(io::Cursor::new(large_bytes.clone()));
-        assert_decodes_to(sync_reader.next(), &large)?;
-        assert!(sync_reader.next().is_none());
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .vortex_expect("runtime");
-        let mut async_reader = AsyncMessageReader::new(futures::io::Cursor::new(large_bytes));
-        assert_decodes_to(rt.block_on(async_reader.next()), &large)?;
-        assert!(rt.block_on(async_reader.next()).is_none());
+        match mode {
+            ReaderKind::Sync => {
+                let mut reader = SyncMessageReader::new(io::Cursor::new(large_bytes));
+                assert_decodes_to(reader.next(), &large)?;
+                assert!(reader.next().is_none());
+            }
+            ReaderKind::Async => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .vortex_expect("runtime");
+                let mut reader = AsyncMessageReader::new(futures::io::Cursor::new(large_bytes));
+                assert_decodes_to(rt.block_on(reader.next()), &large)?;
+                assert!(rt.block_on(reader.next()).is_none());
+            }
+        }
         Ok(())
     }
 }

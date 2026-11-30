@@ -25,6 +25,7 @@ vortex-session = { workspace = true }
 
 [dev-dependencies]
 hegeltest = { workspace = true }
+rstest = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 

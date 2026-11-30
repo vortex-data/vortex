@@ -1130,21 +1130,23 @@ mod tests {
         NaturalSplits::new(row_boundaries.into(), total_size)
     }
 
-    #[test]
-    fn test_split_aligned_row_range() {
-        for (byte_range, total_size, split_ranges, expected) in [
-            (0..3, 10, vec![0..2, 2..5, 5..10], Some(0..2)),
-            (3..7, 10, vec![0..2, 2..5, 5..10], Some(2..5)),
-            (1..8, 10, vec![0..1, 1..9, 9..10], Some(1..9)),
-            (1..4, 16, vec![0..1, 1..2, 2..3, 3..4], None),
-            (0..1, 10, vec![0..2, 2..10], Some(0..2)),
-            (0..2, 2, vec![], None),
-        ] {
-            assert_eq!(
-                split_aligned_row_range(byte_range, &natural_splits(total_size, &split_ranges)),
-                expected
-            );
-        }
+    #[rstest]
+    #[case::first_split(0..3, 10, vec![0..2, 2..5, 5..10], Some(0..2))]
+    #[case::middle_split(3..7, 10, vec![0..2, 2..5, 5..10], Some(2..5))]
+    #[case::wide_split(1..8, 10, vec![0..1, 1..9, 9..10], Some(1..9))]
+    #[case::no_split_midpoint(1..4, 16, vec![0..1, 1..2, 2..3, 3..4], None)]
+    #[case::single_byte_start(0..1, 10, vec![0..2, 2..10], Some(0..2))]
+    #[case::empty_splits(0..2, 2, vec![], None)]
+    fn test_split_aligned_row_range(
+        #[case] byte_range: Range<u64>,
+        #[case] total_size: u64,
+        #[case] split_ranges: Vec<Range<u64>>,
+        #[case] expected: Option<Range<u64>>,
+    ) {
+        assert_eq!(
+            split_aligned_row_range(byte_range, &natural_splits(total_size, &split_ranges)),
+            expected
+        );
     }
 
     #[test]
@@ -1168,15 +1170,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_natural_splits_empty_file() {
-        for (row_boundaries, total_size) in [(vec![], 10), (vec![0], 10), (vec![], 0), (vec![0], 0)]
-        {
-            let splits = NaturalSplits::new(row_boundaries.clone().into(), total_size);
-            assert!(splits.assignment_bytes.is_empty());
-            assert_eq!(splits.row_boundaries.as_ref(), row_boundaries.as_slice());
-            assert_eq!(split_aligned_row_range(0..u64::MAX, &splits), None);
-        }
+    #[rstest]
+    fn test_natural_splits_empty_file(
+        #[values(vec![], vec![0])] row_boundaries: Vec<u64>,
+        #[values(10, 0)] total_size: u64,
+    ) {
+        let splits = NaturalSplits::new(row_boundaries.clone().into(), total_size);
+        assert!(splits.assignment_bytes.is_empty());
+        assert_eq!(splits.row_boundaries.as_ref(), row_boundaries.as_slice());
+        assert_eq!(split_aligned_row_range(0..u64::MAX, &splits), None);
     }
 
     #[test]
@@ -1188,8 +1190,13 @@ mod tests {
     }
 
     /// Byte partitions read every row exactly once, independently of footer cache state.
+    #[rstest]
     #[tokio::test]
-    async fn test_repartitioned_rows_tile_the_file() -> anyhow::Result<()> {
+    async fn test_repartitioned_rows_tile_the_file(
+        #[values(false, true)] scan_v2: bool,
+        #[values(false, true)] warm_cache: bool,
+        #[values(3, 8)] partitions: usize,
+    ) -> anyhow::Result<()> {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let batch = record_batch!(("a", Int32, (0..30_000).map(Some).collect::<Vec<_>>()))?;
         let data_size =
@@ -1197,66 +1204,58 @@ mod tests {
         let file = PartitionedFile::new("rows/file.vortex", data_size);
         let table_schema = TableSchema::from(batch.schema());
 
-        for scan_v2 in [false, true] {
-            for warm_cache in [false, true] {
-                for partitions in [3, 8] {
-                    let cache: Arc<FileMetadataCache> =
-                        Arc::new(DefaultCache::<Path, CachedFileMetadataEntry>::new(
-                            64 * 1024 * 1024,
-                        ));
-                    let mut opener =
-                        make_opener(Arc::clone(&store), table_schema.clone(), None, scan_v2);
-                    opener.file_metadata_cache = Some(Arc::clone(&cache));
-                    opener.has_output_ordering = true;
-                    if warm_cache {
-                        open_collect(&opener, file.clone()).await?;
-                    }
+        let cache: Arc<FileMetadataCache> = Arc::new(
+            DefaultCache::<Path, CachedFileMetadataEntry>::new(64 * 1024 * 1024),
+        );
+        let mut opener = make_opener(Arc::clone(&store), table_schema.clone(), None, scan_v2);
+        opener.file_metadata_cache = Some(Arc::clone(&cache));
+        opener.has_output_ordering = true;
+        if warm_cache {
+            open_collect(&opener, file.clone()).await?;
+        }
 
-                    let source = VortexSource::new(table_schema.clone(), SESSION.clone())
-                        .with_file_metadata_cache(cache);
-                    let config = FileScanConfigBuilder::new(
-                        ObjectStoreUrl::local_filesystem(),
-                        Arc::new(source.clone()),
-                    )
-                    .with_file_group(FileGroup::new(vec![file.clone()]))
-                    .build();
-                    let partitioned = source
-                        .repartitioned(partitions, 0, None, &config)?
-                        .ok_or_else(|| anyhow::anyhow!("file was not repartitioned"))?;
-                    let files: Vec<_> = partitioned
-                        .file_groups
-                        .iter()
-                        .flat_map(FileGroup::iter)
-                        .collect();
-                    assert_eq!(files.len(), partitions);
+        let source = VortexSource::new(table_schema.clone(), SESSION.clone())
+            .with_file_metadata_cache(cache);
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .with_file_group(FileGroup::new(vec![file.clone()]))
+        .build();
+        let partitioned = source
+            .repartitioned(partitions, 0, None, &config)?
+            .ok_or_else(|| anyhow::anyhow!("file was not repartitioned"))?;
+        let files: Vec<_> = partitioned
+            .file_groups
+            .iter()
+            .flat_map(FileGroup::iter)
+            .collect();
+        assert_eq!(files.len(), partitions);
 
-                    let mut data = Vec::new();
-                    for part in files {
-                        let batches = open_collect(&opener, part.clone()).await?;
-                        if scan_v2 {
-                            let bytes = part.range.as_ref().expect("partition has a byte range");
-                            let rows = partition_row_range(
-                                u64::try_from(bytes.start)?..u64::try_from(bytes.end)?,
-                                data_size,
-                                batch.num_rows() as u64,
-                            );
-                            assert_eq!(
-                                concat_batches(&batch.schema(), &batches)?,
-                                batch.slice(
-                                    usize::try_from(rows.start)?,
-                                    usize::try_from(rows.end - rows.start)?,
-                                ),
-                            );
-                        }
-                        data.extend(batches);
-                    }
-                    assert_eq!(concat_batches(&batch.schema(), &data)?, batch);
-                    if scan_v2 {
-                        assert!(opener.layout_readers.is_empty());
-                        assert!(opener.natural_splits.is_empty());
-                    }
-                }
+        let mut data = Vec::new();
+        for part in files {
+            let batches = open_collect(&opener, part.clone()).await?;
+            if scan_v2 {
+                let bytes = part.range.as_ref().expect("partition has a byte range");
+                let rows = partition_row_range(
+                    u64::try_from(bytes.start)?..u64::try_from(bytes.end)?,
+                    data_size,
+                    batch.num_rows() as u64,
+                );
+                assert_eq!(
+                    concat_batches(&batch.schema(), &batches)?,
+                    batch.slice(
+                        usize::try_from(rows.start)?,
+                        usize::try_from(rows.end - rows.start)?,
+                    ),
+                );
             }
+            data.extend(batches);
+        }
+        assert_eq!(concat_batches(&batch.schema(), &data)?, batch);
+        if scan_v2 {
+            assert!(opener.layout_readers.is_empty());
+            assert!(opener.natural_splits.is_empty());
         }
         Ok(())
     }
@@ -1297,8 +1296,11 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_open_partition_filter() -> anyhow::Result<()> {
+    async fn test_open_partition_filter(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
         let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)]))?;
         let (store, mut file) = write_single("part=1/file.vortex", batch.clone()).await?;
         file.partition_values = vec![ScalarValue::Int32(Some(1))];
@@ -1309,82 +1311,82 @@ mod tests {
 
         let matching = logical2physical(&col("part").eq(lit(1)), table_schema.table_schema());
         let mismatch = logical2physical(&col("part").eq(lit(2)), table_schema.table_schema());
-        for scan_v2 in [false, true] {
-            let data = open_collect(
+        let data = open_collect(
+            &make_opener(
+                Arc::clone(&store),
+                table_schema.clone(),
+                Some(Arc::clone(&matching)),
+                scan_v2,
+            ),
+            file.clone(),
+        )
+        .await?;
+        assert_eq!(concat_batches(&batch.schema(), &data)?, batch);
+
+        assert!(
+            open_collect(
                 &make_opener(
                     Arc::clone(&store),
                     table_schema.clone(),
-                    Some(Arc::clone(&matching)),
+                    Some(Arc::clone(&mismatch)),
                     scan_v2,
                 ),
-                file.clone(),
+                file,
             )
-            .await?;
-            assert_eq!(concat_batches(&batch.schema(), &data)?, batch);
-
-            assert!(
-                open_collect(
-                    &make_opener(
-                        Arc::clone(&store),
-                        table_schema.clone(),
-                        Some(Arc::clone(&mismatch)),
-                        scan_v2,
-                    ),
-                    file.clone(),
-                )
-                .await?
-                .is_empty()
-            );
-        }
+            .await?
+            .is_empty()
+        );
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_residual_filter_unprojected_column() -> anyhow::Result<()> {
+    async fn test_residual_filter_unprojected_column(
+        #[values(false, true)] projection_pushdown: bool,
+        #[values(false, true)] reordered_schema: bool,
+    ) -> anyhow::Result<()> {
         let batch = record_batch!(
             ("a", Int32, vec![10, 20, 30, 40]),
             ("unused", Int32, vec![0, 0, 0, 0]),
             ("b", Int32, vec![Some(1), Some(2), None, Some(4)])
         )?;
         let (store, file) = write_single("residual.vortex", batch.clone()).await?;
-        for projection_pushdown in [false, true] {
-            for reordered_schema in [false, true] {
-                let schema = Arc::new(batch.schema().project(if reordered_schema {
-                    &[2, 0, 1]
-                } else {
-                    &[0, 1, 2]
-                })?);
-                let filter = bin(
-                    bin(
-                        col_expr("b", schema.index_of("b")?),
-                        Operator::Modulo,
-                        i32_lit(2),
-                    ),
-                    Operator::Eq,
-                    i32_lit(0),
-                );
-                let mut opener = make_opener(
-                    Arc::clone(&store),
-                    TableSchema::from(Arc::clone(&schema)),
-                    Some(filter),
-                    false,
-                );
-                opener.projection =
-                    ProjectionExprs::from_indices(&[schema.index_of("a")?], &schema);
-                opener.projection_pushdown = projection_pushdown;
-                opener.limit = Some(1);
-                let batches = open_collect(&opener, file.clone()).await?;
-                assert_batches_eq!(
-                    ["+----+", "| a  |", "+----+", "| 20 |", "| 40 |", "+----+"],
-                    &batches
-                );
-            }
-        }
+        let schema = Arc::new(batch.schema().project(if reordered_schema {
+            &[2, 0, 1]
+        } else {
+            &[0, 1, 2]
+        })?);
+        let filter = bin(
+            bin(
+                col_expr("b", schema.index_of("b")?),
+                Operator::Modulo,
+                i32_lit(2),
+            ),
+            Operator::Eq,
+            i32_lit(0),
+        );
+        let mut opener = make_opener(
+            Arc::clone(&store),
+            TableSchema::from(Arc::clone(&schema)),
+            Some(filter),
+            false,
+        );
+        opener.projection = ProjectionExprs::from_indices(&[schema.index_of("a")?], &schema);
+        opener.projection_pushdown = projection_pushdown;
+        opener.limit = Some(1);
+        let batches = open_collect(&opener, file).await?;
+        assert_batches_eq!(
+            ["+----+", "| a  |", "+----+", "| 20 |", "| 40 |", "+----+"],
+            &batches
+        );
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_open_preserves_declared_schema_metadata() -> anyhow::Result<()> {
+    async fn test_open_preserves_declared_schema_metadata(
+        #[values(false, true)] projection_pushdown: bool,
+    ) -> anyhow::Result<()> {
         let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)]))?;
         let (store, mut file) = write_single("part=1/file.vortex", batch.clone()).await?;
         file.partition_values = vec![ScalarValue::Int32(Some(1))];
@@ -1423,24 +1425,24 @@ mod tests {
             ],
         )?;
 
-        for projection_pushdown in [false, true] {
-            let mut opener = make_opener(Arc::clone(&store), table_schema.clone(), None, false);
-            opener.projection = projection.clone();
-            opener.projection_pushdown = projection_pushdown;
-            let batches = open_collect(&opener, file.clone()).await?;
-            assert_eq!(concat_batches(&expected_schema, &batches)?, expected);
-            assert!(
-                batches
-                    .iter()
-                    .all(|b| b.schema().as_ref() == expected_schema.as_ref())
-            );
-        }
+        let mut opener = make_opener(Arc::clone(&store), table_schema, None, false);
+        opener.projection = projection;
+        opener.projection_pushdown = projection_pushdown;
+        let batches = open_collect(&opener, file).await?;
+        assert_eq!(concat_batches(&expected_schema, &batches)?, expected);
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.schema().as_ref() == expected_schema.as_ref())
+        );
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_open_all_valid_nullable_columns_with_nonnullable_table_schema()
-    -> anyhow::Result<()> {
+    async fn test_open_all_valid_nullable_columns_with_nonnullable_table_schema(
+        #[values(false, true)] projection_pushdown: bool,
+    ) -> anyhow::Result<()> {
         let batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)])),
             vec![Arc::new(Int32Array::from(vec![Some(1), Some(2), Some(3)]))],
@@ -1451,73 +1453,68 @@ mod tests {
             Arc::clone(&expected_schema),
             vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
         )?;
-        for projection_pushdown in [false, true] {
-            let mut opener = make_opener(
-                Arc::clone(&store),
-                TableSchema::from(Arc::clone(&expected_schema)),
-                None,
-                false,
-            );
-            opener.projection_pushdown = projection_pushdown;
-            let batches = open_collect(&opener, file.clone()).await?;
-            assert_eq!(batches[0].schema().as_ref(), expected_schema.as_ref());
-            assert_eq!(concat_batches(&expected_schema, &batches)?, expected);
-        }
+        let mut opener = make_opener(
+            Arc::clone(&store),
+            TableSchema::from(Arc::clone(&expected_schema)),
+            None,
+            false,
+        );
+        opener.projection_pushdown = projection_pushdown;
+        let batches = open_collect(&opener, file).await?;
+        assert_eq!(batches[0].schema().as_ref(), expected_schema.as_ref());
+        assert_eq!(concat_batches(&expected_schema, &batches)?, expected);
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_file_pruning_creation_errors_are_reported() -> anyhow::Result<()> {
+    async fn test_file_pruning_creation_errors_are_reported(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
         let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)]))?;
         let (store, file) = write_single("metrics/file.vortex", batch.clone()).await?;
         let mut statistics = Statistics::new_unknown(batch.schema().as_ref());
         statistics.column_statistics[0].null_count = Precision::Exact(0);
         let file = file.with_statistics(Arc::new(statistics));
 
-        for scan_v2 in [false, true] {
-            let mut opener = make_opener(
-                Arc::clone(&store),
-                TableSchema::from(batch.schema()),
-                None,
-                scan_v2,
-            );
-            opener.file_pruning_predicate = Some(Arc::new(SnapshotErrorExpr));
-            let df_metrics = opener.df_metrics.clone();
-            let batches = open_collect(&opener, file.clone()).await?;
-            assert_eq!(concat_batches(&batch.schema(), &batches)?, batch);
-            assert_eq!(
-                df_metrics
-                    .clone_inner()
-                    .sum_by_name("num_predicate_creation_errors")
-                    .map(|m| m.as_usize()),
-                Some(1)
-            );
-        }
+        let mut opener = make_opener(
+            Arc::clone(&store),
+            TableSchema::from(batch.schema()),
+            None,
+            scan_v2,
+        );
+        opener.file_pruning_predicate = Some(Arc::new(SnapshotErrorExpr));
+        let df_metrics = opener.df_metrics.clone();
+        let batches = open_collect(&opener, file).await?;
+        assert_eq!(concat_batches(&batch.schema(), &batches)?, batch);
+        assert_eq!(
+            df_metrics
+                .clone_inner()
+                .sum_by_name("num_predicate_creation_errors")
+                .map(|m| m.as_usize()),
+            Some(1)
+        );
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_open_applies_limit_after_filtering() -> anyhow::Result<()> {
+    async fn test_open_applies_limit_after_filtering(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
         let batch = record_batch!(("a", Int32, (1..=7).map(Some).collect::<Vec<_>>()))?;
         let (store, file) = write_single("limit/file.vortex", batch.clone()).await?;
         let table_schema = TableSchema::from(batch.schema());
         let filter = logical2physical(&col("a").gt(lit(3_i32)), table_schema.table_schema());
-        for scan_v2 in [false, true] {
-            let mut opener = make_opener(
-                Arc::clone(&store),
-                table_schema.clone(),
-                Some(Arc::clone(&filter)),
-                scan_v2,
-            );
-            opener.limit = Some(3);
-            let batches = open_collect(&opener, file.clone()).await?;
-            assert_batches_eq!(
-                [
-                    "+---+", "| a |", "+---+", "| 4 |", "| 5 |", "| 6 |", "+---+"
-                ],
-                &batches
-            );
-        }
+        let mut opener = make_opener(store, table_schema, Some(filter), scan_v2);
+        opener.limit = Some(3);
+        let batches = open_collect(&opener, file).await?;
+        assert_batches_eq!(
+            [
+                "+---+", "| a |", "+---+", "| 4 |", "| 5 |", "| 6 |", "+---+"
+            ],
+            &batches
+        );
         Ok(())
     }
 
@@ -1658,8 +1655,27 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::include_by_index(
+        Some(Selection::IncludeByIndex(
+            StrictSortedBuffer::try_new(Buffer::from_iter([1, 3, 5, 7])).unwrap(),
+        )),
+        vec![1, 3, 5, 7],
+    )]
+    #[case::exclude_by_index(
+        Some(Selection::ExcludeByIndex(
+            StrictSortedBuffer::try_new(Buffer::from_iter([0, 2, 4, 6, 8])).unwrap(),
+        )),
+        vec![1, 3, 5, 7, 9],
+    )]
+    #[case::all(Some(Selection::All), (0..10).collect())]
+    #[case::no_extensions(None, (0..10).collect())]
     #[tokio::test]
-    async fn test_access_plan_selection() -> anyhow::Result<()> {
+    async fn test_access_plan_selection(
+        #[case] selection: Option<Selection>,
+        #[case] expected_a: Vec<i32>,
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
         let batch = record_batch!(
             ("a", Int32, (0..10).map(Some).collect::<Vec<_>>()),
             (
@@ -1668,63 +1684,44 @@ mod tests {
                 (0..10).map(|i| Some(format!("r{i}"))).collect::<Vec<_>>()
             )
         )?;
-        let (store, base_file) = write_single("/path/file.vortex", batch.clone()).await?;
+        let (store, mut file) = write_single("/path/file.vortex", batch.clone()).await?;
         let schema = batch.schema();
-        let cases = [
+        let expected = record_batch!(
             (
-                Some(Selection::IncludeByIndex(
-                    StrictSortedBuffer::try_new(Buffer::from_iter([1, 3, 5, 7])).unwrap(),
-                )),
-                vec![1, 3, 5, 7],
+                "a",
+                Int32,
+                expected_a.iter().copied().map(Some).collect::<Vec<_>>()
             ),
             (
-                Some(Selection::ExcludeByIndex(
-                    StrictSortedBuffer::try_new(Buffer::from_iter([0, 2, 4, 6, 8])).unwrap(),
-                )),
-                vec![1, 3, 5, 7, 9],
-            ),
-            (Some(Selection::All), (0..10).collect()),
-            (None, (0..10).collect()),
-        ];
-
-        for (selection, expected_a) in cases {
-            let expected = record_batch!(
-                (
-                    "a",
-                    Int32,
-                    expected_a.iter().copied().map(Some).collect::<Vec<_>>()
-                ),
-                (
-                    "b",
-                    Utf8,
-                    expected_a
-                        .iter()
-                        .map(|i| Some(format!("r{i}")))
-                        .collect::<Vec<_>>()
-                )
-            )?;
-            for scan_v2 in [false, true] {
-                let mut file = base_file.clone();
-                if let Some(sel) = &selection {
-                    file.extensions
-                        .insert(VortexAccessPlan::default().with_selection(sel.clone()));
-                }
-                let mut opener = make_opener(
-                    Arc::clone(&store),
-                    TableSchema::from(Arc::clone(&schema)),
-                    None,
-                    scan_v2,
-                );
-                opener.projection = ProjectionExprs::from_indices(&[0, 1], &schema);
-                let combined = concat_batches(&schema, &open_collect(&opener, file).await?)?;
-                assert_eq!(combined, expected);
-            }
+                "b",
+                Utf8,
+                expected_a
+                    .iter()
+                    .map(|i| Some(format!("r{i}")))
+                    .collect::<Vec<_>>()
+            )
+        )?;
+        if let Some(sel) = selection {
+            file.extensions
+                .insert(VortexAccessPlan::default().with_selection(sel));
         }
+        let mut opener = make_opener(
+            Arc::clone(&store),
+            TableSchema::from(Arc::clone(&schema)),
+            None,
+            scan_v2,
+        );
+        opener.projection = ProjectionExprs::from_indices(&[0, 1], &schema);
+        let combined = concat_batches(&schema, &open_collect(&opener, file).await?)?;
+        assert_eq!(combined, expected);
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_temporal_adapter_residual() -> anyhow::Result<()> {
+    async fn test_temporal_adapter_residual(
+        #[values(false, true)] projection_pushdown: bool,
+    ) -> anyhow::Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int32, false),
             Field::new(
@@ -1766,73 +1763,77 @@ mod tests {
                 .try_convert(&filter, &logical)?
                 .is_some()
         );
-        for projection_pushdown in [false, true] {
-            let mut opener = make_opener(
-                Arc::clone(&store),
-                TableSchema::from(Arc::clone(&logical)),
-                Some(Arc::clone(&filter)),
-                false,
-            );
-            opener.projection_pushdown = projection_pushdown;
-            assert_batches_eq!(
-                ["+----+", "| a  |", "+----+", "| 10 |", "+----+"],
-                &open_collect(&opener, file.clone()).await?
-            );
-        }
+        let mut opener = make_opener(
+            store,
+            TableSchema::from(Arc::clone(&logical)),
+            Some(filter),
+            false,
+        );
+        opener.projection_pushdown = projection_pushdown;
+        assert_batches_eq!(
+            ["+----+", "| a  |", "+----+", "| 10 |", "+----+"],
+            &open_collect(&opener, file).await?
+        );
         Ok(())
     }
 
+    #[rstest]
+    #[case::true_literal(Some(true), 3)]
+    #[case::false_literal(Some(false), 0)]
+    #[case::null_literal(None, 0)]
     #[tokio::test]
-    async fn test_residual_literal_retains_zero_column_rows() -> anyhow::Result<()> {
+    async fn test_residual_literal_retains_zero_column_rows(
+        #[case] value: Option<bool>,
+        #[case] expected_rows: usize,
+    ) -> anyhow::Result<()> {
         let batch = record_batch!(("a", Int32, vec![1, 2, 3]))?;
         let (store, file) = write_single("literal.vortex", batch.clone()).await?;
-        for value in [Some(true), Some(false), None] {
-            let mut opener = make_opener(
-                Arc::clone(&store),
-                TableSchema::from(batch.schema()),
-                Some(Arc::new(df_expr::Literal::new(ScalarValue::Boolean(value)))),
-                false,
-            );
-            opener.projection = Vec::<ProjectionExpr>::new().into();
-            opener.expression_converter = Arc::new(ResidualConverter);
-            let batches = open_collect(&opener, file.clone()).await?;
-            assert!(batches.iter().all(|b| b.num_columns() == 0));
-            assert_eq!(
-                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-                if value == Some(true) { 3 } else { 0 }
-            );
-        }
+        let mut opener = make_opener(
+            store,
+            TableSchema::from(batch.schema()),
+            Some(Arc::new(df_expr::Literal::new(ScalarValue::Boolean(value)))),
+            false,
+        );
+        opener.projection = Vec::<ProjectionExpr>::new().into();
+        opener.expression_converter = Arc::new(ResidualConverter);
+        let batches = open_collect(&opener, file).await?;
+        assert!(batches.iter().all(|b| b.num_columns() == 0));
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            expected_rows
+        );
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_native_and_residual_composition() -> anyhow::Result<()> {
+    async fn test_native_and_residual_composition(
+        #[values(Operator::And, Operator::Or)] operator: Operator,
+    ) -> anyhow::Result<()> {
         let batch = record_batch!(
             ("a", Int32, vec![10, 20, 30, 40]),
             ("b", Int32, vec![Some(1), None, Some(2), Some(4)])
         )?;
         let (store, file) = write_single("composition.vortex", batch.clone()).await?;
-        for operator in [Operator::And, Operator::Or] {
-            let native = bin(col_expr("a", 0), Operator::Gt, i32_lit(35));
-            let residual = bin(
-                bin(col_expr("b", 1), Operator::Modulo, i32_lit(2)),
-                Operator::Eq,
-                i32_lit(0),
-            );
-            let filter = bin(native, operator, residual);
-            let expected = batch_filter(&batch, &filter)?.project(&[0])?;
-            let actual = open_collect(
-                &make_opener(
-                    Arc::clone(&store),
-                    TableSchema::from(batch.schema()),
-                    Some(filter),
-                    false,
-                ),
-                file.clone(),
-            )
-            .await?;
-            assert_eq!(concat_batches(&expected.schema(), &actual)?, expected);
-        }
+        let native = bin(col_expr("a", 0), Operator::Gt, i32_lit(35));
+        let residual = bin(
+            bin(col_expr("b", 1), Operator::Modulo, i32_lit(2)),
+            Operator::Eq,
+            i32_lit(0),
+        );
+        let filter = bin(native, operator, residual);
+        let expected = batch_filter(&batch, &filter)?.project(&[0])?;
+        let actual = open_collect(
+            &make_opener(
+                store,
+                TableSchema::from(batch.schema()),
+                Some(filter),
+                false,
+            ),
+            file,
+        )
+        .await?;
+        assert_eq!(concat_batches(&expected.schema(), &actual)?, expected);
         Ok(())
     }
 

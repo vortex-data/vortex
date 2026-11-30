@@ -450,6 +450,7 @@ mod tests {
     use arrow_schema::TimeUnit as ArrowTimeUnit;
     use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
     use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
+    use rstest::rstest;
     use vortex::array::EmptyMetadata;
     use vortex::dtype::Nullability;
     use vortex::dtype::PType;
@@ -1028,166 +1029,153 @@ mod tests {
         )
     }
 
-    #[test]
-    fn test_extension_type_match_accepted() -> DFResult<()> {
-        for (logical_field, dtype) in [
-            (any_storage_column(DataType::Utf8), any_storage(utf8())),
-            (
-                any_storage_column(DataType::List(int32_item())),
-                any_storage(DType::list(int32(), Nullability::Nullable)),
-            ),
-            (
-                any_storage_column(DataType::ListView(int32_item())),
-                any_storage(DType::list(int32(), Nullability::Nullable)),
-            ),
-            (
-                any_storage_column(DataType::FixedSizeList(int32_item(), 3)),
-                any_storage(DType::FixedSizeList(
-                    Arc::new(int32()),
-                    3,
-                    Nullability::Nullable,
-                )),
-            ),
-            (
-                with_any_storage(map_column(map_entries(
-                    int32_field("key"),
-                    int32_field("value"),
-                ))),
-                any_storage(int32_map_dtype()),
-            ),
-            (
-                run_end(with_any_storage(utf8_values())),
-                any_storage(utf8()),
-            ),
-            (with_any_storage(utf8_dictionary()), any_storage(utf8())),
-            // Native Arrow timestamps leave the extension name available for an outer Vortex extension.
-            (timestamp_column(), timestamp()),
-            (
-                with_any_storage(timestamp_column()),
-                any_storage(timestamp()),
-            ),
-            (with_extension(utf8_column(), "arrow.json", None), json()),
-            (
-                with_extension(variant_storage_column(), "arrow.parquet.variant", Some("")),
-                DType::Variant(Nullability::Nullable),
-            ),
-            (
-                with_extension(utf8_column(), "arrow.json", Some("{}")),
-                json(),
-            ),
-            (with_extension(utf8_column(), "vortex.json", None), json()),
-        ] {
-            assert_eq!(
-                single_column_physical_schema(&logical_field, dtype)?,
-                Schema::new(vec![logical_field])
-            );
-        }
+    #[rstest]
+    #[case::utf8_storage(any_storage_column(DataType::Utf8), any_storage(utf8()))]
+    #[case::list_storage(
+        any_storage_column(DataType::List(int32_item())),
+        any_storage(DType::list(int32(), Nullability::Nullable))
+    )]
+    #[case::list_view_storage(
+        any_storage_column(DataType::ListView(int32_item())),
+        any_storage(DType::list(int32(), Nullability::Nullable))
+    )]
+    #[case::fixed_size_list_storage(
+        any_storage_column(DataType::FixedSizeList(int32_item(), 3)),
+        any_storage(DType::FixedSizeList(Arc::new(int32()), 3, Nullability::Nullable))
+    )]
+    #[case::map_storage(
+        with_any_storage(map_column(map_entries(int32_field("key"), int32_field("value")))),
+        any_storage(int32_map_dtype())
+    )]
+    #[case::extension_values_over_extension(
+        run_end(with_any_storage(utf8_values())),
+        any_storage(utf8())
+    )]
+    #[case::extension_dictionary_over_extension(
+        with_any_storage(utf8_dictionary()),
+        any_storage(utf8())
+    )]
+    // Native Arrow timestamps leave the extension name available for an outer Vortex extension.
+    #[case::plain_column_over_temporal(timestamp_column(), timestamp())]
+    #[case::extension_over_temporal(with_any_storage(timestamp_column()), any_storage(timestamp()))]
+    #[case::no_metadata_over_empty_metadata(
+        with_extension(utf8_column(), "arrow.json", None),
+        json()
+    )]
+    #[case::empty_metadata_over_no_metadata(
+        with_extension(variant_storage_column(), "arrow.parquet.variant", Some("")),
+        DType::Variant(Nullability::Nullable)
+    )]
+    // The JSON importer accepts both an empty string and {}, although their bytes differ.
+    #[case::equivalent_metadata(with_extension(utf8_column(), "arrow.json", Some("{}")), json())]
+    #[case::vortex_id_name(with_extension(utf8_column(), "vortex.json", None), json())]
+    fn test_extension_type_match_accepted(
+        #[case] logical_field: Field,
+        #[case] dtype: DType,
+    ) -> DFResult<()> {
+        assert_eq!(
+            single_column_physical_schema(&logical_field, dtype)?,
+            Schema::new(vec![logical_field])
+        );
+
         Ok(())
     }
 
-    #[test]
-    fn test_extension_type_mismatch_rejected() {
-        for (logical_field, dtype, expected) in [
-            (
-                utf8_column(),
-                any_storage(utf8()),
-                "Field col must name Arrow extension type test.any_storage for Vortex DType test.any_storage[utf8?](utf8?), got no Arrow extension type",
-            ),
-            (
-                with_any_storage(utf8_column()),
-                utf8(),
-                "Field col must name no Arrow extension type",
-            ),
-            (
-                with_extension(utf8_column(), "test.other", None),
-                any_storage(utf8()),
-                "got Arrow extension type test.other",
-            ),
-            (
-                with_extension(utf8_column(), "arrow.json", Some("x")),
-                json(),
-                r#"got Arrow extension type arrow.json with metadata "x""#,
-            ),
-            (
-                with_extension(timestamp_column(), "test.other", None),
-                timestamp(),
-                "Field col must name no Arrow extension type",
-            ),
-            (
-                variant_storage_column(),
-                DType::Variant(Nullability::Nullable),
-                "Field col must name Arrow extension type arrow.parquet.variant",
-            ),
-            (
-                with_any_storage(utf8_dictionary()),
-                utf8(),
-                "Field col must name no Arrow extension type",
-            ),
-            (
-                run_end(with_any_storage(utf8_values())),
-                utf8(),
-                "Field col.values must name no Arrow extension type",
-            ),
-            (
-                with_any_storage(run_end(with_any_storage(utf8_values()))),
-                any_storage(utf8()),
-                "Run-end field col must name no Arrow extension type, got Arrow extension type test.any_storage",
-            ),
-            (
-                Field::new_list("col", with_any_storage(utf8_item()), true),
-                DType::list(utf8(), Nullability::Nullable),
-                "Field col.item must name no Arrow extension type",
-            ),
-            (
-                Field::new_fixed_size_list("col", with_any_storage(utf8_item()), 3, true),
-                DType::FixedSizeList(Arc::new(utf8()), 3, Nullability::Nullable),
-                "Field col.item must name no Arrow extension type",
-            ),
-            (
-                Field::new(
-                    "col",
-                    DataType::ListView(Arc::new(with_any_storage(utf8_item()))),
-                    true,
-                ),
-                DType::list(utf8(), Nullability::Nullable),
-                "Field col.item must name no Arrow extension type",
-            ),
-            (
-                Field::new_struct(
-                    "col",
-                    vec![with_any_storage(Field::new("a", DataType::Utf8, true))],
-                    true,
-                ),
-                DType::struct_([("a", utf8())], Nullability::Nullable),
-                "Field col.a must name no Arrow extension type",
-            ),
-            (
-                map_column(map_entries(
-                    with_any_storage(int32_field("key")),
-                    int32_field("value"),
-                )),
-                int32_map_dtype(),
-                "Field col.entries.key must name no Arrow extension type",
-            ),
-            (
-                map_column(map_entries(
-                    int32_field("key"),
-                    with_any_storage(int32_field("value")),
-                )),
-                int32_map_dtype(),
-                "Field col.entries.value must name no Arrow extension type",
-            ),
-            (
-                map_column(with_any_storage(map_entries(
-                    int32_field("key"),
-                    int32_field("value"),
-                ))),
-                int32_map_dtype(),
-                "Map entries field col.entries must name no Arrow extension type, got Arrow extension type test.any_storage",
-            ),
-        ] {
-            assert_physical_schema_error(&logical_field, dtype, expected);
-        }
+    #[rstest]
+    #[case::plain_column_over_extension(
+        utf8_column(),
+        any_storage(utf8()),
+        "Field col must name Arrow extension type test.any_storage for Vortex DType test.any_storage[utf8?](utf8?), got no Arrow extension type"
+    )]
+    #[case::extension_column_over_plain(
+        with_any_storage(utf8_column()),
+        utf8(),
+        "Field col must name no Arrow extension type"
+    )]
+    #[case::other_extension_name(
+        with_extension(utf8_column(), "test.other", None),
+        any_storage(utf8()),
+        "got Arrow extension type test.other"
+    )]
+    #[case::invalid_extension_metadata(
+        with_extension(utf8_column(), "arrow.json", Some("x")),
+        json(),
+        r#"got Arrow extension type arrow.json with metadata "x""#
+    )]
+    #[case::extension_column_over_temporal(
+        with_extension(timestamp_column(), "test.other", None),
+        timestamp(),
+        "Field col must name no Arrow extension type"
+    )]
+    #[case::plain_struct_over_variant(
+        variant_storage_column(),
+        DType::Variant(Nullability::Nullable),
+        "Field col must name Arrow extension type arrow.parquet.variant"
+    )]
+    #[case::extension_dictionary_over_plain(
+        with_any_storage(utf8_dictionary()),
+        utf8(),
+        "Field col must name no Arrow extension type"
+    )]
+    #[case::extension_values_over_plain(
+        run_end(with_any_storage(utf8_values())),
+        utf8(),
+        "Field col.values must name no Arrow extension type"
+    )]
+    #[case::extension_run_end_over_extension(
+        with_any_storage(run_end(with_any_storage(utf8_values()))),
+        any_storage(utf8()),
+        "Run-end field col must name no Arrow extension type, got Arrow extension type test.any_storage"
+    )]
+    #[case::extension_element_over_plain(
+        Field::new_list("col", with_any_storage(utf8_item()), true),
+        DType::list(utf8(), Nullability::Nullable),
+        "Field col.item must name no Arrow extension type"
+    )]
+    #[case::extension_fixed_size_list_element_over_plain(
+        Field::new_fixed_size_list("col", with_any_storage(utf8_item()), 3, true),
+        DType::FixedSizeList(Arc::new(utf8()), 3, Nullability::Nullable),
+        "Field col.item must name no Arrow extension type"
+    )]
+    #[case::extension_list_view_element_over_plain(
+        Field::new(
+            "col",
+            DataType::ListView(Arc::new(with_any_storage(utf8_item()))),
+            true
+        ),
+        DType::list(utf8(), Nullability::Nullable),
+        "Field col.item must name no Arrow extension type"
+    )]
+    #[case::extension_struct_child_over_plain(
+        Field::new_struct(
+            "col",
+            vec![with_any_storage(Field::new("a", DataType::Utf8, true))],
+            true
+        ),
+        DType::struct_([("a", utf8())], Nullability::Nullable),
+        "Field col.a must name no Arrow extension type"
+    )]
+    #[case::extension_map_key_over_plain(
+        map_column(map_entries(with_any_storage(int32_field("key")), int32_field("value"))),
+        int32_map_dtype(),
+        "Field col.entries.key must name no Arrow extension type"
+    )]
+    #[case::extension_map_value_over_plain(
+        map_column(map_entries(int32_field("key"), with_any_storage(int32_field("value")))),
+        int32_map_dtype(),
+        "Field col.entries.value must name no Arrow extension type"
+    )]
+    #[case::extension_map_entries(
+        map_column(with_any_storage(map_entries(int32_field("key"), int32_field("value")))),
+        int32_map_dtype(),
+        "Map entries field col.entries must name no Arrow extension type, got Arrow extension type test.any_storage"
+    )]
+    fn test_extension_type_mismatch_rejected(
+        #[case] logical_field: Field,
+        #[case] dtype: DType,
+        #[case] expected: &str,
+    ) {
+        assert_physical_schema_error(&logical_field, dtype, expected);
     }
 
     /// One Arrow field cannot carry both the outer extension name and JSON's extension name.
@@ -1200,46 +1188,48 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_encoded_values_layout_mismatch_rejected() {
-        for logical_field in [run_end(utf8_values()), utf8_dictionary()] {
-            assert_physical_schema_error(
-                &logical_field,
-                int32(),
-                "Vortex DType is i32 which is not compatible with Utf8",
-            );
-        }
+    #[rstest]
+    #[case::run_end(run_end(utf8_values()))]
+    #[case::dictionary(utf8_dictionary())]
+    fn test_encoded_values_layout_mismatch_rejected(#[case] logical_field: Field) {
+        assert_physical_schema_error(
+            &logical_field,
+            int32(),
+            "Vortex DType is i32 which is not compatible with Utf8",
+        );
     }
 
-    #[test]
-    fn test_null_dtype_accepted() -> DFResult<()> {
-        for (logical_field, dtype, physical_field) in [
-            (
-                with_any_storage(Field::new("col", DataType::Utf8View, true)),
-                DType::Null,
-                with_any_storage(Field::new("col", DataType::Null, true)),
-            ),
-            (
-                Field::new_list(
-                    "col",
-                    with_any_storage(Field::new_list_field(DataType::Utf8View, true)),
-                    true,
-                ),
-                DType::list(DType::Null, Nullability::Nullable),
-                Field::new_list(
-                    "col",
-                    with_any_storage(Field::new_list_field(DataType::Null, true)),
-                    true,
-                ),
-            ),
-            (run_end(utf8_values()), DType::Null, run_end(utf8_values())),
-            (utf8_dictionary(), DType::Null, utf8_dictionary()),
-        ] {
-            assert_eq!(
-                single_column_physical_schema(&logical_field, dtype)?,
-                Schema::new(vec![physical_field])
-            );
-        }
+    #[rstest]
+    #[case::extension_column(
+        with_any_storage(Field::new("col", DataType::Utf8View, true)),
+        DType::Null,
+        with_any_storage(Field::new("col", DataType::Null, true))
+    )]
+    #[case::extension_element(
+        Field::new_list(
+            "col",
+            with_any_storage(Field::new_list_field(DataType::Utf8View, true)),
+            true
+        ),
+        DType::list(DType::Null, Nullability::Nullable),
+        Field::new_list(
+            "col",
+            with_any_storage(Field::new_list_field(DataType::Null, true)),
+            true
+        )
+    )]
+    #[case::run_end(run_end(utf8_values()), DType::Null, run_end(utf8_values()))]
+    #[case::dictionary(utf8_dictionary(), DType::Null, utf8_dictionary())]
+    fn test_null_dtype_accepted(
+        #[case] logical_field: Field,
+        #[case] dtype: DType,
+        #[case] physical_field: Field,
+    ) -> DFResult<()> {
+        assert_eq!(
+            single_column_physical_schema(&logical_field, dtype)?,
+            Schema::new(vec![physical_field])
+        );
+
         Ok(())
     }
 }

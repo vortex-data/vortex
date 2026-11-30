@@ -815,6 +815,7 @@ mod tests {
     use datafusion_physical_expr::expressions as df_expr;
     use datafusion_physical_expr::projection::ProjectionExprs;
     use datafusion_physical_plan::filter_pushdown::PushedDown;
+    use rstest::rstest;
     use vortex::array::stats::StatsSet;
     use vortex::dtype::Nullability;
     use vortex::expr::Expression;
@@ -851,113 +852,91 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_scalar_stat_to_df_cast() -> VortexResult<()> {
+    #[rstest]
+    #[case::timestamp_upscale(
+        ScalarValue::TimestampMillisecond(Some(1_234), None),
+        ScalarValue::TimestampMicrosecond(Some(1_234_000), None)
+    )]
+    #[case::timestamp_downscale(
+        ScalarValue::TimestampNanosecond(Some(-1_234_567), None),
+        ScalarValue::TimestampMicrosecond(Some(-1_234), None)
+    )]
+    #[case::timestamp_timezone(
+        ScalarValue::TimestampSecond(Some(123), Some("UTC".into())),
+        ScalarValue::TimestampMillisecond(Some(123_000), Some("UTC".into()))
+    )]
+    #[case::date_upscale(ScalarValue::Date32(Some(2)), ScalarValue::Date64(Some(172_800_000)))]
+    #[case::date_downscale(ScalarValue::Date64(Some(-172_800_000)), ScalarValue::Date32(Some(-2)))]
+    #[case::time_upscale(
+        ScalarValue::Time32Second(Some(123)),
+        ScalarValue::Time64Nanosecond(Some(123_000_000_000))
+    )]
+    #[case::time_downscale(
+        ScalarValue::Time64Microsecond(Some(1_234_567)),
+        ScalarValue::Time32Millisecond(Some(1_234))
+    )]
+    #[case::decimal_scale(
+        ScalarValue::Decimal32(Some(123), 5, 2),
+        ScalarValue::Decimal32(Some(1_230), 6, 3)
+    )]
+    #[case::integer_widening(ScalarValue::Int32(Some(123)), ScalarValue::Int64(Some(123)))]
+    #[case::string_view(ScalarValue::Utf8(Some("value".into())), ScalarValue::Utf8View(Some("value".into())))]
+    #[case::decimal_width(
+        ScalarValue::Decimal32(Some(123), 5, 2),
+        ScalarValue::Decimal128(Some(123), 5, 2)
+    )]
+    fn test_scalar_stat_to_df_cast(
+        #[case] value: ScalarValue,
+        #[case] expected: ScalarValue,
+        #[values(Stat::Min, Stat::Max)] stat: Stat,
+        #[values(true, false)] exact: bool,
+    ) -> VortexResult<()> {
         let session = VortexSession::default();
-        let cases = [
-            (
-                ScalarValue::TimestampMillisecond(Some(1_234), None),
-                ScalarValue::TimestampMicrosecond(Some(1_234_000), None),
-            ),
-            (
-                ScalarValue::TimestampNanosecond(Some(-1_234_567), None),
-                ScalarValue::TimestampMicrosecond(Some(-1_234), None),
-            ),
-            (
-                ScalarValue::TimestampSecond(Some(123), Some("UTC".into())),
-                ScalarValue::TimestampMillisecond(Some(123_000), Some("UTC".into())),
-            ),
-            (
-                ScalarValue::Date32(Some(2)),
-                ScalarValue::Date64(Some(172_800_000)),
-            ),
-            (
-                ScalarValue::Date64(Some(-172_800_000)),
-                ScalarValue::Date32(Some(-2)),
-            ),
-            (
-                ScalarValue::Time32Second(Some(123)),
-                ScalarValue::Time64Nanosecond(Some(123_000_000_000)),
-            ),
-            (
-                ScalarValue::Time64Microsecond(Some(1_234_567)),
-                ScalarValue::Time32Millisecond(Some(1_234)),
-            ),
-            (
-                ScalarValue::Decimal32(Some(123), 5, 2),
-                ScalarValue::Decimal32(Some(1_230), 6, 3),
-            ),
-            (ScalarValue::Int32(Some(123)), ScalarValue::Int64(Some(123))),
-            (
-                ScalarValue::Utf8(Some("value".into())),
-                ScalarValue::Utf8View(Some("value".into())),
-            ),
-            (
-                ScalarValue::Decimal32(Some(123), 5, 2),
-                ScalarValue::Decimal128(Some(123), 5, 2),
-            ),
-        ];
+        let scalar = scalar_from_df(&value, &session)?;
+        let value = scalar
+            .value()
+            .cloned()
+            .ok_or_else(|| vortex_err!("expected non-null scalar"))?;
+        let target_dtype = expected.data_type();
+        let (value, expected) = if exact {
+            (Precision::Exact(value), DFPrecision::Exact(expected))
+        } else {
+            (Precision::Inexact(value), DFPrecision::Inexact(expected))
+        };
 
-        for (value, expected) in cases {
-            let scalar = scalar_from_df(&value, &session)?;
-            let raw = scalar
-                .value()
-                .cloned()
-                .ok_or_else(|| vortex_err!("expected non-null scalar"))?;
-            let target_dtype = expected.data_type();
-            for stat in [Stat::Min, Stat::Max] {
-                for exact in [true, false] {
-                    let (v, e) = if exact {
-                        (
-                            Precision::Exact(raw.clone()),
-                            DFPrecision::Exact(expected.clone()),
-                        )
-                    } else {
-                        (
-                            Precision::Inexact(raw.clone()),
-                            DFPrecision::Inexact(expected.clone()),
-                        )
-                    };
-                    assert_eq!(scalar_stat_to_df(stat, v, scalar.dtype(), &target_dtype), e);
-                }
-            }
-        }
+        assert_eq!(
+            scalar_stat_to_df(stat, value, scalar.dtype(), &target_dtype),
+            expected
+        );
         Ok(())
     }
 
-    #[test]
-    fn test_scalar_stat_to_df_failed_cast() -> VortexResult<()> {
+    #[rstest]
+    #[case::timestamp_overflow(
+        ScalarValue::TimestampSecond(Some(10_000_000_000), None),
+        DataType::Timestamp(TimeUnit::Nanosecond, None)
+    )]
+    #[case::timestamp_underflow(
+        ScalarValue::TimestampSecond(Some(-10_000_000_000), None),
+        DataType::Timestamp(TimeUnit::Nanosecond, None)
+    )]
+    #[case::integer_overflow(ScalarValue::Int64(Some(i64::MAX)), DataType::Int32)]
+    #[case::unsupported(ScalarValue::Boolean(Some(true)), DataType::Date32)]
+    fn test_scalar_stat_to_df_failed_cast(
+        #[case] value: ScalarValue,
+        #[case] target_dtype: DataType,
+        #[values(Stat::Min, Stat::Max)] stat: Stat,
+    ) -> VortexResult<()> {
         let session = VortexSession::default();
-        let cases = [
-            (
-                ScalarValue::TimestampSecond(Some(10_000_000_000), None),
-                DataType::Timestamp(TimeUnit::Nanosecond, None),
-            ),
-            (
-                ScalarValue::TimestampSecond(Some(-10_000_000_000), None),
-                DataType::Timestamp(TimeUnit::Nanosecond, None),
-            ),
-            (ScalarValue::Int64(Some(i64::MAX)), DataType::Int32),
-            (ScalarValue::Boolean(Some(true)), DataType::Date32),
-        ];
-        for (value, target_dtype) in cases {
-            let scalar = scalar_from_df(&value, &session)?;
-            let raw = scalar
-                .value()
-                .cloned()
-                .ok_or_else(|| vortex_err!("expected non-null scalar"))?;
-            for stat in [Stat::Min, Stat::Max] {
-                assert_eq!(
-                    scalar_stat_to_df(
-                        stat,
-                        Precision::Exact(raw.clone()),
-                        scalar.dtype(),
-                        &target_dtype
-                    ),
-                    DFPrecision::Absent
-                );
-            }
-        }
+        let scalar = scalar_from_df(&value, &session)?;
+        let value = scalar
+            .value()
+            .cloned()
+            .ok_or_else(|| vortex_err!("expected non-null scalar"))?;
+        assert_eq!(
+            scalar_stat_to_df(stat, Precision::Exact(value), scalar.dtype(), &target_dtype),
+            DFPrecision::Absent
+        );
         Ok(())
     }
 
@@ -1066,42 +1045,42 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn configure_format_source() -> anyhow::Result<()> {
-        for scan_v2 in [false, true] {
-            let ctx = TestSessionContext::default();
+    async fn configure_format_source(#[values(false, true)] scan_v2: bool) -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
 
-            ctx.session
-                .sql(
-                    &format!("CREATE EXTERNAL TABLE my_tbl \
-                    (c1 VARCHAR NOT NULL, c2 INT NOT NULL) \
-                    STORED AS vortex \
-                    LOCATION 'table/' \
-                    OPTIONS( footer_initial_read_size_bytes '12345', predicate_pushdown 'false', scan_concurrency '3', scan_v2 '{scan_v2}' );"),
-                )
-                .await?
-                .collect()
-                .await?;
+        ctx.session
+            .sql(
+                &format!("CREATE EXTERNAL TABLE my_tbl \
+                (c1 VARCHAR NOT NULL, c2 INT NOT NULL) \
+                STORED AS vortex \
+                LOCATION 'table/' \
+                OPTIONS( footer_initial_read_size_bytes '12345', predicate_pushdown 'false', scan_concurrency '3', scan_v2 '{scan_v2}' );"),
+            )
+            .await?
+            .collect()
+            .await?;
 
-            let provider = ctx.session.table_provider("my_tbl").await?;
-            let table = provider
-                .downcast_ref::<ListingTable>()
-                .ok_or_else(|| anyhow::anyhow!("expected ListingTable"))?;
-            let format = table
-                .options()
-                .format
-                .downcast_ref::<VortexFormat>()
-                .ok_or_else(|| anyhow::anyhow!("expected VortexFormat"))?;
-            assert_eq!(format.options().footer_initial_read_size_bytes, 12345);
-            assert!(!format.options().predicate_pushdown);
-            assert_eq!(format.options().scan_concurrency, Some(3));
-            assert_eq!(format.options().scan_v2, scan_v2);
-        }
+        let provider = ctx.session.table_provider("my_tbl").await?;
+        let table = provider
+            .downcast_ref::<ListingTable>()
+            .ok_or_else(|| anyhow::anyhow!("expected ListingTable"))?;
+        let format = table
+            .options()
+            .format
+            .downcast_ref::<VortexFormat>()
+            .ok_or_else(|| anyhow::anyhow!("expected VortexFormat"))?;
+        assert_eq!(format.options().footer_initial_read_size_bytes, 12345);
+        assert!(!format.options().predicate_pushdown);
+        assert_eq!(format.options().scan_concurrency, Some(3));
+        assert_eq!(format.options().scan_v2, scan_v2);
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn session_scan_version() -> anyhow::Result<()> {
+    async fn session_scan_version(#[values(false, true)] scan_v2: bool) -> anyhow::Result<()> {
         let factory = Arc::new(VortexFormatFactory::new());
         let ctx = TestSessionContext::new_with_factory(Arc::clone(&factory));
         ctx.session
@@ -1112,7 +1091,7 @@ mod tests {
             .extensions
             .insert(VortexTableOptions::default());
 
-        for enabled in [false, true, false] {
+        for enabled in [scan_v2, !scan_v2] {
             ctx.session
                 .sql(&format!("SET vortex.scan_v2 = {enabled}"))
                 .await?
