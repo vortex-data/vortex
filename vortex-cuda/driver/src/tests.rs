@@ -231,29 +231,26 @@ fn rejects_access_from_another_context() -> Result<(), DriverError> {
     Ok(())
 }
 
-/// Reports a length independent of the slice it copies.
-struct MismatchedHostSlice {
-    elements: [u32; 4],
-    reported_len: usize,
-}
+/// A host slice and its independently reported length.
+struct ShortHostSlice([u32; 4], usize);
 
-impl HostSlice<u32> for MismatchedHostSlice {
+impl HostSlice<u32> for ShortHostSlice {
     fn len(&self) -> usize {
-        self.reported_len
+        self.1
     }
 
     unsafe fn stream_synced_slice<'a>(
         &'a self,
         _stream: &'a CudaStream,
     ) -> Result<(&'a [u32], SyncOnDrop<'a>), DriverError> {
-        Ok((&self.elements, SyncOnDrop::none()))
+        Ok((&self.0, SyncOnDrop::none()))
     }
 
     unsafe fn stream_synced_mut_slice<'a>(
         &'a mut self,
         _stream: &'a CudaStream,
     ) -> Result<(&'a mut [u32], SyncOnDrop<'a>), DriverError> {
-        Ok((&mut self.elements, SyncOnDrop::none()))
+        Ok((&mut self.0, SyncOnDrop::none()))
     }
 }
 
@@ -263,16 +260,13 @@ fn host_copies_check_copied_slices() -> Result<(), DriverError> {
     let Some((_context, stream, _)) = streams() else {
         return Ok(());
     };
-    let mut host = MismatchedHostSlice {
-        elements: [7; 4],
-        reported_len: 1,
-    };
+    let mut host = ShortHostSlice([7; 4], 1);
     let mut device = stream.alloc_zeros::<u32>(1)?;
     let upload =
         std::panic::catch_unwind(AssertUnwindSafe(|| stream.memcpy_htod(&host, &mut device)));
     assert!(upload.is_err());
     stream.memcpy_dtoh(&device, &mut host)?;
-    assert_eq!(host.elements, [0, 7, 7, 7]);
+    assert_eq!(host.0, [0, 7, 7, 7]);
     Ok(())
 }
 
@@ -281,13 +275,10 @@ fn clone_htod_allocates_the_copied_slice_length() -> Result<(), DriverError> {
     let Some((_context, stream, _)) = streams() else {
         return Ok(());
     };
-    let host = MismatchedHostSlice {
-        elements: [7; 4],
-        reported_len: 8,
-    };
-    let device = stream.clone_htod(&host)?;
-    assert_eq!(device.len(), host.elements.len());
-    assert_eq!(stream.clone_dtoh(&device)?, host.elements);
+    let elements = [7; 4];
+    let device = stream.clone_htod(&ShortHostSlice(elements, 8))?;
+    assert_eq!(device.len(), elements.len());
+    assert_eq!(stream.clone_dtoh(&device)?, elements);
     Ok(())
 }
 
