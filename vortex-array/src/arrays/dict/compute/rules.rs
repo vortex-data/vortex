@@ -23,6 +23,7 @@ use crate::arrays::Slice;
 use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::dict::DictArrayExt;
 use crate::arrays::dict::DictArraySlotsExt;
+use crate::arrays::dict::compute::select::has_fallible_scalar_fn;
 use crate::arrays::dict::compute::slice::slice_constant_code;
 use crate::arrays::filter::FilterReduceAdaptor;
 use crate::arrays::scalar_fn::AnyScalarFn;
@@ -268,6 +269,17 @@ impl ArrayParentReduceRule<Dict> for DictionaryScalarFnCodesPullUpRule {
         // Pulling up the codes evaluates every dictionary value, including unreferenced entries
         // on which a fallible function could fail even though no row would evaluate them.
         if !array.has_all_values_referenced() && !parent.scalar_fn().signature().is_infallible() {
+            return Ok(None);
+        }
+
+        // Pulling `Mask` into fallible values would evaluate masked-out values before applying the
+        // mask; leave it to `Dict`'s mask kernel so only unmasked rows evaluate.
+        if parent.scalar_fn().is::<MaskFn>()
+            && parent
+                .get_child(0)
+                .as_opt::<Dict>()
+                .is_some_and(|d| has_fallible_scalar_fn(d.values()))
+        {
             return Ok(None);
         }
 

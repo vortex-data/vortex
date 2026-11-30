@@ -10,7 +10,7 @@ pub(crate) mod is_sorted;
 mod mask;
 pub(crate) mod min_max;
 pub(crate) mod rules;
-mod select;
+pub(crate) mod select;
 mod slice;
 
 use select::select_codes;
