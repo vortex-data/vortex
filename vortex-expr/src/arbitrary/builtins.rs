@@ -3,8 +3,8 @@
 
 //! Synthesis hooks for the scalar functions defined in `vortex-array`.
 //!
-//! `literal` is the synthesizer's leaf and has no hook. Field paths of the scope are leaves too,
-//! and the [`GetItem`] hook also reads fields of synthesized structs.
+//! [`Literal`] is a leaf hook. Field paths of the scope are the other leaves, and the [`GetItem`]
+//! hook also reads fields of synthesized structs.
 
 use arbitrary::Arbitrary;
 use arbitrary::Result as AResult;
@@ -15,6 +15,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
@@ -24,6 +25,7 @@ use vortex_array::scalar_fn::builtin::compare::CompareOptions;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
+use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::mask::Mask;
 use vortex_array::scalar_fn::builtin::not::Not;
 use vortex_array::scalar_fn::builtin::numeric::Numeric;
@@ -46,6 +48,7 @@ use super::split_nullability;
 /// Registers the hooks of the `vortex-array` scalar functions.
 pub fn register(synthesizer: Synthesizer) -> Synthesizer {
     synthesizer
+        .with(Literal)
         .with(Not)
         .with(Boolean)
         .with(Compare)
@@ -56,6 +59,29 @@ pub fn register(synthesizer: Synthesizer) -> Synthesizer {
         .with(Mask)
         .with(Numeric)
         .with(Cast)
+}
+
+impl SynthesizeExpr for Literal {
+    fn leaf(&self) -> bool {
+        true
+    }
+
+    /// Every dtype the array generators produce has arbitrary scalars.
+    fn applies(&self, target: &DType) -> bool {
+        !matches!(
+            target,
+            DType::FixedSizeBinary(..) | DType::Variant(_) | DType::Extension(_)
+        )
+    }
+
+    fn call(
+        &self,
+        _g: &Synthesizer,
+        u: &mut Unstructured<'_>,
+        target: &DType,
+    ) -> AResult<Option<Call<Scalar>>> {
+        Ok(Some(Call::new(random_scalar(u, target)?, [])))
+    }
 }
 
 impl SynthesizeExpr for Not {

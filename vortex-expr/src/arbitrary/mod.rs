@@ -32,8 +32,6 @@
 //! }
 //! ```
 
-use std::iter;
-
 use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
 use vortex_array::dtype::DType;
@@ -41,12 +39,10 @@ use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::builtin::literal::Literal;
 
 use crate::Expression;
 use crate::get_item;
@@ -112,6 +108,12 @@ pub trait SynthesizeExpr: ScalarFnVTable {
         false
     }
 
+    /// Whether every application takes only literal arguments, so the hook can end a branch
+    /// once the depth budget is spent.
+    fn leaf(&self) -> bool {
+        false
+    }
+
     /// Whether the function can return `target`.
     fn applies(&self, target: &DType) -> bool;
 
@@ -136,6 +138,7 @@ struct BoundCall {
 trait DynSynthesizeExpr: Send + Sync {
     fn fn_id(&self) -> ScalarFnId;
     fn fallible(&self) -> bool;
+    fn leaf(&self) -> bool;
     fn applies(&self, target: &DType) -> bool;
     fn call(
         &self,
@@ -152,6 +155,10 @@ impl<F: SynthesizeExpr> DynSynthesizeExpr for F {
 
     fn fallible(&self) -> bool {
         SynthesizeExpr::fallible(self)
+    }
+
+    fn leaf(&self) -> bool {
+        SynthesizeExpr::leaf(self)
     }
 
     fn applies(&self, target: &DType) -> bool {
@@ -208,9 +215,9 @@ impl Synthesizer {
         self
     }
 
-    /// Ids of the scalar functions this synthesizer can produce: the literal leaf and every hook.
+    /// Ids of the scalar functions this synthesizer can produce.
     pub fn function_ids(&self) -> impl Iterator<Item = ScalarFnId> + '_ {
-        iter::once(ScalarFnVTable::id(&Literal)).chain(self.hooks.iter().map(|hook| hook.fn_id()))
+        self.hooks.iter().map(|hook| hook.fn_id())
     }
 
     /// Field paths of the scope with their dtypes.
@@ -226,20 +233,36 @@ impl Synthesizer {
     /// Synthesizes an expression returning exactly `target` using at most `depth` functions on
     /// any path.
     fn expr(&self, u: &mut Unstructured<'_>, target: &DType, depth: usize) -> AResult<Expression> {
-        if depth > 0 && !u.ratio(1, 4)? {
-            let hooks: Vec<&dyn DynSynthesizeExpr> = self
-                .hooks
-                .iter()
-                .map(Box::as_ref)
-                .filter(|hook| (self.fallible || !hook.fallible()) && hook.applies(target))
-                .collect();
-            if !hooks.is_empty()
-                && let Some(call) = u.choose(&hooks)?.call(self, u, target)?
-            {
-                return self.apply(u, target, call, depth - 1);
-            }
+        if depth > 0
+            && !u.ratio(1, 4)?
+            && let Some(call) = self.choose_call(u, target, false)?
+        {
+            return self.apply(u, target, call, depth - 1);
         }
         self.leaf(u, target)
+    }
+
+    /// Calls a random hook that applies to `target`, of only leaf hooks if `leaf`.
+    fn choose_call(
+        &self,
+        u: &mut Unstructured<'_>,
+        target: &DType,
+        leaf: bool,
+    ) -> AResult<Option<BoundCall>> {
+        let hooks: Vec<&dyn DynSynthesizeExpr> = self
+            .hooks
+            .iter()
+            .map(Box::as_ref)
+            .filter(|hook| {
+                (self.fallible || !hook.fallible())
+                    && (!leaf || hook.leaf())
+                    && hook.applies(target)
+            })
+            .collect();
+        if hooks.is_empty() {
+            return Ok(None);
+        }
+        u.choose(&hooks)?.call(self, u, target)
     }
 
     /// Synthesizes the arguments of `call` and builds its expression.
@@ -269,7 +292,10 @@ impl Synthesizer {
         Ok(expr)
     }
 
-    /// A scope path of exactly `target`, or else a literal.
+    /// A scope path of exactly `target`, or else an application of a leaf hook.
+    ///
+    /// The scope is the only leaf without a hook, since the root of an expression is not a
+    /// scalar function.
     pub fn leaf(&self, u: &mut Unstructured<'_>, target: &DType) -> AResult<Expression> {
         let paths: Vec<&Expression> = self
             .paths
@@ -280,7 +306,13 @@ impl Synthesizer {
         if !paths.is_empty() && u.ratio(3, 4)? {
             return Ok((*u.choose(&paths)?).clone());
         }
-        Ok(lit(random_scalar(u, target)?))
+        match self.choose_call(u, target, true)? {
+            // A leaf hook that asks for an expression would recurse without bound.
+            Some(call) if call.args.iter().all(|arg| matches!(arg, Arg::Literal(_))) => {
+                self.apply(u, target, call, 0)
+            }
+            Some(_) | None => Err(arbitrary::Error::IncorrectFormat),
+        }
     }
 
     /// A dtype for an operand whose own dtype the target does not determine, such as the input
