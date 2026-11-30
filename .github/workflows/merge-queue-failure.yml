@@ -5,6 +5,10 @@
 # that the PR was removed from the queue, with no link to the failure. This workflow posts the failed
 # jobs on the PR so the author sees why.
 #
+# Each PR keeps one such comment. Every report lists the failed jobs of all queue workflows on the
+# same queue commit and replaces the previous comment, rather than editing it, so that the author
+# is notified each time the PR drops out of the queue.
+#
 # It runs from the default branch with the base repository's token, reads only run metadata, and
 # never checks out code.
 
@@ -21,6 +25,12 @@ on:
       - "PR Labels"
     types: [completed]
 
+# Serialize the reports of one queue entry, whose workflows can fail at the same time, so the last
+# report lists every failure.
+concurrency:
+  group: merge-queue-failure-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
 permissions: { }
 
 jobs:
@@ -31,17 +41,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: read  # to list the failed jobs of the merge-queue run
+      actions: read  # to list the failed jobs of the merge-queue runs
       pull-requests: write  # to comment on the PR
     steps:
-      - name: Comment the failed jobs on the PR
+      - name: Collect the failed jobs of the queue entry
+        id: collect
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_URL: ${{ github.event.workflow_run.html_url }}
-          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
@@ -56,26 +64,38 @@ jobs:
           BASE="${BASH_REMATCH[1]}"
           PR_NUMBER="${BASH_REMATCH[2]}"
 
-          FAILED_JOBS=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100" \
-            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out")
-                  | "- [\(.name)](\(.html_url))"')
+          # Every failed queue workflow on this commit, including ones that finished before this run.
+          FAILED_RUNS=$(gh api -X GET "repos/${REPO}/actions/runs" -f event=merge_group \
+            -f "head_sha=${HEAD_SHA}" -f per_page=100 \
+            --jq '.workflow_runs[] | select(.conclusion == "failure") | [.id, .name, .html_url] | @tsv')
 
           {
-            echo "### Merge queue: \`${WORKFLOW_NAME}\` failed"
+            echo "### Merge queue checks failed"
             echo
-            echo "This PR was removed from the merge queue because [${WORKFLOW_NAME}](${RUN_URL}) failed"
-            echo "on \`${HEAD_SHA:0:10}\`, this PR merged onto the latest \`${BASE}\` and any PRs ahead of it"
-            echo "in the queue. These checks do not appear on the PR itself."
+            echo "This PR was removed from the merge queue because checks failed on \`${HEAD_SHA:0:10}\`,"
+            echo "this PR merged onto the latest \`${BASE}\` and any PRs ahead of it in the queue. These"
+            echo "checks do not appear on the PR itself."
             echo
-            if [[ -n "$FAILED_JOBS" ]]; then
-              echo "Failed jobs:"
+            while IFS=$'\t' read -r run_id name url; do
+              [[ -n "$run_id" ]] || continue
+              echo "[${name}](${url}):"
               echo
-              echo "$FAILED_JOBS"
+              gh api "repos/${REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100" \
+                --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out")
+                      | "- [\(.name)](\(.html_url))"'
               echo
-            fi
+            done <<<"$FAILED_RUNS"
             echo "If the PR's own checks pass, the failure usually comes from a change that landed on"
             echo "\`${BASE}\` since the PR branched: merge \`${BASE}\` into the PR to reproduce it."
-          } > body.md
+          } > comment.md
 
-          gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F body=@body.md > /dev/null
-          echo "Commented on #${PR_NUMBER}"
+          echo "pr-number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Comment on the PR
+        if: steps.collect.outputs.pr-number != ''
+        uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b  # v3
+        with:
+          file-path: comment.md
+          pr-number: ${{ steps.collect.outputs.pr-number }}
+          comment-tag: merge-queue-failure
+          mode: recreate
