@@ -35,6 +35,7 @@ use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::VTable;
+use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::LegacyStatsAccumulator;
 use crate::layouts::zoned::LegacyStatsLayout;
@@ -42,8 +43,7 @@ use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::legacy_stat_values;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
-use crate::layouts::zoned::zone_cut::ZoneMapAccumulator;
-use crate::layouts::zoned::zone_cut::piece_partials;
+use crate::layouts::zoned::piece_partials;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -153,7 +153,7 @@ impl LayoutStrategy for ZonedStrategy {
 
         let block_size = self.options.block_size;
         let dtype = stream.dtype().clone();
-        let zone_map = ZoneMapAccumulator::try_new(&dtype, block_size, &aggregate_fns)?;
+        let zone_map = AggregateStatsAccumulator::try_new(&dtype, block_size, &aggregate_fns)?;
         // The accumulator has dropped the aggregates this dtype cannot hold, leaving the ones
         // this write would record. An aggregate the context forbids fails the write, like a
         // forbidden array or layout: dropping it silently would leave a file that prunes worse
@@ -225,7 +225,7 @@ impl LayoutStrategy for ZonedStrategy {
             .await?;
 
         let mut exec_ctx = session.create_execution_ctx();
-        let Some(zone_map) = zone_map.lock().finish(&mut exec_ctx)? else {
+        let Some((zone_table, aggregate_fns)) = zone_map.lock().as_array(&mut exec_ctx)? else {
             // If we have no stats (e.g. the DType doesn't support them), then we just return the
             // child layout.
             return Ok(data_layout);
@@ -233,8 +233,7 @@ impl LayoutStrategy for ZonedStrategy {
 
         // We must defer creating the stats table LayoutWriter until now, because the DType of
         // the table depends on which stats were successfully computed.
-        let stats_stream = zone_map
-            .table
+        let stats_stream = zone_table
             .into_array()
             .to_array_stream()
             .sequenced(eof.split_off());
@@ -243,13 +242,10 @@ impl LayoutStrategy for ZonedStrategy {
             .write_stream(ctx, Arc::clone(&segment_sink), stats_stream, eof, session)
             .await?;
 
-        Ok(ZonedLayout::try_new(
-            data_layout,
-            zones_layout,
-            block_size,
-            zone_map.aggregate_fns,
-        )?
-        .into_layout())
+        Ok(
+            ZonedLayout::try_new(data_layout, zones_layout, block_size, aggregate_fns)?
+                .into_layout(),
+        )
     }
 }
 
@@ -458,7 +454,6 @@ mod tests {
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::file_stats::contains_variant;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
-    use crate::layouts::zoned::AggregateStatsAccumulator;
     use crate::layouts::zoned::LegacyStats;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::schema::aggregate_state_dtype;
@@ -474,13 +469,18 @@ mod tests {
         StructFields::new(["v"].into(), vec![DType::Variant(Nullability::Nullable)]),
         Nullability::NonNullable,
     ))]
-    fn zone_maps_hold_no_variant_state(#[case] dtype: DType) {
-        let accumulator =
-            AggregateStatsAccumulator::new(&dtype, &default_zoned_aggregate_fns(&dtype));
+    fn zone_maps_hold_no_variant_state(#[case] dtype: DType) -> VortexResult<()> {
+        let session = VortexSession::empty().with::<LayoutSession>();
+        let accumulator = AggregateStatsAccumulator::try_new(
+            &dtype,
+            NonZeroUsize::MIN,
+            &default_zoned_aggregate_fns(&dtype, &session),
+        )?;
         for aggregate_fn in accumulator.aggregate_fns().iter() {
             let state = aggregate_state_dtype(&dtype, aggregate_fn).vortex_expect("kept state");
             assert!(!contains_variant(&state), "{aggregate_fn} keeps a variant");
         }
+        Ok(())
     }
 
     /// Write three zones of primitives through `ctx`, returning the aggregates the zoned
