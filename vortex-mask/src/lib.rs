@@ -243,6 +243,8 @@ impl Mask {
             return Self::AllTrue(len);
         }
 
+        let slices = Self::coalesce_slices(slices);
+
         Self::Values(Arc::new(MaskValues {
             buffer,
             indices: Default::default(),
@@ -318,6 +320,7 @@ impl Mask {
     }
 
     fn from_slices_unchecked(len: usize, slices: Vec<(usize, usize)>) -> Self {
+        let slices = Self::coalesce_slices(slices);
         let true_count = slices.iter().map(|(b, e)| e - b).sum();
         if true_count == 0 {
             return Self::AllFalse(len);
@@ -338,6 +341,22 @@ impl Mask {
             true_count,
             density: true_count as f64 / len as f64,
         }))
+    }
+
+    /// Merge adjacent runs (`prev.1 == next.0`) in place so cached slices are canonical.
+    fn coalesce_slices(mut slices: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        let mut write = 0;
+        for read in 0..slices.len() {
+            let (start, end) = slices[read];
+            if write > 0 && slices[write - 1].1 == start {
+                slices[write - 1].1 = end;
+            } else {
+                slices[write] = (start, end);
+                write += 1;
+            }
+        }
+        slices.truncate(write);
+        slices
     }
 
     #[allow(clippy::inline_always)]
