@@ -27,7 +27,7 @@ use crate::schemes::temporal;
 /// Delta, with the minimum compression ratio it needs after its decompression penalty.
 ///
 /// `fastlanes.delta` is in the `preview` edition, not `core`, so the session's enabled editions
-/// decide whether the compressor may use it. The CUDA preset excludes it.
+/// decide whether the compressor may use it.
 static DELTA_SCHEME: integer::DeltaScheme = integer::DeltaScheme::new(1.25);
 
 static ONPAIR_SCHEME: string::OnPairScheme =
@@ -192,13 +192,10 @@ mod tests {
     use std::thread;
 
     use vortex_array::ArrayId;
-    use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::ExecutionCtx;
-    use vortex_compressor::CascadingCompressor;
     use vortex_compressor::scheme::CompressionEstimate;
     use vortex_compressor::scheme::EstimateVerdict;
-    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use super::CompressionSession;
@@ -232,16 +229,6 @@ mod tests {
             _exec_ctx: &mut ExecutionCtx,
         ) -> CompressionEstimate {
             CompressionEstimate::Verdict(EstimateVerdict::Skip)
-        }
-
-        fn compress(
-            &self,
-            _compressor: &CascadingCompressor,
-            _data: &ArrayAndStats,
-            _compress_ctx: CompressorContext,
-            _exec_ctx: &mut ExecutionCtx,
-        ) -> VortexResult<ArrayRef> {
-            unreachable!()
         }
     }
 

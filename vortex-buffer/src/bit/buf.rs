@@ -27,6 +27,7 @@ use crate::bit::collect_bool_word;
 use crate::bit::count_ones::count_ones;
 use crate::bit::get_bit_unchecked;
 use crate::bit::ops::bitwise_binary_op;
+use crate::bit::ops::bitwise_binary_op_both_owned;
 use crate::bit::ops::bitwise_binary_op_lhs_owned;
 use crate::bit::ops::bitwise_unary_op;
 use crate::bit::ops::bitwise_unary_op_copy;
@@ -616,18 +617,15 @@ impl BitBuffer {
         Ok(())
     }
 
-    /// Created a new BitBuffer with offset reset to 0
+    /// Return the logical bits packed from offset zero, sharing storage when byte-aligned.
     pub fn sliced(&self) -> Self {
-        if self.offset.is_multiple_of(8) {
-            return Self::new(
-                self.buffer
-                    .slice(self.offset / 8..(self.offset + self.len).div_ceil(8)),
-                self.len,
-            );
+        if self.offset == 0 {
+            return Self::new(self.buffer.slice(..self.len.div_ceil(8)), self.len);
         }
 
-        // Allocate directly rather than clone + identity op which would fail try_into_mut.
-        bitwise_unary_op_copy(self, |a| a)
+        let mut packed = BitBufferMut::with_capacity(self.len);
+        packed.append_buffer(self);
+        packed.freeze()
     }
 }
 
@@ -674,7 +672,7 @@ impl BitOr for BitBuffer {
 
     #[inline]
     fn bitor(self, rhs: Self) -> Self::Output {
-        bitwise_binary_op_lhs_owned(self, &rhs, |a, b| a | b)
+        bitwise_binary_op_both_owned(self, rhs, |a, b| a | b)
     }
 }
 
@@ -728,7 +726,7 @@ impl BitAnd<BitBuffer> for BitBuffer {
 
     #[inline]
     fn bitand(self, rhs: BitBuffer) -> Self::Output {
-        bitwise_binary_op_lhs_owned(self, &rhs, |a, b| a & b)
+        bitwise_binary_op_both_owned(self, rhs, |a, b| a & b)
     }
 }
 
@@ -836,6 +834,8 @@ impl<'a> IntoIterator for &'a BitBuffer {
 
 #[cfg(test)]
 mod tests {
+    use std::iter::repeat_n;
+
     use rand::RngExt;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
@@ -845,6 +845,20 @@ mod tests {
     use crate::ByteBuffer;
     use crate::bit::BitBuffer;
     use crate::buffer;
+
+    fn random_bits(len: usize, seed: u64) -> Vec<bool> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        (0..len).map(|_| rng.random_bool(0.5)).collect()
+    }
+
+    fn padded_slice(bits: &[bool], offset: usize) -> BitBuffer {
+        BitBuffer::from_iter(
+            repeat_n(true, offset)
+                .chain(bits.iter().copied())
+                .chain(repeat_n(true, 16)),
+        )
+        .slice(offset..offset + bits.len())
+    }
 
     #[test]
     fn test_bool() {
@@ -968,9 +982,9 @@ mod tests {
         #[case] expected: Option<usize>,
     ) {
         let backing = BitBuffer::from_iter(
-            std::iter::repeat_n(true, offset)
+            repeat_n(true, offset)
                 .chain((0..len).map(|index| Some(index) == expected))
-                .chain(std::iter::repeat_n(true, 7)),
+                .chain(repeat_n(true, 7)),
         );
         let buffer = BitBuffer::new_with_offset(backing.inner().clone(), len, offset);
 
@@ -1218,17 +1232,20 @@ mod tests {
 
     #[test]
     fn test_map_cmp_conditional() {
-        // map_cmp with conditional logic based on index and bit value
-        let len = 100;
-        let buf = BitBuffer::collect_bool(len, |i| i % 2 == 0);
+        let bits = random_bits(130, 3);
+        let buf = padded_slice(&bits, 5);
+        let mut inputs = Vec::new();
+        let mapped = buf.map_cmp(|index, bit| {
+            inputs.push((index, bit));
+            bit && index.is_multiple_of(4)
+        });
 
-        // Only keep bits that are set AND at even index divisible by 4
-        let mapped = buf.map_cmp(|idx, bit| bit && idx % 4 == 0);
-
-        for i in 0..len {
-            let expected = (i % 2 == 0) && (i % 4 == 0);
-            assert_eq!(mapped.value(i), expected, "Mismatch at index {}", i);
-        }
+        let indexed_bits = bits.iter().copied().enumerate();
+        assert_eq!(inputs, indexed_bits.clone().collect::<Vec<_>>());
+        let expected: BitBuffer = indexed_bits
+            .map(|(i, bit)| bit && i.is_multiple_of(4))
+            .collect();
+        assert_eq!(mapped, expected);
     }
 
     #[rstest]
@@ -1252,5 +1269,98 @@ mod tests {
             );
         }
         assert_eq!(sliced.select_unset(expected.len()), None);
+    }
+
+    #[rstest]
+    #[case::empty(0, 0, 0)]
+    #[case::aligned_word(0, 0, 64)]
+    #[case::equal_offsets(3, 3, 130)]
+    #[case::different_offsets(6, 1, 65)]
+    fn binary_operators_match_naive(
+        #[case] left_offset: usize,
+        #[case] right_offset: usize,
+        #[case] len: usize,
+    ) {
+        let lhs = random_bits(len, 1);
+        let rhs = random_bits(len, 2);
+        let left = || padded_slice(&lhs, left_offset);
+        let right = || padded_slice(&rhs, right_offset);
+        let shared_left = left();
+        let shared_right = right();
+        let expected = |op: fn(bool, bool) -> bool| -> BitBuffer {
+            lhs.iter().zip(&rhs).map(|(&a, &b)| op(a, b)).collect()
+        };
+
+        let and = expected(|a, b| a & b);
+        assert_eq!(left() & right(), and);
+        assert_eq!(shared_left.clone() & right(), and);
+        assert_eq!(shared_left.clone() & shared_right.clone(), and);
+        assert_eq!(&shared_left & right(), and);
+        assert_eq!(left() & &shared_right, and);
+        assert_eq!(shared_left.clone() & &shared_right, and);
+        assert_eq!(&shared_left & &shared_right, and);
+
+        let or = expected(|a, b| a | b);
+        assert_eq!(left() | right(), or);
+        assert_eq!(shared_left.clone() | right(), or);
+        assert_eq!(shared_left.clone() | shared_right.clone(), or);
+        assert_eq!(left() | &shared_right, or);
+        assert_eq!(shared_left.clone() | &shared_right, or);
+        assert_eq!(&shared_left | &shared_right, or);
+
+        let xor = expected(|a, b| a ^ b);
+        assert_eq!(left() ^ &shared_right, xor);
+        assert_eq!(shared_left.clone() ^ &shared_right, xor);
+        assert_eq!(&shared_left ^ &shared_right, xor);
+
+        let and_not = expected(|a, b| a & !b);
+        assert_eq!(left().into_bitand_not(&shared_right), and_not);
+        assert_eq!(shared_left.clone().into_bitand_not(&shared_right), and_not);
+        assert_eq!(shared_left.bitand_not(&shared_right), and_not);
+
+        assert_eq!(shared_left.iter().collect::<Vec<_>>(), lhs);
+        assert_eq!(shared_right.iter().collect::<Vec<_>>(), rhs);
+    }
+
+    #[test]
+    #[should_panic(expected = "unequal bit lengths")]
+    fn owned_and_rejects_unequal_lengths() {
+        drop(BitBuffer::new_set(7) & BitBuffer::new_set(8));
+    }
+
+    #[test]
+    #[should_panic(expected = "unequal bit lengths")]
+    fn owned_or_rejects_unequal_lengths() {
+        let left = BitBuffer::new_set(16);
+        drop(left.slice(..8) | BitBuffer::new_set(7));
+    }
+
+    #[rstest]
+    #[case::empty_aligned(8, 0)]
+    #[case::empty_unaligned(3, 0)]
+    #[case::byte_aligned(16, 13)]
+    #[case::unaligned_word(5, 64)]
+    #[case::unaligned_with_tail(15, 130)]
+    fn sliced_packs_logical_bits_at_offset_zero(#[case] offset: usize, #[case] len: usize) {
+        for bits in [random_bits(len, 5), vec![false; len], vec![true; len]] {
+            let sliced = padded_slice(&bits, offset).sliced();
+            assert_eq!(sliced.offset(), 0);
+            assert_eq!(sliced.inner().len(), len.div_ceil(8));
+            assert_eq!(sliced.iter().collect::<Vec<_>>(), bits);
+        }
+    }
+
+    #[rstest]
+    #[case::empty(0, 0)]
+    #[case::ends_on_byte(3, 5)]
+    #[case::ends_past_byte(3, 6)]
+    #[case::whole_byte_prefix(15, 130)]
+    fn test_shrink_offset(#[case] offset: usize, #[case] len: usize) {
+        let bits = random_bits(len, 7);
+        let shrunk = padded_slice(&bits, offset).shrink_offset();
+
+        assert_eq!(shrunk.offset(), offset % 8);
+        assert_eq!(shrunk.inner().len(), (offset % 8 + len).div_ceil(8));
+        assert_eq!(shrunk.iter().collect::<Vec<_>>(), bits);
     }
 }

@@ -3,9 +3,11 @@
 
 #![expect(clippy::cast_possible_truncation)]
 
+mod backpressure;
 mod scan_metrics;
 
 use std::fs;
+use std::io;
 use std::iter;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -15,11 +17,18 @@ use flatbuffers::FlatBufferBuilder;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::pin_mut;
+#[cfg(feature = "object_store")]
+use object_store::ObjectStoreExt;
+#[cfg(feature = "object_store")]
+use object_store::memory::InMemory;
+#[cfg(feature = "object_store")]
+use object_store::path::Path;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
+use tokio::sync::watch;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -87,6 +96,7 @@ use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_edition::declarations::preview::PREVIEW_2026_08_0;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_expr::ScalarFnExprExt;
@@ -104,18 +114,18 @@ use vortex_expr::or;
 use vortex_expr::root;
 use vortex_functions::expr::lower;
 use vortex_functions::expr::select;
+use vortex_io::IoBuf;
 use vortex_io::VortexWrite;
+#[cfg(feature = "object_store")]
+use vortex_io::object_store::ObjectStoreWrite;
 use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSession;
 use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
-use vortex_layout::layouts::buffered::BufferedStrategy;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
-use vortex_layout::layouts::struct_::StructStrategy;
-use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::scan::scan_builder::ScanBuilder;
@@ -185,13 +195,13 @@ async fn test_eof_values() {
 #[rstest]
 #[case::default(
     BtrBlocksCompressorBuilder::from_session(&SESSION),
-    if cfg!(feature = "zstd") { 70_044 } else { 69_980 }
+    if cfg!(feature = "zstd") { 69_948 } else { 69_884 }
 )]
 #[cfg_attr(
     feature = "zstd",
     case::compact(
         BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        55_128
+        55_044
     )
 )]
 #[tokio::test]
@@ -1684,61 +1694,44 @@ async fn file_excluding_dtype() -> VortexResult<()> {
 }
 
 #[tokio::test]
-async fn open_with_unknown_field_dtype_tag_drops_file_statistics() -> VortexResult<()> {
+async fn open_with_unknown_field_dtype_tag_fails() -> VortexResult<()> {
     use vortex_array::dtype::flatbuffers as dtype_fb;
-    use vortex_array::flatbuffers::FlatBuffer;
 
-    let array = StructArray::from_fields(&[("a", buffer![1i32, 2, 3].into_array())])?.into_array();
-
+    let array = StructArray::try_new(
+        [""].into(),
+        vec![BoolArray::from_iter(Vec::<bool>::new()).into_array()],
+        0,
+        Validity::NonNullable,
+    )?
+    .into_array();
     let mut writer = vec![];
     SESSION
         .write_options()
-        .exclude_dtype()
         .write(&mut writer, array.to_array_stream())
         .await?;
-    let buffer: Bytes = writer.into();
 
-    let vxf = SESSION
+    let dtype_bytes = array.dtype().write_flatbuffer_bytes()?;
+    let dtype_bytes: &[u8] = dtype_bytes.as_ref();
+    let segment = writer
+        .windows(dtype_bytes.len())
+        .position(|window| window == dtype_bytes)
+        .expect("the dtype segment is written verbatim");
+    let field = flatbuffers::root::<dtype_fb::DType>(dtype_bytes)?
+        .type__as_struct_()
+        .and_then(|struct_| struct_.dtypes())
+        .expect("a struct dtype")
+        .get(0);
+    let tag =
+        field._tab.loc() + usize::from(field._tab.vtable().get(dtype_fb::DType::VT_TYPE_TYPE));
+    assert_eq!(dtype_bytes[tag], dtype_fb::Type::Bool.0);
+
+    writer[segment + tag] = 200;
+    let err = SESSION
         .open_options()
-        .with_dtype(array.dtype().clone())
-        .open_buffer(buffer.clone())?;
-    assert!(vxf.file_stats().is_some());
-
-    let mut fbb = FlatBufferBuilder::new();
-    let name_a = fbb.create_string("a");
-    let names = fbb.create_vector(&[name_a]);
-    let unknown_type = dtype_fb::Null::create(&mut fbb, &dtype_fb::NullArgs {});
-    let unknown = dtype_fb::DType::create(
-        &mut fbb,
-        &dtype_fb::DTypeArgs {
-            type_type: dtype_fb::Type(200),
-            type_: Some(unknown_type.as_union_value()),
-        },
-    );
-    let dtypes = fbb.create_vector(&[unknown]);
-    let struct_table = dtype_fb::Struct_::create(
-        &mut fbb,
-        &dtype_fb::Struct_Args {
-            names: Some(names),
-            dtypes: Some(dtypes),
-            nullable: false,
-        },
-    );
-    let root = dtype_fb::DType::create(
-        &mut fbb,
-        &dtype_fb::DTypeArgs {
-            type_type: dtype_fb::Type::Struct_,
-            type_: Some(struct_table.as_union_value()),
-        },
-    );
-    fbb.finish_minimal(root);
-    let dtype = DType::from_flatbuffer(FlatBuffer::copy_from(fbb.finished_data()), &SESSION)?;
-
-    let vxf = SESSION
-        .open_options()
-        .with_dtype(dtype)
-        .open_buffer(buffer)?;
-    assert!(vxf.file_stats().is_none());
+        .open_buffer(Bytes::from(writer))
+        .err()
+        .expect("a corrupt field dtype must fail to open, not panic on scan");
+    assert!(err.to_string().contains("Unknown DType variant"), "{err}");
 
     Ok(())
 }
@@ -2233,138 +2226,67 @@ async fn test_writer_push_stream() -> VortexResult<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_writer_bytes_written() -> VortexResult<()> {
-    let array = StructArray::from_fields(&[("numbers", buffer![1u32, 2, 3, 4, 5].into_array())])?
-        .into_array();
-    let dtype = array.dtype().clone();
+/// Publishes how many bytes it has received.
+struct WatchedWrite(watch::Sender<u64>);
 
-    let mut buf = ByteBufferMut::empty();
-    let mut writer = SESSION.write_options().writer(&mut buf, dtype);
+impl VortexWrite for WatchedWrite {
+    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
+        let len = buffer.as_slice().len() as u64;
+        self.0.send_modify(|bytes| *bytes += len);
+        Ok(buffer)
+    }
 
-    assert_eq!(writer.bytes_written(), 0);
+    async fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 
-    writer.push(array.clone()).await?;
-    writer.push(array).await?;
-
-    let bytes_after_push = writer.bytes_written();
-    assert!(
-        bytes_after_push > 0,
-        "Bytes should have been written after pushing twice"
-    );
-
-    let summary = writer.finish().await?;
-    assert_eq!(summary.row_count(), 10);
-
-    assert!(!buf.is_empty(), "Buffer should contain data");
-
-    Ok(())
-}
-
-#[rstest]
-#[case::table_one_leaf(true, 1, false, 32)]
-#[case::table_two_shared_leaves(true, 2, false, 64)]
-#[case::table_field_override(true, 2, true, 64)]
-#[case::struct_default(false, 1, false, 32)]
-#[tokio::test]
-async fn test_writer_buffered_bytes(
-    #[case] use_table_strategy: bool,
-    #[case] leaf_count: usize,
-    #[case] field_override: bool,
-    #[case] expected_buffered_bytes: u64,
-) -> VortexResult<()> {
-    const BUFFER_SIZE: u64 = 16;
-
-    let fields = [
-        ("a", buffer![1u32, 2, 3, 4].into_array()),
-        ("b", buffer![5u32, 6, 7, 8].into_array()),
-    ];
-    let array = StructArray::from_fields(&fields[..leaf_count])?.into_array();
-
-    let new_leaf = || -> Arc<dyn LayoutStrategy> {
-        Arc::new(BufferedStrategy::new(
-            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-            BUFFER_SIZE,
-        ))
-    };
-    let validity: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
-    let strategy: Arc<dyn LayoutStrategy> = if use_table_strategy {
-        let mut table = TableStrategy::new(validity, new_leaf());
-        if field_override {
-            table = table.with_field_writer(field_path!(b), new_leaf());
-        }
-        Arc::new(table)
-    } else {
-        Arc::new(StructStrategy::new(validity, new_leaf()))
-    };
-
-    let mut buf = ByteBufferMut::empty();
-    let options = SESSION.write_options().with_strategy(Arc::clone(&strategy));
-    let buffered_bytes = options.buffered_bytes_tracker();
-    let mut writer = options.writer(&mut buf, array.dtype().clone());
-
-    assert_eq!(writer.buffered_bytes(), 0);
-
-    // The third push forces two chunks through the capacity-one input channel while keeping the
-    // writer open. Each physical leaf retains two BUFFER_SIZE chunks while peeking for more input.
-    writer.push(array.clone()).await?;
-    writer.push(array.clone()).await?;
-    writer.push(array).await?;
-
-    assert_eq!(writer.buffered_bytes(), expected_buffered_bytes);
-
-    let summary = writer.finish().await?;
-    assert_eq!(summary.row_count(), 12);
-    assert_eq!(buffered_bytes.buffered_bytes(), 0);
-
-    Ok(())
+    async fn shutdown(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
-async fn test_buffered_bytes_are_writer_scoped() -> VortexResult<()> {
-    const BUFFER_SIZE: u64 = 16;
+async fn test_spawn_writer_writes_between_pushes() -> VortexResult<()> {
+    let chunks: Vec<ArrayRef> = (0..8u32)
+        .map(|chunk| PrimitiveArray::from_iter(chunk * 1024..(chunk + 1) * 1024).into_array())
+        .collect();
+    let dtype = chunks[0].dtype().clone();
+    // Writes each chunk as one segment as soon as the chunk arrives.
+    let strategy: Arc<dyn LayoutStrategy> =
+        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
 
-    let array =
-        StructArray::from_fields(&[("a", buffer![1u32, 2, 3, 4].into_array())])?.into_array();
-    let leaf = Arc::new(BufferedStrategy::new(
-        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-        BUFFER_SIZE,
-    ));
-    let strategy: Arc<dyn LayoutStrategy> = Arc::new(TableStrategy::new(
-        Arc::new(FlatLayoutStrategy::default()),
-        leaf,
-    ));
-
-    let mut first_buf = ByteBufferMut::empty();
-    let mut first = SESSION
+    let mut expected = ByteBufferMut::empty();
+    let summary = SESSION
         .write_options()
         .with_strategy(Arc::clone(&strategy))
-        .writer(&mut first_buf, array.dtype().clone());
-    let mut second_buf = ByteBufferMut::empty();
-    let mut second = SESSION
+        .write(
+            &mut expected,
+            ChunkedArray::from_iter(chunks.clone())
+                .into_array()
+                .to_array_stream(),
+        )
+        .await?;
+    let segments_end = summary
+        .footer()
+        .segments_end()
+        .vortex_expect("segment ends fit in u64");
+
+    let (bytes_send, mut bytes_received) = watch::channel(0);
+    let mut writer = SESSION
         .write_options()
         .with_strategy(strategy)
-        .writer(&mut second_buf, array.dtype().clone());
+        .spawn_writer(WatchedWrite(bytes_send), dtype);
+    for chunk in chunks {
+        writer.push(chunk).await?;
+    }
 
-    first.push(array.clone()).await?;
-    first.push(array.clone()).await?;
-    first.push(array.clone()).await?;
+    bytes_received
+        .wait_for(|bytes| *bytes >= segments_end)
+        .await
+        .map_err(|_| vortex_err!("The write dropped its sink"))?;
 
-    // Each leaf retains two chunks. The count also includes the segments that wait for the
-    // output, and how many wait depends on the progress of the write task. So only check the
-    // lower bound. The second writer has its own count.
-    assert!(first.buffered_bytes() >= 2 * BUFFER_SIZE);
-    assert_eq!(second.buffered_bytes(), 0);
-
-    second.push(array.clone()).await?;
-    second.push(array.clone()).await?;
-    second.push(array).await?;
-
-    assert!(second.buffered_bytes() >= 2 * BUFFER_SIZE);
-
-    first.finish().await?;
-    second.finish().await?;
-
+    let summary = writer.finish().await?;
+    assert_eq!(summary.size(), expected.len() as u64);
     Ok(())
 }
 
@@ -2768,6 +2690,62 @@ async fn test_writer_with_statistics() -> VortexResult<()> {
     );
     assert_eq!(summary.row_count(), 5);
 
+    Ok(())
+}
+
+#[cfg(feature = "object_store")]
+#[rstest]
+#[case::empty(0)]
+#[case::small(17)]
+#[case::multipart(10 * 1024 * 1024 + 13)]
+#[tokio::test]
+async fn test_object_store_deferred_publication(#[case] rows: u64) -> VortexResult<()> {
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let path = Path::from("deferred.vortex");
+    let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+        .await?
+        .with_concurrency(4);
+    let array =
+        StructArray::from_fields(&[("numbers", Buffer::from_iter(7..rows + 7).into_array())])?
+            .into_array();
+    let summary = SESSION
+        .write_options()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .with_file_statistics(pruning_aggregate_fns())
+        .write(&mut writer, array.clone().to_array_stream())
+        .await?;
+
+    assert_eq!(summary.row_count(), rows);
+    assert!(store.head(&path).await.is_err());
+    assert!(writer.put_result().is_none());
+    if rows == 0 {
+        writer.abort().await?;
+        assert!(store.head(&path).await.is_err());
+        return Ok(());
+    }
+    let statistics = summary.footer().statistics().expect("requested statistics");
+    let (stats, _) = statistics.get(0);
+    assert_eq!(
+        stat_value(stats, Stat::Min),
+        Precision::exact(ScalarValue::from(7u64))
+    );
+    assert_eq!(
+        stat_value(stats, Stat::Max),
+        Precision::exact(ScalarValue::from(rows + 6))
+    );
+    assert_eq!(
+        stat_value(stats, Stat::NullCount),
+        Precision::exact(ScalarValue::from(0u64))
+    );
+
+    writer.shutdown().await?;
+    let bytes = store.get(&path).await?.bytes().await?;
+    assert_eq!(bytes.len() as u64, summary.size());
+    let file = SESSION
+        .open_options()
+        .open_buffer(ByteBuffer::copy_from(bytes))?;
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
     Ok(())
 }
 
@@ -4038,6 +4016,7 @@ mod writer_terminal_error_tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
+    use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::arrays::StructArray;
@@ -4088,8 +4067,11 @@ mod writer_terminal_error_tests {
         }
     }
 
+    #[rstest]
+    #[case::inline(false)]
+    #[case::spawned(true)]
     #[tokio::test]
-    async fn test_writer_push_replays_terminal_error() -> VortexResult<()> {
+    async fn test_writer_push_replays_terminal_error(#[case] spawn: bool) -> VortexResult<()> {
         let chunk = make_chunk(&[1, 2, 3])?;
         let dtype = chunk.dtype().clone();
         let write_calls = Arc::new(AtomicUsize::new(0));
@@ -4099,7 +4081,12 @@ mod writer_terminal_error_tests {
             message: msg,
         };
 
-        let mut writer = SESSION.write_options().writer(sink, dtype.clone());
+        let options = SESSION.write_options();
+        let mut writer = if spawn {
+            options.spawn_writer(sink, dtype.clone())
+        } else {
+            options.writer(sink, dtype.clone())
+        };
         let mut first_err = None;
         // `bounded(1)` plus `futures::select!` branch order can let the first push buffer before
         // the writer task polls the failing sink, so push until the terminal error surfaces.

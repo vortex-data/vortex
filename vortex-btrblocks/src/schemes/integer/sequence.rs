@@ -4,7 +4,6 @@
 //! Sequence integer encoding for sequential patterns.
 
 use vortex_array::ArrayId;
-use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::VTable;
@@ -26,8 +25,8 @@ use vortex_sequence::Sequence;
 use vortex_sequence::sequence_encode;
 
 use crate::ArrayAndStats;
-use crate::CascadingCompressor;
 use crate::CompressorContext;
+use crate::Encoded;
 use crate::Scheme;
 use crate::SchemeExt;
 
@@ -130,19 +129,19 @@ impl Scheme for SequenceScheme {
         )))
     }
 
-    fn compress(
+    fn encode(
         &self,
-        _compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
+    ) -> VortexResult<Encoded> {
         let stats = data.integer_stats(exec_ctx);
 
         if stats.null_count() > 0 {
             vortex_bail!("sequence encoding does not support nulls");
         }
-        sequence_encode(data.array_as_primitive(), exec_ctx)?
-            .ok_or_else(|| vortex_err!("cannot sequence encode array"))
+        let sequence = sequence_encode(data.array_as_primitive(), exec_ctx)?
+            .ok_or_else(|| vortex_err!("cannot sequence encode array"))?;
+        Ok(Encoded::leaf(sequence))
     }
 }

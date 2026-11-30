@@ -6,12 +6,13 @@ name: CUDA
 # - `workflow_dispatch`: groups by branch and queues if run on develop.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' && github.event_name != 'merge_group' }}
 on:
   push:
     branches: [develop]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
+  merge_group: { }
   workflow_dispatch: { }
 
 permissions:
@@ -25,7 +26,7 @@ env:
 jobs:
   changes:
     name: "Detect CUDA changes"
-    if: github.event.pull_request.draft != true
+    if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -34,6 +35,7 @@ jobs:
       run-cuda-san: ${{ github.event_name != 'pull_request' || steps.filter.outputs.cuda == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        if: github.event_name == 'pull_request'
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d  # v4
         id: filter
         if: github.event_name == 'pull_request'
@@ -41,54 +43,29 @@ jobs:
           filters: |
             cuda:
               - "vortex-cuda/**"
+              - "vortex-array/**"
+              - "vortex-btrblocks/**"
+              - "encodings/**"
+              - "vortex-layout/**"
+              - "vortex-file/**"
+              - "vortex-python/Cargo.toml"
               - "vortex-python/python/vortex/__init__.py"
               - "vortex-python/pyproject.toml"
+              - "vortex-python/src/**"
               - "vortex-python/test/test_cuda.py"
+              - "vortex-python-abi/**"
               - "vortex-python-cuda/**"
               - "vortex-test/**"
               - "pyproject.toml"
               - "uv.lock"
               - "Cargo.toml"
               - "Cargo.lock"
-              - ".github/workflows/**"
-
-  cuda-build-lint:
-    needs: [changes]
-    if: >-
-      always() && github.repository == 'vortex-data/vortex' &&
-      needs.changes.outputs.run-cuda-san == 'true'
-    name: "CUDA build & lint"
-    timeout-minutes: 30
-    runs-on: runs-on=${{ github.run_id }}/region=${{ vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-west-2') || 'us-east-1' }}/runner=gpu/extras=s3-cache/tag=cuda-build
-    steps:
-      - parallel:
-          - uses: runs-on/action@v2
-            with:
-              sccache: s3
-          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: ./.github/actions/setup-rust
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          enable-sccache: "true"
-      - uses: ./.github/actions/check-rebuild
-        with:
-          command: >-
-            cargo build --profile ci --locked --all-features --all-targets
-            -p vortex-cuda -p vortex-cuda-ffi -p vortex-cub -p vortex-nvcomp
-            -p gpu-scan-cli -p vortex-test-e2e-cuda -p vortex-python-cuda
-      - name: Verify generated CUDA FFI header is up to date
-        run: git --no-pager diff --exit-code -- vortex-cuda/ffi/cinclude/vortex_cuda.h
-      - name: Clippy CUDA crates
-        run: |
-          cargo clippy --profile ci --locked --all-features --all-targets \
-            -p vortex-cuda \
-            -p vortex-cuda-ffi \
-            -p vortex-cub \
-            -p vortex-nvcomp \
-            -p gpu-scan-cli \
-            -p vortex-test-e2e-cuda \
-            -p vortex-python-cuda \
-            -- -D warnings
+              - ".github/workflows/cuda.yaml"
+              - ".github/actions/check-rebuild/**"
+              - ".github/actions/setup-rust/**"
+              - ".github/actions/setup-sccache/**"
+              - ".github/actions/setup-protoc/**"
+              - ".github/runs-on.yml"
 
   cuda-test:
     needs: [changes]
@@ -97,7 +74,7 @@ jobs:
       needs.changes.outputs.run-cuda-san == 'true'
     name: "CUDA tests"
     timeout-minutes: 30
-    runs-on: runs-on=${{ github.run_id }}/region=${{ vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-west-2') || 'us-east-1' }}/runner=gpu/extras=s3-cache/tag=cuda-tests
+    runs-on: runs-on=${{ github.run_id }}/region=${{ vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || 'us-east-1' }}/runner=gpu/extras=s3-cache/tag=cuda-tests
     steps:
       - parallel:
           - uses: runs-on/action@v2
@@ -118,33 +95,103 @@ jobs:
             uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
             with:
               sync: false
-      - name: Install nextest
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91  # v2
+      - uses: ./.github/actions/check-rebuild
         with:
-          tool: nextest
-      - parallel:
-          - name: Rust Tests
-            env:
-              FLAT_LAYOUT_INLINE_ARRAY_NODE: true
-            run: |
-              cargo nextest run \
-                --cargo-profile ci \
-                --locked \
-                -p vortex-file \
-                -p vortex-cuda \
-                -p vortex-cuda-ffi \
-                -p vortex-cub \
-                -p vortex-nvcomp \
-                -p vortex-test-e2e-cuda \
-                -p vortex-python-cuda \
-                --all-features \
-                --no-fail-fast \
-                --target x86_64-unknown-linux-gnu \
-                --verbose
-          - name: Python CUDA extension checks
-            env:
-              MATURIN_PEP517_ARGS: "--profile ci"
-            run: |
-              uv sync --all-packages --extra cuda
-              uvx ty@$TY_VERSION check vortex-python vortex-python-cuda
-              uv run --all-packages --extra cuda pytest --benchmark-disable vortex-python/test/test_cuda.py vortex-python-cuda/test
+          command: >-
+            cargo build --profile ci --locked --all-features --all-targets
+            --target x86_64-unknown-linux-gnu
+            -p vortex-cuda -p vortex-cuda-ffi -p vortex-cub -p vortex-nvcomp
+            -p gpu-scan-cli -p vortex-test-e2e-cuda -p vortex-python-cuda
+      - name: Rust Tests
+        env:
+          FLAT_LAYOUT_INLINE_ARRAY_NODE: true
+        run: |
+          cargo test --tests \
+            --profile ci \
+            --locked \
+            -p vortex-cuda \
+            -p vortex-cuda-ffi \
+            -p vortex-cub \
+            -p vortex-nvcomp \
+            -p gpu-scan-cli \
+            -p vortex-test-e2e-cuda \
+            -p vortex-python-cuda \
+            --all-features \
+            --no-fail-fast \
+            --target x86_64-unknown-linux-gnu
+      - name: Verify generated CUDA FFI header is up to date
+        if: ${{ !cancelled() }}
+        run: git --no-pager diff --exit-code -- vortex-cuda/ffi/cinclude/vortex_cuda.h
+      - name: Compute Sanitizer (memcheck & initcheck)
+        run: |
+          # Focused Arrow export and stream tests reuse the already-compiled vortex-cuda test
+          # binary (matching the package set above so Cargo does not rebuild with different
+          # features) to catch device UAF and uninitialized reads on PRs and develop.
+          CUDA_LIB_TEST_BIN=$(cargo test --tests --no-run \
+            --profile ci \
+            --locked \
+            -p vortex-cuda \
+            -p vortex-cuda-ffi \
+            -p vortex-cub \
+            -p vortex-nvcomp \
+            -p gpu-scan-cli \
+            -p vortex-test-e2e-cuda \
+            -p vortex-python-cuda \
+            --all-features \
+            --target x86_64-unknown-linux-gnu \
+            --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "vortex_cuda" and (.target.kind | index("lib")) and .profile.test == true) | .executable')
+          test -x "$CUDA_LIB_TEST_BIN"
+          compute-sanitizer --tool memcheck --leak-check=full --error-exitcode 1 \
+            "$CUDA_LIB_TEST_BIN" \
+              arrow::tests::test_export_device_array_stream \
+              arrow::canonical::tests::test_export_varbinview_multiple_variadic_buffers \
+              arrow::canonical::tests::test_export_sliced_fsst_varbin \
+              stream::tests::
+          compute-sanitizer --tool initcheck --error-exitcode 1 \
+            "$CUDA_LIB_TEST_BIN" \
+              arrow::tests::test_export_device_array_stream \
+              arrow::canonical::tests::test_export_varbinview_multiple_variadic_buffers \
+              arrow::canonical::tests::test_export_sliced_fsst_varbin \
+              stream::tests::
+      - name: Clippy CUDA crates
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --profile ci --locked --all-features --all-targets \
+            --target x86_64-unknown-linux-gnu \
+            -p vortex-cuda \
+            -p vortex-cuda-ffi \
+            -p vortex-cub \
+            -p vortex-nvcomp \
+            -p gpu-scan-cli \
+            -p vortex-test-e2e-cuda \
+            -p vortex-python-cuda \
+            -- -D warnings
+      - name: Python CUDA extension checks
+        if: ${{ !cancelled() }}
+        env:
+          MATURIN_PEP517_ARGS: "--profile ci"
+        run: |
+          uv sync --all-packages --extra cuda
+          uvx ty@$TY_VERSION check vortex-python vortex-python-cuda
+          uv run --all-packages --extra cuda pytest --benchmark-disable vortex-python/test/test_cuda.py vortex-python-cuda/test
+
+  # Keeps the required "CUDA build & lint" check in ruleset 2474110 without launching a second
+  # GPU VM: build, check-rebuild, clippy, and header verification now run in cuda-test above.
+  cuda-build-lint:
+    needs: [changes, cuda-test]
+    if: >-
+      always() && github.repository == 'vortex-data/vortex' &&
+      needs.changes.outputs.run-cuda-san == 'true'
+    name: "CUDA build & lint"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify CUDA tests and lint succeeded
+        env:
+          CUDA_TEST_RESULT: ${{ needs.cuda-test.result }}
+        run: |
+          echo "cuda-test result: $CUDA_TEST_RESULT"
+          if [ "$CUDA_TEST_RESULT" != "success" ]; then
+            exit 1
+          fi
