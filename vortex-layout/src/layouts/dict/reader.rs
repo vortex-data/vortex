@@ -218,7 +218,7 @@ const PUSHDOWN_ANNOTATION: &str = "";
 /// right is the optional inner part that we want to apply to array before
 /// canonicalizing.
 ///
-/// We push a subexpression to the array only when it reads the root, its top function has a
+/// A subexpression moves into the inner part only when it reads the root, its top function has a
 /// negative cost, and every function in it passes [`is_safe_on_values`]. A check of the top
 /// function alone would let a function below it fail on a value that no selected row uses.
 fn split_expression_for_pushdown(
@@ -310,7 +310,8 @@ impl LayoutReader for DictReader {
         if !can_eval_filter_on_values(expr, self.codes.dtype().is_nullable()) {
             // TODO(connor): Split an unsafe predicate as `split_expression_for_pushdown` splits a
             // projection, so that its safe subexpressions still run once per value instead of once
-            // per row.
+            // per row. This path evaluates the whole predicate on the rows today, so the next step
+            // is to evaluate the inner part on the values and the outer part on the selected rows.
             let total_row_count = self.layout.row_count();
             let is_full_range = row_range.start == 0 && row_range.end == total_row_count;
             let layout_all_values_referenced = self.layout.has_all_values_referenced();
