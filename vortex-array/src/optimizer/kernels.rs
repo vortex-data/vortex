@@ -43,7 +43,10 @@ use crate::ExecutionCtx;
 use crate::array::VTable;
 use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::AnyScalarFn;
+use crate::canonical_encoding_id;
+use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::ParentDesc;
 use crate::matcher::Matcher;
 use crate::optimizer::reduce_parent_with_kernels;
 use crate::optimizer::rules::ArrayParentReduceRule;
@@ -194,6 +197,12 @@ pub trait DynExecuteParentKernel: Debug + Send + Sync + 'static {
         child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>>;
+
+    /// Returns whether this kernel executes `parent` for children of these dtypes. See
+    /// [`ExecuteParentKernel::supports`].
+    fn supports(&self, _parent: &ParentDesc<'_>, _children: &[DType]) -> Option<bool> {
+        None
+    }
 }
 
 pub(crate) type ExecuteParentKernelRef = Arc<dyn DynExecuteParentKernel>;
@@ -241,6 +250,10 @@ where
         };
 
         self.kernel.execute_parent(child, parent, child_idx, ctx)
+    }
+
+    fn supports(&self, parent: &ParentDesc<'_>, children: &[DType]) -> Option<bool> {
+        self.kernel.supports(parent, children)
     }
 }
 
@@ -447,6 +460,26 @@ impl ArrayKernels {
         self.execute_parent
             .load()
             .contains_key(&hash_fn_id(parent, child))
+    }
+
+    /// Returns whether `parent` can execute children of these dtypes.
+    ///
+    /// Asks the execute-parent kernels registered for `parent` on the canonical encoding of
+    /// `children[0]`: `Some(true)` if any of them supports the dtypes, `Some(false)` if those that
+    /// declare their support all decline, and `None` if none declares it or `children[0]` has no
+    /// canonical encoding.
+    pub fn supports(&self, parent: &ParentDesc<'_>, children: &[DType]) -> Option<bool> {
+        let child = canonical_encoding_id(children.first()?)?;
+        let kernels = self.execute_parent.load();
+        let mut answer = None;
+        for kernel in kernels.get(&hash_fn_id(parent.id(), child))?.iter() {
+            match kernel.supports(parent, children) {
+                Some(true) => return Some(true),
+                Some(false) => answer = Some(false),
+                None => {}
+            }
+        }
+        answer
     }
 
     /// Return the currently published parent-reduce kernel snapshot.
