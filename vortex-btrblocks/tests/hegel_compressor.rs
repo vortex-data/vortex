@@ -498,10 +498,9 @@ fn test_btrblocks_hegel_compressor(tc: TestCase) {
 
     // 3. Roundtrip, scalar probes, serde, compare, and chained slice/take/filter/mask parity.
     let options = EncodingCheckOptions {
-        serde_roundtrip: true,
-        compare: true,
         max_ops: 2,
         max_scalar_probes: 4,
+        ..Default::default()
     };
     check_encoding_roundtrip_and_ops(&tc, &compressed, &input, &options, &mut ctx)
         .vortex_expect("btrblocks compressed output failed harness check");
