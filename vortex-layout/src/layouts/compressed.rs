@@ -13,6 +13,7 @@ use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSiz
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
+pub use vortex_btrblocks::CompressionProbe;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
@@ -36,13 +37,18 @@ pub trait CompressorPlugin: Send + Sync + 'static {
 
     /// Compresses a sample for an encoding decision. A plugin may skip materializing the result
     /// when it knows the chosen scheme cannot produce any of the requested wire IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if evaluating or compressing the sample fails.
     fn probe_chunk(
         &self,
         chunk: &ArrayRef,
         _encodings: &[ArrayId],
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        self.compress_chunk(chunk, ctx).map(Some)
+    ) -> VortexResult<CompressionProbe> {
+        self.compress_chunk(chunk, ctx)
+            .map(CompressionProbe::Compressed)
     }
 }
 
@@ -56,7 +62,7 @@ impl CompressorPlugin for Arc<dyn CompressorPlugin> {
         chunk: &ArrayRef,
         encodings: &[ArrayId],
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+    ) -> VortexResult<CompressionProbe> {
         self.as_ref().probe_chunk(chunk, encodings, ctx)
     }
 }
@@ -80,7 +86,7 @@ impl CompressorPlugin for BtrBlocksCompressor {
         chunk: &ArrayRef,
         encodings: &[ArrayId],
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+    ) -> VortexResult<CompressionProbe> {
         self.probe_leaf(chunk, encodings, ctx)
     }
 }

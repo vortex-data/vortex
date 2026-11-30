@@ -35,8 +35,8 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
+use super::CompressionProbe;
 use super::constant;
-use super::select::produces_any;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::EstimateScore;
@@ -151,6 +151,8 @@ enum Selection {
     /// Nothing beat the input, which is handed back as it was, with its null count when the
     /// statistics generated while choosing a scheme already hold it.
     Unchanged(ArrayRef, Option<u32>),
+    /// A probe's winning scheme supplied this estimate without encoding the sample.
+    Estimated(u64),
 }
 
 impl Selection {
@@ -178,15 +180,19 @@ impl CascadingCompressor {
         self.compress_with_ctx(array, CompressorContext::new(), exec_ctx)
     }
 
-    /// Probes which encoding ordinary compression would choose for a leaf. Returns a compressed
-    /// sample when a winning scheme can produce one of the requested wire IDs, or a competing
-    /// trial needs its actual size. Other results may be omitted to save encoding the winner.
+    /// Runs ordinary scheme selection on a sample. For a leaf whose winning scheme cannot
+    /// produce any of the requested wire IDs, returns its estimated size when available.
+    /// Competing measured trials still compare actual sizes, and nested arrays compress normally.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if evaluating or compressing the sample fails.
     pub fn probe_leaf(
         &self,
         array: &ArrayRef,
         encodings: &[ArrayId],
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+    ) -> VortexResult<CompressionProbe> {
         let canonical = array
             .clone()
             .execute::<CanonicalValidity>(exec_ctx)?
@@ -204,13 +210,18 @@ impl CascadingCompressor {
                     CompressorContext::new(),
                     exec_ctx,
                 )? {
-                    Selection::Compressed(compressed) => Ok(Some(compressed)),
-                    Selection::Unchanged(..) => Ok(None),
+                    Selection::Compressed(compressed) => {
+                        Ok(CompressionProbe::Compressed(compressed))
+                    }
+                    Selection::Estimated(bytes) => Ok(CompressionProbe::EstimatedBytes(bytes)),
+                    Selection::Unchanged(array, _) => Ok(CompressionProbe::EstimatedBytes(
+                        exact_uncompressed_size(&array, exec_ctx)?,
+                    )),
                 }
             }
             other => self
                 .compress_canonical(other, CompressorContext::new(), exec_ctx)
-                .map(Some),
+                .map(CompressionProbe::Compressed),
         }
     }
 
@@ -431,6 +442,7 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         match self.choose_and_compress(leaf, None, None, compress_ctx.clone(), exec_ctx)? {
+            Selection::Estimated(_) => unreachable!("size-only results require a probe"),
             Selection::Compressed(compressed) => Ok(compressed),
             Selection::Unchanged(array, null_count) => {
                 let canonical = array.execute::<Canonical>(exec_ctx)?;
@@ -482,12 +494,6 @@ impl CascadingCompressor {
 
         let array: ArrayRef = canonical.into();
 
-        if probe_encodings
-            .is_some_and(|ids| !eligible_schemes.iter().any(|s| produces_any(*s, ids)))
-        {
-            return Ok(Selection::Unchanged(array, None));
-        }
-
         if array.is_empty() {
             return Ok(Selection::Unchanged(array, None));
         }
@@ -538,7 +544,6 @@ impl CascadingCompressor {
 
         let Some(selected) = self.choose_best_scheme_with_output(
             &eligible_schemes,
-            probe_encodings,
             &data,
             compress_ctx.clone(),
             exec_ctx,
@@ -552,10 +557,21 @@ impl CascadingCompressor {
         // A measured trial can still beat the estimated winner. Compare actual sizes as usual
         // in that case, even when the winner itself cannot produce a requested encoding.
         if selected.output.is_none()
-            && probe_encodings.is_some_and(|ids| !produces_any(winner, ids))
+            && let Some(ids) = probe_encodings
+            && !winner
+                .produced_encodings()
+                .iter()
+                .any(|id| ids.contains(id))
             && data.get::<TrialOutput>().is_none()
+            && let Some(ratio) = winner_estimate.trace_ratio()
         {
-            return Ok(Selection::unchanged(data));
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "ranked ratios are finite and greater than one, so the rounded size fits in u64"
+            )]
+            let bytes = (before_nbytes as f64 / ratio).ceil() as u64;
+            return Ok(Selection::Estimated(bytes));
         }
 
         // Run the winning scheme's `encode` and compress the children it registers, unless an

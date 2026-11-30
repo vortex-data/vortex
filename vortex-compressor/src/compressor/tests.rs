@@ -73,6 +73,7 @@ use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
 use super::CascadingCompressor;
+use super::CompressionProbe;
 use super::ROOT_SCHEME_ID;
 use super::TrialOutput;
 use super::sample::estimate_compression_ratio_with_sampling;
@@ -891,7 +892,9 @@ fn probe_skips_encoding_an_unrelated_winner() -> VortexResult<()> {
     let compressor = CascadingCompressor::new(vec![&IntDictScheme, &HugeRatioScheme]);
     let array = PrimitiveArray::from_iter(0..8192i64).into_array();
     let probe = compressor.probe_leaf(&array, &[Dict.id()], &mut SESSION.create_execution_ctx())?;
-    assert!(probe.is_none());
+    assert!(
+        matches!(probe, CompressionProbe::EstimatedBytes(bytes) if bytes == array.nbytes().div_ceil(100))
+    );
     Ok(())
 }
 
@@ -903,9 +906,11 @@ fn smaller_trial_output_replaces_an_overpromising_winner() -> VortexResult<()> {
 
     let compressed = compressor.compress(&array, &mut exec_ctx)?;
 
-    let probe = compressor
-        .probe_leaf(&array, &[Dict.id()], &mut exec_ctx)?
-        .ok_or_else(|| vortex_err!("dictionary trial was skipped"))?;
+    let CompressionProbe::Compressed(probe) =
+        compressor.probe_leaf(&array, &[Dict.id()], &mut exec_ctx)?
+    else {
+        return Err(vortex_err!("dictionary trial was skipped"));
+    };
     assert!(probe.is::<Dict>());
     assert_arrays_eq!(probe, compressed, &mut exec_ctx);
     assert!(compressed.is::<Dict>());
