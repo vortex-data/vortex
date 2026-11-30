@@ -855,7 +855,6 @@ struct HookParent;
 struct HookOp {
     delta: i32,
     null_row: Option<usize>,
-    prefers_output: bool,
     fuse_standalone: bool,
     absorbable: bool,
     in_place: bool,
@@ -979,10 +978,6 @@ impl VTable for HookParent {
 }
 
 impl BlockOp for HookOp {
-    fn prefers_output(&self) -> bool {
-        self.prefers_output
-    }
-
     fn fuse_standalone(&self, _rows: usize) -> bool {
         self.fuse_standalone
     }
@@ -1038,7 +1033,6 @@ fn source_absorption_and_direct_output_propagate_validity() -> VortexResult<()> 
     let absorb = HookOp {
         delta: 5,
         null_row: Some(1050),
-        prefers_output: true,
         fuse_standalone: true,
         absorbable: true,
         in_place: true,
@@ -1053,12 +1047,11 @@ fuse absorb parent=vortex.test.hook_op(i32?, len=2500) ops=0
 drive ops=0 len=2500"
     );
 
-    // Second `prefers_output` op above the absorbed one: runs `in_place` on `output -> output`
+    // A second in-place op above the absorbed one: runs `in_place` on `output -> output`
     // and edits validity in a different block.
     let outer = HookOp {
         delta: 100,
         null_row: Some(2100),
-        prefers_output: true,
         fuse_standalone: true,
         absorbable: true,
         in_place: true,
@@ -1078,53 +1071,41 @@ block_op 0 in_place i32->i32 output -> output"
 }
 
 /// An op whose `fuse_standalone` returns false declines a single-op program over a scratch source,
-/// still fuses when another fusable parent waits above it, and fuses standalone when it prefers
-/// output and the source offers `output_source`.
+/// still fuses when another fusable parent waits above it, and fuses alone when it can overwrite
+/// the output that the source writes into directly.
 #[test]
 fn fuse_standalone_declines_unless_chained_or_direct_output() -> VortexResult<()> {
-    let chain_only = HookOp {
+    let declining = HookOp {
         delta: 7,
         null_row: None,
-        prefers_output: false,
         fuse_standalone: false,
         absorbable: false,
         in_place: true,
     };
     let (plain_leaf, fills) = counter(3, 3000, 0);
-    let standalone_trace = fused(hook_op(chain_only, plain_leaf))?;
+    let standalone_trace = fused(hook_op(declining, plain_leaf))?;
     assert!(fills.lock().is_empty());
     assert!(!standalone_trace.contains("fuse "), "{standalone_trace}");
 
     let (chained_leaf, _) = counter(3, 3000, 0);
-    let chained_trace = fused(add(hook_op(chain_only, chained_leaf)))?;
+    let chained_trace = fused(add(hook_op(declining, chained_leaf)))?;
     assert!(
         chained_trace.contains("drive ops=2 len=3000"),
         "{chained_trace}"
     );
 
-    let direct_only = HookOp {
-        prefers_output: true,
-        ..chain_only
-    };
-    let (scratch_leaf, scratch_fills) = counter(3, 3000, 0);
-    let scratch_trace = fused(hook_op(direct_only, scratch_leaf))?;
-    assert!(scratch_fills.lock().is_empty());
-    assert!(!scratch_trace.contains("fuse "), "{scratch_trace}");
-
-    let direct_leaf = direct_counter(3, 3000, 0, false, None);
-    let direct_trace = fused(hook_op(direct_only, direct_leaf))?;
+    let direct_trace = fused(hook_op(declining, direct_counter(3, 3000, 0, false, None)))?;
     assert!(
         direct_trace.contains("block_op 0 in_place i32->i32 output -> output"),
         "{direct_trace}"
     );
 
-    // Preferring output without running in place cannot edit the output, so it still declines.
+    // An op that copies cannot overwrite the output, so it still declines.
     let copying = HookOp {
         in_place: false,
-        ..direct_only
+        ..declining
     };
-    let copying_leaf = direct_counter(3, 3000, 0, false, None);
-    let copying_trace = fused(hook_op(copying, copying_leaf))?;
+    let copying_trace = fused(hook_op(copying, direct_counter(3, 3000, 0, false, None)))?;
     assert!(!copying_trace.contains("fuse "), "{copying_trace}");
     Ok(())
 }

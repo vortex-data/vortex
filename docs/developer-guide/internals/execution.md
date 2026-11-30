@@ -291,8 +291,9 @@ The executor fuses in three steps:
    frame is popped. A child that is not a leaf yet executes as usual, and the op waits in the
    frame for the result. A source can also absorb its nearest same-type op into its own fill loop
    (`BlockSource::try_absorb`), recorded in traces as `fuse absorb`, or decode directly into the
-   output buffer (`BlockSource::output_source`). An op may decline to start a single-op program
-   with `BlockOp::fuse_standalone`.
+   output buffer (`BlockSource::output_source`), where a lone op that keeps the width overwrites
+   each block in place, even when it changes the type. An op may decline to start a single-op
+   program with `BlockOp::fuse_standalone`, unless it can overwrite the output that way.
 3. **Drive.** As soon as the next parent cannot extend the program, or at the root, the executor
    runs it, in place of the parents it reached, and execution carries on with the result. A
    program never waits, so the executor holds it as a value, not as an array.
