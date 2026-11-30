@@ -258,7 +258,8 @@ impl<'a> ArrayNodeFlatBuffer<'a> {
             )
         })?;
 
-        let metadata = Some(fbb.create_vector(array.metadata.as_slice()));
+        let metadata =
+            (!array.metadata.is_empty()).then(|| fbb.create_vector(array.metadata.as_slice()));
 
         // Assign buffer indices for all child arrays.
         let nbuffers = u16::try_from(array.buffers.len())
@@ -280,10 +281,14 @@ impl<'a> ArrayNodeFlatBuffer<'a> {
                 Ok(msg)
             })
             .collect::<VortexResult<Vec<_>>>()?;
-        let children = Some(fbb.create_vector(&children));
+        let children = (!children.is_empty()).then(|| fbb.create_vector(&children));
 
-        let buffers = Some(fbb.create_vector_from_iter((0..nbuffers).map(|i| i + buffer_idx)));
-        let stats = Some(array.source.statistics().write_flatbuffer(fbb)?);
+        let buffers = (nbuffers > 0)
+            .then(|| fbb.create_vector_from_iter((0..nbuffers).map(|i| i + buffer_idx)));
+        let statistics = array.source.statistics();
+        let stats = (!statistics.with_typed_stats_set(|stats| stats.values.is_empty()))
+            .then(|| statistics.write_flatbuffer(fbb))
+            .transpose()?;
 
         Ok(fba::ArrayNode::create(
             fbb,
@@ -985,6 +990,29 @@ mod tests {
             PrimitiveArray::from_iter(0..8i32),
             &mut session.create_execution_ctx()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn serialization_omits_empty_nodes() -> VortexResult<()> {
+        let session = versioned_primitive_session();
+        let ctx = restricted_context(&[old_primitive_id()]);
+        let array = PrimitiveArray::from_iter([1i32, 2, 3, 4]).into_array();
+        let serialized = SerializedArray::try_from(serialize_blob(&array, &ctx, &session)?)?;
+
+        let node = serialized.flatbuffer();
+        assert!(node.metadata().is_none());
+        assert!(node.children().is_none());
+        assert!(node.stats().is_none());
+        assert_eq!(serialized.nbuffers(), 1);
+
+        let decoded = serialized.decode(
+            array.dtype(),
+            array.len(),
+            &ReadContext::new(ctx.to_ids()),
+            &session,
+        )?;
+        assert_arrays_eq!(decoded, array, &mut session.create_execution_ctx());
         Ok(())
     }
 
