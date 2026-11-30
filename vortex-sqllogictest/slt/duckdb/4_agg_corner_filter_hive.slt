@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # Filters on hive partition and filename columns
 statement ok
 COPY (SELECT * FROM (VALUES ('EU-West', 1), ('US-East', 2), ('EU-West', 3)) t(region, v))

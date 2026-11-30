@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+statement ok
+SET threads = 1;
+
+# Four files with 50,000 probe rows each. In the even-numbered files only the
+# first and last string keys match, leaving whole chunks empty between matches.
+statement ok
+COPY (
+    SELECT id, id // 50000 AS part,
+           'k' || CASE WHEN part % 2 = 1 THEN id % 1000
+                       WHEN id % 50000 = 0 THEN 0
+                       WHEN id % 50000 = 49999 THEN 990
+                       ELSE 555 END AS name
+    FROM range(200000) t(id)
+) TO '${WORK_DIR}/probe' (FORMAT vortex, PARTITION_BY (part));
+
+statement ok
+CREATE VIEW probe AS SELECT id, name FROM read_vortex('${WORK_DIR}/probe/*/*.vortex');
+
+statement ok
+CREATE TABLE prefix_keys AS SELECT i * 40 AS id FROM range(5000) t(i);
+
+statement ok
+CREATE TABLE bloom_keys AS SELECT 'k' || (i * 10) AS name FROM range(100) t(i);
+
+statement ok
+PRAGMA enable_profiling='json';
+
+statement ok
+SET profiling_output = '${WORK_DIR}/prefix.json';
+
+query II
+SELECT count(*), sum(p.id) FROM probe p JOIN prefix_keys USING (id);
+----
+5000 499900000
+
+statement ok
+SET profiling_output = '${WORK_DIR}/bloom.json';
+
+query II
+SELECT count(*), sum(p.id) FROM probe p JOIN bloom_keys USING (name);
+----
+10004 1250249998
+
+statement ok
+PRAGMA disable_profiling;
+
+# Min/max alone keeps nearly all 200,000 rows. Check what the scan emitted
+# separately from the final join results, allowing for Bloom false positives.
+query TB rowsort
+SELECT parse_filename(profile.filename), (node.value->>'intermediate_rows')::BIGINT < 100000
+FROM read_text('${WORK_DIR}/*.json') profile, LATERAL json_tree(profile.content) node
+WHERE (node.value->'extra_info'->>'Function') = 'Vortex Scan';
+----
+bloom.json true
+prefix.json true
+
+# DuckDB can still push a BIGINT runtime filter when the probe exports INTEGER.
+query I
+SELECT count(*)
+FROM (SELECT id::INTEGER AS id FROM probe) p
+JOIN (SELECT id::INTEGER AS id FROM prefix_keys) b USING (id);
+----
+5000

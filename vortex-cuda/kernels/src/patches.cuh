@@ -63,20 +63,19 @@ public:
             return;
         }
 
-        const uint32_t indices_base = patches.indices_base == PATCH_DERIVE_INDICES_BASE
-                                          ? load_chunk_offset(patches, 0) + patches.offset_within_chunk
-                                          : patches.indices_base;
+        // `chunk_offsets` is kept unsliced so entry 0 + offset_within_chunk always
+        // gives the base offset into `indices`/`values`; `first_chunk` selects this
+        // view's chunk window.
+        const uint32_t indices_base = load_chunk_offset(patches, 0) + patches.offset_within_chunk;
+        const uint32_t co_idx = patches.first_chunk + chunk;
 
-        // Convert chunk_offsets entries into offsets within indices/values.
-        // Ordinary sliced patches derive the base from the first chunk offset;
-        // chunk-offset-only sliced views provide it explicitly.
-        uint32_t patches_start_idx = load_chunk_offset(patches, chunk);
+        uint32_t patches_start_idx = load_chunk_offset(patches, co_idx);
         patches_start_idx = (patches_start_idx > indices_base) ? patches_start_idx - indices_base : 0;
 
         // calculate the ending index.
         uint32_t patches_end_idx;
         if ((chunk + 1) < patches.n_chunks) {
-            patches_end_idx = load_chunk_offset(patches, chunk + 1);
+            patches_end_idx = load_chunk_offset(patches, co_idx + 1);
             patches_end_idx = (patches_end_idx > indices_base) ? patches_end_idx - indices_base : 0;
         } else {
             patches_end_idx = patches.num_patches;
