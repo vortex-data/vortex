@@ -4161,10 +4161,8 @@ async fn test_write_plan_reuse_deterministic_concurrent() -> VortexResult<()> {
         ))
     };
 
-    let options = PlanReuseOptions {
-        max_ratio_deviation: 0.1,
-        challenge_after: Some(2),
-    };
+    let mut options = PlanReuseOptions::default();
+    options.challenge_after = Some(2);
 
     let write_with_concurrency = |concurrency: usize| {
         let session = session.clone();

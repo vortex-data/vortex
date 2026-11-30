@@ -20,6 +20,7 @@ use crate::CascadingCompressor;
 
 /// Configures when [`PlanReuse`] replays a plan and when it compares the plan with a new selection.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct PlanReuseOptions {
     /// The largest deviation, between 0 and 1, of a replayed ratio from the plan's baseline ratio.
     /// A replayed ratio is accepted when it is between `baseline * (1 - max_ratio_deviation)` and
@@ -141,7 +142,15 @@ enum Step {
 
 impl PlanReuse {
     /// Creates an empty `PlanReuse` with the given options.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the ratio deviation is outside the half-open interval `[0, 1)`.
     pub fn new(options: PlanReuseOptions) -> Self {
+        assert!(
+            (0.0..1.0).contains(&options.max_ratio_deviation),
+            "ratio deviation must be in [0, 1)"
+        );
         Self {
             options,
             state: Mutex::new(PlanReuseMode::Shared(None)),
@@ -149,6 +158,7 @@ impl PlanReuse {
     }
 
     /// Returns `true` if a plan has been recorded for replay.
+    #[doc(hidden)]
     pub fn has_plan(&self) -> bool {
         match &*self.state.lock() {
             PlanReuseMode::Shared(cached) => cached.is_some(),
@@ -163,6 +173,7 @@ impl PlanReuse {
     ///
     /// Pass the detached value to [`commit`](Self::commit) in chunk order after compression
     /// finishes so plan replacements and ratio updates happen deterministically.
+    #[doc(hidden)]
     pub fn next_chunk(&self) -> Self {
         let step = self.next_step();
         Self {
@@ -176,6 +187,7 @@ impl PlanReuse {
 
     /// Applies the plan update recorded by a detached `PlanReuse` from
     /// [`next_chunk`](Self::next_chunk).
+    #[doc(hidden)]
     pub fn commit(&self, chunk: Self) {
         let PlanReuseMode::Detached { update, .. } = chunk.state.into_inner() else {
             return;
