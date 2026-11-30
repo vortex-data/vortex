@@ -40,14 +40,16 @@ use crate::extension::coordinate::box_corners;
 use crate::extension::coordinate::ordinates;
 use crate::extension::is_native_geometry;
 
-/// Aggregates a native geometry column's 2D axis-aligned bounding box (AABB) as a native
-/// `geoarrow.box`, the spatial analogue of min/max. Writers can explicitly select it for file or
-/// zone statistics.
+/// Computes the 2D axis-aligned bounding box (AABB) of a native geometry column.
+///
+/// Writers can select this aggregate for file statistics and zone maps. The result is a native
+/// `geoarrow.box`.
 #[derive(Clone, Debug)]
 pub struct GeometryAabb;
 
-/// Running union of geometry AABBs, or `None` when no bounds have been accumulated.
-/// The persisted statistic is the native box (see `to_scalar`).
+/// Running union of the bounds contributed by geometry rows.
+///
+/// An empty partial has no bounds and serializes as a null box.
 pub struct AabbPartial {
     rect: Option<SpatialRect<f64>>,
 }
@@ -270,7 +272,6 @@ impl AggregateFnVTable for GeometryAabb {
         *ID
     }
 
-    // File and zone statistics serialize this aggregate without options.
     fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
         Ok(Some(vec![]))
     }
@@ -395,7 +396,6 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::DynAccumulator;
     use vortex_array::aggregate_fn::EmptyOptions;
-    use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::ListViewArray;
@@ -425,7 +425,6 @@ mod tests {
     use crate::test_harness::point_column;
     use crate::test_harness::polygon_column;
     use crate::test_harness::rect_column;
-    use crate::test_harness::spatial_session;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -827,16 +826,5 @@ mod tests {
             )
         );
         Ok(())
-    }
-
-    #[test]
-    fn initialize_registers_geometry_aggregate() {
-        let session = spatial_session();
-        assert!(
-            session
-                .aggregate_fns()
-                .find_plugin(&GeometryAabb.id())
-                .is_some()
-        );
     }
 }

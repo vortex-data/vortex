@@ -57,11 +57,12 @@ use crate::sequence::SequentialStreamExt;
 /// `block_size` rows, with at most one final partial chunk of fewer than `block_size` rows.
 /// Writing fails if a chunk violates these bounds.
 pub struct ZonedLayoutOptions {
-    /// The size of a statistics block
+    /// The number of rows per zone.
     pub block_size: NonZeroUsize,
     /// The aggregate partials to collect for each block.
     ///
-    /// If unset, the writer chooses pruning aggregates from the input dtype.
+    /// If set, this list replaces the defaults. Otherwise, the writer uses min, max, NaN
+    /// count, and null count where the input dtype supports them.
     pub aggregate_fns: Option<Arc<[AggregateFnRef]>>,
     /// Number of chunks to compute aggregate partials in parallel.
     pub concurrency: NonZeroUsize,
@@ -383,28 +384,26 @@ fn validate_zone_chunks(
 
 fn default_zoned_aggregate_fns(dtype: &DType) -> Arc<[AggregateFnRef]> {
     let (max, min) = match dtype {
-        DType::Utf8(_) | DType::Binary(_) => (
-            BoundedMax.bind(BoundedMaxOptions {
-                max_bytes: default_bounded_stat_max_bytes(),
-            }),
-            BoundedMin.bind(BoundedMinOptions {
-                max_bytes: default_bounded_stat_max_bytes(),
-            }),
-        ),
+        DType::Utf8(_) | DType::Binary(_) => {
+            let max_bytes = default_bounded_stat_max_bytes();
+            (
+                BoundedMax.bind(BoundedMaxOptions { max_bytes }),
+                BoundedMin.bind(BoundedMinOptions { max_bytes }),
+            )
+        }
         _ => (
             Max.bind(NumericalAggregateOpts::skip_nans()),
             Min.bind(NumericalAggregateOpts::skip_nans()),
         ),
     };
 
-    // Sum is deliberately absent: zone maps exist to prune, and a zone sum prunes nothing.
-    vec![
+    // Zone maps store statistics that can rule out matches.
+    Arc::from([
         max,
         min,
         NanCount.bind(EmptyOptions),
         NullCount.bind(EmptyOptions),
-    ]
-    .into()
+    ])
 }
 
 #[cfg(test)]

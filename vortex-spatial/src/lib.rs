@@ -45,6 +45,8 @@ pub mod test_harness;
 mod tests;
 
 /// Set up a session with spatial extension types, Arrow interop, functions, and pruning.
+///
+/// Writers select geometry bounds explicitly for file statistics or zone maps.
 pub fn initialize(session: &VortexSession) {
     let dtypes = session.dtypes();
     let arrow = session.arrow();
@@ -77,7 +79,6 @@ pub fn initialize(session: &VortexSession) {
     session.scalar_fns().register(SpatialMakeLine);
     session.scalar_fns().register(SpatialLength);
 
-    // Writers select the AABB aggregate explicitly for file or zone statistics.
     session.aggregate_fns().register(GeometryAabb);
 
     // Register the spatial pruning rules that use that AABB.
