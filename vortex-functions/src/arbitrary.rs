@@ -6,53 +6,47 @@
 //! See [`vortex_expr::arbitrary`] for how the synthesizer uses them. Add a hook here, and to
 //! [`register`], with every new function in this crate.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use arbitrary::Arbitrary;
 use arbitrary::Result as AResult;
 use arbitrary::Unstructured;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::Scalar;
-use vortex_expr::Expression;
+use vortex_array::scalar_fn::EmptyOptions;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::FloatOrder;
+use vortex_expr::arbitrary::Arg;
+use vortex_expr::arbitrary::Call;
 use vortex_expr::arbitrary::SynthesizeExpr;
 use vortex_expr::arbitrary::Synthesizer;
 use vortex_expr::arbitrary::is_comparable;
 use vortex_expr::arbitrary::random_scalar_dtype;
 use vortex_expr::arbitrary::split_nullability;
-use vortex_expr::lit;
 
 use crate::between::Between;
 use crate::between::BetweenOptions;
 use crate::between::StrictComparison;
 use crate::byte_length::ByteLength;
 use crate::case_when::CaseWhen;
-use crate::expr::between;
-use crate::expr::byte_length;
-use crate::expr::is_nan;
-use crate::expr::is_null;
-use crate::expr::like;
-use crate::expr::list_contains;
-use crate::expr::list_length;
-use crate::expr::list_sum;
-use crate::expr::lower;
-use crate::expr::merge;
-use crate::expr::nested_case_when;
-use crate::expr::select;
-use crate::expr::strpos;
-use crate::expr::zip_expr;
+use crate::case_when::CaseWhenOptions;
 use crate::is_nan::IsNan;
 use crate::is_null::IsNull;
 use crate::like::Like;
+use crate::like::LikeOptions;
 use crate::list_contains::ListContains;
+use crate::list_contains::ListContainsOptions;
 use crate::list_length::ListLength;
 use crate::list_sum::ListSum;
 use crate::lower::Lower;
+use crate::merge::DuplicateHandling;
 use crate::merge::Merge;
+use crate::select::FieldSelection;
 use crate::select::Select;
 use crate::strpos::Strpos;
 use crate::zip::Zip;
@@ -76,18 +70,26 @@ pub fn register(synthesizer: Synthesizer) -> Synthesizer {
         .with(Zip)
 }
 
+fn float_order(u: &mut Unstructured<'_>) -> AResult<FloatOrder> {
+    Ok(*u.choose(&[
+        FloatOrder::ZerosEqual,
+        FloatOrder::TotalOrder,
+        FloatOrder::Canonical,
+        FloatOrder::Ieee754,
+    ])?)
+}
+
 impl SynthesizeExpr for Between {
     fn applies(&self, target: &DType) -> bool {
         target.is_boolean()
     }
 
-    fn synthesize(
+    fn call(
         &self,
         g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    ) -> AResult<Option<Call<BetweenOptions>>> {
         let operand = g.operand_dtype(u, is_comparable)?;
         let [value, low, high] = split_nullability(u, target.nullability())?;
         let strictness = [StrictComparison::Strict, StrictComparison::NonStrict];
@@ -95,12 +97,14 @@ impl SynthesizeExpr for Between {
             lower_strict: *u.choose(&strictness)?,
             upper_strict: *u.choose(&strictness)?,
         };
-        Ok(between(
-            g.expr(u, &operand.with_nullability(value), depth)?,
-            g.expr(u, &operand.with_nullability(low), depth)?,
-            g.expr(u, &operand.with_nullability(high), depth)?,
+        Ok(Some(Call::new(
             options,
-        ))
+            [
+                Arg::Expr(operand.with_nullability(value)),
+                Arg::Expr(operand.with_nullability(low)),
+                Arg::Expr(operand.with_nullability(high)),
+            ],
+        )))
     }
 }
 
@@ -109,19 +113,18 @@ impl SynthesizeExpr for ByteLength {
         matches!(target, DType::Primitive(PType::U64, _))
     }
 
-    fn synthesize(
+    fn call(
         &self,
-        g: &Synthesizer,
+        _g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    ) -> AResult<Option<Call<EmptyOptions>>> {
         let input = if u.arbitrary()? {
             DType::Utf8(target.nullability())
         } else {
             DType::Binary(target.nullability())
         };
-        Ok(byte_length(g.expr(u, &input, depth)?))
+        Ok(Some(Call::new(EmptyOptions, [Arg::Expr(input)])))
     }
 }
 
@@ -132,26 +135,28 @@ impl SynthesizeExpr for CaseWhen {
         is_comparable(target)
     }
 
-    fn synthesize(
+    fn call(
         &self,
-        g: &Synthesizer,
+        _g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
-        let pairs = (0..u.int_in_range(1..=3)?)
-            .map(|_| {
-                let condition = DType::Bool(u.arbitrary()?);
-                Ok((g.expr(u, &condition, depth)?, g.expr(u, target, depth)?))
-            })
-            .collect::<AResult<Vec<_>>>()?;
+    ) -> AResult<Option<Call<CaseWhenOptions>>> {
+        let pairs = u.int_in_range(1..=3u32)?;
         // Without an ELSE, unmatched rows are null.
-        let otherwise = if target.is_nullable() && u.arbitrary()? {
-            None
-        } else {
-            Some(g.expr(u, target, depth)?)
+        let has_else = !(target.is_nullable() && u.arbitrary()?);
+        let mut args = Vec::new();
+        for _ in 0..pairs {
+            args.push(Arg::Expr(DType::Bool(u.arbitrary()?)));
+            args.push(Arg::Expr(target.clone()));
+        }
+        if has_else {
+            args.push(Arg::Expr(target.clone()));
+        }
+        let options = CaseWhenOptions {
+            num_when_then_pairs: pairs,
+            has_else,
         };
-        Ok(nested_case_when(pairs, otherwise))
+        Ok(Some(Call::new(options, args)))
     }
 }
 
@@ -160,16 +165,17 @@ impl SynthesizeExpr for IsNan {
         target.is_boolean()
     }
 
-    fn synthesize(
+    fn call(
         &self,
-        g: &Synthesizer,
+        _g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    ) -> AResult<Option<Call<EmptyOptions>>> {
         let float = *u.choose(&[PType::F16, PType::F32, PType::F64])?;
-        let input = DType::Primitive(float, target.nullability());
-        Ok(is_nan(g.expr(u, &input, depth)?))
+        Ok(Some(Call::new(
+            EmptyOptions,
+            [Arg::Expr(DType::Primitive(float, target.nullability()))],
+        )))
     }
 }
 
@@ -178,15 +184,14 @@ impl SynthesizeExpr for IsNull {
         *target == DType::Bool(Nullability::NonNullable)
     }
 
-    fn synthesize(
+    fn call(
         &self,
         g: &Synthesizer,
         u: &mut Unstructured<'_>,
         _target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    ) -> AResult<Option<Call<EmptyOptions>>> {
         let operand = g.operand_dtype(u, |_| true)?;
-        Ok(is_null(g.expr(u, &operand, depth)?))
+        Ok(Some(Call::new(EmptyOptions, [Arg::Expr(operand)])))
     }
 }
 
@@ -195,23 +200,26 @@ impl SynthesizeExpr for Like {
         target.is_boolean()
     }
 
-    fn synthesize(
+    fn call(
         &self,
-        g: &Synthesizer,
+        _g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    ) -> AResult<Option<Call<LikeOptions>>> {
         let [input, pattern] = split_nullability(u, target.nullability())?;
         // A constant, non-null pattern: execution reads it once.
         let mut pattern_value = Scalar::utf8(u.arbitrary::<String>()?, Nullability::NonNullable);
         if pattern.is_nullable() {
             pattern_value = pattern_value.into_nullable();
         }
-        Ok(like(
-            g.expr(u, &DType::Utf8(input), depth)?,
-            lit(pattern_value),
-        ))
+        let options = LikeOptions {
+            negated: u.arbitrary()?,
+            case_insensitive: u.arbitrary()?,
+        };
+        Ok(Some(Call::new(
+            options,
+            [Arg::Expr(DType::Utf8(input)), Arg::Literal(pattern_value)],
+        )))
     }
 }
 
@@ -220,21 +228,30 @@ impl SynthesizeExpr for ListContains {
         target.is_boolean()
     }
 
-    fn synthesize(
+    /// SQL null semantics make the result nullable when the elements are, so the result dtype
+    /// is checked rather than inverted.
+    fn call(
         &self,
         g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    ) -> AResult<Option<Call<ListContainsOptions>>> {
         let element = g.operand_dtype(u, is_comparable)?;
         let [list, needle] = split_nullability(u, target.nullability())?;
-        let list = DType::List(Arc::new(element.clone()), list);
-        let expr = list_contains(
-            g.expr(u, &list, depth)?,
-            g.expr(u, &element.with_nullability(needle), depth)?,
-        );
-        g.checked(u, target, expr)
+        let options = ListContainsOptions {
+            sql_null_semantics: u.arbitrary()?,
+            compare_mode: CompareMode::new(float_order(u)?),
+        };
+        Ok(Some(
+            Call::new(
+                options,
+                [
+                    Arg::Expr(DType::List(Arc::new(element.clone()), list)),
+                    Arg::Expr(element.with_nullability(needle)),
+                ],
+            )
+            .checked(),
+        ))
     }
 }
 
@@ -243,16 +260,20 @@ impl SynthesizeExpr for ListLength {
         matches!(target, DType::Primitive(PType::U64, _))
     }
 
-    fn synthesize(
+    fn call(
         &self,
         g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    ) -> AResult<Option<Call<EmptyOptions>>> {
         let element = g.operand_dtype(u, |_| true)?;
-        let list = DType::List(Arc::new(element), target.nullability());
-        Ok(list_length(g.expr(u, &list, depth)?))
+        Ok(Some(Call::new(
+            EmptyOptions,
+            [Arg::Expr(DType::List(
+                Arc::new(element),
+                target.nullability(),
+            ))],
+        )))
     }
 }
 
@@ -266,18 +287,27 @@ impl SynthesizeExpr for ListSum {
         matches!(target, DType::Primitive(..))
     }
 
-    fn synthesize(
+    /// The sum widens its element type, so the result dtype is checked rather than inverted.
+    fn call(
         &self,
-        g: &Synthesizer,
+        _g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
-        // The sum widens its element type, so propose an element and check the result.
+    ) -> AResult<Option<Call<NumericalAggregateOpts>>> {
         let element = DType::Primitive(PType::arbitrary(u)?, u.arbitrary()?);
-        let list = DType::List(Arc::new(element), target.nullability());
-        let expr = list_sum(g.expr(u, &list, depth)?);
-        g.checked(u, target, expr)
+        let options = NumericalAggregateOpts {
+            skip_nans: u.arbitrary()?,
+        };
+        Ok(Some(
+            Call::new(
+                options,
+                [Arg::Expr(DType::List(
+                    Arc::new(element),
+                    target.nullability(),
+                ))],
+            )
+            .checked(),
+        ))
     }
 }
 
@@ -286,14 +316,13 @@ impl SynthesizeExpr for Lower {
         target.is_utf8()
     }
 
-    fn synthesize(
+    fn call(
         &self,
-        g: &Synthesizer,
-        u: &mut Unstructured<'_>,
+        _g: &Synthesizer,
+        _u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
-        Ok(lower(g.expr(u, target, depth)?))
+    ) -> AResult<Option<Call<EmptyOptions>>> {
+        Ok(Some(Call::new(EmptyOptions, [Arg::Expr(target.clone())])))
     }
 }
 
@@ -302,31 +331,32 @@ impl SynthesizeExpr for Merge {
         !target.is_nullable() && target.as_struct_fields_opt().is_some()
     }
 
-    fn synthesize(
+    fn call(
         &self,
-        g: &Synthesizer,
+        _g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    ) -> AResult<Option<Call<DuplicateHandling>>> {
         let Some(fields) = target.as_struct_fields_opt() else {
-            return g.leaf(u, target);
+            return Ok(None);
         };
         // Split the target's fields over two non-nullable structs.
         let split = u.int_in_range(0..=fields.nfields())?;
         let names: Vec<FieldName> = fields.names().iter().cloned().collect();
         let dtypes: Vec<DType> = fields.fields().collect();
-        let part = |range: Range<usize>| {
-            DType::Struct(
-                StructFields::new(names[range.clone()].into(), dtypes[range].to_vec()),
+        let part = |from: usize, to: usize| {
+            Arg::Expr(DType::Struct(
+                StructFields::new(names[from..to].into(), dtypes[from..to].to_vec()),
                 Nullability::NonNullable,
-            )
+            ))
         };
-        let expr = merge([
-            g.expr(u, &part(0..split), depth)?,
-            g.expr(u, &part(split..names.len()), depth)?,
-        ]);
-        g.checked(u, target, expr)
+        Ok(Some(
+            Call::new(
+                DuplicateHandling::Error,
+                [part(0, split), part(split, names.len())],
+            )
+            .checked(),
+        ))
     }
 }
 
@@ -335,15 +365,14 @@ impl SynthesizeExpr for Select {
         target.as_struct_fields_opt().is_some()
     }
 
-    fn synthesize(
+    fn call(
         &self,
-        g: &Synthesizer,
+        _g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    ) -> AResult<Option<Call<FieldSelection>>> {
         let Some(fields) = target.as_struct_fields_opt() else {
-            return g.leaf(u, target);
+            return Ok(None);
         };
         // Select the target's fields out of a struct with an extra field.
         let mut names: Vec<FieldName> = fields.names().iter().cloned().collect();
@@ -354,8 +383,13 @@ impl SynthesizeExpr for Select {
             StructFields::new(names.into(), dtypes),
             target.nullability(),
         );
-        let expr = select(fields.names().clone(), g.expr(u, &child, depth)?);
-        g.checked(u, target, expr)
+        Ok(Some(
+            Call::new(
+                FieldSelection::Include(fields.names().clone()),
+                [Arg::Expr(child)],
+            )
+            .checked(),
+        ))
     }
 }
 
@@ -364,18 +398,20 @@ impl SynthesizeExpr for Strpos {
         matches!(target, DType::Primitive(PType::I64, _))
     }
 
-    fn synthesize(
+    fn call(
         &self,
-        g: &Synthesizer,
+        _g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    ) -> AResult<Option<Call<EmptyOptions>>> {
         let [input, search] = split_nullability(u, target.nullability())?;
-        Ok(strpos(
-            g.expr(u, &DType::Utf8(input), depth)?,
-            g.expr(u, &DType::Utf8(search), depth)?,
-        ))
+        Ok(Some(Call::new(
+            EmptyOptions,
+            [
+                Arg::Expr(DType::Utf8(input)),
+                Arg::Expr(DType::Utf8(search)),
+            ],
+        )))
     }
 }
 
@@ -384,19 +420,22 @@ impl SynthesizeExpr for Zip {
         is_comparable(target)
     }
 
-    fn synthesize(
+    fn call(
         &self,
-        g: &Synthesizer,
+        _g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    ) -> AResult<Option<Call<EmptyOptions>>> {
         let [if_true, if_false] = split_nullability(u, target.nullability())?;
-        Ok(zip_expr(
-            g.expr(u, &DType::Bool(Nullability::NonNullable), depth)?,
-            g.expr(u, &target.with_nullability(if_true), depth)?,
-            g.expr(u, &target.with_nullability(if_false), depth)?,
-        ))
+        // Child order is if_true, if_false, mask.
+        Ok(Some(Call::new(
+            EmptyOptions,
+            [
+                Arg::Expr(target.with_nullability(if_true)),
+                Arg::Expr(target.with_nullability(if_false)),
+                Arg::Expr(DType::Bool(u.arbitrary()?)),
+            ],
+        )))
     }
 }
 

@@ -4,8 +4,9 @@
 //! Type-directed synthesis of arbitrary, well-typed [`Expression`] trees.
 //!
 //! Generation runs backwards from a target [`DType`]: the [`Synthesizer`] picks a scalar function
-//! that can return the target, and that function's [`SynthesizeExpr`] hook synthesizes children
-//! of the dtypes it demands. Leaves are literals and field paths of the scope. Every synthesized
+//! that can return the target, and that function's [`SynthesizeExpr`] hook returns a [`Call`]:
+//! the function's options and the dtypes of its arguments. The synthesizer synthesizes the
+//! arguments recursively and builds the expression. Leaves are literals and field paths of the scope. Every synthesized
 //! expression has [`Expression::return_dtype`] equal to its target, so consumers can check type
 //! inference, the optimizer and execution against that target.
 //!
@@ -24,9 +25,9 @@
 //!         target.is_utf8()
 //!     }
 //!
-//!     fn synthesize(&self, g: &Synthesizer, u: &mut Unstructured<'_>, target: &DType, depth: usize)
-//!         -> arbitrary::Result<Expression> {
-//!         Ok(lower(g.expr(u, target, depth)?))
+//!     fn call(&self, _: &Synthesizer, _: &mut Unstructured<'_>, target: &DType)
+//!         -> arbitrary::Result<Option<Call<EmptyOptions>>> {
+//!         Ok(Some(Call::new(EmptyOptions, [Arg::Expr(target.clone())])))
 //!     }
 //! }
 //! ```
@@ -37,9 +38,12 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::ScalarFnId;
+use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 
@@ -56,11 +60,50 @@ pub const MAX_DEPTH: usize = 4;
 /// Maximum number of scope field paths available as leaves.
 const MAX_PATHS: usize = 32;
 
+/// An argument of a [`Call`], in the function's child order.
+pub enum Arg {
+    /// An expression of this dtype, which the [`Synthesizer`] synthesizes.
+    Expr(DType),
+    /// A constant, for arguments that execution requires to be constant, such as a fill value.
+    Literal(Scalar),
+}
+
+/// One application of a scalar function: its options and its arguments.
+pub struct Call<O> {
+    /// The options to bind the function with.
+    pub options: O,
+    /// The arguments, in the function's child order.
+    pub args: Vec<Arg>,
+    /// Whether to keep the application only if its return dtype is the target.
+    ///
+    /// Set it when the function's typing is easier to check than to invert, such as a sum
+    /// whose result type widens its input. Otherwise the target is the hook's claim about the
+    /// return dtype, which the consumer checks against type inference.
+    pub checked: bool,
+}
+
+impl<O> Call<O> {
+    /// An application whose return dtype is exactly the target.
+    pub fn new(options: O, args: impl IntoIterator<Item = Arg>) -> Self {
+        Self {
+            options,
+            args: args.into_iter().collect(),
+            checked: false,
+        }
+    }
+
+    /// Keeps the application only if its return dtype is the target.
+    pub fn checked(mut self) -> Self {
+        self.checked = true;
+        self
+    }
+}
+
 /// The synthesis hook of a scalar function.
 ///
-/// Implemented on the function's vtable, so the hook is tied to the function's id. A hook
-/// synthesizes an expression whose return dtype is exactly the requested target, by asking the
-/// [`Synthesizer`] for children of the dtypes the function demands.
+/// Implemented on the function's vtable. Given a target dtype, a hook chooses the function's
+/// options and the dtypes of its arguments, and the [`Synthesizer`] synthesizes the arguments,
+/// binds the options into a [`ScalarFnRef`] and builds the [`Expression`].
 pub trait SynthesizeExpr: ScalarFnVTable {
     /// Whether the function may error at runtime on valid input, such as an overflowing add.
     /// Fallible functions are only synthesized by [`Synthesizer::with_fallible`].
@@ -71,17 +114,21 @@ pub trait SynthesizeExpr: ScalarFnVTable {
     /// Whether the function can return `target`.
     fn applies(&self, target: &DType) -> bool;
 
-    /// Synthesizes an expression of this function returning exactly `target`.
-    ///
-    /// `depth` is the remaining budget to pass to [`Synthesizer::expr`] for children. Return
-    /// [`Synthesizer::checked`] when the result dtype is easier to check than to invert.
-    fn synthesize(
+    /// Chooses an application of this function that returns exactly `target`, or `None` to fall
+    /// back to a leaf.
+    fn call(
         &self,
         g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression>;
+    ) -> AResult<Option<Call<Self::Options>>>;
+}
+
+/// A [`Call`] with its options bound into a [`ScalarFnRef`].
+struct BoundCall {
+    scalar_fn: ScalarFnRef,
+    args: Vec<Arg>,
+    checked: bool,
 }
 
 /// Object-safe form of [`SynthesizeExpr`], which has the vtable's associated types.
@@ -89,13 +136,12 @@ trait DynSynthesizeExpr: Send + Sync {
     fn fn_id(&self) -> ScalarFnId;
     fn fallible(&self) -> bool;
     fn applies(&self, target: &DType) -> bool;
-    fn synthesize(
+    fn call(
         &self,
         g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression>;
+    ) -> AResult<Option<BoundCall>>;
 }
 
 impl<F: SynthesizeExpr> DynSynthesizeExpr for F {
@@ -111,14 +157,19 @@ impl<F: SynthesizeExpr> DynSynthesizeExpr for F {
         SynthesizeExpr::applies(self, target)
     }
 
-    fn synthesize(
+    fn call(
         &self,
         g: &Synthesizer,
         u: &mut Unstructured<'_>,
         target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
-        SynthesizeExpr::synthesize(self, g, u, target, depth)
+    ) -> AResult<Option<BoundCall>> {
+        Ok(
+            SynthesizeExpr::call(self, g, u, target)?.map(|call| BoundCall {
+                scalar_fn: self.bind(call.options),
+                args: call.args,
+                checked: call.checked,
+            }),
+        )
     }
 }
 
@@ -175,12 +226,7 @@ impl Synthesizer {
 
     /// Synthesizes an expression returning exactly `target` using at most `depth` functions on
     /// any path.
-    pub fn expr(
-        &self,
-        u: &mut Unstructured<'_>,
-        target: &DType,
-        depth: usize,
-    ) -> AResult<Expression> {
+    fn expr(&self, u: &mut Unstructured<'_>, target: &DType, depth: usize) -> AResult<Expression> {
         if depth > 0 && !u.ratio(1, 4)? {
             let hooks: Vec<&dyn DynSynthesizeExpr> = self
                 .hooks
@@ -188,27 +234,40 @@ impl Synthesizer {
                 .map(Box::as_ref)
                 .filter(|hook| (self.fallible || !hook.fallible()) && hook.applies(target))
                 .collect();
-            if !hooks.is_empty() {
-                return u.choose(&hooks)?.synthesize(self, u, target, depth - 1);
+            if !hooks.is_empty()
+                && let Some(call) = u.choose(&hooks)?.call(self, u, target)?
+            {
+                return self.apply(u, target, call, depth - 1);
             }
         }
         self.leaf(u, target)
     }
 
-    /// Returns `expr` if it returns exactly `target`, or else a leaf.
-    ///
-    /// Lets hooks propose children forwards when inverting a function's typing is awkward, such
-    /// as a sum whose result type widens its input.
-    pub fn checked(
+    /// Synthesizes the arguments of `call` and builds its expression.
+    fn apply(
         &self,
         u: &mut Unstructured<'_>,
         target: &DType,
-        expr: Expression,
+        call: BoundCall,
+        depth: usize,
     ) -> AResult<Expression> {
-        if expr.return_dtype(&self.scope).ok().as_ref() == Some(target) {
-            return Ok(expr);
+        let children = call
+            .args
+            .into_iter()
+            .map(|arg| match arg {
+                Arg::Expr(dtype) => self.expr(u, &dtype, depth),
+                Arg::Literal(scalar) => Ok(lit(scalar)),
+            })
+            .collect::<AResult<Vec<_>>>()?;
+        // An arity mismatch is a hook bug; the hook reachability tests catch hooks that never
+        // produce an expression.
+        let Ok(expr) = Expression::try_new(call.scalar_fn, children) else {
+            return self.leaf(u, target);
+        };
+        if call.checked && expr.return_dtype(&self.scope).ok().as_ref() != Some(target) {
+            return self.leaf(u, target);
         }
-        self.leaf(u, target)
+        Ok(expr)
     }
 
     /// A scope path of exactly `target`, or else a literal.
