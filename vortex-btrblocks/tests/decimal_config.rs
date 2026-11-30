@@ -20,6 +20,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::Decimal;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::Widen;
 use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_array::assert_arrays_eq;
@@ -60,6 +61,7 @@ static BITPACKING_V1: BitPackingScheme = BitPackingScheme::v1();
 /// Registers the decimal and fastlanes encodings, and enables no editions.
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
+    session.arrays().register(Patched);
     vortex_decimal_byte_parts::initialize(&session);
     vortex_fastlanes::initialize(&session);
     session

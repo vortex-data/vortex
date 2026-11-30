@@ -115,6 +115,8 @@ jobs:
           project-id: "e5d846e1-b54c-46e7-9174-8bf055a3af56"
 
   bench:
+    env:
+      VORTEX_EXPERIMENTAL_PATCHED_ARRAY: "1"
     needs: build
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     timeout-minutes: 120

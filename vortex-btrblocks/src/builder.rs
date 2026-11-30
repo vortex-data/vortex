@@ -9,6 +9,9 @@ use vortex_array::ArrayId;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::Masked;
+use vortex_array::arrays::patched::bool_patches_id;
+use vortex_array::arrays::patched::float_patches_id;
+use vortex_array::arrays::patched::integer_patches_id;
 use vortex_decimal_byte_parts::decimal_byte_parts_v2_id;
 use vortex_fastlanes::bitpacked_v2_id;
 use vortex_fastlanes::for_v2_id;
@@ -122,7 +125,14 @@ impl CompressionMode {
             Self::All | Self::Default | Self::Compact => Vec::new(),
             // Multi-part DecimalByteParts arrays, FoR arrays with per-chunk references and
             // BitPacked arrays with per-block bit widths have no CUDA decode kernel.
-            Self::Cuda => vec![decimal_byte_parts_v2_id(), for_v2_id(), bitpacked_v2_id()],
+            Self::Cuda => vec![
+                decimal_byte_parts_v2_id(),
+                for_v2_id(),
+                bitpacked_v2_id(),
+                integer_patches_id(),
+                float_patches_id(),
+                bool_patches_id(),
+            ],
         }
     }
 }
@@ -353,7 +363,6 @@ mod tests {
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::patched::float_patches_id;
     use vortex_array::arrays::patched::integer_patches_id;
-    use vortex_array::arrays::patched::use_experimental_patches;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::FieldNames;
     use vortex_array::validity::Validity;
@@ -398,7 +407,7 @@ mod tests {
     #[case::bitpacking_with_only_float_patches(
         &integer::BITPACKING_V1,
         vec![bitpacked_v1_id(), Constant.id(), float_patches_id()],
-        !use_experimental_patches()
+        true
     )]
     #[case::bitpacking_both_ids(
         &integer::BITPACKING_V1,
@@ -429,7 +438,7 @@ mod tests {
     #[case::alp_with_only_integer_patches(
         &float::ALPScheme,
         vec![vortex_alp::ALP.id(), Constant.id(), integer_patches_id()],
-        !use_experimental_patches()
+        true
     )]
     #[case::alprd_without_bitpacked(
         &float::ALPRDScheme,

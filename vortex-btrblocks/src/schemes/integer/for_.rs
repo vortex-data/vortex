@@ -8,6 +8,8 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::patched::integer_patches_id;
+use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_compressor::builtins::BinaryDictScheme;
 use vortex_compressor::builtins::DecimalDictScheme;
 use vortex_compressor::builtins::FloatDictScheme;
@@ -84,6 +86,13 @@ pub struct FoRScheme {
 }
 
 impl FoRScheme {
+    const fn with_external_patches(self) -> Self {
+        Self {
+            bitpacking: self.bitpacking.with_external_patches(),
+            ..self
+        }
+    }
+
     /// Creates a FoR scheme configured for v1, which uses a single reference.
     pub const fn v1() -> Self {
         Self {
@@ -126,11 +135,20 @@ impl Scheme for FoRScheme {
     }
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        match (allowed(&for_v2_id()), allowed(&bitpacked_v2_id())) {
-            (false, false) => &FOR_V1,
-            (false, true) => &FOR_V1_BLOCKED,
-            (true, false) => &FOR_V2,
-            (true, true) => &FOR_V2_BLOCKED,
+        if use_experimental_patches() && allowed(&integer_patches_id()) {
+            match (allowed(&for_v2_id()), allowed(&bitpacked_v2_id())) {
+                (false, false) => &const { FOR_V1.with_external_patches() },
+                (false, true) => &const { FOR_V1_BLOCKED.with_external_patches() },
+                (true, false) => &const { FOR_V2.with_external_patches() },
+                (true, true) => &const { FOR_V2_BLOCKED.with_external_patches() },
+            }
+        } else {
+            match (allowed(&for_v2_id()), allowed(&bitpacked_v2_id())) {
+                (false, false) => &FOR_V1,
+                (false, true) => &FOR_V1_BLOCKED,
+                (true, false) => &FOR_V2,
+                (true, true) => &FOR_V2_BLOCKED,
+            }
         }
     }
 

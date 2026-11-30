@@ -12,15 +12,20 @@ use vortex_array::ArrayContext;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
+use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::Patched;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::patched::integer_patches_id;
+use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::assert_arrays_eq;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::session::ArraySessionExt;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
+use vortex_btrblocks::Scheme;
 use vortex_btrblocks::schemes::integer::BitPackingScheme;
+use vortex_btrblocks::schemes::integer::SparseScheme;
 use vortex_buffer::ByteBufferMut;
 use vortex_edition::EDITION_DECLARATIONS;
 use vortex_edition::EDITION_FAMILIES;
@@ -32,6 +37,7 @@ use vortex_fastlanes::bitpacked_v1_id;
 use vortex_fastlanes::bitpacked_v2_id;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
+use vortex_sparse::Sparse;
 
 static BITPACKING_V1: BitPackingScheme = BitPackingScheme::v1();
 
@@ -39,6 +45,7 @@ static BITPACKING_V1: BitPackingScheme = BitPackingScheme::v1();
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     session.arrays().register(Patched);
+    vortex_sparse::initialize(&session);
     vortex_fastlanes::initialize(&session);
     session
 });
@@ -136,6 +143,39 @@ fn v2_selects_wire_format(
         ids.contains(&bitpacked_v2_id()),
         expected_id == Some(bitpacked_v2_id())
     );
+    Ok(())
+}
+
+#[rstest]
+#[case::bitpacking(&BITPACKING_V1, bitpacked_v1_id())]
+#[case::integer_sparse(&SparseScheme, Sparse.id())]
+fn replacement_patches_roundtrip(
+    #[case] scheme: &'static dyn Scheme,
+    #[case] inline_id: ArrayId,
+) -> VortexResult<()> {
+    let input = PrimitiveArray::from_iter(
+        (0..32_768u32).map(|i| if i % 509 == 0 { 10_000 + i } else { 1 }),
+    )
+    .into_array();
+    let ids = compress_roundtrip(
+        BtrBlocksCompressorBuilder::empty().with_new_scheme(scheme),
+        &input,
+    )?;
+    assert_eq!(
+        ids.contains(&integer_patches_id()),
+        use_experimental_patches()
+    );
+    assert_eq!(
+        ids[0],
+        if use_experimental_patches() {
+            integer_patches_id()
+        } else {
+            inline_id
+        }
+    );
+    if use_experimental_patches() {
+        assert!(!ids.contains(&Sparse.id()));
+    }
     Ok(())
 }
 

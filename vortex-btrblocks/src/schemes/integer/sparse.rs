@@ -10,7 +10,12 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::patched::PatchedArraySlotsExt;
+use vortex_array::arrays::patched::PatchedSlots;
+use vortex_array::arrays::patched::integer_patches_id;
+use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::IntDictScheme;
@@ -35,7 +40,15 @@ use crate::SchemeExt;
 
 /// Sparse encoding for single-value-dominated arrays.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct SparseScheme;
+pub struct SparseScheme {
+    external_patches: bool,
+}
+
+/// The default scheme uses inline patches until refined for a writer.
+#[allow(non_upper_case_globals)]
+pub const SparseScheme: SparseScheme = SparseScheme {
+    external_patches: false,
+};
 
 impl Scheme for SparseScheme {
     fn scheme_name(&self) -> &'static str {
@@ -46,8 +59,23 @@ impl Scheme for SparseScheme {
         canonical.dtype().is_int()
     }
 
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+        if use_experimental_patches() && allowed(&integer_patches_id()) {
+            &Self {
+                external_patches: true,
+            }
+        } else {
+            &SparseScheme
+        }
+    }
+
     fn produced_encodings(&self) -> Vec<ArrayId> {
-        vec![Sparse.id(), Constant.id()]
+        let id = if self.external_patches {
+            integer_patches_id()
+        } else {
+            Sparse.id()
+        };
+        vec![id, Constant.id()]
     }
 
     fn stats_options(&self) -> GenerateStatsOptions {
@@ -162,6 +190,30 @@ impl Scheme for SparseScheme {
         let Some(sparse) = sparse_encoded.as_opt::<Sparse>() else {
             return Ok(Encoded::leaf(sparse_encoded));
         };
+
+        if self.external_patches {
+            let base = ConstantArray::new(sparse.fill_scalar().clone(), len).into_array();
+            let patched = Patched::from_array_and_patches(base, &sparse.patches(), exec_ctx)?;
+            return Ok(Encoded::new(
+                vec![
+                    Child::new(self, 0, patched.patch_values().clone()),
+                    Child::new(self, 1, patched.patch_indices().clone()),
+                ],
+                vec![Child::new(self, 2, patched.lane_offsets().clone())],
+                move |children, _| {
+                    let [lane_offsets] = children.kept()?;
+                    let [patch_values, patch_indices] = children.compressed()?;
+                    let slots = PatchedSlots {
+                        inner: patched.inner().clone(),
+                        lane_offsets,
+                        patch_indices,
+                        patch_values,
+                    };
+                    // SAFETY: compressing the two children preserves their values and positions.
+                    unsafe { patched.into_array().with_slots(slots.into_slots()) }
+                },
+            ));
+        }
 
         let values = sparse
             .patches()

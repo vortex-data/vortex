@@ -31,7 +31,15 @@ use crate::schemes::patches::KeptPatches;
 
 /// ALP (Adaptive Lossless floating-Point) encoding.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct ALPScheme;
+pub struct ALPScheme {
+    external_patches: bool,
+}
+
+/// The default scheme uses inline patches until refined for a writer.
+#[allow(non_upper_case_globals)]
+pub const ALPScheme: ALPScheme = ALPScheme {
+    external_patches: false,
+};
 
 impl Scheme for ALPScheme {
     fn scheme_name(&self) -> &'static str {
@@ -42,10 +50,20 @@ impl Scheme for ALPScheme {
         canonical.dtype().is_float()
     }
 
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+        if use_experimental_patches() && allowed(&float_patches_id()) {
+            &Self {
+                external_patches: true,
+            }
+        } else {
+            &ALPScheme
+        }
+    }
+
     fn produced_encodings(&self) -> Vec<ArrayId> {
         // `compress_patches` stores constant patch values as a Constant array.
         let mut encodings = vec![ALP.id(), Constant.id()];
-        if use_experimental_patches() {
+        if self.external_patches {
             encodings.push(float_patches_id());
         }
         encodings
@@ -87,8 +105,14 @@ impl Scheme for ALPScheme {
         let alp_stats = alp_encoded.as_array().statistics().to_owned();
         let exponents = alp_encoded.exponents();
 
-        let (patches, keep) =
-            KeptPatches::new(self, 1, data.array(), alp_encoded.patches(), exec_ctx)?;
+        let (patches, keep) = KeptPatches::new(
+            self,
+            1,
+            self.external_patches,
+            data.array(),
+            alp_encoded.patches(),
+            exec_ctx,
+        )?;
         Ok(Encoded::new(
             vec![Child::new(self, 0, alp_encoded.encoded().clone())],
             keep,
