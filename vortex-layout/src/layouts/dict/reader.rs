@@ -229,44 +229,24 @@ impl DictReader {
 ///
 /// Evaluating over the values visits values that no selected row references, so every function
 /// in `expr` must be infallible. A null code takes a null result, which the filter treats as
-/// false, so with nullable codes `expr` must also return null whenever its input is null.
+/// false. With nullable codes, `expr` must therefore return null whenever its input is null: it
+/// must read its input, and every function in it must be strict.
 fn can_filter_over_values(expr: &BoundExpression, codes_nullable: bool) -> bool {
-    #[derive(Clone, Copy)]
-    struct Label {
-        infallible: bool,
-        strict: bool,
-        null_on_null_input: bool,
-    }
-
-    let labels = label_bound_tree(
-        expr,
-        |node| match node.as_scalar() {
+    let mut references_root = false;
+    let mut nodes = vec![expr];
+    while let Some(node) = nodes.pop() {
+        match node.as_scalar() {
             Some(scalar_fn) => {
                 let signature = scalar_fn.signature();
-                Label {
-                    infallible: signature.is_infallible(),
-                    strict: signature.is_strict(),
-                    null_on_null_input: false,
+                if !signature.is_infallible() || (codes_nullable && !signature.is_strict()) {
+                    return false;
                 }
             }
-            None => Label {
-                infallible: true,
-                strict: true,
-                null_on_null_input: node.is_root(),
-            },
-        },
-        |acc, child| Label {
-            infallible: acc.infallible && child.infallible,
-            strict: acc.strict,
-            null_on_null_input: acc.null_on_null_input
-                || (acc.strict && child.null_on_null_input),
-        },
-    );
-    let label = labels
-        .get(&ExactBoundExpr(expr.clone()))
-        .copied()
-        .vortex_expect("label_bound_tree labels the root of the tree");
-    label.infallible && (!codes_nullable || label.null_on_null_input)
+            None => references_root = true,
+        }
+        nodes.extend(node.children());
+    }
+    !codes_nullable || references_root
 }
 
 // On expression pushdown, "inner" is packed as field with this name.
@@ -1036,7 +1016,9 @@ mod tests {
                     .await?;
             let codes =
                 write_flat_layout(buffer![0u32, 1, 2, 0].into_array(), &segments, &session).await?;
-            let layout = DictLayout::new(values, codes).into_layout();
+            // Every value is referenced, but not by every selection of rows.
+            let layout =
+                DictLayout::new_with_all_values_referenced(values, codes, true).into_layout();
             let reader =
                 layout.new_reader("dict".into(), segments, &session, &Default::default())?;
             let filter = eq(
@@ -1103,6 +1085,17 @@ mod tests {
             assert_arrays_eq!(
                 mask.into_array(),
                 BoolArray::from_iter([false, true, false]),
+                &mut ctx
+            );
+
+            // A strict filter still evaluates over the values, where a null code is not a match.
+            let equals = eq(root(), lit(10i32)).bind(reader.dtype())?;
+            let mask = reader
+                .filter_evaluation(&(0..3), &equals, MaskFuture::new_true(3))?
+                .await?;
+            assert_arrays_eq!(
+                mask.into_array(),
+                BoolArray::from_iter([true, false, false]),
                 &mut ctx
             );
             Ok(())
