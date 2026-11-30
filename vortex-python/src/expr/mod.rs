@@ -23,7 +23,7 @@ use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::list_contains::ListContainsOptions;
 use vortex::functions::merge::DuplicateHandling;
-use vortex::functions::replace_time_zone::ReplaceTimeZoneOptions;
+use vortex::temporal::replace_time_zone::ReplaceTimeZoneOptions;
 use vortex::functions::variant_get::VariantPath;
 use vortex::functions::variant_get::VariantPathElement;
 use vortex::proto::expr as pb;
