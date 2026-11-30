@@ -76,6 +76,8 @@ use crate::SparseExt;
 use crate::SparseParts;
 
 mod lists;
+#[cfg(test)]
+mod tests;
 
 /// The pieces every string decode of a sparse array starts from: the offset-resolved patch
 /// indices and canonical patch values, plus the fill value's bytes (`None` for a null fill).
@@ -866,6 +868,3 @@ fn execute_varbin_inner<I: IntegerPType>(
     // SAFETY: views are constructed to maintain the invariants
     unsafe { VarBinViewArray::new_handle_unchecked(views, Arc::from(buffers), dtype, validity) }
 }
-
-#[cfg(test)]
-mod tests;
