@@ -265,15 +265,8 @@ where
     }
 }
 
-/// A support declaration registered under a parent, with where it was declared.
-#[derive(Clone, Debug)]
-struct SupportEntry {
-    declared_by: String,
-    declaration: Arc<dyn DeclareSupport>,
-}
-
 /// Support declarations keyed by the id of the parent they are about.
-type SupportDeclarations = HashMap<Id, Box<[SupportEntry]>>;
+type SupportDeclarations = HashMap<Id, Box<[Arc<dyn DeclareSupport>]>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 #[repr(transparent)]
@@ -455,11 +448,7 @@ impl ArrayKernels {
             _child: child,
             kernel,
         });
-        self.push_support(
-            parent,
-            format!("execute_parent kernel for {parent} on {child_id}"),
-            Arc::clone(&registered) as Arc<dyn DeclareSupport>,
-        );
+        self.push_support(parent, Arc::clone(&registered) as Arc<dyn DeclareSupport>);
         let kernel: ExecuteParentKernelRef = registered;
         self.push_execute_parent(parent, child_id, &[kernel]);
     }
@@ -468,33 +457,20 @@ impl ArrayKernels {
     /// encoding execute.
     pub fn register_array_support<V: VTable>(&self, encoding: V) {
         let id = encoding.id();
-        self.push_support(id, format!("array {id}"), Arc::new(ArraySupport(encoding)));
+        self.push_support(id, Arc::new(ArraySupport(encoding)));
     }
 
     /// Register [`ScalarFnVTable::supports`] of `scalar_fn`: the argument dtypes that a
     /// `ScalarFnArray` bound to it executes.
     pub fn register_scalar_fn_support<F: ScalarFnVTable>(&self, scalar_fn: F) {
         let id = ScalarFnVTable::id(&scalar_fn);
-        self.push_support(
-            id,
-            format!("scalar_fn {id}"),
-            Arc::new(ScalarFnSupport(scalar_fn)),
-        );
+        self.push_support(id, Arc::new(ScalarFnSupport(scalar_fn)));
     }
 
-    fn push_support(
-        &self,
-        parent: Id,
-        declared_by: String,
-        declaration: Arc<dyn DeclareSupport>,
-    ) {
-        let entry = SupportEntry {
-            declared_by,
-            declaration,
-        };
+    fn push_support(&self, parent: Id, declaration: Arc<dyn DeclareSupport>) {
         self.support.rcu(|current| {
             let mut next = SupportDeclarations::clone(current);
-            append(next.entry(parent).or_default(), [entry.clone()]);
+            append(next.entry(parent).or_default(), [Arc::clone(&declaration)]);
             next
         });
     }
@@ -520,11 +496,9 @@ impl ArrayKernels {
     ) -> SupportExplanation {
         let mut explanation = SupportExplanation::default();
         if let Some(entries) = self.support.load().get(&parent) {
-            for entry in entries.iter() {
-                explanation.push(
-                    entry.declared_by.clone(),
-                    entry.declaration.supports(metadata, children),
-                );
+            for declaration in entries.iter() {
+                let answer = declaration.supports(metadata, children);
+                explanation.push(Arc::clone(declaration), answer);
             }
         }
         explanation

@@ -25,6 +25,7 @@
 use std::any::Any;
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::sync::Arc;
 
 use crate::array::VTable;
 use crate::dtype::DType;
@@ -45,18 +46,19 @@ pub struct SupportExplanation {
     /// `Some(true)` if any declaration supports the dtypes, `Some(false)` if those that answer
     /// all decline, `None` if none answers.
     pub answer: Option<bool>,
-    /// Each declaration consulted, in registration order: where it was declared, and its answer.
-    pub declarations: Vec<(String, Option<bool>)>,
+    /// Each declaration consulted, in registration order, with its answer. Its `Debug` output
+    /// says where it was declared.
+    pub declarations: Vec<(Arc<dyn DeclareSupport>, Option<bool>)>,
 }
 
 impl SupportExplanation {
-    pub(crate) fn push(&mut self, declared_by: String, answer: Option<bool>) {
+    pub(crate) fn push(&mut self, declaration: Arc<dyn DeclareSupport>, answer: Option<bool>) {
         self.answer = match (self.answer, answer) {
             (Some(true), _) | (_, Some(true)) => Some(true),
             (Some(false), _) | (_, Some(false)) => Some(false),
             (None, None) => None,
         };
-        self.declarations.push((declared_by, answer));
+        self.declarations.push((declaration, answer));
     }
 }
 
