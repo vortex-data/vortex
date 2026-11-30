@@ -27,9 +27,11 @@ use vortex_cuda_driver::PushKernelArg;
 
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
+use crate::CudaReadGuards;
 use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
+use crate::kernel::checked_grid_dim_x;
 use crate::kernel::patches::build_gpu_patches;
 use crate::kernel::patches::types::load_device_patches;
 
@@ -92,7 +94,6 @@ where
     } else {
         None
     };
-    let patches_arg = build_gpu_patches(device_patches.as_ref(), ctx.stream())?;
 
     // The kernel decodes chunk-aligned rows to match the patch positions, writing a whole chunk
     // per block; the shift is trimmed off below.
@@ -108,16 +109,20 @@ where
     let cuda_function = ctx
         .load_function_with_suffixes("alp", &[enc_suffix.as_str(), float_suffix.as_str(), "32t"])?;
 
-    let num_blocks = u32::try_from(aligned_len.div_ceil(1024))?;
+    let num_blocks = checked_grid_dim_x(aligned_len.div_ceil(1024))?;
     let config = LaunchConfig {
         grid_dim: (num_blocks, 1, 1),
         block_dim: (ALP_THREADS_PER_BLOCK, 1, 1),
         shared_mem_bytes: 0,
     };
 
+    let stream = ctx.stream().clone();
+    let mut guards = CudaReadGuards::new();
+    let patches_arg = build_gpu_patches(device_patches.as_ref(), &stream, &mut guards)?;
+
     let array_len_u64 = array_len as u64;
     let slice_shift_u32 = u32::try_from(slice_shift)?;
-    ctx.launch_kernel_config(&cuda_function, config, array_len, |args| {
+    let launch_result = ctx.launch_kernel_config(&cuda_function, config, array_len, |args| {
         args.arg(&input_view)
             .arg(&mut output_slice)
             .arg(&f)
@@ -125,10 +130,8 @@ where
             .arg(&array_len_u64)
             .arg(&slice_shift_u32)
             .arg(&patches_arg);
-    })?;
-
-    // Synchronize so the device patches buffers remain alive for the kernel.
-    ctx.synchronize_stream()?;
+    });
+    guards.finish_after(launch_result, "ALP patch buffers")?;
     drop(device_patches);
 
     let output_buf = CudaDeviceBuffer::new(output_slice)?;

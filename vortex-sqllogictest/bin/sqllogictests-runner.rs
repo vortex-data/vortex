@@ -16,6 +16,8 @@ use datafusion_sqllogictest::DataFusion;
 use datafusion_sqllogictest::df_value_validator;
 use datafusion_sqllogictest::value_normalizer;
 use indicatif::ProgressBar;
+use sqllogictest::Control;
+use sqllogictest::Record;
 use sqllogictest::Runner;
 use sqllogictest::harness::Arguments;
 use sqllogictest::harness::Failed;
@@ -26,11 +28,14 @@ use vortex::editions::CORE_2026_08_3;
 use vortex::editions::EditionSessionExt;
 use vortex::editions::UNSTABLE;
 use vortex::session::VortexSession;
+use vortex::utils::parallelism::get_available_parallelism;
 use vortex_datafusion::VortexFormatFactory;
 use vortex_datafusion::VortexTableOptions;
 use vortex_sqllogictest::duckdb::DuckDB;
 use vortex_sqllogictest::duckdb::duckdb_validator;
 use vortex_sqllogictest::normalize::PathNormalizing;
+use vortex_sqllogictest::normalize::TMP_FILE_NAME;
+use vortex_sqllogictest::normalize::TMP_FILE_VAR;
 use vortex_sqllogictest::normalize::WORK_DIR_VAR;
 use vortex_sqllogictest::scratch::WorkDirGuard;
 use vortex_sqllogictest::scratch::reset_dir;
@@ -41,6 +46,8 @@ static SLT_ROOT: LazyLock<PathBuf> = LazyLock::new(|| {
     let crate_path = Path::new(env!("CARGO_MANIFEST_DIR"));
     crate_path.join("slt")
 });
+
+const TEST_THREADS: usize = 4;
 
 /// Whether to verify a file against its expected output or rewrite it.
 #[derive(Clone, Copy)]
@@ -70,6 +77,7 @@ impl ScanVersion {
 /// run hundreds of queries back to back, take about 1.5x as long.
 fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(TEST_THREADS)
         .enable_all()
         .build()?)
 }
@@ -92,7 +100,7 @@ fn drive_datafusion(
         let mut options = VortexTableOptions::default();
         options.scan_v2 = scan_version.is_v2();
         let config = SessionConfig::default()
-            .with_target_partitions(4)
+            .with_target_partitions(TEST_THREADS)
             .with_option_extension(options);
         let vortex_session = VortexSession::default();
         vortex_session.enable_edition(CORE_2026_08_3)?;
@@ -121,6 +129,10 @@ fn drive_datafusion(
             ))
         });
         runner.set_var(WORK_DIR_VAR.to_string(), work_dir.clone());
+        runner.set_var(
+            TMP_FILE_VAR.to_string(),
+            format!("{work_dir}/{TMP_FILE_NAME}"),
+        );
         runner.add_label("datafusion");
         runner.with_column_validator(strict_column_validator);
         runner.with_normalizer(value_normalizer);
@@ -146,13 +158,19 @@ fn drive_duckdb(
     // runtime driven from a thread inside `tokio::runtime::Runtime::block_on` loses the wakeups
     // that complete its I/O and stalls forever (#9817). `AsyncDB::run` for DuckDB is synchronous
     // and no DuckDB `.slt` uses the `sleep` or `system` directives, so nothing here needs Tokio.
+    let rel = path.strip_prefix(SLT_ROOT.as_path()).unwrap_or(path);
+    let threads = (!is_generated_dataset(rel)).then_some(TEST_THREADS);
     futures::executor::block_on(async {
         let scan_v2 = scan_version.is_v2();
         let mut runner = Runner::new(|| async {
-            DuckDB::try_new_with_scan_v2(scan_v2)
+            DuckDB::try_new_with_scan_v2(threads, scan_v2)
                 .map(|db| PathNormalizing::new(db, work_dir.clone()))
         });
         runner.set_var(WORK_DIR_VAR.to_string(), work_dir.clone());
+        runner.set_var(
+            TMP_FILE_VAR.to_string(),
+            format!("{work_dir}/{TMP_FILE_NAME}"),
+        );
         runner.add_label("duckdb");
         runner.with_column_validator(strict_column_validator);
         runner.with_normalizer(value_normalizer);
@@ -173,6 +191,10 @@ where
     D: sqllogictest::runner::AsyncDB,
     M: sqllogictest::connection::MakeConnection<Conn = D>,
 {
+    runner
+        .run_async(Record::Control(Control::Substitution(true)))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     match mode {
         Mode::Run => runner
             .run_file_async(path)
@@ -282,7 +304,7 @@ fn main() -> anyhow::Result<ExitCode> {
         raw_args.retain(|arg| arg != flag);
         present
     };
-    let args = Arguments::from_iter(raw_args);
+    let mut args = Arguments::from_iter(raw_args);
 
     let mut files = list_files(SLT_ROOT.as_path())?;
     files.sort();
@@ -339,6 +361,15 @@ fn main() -> anyhow::Result<ExitCode> {
                 );
             }
         }
+    }
+
+    if args.test_threads.is_none() && !args.list {
+        let selected = trials
+            .iter()
+            .filter(|trial| !args.is_filtered_out(trial))
+            .count();
+        let cpus = get_available_parallelism().unwrap_or(1);
+        args.test_threads = Some(selected.clamp(1, cpus));
     }
 
     Ok(sqllogictest::harness::run(&args, trials).exit_code())

@@ -40,6 +40,7 @@ use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
 use crate::executor::execute_validity_cuda;
+use crate::kernel::checked_grid_dim_x;
 
 /// Elements per FastLanes chunk. Must match `FL_CHUNK` in `kernels/src/fastlanes_common.cuh`.
 const FL_CHUNK: usize = 1024;
@@ -127,7 +128,7 @@ async fn decode_delta(array: DeltaArray, ctx: &mut CudaExecutionCtx) -> VortexRe
 
     let num_chunks_u64 = num_chunks as u64;
     let config = LaunchConfig {
-        grid_dim: (u32::try_from(num_chunks)?, 1, 1),
+        grid_dim: (checked_grid_dim_x(num_chunks)?, 1, 1),
         block_dim: (BLOCK_THREADS, 1, 1),
         shared_mem_bytes: 0,
     };

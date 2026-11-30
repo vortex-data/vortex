@@ -40,6 +40,7 @@ use vortex_expr::gt;
 use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::or;
+use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_functions::expr::dynamic;
 use vortex_io::request::IoIntent;
@@ -270,7 +271,7 @@ async fn collect_scan(dtype: DType, builder: ScanBuilder) -> VortexResult<ArrayR
     1_048_576
 )]
 #[case::bool_only(get_item("flags", root()), get_item("flags", root()), 1_048_576)]
-#[case::mixed_fields(get_item("ints", root()), get_item("flags", root()), 131_072)]
+#[case::mixed_fields(get_item("ints", root()), get_item("flags", root()), 1_048_576)]
 #[case::constant_expressions(lit(1i32), lit(true), 131_072)]
 #[case::filter_string(lit(true), eq(get_item("strings", root()), lit("row 10")), 131_072)]
 #[case::project_string(
@@ -299,6 +300,54 @@ fn filtered_chunk_sizing(
         filtered_rows_per_chunk(&dtype, &projection.bind(&dtype)?, &filter.bind(&dtype)?)?,
         expected,
     );
+    Ok(())
+}
+
+/// Several fixed-width columns share the narrow budget while their values total 32 bytes a row.
+#[rstest]
+#[case::four_i64(4, 1_048_576)]
+#[case::five_i64(5, 131_072)]
+fn filtered_chunk_sizing_sums_fixed_widths(
+    #[case] columns: usize,
+    #[case] expected: usize,
+) -> VortexResult<()> {
+    let names = ["a", "b", "c", "d", "e"];
+    let dtype = DType::struct_(
+        names.map(|name| (name, DType::Primitive(PType::I64, Nullability::NonNullable))),
+        Nullability::NonNullable,
+    );
+    let projection = pack(
+        names[..columns]
+            .iter()
+            .map(|&name| (name, get_item(name, root()))),
+        Nullability::NonNullable,
+    );
+    let filter = gt(get_item("a", root()), lit(10i64));
+    assert_eq!(
+        filtered_rows_per_chunk(&dtype, &projection.bind(&dtype)?, &filter.bind(&dtype)?)?,
+        expected,
+    );
+    Ok(())
+}
+
+#[test]
+fn filtered_chunk_sizing_falls_back_when_row_width_overflows() -> VortexResult<()> {
+    let non_nullable = Nullability::NonNullable;
+    // Each list doubles its child's width, without allocating any array values.
+    let half_address_space = (0..usize::BITS - 1).fold(DType::Bool(non_nullable), |child, _| {
+        DType::FixedSizeList(Arc::new(child), 2, non_nullable)
+    });
+    let list = DType::FixedSizeList(Arc::new(half_address_space.clone()), 2, non_nullable);
+    let pair = DType::struct_(
+        [("a", half_address_space.clone()), ("b", half_address_space)],
+        non_nullable,
+    );
+    for dtype in [list, pair] {
+        let projection = root().bind(&dtype)?;
+        let filter = lit(true).bind(&dtype)?;
+        let rows = filtered_rows_per_chunk(&dtype, &projection, &filter)?;
+        assert_eq!(rows, 131_072);
+    }
     Ok(())
 }
 

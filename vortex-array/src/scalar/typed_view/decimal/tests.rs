@@ -17,9 +17,11 @@ use crate::dtype::NativeDecimalType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::i256;
+use crate::scalar::DecimalScalar;
 use crate::scalar::DecimalValue;
 use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
+use crate::scalar::ScalarValue;
 use crate::scalar::decimal_numeric_result_dtype;
 
 #[rstest]
@@ -47,6 +49,26 @@ fn test_hash() {
     set.insert(DecimalValue::I64(100));
     set.insert(DecimalValue::I128(100));
     set.insert(DecimalValue::I256(i256::from_i128(100)));
+    assert_eq!(set.len(), 1);
+}
+
+#[test]
+fn decimal_scalars_differing_only_in_nullability_hash_equal() {
+    let decimal_dtype = DecimalDType::new(5, 2);
+    let non_nullable = Scalar::decimal(
+        DecimalValue::I32(12345),
+        decimal_dtype,
+        Nullability::NonNullable,
+    );
+    let nullable = Scalar::decimal(
+        DecimalValue::I32(12345),
+        decimal_dtype,
+        Nullability::Nullable,
+    );
+    let (non_nullable, nullable) = (non_nullable.as_decimal(), nullable.as_decimal());
+    assert_eq!(non_nullable, nullable);
+
+    let set: HashSet<_> = [non_nullable, nullable].into_iter().collect();
     assert_eq!(set.len(), 1);
 }
 
@@ -1378,6 +1400,26 @@ fn test_fits_in_precision_different_scales() {
     // Precision 4 should fail (max value 9999, we have 12345)
     assert!(!value.fits_in_precision(DecimalDType::new(4, 0)));
     assert!(!value.fits_in_precision(DecimalDType::new(4, 2)));
+}
+
+#[rstest]
+#[case::exceeds_precision(
+    DType::Decimal(DecimalDType::new(2, 0), Nullability::NonNullable),
+    Some(ScalarValue::Decimal(DecimalValue::I8(100)))
+)]
+#[case::null_for_non_nullable(
+    DType::Decimal(DecimalDType::new(2, 0), Nullability::NonNullable),
+    None
+)]
+#[case::non_decimal_value(
+    DType::Decimal(DecimalDType::new(2, 0), Nullability::Nullable),
+    Some(ScalarValue::Bool(true))
+)]
+fn decimal_scalar_try_new_rejects_values_invalid_for_dtype(
+    #[case] dtype: DType,
+    #[case] value: Option<ScalarValue>,
+) {
+    assert!(DecimalScalar::try_new(&dtype, value.as_ref()).is_err());
 }
 
 #[test]

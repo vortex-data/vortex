@@ -47,13 +47,21 @@ pub struct DuckDB {
 }
 
 impl DuckDB {
-    pub fn try_new() -> Result<Self, DuckDBTestError> {
-        Self::try_new_with_scan_v2(false)
+    pub fn try_new(threads: Option<usize>) -> Result<Self, DuckDBTestError> {
+        Self::try_new_with_scan_v2(threads, false)
     }
 
     /// Opens an in-memory DuckDB instance with the Vortex extension and the given Scan V2 setting.
-    pub fn try_new_with_scan_v2(scan_v2: bool) -> Result<Self, DuckDBTestError> {
-        let db = Database::open_in_memory()?;
+    pub fn try_new_with_scan_v2(
+        threads: Option<usize>,
+        scan_v2: bool,
+    ) -> Result<Self, DuckDBTestError> {
+        let threads = threads.map(|threads| threads.to_string());
+        let mut options = vec![("async_threads", "1")];
+        if let Some(threads) = &threads {
+            options.push(("threads", threads.as_str()));
+        }
+        let db = Database::open_in_memory_with_config(&options)?;
         db.register_vortex_scan_replacement()?;
         initialize(&db)?;
 

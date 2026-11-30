@@ -1,26 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 CREATE TABLE partitioned AS SELECT range % 3 AS i, range AS j FROM range(4);
 
 statement ok
 COPY partitioned TO '${WORK_DIR}/filename' (FORMAT vortex, PARTITION_BY (i));
 
-query ITI
+query ITI rowsort
 SELECT * FROM read_vortex('${WORK_DIR}/filename/**/*.vortex', filename=true)
-WHERE filename NOT LIKE '%i=0%'
-ORDER BY j;
+WHERE filename NOT LIKE '%i=0%';
 ----
 1 ${WORK_DIR}/filename/i=1/data_0.vortex 1
 2 ${WORK_DIR}/filename/i=2/data_0.vortex 2
 
-query ITI
+query ITI rowsort
 SELECT * FROM read_vortex('${WORK_DIR}/filename/**/*.vortex', filename=true)
-WHERE j != 0
-ORDER BY j;
+WHERE j != 0;
 ----
 1 ${WORK_DIR}/filename/i=1/data_0.vortex 1
 2 ${WORK_DIR}/filename/i=2/data_0.vortex 2
@@ -43,10 +39,9 @@ WHERE i = 0 AND j > 1;
 ----
 3
 
-query I
+query I rowsort
 SELECT j FROM read_vortex('${WORK_DIR}/filename/**/*.vortex', filename=true)
-WHERE filename LIKE '%i=0%' AND j >= 0
-ORDER BY j;
+WHERE filename LIKE '%i=0%' AND j >= 0;
 ----
 0
 3
