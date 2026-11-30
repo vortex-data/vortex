@@ -92,7 +92,10 @@ impl ScalarUDFImpl for VariantGetUdf {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let [variant, path, _type] = args.args.as_slice() else {
-            return exec_err!("try_variant_get expects 3 arguments, got {}", args.args.len());
+            return exec_err!(
+                "try_variant_get expects 3 arguments, got {}",
+                args.args.len()
+            );
         };
         let ColumnarValue::Scalar(path) = path else {
             return exec_err!("the path argument of try_variant_get must be a literal");
