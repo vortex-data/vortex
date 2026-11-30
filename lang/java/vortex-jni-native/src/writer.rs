@@ -8,8 +8,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 
 use arrow_array::RecordBatch;
 use arrow_array::StructArray;
@@ -51,21 +49,20 @@ use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
-use vortex::file::CountingVortexWrite;
 use vortex::file::DeferredMetadata;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
-use vortex::file::WriteSizeEstimator;
 use vortex::file::WriteStrategyBuilder;
 use vortex::file::WriteSummary;
 use vortex::file::multi::parse_uri_or_path;
+use vortex::io::Backpressure;
+use vortex::io::BackpressureReservation;
 use vortex::io::VortexWrite;
 use vortex::io::compat::Compat;
 use vortex::io::object_store::ObjectStoreWrite;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::Task;
 use vortex::io::session::RuntimeSessionExt;
-use vortex::layout::BufferedBytesReservation;
 use vortex::session::VortexSession;
 use vortex::utils::aliases::hash_map::HashMap;
 use vortex_arrow::ArrowSessionExt;
@@ -74,6 +71,7 @@ use crate::RUNTIME;
 use crate::buffer::exported_buffer_addresses;
 use crate::buffer::import_buffers;
 use crate::errors::JNIError;
+use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
 use crate::file::extract_metadata;
 use crate::file::extract_properties;
@@ -110,7 +108,7 @@ fn resolve_store(
 }
 
 /// A batch in the in-flight write queue, with the reservation that counts it as uncompressed.
-type QueuedBatch = (VortexResult<ArrayRef>, BufferedBytesReservation);
+type QueuedBatch = (VortexResult<ArrayRef>, BackpressureReservation);
 
 /// Creates the in-flight write queue and the array stream that the write task reads from it.
 ///
@@ -152,8 +150,7 @@ pub struct NativeWriter {
     session: VortexSession,
     arrow_schema: SchemaRef,
     write_schema: DType,
-    bytes_written: Arc<AtomicU64>,
-    size: WriteSizeEstimator,
+    backpressure: Backpressure,
     deferred_metadata: DeferredMetadata,
     sender: mpsc::Sender<QueuedBatch>,
 }
@@ -170,11 +167,10 @@ impl NativeWriter {
         let (sender, stream) = write_queue(write_schema.clone());
         let (abort_tx, abort_rx) = oneshot::channel::<()>();
 
-        let size = write_options.size_estimator();
+        let backpressure = write_options.backpressure();
         let deferred_metadata = write_options.deferred_metadata();
 
-        let mut write = CountingVortexWrite::new(write);
-        let bytes_written = write.counter();
+        let mut write = write;
         let handle = session.handle().spawn(async move {
             let write_fut = async move {
                 let summary = write_options.write(&mut write, stream).await?;
@@ -196,8 +192,7 @@ impl NativeWriter {
             session: session.clone(),
             arrow_schema,
             write_schema,
-            bytes_written,
-            size,
+            backpressure,
             deferred_metadata,
             sender,
         }
@@ -212,10 +207,11 @@ impl NativeWriter {
         unsafe { Box::from_raw(pointer as *mut Self) }
     }
 
-    /// SAFETY: pointer must have been returned by [`Self::into_raw`].
-    pub unsafe fn from_ptr<'a>(pointer: jlong) -> &'a Self {
-        debug_assert!(pointer != 0, "null writer pointer");
-        unsafe { &*(pointer as *const Self) }
+    /// SAFETY: pointer must have been returned by [`Self::into_raw`] (or `0`/`-1`, which are
+    /// rejected with an error).
+    pub unsafe fn from_ptr<'a>(pointer: jlong) -> VortexResult<&'a Self> {
+        vortex_ensure!(!is_invalid_handle(pointer), "invalid writer pointer");
+        Ok(unsafe { &*(pointer as *const Self) })
     }
 
     fn write_record_batch(&self, batch: RecordBatch) -> VortexResult<()> {
@@ -230,7 +226,7 @@ impl NativeWriter {
                 vortex_batch.dtype()
             ));
         }
-        let reservation = self.size.reserve_uncompressed(vortex_batch.nbytes());
+        let reservation = self.backpressure.reserve_pending(vortex_batch.nbytes());
         let mut sender = self.sender.clone();
         RUNTIME
             .block_on(async move { sender.send((Ok(vortex_batch), reservation)).await })
@@ -238,19 +234,19 @@ impl NativeWriter {
     }
 
     fn bytes_written(&self) -> u64 {
-        self.bytes_written.load(Ordering::Relaxed)
+        self.backpressure.written_bytes()
     }
 
     fn buffered_bytes(&self) -> u64 {
-        self.size.buffered_bytes()
+        self.backpressure.buffered_bytes()
     }
 
     fn estimated_size(&self) -> u64 {
-        self.size.estimated_size(self.bytes_written())
+        self.backpressure.estimated_size()
     }
 
     fn compression_ratio(&self) -> f64 {
-        self.size.compression_ratio()
+        self.backpressure.compression_ratio()
     }
 
     /// Close the input and wait for the write task. The task adds `metadata` to the footer.
@@ -312,13 +308,10 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
     compact: jboolean,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
-        if session_ptr == 0 {
-            throw_runtime!("null session pointer");
-        }
+        let session = unsafe { session_ref(session_ptr) }?;
         if arrow_schema_addr == 0 {
             throw_runtime!("null arrow schema address");
         }
-        let session = unsafe { session_ref(session_ptr) };
 
         // Owned, so dropping it releases the exporter's copy as the C data interface requires.
         let ffi_schema =
@@ -380,16 +373,13 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
     compact: jboolean,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
-        if session_ptr == 0 {
-            throw_runtime!("null session pointer");
-        }
+        let session = unsafe { session_ref(session_ptr) }?;
         if arrow_schema_addr == 0 {
             throw_runtime!("null arrow schema address");
         }
         if writable.is_null() {
             throw_runtime!("null writable");
         }
-        let session = unsafe { session_ref(session_ptr) };
 
         // Owned, so dropping it releases the exporter's copy as the C data interface requires.
         let ffi_schema =
@@ -426,7 +416,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_writeBatch(
     arrow_array_addr: jlong,
     arrow_schema_addr: jlong,
 ) -> jboolean {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return JNI_FALSE;
     }
 
@@ -446,7 +436,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_writeBatch(
         let Some(ffi_schema) = ffi_schema else {
             throw_runtime!("null arrow schema address");
         };
-        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) };
+        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) }?;
 
         let array_data = unsafe { arrow_array::ffi::from_ffi(ffi_array, &ffi_schema) }
             .map_err(|e| JNIError::Vortex(vortex_err!("failed to import Arrow FFI data: {e}")))?;
@@ -529,7 +519,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_writeArray(
     writer_ptr: jlong,
     arrow_array_addr: jlong,
 ) -> jboolean {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return JNI_FALSE;
     }
 
@@ -537,7 +527,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_writeArray(
         if arrow_array_addr == 0 {
             throw_runtime!("null arrow array address");
         }
-        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) };
+        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) }?;
 
         // Take the array first, so that each path below releases it.
         let ffi_array =
@@ -564,7 +554,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_writeBatchBuffers(
     arrow_array_addr: jlong,
     buffers: JObject,
 ) -> jboolean {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return JNI_FALSE;
     }
     try_or_throw(&mut env, |env| {
@@ -576,7 +566,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_writeBatchBuffers(
         }
         // SAFETY: Java validates the root schema against the writer's schema and holds the
         // writer monitor for this call. Moving the array clears its release callback.
-        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) };
+        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) }?;
         let array = unsafe { FFI_ArrowArray::from_raw(arrow_array_addr as *mut FFI_ArrowArray) };
         let exported_addresses = exported_buffer_addresses(&array);
         let dtype = DataType::Struct(writer.arrow_schema.fields().clone());
@@ -596,12 +586,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_bytesWritten(
     _class: JClass,
     writer_ptr: jlong,
 ) -> jlong {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return -1;
     }
 
     try_or_throw(&mut env, |_env| {
-        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) };
+        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) }?;
         Ok(checked_jlong(writer.bytes_written(), "bytes written")?)
     })
 }
@@ -612,12 +602,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_bufferedBytes(
     _class: JClass,
     writer_ptr: jlong,
 ) -> jlong {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return -1;
     }
 
     try_or_throw(&mut env, |_env| {
-        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) };
+        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) }?;
         Ok(checked_jlong(writer.buffered_bytes(), "buffered bytes")?)
     })
 }
@@ -628,12 +618,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_estimatedSize(
     _class: JClass,
     writer_ptr: jlong,
 ) -> jlong {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return -1;
     }
 
     try_or_throw(&mut env, |_env| {
-        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) };
+        let writer = unsafe { NativeWriter::from_ptr(writer_ptr) }?;
         Ok(checked_jlong(writer.estimated_size(), "estimated size")?)
     })
 }
@@ -644,11 +634,13 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_compressionRatio(
     _class: JClass,
     writer_ptr: jlong,
 ) -> jdouble {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return -1.0;
     }
 
-    let writer = unsafe { NativeWriter::from_ptr(writer_ptr) };
+    let Ok(writer) = (unsafe { NativeWriter::from_ptr(writer_ptr) }) else {
+        return -1.0;
+    };
     writer.compression_ratio()
 }
 
@@ -662,7 +654,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_finish(
     writer_ptr: jlong,
     metadata: JObject,
 ) -> jobject {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return JObject::null().into_raw();
     }
     let writer = unsafe { NativeWriter::from_raw(writer_ptr) };
@@ -679,7 +671,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_close(
     _class: JClass,
     writer_ptr: jlong,
 ) {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return;
     }
     let writer = unsafe { NativeWriter::from_raw(writer_ptr) };
@@ -696,7 +688,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_abort(
     _class: JClass,
     writer_ptr: jlong,
 ) {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return;
     }
     // SAFETY: `writer_ptr` was returned by `NativeWriter::into_raw` and has not yet been consumed
@@ -706,4 +698,15 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_abort(
         writer.abort();
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NativeWriter;
+
+    #[test]
+    fn test_writer_from_ptr_rejects_invalid_sentinel_pointers() {
+        assert!(unsafe { NativeWriter::from_ptr(0) }.is_err());
+        assert!(unsafe { NativeWriter::from_ptr(-1) }.is_err());
+    }
 }
