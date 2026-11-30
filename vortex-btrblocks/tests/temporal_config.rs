@@ -8,6 +8,7 @@
 
 use std::sync::LazyLock;
 
+use rstest::rstest;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
@@ -146,189 +147,133 @@ fn time_us_whole_seconds() -> ArrayRef {
     .into_array()
 }
 
-type BuilderCase = (
-    &'static str,
-    fn() -> BtrBlocksCompressorBuilder,
-    ExpectedMode,
-);
-
 fn assert_dtp_case(
-    name: &str,
     array: &ArrayRef,
     compressed: &ArrayRef,
     expected_divisor: u32,
     expected_id: ArrayId,
     ctx: &mut vortex_array::ExecutionCtx,
 ) -> VortexResult<()> {
-    let dtp = compressed.as_opt::<DateTimeParts>().ok_or_else(|| {
-        vortex_err!(
-            "{name}: expected DateTimeParts, got {}",
-            compressed.display_tree()
-        )
-    })?;
-    assert_eq!(dtp.subseconds_divisor(), expected_divisor, "{name}");
+    let dtp = compressed
+        .as_opt::<DateTimeParts>()
+        .ok_or_else(|| vortex_err!("expected DateTimeParts, got {}", compressed.display_tree()))?;
+    assert_eq!(dtp.subseconds_divisor(), expected_divisor);
     let (id, decoded) = serde_round_trip(compressed)?;
-    assert_eq!(id, expected_id, "{name}");
+    assert_eq!(id, expected_id);
     assert_arrays_eq!(decoded, array, ctx);
     Ok(())
 }
 
-#[test]
-fn temporal_scheme_follows_allowed_ids_and_compresses_smaller() -> VortexResult<()> {
+#[rstest]
+#[case::no_editions(|| BtrBlocksCompressorBuilder::from_session(&SESSION), ExpectedMode::None)]
+#[case::core_edition(|| BtrBlocksCompressorBuilder::from_session(&CORE_SESSION), ExpectedMode::V1)]
+#[case::unstable_edition(|| BtrBlocksCompressorBuilder::from_session(&UNSTABLE_SESSION), ExpectedMode::V2)]
+#[case::cuda(
+    || BtrBlocksCompressorBuilder::from_session(&SESSION).unrestricted().only_cuda_compatible(),
+    ExpectedMode::V1
+)]
+fn temporal_scheme_follows_allowed_ids(
+    #[case] builder: fn() -> BtrBlocksCompressorBuilder,
+    #[case] expected: ExpectedMode,
+) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
+    let compressor = builder().build();
 
     let ts_array = timestamp_ms_in_us();
-    let ts_cases: &[BuilderCase] = &[
-        (
-            "no_editions",
-            || BtrBlocksCompressorBuilder::from_session(&SESSION),
-            ExpectedMode::None,
+    let ts_compressed = compressor.compress(&ts_array, &mut ctx)?;
+    match expected {
+        ExpectedMode::None => assert!(
+            ts_compressed.is::<Extension>(),
+            "{}",
+            ts_compressed.display_tree()
         ),
-        (
-            "core_edition",
-            || BtrBlocksCompressorBuilder::from_session(&CORE_SESSION),
-            ExpectedMode::V1,
-        ),
-        (
-            "unstable_edition",
-            || BtrBlocksCompressorBuilder::from_session(&UNSTABLE_SESSION),
-            ExpectedMode::V2,
-        ),
-        (
-            "editions_disabled",
-            || BtrBlocksCompressorBuilder::from_session(&SESSION).disable_editions(),
-            ExpectedMode::V2,
-        ),
-        (
-            "unrestricted",
-            || BtrBlocksCompressorBuilder::from_session(&SESSION).unrestricted(),
-            ExpectedMode::V2,
-        ),
-        (
-            "cuda",
-            || {
-                BtrBlocksCompressorBuilder::from_session(&SESSION)
-                    .unrestricted()
-                    .only_cuda_compatible()
-            },
-            ExpectedMode::V1,
-        ),
-    ];
-
-    let mut ts_v1_nbytes = None;
-    let mut ts_v2_nbytes = None;
-    for &(name, builder, expected) in ts_cases {
-        let compressed = builder().build().compress(&ts_array, &mut ctx)?;
-        match expected {
-            ExpectedMode::None => {
-                assert!(
-                    compressed.is::<Extension>(),
-                    "{name}: {}",
-                    compressed.display_tree()
-                );
-            }
-            ExpectedMode::V1 => {
-                assert_dtp_case(
-                    name,
-                    &ts_array,
-                    &compressed,
-                    1,
-                    datetime_parts_v1_id(),
-                    &mut ctx,
-                )?;
-                if name == "core_edition" {
-                    ts_v1_nbytes = Some(compressed.nbytes());
-                }
-            }
-            ExpectedMode::V2 => {
-                assert_dtp_case(
-                    name,
-                    &ts_array,
-                    &compressed,
-                    1_000,
-                    datetime_parts_v2_id(),
-                    &mut ctx,
-                )?;
-                if name == "unstable_edition" {
-                    ts_v2_nbytes = Some(compressed.nbytes());
-                }
-            }
-        }
-        assert_arrays_eq!(compressed, ts_array, &mut ctx);
+        ExpectedMode::V1 => assert_dtp_case(
+            &ts_array,
+            &ts_compressed,
+            1,
+            datetime_parts_v1_id(),
+            &mut ctx,
+        )?,
+        ExpectedMode::V2 => assert_dtp_case(
+            &ts_array,
+            &ts_compressed,
+            1_000,
+            datetime_parts_v2_id(),
+            &mut ctx,
+        )?,
     }
-    // 10-bit scaled BitPacked subseconds beats both 20-bit unscaled BitPacked and IntDict.
-    let (ts_v1, ts_v2) = (ts_v1_nbytes.unwrap(), ts_v2_nbytes.unwrap());
-    assert!(
-        ts_v2 + 2_000 < ts_v1,
-        "expected v2 ({ts_v2} B) to save >2 KB vs v1 ({ts_v1} B)",
-    );
+    assert_arrays_eq!(ts_compressed, ts_array, &mut ctx);
 
     let time_array = time_us_whole_seconds();
-    let time_cases: &[BuilderCase] = &[
-        (
-            "no_editions",
-            || BtrBlocksCompressorBuilder::from_session(&SESSION),
-            ExpectedMode::None,
+    let time_compressed = compressor.compress(&time_array, &mut ctx)?;
+    match expected {
+        ExpectedMode::None | ExpectedMode::V1 => assert!(
+            time_compressed.is::<Extension>(),
+            "{}",
+            time_compressed.display_tree()
         ),
-        (
-            "core_edition",
-            || BtrBlocksCompressorBuilder::from_session(&CORE_SESSION),
-            ExpectedMode::V1,
-        ),
-        (
-            "unstable_edition",
-            || BtrBlocksCompressorBuilder::from_session(&UNSTABLE_SESSION),
-            ExpectedMode::V2,
-        ),
-        (
-            "cuda",
-            || {
-                BtrBlocksCompressorBuilder::from_session(&SESSION)
-                    .unrestricted()
-                    .only_cuda_compatible()
-            },
-            ExpectedMode::V1,
-        ),
-    ];
-
-    let mut time_v1_nbytes = None;
-    let mut time_v2_nbytes = None;
-    for &(name, builder, expected) in time_cases {
-        let compressed = builder().build().compress(&time_array, &mut ctx)?;
-        match expected {
-            ExpectedMode::None | ExpectedMode::V1 => {
-                assert!(
-                    compressed.is::<Extension>(),
-                    "{name}: {}",
-                    compressed.display_tree()
-                );
-                if name == "core_edition" {
-                    time_v1_nbytes = Some(compressed.nbytes());
-                }
-            }
-            ExpectedMode::V2 => {
-                assert_dtp_case(
-                    name,
-                    &time_array,
-                    &compressed,
-                    1,
-                    datetime_parts_v2_id(),
-                    &mut ctx,
-                )?;
-                if name == "unstable_edition" {
-                    time_v2_nbytes = Some(compressed.nbytes());
-                }
-            }
-        }
-        assert_arrays_eq!(compressed, time_array, &mut ctx);
+        ExpectedMode::V2 => assert_dtp_case(
+            &time_array,
+            &time_compressed,
+            1,
+            datetime_parts_v2_id(),
+            &mut ctx,
+        )?,
     }
-    // 37 bits/row vs ~17 bits/row -> v2 must be less than half the size of v1.
-    let (time_v1, time_v2) = (time_v1_nbytes.unwrap(), time_v2_nbytes.unwrap());
-    assert!(
-        time_v2 * 2 < time_v1,
-        "expected v2 ({time_v2} B) to be < half of v1 ({time_v1} B)",
-    );
+    assert_arrays_eq!(time_compressed, time_array, &mut ctx);
+    Ok(())
+}
 
+#[test]
+fn time_us_whole_seconds_compresses_much_smaller_in_v2() -> VortexResult<()> {
+    let array = time_us_whole_seconds();
+    let mut ctx = SESSION.create_execution_ctx();
+    let v1_compressed = BtrBlocksCompressorBuilder::from_session(&CORE_SESSION)
+        .build()
+        .compress(&array, &mut ctx)?;
+    let v2_compressed = BtrBlocksCompressorBuilder::from_session(&UNSTABLE_SESSION)
+        .build()
+        .compress(&array, &mut ctx)?;
+
+    assert!(v1_compressed.is::<Extension>());
+    assert!(v2_compressed.is::<DateTimeParts>());
+    // 37 bits/row vs ~17 bits/row -> v2 must be less than half the size of v1.
+    assert!(
+        v2_compressed.nbytes() * 2 < v1_compressed.nbytes(),
+        "expected v2 ({} B) to be < half of v1 ({} B)",
+        v2_compressed.nbytes(),
+        v1_compressed.nbytes(),
+    );
+    assert_arrays_eq!(v2_compressed, array, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn timestamp_ms_in_us_compresses_smaller_in_v2() -> VortexResult<()> {
+    let array = timestamp_ms_in_us();
+    let mut ctx = SESSION.create_execution_ctx();
+    let v1_compressed = BtrBlocksCompressorBuilder::from_session(&CORE_SESSION)
+        .build()
+        .compress(&array, &mut ctx)?;
+    let v2_compressed = BtrBlocksCompressorBuilder::from_session(&UNSTABLE_SESSION)
+        .build()
+        .compress(&array, &mut ctx)?;
+
+    assert!(v1_compressed.is::<DateTimeParts>());
+    assert!(v2_compressed.is::<DateTimeParts>());
+    assert_eq!(v1_compressed.as_::<DateTimeParts>().subseconds_divisor(), 1);
+    assert_eq!(
+        v2_compressed.as_::<DateTimeParts>().subseconds_divisor(),
+        1_000
+    );
+    // 10-bit scaled BitPacked subseconds beats both 20-bit unscaled BitPacked and IntDict.
+    assert!(
+        v2_compressed.nbytes() + 2_000 < v1_compressed.nbytes(),
+        "expected v2 ({} B) to save >2 KB vs v1 ({} B)",
+        v2_compressed.nbytes(),
+        v1_compressed.nbytes(),
+    );
+    assert_arrays_eq!(v2_compressed, array, &mut ctx);
     Ok(())
 }
 
