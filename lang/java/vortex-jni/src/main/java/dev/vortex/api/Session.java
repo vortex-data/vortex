@@ -20,7 +20,7 @@ public final class Session {
     private final long pointer;
 
     private Session(long pointer) {
-        if (pointer <= 0) {
+        if (pointer == 0 || pointer == -1) {
             throw new IllegalArgumentException("invalid session pointer");
         }
         this.pointer = pointer;

@@ -37,7 +37,7 @@ public final class DataSource implements AutoCloseable {
     private boolean closed;
 
     private DataSource(Session session, long pointer) {
-        if (pointer <= 0) {
+        if (pointer == 0 || pointer == -1) {
             throw new IllegalArgumentException("invalid data source pointer");
         }
         this.session = Objects.requireNonNull(session, "session");

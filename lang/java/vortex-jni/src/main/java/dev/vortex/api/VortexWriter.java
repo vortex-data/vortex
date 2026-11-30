@@ -50,7 +50,7 @@ public final class VortexWriter implements AutoCloseable {
     private double finalCompressionRatio = 1.0;
 
     private VortexWriter(long pointer, Schema arrowSchema) {
-        if (pointer <= 0) {
+        if (pointer == 0 || pointer == -1) {
             throw new IllegalArgumentException("invalid writer pointer");
         }
         this.pointer = pointer;
@@ -188,7 +188,7 @@ public final class VortexWriter implements AutoCloseable {
                     // failure to open a writer as an IOException, as writeBatch and finish already do.
                     throw new IOException("failed to create writer for " + destination(), e);
                 }
-                if (pointer <= 0) {
+                if (pointer == 0 || pointer == -1) {
                     throw new IOException("failed to create writer for " + destination() + " (ptr=" + pointer + ")");
                 }
                 return new VortexWriter(pointer, arrowSchema);

@@ -29,7 +29,7 @@ public final class Partition {
     private final Cleaner.Cleanable cleanable;
 
     private Partition(Session session, long pointer) {
-        if (pointer <= 0) {
+        if (pointer == 0 || pointer == -1) {
             throw new IllegalArgumentException("invalid partition pointer");
         }
         this.session = session;

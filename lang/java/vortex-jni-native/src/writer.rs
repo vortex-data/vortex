@@ -71,6 +71,7 @@ use crate::RUNTIME;
 use crate::buffer::exported_buffer_addresses;
 use crate::buffer::import_buffers;
 use crate::errors::JNIError;
+use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
 use crate::file::extract_metadata;
 use crate::file::extract_properties;
@@ -206,10 +207,10 @@ impl NativeWriter {
         unsafe { Box::from_raw(pointer as *mut Self) }
     }
 
-    /// SAFETY: pointer must have been returned by [`Self::into_raw`] (or `<= 0`, which is
+    /// SAFETY: pointer must have been returned by [`Self::into_raw`] (or `0`/`-1`, which are
     /// rejected with an error).
     pub unsafe fn from_ptr<'a>(pointer: jlong) -> VortexResult<&'a Self> {
-        vortex_ensure!(pointer > 0, "invalid writer pointer");
+        vortex_ensure!(!is_invalid_handle(pointer), "invalid writer pointer");
         Ok(unsafe { &*(pointer as *const Self) })
     }
 
@@ -308,8 +309,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        if arrow_schema_addr <= 0 {
-            throw_runtime!("invalid arrow schema address");
+        if arrow_schema_addr == 0 {
+            throw_runtime!("null arrow schema address");
         }
 
         // Owned, so dropping it releases the exporter's copy as the C data interface requires.
@@ -373,8 +374,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        if arrow_schema_addr <= 0 {
-            throw_runtime!("invalid arrow schema address");
+        if arrow_schema_addr == 0 {
+            throw_runtime!("null arrow schema address");
         }
         if writable.is_null() {
             throw_runtime!("null writable");
@@ -415,18 +416,18 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_writeBatch(
     arrow_array_addr: jlong,
     arrow_schema_addr: jlong,
 ) -> jboolean {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return JNI_FALSE;
     }
 
     try_or_throw(&mut env, |_env| {
         // Take ownership of whichever non-null FFI structs were passed before validating so a
         // mixed-null call still releases the valid export as documented by `VortexWriter.writeBatch`.
-        let ffi_array = (arrow_array_addr > 0)
+        let ffi_array = (arrow_array_addr != 0)
             .then(|| unsafe { FFI_ArrowArray::from_raw(arrow_array_addr as *mut FFI_ArrowArray) });
         // Take the schema as well as the array. As the consumer, native code must release both, and dropping the
         // owned schema does that; borrowing it would leak the exporter's copy on every batch.
-        let ffi_schema = (arrow_schema_addr > 0).then(|| unsafe {
+        let ffi_schema = (arrow_schema_addr != 0).then(|| unsafe {
             FFI_ArrowSchema::from_raw(arrow_schema_addr as *mut FFI_ArrowSchema)
         });
         let Some(ffi_array) = ffi_array else {
@@ -518,13 +519,13 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_writeArray(
     writer_ptr: jlong,
     arrow_array_addr: jlong,
 ) -> jboolean {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return JNI_FALSE;
     }
 
     try_or_throw(&mut env, |_env| {
-        if arrow_array_addr <= 0 {
-            throw_runtime!("invalid arrow array address");
+        if arrow_array_addr == 0 {
+            throw_runtime!("null arrow array address");
         }
         let writer = unsafe { NativeWriter::from_ptr(writer_ptr) }?;
 
@@ -553,12 +554,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_writeBatchBuffers(
     arrow_array_addr: jlong,
     buffers: JObject,
 ) -> jboolean {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return JNI_FALSE;
     }
     try_or_throw(&mut env, |env| {
-        if arrow_array_addr <= 0 {
-            throw_runtime!("invalid arrow array address");
+        if arrow_array_addr == 0 {
+            throw_runtime!("null arrow array address");
         }
         if buffers.is_null() {
             throw_runtime!("null buffers");
@@ -585,7 +586,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_bytesWritten(
     _class: JClass,
     writer_ptr: jlong,
 ) -> jlong {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return -1;
     }
 
@@ -601,7 +602,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_bufferedBytes(
     _class: JClass,
     writer_ptr: jlong,
 ) -> jlong {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return -1;
     }
 
@@ -617,7 +618,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_estimatedSize(
     _class: JClass,
     writer_ptr: jlong,
 ) -> jlong {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return -1;
     }
 
@@ -633,7 +634,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_compressionRatio(
     _class: JClass,
     writer_ptr: jlong,
 ) -> jdouble {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return -1.0;
     }
 
@@ -653,7 +654,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_finish(
     writer_ptr: jlong,
     metadata: JObject,
 ) -> jobject {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return JObject::null().into_raw();
     }
     let writer = unsafe { NativeWriter::from_raw(writer_ptr) };
@@ -670,7 +671,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_close(
     _class: JClass,
     writer_ptr: jlong,
 ) {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return;
     }
     let writer = unsafe { NativeWriter::from_raw(writer_ptr) };
@@ -687,7 +688,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_abort(
     _class: JClass,
     writer_ptr: jlong,
 ) {
-    if writer_ptr <= 0 {
+    if is_invalid_handle(writer_ptr) {
         return;
     }
     // SAFETY: `writer_ptr` was returned by `NativeWriter::into_raw` and has not yet been consumed
@@ -704,7 +705,7 @@ mod tests {
     use super::NativeWriter;
 
     #[test]
-    fn test_writer_from_ptr_rejects_null_and_negative_pointers() {
+    fn test_writer_from_ptr_rejects_invalid_sentinel_pointers() {
         assert!(unsafe { NativeWriter::from_ptr(0) }.is_err());
         assert!(unsafe { NativeWriter::from_ptr(-1) }.is_err());
     }

@@ -100,16 +100,17 @@ use vortex_spatial::scalar_fn::length::SpatialLength;
 use vortex_spatial::scalar_fn::make_line::SpatialMakeLine;
 
 use crate::errors::JNIError;
+use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
 
 fn into_raw(expr: Expression) -> jlong {
     Box::into_raw(Box::new(expr)) as jlong
 }
 
-/// SAFETY: pointer must originate from [`into_raw`] and not yet be freed (or `<= 0`, which is
+/// SAFETY: pointer must originate from [`into_raw`] and not yet be freed (or `0`/`-1`, which are
 /// rejected with an error).
 pub(crate) unsafe fn expr_ref<'a>(ptr: jlong) -> VortexResult<&'a Expression> {
-    vortex_ensure!(ptr > 0, "invalid expression pointer");
+    vortex_ensure!(!is_invalid_handle(ptr), "invalid expression pointer");
     Ok(unsafe { &*(ptr as *const Expression) })
 }
 
@@ -168,7 +169,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_free(
     _class: JClass,
     pointer: jlong,
 ) {
-    if pointer <= 0 {
+    if is_invalid_handle(pointer) {
         return;
     }
     // SAFETY: pointer was created via `into_raw` above.
@@ -1289,7 +1290,7 @@ mod tests {
     use crate::errors::JNIError;
 
     #[test]
-    fn test_expr_ref_rejects_null_and_negative_pointers() {
+    fn test_expr_ref_rejects_invalid_sentinel_pointers() {
         assert!(unsafe { expr_ref(0) }.is_err());
         assert!(unsafe { expr_ref(-1) }.is_err());
     }

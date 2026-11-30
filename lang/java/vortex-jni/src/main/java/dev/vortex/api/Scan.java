@@ -36,7 +36,7 @@ public final class Scan implements Iterator<Partition>, AutoCloseable {
     private boolean closed;
 
     private Scan(Session session, long pointer) {
-        if (pointer <= 0) {
+        if (pointer == 0 || pointer == -1) {
             throw new IllegalArgumentException("invalid scan pointer");
         }
         this.session = session;
@@ -89,7 +89,8 @@ public final class Scan implements Iterator<Partition>, AutoCloseable {
                 nextPartitionPointer.set(NativeScan.nextPartition(pointer));
                 primed = true;
             }
-            return nextPartitionPointer.get() > 0;
+            long nextPtr = nextPartitionPointer.get();
+            return nextPtr != 0 && nextPtr != -1;
         } finally {
             Reference.reachabilityFence(this);
         }

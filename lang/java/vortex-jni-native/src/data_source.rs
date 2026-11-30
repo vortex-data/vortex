@@ -34,6 +34,7 @@ use vortex::scan::DataSourceRef;
 use vortex_arrow::ArrowSessionExt;
 
 use crate::RUNTIME;
+use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
 use crate::file::extract_properties;
 use crate::io::JavaFileSystem;
@@ -51,10 +52,10 @@ impl NativeDataSource {
         Box::into_raw(self) as jlong
     }
 
-    /// SAFETY: pointer must have been returned from [`Self::into_raw`] (or `<= 0`, which is
+    /// SAFETY: pointer must have been returned from [`Self::into_raw`] (or `0`/`-1`, which are
     /// rejected with an error).
     pub(crate) unsafe fn from_ptr<'a>(ptr: jlong) -> VortexResult<&'a Self> {
-        vortex_ensure!(ptr > 0, "invalid data source pointer");
+        vortex_ensure!(!is_invalid_handle(ptr), "invalid data source pointer");
         Ok(unsafe { &*(ptr as *const Self) })
     }
 
@@ -187,7 +188,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_free(
     _class: JClass,
     pointer: jlong,
 ) {
-    if pointer <= 0 {
+    if is_invalid_handle(pointer) {
         return;
     }
     drop(unsafe { Box::from_raw(pointer as *mut NativeDataSource) });
@@ -203,8 +204,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_arrowSchema(
     schema_addr: jlong,
 ) {
     try_or_throw(&mut env, |_| {
-        if schema_addr <= 0 {
-            throw_runtime!("invalid arrow schema address");
+        if schema_addr == 0 {
+            throw_runtime!("null arrow schema address");
         }
         let session = unsafe { session_ref(session_ptr) }?;
         let ds = unsafe { NativeDataSource::from_ptr(pointer) }?;
@@ -264,7 +265,7 @@ mod tests {
     use super::NativeDataSource;
 
     #[test]
-    fn test_data_source_from_ptr_rejects_null_and_negative_pointers() {
+    fn test_data_source_from_ptr_rejects_invalid_sentinel_pointers() {
         assert!(unsafe { NativeDataSource::from_ptr(0) }.is_err());
         assert!(unsafe { NativeDataSource::from_ptr(-1) }.is_err());
     }

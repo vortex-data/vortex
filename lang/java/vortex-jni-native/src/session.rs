@@ -19,6 +19,7 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
 
 use crate::RUNTIME;
+use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
 
 /// Constructs a fresh [`VortexSession`] bound to the JNI-shared tokio runtime and returns
@@ -33,10 +34,10 @@ pub(crate) fn new_session() -> Box<VortexSession> {
     Box::new(session)
 }
 
-/// SAFETY: caller must pass a pointer previously returned by [`new_session`] (or `<= 0`, which is
-/// rejected with an error).
+/// SAFETY: caller must pass a pointer previously returned by [`new_session`] (or `0`/`-1`, which
+/// are rejected with an error).
 pub(crate) unsafe fn session_ref<'a>(ptr: jlong) -> VortexResult<&'a VortexSession> {
-    vortex_ensure!(ptr > 0, "invalid session pointer");
+    vortex_ensure!(!is_invalid_handle(ptr), "invalid session pointer");
     Ok(unsafe { &*(ptr as *const VortexSession) })
 }
 
@@ -54,7 +55,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeSession_free(
     _class: JClass,
     pointer: jlong,
 ) {
-    if pointer <= 0 {
+    if is_invalid_handle(pointer) {
         return;
     }
     // SAFETY: pointer must have been created by `newSession` and not yet freed.
@@ -96,7 +97,7 @@ mod tests {
     use super::session_ref;
 
     #[test]
-    fn test_session_ref_rejects_null_and_negative_pointers() {
+    fn test_session_ref_rejects_invalid_sentinel_pointers() {
         assert!(unsafe { session_ref(0) }.is_err());
         assert!(unsafe { session_ref(-1) }.is_err());
     }

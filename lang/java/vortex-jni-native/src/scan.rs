@@ -53,6 +53,7 @@ use crate::POOL;
 use crate::RUNTIME;
 use crate::arrow_compat::rebase_offsets;
 use crate::data_source::NativeDataSource;
+use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
 use crate::expression::expr_ref;
 use crate::session::session_ref;
@@ -246,7 +247,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeScan_free(
     _class: JClass,
     pointer: jlong,
 ) {
-    if pointer <= 0 {
+    if is_invalid_handle(pointer) {
         return;
     }
     drop(unsafe { Box::from_raw(pointer as *mut NativeScan) });
@@ -263,11 +264,11 @@ pub extern "system" fn Java_dev_vortex_jni_NativeScan_arrowSchema(
 ) {
     try_or_throw(&mut env, |_| {
         let session = unsafe { session_ref(session_ptr) }?;
-        if pointer <= 0 {
+        if is_invalid_handle(pointer) {
             throw_runtime!("invalid scan pointer");
         }
-        if schema_addr <= 0 {
-            throw_runtime!("invalid arrow schema address");
+        if schema_addr == 0 {
+            throw_runtime!("null arrow schema address");
         }
         let scan = unsafe { &*(pointer as *const NativeScan) };
         let NativeScan::Pending(scan, _) = scan else {
@@ -291,7 +292,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeScan_partitionCount(
     out: JLongArray,
 ) {
     try_or_throw(&mut env, |env| {
-        if pointer <= 0 {
+        if is_invalid_handle(pointer) {
             throw_runtime!("invalid scan pointer");
         }
         let scan = unsafe { &*(pointer as *const NativeScan) };
@@ -316,7 +317,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeScan_nextPartition(
     pointer: jlong,
 ) -> jlong {
     try_or_throw(&mut env, |_| unsafe {
-        if pointer <= 0 {
+        if is_invalid_handle(pointer) {
             throw_runtime!("invalid scan pointer");
         }
         let slot = pointer as *mut NativeScan;
@@ -355,7 +356,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativePartition_free(
     _class: JClass,
     pointer: jlong,
 ) {
-    if pointer <= 0 {
+    if is_invalid_handle(pointer) {
         return;
     }
     drop(unsafe { Box::from_raw(pointer as *mut NativePartition) });
@@ -370,7 +371,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativePartition_rowCount(
     out: JLongArray,
 ) {
     try_or_throw(&mut env, |env| {
-        if pointer <= 0 {
+        if is_invalid_handle(pointer) {
             throw_runtime!("invalid partition pointer");
         }
         let partition = unsafe { &*(pointer as *const NativePartition) };
@@ -400,7 +401,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativePartition_scanArrow(
     partition_ptr: jlong,
     stream_addr: jlong,
 ) {
-    if partition_ptr <= 0 {
+    if is_invalid_handle(partition_ptr) {
         try_or_throw::<_, ()>(&mut env, |_| throw_runtime!("invalid partition pointer"));
         return;
     }
@@ -409,8 +410,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativePartition_scanArrow(
 
     try_or_throw(&mut env, |_| {
         let session = unsafe { session_ref(session_ptr) }?.clone();
-        if stream_addr <= 0 {
-            throw_runtime!("invalid arrow stream address");
+        if stream_addr == 0 {
+            throw_runtime!("null arrow stream address");
         }
 
         let (partition, split_concurrency) = match partition {
@@ -540,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn build_scan_request_rejects_negative_expression_pointers() {
+    fn build_scan_request_rejects_sentinel_expression_pointers() {
         assert!(
             super::build_scan_request(-1, 0, false, 0, false, 0, &[], &[], 0, false, 0, false, 0)
                 .is_err()

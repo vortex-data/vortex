@@ -28,7 +28,7 @@ public final class Expression {
     private final long pointer;
 
     private Expression(long pointer) {
-        if (pointer <= 0) {
+        if (pointer == 0 || pointer == -1) {
             throw new IllegalArgumentException("invalid expression pointer");
         }
         this.pointer = pointer;
