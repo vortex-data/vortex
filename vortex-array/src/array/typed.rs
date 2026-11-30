@@ -24,6 +24,7 @@ use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayId;
 use crate::array::ArrayView;
 use crate::array::VTable;
@@ -150,14 +151,41 @@ impl<'a, V: VTable> BorrowArraySlots<'a, V> for ArrayView<'a, V> {
     }
 }
 // =============================================================================
-// ArrayData<V> — the concrete type stored inside Arc<dyn DynArrayData>
+// ArrayData<V> — an encoding's vtable and data, without children
 // =============================================================================
 
-/// A VTable and its instance data, this can be type-erased to [`DynArrayData`](DynArrayData).
-#[doc(hidden)]
-pub(crate) struct ArrayData<V: VTable> {
+/// An encoding's vtable and its data: an array node without its children, length or dtype.
+///
+/// This is the array counterpart of
+/// [`TypedScalarFnInstance`](crate::scalar_fn::TypedScalarFnInstance), a scalar function's
+/// vtable and options. Every array holds one; [`ArrayRef::array_data`] returns it erased, and
+/// [`new`](Self::new) builds one with no array at all. Erase it with [`erased`](Self::erased)
+/// to obtain an [`ArrayDataRef`].
+pub struct ArrayData<V: VTable> {
     pub(crate) vtable: V,
     pub(crate) data: V::TypedArrayData,
+}
+
+impl<V: VTable> ArrayData<V> {
+    /// Pairs `vtable` with its `data`.
+    pub fn new(vtable: V, data: V::TypedArrayData) -> Self {
+        Self { vtable, data }
+    }
+
+    /// Returns the vtable.
+    pub fn vtable(&self) -> &V {
+        &self.vtable
+    }
+
+    /// Returns the encoding's data.
+    pub fn data(&self) -> &V::TypedArrayData {
+        &self.data
+    }
+
+    /// Erases the encoding, returning an [`ArrayDataRef`].
+    pub fn erased(self) -> ArrayDataRef {
+        ArrayDataRef::new(self)
+    }
 }
 
 impl<V: VTable> ArrayInner<ArrayData<V>> {
