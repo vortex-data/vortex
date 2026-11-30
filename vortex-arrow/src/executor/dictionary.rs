@@ -12,7 +12,6 @@ use arrow_array::types::*;
 use arrow_buffer::ArrowNativeType;
 use arrow_schema::DataType;
 use arrow_schema::Field;
-use arrow_schema::TimeUnit as ArrowTimeUnit;
 use vortex_array::AnyCanonical;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -408,46 +407,23 @@ fn decode_to_dictionary<K: ArrowDictionaryKeyType>(
     };
     // Arrow hides this functionality inside the cast module!
     let array = array.execute_arrow_with_options(Some(values_field), options, ctx)?;
-    if let DataType::Duration(unit) = values_field.data_type() {
-        // `arrow_cast`'s dictionary packing omits `Duration`, even though Arrow Duration arrays
-        // have identical `i64` physical layout to `Int64`. Pack as `Int64` and reinterpret the
-        // dictionary values back to `Duration` without copying.
-        let i64_values: ArrowArrayRef = Arc::new(match unit {
-            ArrowTimeUnit::Second => array
-                .as_primitive::<DurationSecondType>()
-                .reinterpret_cast::<Int64Type>(),
-            ArrowTimeUnit::Millisecond => array
-                .as_primitive::<DurationMillisecondType>()
-                .reinterpret_cast::<Int64Type>(),
-            ArrowTimeUnit::Microsecond => array
-                .as_primitive::<DurationMicrosecondType>()
-                .reinterpret_cast::<Int64Type>(),
-            ArrowTimeUnit::Nanosecond => array
-                .as_primitive::<DurationNanosecondType>()
-                .reinterpret_cast::<Int64Type>(),
-        });
+    if matches!(values_field.data_type(), DataType::Duration(_)) {
+        // `arrow_cast` does not pack `Duration` directly into a dictionary, even though it
+        // shares `Int64`'s physical layout. Reinterpret to `Int64`, pack, and reinterpret the
+        // deduplicated dictionary values back to `Duration`.
+        let i64_values = arrow_cast::cast(&array, &DataType::Int64)?;
         let i64_dict = arrow_cast::cast(
             &i64_values,
             &DataType::Dictionary(Box::new(K::DATA_TYPE), Box::new(DataType::Int64)),
         )?;
-        let i64_dict = i64_dict.as_dictionary::<K>();
-        let values_i64 = i64_dict.values().as_primitive::<Int64Type>();
-        let duration_values: ArrowArrayRef = match unit {
-            ArrowTimeUnit::Second => Arc::new(values_i64.reinterpret_cast::<DurationSecondType>()),
-            ArrowTimeUnit::Millisecond => {
-                Arc::new(values_i64.reinterpret_cast::<DurationMillisecondType>())
-            }
-            ArrowTimeUnit::Microsecond => {
-                Arc::new(values_i64.reinterpret_cast::<DurationMicrosecondType>())
-            }
-            ArrowTimeUnit::Nanosecond => {
-                Arc::new(values_i64.reinterpret_cast::<DurationNanosecondType>())
-            }
-        };
-        return Ok(Arc::new(DictionaryArray::<K>::try_new(
-            i64_dict.keys().clone(),
-            duration_values,
-        )?));
+        return arrow_cast::cast(
+            &i64_dict,
+            &DataType::Dictionary(
+                Box::new(K::DATA_TYPE),
+                Box::new(values_field.data_type().clone()),
+            ),
+        )
+        .map_err(VortexError::from);
     }
     arrow_cast::cast(
         &array,
@@ -1040,6 +1016,32 @@ mod tests {
         assert_eq!(exported.data_type(), field.data_type());
         // Arrow packs Duration values into a deduplicated dictionary rather than joining 140k rows.
         assert_eq!(exported.as_any_dictionary().values().len(), 3);
+
+        let imported = SESSION.arrow().from_arrow_array(exported, &field)?;
+        vortex_array::assert_arrays_eq!(imported, source, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn plain_duration_exports_to_arrow_dictionary() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let source = ExtensionArray::try_new(
+            Duration::new(TimeUnit::Milliseconds, Nullable).erased(),
+            PrimitiveArray::from_option_iter([Some(10i64), None, Some(10), Some(20)]).into_array(),
+        )?
+        .into_array();
+
+        let field = Field::new(
+            "duration_dict",
+            dict_type(
+                DataType::Int32,
+                DataType::Duration(ArrowTimeUnit::Millisecond),
+            ),
+            true,
+        );
+        let exported = source.clone().execute_arrow(Some(&field), &mut ctx)?;
+        assert_eq!(exported.data_type(), field.data_type());
+        assert_eq!(exported.as_any_dictionary().values().len(), 2);
 
         let imported = SESSION.arrow().from_arrow_array(exported, &field)?;
         vortex_array::assert_arrays_eq!(imported, source, &mut ctx);
