@@ -56,7 +56,7 @@ pub(super) fn ensure_positions(
     array: ArrayView<'_, Patched>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
-    if !array.positions_checked.load(Ordering::Relaxed) {
+    if !array.checked_positions() {
         visit_array_chunks(array, ctx, |_, _| {})?;
     }
     Ok(())
@@ -123,7 +123,7 @@ pub(super) fn visit_positions(
     starts: &[impl ToPrimitive],
     mut visit: impl FnMut(usize, &[u16]),
 ) -> VortexResult<()> {
-    let validate = !array.positions_checked.load(Ordering::Relaxed);
+    let validate = !array.checked_positions();
     let offset = array.offset;
     let end = offset + array.len(); // Checked when validating the array shape.
     let first_chunk = offset / PATCH_CHUNK_SIZE;
@@ -154,7 +154,7 @@ pub(super) fn visit_positions(
         start = stop;
     }
     if validate {
-        array.positions_checked.store(true, Ordering::Relaxed);
+        array.share_position_check().store(true, Ordering::Relaxed);
     }
     Ok(())
 }

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::sync::atomic::Ordering;
-
 use vortex_error::VortexResult;
 
 use crate::ArrayView;
@@ -28,18 +26,22 @@ impl ValidityVTable<Patched> for Patched {
             (Validity::NonNullable, Validity::NonNullable) => Ok(Validity::NonNullable),
             (Validity::AllValid, Validity::AllValid) => Ok(Validity::AllValid),
             (Validity::AllInvalid, Validity::AllInvalid) => Ok(Validity::AllInvalid),
-            (base, replacements) => Ok(Validity::Array(
-                Patched::from_relative(
+            (base, replacements) => {
+                let projected = Patched::from_relative(
                     base.to_array(array.len()),
                     array.patch_indices().clone(),
                     replacements.to_array(array.patch_values().len()),
                     array.patch_chunk_offsets().clone(),
                     array.offset,
                     PatchStrategy::Bool(BoolPatchStrategy::Replace),
-                    array.positions_checked.load(Ordering::Relaxed),
-                )?
-                .into_array(),
-            )),
+                    false,
+                )?;
+                // Both arrays use identical position children and cover the same physical rows.
+                projected
+                    .positions_checked
+                    .store(Some(array.share_position_check()));
+                Ok(Validity::Array(projected.into_array()))
+            }
         }
     }
 }

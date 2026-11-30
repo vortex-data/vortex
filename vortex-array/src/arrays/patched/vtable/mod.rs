@@ -8,8 +8,6 @@ mod slice;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::Ordering;
-
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
@@ -102,7 +100,7 @@ impl VTable for Patched {
         vortex_ensure_eq!(slots.lane_offsets.len(), chunks);
         // Safe construction can pair cloned metadata with different children. Validate their
         // contents on first use, independently of the source array.
-        data.positions_checked.store(false, Ordering::Relaxed);
+        data.positions_checked.store(None);
         Ok(())
     }
 
@@ -140,7 +138,6 @@ impl VTable for Patched {
             let array =
                 require_child!(array, array.patch_values(), PatchedSlots::PATCH_VALUES => Bool);
             let array = require_spine!(array, array.inner(), PatchedSlots::INNER => Bool);
-            let validity = array.validity()?;
             let values = array.patch_values().as_::<Bool>();
             let replacement_bits = values.bit_buffer_view();
             let mut first = 0;
@@ -163,7 +160,7 @@ impl VTable for Patched {
                 }
             })?;
             return Ok(ExecutionResult::done(
-                BoolArray::new(output.freeze(), validity).into_array(),
+                BoolArray::new(output.freeze(), array.validity()?).into_array(),
             ));
         }
         let array =
@@ -195,7 +192,7 @@ impl VTable for Patched {
             .execute::<PrimitiveArray>(ctx)?
             .to_buffer::<u16>();
         let offsets = decode_sorted_positions(array.patch_chunk_offsets(), ctx)?;
-        if !array.positions_checked.load(Ordering::Relaxed) {
+        if !array.checked_positions() {
             visit_positions(array, &indices, &offsets, |_, _| {})?;
         }
         let values = array

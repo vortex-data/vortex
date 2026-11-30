@@ -4,9 +4,11 @@
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use arc_swap::ArcSwapOption;
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -117,7 +119,7 @@ impl PatchStrategy {
 pub struct PatchedData {
     pub(super) offset: usize,
     pub(super) strategy: PatchStrategy,
-    pub(super) positions_checked: AtomicBool,
+    pub(super) positions_checked: ArcSwapOption<AtomicBool>,
 }
 
 impl Clone for PatchedData {
@@ -125,8 +127,29 @@ impl Clone for PatchedData {
         Self {
             offset: self.offset,
             strategy: self.strategy,
-            positions_checked: AtomicBool::new(self.positions_checked.load(Ordering::Relaxed)),
+            positions_checked: ArcSwapOption::from(self.positions_checked.load_full()),
         }
+    }
+}
+
+impl PatchedData {
+    pub(super) fn checked_positions(&self) -> bool {
+        self.positions_checked
+            .load()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// Install one shared flag even if two threads project validity before either has validated.
+    pub(super) fn share_position_check(&self) -> Arc<AtomicBool> {
+        if let Some(flag) = self.positions_checked.load_full() {
+            return flag;
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let previous = self
+            .positions_checked
+            .compare_and_swap(&None::<Arc<AtomicBool>>, Some(flag.clone()));
+        previous.as_ref().cloned().unwrap_or(flag)
     }
 }
 
@@ -291,7 +314,7 @@ impl Patched {
         let data = PatchedData {
             offset,
             strategy,
-            positions_checked: AtomicBool::new(false),
+            positions_checked: ArcSwapOption::empty(),
         };
         let slots = PatchedSlots {
             inner,
@@ -301,9 +324,11 @@ impl Patched {
         };
         let array =
             Array::try_from_parts(ArrayParts::new(Self, dtype, len, data, slots.into_slots()))?;
-        array
-            .positions_checked
-            .store(positions_checked, Ordering::Relaxed);
+        if positions_checked {
+            array
+                .positions_checked
+                .store(Some(Arc::new(AtomicBool::new(true))));
+        }
         Ok(array)
     }
 }

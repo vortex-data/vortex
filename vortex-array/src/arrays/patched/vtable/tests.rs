@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
 use rstest::rstest;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
+use crate::Array;
 use crate::ArrayContext;
 use crate::ArrayDeserialization;
 use crate::ArrayPlugin;
@@ -22,6 +27,7 @@ use crate::arrays::patched::PatchStrategy;
 use crate::arrays::patched::Patched;
 use crate::arrays::patched::PatchedArrayExt;
 use crate::arrays::patched::PatchedArraySlotsExt;
+use crate::arrays::patched::PatchedSlots;
 use crate::arrays::slice::SliceKernel;
 use crate::assert_arrays_eq;
 use crate::builtins::ArrayBuiltins;
@@ -322,6 +328,48 @@ fn validity_projects_shared_positions_before_materializing() -> VortexResult<()>
     let expected =
         BoolArray::from_iter((1..2050).map(|i| matches!(i, 1 | 2049) || (i != 1024 && i % 2 == 0)));
     assert_arrays_eq!(read.execute::<BoolArray>(&mut ctx)?, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn validity_probes_share_validation_only_for_the_same_positions() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    let mut ctx = session.create_execution_ctx();
+    let base = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array();
+    let values = PrimitiveArray::from_option_iter([None, Some(2i32)]).into_array();
+    let patches = Patches::new(3, 0, buffer![0u16, 1].into_array(), values, None, &mut ctx)?;
+    let original = Patched::from_array_and_patches(base, &patches, &mut ctx)?.into_array();
+    let wire = Patched.serialize(&original, &session)?.unwrap();
+    let read = Patched
+        .deserialize(
+            ArrayDeserialization::new(
+                wire.serialized_id,
+                original.dtype(),
+                original.len(),
+                &wire.metadata,
+                &[],
+                &wire.children,
+            ),
+            &session,
+        )?
+        .downcast::<Patched>();
+    let projection = read.validity()?.into_array().unwrap().downcast::<Patched>();
+    let checked = read.share_position_check();
+    assert!(Arc::ptr_eq(&checked, &projection.share_position_check()));
+    assert!(!checked.load(Ordering::Relaxed));
+    assert!(!read.is_valid(0, &mut ctx)?);
+    assert!(checked.load(Ordering::Relaxed));
+    assert!(read.is_valid(1, &mut ctx)?);
+
+    // Reusing even the original owned metadata with different indices must detach the flag.
+    let mut parts = projection
+        .try_into_parts()
+        .map_err(|_| vortex_err!("Expected uniquely owned projection"))?;
+    parts.slots[PatchedSlots::PATCH_INDICES] = Some(buffer![1u16, 0].into_array());
+    let rebuilt = Array::try_from_parts(parts)?;
+    assert!(!rebuilt.checked_positions());
+    assert!(checked.load(Ordering::Relaxed));
+    assert!(rebuilt.execute_scalar(0, &mut ctx).is_err());
     Ok(())
 }
 
