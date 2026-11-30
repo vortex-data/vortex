@@ -157,11 +157,13 @@ fn draw_float_widen(
             let edges = f16_edges();
             let values: Vec<f16> = (0..len)
                 .map(|_| {
-                    if tc.draw(gs::booleans()) {
+                    let v = if tc.draw(gs::booleans()) {
                         tc.draw(gs::sampled_from(&edges))
                     } else {
                         f16::from_bits(tc.draw(gs::integers::<u16>()))
-                    }
+                    };
+                    // `WidenArray` forbids signaling/negative/non-canonical NaNs in float children.
+                    if v.is_nan() { f16::NAN } else { v }
                 })
                 .collect();
             PrimitiveArray::new(Buffer::from(values), validity)
@@ -170,11 +172,12 @@ fn draw_float_widen(
             let edges = f32_edges();
             let values: Vec<f32> = (0..len)
                 .map(|_| {
-                    if tc.draw(gs::booleans()) {
+                    let v = if tc.draw(gs::booleans()) {
                         tc.draw(gs::sampled_from(&edges))
                     } else {
                         f32::from_bits(tc.draw(gs::integers::<u32>()))
-                    }
+                    };
+                    if v.is_nan() { f32::NAN } else { v }
                 })
                 .collect();
             PrimitiveArray::new(Buffer::from(values), validity)
@@ -237,7 +240,7 @@ fn draw_float_scalar(tc: &TestCase, child_ptype: PType, logical_ptype: PType) ->
 }
 
 #[hegel::test(test_cases = 50, print_blob = true)]
-fn prop_encode_float_bit_exact(tc: TestCase) {
+fn test_encode_float_bit_exact_prop(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let f16_e = f16_edges();
     let f32_e = f32_edges();
@@ -337,7 +340,7 @@ fn prop_encode_float_bit_exact(tc: TestCase) {
 }
 
 #[hegel::test(test_cases = 50, print_blob = true)]
-fn prop_float_compare_matches_canonical(tc: TestCase) {
+fn test_float_compare_matches_canonical_prop(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let (child_ptype, logical_ptype) = draw_float_pair(&tc);
     let len = tc.draw(gs::integers::<usize>().min_value(0).max_value(24));
@@ -405,7 +408,7 @@ fn prop_float_compare_matches_canonical(tc: TestCase) {
 }
 
 #[hegel::test(test_cases = 50, print_blob = true)]
-fn prop_float_cast_and_fill_null(tc: TestCase) {
+fn test_float_cast_and_fill_null_prop(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let (child_ptype, logical_ptype) = draw_float_pair(&tc);
     let len = tc.draw(gs::integers::<usize>().min_value(0).max_value(24));
@@ -451,13 +454,47 @@ fn prop_float_cast_and_fill_null(tc: TestCase) {
         (Err(err), Ok(_)) => panic!("widen cast failed where canonical succeeded: {err}"),
     }
 
-    // FillNull with a non-null drawn scalar matches canonical.
+    // FillNull with a non-null drawn scalar matches canonical and preserves narrow storage.
     let (fill_value, _) = draw_float_scalar(&tc, child_ptype, logical_ptype);
+    let has_nulls = !array.all_valid(&mut ctx).vortex_expect("all_valid");
+    let all_null = array.all_invalid(&mut ctx).vortex_expect("all_invalid");
     let filled = array
         .fill_null(fill_value.clone())
         .vortex_expect("fill_null")
         .optimize_ctx(&SESSION)
         .vortex_expect("optimize");
+    if has_nulls && !all_null {
+        let expected_stored = match (child_ptype, logical_ptype) {
+            (PType::F16, PType::F64) => {
+                let v = fill_value.as_primitive().as_::<f64>().vortex_expect("f64");
+                if oracle_f64_fits_f16(v) {
+                    PType::F16
+                } else if oracle_f64_fits_f32(v) {
+                    PType::F32
+                } else {
+                    PType::F64
+                }
+            }
+            (PType::F32, PType::F64) => {
+                let v = fill_value.as_primitive().as_::<f64>().vortex_expect("f64");
+                if oracle_f64_fits_f32(v) {
+                    PType::F32
+                } else {
+                    PType::F64
+                }
+            }
+            (PType::F16, PType::F32) => {
+                let v = fill_value.as_primitive().as_::<f32>().vortex_expect("f32");
+                if oracle_f32_fits_f16(v) {
+                    PType::F16
+                } else {
+                    PType::F32
+                }
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(stored_ptype(&filled), expected_stored);
+    }
     let expected = canonical_array
         .fill_null(fill_value)
         .vortex_expect("canonical fill_null");
@@ -465,7 +502,7 @@ fn prop_float_cast_and_fill_null(tc: TestCase) {
 }
 
 #[hegel::test(test_cases = 50, print_blob = true)]
-fn prop_float_numeric_and_aggregates(tc: TestCase) {
+fn test_float_numeric_and_aggregates_prop(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let (child_ptype, logical_ptype) = draw_float_pair(&tc);
     let len = tc.draw(gs::integers::<usize>().min_value(0).max_value(24));
@@ -483,7 +520,7 @@ fn prop_float_numeric_and_aggregates(tc: TestCase) {
     assert_arrays_eq!(
         lhs.numeric(rhs.clone(), op).vortex_expect("numeric"),
         canonical_lhs
-            .numeric(canonical_rhs, op)
+            .numeric(canonical_rhs.clone(), op)
             .vortex_expect("canonical numeric"),
         &mut ctx
     );
@@ -515,6 +552,14 @@ fn prop_float_numeric_and_aggregates(tc: TestCase) {
         expected_acc
             .accumulate(&canonical_lhs, &mut ctx)
             .vortex_expect("expected accum");
+        if rhs.dtype() == lhs.dtype() {
+            actual_acc
+                .accumulate(&rhs, &mut ctx)
+                .vortex_expect("accum chunk 2");
+            expected_acc
+                .accumulate(&canonical_rhs, &mut ctx)
+                .vortex_expect("expected accum chunk 2");
+        }
         assert_eq!(
             actual_acc.finish().vortex_expect("finish"),
             expected_acc.finish().vortex_expect("expected finish")
