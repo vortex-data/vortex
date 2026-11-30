@@ -372,7 +372,7 @@ fn check_between<F: BoundaryFloat>(tc: &TestCase) -> VortexResult<()> {
 
 /// ALP scalar comparison matches comparing the decoded primitive array across exponents, integer
 /// limits, precision plateaus, ULP neighbors, non-finites, array nulls, and patches.
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[hegel::test(test_cases = 100, print_blob = true)]
 fn compare_matches_canonical_at_boundaries(tc: TestCase) {
     if tc.draw(gs::booleans()) {
         check_compare::<f32>(&tc)
@@ -384,7 +384,7 @@ fn compare_matches_canonical_at_boundaries(tc: TestCase) {
 
 /// ALP between matches between over the decoded primitive array across exponents, integer limits,
 /// precision plateaus, ULP neighbors, non-finites, array nulls, and patches.
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[hegel::test(test_cases = 100, print_blob = true)]
 fn between_matches_canonical_at_boundaries(tc: TestCase) {
     if tc.draw(gs::booleans()) {
         check_between::<f32>(&tc)

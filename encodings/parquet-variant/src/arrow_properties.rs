@@ -107,7 +107,7 @@ fn empty_arrow_transport(#[values(false, true)] nullable: bool) -> VortexResult<
     check_containers(empty, &mut ctx)
 }
 
-#[hegel::test(test_cases = 25, print_blob = true)]
+#[hegel::test(test_cases = 100, print_blob = true)]
 fn arrow_transport(tc: TestCase) {
     check_variant_round_trip(&tc)
         .vortex_expect("Arrow transport must preserve Variant dtype and values");
