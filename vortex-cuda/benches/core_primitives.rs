@@ -17,8 +17,9 @@ use criterion::Criterion;
 use criterion::Throughput;
 use mimalloc::MiMalloc;
 use vortex_cuda_driver::CudaContext;
-use vortex_cuda_driver::CudaSlice;
 use vortex_cuda_driver::CudaStream;
+use vortex_cuda_driver::DriverError;
+use vortex_cuda_driver::HostSlice;
 use vortex_cuda_driver::SyncOnDrop;
 use vortex_cuda_driver::device;
 use vortex_cuda_driver::mem_pool;
@@ -70,32 +71,42 @@ struct CudaHostBuffer {
 impl CudaHostBuffer {
     fn alloc(ctx: &Arc<CudaContext>, len: usize, flags: u32) -> Self {
         ctx.bind_to_thread().expect("bind cuda context");
-        // SAFETY: The owning context is bound, and `Drop` frees the allocation.
         let ptr = unsafe { memory::malloc_host(len, flags) }.expect("allocate cuda host buffer");
-        let ptr = ptr.cast::<u8>();
-        // SAFETY: The allocation is writable for `len` bytes.
-        unsafe { ptr.write_bytes(0xA5, len) };
         Self {
             ctx: Arc::clone(ctx),
-            ptr,
+            ptr: ptr.cast(),
             len,
         }
     }
 
-    /// Runs CPU work between enqueueing the copy and waiting for it.
-    fn copy_to(
-        &self,
-        stream: &Arc<CudaStream>,
-        target: &mut CudaSlice<u8>,
-        while_copying: impl FnOnce(),
-    ) {
-        // SAFETY: `alloc` initializes all bytes, and `self` owns the allocation.
-        let source = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
-        let wait = SyncOnDrop::wait_for(stream);
-        // SAFETY: The guard waits on this stream before the borrow ends, including on unwind.
-        unsafe { stream.memcpy_htod_async(source, target) }.expect("memcpy_htod_async");
-        while_copying();
-        wait.finish().expect("synchronize stream");
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl HostSlice<u8> for CudaHostBuffer {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    unsafe fn stream_synced_slice<'a>(
+        &'a self,
+        _stream: &'a CudaStream,
+    ) -> Result<(&'a [u8], SyncOnDrop<'a>), DriverError> {
+        Ok((
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) },
+            SyncOnDrop::none(),
+        ))
+    }
+
+    unsafe fn stream_synced_mut_slice<'a>(
+        &'a mut self,
+        _stream: &'a CudaStream,
+    ) -> Result<(&'a mut [u8], SyncOnDrop<'a>), DriverError> {
+        Ok((
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) },
+            SyncOnDrop::none(),
+        ))
     }
 }
 
@@ -295,13 +306,15 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                 match flags {
                     Some(flags) => b.iter_batched(
                         || {
-                            let source = CudaHostBuffer::alloc(&cuda_ctx, size, flags);
+                            let mut source = CudaHostBuffer::alloc(&cuda_ctx, size, flags);
+                            source.as_mut_slice().fill(0xA5);
                             let dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            source.copy_to(&stream, &mut dest, || {});
+                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
+                            stream.synchronize().expect("synchronize stream");
                         },
                         BatchSize::PerIteration,
                     ),
@@ -327,7 +340,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
     copy_group.finish();
 
     // Measures host-to-device copy with a fixed CPU-side workload between enqueue
-    // and synchronization. Pinned host memory should let memcpy_htod_async return after
+    // and synchronization. Pinned host memory should let memcpy_htod return after
     // enqueueing the DMA, so more of the CPU work can overlap the transfer.
     let mut overlap_group = c.benchmark_group(
         "cuda/core_primitives/allocated_host_to_device_copy_4ms_cpu_work_then_sync",
@@ -346,15 +359,16 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                 match flags {
                     Some(flags) => b.iter_batched(
                         || {
-                            let source = CudaHostBuffer::alloc(&cuda_ctx, size, flags);
+                            let mut source = CudaHostBuffer::alloc(&cuda_ctx, size, flags);
+                            source.as_mut_slice().fill(0xA5);
                             let dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            source.copy_to(&stream, &mut dest, || {
-                                synthetic_cpu_work(CPU_WORK_DURATION);
-                            });
+                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
+                            synthetic_cpu_work(CPU_WORK_DURATION);
+                            stream.synchronize().expect("synchronize stream");
                         },
                         BatchSize::PerIteration,
                     ),
@@ -398,11 +412,16 @@ fn benchmark_core_primitives(c: &mut Criterion) {
 
                 match flags {
                     Some(flags) => b.iter_batched(
-                        || CudaHostBuffer::alloc(&cuda_ctx, size, flags),
+                        || {
+                            let mut source = CudaHostBuffer::alloc(&cuda_ctx, size, flags);
+                            source.as_mut_slice().fill(0xA5);
+                            source
+                        },
                         |source| {
                             let mut dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
-                            source.copy_to(&stream, &mut dest, || {});
+                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
+                            stream.synchronize().expect("synchronize stream");
                         },
                         BatchSize::PerIteration,
                     ),
