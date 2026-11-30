@@ -538,6 +538,43 @@ fn test_in_list_from_array_converts_to_set_lookup(#[case] data_type: DataType) -
 }
 
 #[rstest]
+fn test_native_in_list_float(
+    #[values(false, true)] negated: bool,
+    #[values(DataType::Float32, DataType::Float64)] data_type: DataType,
+) -> anyhow::Result<()> {
+    let values = [
+        Some(-0.0),
+        Some(0.0),
+        Some(f64::NAN),
+        Some(f64::from_bits(f64::NAN.to_bits() + (1 << 29))),
+        Some(f64::INFINITY),
+        None,
+    ];
+    let scalar = |value| ScalarValue::Float64(value).cast_to(&data_type);
+    let batch = RecordBatch::try_from_iter([(
+        "a",
+        ScalarValue::iter_to_array(
+            values
+                .into_iter()
+                .map(scalar)
+                .collect::<DFResult<Vec<_>>>()?,
+        )?,
+    )])?;
+    assert_in_list_matches(
+        Arc::new(df_expr::Column::new("a", 0)),
+        // The list holds one zero and the values hold both: DataFusion makes the zeros equal,
+        // and so must the pushed list.
+        vec![
+            Arc::new(df_expr::Literal::new(scalar(Some(0.0))?)),
+            Arc::new(df_expr::Literal::new(scalar(Some(f64::INFINITY))?)),
+            Arc::new(df_expr::Literal::new(scalar(Some(f64::NAN))?)),
+        ],
+        negated,
+        batch,
+    )
+}
+
+#[rstest]
 #[case::unsupported(DFOperator::Modulo)]
 #[case::fallible(DFOperator::Divide)]
 fn test_in_list_unsupported_input(
@@ -1971,14 +2008,29 @@ fn string_function_values() -> StringArray {
 
 /// Checks both natural coercion and an explicit supported `Utf8View` cast across dictionary and
 /// REE-dictionary encodings, plus expression proto round-tripping. Plain `Utf8`/`Utf8View` SQL
-/// string pushdown is covered in `16_string_functions_pushdown.slt`.
+/// string pushdown is covered in `28_string_lower_pushdown.slt` through
+/// `32_string_utf8_view_alias_and_folding.slt`.
+///
+/// Justified >20 cases (18 expressions x 2 cast modes = 36): each case exercises a distinct
+/// string-function conversion and dictionary/REE-dictionary evaluation path.
 #[rstest]
 #[case::lower("lower({input})", true)]
 #[case::equality("lower({input}) = 'great-lakes'", true)]
+#[case::reverse_equality("'ος' = lower({input})", true)]
 #[case::expanding_equality("lower({input}) = 'i̇éx%_\\'", true)]
+#[case::null_equality("lower({input}) = NULL", true)]
+#[case::membership("lower({input}) IN ('great-lakes', 'ος', NULL)", true)]
+#[case::negated("lower({input}) NOT IN ('great-lakes', 'ος')", true)]
 #[case::position("strpos(lower({input}), needle)", false)]
+#[case::position_found("strpos(lower({input}), needle) > 0", false)]
+#[case::position_literal("strpos(lower({input}), '%_\\') > 0", false)]
+#[case::contains("contains({input}, 'X')", false)]
 #[case::contains_lower("contains(lower({input}), 'great')", false)]
+#[case::contains_negated("NOT contains(lower({input}), 'σ')", false)]
+#[case::contains_wildcards("contains(lower({input}), '%_\\')", false)]
+#[case::contains_empty("contains({input}, '')", false)]
 #[case::prefix_wildcards("starts_with(lower({input}), '%_\\')", false)]
+#[case::suffix("ends_with(lower({input}), 'fix')", false)]
 #[case::suffix_wildcards("ends_with(lower({input}), '%_\\')", false)]
 fn test_string_functions_match_datafusion(
     #[case] sql_template: &str,

@@ -936,7 +936,8 @@ async fn assert_encoded_filter_matches_oracle(
 }
 
 /// Verifies string-function filter placement and MemTable equivalence for Arrow Dictionary and
-/// RunEndEncoded string columns (plain `Utf8`/`Utf8View` pushdown lives in `16_string_functions_pushdown.slt`).
+/// RunEndEncoded string columns (plain `Utf8`/`Utf8View` pushdown lives in
+/// `28_string_lower_pushdown.slt` through `32_string_utf8_view_alias_and_folding.slt`).
 #[rstest]
 #[case::lower_unicode("lower(labels) = 'ος_1'", true)]
 #[case::contains_lower("contains(lower(labels), 'comm_')", false)]

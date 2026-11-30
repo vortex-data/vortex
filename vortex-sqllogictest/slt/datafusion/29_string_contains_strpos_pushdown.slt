@@ -4,6 +4,9 @@
 # contains() and strpos() filter pushdown (including escaped wildcards, empty needle, and LargeUtf8).
 
 statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
 SET datafusion.execution.target_partitions = 1;
 
 statement ok
