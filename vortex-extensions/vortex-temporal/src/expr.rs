@@ -10,7 +10,6 @@ use std::sync::Arc;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_expr::Expression;
 use vortex_expr::ScalarFnExprExt;
-use vortex_expr::lit;
 
 use crate::change_time_unit::ChangeTimeUnit;
 use crate::change_time_unit::ChangeTimeUnitOptions;
@@ -84,15 +83,14 @@ pub fn timestamp_to_time(input: Expression) -> Expression {
     TimestampToTime.new_expr(EmptyOptions, [input])
 }
 
-/// Change the time zone of a [`Timestamp`] while preserving its local clock time.
+/// Reinterpret timestamp wall times in `options.time_zone`, preserving the time unit.
 ///
-/// [`Timestamp`]: crate::datetime::Timestamp
-pub fn replace_time_zone(input: Expression, time_zone: Option<impl Into<Arc<str>>>) -> Expression {
-    ReplaceTimeZone.new_expr(
-        ReplaceTimeZoneOptions {
-            time_zone: time_zone.map(Into::into),
-            null_on_non_existent: false,
-        },
-        [input, lit("raise")],
-    )
+/// `ambiguous` is a UTF-8 expression containing `raise`, `earliest`, `latest`, or `null`.
+/// Removing the timezone preserves wall time in a timezone-naive timestamp.
+pub fn replace_time_zone(
+    input: Expression,
+    ambiguous: Expression,
+    options: ReplaceTimeZoneOptions,
+) -> Expression {
+    ReplaceTimeZone.new_expr(options, [input, ambiguous])
 }

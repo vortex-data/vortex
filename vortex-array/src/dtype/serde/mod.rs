@@ -134,6 +134,7 @@ mod tests {
     use crate::dtype::extension::ExtId;
     use crate::dtype::extension::ForeignExtDType;
     use crate::dtype::serde::DTypeSerde;
+    use crate::dtype::test::SESSION;
     use crate::extension::tests::extension_dtype;
 
     static FOREIGN_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
