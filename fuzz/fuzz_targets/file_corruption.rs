@@ -35,7 +35,6 @@ use vortex_fuzz::RUNTIME;
 use vortex_fuzz::SESSION;
 use vortex_fuzz::file::WriteSettings;
 use vortex_fuzz::file::has_duplicate_field_names;
-use vortex_fuzz::file::has_nullable_struct;
 use vortex_fuzz::file::report_on_panic;
 
 const MAX_CORRUPTIONS: usize = 8;
@@ -170,7 +169,7 @@ fn run_file_corruption(fuzz: FuzzFileCorruption) -> VortexResult<bool> {
         seed,
         write_settings,
     } = fuzz;
-    if has_nullable_struct(array.dtype()) || has_duplicate_field_names(array.dtype()) {
+    if has_duplicate_field_names(array.dtype()) {
         return Ok(false);
     }
 
