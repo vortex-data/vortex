@@ -28,6 +28,8 @@ use crate::executor::ExecutionResult;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
 
+mod data_ref;
+pub use data_ref::*;
 mod erased;
 pub use erased::*;
 
@@ -123,6 +125,9 @@ impl std::ops::Index<usize> for SlotSlice<'_> {
 pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
     /// Returns the array as a reference to a generic [`Any`] trait object.
     fn as_any(&self) -> &dyn Any;
+
+    /// Returns a copy of the array's vtable and data, erased.
+    fn array_data(&self) -> ArrayDataRef;
 
     /// Classifies the concrete vtable independently of its logical dtype or encoding ID.
     fn canonical_kind(&self) -> Option<CanonicalKind>;
@@ -295,6 +300,10 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn array_data(&self) -> ArrayDataRef {
+        self.clone().erased()
     }
 
     fn validity(&self, this: &ArrayRef) -> VortexResult<Validity> {
