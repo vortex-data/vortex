@@ -32,7 +32,6 @@ use vortex_datetime_parts::DateTimePartsArraySlotsExt;
 use vortex_fastlanes::FoR;
 use vortex_fastlanes::bitpack_compress::bitpack_encode;
 use vortex_session::VortexSession;
-use vortex_sparse::Sparse;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -46,7 +45,6 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty().with::<ArraySession>();
     vortex_fastlanes::initialize(&session);
     vortex_datetime_parts::initialize(&session);
-    vortex_sparse::initialize(&session);
     session
 });
 
@@ -98,42 +96,6 @@ fn date_time_parts_execute(bencher: Bencher) {
     bencher
         .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
         .bench_values(|(array, mut ctx)| array.execute::<Canonical>(&mut ctx).unwrap());
-}
-
-/// Event timestamps with second-level precision and compressed day numbers.
-fn bench_timestamps(bencher: Bencher, days: ArrayRef) {
-    let len = days.len();
-    let dtype =
-        DType::Extension(Timestamp::new(TimeUnit::Seconds, days.dtype().nullability()).erased());
-    let seconds =
-        PrimitiveArray::from_iter((0..len).map(|i| i32::try_from((i * 997) % 86_400).unwrap()));
-    let array = DateTimeParts::try_new(
-        dtype,
-        days,
-        seconds.into_array(),
-        ConstantArray::new(Scalar::from(0i32), len).into_array(),
-    )
-    .unwrap()
-    .into_array();
-    bencher
-        .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
-        .bench_values(|(array, mut ctx)| array.execute::<Canonical>(&mut ctx).unwrap());
-}
-
-/// A daily ingestion batch including one late event from the preceding day per hundred rows.
-#[divan::bench]
-fn timestamps_late_events(bencher: Bencher) {
-    let indices = PrimitiveArray::from_iter((0..u32::try_from(LEN).unwrap()).step_by(100));
-    let values = PrimitiveArray::from_iter(std::iter::repeat_n(19_999i32, indices.len()));
-    let days = Sparse::try_new(
-        indices.into_array(),
-        values.into_array(),
-        LEN,
-        Scalar::from(20_000i32),
-        &mut SESSION.create_execution_ctx(),
-    )
-    .unwrap();
-    bench_timestamps(bencher, days.into_array());
 }
 
 /// A single day's events with packed seconds and constant days and subseconds.
