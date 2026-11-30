@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-// This seems to be a bug in the lint - https://github.com/rust-lang/rust-clippy/issues/11024
-#![expect(clippy::tests_outside_test_module)]
-
 use std::error::Error;
 use std::io;
 use std::sync::Arc;

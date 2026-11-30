@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # FixedSizeList with > 2048 child elements (2048 * 4 = 8192) and an all-null constant child.
 # Varying outer validity keeps the outer column as a FixedSizeListArray rather than ConstantArray.
 statement ok

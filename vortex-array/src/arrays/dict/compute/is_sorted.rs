@@ -3,6 +3,7 @@
 
 use vortex_error::VortexResult;
 
+use super::select::has_fallible_scalar_fn;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::aggregate_fn::AggregateFnRef;
@@ -11,6 +12,7 @@ use crate::aggregate_fn::fns::is_sorted::is_sorted;
 use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
 use crate::aggregate_fn::kernels::DynAggregateKernel;
 use crate::arrays::Dict;
+use crate::arrays::dict::DictArrayExt;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::scalar::Scalar;
 
@@ -34,6 +36,10 @@ impl DynAggregateKernel for DictIsSortedKernel {
         let Some(dict) = batch.as_opt::<Dict>() else {
             return Ok(None);
         };
+
+        if !dict.has_all_values_referenced() && has_fallible_scalar_fn(dict.values()) {
+            return Ok(None);
+        }
 
         let strict = options.strict;
 
