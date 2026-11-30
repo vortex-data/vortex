@@ -70,7 +70,8 @@ final class VortexOutputWriterTest {
                     i % 3 == 1 ? null : value,
                     org.apache.spark.sql.types.Decimal.apply(new java.math.BigDecimal("12.34")),
                     new GenericArrayData(new Object[] {value, null}),
-                    new ArrayBasedMapData(new GenericArrayData(new Object[] {value}), new GenericArrayData(new long[] {i}))
+                    new ArrayBasedMapData(
+                            new GenericArrayData(new Object[] {value}), new GenericArrayData(new long[] {i}))
                 });
                 writer.write(new GenericInternalRow(new Object[] {i < 9 ? row : null}), 0);
             }
