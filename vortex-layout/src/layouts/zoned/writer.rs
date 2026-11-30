@@ -43,7 +43,7 @@ use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::legacy_stat_values;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
-use crate::layouts::zoned::piece_partials;
+use crate::layouts::zoned::zone_pieces;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -168,8 +168,8 @@ impl LayoutStrategy for ZonedStrategy {
 
         // The chunks need not line up with the zones: each chunk is aggregated in pieces that
         // end at the zone boundaries inside it, and the pieces of a zone are merged. A chunk is
-        // passed on only once its partials are done, so the statistics that the aggregates cache
-        // on a chunk are there before the data child reads it.
+        // passed on only once its pieces are aggregated, so a chunk that is one piece has the
+        // statistics that the aggregates cache on it before the data child reads it.
         let compute_session = session.clone();
         let mut chunk_start = 0;
         let stream = stream
@@ -183,7 +183,7 @@ impl LayoutStrategy for ZonedStrategy {
                 let session = compute_session.clone();
                 session.handle().spawn_cpu(move || {
                     let (sequence_id, chunk) = item?;
-                    let pieces = piece_partials(
+                    let pieces = zone_pieces(
                         &chunk,
                         start,
                         block_size,
@@ -203,8 +203,8 @@ impl LayoutStrategy for ZonedStrategy {
             stream.map(move |item| {
                 let (sequence_id, chunk, pieces) = item?;
                 let mut zone_map = zone_map2.lock();
-                for (len, partials) in pieces {
-                    zone_map.push_piece(len, partials)?;
+                for piece in pieces {
+                    zone_map.push_piece(piece)?;
                 }
                 Ok((sequence_id, chunk))
             }),

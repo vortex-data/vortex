@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::mem;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
@@ -27,24 +26,26 @@ use vortex_error::vortex_ensure_eq;
 use crate::layouts::file_stats::contains_variant;
 use crate::layouts::zoned::schema::aggregate_state_dtype;
 
-/// The partials of one piece of a chunk, with the number of rows in the piece.
-pub(crate) type PiecePartials = (usize, Vec<Scalar>);
+/// The rows of a chunk that lie inside one zone, with their aggregates.
+pub(crate) struct ZonePiece {
+    len: usize,
+    /// One accumulator for each aggregate, holding the state of the rows of the piece.
+    accumulators: Vec<AccumulatorRef>,
+}
 
 /// Builds the table of one zone map from pieces of the stream that never cross one of its zone
 /// boundaries.
 ///
-/// The partials of the pieces of a zone are merged, so no zone is held as an array, however many
-/// chunks it spans.
+/// The accumulators of the pieces of a zone are merged, so no zone is held as an array, however
+/// many chunks it spans.
 pub(crate) struct AggregateStatsAccumulator {
     zone_len: NonZeroUsize,
     builders: Vec<AggregateStatsArrayBuilder>,
     /// The number of zones that are closed.
     length: usize,
-    /// Merges the partials of two pieces of a zone, one accumulator for each builder. They are
-    /// empty between merges.
-    mergers: Vec<AccumulatorRef>,
-    /// The merged partials of the zone that is still receiving rows, if `open_len` is not zero.
-    open_partials: Vec<Scalar>,
+    /// The state of the zone that is still receiving rows, one accumulator for each builder.
+    /// They are empty if `open_len` is zero.
+    open: Vec<AccumulatorRef>,
     open_len: usize,
 }
 
@@ -69,7 +70,7 @@ impl AggregateStatsAccumulator {
                     })
             })
             .collect::<Vec<_>>();
-        let mergers = builders
+        let open = builders
             .iter()
             .map(|builder| builder.aggregate_fn.accumulator(dtype))
             .collect::<VortexResult<Vec<_>>>()?;
@@ -78,13 +79,12 @@ impl AggregateStatsAccumulator {
             zone_len,
             builders,
             length: 0,
-            mergers,
-            open_partials: Vec::new(),
+            open,
             open_len: 0,
         })
     }
 
-    /// The aggregates that the table keeps, in the order of the partials of a piece.
+    /// The aggregates that the table keeps, in the order of the accumulators of a piece.
     pub(crate) fn aggregate_fns(&self) -> Arc<[AggregateFnRef]> {
         self.builders
             .iter()
@@ -93,53 +93,38 @@ impl AggregateStatsAccumulator {
             .into()
     }
 
-    /// Adds the next `len` rows of the stream, given the partials computed over them, one for
-    /// each aggregate of the table. The rows must not cross a zone boundary.
-    pub(crate) fn push_piece(&mut self, len: usize, partials: Vec<Scalar>) -> VortexResult<()> {
+    /// Adds the next rows of the stream, which must not cross a zone boundary.
+    pub(crate) fn push_piece(&mut self, mut piece: ZonePiece) -> VortexResult<()> {
         let zone_len = self.zone_len.get();
         vortex_ensure!(
-            len > 0 && self.open_len + len <= zone_len,
-            "a piece of {len} rows does not fit a zone of {zone_len} rows that holds {}",
+            piece.len > 0 && self.open_len + piece.len <= zone_len,
+            "a piece of {} rows does not fit a zone of {zone_len} rows that holds {}",
+            piece.len,
             self.open_len
         );
         vortex_ensure_eq!(
-            partials.len(),
-            self.builders.len(),
-            "a piece must have one partial for each aggregate of the zone map"
+            piece.accumulators.len(),
+            self.open.len(),
+            "a piece must have one accumulator for each aggregate of the zone map"
         );
 
-        if self.open_len == 0 {
-            // The first piece of a zone has nothing to merge with, so a zone that arrives as one
-            // piece records exactly the partials computed over it.
-            self.open_partials = partials;
-        } else {
-            for ((merger, open), partial) in self
-                .mergers
-                .iter_mut()
-                .zip_eq(self.open_partials.iter_mut())
-                .zip_eq(partials)
-            {
-                merger.combine_partials(open)?;
-                merger.combine_partials(&partial)?;
-                *open = merger.flush()?;
-            }
+        // Merging into an empty accumulator takes the state of the piece as it is, so a zone
+        // that arrives as one piece records exactly the partials computed over it.
+        for (open, accumulator) in self.open.iter_mut().zip_eq(&mut piece.accumulators) {
+            open.merge_from(accumulator.as_mut())?;
         }
 
-        self.open_len += len;
+        self.open_len += piece.len;
         if self.open_len == zone_len {
             self.close_zone()?;
         }
         Ok(())
     }
 
-    /// Appends the open zone to the table.
+    /// Appends the open zone to the table, leaving the open accumulators empty.
     fn close_zone(&mut self) -> VortexResult<()> {
-        for (builder, value) in self
-            .builders
-            .iter_mut()
-            .zip_eq(mem::take(&mut self.open_partials))
-        {
-            builder.append_scalar(value)?;
+        for (builder, open) in self.builders.iter_mut().zip_eq(&mut self.open) {
+            builder.append_scalar(open.flush()?)?;
         }
         self.open_len = 0;
         self.length += 1;
@@ -186,49 +171,53 @@ impl AggregateStatsAccumulator {
     }
 }
 
-fn aggregate_partials(
+/// Accumulates `array` into a new accumulator for each of `aggregate_fns`.
+fn accumulate(
     array: &ArrayRef,
     aggregate_fns: &[AggregateFnRef],
     ctx: &mut ExecutionCtx,
-) -> VortexResult<Vec<Scalar>> {
+) -> VortexResult<Vec<AccumulatorRef>> {
     aggregate_fns
         .iter()
         .map(|aggregate_fn| {
             let mut accumulator = aggregate_fn.accumulator(array.dtype())?;
             accumulator.accumulate(array, ctx)?;
-            accumulator.partial_scalar()
+            Ok(accumulator)
         })
         .collect()
 }
 
-/// Computes the partials of `aggregate_fns` over each piece of `chunk` that lies within one zone
-/// of `zone_len` rows. `chunk_start` is the row of the stream that the chunk starts at.
-pub(crate) fn piece_partials(
+/// Accumulates `aggregate_fns` over each piece of `chunk` that lies within one zone of `zone_len`
+/// rows. `chunk_start` is the row of the stream that the chunk starts at.
+pub(crate) fn zone_pieces(
     chunk: &ArrayRef,
     chunk_start: usize,
     zone_len: NonZeroUsize,
     aggregate_fns: &[AggregateFnRef],
     ctx: &mut ExecutionCtx,
-) -> VortexResult<Vec<PiecePartials>> {
-    zone_pieces(zone_len.get(), chunk_start, chunk.len())
+) -> VortexResult<Vec<ZonePiece>> {
+    piece_ranges(zone_len.get(), chunk_start, chunk.len())
         .into_iter()
-        .map(|piece| {
-            let len = piece.len();
+        .map(|range| {
+            let len = range.len();
             // A zone that is the whole chunk is aggregated as the chunk itself, which caches
             // the statistics on it for the data child.
             let piece = if len == chunk.len() {
                 chunk.clone()
             } else {
-                chunk.slice(piece)?
+                chunk.slice(range)?
             };
-            Ok((len, aggregate_partials(&piece, aggregate_fns, ctx)?))
+            Ok(ZonePiece {
+                len,
+                accumulators: accumulate(&piece, aggregate_fns, ctx)?,
+            })
         })
         .collect()
 }
 
 /// Returns the row ranges of a chunk of `chunk_len` rows that each lie within one zone of
 /// `zone_len` rows, when the chunk starts at row `chunk_start` of the stream.
-fn zone_pieces(zone_len: usize, chunk_start: usize, chunk_len: usize) -> Vec<Range<usize>> {
+fn piece_ranges(zone_len: usize, chunk_start: usize, chunk_len: usize) -> Vec<Range<usize>> {
     let mut pieces = Vec::new();
     let mut offset = 0;
     while offset < chunk_len {
