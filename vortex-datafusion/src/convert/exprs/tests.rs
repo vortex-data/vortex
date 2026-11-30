@@ -2006,10 +2006,10 @@ fn string_function_values() -> StringArray {
     ])
 }
 
-/// Checks both natural coercion and an explicit supported `Utf8View` cast across dictionary and
-/// REE-dictionary encodings, plus expression proto round-tripping. Plain `Utf8`/`Utf8View` SQL
-/// string pushdown is covered in `28_string_lower_pushdown.slt` through
-/// `32_string_utf8_view_alias_and_folding.slt`.
+/// Checks both natural coercion and an explicit supported `Utf8View` cast across plain `Utf8`,
+/// dictionary, and REE-dictionary encodings, plus expression proto round-tripping. SQL string
+/// pushdown (`Utf8View`, plus plain `Utf8` in 31/32) is covered in
+/// `28_string_lower_pushdown.slt` through `32_string_utf8_view_alias_and_folding.slt`.
 ///
 /// Justified >20 cases (18 expressions x 2 cast modes = 36): each case exercises a distinct
 /// string-function conversion and dictionary/REE-dictionary evaluation path.
@@ -2046,7 +2046,11 @@ fn test_string_functions_match_datafusion(
     let strings = string_function_values();
     let dictionary = DictionaryArray::<UInt32Type>::from_iter(strings.iter());
     let runs = cast(&dictionary, &ree_dict_utf8(DataType::Int32))?;
-    for values in [Arc::new(dictionary) as arrow_array::ArrayRef, runs] {
+    for values in [
+        Arc::new(strings) as arrow_array::ArrayRef,
+        Arc::new(dictionary),
+        runs,
+    ] {
         let dictionary = matches!(values.data_type(), DataType::Dictionary(..));
         let batch = string_function_batch(values)?;
         let expr = plan_predicate(&sql, &batch.schema())?;
