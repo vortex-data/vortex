@@ -70,7 +70,7 @@ const GPU_BOUNDARY_LENS: &[usize] = &[
     0, 1, 31, 32, 33, 63, 64, 65, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096,
 ];
 
-static BITPACKING_V1: BitPackingScheme = BitPackingScheme::v1();
+static BITPACKING: BitPackingScheme = BitPackingScheme;
 static FOR_V1: FoRScheme = FoRScheme::v1();
 static DELTA: DeltaScheme = DeltaScheme::new(1.0);
 
@@ -86,7 +86,7 @@ enum GpuEncodingKind {
     BtrBlocksCuda,
     /// FSST string compression.
     Fsst,
-    /// FastLanes BitPacked (v1).
+    /// FastLanes BitPacked.
     BitPacked,
     /// Frame-of-Reference (v1) over BitPacked integers.
     FoR,
@@ -200,7 +200,7 @@ fn generate_gpu_array_with_len(
             .into_array();
             let compressor = BtrBlocksCompressorBuilder::empty()
                 .only_cuda_compatible()
-                .with_new_scheme(&BITPACKING_V1)
+                .with_new_scheme(&BITPACKING)
                 .build();
             Ok(compressor
                 .compress(&source, &mut ctx)
@@ -219,7 +219,7 @@ fn generate_gpu_array_with_len(
             let compressor = BtrBlocksCompressorBuilder::empty()
                 .only_cuda_compatible()
                 .with_new_scheme(&FOR_V1)
-                .with_new_scheme(&BITPACKING_V1)
+                .with_new_scheme(&BITPACKING)
                 .build();
             Ok(compressor
                 .compress(&source, &mut ctx)
@@ -237,7 +237,7 @@ fn generate_gpu_array_with_len(
             let compressor = BtrBlocksCompressorBuilder::empty()
                 .only_cuda_compatible()
                 .with_new_scheme(&ZigZagScheme)
-                .with_new_scheme(&BITPACKING_V1)
+                .with_new_scheme(&BITPACKING)
                 .build();
             Ok(compressor
                 .compress(&source, &mut ctx)
@@ -258,7 +258,7 @@ fn generate_gpu_array_with_len(
             let compressor = BtrBlocksCompressorBuilder::empty()
                 .only_cuda_compatible()
                 .with_new_scheme(&ALPScheme)
-                .with_new_scheme(&BITPACKING_V1)
+                .with_new_scheme(&BITPACKING)
                 .build();
             Ok(compressor
                 .compress(&source, &mut ctx)
@@ -275,7 +275,7 @@ fn generate_gpu_array_with_len(
             let compressor = BtrBlocksCompressorBuilder::empty()
                 .only_cuda_compatible()
                 .with_new_scheme(&ALPRDScheme)
-                .with_new_scheme(&BITPACKING_V1)
+                .with_new_scheme(&BITPACKING)
                 .build();
             Ok(compressor
                 .compress(&source, &mut ctx)
@@ -293,7 +293,7 @@ fn generate_gpu_array_with_len(
             let compressor = BtrBlocksCompressorBuilder::empty()
                 .only_cuda_compatible()
                 .with_new_scheme(&RunEndScheme)
-                .with_new_scheme(&BITPACKING_V1)
+                .with_new_scheme(&BITPACKING)
                 .build();
             Ok(compressor
                 .compress(&source, &mut ctx)
@@ -331,7 +331,7 @@ fn generate_gpu_array_with_len(
             let compressor = BtrBlocksCompressorBuilder::empty()
                 .only_cuda_compatible()
                 .with_new_scheme(&DELTA)
-                .with_new_scheme(&BITPACKING_V1)
+                .with_new_scheme(&BITPACKING)
                 .build();
             Ok(compressor
                 .compress(&source, &mut ctx)
