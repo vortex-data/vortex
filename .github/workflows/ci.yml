@@ -185,6 +185,11 @@ jobs:
         with:
           enable-sccache: "true"
       # Doctests use their own target dir so they don't wait on cargo doc's lock.
+      # Pre-create both target dirs before the parallel block so `cargo doc` (initializing
+      # `target/`) and `cargo test --doc` (initializing `target/doctest` via `target/doctestXXXXXX`)
+      # do not race Cargo's atomic `CACHEDIR.TAG` temp-dir rename on a fresh checkout.
+      - name: Create target directories
+        run: mkdir -p target/doctest
       - parallel:
           - name: Docs
             id: docs
@@ -275,6 +280,8 @@ jobs:
       - name: Install nightly for fmt
         run: rustup toolchain install $NIGHTLY_TOOLCHAIN --component rustfmt
       # Default-features clippy uses its own target dir so it doesn't wait on the other's lock.
+      - name: Create target directories
+        run: mkdir -p target/clippy-default
       - parallel:
           - name: Rust Lint - Format
             id: fmt
