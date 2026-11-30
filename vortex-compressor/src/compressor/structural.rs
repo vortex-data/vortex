@@ -75,9 +75,9 @@ impl CascadingCompressor {
     /// Compresses an array-backed validity with the enabled boolean schemes, keeping the bitmap
     /// when it does not get smaller.
     ///
-    /// A scheme that implements only [`Scheme::compress`] and stores a validity it builds itself
-    /// calls this before storing it. The compressor's [`ChildPolicy`] is asked about it with a
-    /// root context.
+    /// A scheme that implements only the deprecated [`Scheme::compress`] and stores a validity it
+    /// builds itself calls this before storing it. The compressor's [`ChildPolicy`] is asked about
+    /// it with a root context.
     ///
     /// [`Scheme::compress`]: crate::scheme::Scheme::compress
     /// [`ChildPolicy`]: crate::scheme::ChildPolicy
@@ -85,6 +85,9 @@ impl CascadingCompressor {
     /// # Errors
     ///
     /// Returns an error if compression of the validity array fails.
+    #[deprecated(
+        note = "implement `Scheme::encode` and register the validity with `Encoded::with_validity`"
+    )]
     pub fn compress_validity(
         &self,
         validity: Validity,
@@ -96,9 +99,9 @@ impl CascadingCompressor {
     /// Returns `array` with its validity compressed, if it is a bool, primitive, decimal or
     /// string leaf with a validity bitmap; any other array is returned as it is.
     ///
-    /// A scheme that implements only [`Scheme::compress`] and stores its input's validity calls
-    /// this on its input before encoding it, so that the encoding stores the compressed bitmap.
-    /// The compressor's [`ChildPolicy`] is asked about it with a root context.
+    /// A scheme that implements only the deprecated [`Scheme::compress`] and stores its input's
+    /// validity calls this on its input before encoding it, so that the encoding stores the
+    /// compressed bitmap. The compressor's [`ChildPolicy`] is asked about it with a root context.
     ///
     /// [`Scheme::compress`]: crate::scheme::Scheme::compress
     /// [`ChildPolicy`]: crate::scheme::ChildPolicy
@@ -106,6 +109,9 @@ impl CascadingCompressor {
     /// # Errors
     ///
     /// Returns an error if compression of the validity array fails.
+    #[deprecated(
+        note = "implement `Scheme::encode` and build the encoding with `Encoded::of_leaf`"
+    )]
     pub fn with_compressed_validity(
         &self,
         array: &ArrayRef,
@@ -172,11 +178,13 @@ impl CascadingCompressor {
     ) -> VortexResult<ArrayRef> {
         let list_array = list_array.reset_offsets(true, exec_ctx)?;
 
-        let compressed_elems = self.compress(list_array.elements(), exec_ctx)?;
+        let compressed_elems =
+            self.compress_with_ctx(list_array.elements(), compress_ctx.fresh_root(), exec_ctx)?;
 
-        // Record the root scheme with the offsets child index so root exclusion rules apply.
+        // Start from a fresh root context (preserving sampling mode) so root exclusion rules
+        // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
         let offset_ctx = compress_ctx
-            .clone()
+            .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
         let list_offsets_primitive = list_array
             .offsets()
@@ -211,10 +219,13 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let compressed_elems = self.compress(list_view.elements(), exec_ctx)?;
+        let compressed_elems =
+            self.compress_with_ctx(list_view.elements(), compress_ctx.fresh_root(), exec_ctx)?;
 
+        // Start from a fresh root context (preserving sampling mode) so root exclusion rules
+        // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
         let offset_ctx = compress_ctx
-            .clone()
+            .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
         let list_view_offsets_primitive = list_view
             .offsets()
@@ -228,7 +239,7 @@ impl CascadingCompressor {
         )?;
 
         let sizes_ctx = compress_ctx
-            .clone()
+            .fresh_root()
             .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::SIZES);
         let list_view_sizes_primitive = list_view
             .sizes()
@@ -273,7 +284,7 @@ impl CascadingCompressor {
         Ok(MapArray::try_new(data_parts.map_dtype, entries)?.into_array())
     }
 
-    /// Compress very child slot of the array, then re-build it from them.
+    /// Compress every child slot of the array, then re-build it from them.
     pub(super) fn compress_physical_slots(
         &self,
         array: &ArrayRef,

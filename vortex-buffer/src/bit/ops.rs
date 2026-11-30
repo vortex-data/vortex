@@ -171,12 +171,13 @@ pub(super) fn bitwise_binary_op_lhs_owned<F: FnMut(u64, u64) -> u64>(
     }
 }
 
-/// The caller must guarantee left and right have equal length
+/// Combine equal-length operands, reusing either owned buffer when their bit offsets match.
 pub(super) fn bitwise_binary_op_both_owned<F: FnMut(u64, u64) -> u64>(
     left: BitBuffer,
     right: BitBuffer,
     mut op: F,
 ) -> BitBuffer {
+    assert_eq!(left.len(), right.len(), "unequal bit lengths");
     if left.offset() != right.offset() {
         return bitwise_binary_op(&left, &right, op);
     }

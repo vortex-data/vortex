@@ -286,8 +286,8 @@ fn generate_global_kernel(
         output,
         r#"extern "C" __global__ void {func_name}(const uint{bits}_t *__restrict full_in, uint{bits}_t *__restrict full_out, uint{bits}_t reference, GPUPatches patches) {{
     int thread_idx = threadIdx.x;
-    auto in = full_in + (blockIdx.x * (FL_LANES<uint{bits}_t> * {bit_width}));
-    auto out = full_out + (blockIdx.x * FL_CHUNK);
+    auto in = full_in + (static_cast<uint64_t>(blockIdx.x) * (FL_LANES<uint{bits}_t> * {bit_width}));
+    auto out = full_out + (static_cast<uint64_t>(blockIdx.x) * FL_CHUNK);
     _bit_unpack_{bits}_device<{bit_width}>(in, out, reference, thread_idx, patches);
 }}
 "#
