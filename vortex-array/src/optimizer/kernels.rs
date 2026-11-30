@@ -50,7 +50,6 @@ use crate::kernel::ExecuteParentKernel;
 use crate::matcher::Matcher;
 use crate::optimizer::reduce_parent_with_kernels;
 use crate::optimizer::rules::ArrayParentReduceRule;
-use crate::scalar_fn::ScalarFnRef;
 use crate::scalar_fn::ScalarFnVTable;
 
 /// Shared hasher used to combine `(outer, child)` tuples into registry keys.
@@ -65,11 +64,6 @@ pub(crate) trait DynReduceParentKernel: Debug + Send + Sync + 'static {
         parent: &ArrayRef,
         child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>>;
-
-    /// See [`ArrayParentReduceRule::supports`].
-    fn supports(&self, _parent: &ArrayDataRef, _children: &[DType]) -> bool {
-        false
-    }
 }
 
 pub(crate) type ReduceParentKernelRef = &'static dyn DynReduceParentKernel;
@@ -159,10 +153,6 @@ where
             return Ok(None);
         };
         self.rule.reduce_parent(child, parent, child_idx)
-    }
-
-    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
-        self.rule.supports(parent, children)
     }
 }
 
@@ -473,35 +463,31 @@ impl ArrayKernels {
 
     /// Returns whether `parent` can execute children of these dtypes, one per slot.
     ///
-    /// `parent` is the parent's vtable and data, without children: an existing array's
-    /// [`ArrayRef::array_data`](crate::ArrayRef::array_data), an
-    /// [`ArrayData`](crate::array::ArrayData) built for the question, or, for a scalar function,
-    /// [`ScalarFnRef::array_data`]. The answer comes from the rules and kernels already
-    /// registered for the parent on the canonical encoding of `children[0]`: the dtypes are
-    /// supported if any of them supports them.
-    pub fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
+    /// The session's execute-parent kernels are the only place support is declared: the
+    /// children are supported if any kernel registered for the parent on the canonical encoding
+    /// of `children[0]` supports them; see [`ExecuteParentKernel::supports`].
+    ///
+    /// `parent` is anything that converts into its vtable and data, without children: a bound
+    /// scalar function, which is the `ScalarFn` encoding bound to it, or an existing array. So
+    /// both of these ask the kernels registered for `Cast`:
+    ///
+    /// ```ignore
+    /// kernels.supports(&Cast.bind(target), &[source]);
+    /// kernels.supports(&cast_array, &[source]);
+    /// ```
+    pub fn supports(&self, parent: impl Into<ArrayDataRef>, children: &[DType]) -> bool {
+        let parent = parent.into();
         let Some(child) = children.first().and_then(canonical_encoding_id) else {
             return false;
         };
-        let reduce = self.reduce_parent.load();
-        let execute = self.execute_parent.load();
-        reduce
-            .get(parent.id(), child)
-            .into_iter()
-            .flatten()
-            .any(|rule| rule.supports(parent, children))
-            || execute
-                .get(&hash_fn_id(parent.id(), child))
-                .into_iter()
-                .flat_map(|kernels| kernels.iter())
-                .any(|kernel| kernel.supports(parent, children))
-    }
-
-    /// Returns whether a `ScalarFnArray` bound to `scalar_fn` can execute arguments of these
-    /// dtypes: its own [`ScalarFnVTable::supports`], or any rule or kernel registered for it on
-    /// the canonical encoding of `args[0]`, as [`Self::supports`] asks.
-    pub fn supports_scalar_fn(&self, scalar_fn: &ScalarFnRef, args: &[DType]) -> bool {
-        scalar_fn.supports(args) || self.supports(&scalar_fn.array_data(), args)
+        self.execute_parent
+            .load()
+            .get(&hash_fn_id(parent.id(), child))
+            .is_some_and(|kernels| {
+                kernels
+                    .iter()
+                    .any(|kernel| kernel.supports(&parent, children))
+            })
     }
 
     /// Return the currently published parent-reduce kernel snapshot.
@@ -643,15 +629,49 @@ mod tests {
 
     use vortex_session::VortexSession;
 
+    use vortex_error::VortexResult;
+
     use super::ArrayKernelsExt;
     use super::KernelSession;
     use crate::ArrayVTable;
+    use crate::IntoArray;
+    use crate::array::ArrayDataRef;
     use crate::arrays::Bool;
+    use crate::arrays::PrimitiveArray;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability::NonNullable;
+    use crate::dtype::PType;
     use crate::scalar_fn::ScalarFnVTable;
+    use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::boolean::Boolean;
+    use crate::scalar_fn::builtin::cast::Cast;
 
     static SESSION: LazyLock<VortexSession> =
         LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
+
+    /// A cast lifted from `Cast.bind` and an existing `ScalarFnArray(Cast)` are the same parent,
+    /// so they ask the same kernels and get the same answer.
+    #[test]
+    fn lifted_and_existing_cast_ask_the_same_kernels() -> VortexResult<()> {
+        let i32 = DType::Primitive(PType::I32, NonNullable);
+        let utf8 = DType::Utf8(NonNullable);
+        let input = PrimitiveArray::from_iter([1i32, 2]).into_array();
+
+        let lifted = Cast.bind(i32.clone());
+        let existing = Cast::try_new(input, i32.clone())?.into_array();
+        assert_eq!(
+            ArrayDataRef::from(&lifted).id(),
+            ArrayDataRef::from(&existing).id()
+        );
+
+        let kernels = SESSION.kernels();
+        // The identity cast, which `CastExecuteAdaptor(Primitive)` declares.
+        assert!(kernels.supports(&lifted, std::slice::from_ref(&i32)));
+        assert!(kernels.supports(&existing, std::slice::from_ref(&i32)));
+        // Nothing declares a cast from i32 to Utf8.
+        assert!(!kernels.supports(&Cast.bind(utf8), &[i32]));
+        Ok(())
+    }
 
     #[test]
     fn kernel_session_default_registers_builtin_kernels() {

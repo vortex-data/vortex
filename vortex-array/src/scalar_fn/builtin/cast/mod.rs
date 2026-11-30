@@ -198,16 +198,6 @@ impl ScalarFnVTable for Cast {
         Ok(dtype.clone())
     }
 
-    fn supports(&self, target: &DType, args: &[DType]) -> bool {
-        // What `execute` handles itself: the identity cast and the temporal casts. Every other
-        // cast is handled, and declared, by the cast rules and kernels of the source's canonical
-        // encoding.
-        match args {
-            [source] => source == target || TemporalCast::classify(source, target).is_some(),
-            _ => false,
-        }
-    }
-
     fn execute(
         &self,
         target_dtype: &DType,

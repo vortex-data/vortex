@@ -46,12 +46,6 @@ use crate::scalar_fn::builtin::cast::Cast;
 /// [`test_cast_conformance`]: crate::compute::conformance::cast::test_cast_conformance
 pub trait CastReduce: VTable {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>>;
-
-    /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`, when `Self`
-    /// is the canonical encoding of `source`. See [`CastKernel::supports`].
-    fn supports(_source: &DType, _target: &DType) -> bool {
-        false
-    }
 }
 
 /// Execute kernel for cast: perform the actual value conversion, potentially reading buffers.
@@ -68,11 +62,11 @@ pub trait CastKernel: VTable {
     ) -> VortexResult<Option<ArrayRef>>;
 
     /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`, when `Self`
-    /// is the canonical encoding of `source`.
+    /// is the canonical encoding of `source` and the dtypes differ.
     ///
-    /// The cast rules and kernels registered for [`Cast`] on the canonical encodings are the
-    /// cases `cast` handles, so a cast is supported if any of their `supports` says so: no list
-    /// of supported casts is kept anywhere else.
+    /// [`CastExecuteAdaptor`] answers [`ExecuteParentKernel::supports`] with it, so registering
+    /// the adaptor registers the cast's support: the session's execute-parent kernels are the
+    /// only place support is declared.
     fn supports(_source: &DType, _target: &DType) -> bool {
         false
     }
@@ -101,12 +95,6 @@ where
         <V as CastReduce>::cast(array, dtype)
     }
 
-    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
-        match (cast_target(parent), children) {
-            (Some(target), [source]) => <V as CastReduce>::supports(source, target),
-            _ => false,
-        }
-    }
 }
 
 /// Adapts a [`CastKernel`] impl into an [`ExecuteParentKernel`] for `ScalarFnArray(Cast, ...)`.
@@ -135,7 +123,10 @@ where
 
     fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
         match (cast_target(parent), children) {
-            (Some(target), [source]) => <V as CastKernel>::supports(source, target),
+            // The identity cast, which `execute_parent` returns unchanged.
+            (Some(target), [source]) => {
+                source == target || <V as CastKernel>::supports(source, target)
+            }
             _ => false,
         }
     }

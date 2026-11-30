@@ -25,10 +25,8 @@ use std::fmt::Debug;
 use vortex_error::VortexResult;
 
 use crate::ArrayRef;
-use crate::array::ArrayDataRef;
 use crate::array::ArrayView;
 use crate::array::VTable;
-use crate::dtype::DType;
 use crate::matcher::Matcher;
 use crate::trace_op;
 
@@ -67,15 +65,6 @@ pub trait ArrayParentReduceRule<V: VTable>: Debug + Send + Sync + 'static {
         parent: <Self::Parent as Matcher>::Match<'_>,
         child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>>;
-
-    /// Returns whether this rule rewrites `parent`, its vtable and data, for children of these
-    /// dtypes, one per slot.
-    ///
-    /// See [`ExecuteParentKernel::supports`](crate::kernel::ExecuteParentKernel::supports): only
-    /// a rule on the canonical encoding of `children[0]` is asked.
-    fn supports(&self, _parent: &ArrayDataRef, _children: &[DType]) -> bool {
-        false
-    }
 }
 
 /// A collection of [`ArrayReduceRule`]s registered for a specific encoding.
