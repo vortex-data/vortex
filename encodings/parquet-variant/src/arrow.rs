@@ -5,16 +5,20 @@ use std::sync::Arc;
 
 use arrow_array::Array as _;
 use arrow_array::ArrayRef as ArrowArrayRef;
-use arrow_array::StructArray;
+use arrow_array::BinaryViewArray;
+use arrow_array::StructArray as ArrowStructArray;
 use arrow_array::cast::AsArray;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
 use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
+use parquet_variant::ObjectBuilder;
+use parquet_variant::ReadOnlyMetadataBuilder;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant::VariantBuilder;
 use parquet_variant_compute::GetOptions;
 use parquet_variant_compute::VariantArray as ArrowVariantArray;
+use parquet_variant_compute::VariantValueArrayBuilder;
 use parquet_variant_compute::unshred_variant;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -27,6 +31,8 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::List;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::Struct;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
@@ -37,6 +43,7 @@ use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
+use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::matcher::Matcher;
 use vortex_array::scalar::Scalar;
@@ -50,10 +57,12 @@ use vortex_arrow::ArrowSession;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_arrow::to_arrow_null_buffer;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_functions::builtins::ArrayFunctions;
+use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
 use vortex_session::registry::Id;
 
@@ -115,7 +124,7 @@ pub(crate) fn export_storage_to_target<T: ParquetVariantArrayExt>(
         parquet_array.as_ref().len(),
         ctx,
     )?;
-    Ok(Arc::new(StructArray::try_new(
+    Ok(Arc::new(ArrowStructArray::try_new(
         target_fields.clone(),
         arrays,
         nulls,
@@ -341,13 +350,184 @@ fn attach_typed_value(
         storage
     };
     let storage = storage.as_::<ParquetVariant>();
+    let (value, typed_value) = split_shredded_fields_from_residual(
+        storage.metadata(),
+        storage.value().cloned(),
+        typed_value,
+        ctx,
+    )?;
     ParquetVariant::try_new(
         ParquetVariantArrayExt::parquet_variant_validity(&storage),
         storage.metadata().clone(),
-        storage.value().cloned(),
+        value,
         Some(typed_value),
     )
     .map(IntoArray::into_array)
+}
+
+/// Removes the fields that the shredded object `typed_value` names from the residual objects in
+/// `value`, as Parquet requires.
+///
+/// A canonical Variant reads a field from its core storage when the shredded field is null, so its
+/// residual object may hold a field that the shredded object also names: `VariantBuilder` gives
+/// chunks that shred different fields the union of their fields. A field that is missing from the
+/// shredded object moves into the `value` of its shredded field. A field that the shredded object
+/// holds takes precedence, so the residual copy is dropped.
+fn split_shredded_fields_from_residual(
+    metadata: &ArrayRef,
+    value: Option<ArrayRef>,
+    typed_value: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<(Option<ArrayRef>, ArrayRef)> {
+    let Some(value) = value else {
+        return Ok((None, typed_value));
+    };
+    if !typed_value.dtype().is_struct() {
+        return Ok((Some(value), typed_value));
+    }
+    let len = value.len();
+    let object = typed_value.execute::<StructArray>(ctx)?;
+    let object_valid = object.validity()?.execute_mask(len, ctx)?;
+    let residual_valid = value.validity()?.execute_mask(len, ctx)?;
+    let residual = value.clone().execute::<VarBinViewArray>(ctx)?;
+    let metadata = metadata.clone().execute::<VarBinViewArray>(ctx)?;
+    let names = object.names().clone();
+
+    let mut conflicts = Vec::new();
+    for row in 0..len {
+        if !object_valid.value(row) || !residual_valid.value(row) {
+            continue;
+        }
+        let (metadata, residual) = (metadata.bytes_at(row), residual.bytes_at(row));
+        // The low two bits of a Variant value header give its basic type, 2 for an object.
+        if residual.first().is_none_or(|header| header & 0b11 != 2) {
+            continue;
+        }
+        if let PqVariant::Object(fields) = PqVariant::try_new(&metadata, &residual)?
+            && names.iter().any(|name| fields.get(name.as_ref()).is_some())
+        {
+            conflicts.push(row);
+        }
+    }
+    if conflicts.is_empty() {
+        return Ok((Some(value), object.into_array()));
+    }
+
+    // Parquet represents a missing field with null children in a non-null wrapper.
+    let wrappers = object
+        .iter_unmasked_fields()
+        .map(|wrapper| {
+            wrapper
+                .clone()
+                .execute::<StructArray>(ctx)?
+                .push_validity_into_children(true)
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    let mut present = Vec::with_capacity(wrappers.len());
+    for wrapper in &wrappers {
+        let mut mask = Mask::new_false(len);
+        for name in ["value", "typed_value"] {
+            if let Some(child) = wrapper.unmasked_field_by_name_opt(name) {
+                mask = &mask | &child.validity()?.execute_mask(len, ctx)?;
+            }
+        }
+        present.push(mask);
+    }
+
+    let mut kept = VariantValueArrayBuilder::new(conflicts.len());
+    // The rows of each shredded field that take a value from the residual, and those values.
+    let mut moved = (0..names.len())
+        .map(|_| (Vec::new(), VariantValueArrayBuilder::new(0)))
+        .collect::<Vec<_>>();
+    for &row in &conflicts {
+        let (metadata, residual) = (metadata.bytes_at(row), residual.bytes_at(row));
+        let PqVariant::Object(fields) = PqVariant::try_new(&metadata, &residual)? else {
+            unreachable!("conflicting residuals are objects");
+        };
+        for ((name, present), (rows, values)) in names.iter().zip(&present).zip(&mut moved) {
+            if let Some(field) = fields.get(name.as_ref())
+                && !present.value(row)
+            {
+                rows.push(row);
+                values.append_value(field);
+            }
+        }
+
+        let is_residual = |name: &str| !names.iter().any(|shredded| shredded.as_ref() == name);
+        if !fields.iter().any(|(name, _)| is_residual(name)) {
+            kept.append_null();
+            continue;
+        }
+        let mut metadata_builder = ReadOnlyMetadataBuilder::new(&fields.metadata);
+        let mut object_builder =
+            ObjectBuilder::new(kept.parent_state(&mut metadata_builder), false);
+        for (name, field) in fields.iter().filter(|(name, _)| is_residual(name)) {
+            object_builder.insert_bytes(name, field);
+        }
+        object_builder.finish();
+    }
+
+    let value = replace_rows(Some(&value), len, &conflicts, &kept.build()?, ctx)?;
+    let mut fields = Vec::with_capacity(wrappers.len());
+    for (wrapper, (rows, values)) in wrappers.into_iter().zip(moved) {
+        if rows.is_empty() {
+            fields.push(wrapper.into_array());
+            continue;
+        }
+        let field_value = replace_rows(
+            wrapper.unmasked_field_by_name_opt("value"),
+            len,
+            &rows,
+            &values.build()?,
+            ctx,
+        )?;
+        let mut names = vec![FieldName::from("value")];
+        let mut children = vec![field_value];
+        if let Some(typed_value) = wrapper.unmasked_field_by_name_opt("typed_value") {
+            names.push(FieldName::from("typed_value"));
+            children.push(typed_value.clone());
+        }
+        fields.push(
+            StructArray::try_new(
+                FieldNames::from_iter(names),
+                children,
+                len,
+                wrapper.validity()?,
+            )?
+            .into_array(),
+        );
+    }
+    let object = StructArray::try_new(names, fields, len, object.validity()?)?;
+    Ok((Some(value), object.into_array()))
+}
+
+/// Returns `len` nullable binary values that take `replacements` at the sorted `rows` and
+/// `original`, or null when there is no `original`, elsewhere.
+fn replace_rows(
+    original: Option<&ArrayRef>,
+    len: usize,
+    rows: &[usize],
+    replacements: &BinaryViewArray,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let original = original
+        .map(|original| -> VortexResult<_> {
+            let valid = original.validity()?.execute_mask(original.len(), ctx)?;
+            Ok((original.clone().execute::<VarBinViewArray>(ctx)?, valid))
+        })
+        .transpose()?;
+    let replacement_at = |row: usize| rows.binary_search(&row).ok();
+    let values = (0..len).map(|row| {
+        if let Some(index) = replacement_at(row) {
+            return replacements
+                .is_valid(index)
+                .then(|| ByteBuffer::copy_from(replacements.value(index)));
+        }
+        original
+            .as_ref()
+            .and_then(|(values, valid)| valid.value(row).then(|| values.bytes_at(row)))
+    });
+    Ok(VarBinViewArray::from_iter_nullable_bin(values).into_array())
 }
 
 fn empty_variant_storage(dtype: &DType, typed_value: Option<ArrayRef>) -> VortexResult<ArrayRef> {

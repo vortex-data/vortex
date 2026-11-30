@@ -772,8 +772,9 @@ mod tests {
     }
 
     /// Chunks that shred the same path as incompatible types are read back as one Variant whose
-    /// core storage keeps the incompatible chunk with its own shredded child. Arrow export must
-    /// still produce every row.
+    /// core storage keeps the incompatible chunk with its own shredded child. Chunks that shred
+    /// different fields share the union of their fields, so a residual object can hold a field
+    /// that another chunk shreds. Arrow export must still produce every row.
     #[rstest]
     #[case::nested_field(
         shredded_chunk(&[None], "a", &DataType::Int32),
@@ -786,6 +787,10 @@ mod tests {
     #[case::top_level(
         shredded_chunk(&[Some("3")], "", &DataType::Int32),
         shredded_chunk(&[Some(r#""hello""#); 2], "", &DataType::Utf8),
+    )]
+    #[case::residual_field_shredded_in_other_chunk(
+        shredded_chunk(&[Some(r#"{"a":"x","b":null}"#), None], "a.x", &DataType::Int64),
+        shredded_chunk(&[Some(r#"{"a":{"x":7,"y":"z"}}"#)], "b", &DataType::Boolean),
     )]
     #[tokio::test]
     async fn test_file_roundtrip_incompatible_shredding_exports_to_arrow(
