@@ -9,11 +9,7 @@ use std::sync::Arc;
 use vortex_array::dtype::FieldPath;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::SchemeExt;
-use vortex_btrblocks::schemes::binary::BinaryDictScheme;
-use vortex_btrblocks::schemes::decimal::DecimalDictScheme;
-use vortex_btrblocks::schemes::float::FloatDictScheme;
 use vortex_btrblocks::schemes::integer::IntDictScheme;
-use vortex_btrblocks::schemes::string::StringDictScheme;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionSessionExt;
 use vortex_error::VortexExpect;
@@ -79,24 +75,21 @@ impl CompressorConfig {
                     .exclude_schemes([IntDictScheme.id()])
                     .build();
                 let full = builder.build();
-                let dict_types = DictLayoutTypes {
-                    integers: full.has_scheme(IntDictScheme.id()),
-                    floats: full.has_scheme(FloatDictScheme.id()),
-                    decimals: full.has_scheme(DecimalDictScheme.id()),
-                    utf8: full.has_scheme(StringDictScheme.id()),
-                    binary: full.has_scheme(BinaryDictScheme.id()),
-                };
+                let dict_types = full.dict_layout_types();
                 Compressors {
                     codes: Arc::new(codes),
                     full: Arc::new(full),
                     dict_types,
                 }
             }
-            CompressorConfig::Opaque(compressor) => Compressors {
-                codes: Arc::clone(&compressor),
-                full: compressor,
-                dict_types: DictLayoutTypes::all(),
-            },
+            CompressorConfig::Opaque(compressor) => {
+                let dict_types = compressor.dict_layout_types();
+                Compressors {
+                    codes: Arc::clone(&compressor),
+                    full: compressor,
+                    dict_types,
+                }
+            }
         }
     }
 }
@@ -236,9 +229,11 @@ impl WriteStrategyBuilder {
     /// The compressor is used as-is for both data and stats compression. Use this when the
     /// compressor is already fully configured and should not be modified by the builder.
     ///
-    /// Outer shared dictionary layouts remain enabled for all supported data types regardless of
-    /// the plugin's internal schemes; call [`Self::with_dict_layout`] with `false` to disable
-    /// them.
+    /// Outer shared dictionary layouts follow [`CompressorPlugin::dict_layout_types`] (which
+    /// inspects configured dictionary schemes for
+    /// [`BtrBlocksCompressor`](vortex_btrblocks::BtrBlocksCompressor) and defaults to all
+    /// supported data types for custom plugins). Call [`Self::with_dict_layout`] with `false` to
+    /// disable them unconditionally.
     pub fn with_compressor<C: CompressorPlugin>(mut self, compressor: C) -> Self {
         self.compressor = CompressorConfig::Opaque(Arc::new(compressor));
         self

@@ -30,6 +30,7 @@ use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
 use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -3584,28 +3585,47 @@ async fn dict_layout_can_be_disabled() -> VortexResult<()> {
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
-async fn opaque_compressor_keeps_dict_layout_enabled() -> VortexResult<()> {
+async fn with_compressor_respects_dict_layout_types() -> VortexResult<()> {
     let n = 32_768;
     let values: Vec<&str> = (0..n).map(|i| ["alpha", "beta", "gamma"][i % 3]).collect();
     let strings = VarBinArray::from(values).into_array();
 
-    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+    // A built BtrBlocksCompressor without StringDictScheme disables outer string dict layouts
+    // even when passed through `with_compressor`.
+    let no_string_dict = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .exclude_schemes([StringDictScheme.id()])
         .build();
-
     let mut buf = ByteBufferMut::empty();
     let summary = SESSION
         .write_options()
         .with_strategy(
             crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-                .with_compressor(compressor.clone())
+                .with_compressor(no_string_dict)
+                .build(),
+        )
+        .write(&mut buf, strings.clone().to_array_stream())
+        .await?;
+    assert!(
+        !layout_has_dict(summary.footer().layout().as_ref()),
+        "BtrBlocksCompressor without StringDictScheme passed via with_compressor should not emit a dict layout"
+    );
+
+    // An opaque plugin compressor without custom `dict_layout_types` keeps outer dict layouts
+    // enabled by default and can still opt out with `with_dict_layout(false)`.
+    let passthrough = |chunk: &ArrayRef, _ctx: &mut ExecutionCtx| Ok(chunk.clone());
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_strategy(
+            crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+                .with_compressor(passthrough)
                 .build(),
         )
         .write(&mut buf, strings.clone().to_array_stream())
         .await?;
     assert!(
         layout_has_dict(summary.footer().layout().as_ref()),
-        "with_compressor should keep outer dict layouts enabled by default"
+        "custom CompressorPlugin should keep outer dict layouts enabled by default"
     );
 
     let mut buf = ByteBufferMut::empty();
@@ -3613,7 +3633,7 @@ async fn opaque_compressor_keeps_dict_layout_enabled() -> VortexResult<()> {
         .write_options()
         .with_strategy(
             crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-                .with_compressor(compressor)
+                .with_compressor(passthrough)
                 .with_dict_layout(false)
                 .build(),
         )
@@ -3621,7 +3641,7 @@ async fn opaque_compressor_keeps_dict_layout_enabled() -> VortexResult<()> {
         .await?;
     assert!(
         !layout_has_dict(summary.footer().layout().as_ref()),
-        "with_dict_layout(false) should disable outer dict layouts for opaque compressors"
+        "with_dict_layout(false) should disable outer dict layouts for custom plugins"
     );
 
     Ok(())
