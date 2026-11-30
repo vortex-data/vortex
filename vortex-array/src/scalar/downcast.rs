@@ -104,15 +104,17 @@ impl Scalar {
     ///
     /// # Panics
     ///
-    /// Panics if the scalar does not have a [`Binary`](crate::dtype::DType::Binary) type.
+    /// Panics if the scalar does not have a [`Binary`](crate::dtype::DType::Binary) or
+    /// [`FixedSizeBinary`](crate::dtype::DType::FixedSizeBinary) type.
     pub fn as_binary(&self) -> BinaryScalar<'_> {
         self.as_binary_opt()
             .vortex_expect("Failed to convert scalar to binary")
     }
 
-    /// Returns a view of the scalar as a binary scalar if it has a binary type.
+    /// Returns a view of the scalar as a binary scalar if it has a binary or fixed-size binary
+    /// type.
     pub fn as_binary_opt(&self) -> Option<BinaryScalar<'_>> {
-        if !self.dtype().is_binary() {
+        if !(self.dtype().is_binary() || self.dtype().is_fixed_size_binary()) {
             return None;
         }
         BinaryScalar::try_new(self.dtype(), self.value()).ok()
