@@ -14,13 +14,16 @@ use vortex_array::scalar::StringLike;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::scalar_fn::builtin::operators::FloatOrder;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
 use vortex_expr::ScalarFnExprExt;
 use vortex_expr::bound::and;
 use vortex_expr::bound::and_collect;
 use vortex_expr::bound::compare;
+use vortex_expr::bound::compare_with_mode;
 use vortex_expr::bound::eq;
 use vortex_expr::bound::gt;
 use vortex_expr::bound::gt_eq;
@@ -299,6 +302,19 @@ fn list_contains_falsify<P: NonNanProof>(
 ) -> VortexResult<Option<BoundExpression>> {
     let list = expr.child(0);
     let needle = expr.child(1);
+    let mode = expr.as_::<ListContains>().compare_mode;
+    // Merging primitive signed zeros preserves the order of total-order bounds; merging
+    // nested zeros need not. The guards below exclude NaNs from the zone, so keeping NaNs
+    // in total order is conservative even for Canonical and IEEE754 predicates.
+    let stat_mode = if needle.dtype().is_float() {
+        match mode.float_order() {
+            FloatOrder::Canonical | FloatOrder::Ieee754 => CompareMode::new(FloatOrder::ZerosEqual),
+            _ => mode,
+        }
+    } else {
+        CompareMode::TOTAL_ORDER
+    };
+    let cmp = |op, lhs, rhs| compare_with_mode(op, stat_mode, lhs, rhs);
 
     // Reduction replaces a literal list with a set prepared from it.
     let elements = list
@@ -324,14 +340,14 @@ fn list_contains_falsify<P: NonNanProof>(
         && let Some((low, high)) = non_null_bounds(&elements)
     {
         Some(or(
-            lt(value_max, lit(low.clone())),
-            gt(value_min, lit(high.clone())),
+            cmp(CompareOperator::Lt, value_max, lit(low.clone())),
+            cmp(CompareOperator::Gt, value_min, lit(high.clone())),
         ))
     } else {
         and_collect(elements.iter().map(|value| {
             or(
-                lt(value_max.clone(), lit(value.clone())),
-                gt(value_min.clone(), lit(value.clone())),
+                cmp(CompareOperator::Lt, value_max.clone(), lit(value.clone())),
+                cmp(CompareOperator::Gt, value_min.clone(), lit(value.clone())),
             )
         }))
     };
