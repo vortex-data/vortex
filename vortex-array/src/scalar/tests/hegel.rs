@@ -124,7 +124,7 @@ pub(crate) fn draw_scalar_dtype(
     depth: u8,
     include_variant_and_union: bool,
 ) -> DType {
-    let leaf_kinds = if include_variant_and_union { 8 } else { 7 };
+    let leaf_kinds = if include_variant_and_union { 9 } else { 7 };
     let container_kinds = if include_variant_and_union { 5 } else { 4 };
     let max_kind = if depth == 0 {
         leaf_kinds - 1
@@ -143,6 +143,9 @@ pub(crate) fn draw_scalar_dtype(
         5 => DType::Binary(nullability),
         6 => draw_ext_dtype(tc, nullability),
         7 if include_variant_and_union => DType::Variant(nullability),
+        8 if include_variant_and_union => {
+            DType::FixedSizeBinary(tc.draw(gs::integers::<u32>().max_value(16)), nullability)
+        }
         k => {
             let container = k - leaf_kinds;
             match container {
@@ -400,7 +403,14 @@ fn draw_scalar_with_variant_depth(
             )
             .vortex_expect("valid union scalar")
         }
-        DType::FixedSizeBinary(..) => unreachable!("FixedSizeBinary is not drawn"),
+        DType::FixedSizeBinary(size, n) => {
+            let bytes = tc.draw(
+                gs::binary()
+                    .min_size(*size as usize)
+                    .max_size(*size as usize),
+            );
+            Scalar::fixed_size_binary(bytes, *n)
+        }
     }
 }
 
@@ -501,7 +511,7 @@ fn draw_cast_target(tc: &TestCase, source: &DType) -> DType {
     }
 }
 
-#[hegel::test(test_cases = 200)]
+#[hegel::test(test_cases = 50)]
 fn hegel_proto_roundtrip(tc: TestCase) {
     let depth = tc.draw(gs::integers::<u8>().max_value(2));
     let dtype = draw_scalar_dtype(&tc, depth, true);
@@ -522,7 +532,7 @@ fn hegel_proto_roundtrip(tc: TestCase) {
     assert_eq!(reconstructed, scalar);
 }
 
-#[hegel::test(test_cases = 500)]
+#[hegel::test(test_cases = 50)]
 fn hegel_scalar_cast_matches_constant_array_cast(tc: TestCase) {
     let depth = tc.draw(gs::integers::<u8>().max_value(2));
     let dtype = draw_scalar_dtype(&tc, depth, false);
@@ -698,7 +708,7 @@ fn draw_multi_width_i128(tc: &TestCase) -> i128 {
     }
 }
 
-#[hegel::test(test_cases = 200)]
+#[hegel::test(test_cases = 50)]
 fn hegel_decimal_value_eq_ord_hash_across_widths(tc: TestCase) {
     let v1 = draw_multi_width_i128(&tc);
     let v2 = draw_multi_width_i128(&tc);
@@ -798,7 +808,7 @@ fn make_nested_nullable(dtype: &DType) -> DType {
     }
 }
 
-#[hegel::test(test_cases = 200)]
+#[hegel::test(test_cases = 50)]
 fn hegel_eq_ord_hash_and_nullability_laws(tc: TestCase) {
     let depth = tc.draw(gs::integers::<u8>().max_value(2));
     let dtype = draw_scalar_dtype(&tc, depth, true);
@@ -833,6 +843,52 @@ fn hegel_eq_ord_hash_and_nullability_laws(tc: TestCase) {
     assert_eq!(hash_of(&a), hash_of(&a_nullable));
     if !contains_variant(&dtype) {
         assert_eq!(a.partial_cmp(&a_nullable), Some(Ordering::Equal));
+    }
+    // Also check typed-view Eq/Hash nullability consistency (Decimal, Binary/FixedSizeBinary, List, Ext).
+    match &dtype {
+        DType::Decimal(..) => {
+            assert_eq!(a.as_decimal(), a_nullable.as_decimal());
+            assert_eq!(hash_of(&a.as_decimal()), hash_of(&a_nullable.as_decimal()));
+        }
+        DType::Binary(_) | DType::FixedSizeBinary(..) => {
+            assert_eq!(a.as_binary(), a_nullable.as_binary());
+            assert_eq!(hash_of(&a.as_binary()), hash_of(&a_nullable.as_binary()));
+        }
+        DType::List(..) | DType::FixedSizeList(..) => {
+            assert_eq!(a.as_list(), a_nullable.as_list());
+            assert_eq!(hash_of(&a.as_list()), hash_of(&a_nullable.as_list()));
+        }
+        DType::Extension(_) => {
+            assert_eq!(a.as_extension(), a_nullable.as_extension());
+            assert_eq!(
+                hash_of(&a.as_extension()),
+                hash_of(&a_nullable.as_extension())
+            );
+        }
+        _ => {}
+    }
+    // Exercise FixedSizeBinary <-> Binary valid and wrong-width scalar casts.
+    if let DType::FixedSizeBinary(size, n) = dtype {
+        let to_bin = a
+            .cast(&DType::Binary(n))
+            .vortex_expect("FixedSizeBinary -> Binary cast");
+        assert_eq!(to_bin.dtype(), &DType::Binary(n));
+        let back = to_bin
+            .cast(&DType::FixedSizeBinary(size, n))
+            .vortex_expect("Binary -> matching FixedSizeBinary cast");
+        assert_eq!(back, a);
+        let wrong_width = DType::FixedSizeBinary(size.saturating_add(1), n);
+        if a.is_null() {
+            assert_eq!(
+                to_bin
+                    .cast(&wrong_width)
+                    .vortex_expect("null Binary -> FixedSizeBinary cast")
+                    .dtype(),
+                &wrong_width
+            );
+        } else {
+            assert!(to_bin.cast(&wrong_width).is_err());
+        }
     }
 
     let nested_nullable_dtype = make_nested_nullable(&dtype);

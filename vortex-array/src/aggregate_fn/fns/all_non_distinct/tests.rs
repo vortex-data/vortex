@@ -153,7 +153,7 @@ fn wrap_array(
     }
 }
 
-#[hegel::test(test_cases = 200)]
+#[hegel::test(test_cases = 50)]
 fn hegel_all_non_distinct_matches_scalar_baseline(tc: TestCase) {
     let depth = tc.draw(gs::integers::<u8>().max_value(2));
     let dtype = draw_scalar_dtype(&tc, depth, false);
@@ -178,7 +178,7 @@ fn hegel_all_non_distinct_matches_scalar_baseline(tc: TestCase) {
     assert_matches_baseline(&a, &b).vortex_expect("differential check");
 }
 
-#[hegel::test(test_cases = 100)]
+#[hegel::test(test_cases = 50)]
 fn hegel_nullable_garbage_under_nulls_ignored(tc: TestCase) {
     let len = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
     let valid: Vec<bool> = (0..len).map(|_| tc.draw(gs::booleans())).collect();

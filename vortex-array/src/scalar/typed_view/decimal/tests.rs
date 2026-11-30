@@ -21,9 +21,11 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::half::f16;
 use crate::dtype::i256;
+use crate::scalar::DecimalScalar;
 use crate::scalar::DecimalValue;
 use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
+use crate::scalar::ScalarValue;
 use crate::scalar::decimal_numeric_result_dtype;
 
 #[test]
@@ -45,6 +47,26 @@ fn decimal_scalars_differing_only_in_nullability_hash_equal() {
 
     let set: HashSet<_> = [non_nullable, nullable].into_iter().collect();
     assert_eq!(set.len(), 1);
+}
+
+#[rstest]
+#[case::exceeds_precision(
+    DType::Decimal(DecimalDType::new(2, 0), Nullability::NonNullable),
+    Some(ScalarValue::Decimal(DecimalValue::I8(100)))
+)]
+#[case::null_for_non_nullable(
+    DType::Decimal(DecimalDType::new(2, 0), Nullability::NonNullable),
+    None
+)]
+#[case::non_decimal_value(
+    DType::Decimal(DecimalDType::new(2, 0), Nullability::Nullable),
+    Some(ScalarValue::Bool(true))
+)]
+fn decimal_scalar_try_new_rejects_values_invalid_for_dtype(
+    #[case] dtype: DType,
+    #[case] value: Option<ScalarValue>,
+) {
+    assert!(DecimalScalar::try_new(&dtype, value.as_ref()).is_err());
 }
 
 #[rstest]

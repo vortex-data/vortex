@@ -12,6 +12,7 @@ mod tests {
     use std::hash::Hasher;
     use std::sync::Arc;
 
+    use rstest::rstest;
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
 
@@ -400,5 +401,111 @@ mod tests {
         assert_eq!(int_null.partial_cmp(&str_null), None);
         assert_ne!(int_null, outer_null);
         Ok(())
+    }
+
+    #[test]
+    fn fixed_size_binary_constructor_infers_width() {
+        let scalar = Scalar::fixed_size_binary(vec![1u8, 2, 3], Nullability::Nullable);
+        assert_eq!(
+            scalar.dtype(),
+            &DType::FixedSizeBinary(3, Nullability::Nullable)
+        );
+        assert_eq!(
+            scalar.as_binary().value().map(ByteBuffer::as_slice),
+            Some([1u8, 2, 3].as_slice())
+        );
+    }
+
+    #[rstest]
+    #[case::too_short(vec![1u8, 2])]
+    #[case::too_long(vec![1u8, 2, 3, 4])]
+    fn fixed_size_binary_rejects_wrong_length(#[case] bytes: Vec<u8>) {
+        let result = Scalar::try_new(
+            DType::FixedSizeBinary(3, Nullability::NonNullable),
+            Some(ScalarValue::Binary(bytes.into())),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn fixed_size_binary_rejects_non_binary_value() {
+        let result = Scalar::try_new(
+            DType::FixedSizeBinary(1, Nullability::NonNullable),
+            Some(ScalarValue::Bool(true)),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn fixed_size_binary_zero_and_default_are_zeroed_bytes() {
+        let zero = Scalar::zero_value(&DType::FixedSizeBinary(4, Nullability::NonNullable));
+        assert_eq!(
+            zero,
+            Scalar::fixed_size_binary(vec![0u8; 4], Nullability::NonNullable)
+        );
+        assert_eq!(zero.is_zero(), Some(true));
+
+        let default = Scalar::default_value(&DType::FixedSizeBinary(4, Nullability::NonNullable));
+        assert_eq!(default, zero);
+
+        assert!(
+            Scalar::default_value(
+                &DType::FixedSizeBinary(4, Nullability::NonNullable).as_nullable()
+            )
+            .is_null()
+        );
+    }
+
+    #[test]
+    fn fixed_size_binary_is_zero_requires_every_byte_zero() {
+        let scalar = Scalar::fixed_size_binary(vec![0u8, 0, 1], Nullability::NonNullable);
+        assert_eq!(scalar.is_zero(), Some(false));
+        assert_eq!(
+            Scalar::fixed_size_binary(Vec::<u8>::new(), Nullability::NonNullable).is_zero(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn fixed_size_binary_approx_nbytes_is_width() {
+        assert_eq!(
+            Scalar::fixed_size_binary(vec![7u8; 16], Nullability::NonNullable).approx_nbytes(),
+            16
+        );
+        assert_eq!(
+            Scalar::null(DType::FixedSizeBinary(16, Nullability::Nullable)).approx_nbytes(),
+            16
+        );
+    }
+
+    #[test]
+    fn fixed_size_binary_display() {
+        let scalar = Scalar::fixed_size_binary(vec![0x0au8, 0xff], Nullability::NonNullable);
+        assert_eq!(
+            scalar.to_string(),
+            Scalar::binary(vec![0x0au8, 0xff], Nullability::NonNullable).to_string()
+        );
+        assert_eq!(
+            Scalar::null(DType::FixedSizeBinary(2, Nullability::Nullable)).to_string(),
+            "null"
+        );
+    }
+
+    #[test]
+    fn fixed_size_binary_ordering_is_bytewise() {
+        let a = Scalar::fixed_size_binary(vec![1u8, 2], Nullability::NonNullable);
+        let b = Scalar::fixed_size_binary(vec![1u8, 3], Nullability::NonNullable);
+        assert_eq!(a.partial_cmp(&b), Some(Ordering::Less));
+        assert_eq!(
+            a.partial_cmp(&Scalar::fixed_size_binary(
+                vec![1u8, 2, 3],
+                Nullability::NonNullable
+            )),
+            None
+        );
+        assert_eq!(
+            a.partial_cmp(&Scalar::binary(vec![1u8, 2], Nullability::NonNullable)),
+            None
+        );
     }
 }

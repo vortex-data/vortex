@@ -109,7 +109,8 @@ pub(crate) fn import_buffers(
         .map(|(index, (address, capacity))| {
             Ok::<_, JNIError>((
                 i32::try_from(index).map_err(|_| vortex_err!("invalid Java buffer index"))?,
-                usize::try_from(address).map_err(|_| vortex_err!("invalid Java buffer address"))?,
+                usize::try_from(address.cast_unsigned())
+                    .map_err(|_| vortex_err!("invalid Java buffer address"))?,
                 usize::try_from(capacity)
                     .map_err(|_| vortex_err!("invalid Java buffer capacity"))?,
             ))

@@ -7,6 +7,7 @@
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
 
@@ -15,6 +16,7 @@ mod tests {
     use crate::dtype::PType;
     use crate::proto::scalar as pb;
     use crate::scalar::Scalar;
+    use crate::scalar::ScalarValue;
     use crate::scalar::tests::SESSION;
 
     #[test]
@@ -112,5 +114,30 @@ mod tests {
         assert!(i32::try_from(&string_scalar).is_err());
         assert!(Scalar::from(42i32).as_list_opt().is_none());
         assert!(Scalar::from(true).as_decimal_opt().is_none());
+    }
+
+    #[rstest]
+    #[case::value(Scalar::fixed_size_binary(vec![9u8, 8, 7, 6], Nullability::Nullable))]
+    #[case::null(Scalar::null(DType::FixedSizeBinary(4, Nullability::Nullable)))]
+    fn fixed_size_binary_proto_round_trip(#[case] scalar: Scalar) -> VortexResult<()> {
+        let pb = pb::Scalar::from(&scalar);
+        let read_back = Scalar::from_proto(&pb, &SESSION)?;
+        assert_eq!(read_back, scalar);
+        assert_eq!(read_back.dtype(), scalar.dtype());
+        Ok(())
+    }
+
+    /// Fixed-size binary values are only written as bytes, so a `StringValue` is rejected.
+    #[test]
+    fn fixed_size_binary_proto_rejects_string_value() {
+        let value = pb::ScalarValue {
+            kind: Some(pb::scalar_value::Kind::StringValue("abcd".to_string())),
+        };
+        let result = ScalarValue::from_proto(
+            &value,
+            &DType::FixedSizeBinary(4, Nullability::NonNullable),
+            &SESSION,
+        );
+        assert!(result.is_err());
     }
 }
