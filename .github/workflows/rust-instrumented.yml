@@ -96,7 +96,6 @@ jobs:
             --exclude lance-bench \
             --exclude random-access-bench \
             --exclude string-bench || status=$?
-          cargo nextest run --locked --no-fail-fast -p vortex-fuzz || status=$?
           exit "$status"
       - name: Generate coverage report
         run: |

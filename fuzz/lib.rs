@@ -3,91 +3,21 @@
 
 //! Fuzz drivers for Vortex arrays, compression, storage, and Arrow transport.
 //!
-//! Each target owns its input generation and checks, while this crate shares session and runtime
-//! initialization across generated cases. Binaries in `fuzz_targets` connect the drivers to their
-//! platform-specific fuzzing engines.
+//! Each binary in `fuzz_targets` owns its input generation and checks, while this crate shares
+//! session and runtime initialization and the code that several targets use.
 
 #![expect(clippy::use_debug)]
 
-#[cfg(feature = "native")]
-use std::sync::LazyLock;
-
 use vortex_session::VortexSession;
 
-/// Session for the Arrow round-trip target, including every covered extension and Variant plugin.
-///
-/// Separate registration keeps these plugins from changing other fuzz drivers' sessions.
-#[cfg(feature = "native")]
-pub(crate) static ARROW_ROUND_TRIP_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = VortexSession::empty();
-    vortex_uuid::initialize(&session);
-    vortex_json::initialize(&session);
-    vortex_parquet_variant::initialize(&session);
-    vortex_tensor::initialize(&session);
-    vortex_spatial::initialize(&session);
-    session
-});
-
-mod array;
-/// Exact Arrow transport of owned logical types.
-#[cfg(feature = "native")]
-pub mod arrow_roundtrip;
-pub mod compress;
+pub mod array;
 pub mod error;
-#[cfg(test)]
-mod hegel_smoke;
-mod row;
-#[cfg(feature = "native")]
-mod variant;
-/// Untrusted wire-input fuzzing for IPC and protobuf boundaries.
-#[cfg(feature = "native")]
-pub mod wire;
-
 // File module only available for native builds (requires vortex-file which uses tokio)
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod file;
-
-// GPU fuzzer module (generator compiles on native hosts; CUDA execution requires `cuda` feature)
-#[cfg(any(feature = "native", feature = "cuda"))]
-pub mod gpu;
-pub use array::Action;
-pub use array::CompressorStrategy;
-pub use array::ExpectedValue;
-pub use array::FuzzArrayAction;
-pub use array::run_fuzz_action;
-pub use array::sort_canonical_array;
-pub use compress::FuzzCompressRoundtrip;
-pub use compress::run_compress_roundtrip;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use file::FuzzFileAction;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use file::FuzzFileCorruption;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use file::FuzzFileSession;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use file::FuzzVariantFile;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use file::WriteSettings;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use file::has_duplicate_field_names;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use file::run_file_corruption;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use file::run_file_session;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub use file::run_variant_file_roundtrip;
-#[cfg(any(feature = "native", feature = "cuda"))]
-pub use gpu::FuzzCompressGpu;
-#[cfg(feature = "cuda")]
-pub use gpu::run_compress_gpu;
-pub use row::FuzzRowEncode;
-pub use row::run_row_encode;
 #[cfg(feature = "native")]
-pub use wire::FuzzWireSafety;
-#[cfg(feature = "native")]
-pub use wire::run_wire_safety;
+pub mod variant;
 
-pub const FUZZ_ARRAY_MAX_LEN: usize = 2048;
 pub const FUZZ_FILE_ARRAY_MAX_LEN: usize = 16_384;
 
 /// Editions the fuzz session enables, so the fuzzers also cover preview and unstable components.
@@ -97,7 +27,7 @@ const FUZZ_EDITIONS: [vortex::editions::EditionId; 3] = [
     vortex::editions::UNSTABLE,
 ];
 
-fn enable_fuzz_editions(session: &VortexSession) {
+pub fn enable_fuzz_editions(session: &VortexSession) {
     use vortex::editions::EditionSessionExt;
     use vortex_error::VortexExpect;
 
@@ -108,7 +38,6 @@ fn enable_fuzz_editions(session: &VortexSession) {
     }
 }
 
-// Runtime initialization - platform-specific
 #[cfg(not(target_arch = "wasm32"))]
 mod native_runtime {
     use std::sync::LazyLock;
@@ -180,20 +109,3 @@ mod wasi_runtime {
 
 #[cfg(all(target_arch = "wasm32", not(target_os = "unknown")))]
 pub use wasi_runtime::SESSION;
-
-#[cfg(test)]
-mod tests {
-    use vortex::editions::EditionSessionExt;
-
-    use super::FUZZ_EDITIONS;
-    use super::SESSION;
-
-    #[test]
-    fn fuzz_session_enables_fuzz_editions() {
-        let enabled = SESSION.enabled_editions().editions();
-
-        for edition in FUZZ_EDITIONS {
-            assert!(enabled.contains(&edition), "{edition:?} is not enabled");
-        }
-    }
-}

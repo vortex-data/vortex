@@ -11832,6 +11832,7 @@ version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
  "fsst-rs",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "prost 0.14.6",
@@ -11886,7 +11887,6 @@ dependencies = [
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
  "flatbuffers",
- "hegeltest",
  "itertools 0.14.0",
  "libfuzzer-sys",
  "num-traits",
@@ -11894,7 +11894,6 @@ dependencies = [
  "parquet-variant-compute",
  "prost 0.14.6",
  "rand 0.10.4",
- "rstest",
  "strum",
  "tokio",
  "tracing",
