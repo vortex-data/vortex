@@ -1344,6 +1344,7 @@ mod tests {
     async fn test_residual_filter_unprojected_column(
         #[values(false, true)] projection_pushdown: bool,
         #[values(false, true)] reordered_schema: bool,
+        #[values(false, true)] scan_v2: bool,
     ) -> anyhow::Result<()> {
         let batch = record_batch!(
             ("a", Int32, vec![10, 20, 30, 40]),
@@ -1369,7 +1370,7 @@ mod tests {
             Arc::clone(&store),
             TableSchema::from(Arc::clone(&schema)),
             Some(filter),
-            false,
+            scan_v2,
         );
         opener.projection = ProjectionExprs::from_indices(&[schema.index_of("a")?], &schema);
         opener.projection_pushdown = projection_pushdown;
