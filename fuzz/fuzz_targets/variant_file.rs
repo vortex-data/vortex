@@ -29,6 +29,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
@@ -137,6 +138,8 @@ fn roundtrip(case: Case) -> VortexResult<()> {
         }
         chunks.push(import(&physical)?);
     }
+
+    vortex_ensure!(!expected.is_empty(), "Case must contain at least one row");
 
     let blocks = [1, 2, 3, 8, 8192];
     let strategy = WriteStrategyBuilder::from_session(&SESSION)
