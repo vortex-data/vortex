@@ -12,6 +12,8 @@
 
 #![expect(clippy::unwrap_used)]
 
+mod common;
+
 use std::sync::LazyLock;
 
 use divan::Bencher;
@@ -24,6 +26,12 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_zstd::Zstd;
 
+use common::NUM_VALUES;
+use common::SHAPES;
+use common::Shape;
+use common::VALUES_PER_FRAME;
+use common::values;
+
 fn main() {
     LazyLock::force(&SESSION);
     divan::main();
@@ -35,63 +43,8 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     session
 });
 
-const NUM_VALUES: usize = 262_144;
-/// Matches `vortex_btrblocks::schemes::string::ZstdScheme`, giving 32 frames.
-const VALUES_PER_FRAME: usize = 8_192;
-
-#[derive(Clone, Copy, Debug)]
-enum Shape {
-    /// Selection clusters into the leading frames; the rest are never inflated.
-    LeadingTenth,
-    /// Selection clusters into two separate groups of frames.
-    TwoClusters,
-    /// One run of rows, which slices out the frames around it.
-    Contiguous,
-    /// Selection reaches every frame, so a full decompress is unavoidable.
-    Spread,
-    /// Dense enough that every frame is needed and most rows survive.
-    Dense,
-}
-
-const SHAPES: &[Shape] = &[
-    Shape::LeadingTenth,
-    Shape::TwoClusters,
-    Shape::Contiguous,
-    Shape::Spread,
-    Shape::Dense,
-];
-
 fn mask(shape: Shape) -> Mask {
-    Mask::from_iter((0..NUM_VALUES).map(|row| match shape {
-        Shape::LeadingTenth => row < NUM_VALUES / 10 && row.is_multiple_of(8),
-        Shape::TwoClusters => {
-            (row < NUM_VALUES / 50 || (NUM_VALUES * 3 / 5..NUM_VALUES * 62 / 100).contains(&row))
-                && row.is_multiple_of(4)
-        }
-        Shape::Contiguous => (NUM_VALUES / 4..NUM_VALUES * 3 / 4).contains(&row),
-        Shape::Spread => {
-            // A cheap hash so the selection is spread without pulling in an rng.
-            let mut state = row as u64 ^ 0x9e37_79b9_7f4a_7c15;
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.is_multiple_of(100)
-        }
-        Shape::Dense => !row.is_multiple_of(20),
-    }))
-}
-
-/// Values compressible enough that skipping a frame is worth the bookkeeping.
-fn values() -> Vec<String> {
-    (0..NUM_VALUES)
-        .map(|index| {
-            format!(
-                "session-{index:07}-{}-region-{}",
-                ["alpha", "beta", "gamma", "delta", "epsilon"][index % 5],
-                ["us-east-1", "us-west-2", "eu-central-1"][index % 3]
-            )
-        })
-        .collect()
+    Mask::from_iter((0..NUM_VALUES).map(|row| common::selected(shape, row)))
 }
 
 fn compressed() -> ArrayRef {
@@ -117,14 +70,14 @@ fn bench_filter(bencher: Bencher, array: ArrayRef, shape: Shape) {
         });
 }
 
-#[divan::bench(args = SHAPES)]
+#[divan::bench(args = &SHAPES[..5])]
 fn zstd(bencher: Bencher, shape: Shape) {
     bench_filter(bencher, compressed(), shape);
 }
 
 /// The same rows uncompressed, so the decompression a shape drives can be told apart from the cost
 /// of applying the mask.
-#[divan::bench(args = SHAPES)]
+#[divan::bench(args = &SHAPES[..5])]
 fn varbinview(bencher: Bencher, shape: Shape) {
     bench_filter(
         bencher,

@@ -29,7 +29,7 @@ impl FilterKernel for Zstd {
         let Some(frames) = Zstd::frame_row_ranges(array, ctx)? else {
             return Ok(None);
         };
-        Zstd::filter_selected_frames(array, &frames, mask)
+        Zstd::filter_selected_frames(array, &frames, mask, ctx)
     }
 }
 
@@ -39,6 +39,7 @@ mod tests {
     use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::compute::conformance::filter::test_filter_conformance;
@@ -73,6 +74,27 @@ mod tests {
         );
         let compressed = Zstd::from_var_bin_view_without_dict(&vbv, 3, values_per_frame, ctx)?;
         Ok((vbv, compressed))
+    }
+
+    #[rstest]
+    #[case::all_valid(false)]
+    #[case::null_run(true)]
+    fn primitive_frames_match_uncompressed(#[case] nullable: bool) -> VortexResult<()> {
+        let session = session();
+        let mut ctx = session.create_execution_ctx();
+        let values = if nullable {
+            PrimitiveArray::from_option_iter((0i32..60).map(|i| (!(8..18).contains(&i)).then_some(i)))
+        } else {
+            PrimitiveArray::from_iter(0i32..60)
+        };
+        let compressed = Zstd::from_primitive(&values, 3, 5, &mut ctx)?;
+        let encoded = compressed.into_array().slice(3..48)?;
+        let plain = values.into_array().slice(3..48)?;
+        for rows in [vec![9], vec![1, 5, 8, 41, 42]] {
+            let mask = vortex_mask::Mask::from_indices(45, rows);
+            assert_arrays_eq!(encoded.clone().filter(mask.clone())?, plain.clone().filter(mask)?, &mut ctx);
+        }
+        Ok(())
     }
 
     fn strings(n: usize) -> Vec<String> {

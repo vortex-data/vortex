@@ -48,7 +48,6 @@ mod test;
 pub fn initialize(session: &VortexSession) {
     session.arrays().register(Zstd);
     session.arrays().register(ZstdBuffers);
-    compute::initialize(session);
     if session.editions().find(&editions::ZSTD_2026_02).is_none() {
         session
             .editions()
