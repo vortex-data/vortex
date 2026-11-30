@@ -15,7 +15,6 @@ use crate::array::ArrayView;
 use crate::array::VTable;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
-use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::kernel::ExecuteParentKernel;
@@ -88,11 +87,8 @@ fn has_fallible_codes(codes: &ArrayRef) -> VortexResult<bool> {
     if has_fallible_scalar_fn(codes) {
         return Ok(true);
     }
-    let Some(primitive) = codes.as_opt::<Primitive>() else {
-        return Ok(false);
-    };
     Ok(matches!(
-        primitive.validity()?,
+        codes.validity()?,
         Validity::Array(validity) if has_fallible_scalar_fn(&validity)
     ))
 }
@@ -267,6 +263,7 @@ mod tests {
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
     use crate::arrays::ConstantArray;
+    use crate::arrays::MaskedArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::StructArray;
     use crate::assert_arrays_eq;
@@ -324,6 +321,15 @@ mod tests {
         let bad_validity_indices =
             PrimitiveArray::new(buffer![0u8, 0], Validity::Array(failing_validity()?)).into_array();
         let taken = target.take(bad_validity_indices)?.optimize_ctx(&SESSION)?;
+        assert!(taken.execute::<Canonical>(&mut ctx).is_err());
+
+        let masked_bad_validity = MaskedArray::try_new(
+            buffer![0u8, 0].into_array(),
+            Validity::Array(failing_validity()?),
+            &mut ctx,
+        )?
+        .into_array();
+        let taken = target.take(masked_bad_validity)?.optimize_ctx(&SESSION)?;
         assert!(taken.execute::<Canonical>(&mut ctx).is_err());
 
         Ok(())

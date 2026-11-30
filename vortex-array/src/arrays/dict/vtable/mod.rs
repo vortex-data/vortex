@@ -168,20 +168,29 @@ impl VTable for Dict {
             )));
         }
 
-        if let Validity::Array(validity) = array.codes().validity()?
+        let array = if let Validity::Array(validity) = array.codes().validity()?
             && super::compute::has_fallible_scalar_fn(&validity)
         {
-            let mask = array
-                .codes()
-                .validity()?
-                .execute_mask(array.codes().len(), ctx)?;
+            let mask = Validity::Array(validity).execute_mask(array.codes().len(), ctx)?;
             if mask.all_false() {
                 return Ok(ExecutionResult::done(ConstantArray::new(
                     Scalar::null(array.dtype().as_nullable()),
                     array.codes().len(),
                 )));
             }
-        }
+            let codes = array.codes().as_::<Primitive>();
+            let validity = Validity::from_mask(mask, codes.dtype().nullability());
+            let materialized = PrimitiveArray::try_from_buffer_handle(
+                codes.buffer_handle().clone(),
+                codes.ptype(),
+                validity,
+            )?
+            .into_array();
+            // SAFETY: `materialized` has the same length, dtype, and values as `array.codes()`.
+            unsafe { DictArray::new_unchecked(materialized, array.values().clone()) }
+        } else {
+            array
+        };
 
         let array = require_child!(array, array.values(), DictSlots::VALUES => AnyCanonical);
 
