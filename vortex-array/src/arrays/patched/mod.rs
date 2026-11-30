@@ -23,19 +23,19 @@ pub(crate) fn initialize(session: &VortexSession) {
 
 /// Serialized ID for bool replacement patches.
 pub fn bool_patches_id() -> ArrayId {
-    static ID: CachedId = CachedId::new("vortex.bool.patches");
+    static ID: CachedId = CachedId::new("vortex.patched.bool");
     *ID
 }
 
 /// Serialized ID for float replacement patches.
 pub fn float_patches_id() -> ArrayId {
-    static ID: CachedId = CachedId::new("vortex.float.patches");
+    static ID: CachedId = CachedId::new("vortex.patched.float");
     *ID
 }
 
 /// Serialized ID for integer replacement patches.
 pub fn integer_patches_id() -> ArrayId {
-    static ID: CachedId = CachedId::new("vortex.integer.patches");
+    static ID: CachedId = CachedId::new("vortex.patched.integer");
     *ID
 }
 

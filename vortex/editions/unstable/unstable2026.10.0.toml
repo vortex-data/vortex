@@ -13,9 +13,9 @@ immutable = false
 # Components added by this edition.
 [added]
 arrays = [
-    "vortex.bool.patches",
-    "vortex.float.patches",
-    "vortex.integer.patches",
+    "vortex.patched.bool",
+    "vortex.patched.float",
+    "vortex.patched.integer",
 ]
 layouts = []
 dtypes = [
@@ -27,9 +27,9 @@ aggregates = []
 # editions of the family.
 [components]
 arrays = [
-    "vortex.bool.patches",
-    "vortex.float.patches",
-    "vortex.integer.patches",
+    "vortex.patched.bool",
+    "vortex.patched.float",
+    "vortex.patched.integer",
 ]
 layouts = []
 dtypes = [

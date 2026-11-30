@@ -186,15 +186,15 @@ mod tests {
         for (strategy, name) in [
             (
                 PatchStrategy::Bool(BoolPatchStrategy::Replace),
-                "vortex.bool.patches",
+                "vortex.patched.bool",
             ),
             (
                 PatchStrategy::Integer(IntegerPatchStrategy::Replace),
-                "vortex.integer.patches",
+                "vortex.patched.integer",
             ),
             (
                 PatchStrategy::Float(FloatPatchStrategy::Replace),
-                "vortex.float.patches",
+                "vortex.patched.float",
             ),
         ] {
             let id = name.into();
