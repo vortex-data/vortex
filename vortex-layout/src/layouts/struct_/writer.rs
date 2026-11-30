@@ -143,11 +143,17 @@ impl LayoutStrategy for StructStrategy {
             let mut sequence_pointer = sequence_id.descend();
             let mut ctx = columns_session.create_execution_ctx();
             let struct_chunk = chunk.execute::<StructArray>(&mut ctx)?;
-            let visible = struct_chunk.struct_validity().execute_mask(struct_chunk.len(), &mut ctx)?;
+            let visible = struct_chunk
+                .struct_validity()
+                .execute_mask(struct_chunk.len(), &mut ctx)?;
             let field_definedness = &defined & &visible;
-            let mut columns = Vec::with_capacity(struct_chunk.names().len() + usize::from(is_nullable));
+            let mut columns =
+                Vec::with_capacity(struct_chunk.names().len() + usize::from(is_nullable));
             if is_nullable {
-                columns.push(fully_defined(sequence_pointer.advance(), visible.into_array()));
+                columns.push(fully_defined(
+                    sequence_pointer.advance(),
+                    visible.into_array(),
+                ));
             }
             for field in struct_chunk.iter_unmasked_fields() {
                 let field = normalize_field(field.clone(), &field_definedness, &mut ctx)?;
