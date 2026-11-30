@@ -118,8 +118,6 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDTypeRef;
     use vortex_array::dtype::extension::ForeignExtDType;
-    use vortex_temporal::datetime::TimeUnit;
-    use vortex_temporal::datetime::Timestamp;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
     use vortex_buffer::buffer;
@@ -129,6 +127,8 @@ mod tests {
     use vortex_expr::root;
     use vortex_session::VortexSession;
     use vortex_session::registry::CachedId;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use crate::expr::ext_storage;
     use crate::expr::select;

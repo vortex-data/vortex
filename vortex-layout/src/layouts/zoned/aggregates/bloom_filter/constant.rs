@@ -34,10 +34,10 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_temporal::datetime::TimeUnit;
-    use vortex_temporal::datetime::Timestamp;
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use crate::layouts::zoned::aggregates::bloom_filter::BloomOptions;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomPartial;

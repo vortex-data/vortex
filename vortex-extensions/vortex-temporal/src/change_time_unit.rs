@@ -343,15 +343,19 @@ mod tests {
     }
 
     #[test]
-    fn change_time_unit_rejects_out_of_range_source_time() -> VortexResult<()> {
+    fn change_time_unit_rejects_rounding_time_to_midnight() -> VortexResult<()> {
         let session = VortexSession::empty();
         crate::initialize(&session);
         let input = ExtensionArray::try_new(
-            Time::new(TimeUnit::Seconds, NON_NULLABLE).erased(),
-            buffer![86_400i32].into_array(),
+            Time::new(TimeUnit::Milliseconds, NON_NULLABLE).erased(),
+            buffer![86_399_999i32].into_array(),
         )?
         .into_array();
-        let operation = change_time_unit(root(), TimeUnit::Milliseconds, TemporalRounding::Exact);
+        let operation = change_time_unit(
+            root(),
+            TimeUnit::Seconds,
+            TemporalRounding::NearestTiesAwayFromZero,
+        );
         assert_execution_paths(
             &[input],
             |inputs| inputs[0].clone().apply(&operation),

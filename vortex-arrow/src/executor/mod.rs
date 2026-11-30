@@ -596,12 +596,9 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
-    use vortex_temporal::arrays::TemporalArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
-    use vortex_temporal::datetime::TimeUnit as VortexTimeUnit;
-    use vortex_temporal::datetime::Timestamp;
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
@@ -609,6 +606,9 @@ mod tests {
     use vortex_expr::root;
     use vortex_functions::expr::ext_storage;
     use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit as VortexTimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use crate::ExecuteArrowExt;
 

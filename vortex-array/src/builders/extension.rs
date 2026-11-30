@@ -177,17 +177,17 @@ mod tests {
         // Test appending a valid extension value.
         let storage1 = Scalar::from(Some(42i32));
         let ext_scalar1 = Scalar::extension_ref(ext_dtype.clone(), storage1);
-        builder.append_scalar(&ext_scalar1).unwrap();
+        builder.append_scalar(&ext_scalar1)?;
 
         // Test appending another value.
         let storage2 = Scalar::from(Some(84i32));
         let ext_scalar2 = Scalar::extension_ref(ext_dtype.clone(), storage2);
-        builder.append_scalar(&ext_scalar2).unwrap();
+        builder.append_scalar(&ext_scalar2)?;
 
         // Test appending null value.
         let null_storage = Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable));
         let null_scalar = Scalar::extension_ref(ext_dtype.clone(), null_storage);
-        builder.append_scalar(&null_scalar).unwrap();
+        builder.append_scalar(&null_scalar)?;
 
         let array = builder.finish_into_extension();
         let expected = ExtensionArray::new(

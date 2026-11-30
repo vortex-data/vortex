@@ -3,13 +3,13 @@
 
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::ExtensionArray;
-use vortex::temporal::arrays::TemporalArray;
 use vortex::array::arrays::extension::ExtensionArrayExt;
-use vortex::extension::datetime::AnyTemporal;
-use vortex::extension::datetime::Duration;
 use vortex::encodings::uuid::Uuid;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
+use vortex::extension::datetime::AnyTemporal;
+use vortex::extension::datetime::Duration;
+use vortex::temporal::arrays::TemporalArray;
 use vortex_spatial::extension::LineString;
 use vortex_spatial::extension::LineStringData;
 use vortex_spatial::extension::MultiLineString;

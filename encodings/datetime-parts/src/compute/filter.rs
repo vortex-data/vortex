@@ -31,11 +31,11 @@ mod test {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_temporal::arrays::TemporalArray;
     use vortex_array::compute::conformance::filter::test_filter_conformance;
-    use vortex_temporal::datetime::TimeUnit;
     use vortex_buffer::buffer;
     use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit;
 
     use crate::DateTimeParts;
 

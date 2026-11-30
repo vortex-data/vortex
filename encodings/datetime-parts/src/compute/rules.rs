@@ -15,7 +15,6 @@ use vortex_array::arrays::scalar_fn::ScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::slice::SliceReduceAdaptor;
 use vortex_array::dtype::DType;
-use vortex_temporal::datetime::Timestamp;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::optimizer::rules::ArrayParentReduceRule;
 use vortex_array::scalar::Scalar;
@@ -28,6 +27,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_functions::between::Between;
 use vortex_session::VortexSession;
+use vortex_temporal::datetime::Timestamp;
 
 use crate::DateTimeParts;
 use crate::array::DateTimePartsArraySlotsExt;
@@ -219,11 +219,8 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::FilterArray;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_temporal::arrays::TemporalArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::Nullability;
-    use vortex_temporal::datetime::TimeUnit;
-    use vortex_temporal::datetime::TimestampOptions;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
@@ -234,6 +231,9 @@ mod tests {
     use vortex_functions::between::StrictComparison;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::TimestampOptions;
 
     use super::*;
     use crate::DateTimeParts;

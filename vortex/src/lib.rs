@@ -212,9 +212,6 @@ pub mod error {
 
 /// Built-in temporal extension dtypes.
 pub mod extension {
-    #[doc(no_inline)]
-    pub use vortex_array::extension::*;
-
     /// Temporal extension dtypes and metadata.
     pub mod datetime {
         #[doc(no_inline)]

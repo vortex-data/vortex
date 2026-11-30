@@ -19,11 +19,11 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_temporal::arrays::TemporalArray;
     use vortex_array::compute::conformance::consistency::test_array_consistency;
-    use vortex_temporal::datetime::TimeUnit;
     use vortex_buffer::buffer;
     use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit;
 
     use crate::DateTimeParts;
     use crate::DateTimePartsArray;

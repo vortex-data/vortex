@@ -745,10 +745,7 @@ mod tests {
 
     #[test]
     fn test_extension_constant_append() -> VortexResult<()> {
-        let dtype = extension_dtype(
-            vec![0],
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-        )?;
+        let dtype = extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))?;
         let scalar = Scalar::extension_ref(dtype, Scalar::from(Some(42i32)));
         assert_append_matches_canonical(ConstantArray::new(scalar, 5))
     }
@@ -758,10 +755,7 @@ mod tests {
     #[test]
     fn test_extension_constant_append_keeps_storage_constant() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let dtype = extension_dtype(
-            vec![0],
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-        )?;
+        let dtype = extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))?;
         let scalar = Scalar::extension_ref(dtype, Scalar::from(Some(42i32)));
         let array = ConstantArray::new(scalar.clone(), 1_000);
 

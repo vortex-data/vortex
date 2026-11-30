@@ -28,11 +28,12 @@ mod test {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::extension::ExtDTypeRef;
+    use crate::extension::tests::extension_dtype as build_extension_dtype;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     fn extension_dtype(ptype: PType, nullability: Nullability) -> ExtDTypeRef {
-        crate::extension::tests::extension_dtype(vec![0], DType::Primitive(ptype, nullability))
+        build_extension_dtype(vec![0], DType::Primitive(ptype, nullability))
             .expect("build foreign extension dtype")
     }
 
@@ -101,11 +102,12 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::extension::ExtDTypeRef;
+    use crate::extension::tests::extension_dtype as build_extension_dtype;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     fn extension_dtype(nullability: Nullability) -> ExtDTypeRef {
-        crate::extension::tests::extension_dtype(vec![0], DType::Primitive(PType::I64, nullability))
+        build_extension_dtype(vec![0], DType::Primitive(PType::I64, nullability))
             .expect("build foreign extension dtype")
     }
 

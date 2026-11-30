@@ -44,7 +44,6 @@ use vortex_array::arrays::Dict;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
-use vortex_temporal::arrays::TemporalArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Widen;
@@ -65,9 +64,6 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::PType::I32;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::i256;
-use vortex_temporal::datetime::TimeUnit;
-use vortex_temporal::datetime::Timestamp;
-use vortex_temporal::datetime::TimestampOptions;
 use vortex_array::field_path;
 use vortex_array::flatbuffers::WriteFlatBufferExt;
 use vortex_array::match_each_decimal_value_type;
@@ -134,6 +130,10 @@ use vortex_layout::scan::split_by::SplitBy;
 use vortex_layout::session::LayoutSession;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
+use vortex_temporal::datetime::TimestampOptions;
 use vortex_zigzag::ZigZag;
 
 use crate::MAX_METADATA_SEGMENTS;
@@ -150,6 +150,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .with::<LayoutSession>()
         .with::<RuntimeSession>();
 
+    vortex_temporal::initialize(&session);
     crate::register_default_encodings(&session);
     vortex_functions::initialize(&session);
     crate::enable_all_registered_array_encodings(&session);

@@ -11,12 +11,12 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::Extension;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
-use vortex_temporal::arrays::TemporalArray;
 use vortex_array::dtype::FieldNames;
-use vortex_temporal::datetime::TimeUnit;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::fixtures::FlatLayoutFixture;
 

@@ -593,7 +593,7 @@ mod tests {
             0,
         );
         let mut de = serde_json::Deserializer::from_str(&ext_json);
-        let decoded = DTypeSerde::<DType>::new(&SESSION)
+        let decoded = DTypeSerde::<DType>::new(&FOREIGN_SESSION)
             .deserialize(&mut de)
             .unwrap();
         assert_eq!(

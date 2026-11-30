@@ -49,8 +49,6 @@ use vortex_array::dtype::extension::ExtDTypeRef;
 use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::dtype::session::DTypeSessionExt;
-use vortex_temporal::datetime::TimeUnit;
-use vortex_temporal::datetime::Timestamp;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::validity::Validity;
@@ -64,6 +62,8 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
 
 /// A session that can look up [`Tagged`] by its Vortex ID and by [`TAGGED_ALIAS`].
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {

@@ -317,8 +317,12 @@ mod tests {
     use crate::extension::tests::extension_dtype;
 
     fn round_trip_dtype(dtype: &DType) -> DType {
+        round_trip_dtype_with_session(dtype, &SESSION)
+    }
+
+    fn round_trip_dtype_with_session(dtype: &DType, session: &VortexSession) -> DType {
         let pb_dtype = pb::DType::try_from(dtype).unwrap();
-        DType::from_proto(&pb_dtype, &SESSION).expect("Failed to convert from protobuf")
+        DType::from_proto(&pb_dtype, session).expect("Failed to convert from protobuf")
     }
 
     #[test]
@@ -467,7 +471,9 @@ mod tests {
             vec![0],
             DType::Primitive(PType::I64, Nullability::Nullable),
         )?);
-        let converted = round_trip_dtype(&ext_dtype);
+        let session = VortexSession::empty();
+        session.allow_unknown();
+        let converted = round_trip_dtype_with_session(&ext_dtype, &session);
         assert_eq!(ext_dtype, converted);
         Ok(())
     }

@@ -41,7 +41,6 @@ use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::StructArray;
-use vortex_temporal::arrays::TemporalArray;
 use vortex_array::arrays::VarBin;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::patched::PatchedArraySlotsExt;
@@ -51,7 +50,6 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_temporal::datetime::TimeUnit;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -80,6 +78,8 @@ use vortex_onpair::OnPair;
 #[cfg(feature = "zstd")]
 use vortex_session::VortexSession;
 use vortex_sparse::Sparse;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::BtrBlocksCompressor;
 use crate::BtrBlocksCompressorBuilder;

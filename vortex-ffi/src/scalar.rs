@@ -487,8 +487,6 @@ mod tests {
 
     use vortex::array::IntoArray;
     use vortex::array::arrays::PrimitiveArray;
-    use vortex::extension::datetime::Date;
-    use vortex::extension::datetime::TimeUnit;
     use vortex::array::validity::Validity;
     use vortex::buffer::buffer;
     use vortex::dtype::DType;
@@ -497,6 +495,8 @@ mod tests {
     use vortex::dtype::PType;
     use vortex::dtype::StructFields;
     use vortex::dtype::half::f16;
+    use vortex::extension::datetime::Date;
+    use vortex::extension::datetime::TimeUnit;
     use vortex::scalar::DecimalValue;
     use vortex::scalar::Scalar;
 

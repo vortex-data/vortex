@@ -422,13 +422,13 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
-    use vortex_temporal::datetime::TimeUnit;
-    use vortex_temporal::datetime::Timestamp;
     use vortex_error::VortexExpect;
     use vortex_io::runtime::Handle;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
     use vortex_utils::aliases::hash_set::HashSet;
 
     use super::*;

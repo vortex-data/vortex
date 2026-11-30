@@ -254,14 +254,14 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::dtype::PType;
-    use vortex_temporal::datetime::Date;
-    use vortex_temporal::datetime::TimeUnit;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_session::VortexSession;
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::TimeUnit;
 
     use crate::ArrowSessionExt;
     use crate::ExecuteArrowExt;

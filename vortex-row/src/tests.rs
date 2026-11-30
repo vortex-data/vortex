@@ -38,13 +38,13 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::UnionVariants;
 use vortex_array::dtype::half::f16;
 use vortex_array::dtype::i256;
-use vortex_temporal::datetime::Date;
-use vortex_temporal::datetime::TimeUnit;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::RowEncoder;
 use crate::RowEncodingOptions;

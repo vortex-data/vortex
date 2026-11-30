@@ -1413,7 +1413,6 @@ mod tests {
     use vortex::array::arrays::NullArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
-    use vortex::temporal::arrays::TemporalArray;
     use vortex::array::arrays::VarBinArray;
     use vortex::array::arrays::VarBinViewArray;
     use vortex::array::arrays::WidenArray;
@@ -1447,6 +1446,7 @@ mod tests {
     use vortex::error::vortex_err;
     use vortex::extension::datetime::TimeUnit;
     use vortex::session::VortexSession;
+    use vortex::temporal::arrays::TemporalArray;
 
     use crate::CudaBufferExt;
     use crate::CudaDeviceBuffer;

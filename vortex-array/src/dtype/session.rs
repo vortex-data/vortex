@@ -18,19 +18,9 @@ use crate::dtype::extension::ExtVTable;
 pub type ExtDTypeRegistry = ArcSwapMap<Id, ExtDTypePluginRef>;
 
 /// Session for managing extension dtypes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DTypeSession {
     registry: ExtDTypeRegistry,
-}
-
-impl Default for DTypeSession {
-    fn default() -> Self {
-        let this = Self {
-            registry: ExtDTypeRegistry::default(),
-        };
-
-        this
-    }
 }
 
 impl SessionVar for DTypeSession {

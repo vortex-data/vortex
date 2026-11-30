@@ -28,6 +28,12 @@ use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
+use vortex_error::vortex_panic;
 use vortex_temporal::datetime::AnyTemporal;
 use vortex_temporal::datetime::Date;
 use vortex_temporal::datetime::Duration;
@@ -35,12 +41,6 @@ use vortex_temporal::datetime::TemporalMetadata;
 use vortex_temporal::datetime::Time;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
-use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
-use vortex_error::vortex_ensure;
-use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_err;
-use vortex_error::vortex_panic;
 
 /// Convert an Arrow [`ArrowTimeUnit`] to a Vortex [`TimeUnit`].
 pub(crate) fn from_arrow_time_unit(value: ArrowTimeUnit) -> TimeUnit {

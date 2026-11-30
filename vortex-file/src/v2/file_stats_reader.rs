@@ -253,12 +253,10 @@ mod tests {
     use vortex_array::aggregate_fn::fns::null_count::NullCount;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
-    use vortex_temporal::arrays::TemporalData;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_temporal::datetime::TimeUnit;
     use vortex_array::scalar::Scalar;
     use vortex_array::stats::Precision;
     use vortex_buffer::buffer;
@@ -292,6 +290,8 @@ mod tests {
     use vortex_layout::session::LayoutSession;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalData;
+    use vortex_temporal::datetime::TimeUnit;
 
     use super::*;
 

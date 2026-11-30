@@ -15,9 +15,6 @@ use arrow_schema::Fields;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::i256;
-use vortex_temporal::datetime::AnyTemporal;
-use vortex_temporal::datetime::TemporalMetadata;
-use vortex_temporal::datetime::TimeUnit;
 use vortex_array::scalar::BinaryScalar;
 use vortex_array::scalar::BoolScalar;
 use vortex_array::scalar::DecimalScalar;
@@ -29,6 +26,9 @@ use vortex_array::scalar::Utf8Scalar;
 use vortex_error::VortexError;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_temporal::datetime::AnyTemporal;
+use vortex_temporal::datetime::TemporalMetadata;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::dtype::to_data_type_naive;
 
@@ -381,16 +381,16 @@ mod tests {
     use vortex_array::dtype::extension::ExtId;
     use vortex_array::dtype::extension::ExtVTable;
     use vortex_array::dtype::i256;
-    use vortex_temporal::datetime::Date;
-    use vortex_temporal::datetime::Time;
-    use vortex_temporal::datetime::TimeUnit;
-    use vortex_temporal::datetime::Timestamp;
-    use vortex_temporal::datetime::TimestampOptions;
     use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::Time;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
+    use vortex_temporal::datetime::TimestampOptions;
 
     use super::ToArrowDatum;
 
