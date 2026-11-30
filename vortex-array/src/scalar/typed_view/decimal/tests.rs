@@ -51,6 +51,26 @@ fn test_hash() {
 }
 
 #[test]
+fn decimal_scalars_differing_only_in_nullability_hash_equal() {
+    let decimal_dtype = DecimalDType::new(5, 2);
+    let non_nullable = Scalar::decimal(
+        DecimalValue::I32(12345),
+        decimal_dtype,
+        Nullability::NonNullable,
+    );
+    let nullable = Scalar::decimal(
+        DecimalValue::I32(12345),
+        decimal_dtype,
+        Nullability::Nullable,
+    );
+    let (non_nullable, nullable) = (non_nullable.as_decimal(), nullable.as_decimal());
+    assert_eq!(non_nullable, nullable);
+
+    let set: HashSet<_> = [non_nullable, nullable].into_iter().collect();
+    assert_eq!(set.len(), 1);
+}
+
+#[test]
 fn test_decimal_cast_to_primitive() {
     // Create a decimal with value 123.45 (scale=2, so stored as 12345)
     let decimal_scalar = Scalar::decimal(

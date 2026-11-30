@@ -5,6 +5,8 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::hash::Hash;
+use std::hash::Hasher;
 
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -24,7 +26,7 @@ use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
 
 /// A scalar value representing a decimal number with fixed precision and scale.
-#[derive(Debug, Clone, Copy, Hash)]
+#[derive(Debug, Clone, Copy)]
 pub struct DecimalScalar<'a> {
     /// The data type of this scalar.
     dtype: &'a DType,
@@ -192,6 +194,13 @@ impl PartialEq for DecimalScalar<'_> {
 }
 
 impl Eq for DecimalScalar<'_> {}
+
+impl Hash for DecimalScalar<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.dtype.hash_ignore_nullability(state);
+        self.decimal_value.hash(state);
+    }
+}
 
 /// Ord is not implemented since it's undefined for different PTypes
 impl PartialOrd for DecimalScalar<'_> {
