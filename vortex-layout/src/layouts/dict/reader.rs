@@ -165,11 +165,15 @@ impl DictReader {
     }
 }
 
-fn is_infallible_expr(expr: &BoundExpression) -> bool {
-    let mut infallible = true;
+fn can_eval_filter_on_values(expr: &BoundExpression, nullable_codes: bool) -> bool {
+    let mut can_push = true;
     pre_order_visit_down(expr, |node: &BoundExpression| {
-        infallible &= node.as_scalar().is_none_or(|scalar_fn| {
-            if scalar_fn.signature().is_infallible() {
+        can_push &= node.as_scalar().is_none_or(|scalar_fn| {
+            let signature = scalar_fn.signature();
+            if nullable_codes && !signature.is_strict() {
+                return false;
+            }
+            if signature.is_infallible() {
                 return true;
             }
             if !scalar_fn.is::<Cast>() {
@@ -180,14 +184,14 @@ fn is_infallible_expr(expr: &BoundExpression) -> bool {
             let null_safe = to.is_nullable() || !from.is_nullable();
             null_safe && casts_non_null_values_losslessly(from, to)
         });
-        Ok(if infallible {
+        Ok(if can_push {
             TraversalOrder::Continue
         } else {
             TraversalOrder::Stop
         })
     })
     .vortex_expect("bound expression traversal cannot fail");
-    infallible
+    can_push
 }
 
 // On expression pushdown, "inner" is packed as field with this name.
@@ -285,7 +289,7 @@ impl LayoutReader for DictReader {
 
         let session = self.session.clone();
 
-        if !is_infallible_expr(expr) {
+        if !can_eval_filter_on_values(expr, self.codes.dtype().is_nullable()) {
             let total_row_count = self.layout.row_count();
             let is_full_range = row_range.start == 0 && row_range.end == total_row_count;
             let layout_all_values_referenced = self.layout.has_all_values_referenced();
@@ -438,6 +442,7 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Dict;
     use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::arrays::dict::DictArrayExt;
@@ -471,6 +476,7 @@ mod tests {
     use vortex_expr::pack;
     use vortex_expr::root;
     use vortex_functions::expr::byte_length;
+    use vortex_functions::expr::is_null;
     use vortex_functions::expr::like;
     use vortex_io::runtime::Handle;
     use vortex_io::runtime::single::block_on;
@@ -488,7 +494,7 @@ mod tests {
     use crate::arrays::shared::Shared;
     use crate::layouts::dict::DictLayout;
     use crate::layouts::dict::reader::PUSHDOWN_ANNOTATION;
-    use crate::layouts::dict::reader::is_infallible_expr;
+    use crate::layouts::dict::reader::can_eval_filter_on_values;
     use crate::layouts::dict::reader::split_expression_for_pushdown;
     use crate::layouts::dict::writer::DictLayoutOptions;
     use crate::layouts::dict::writer::DictStrategy;
@@ -1181,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn test_is_infallible_expr_accepts_lossless_null_safe_casts() -> VortexResult<()> {
+    fn test_can_eval_filter_on_values_accepts_lossless_null_safe_casts() -> VortexResult<()> {
         let non_null_i32 = DType::Primitive(PType::I32, Nullability::NonNullable);
         let nullable_i32 = DType::Primitive(PType::I32, Nullability::Nullable);
 
@@ -1194,7 +1200,7 @@ mod tests {
             lit(10i64),
         )
         .bind(&non_null_i32)?;
-        assert!(is_infallible_expr(&widening));
+        assert!(can_eval_filter_on_values(&widening, false));
 
         // Narrowing cast is fallible and must take the active-row path.
         let narrowing = gt(
@@ -1205,7 +1211,7 @@ mod tests {
             lit(10u8),
         )
         .bind(&non_null_i32)?;
-        assert!(!is_infallible_expr(&narrowing));
+        assert!(!can_eval_filter_on_values(&narrowing, false));
 
         // Nullable-to-non-nullable cast is fallible.
         let drop_nulls = gt(
@@ -1216,8 +1222,33 @@ mod tests {
             lit(10i64),
         )
         .bind(&nullable_i32)?;
-        assert!(!is_infallible_expr(&drop_nulls));
+        assert!(!can_eval_filter_on_values(&drop_nulls, false));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_dict_reader_filter_evaluation_is_null_with_nullable_codes() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let values = write_flat_layout(buffer![7i32].into_array(), &segments, &session).await?;
+            let codes = write_flat_layout(
+                PrimitiveArray::from_option_iter([None, Some(0u8)]).into_array(),
+                &segments,
+                &session,
+            )
+            .await?;
+            let layout = DictLayout::new(values, codes).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+
+            let predicate = is_null(root()).bind(reader.dtype())?;
+            let result = reader
+                .filter_evaluation(&(0..2), &predicate, MaskFuture::new_true(2))?
+                .await?;
+            assert_eq!(result, Mask::from_iter([true, false]));
+            Ok(())
+        })
     }
 }
