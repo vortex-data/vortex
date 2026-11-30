@@ -41,8 +41,9 @@ mimalloc = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-arrow = { workspace = true, features = ["_test-harness-hegel"] }
-vortex-btrblocks = { workspace = true }
-vortex-uuid = { workspace = true }
+# Path-only to avoid a publish cycle during workspace publish dry-runs.
+vortex-btrblocks = { path = "../vortex-btrblocks" }
+vortex-uuid = { path = "../encodings/uuid" }
 
 [[bench]]
 name = "cosine_similarity"

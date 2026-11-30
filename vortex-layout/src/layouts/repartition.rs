@@ -20,14 +20,14 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_io::Backpressure;
+use vortex_io::BackpressureReservation;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use crate::BufferedBytesReservation;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
-use crate::SizeScope;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -86,7 +86,7 @@ impl RepartitionWriterOptions {
 ///
 /// The strategy reserves the blocks that it holds as uncompressed bytes, because a repartition
 /// comes before compression in the default strategy. It counts them in a new child of its
-/// [size scope](LayoutWriterContext::size_scope), which it also gives to its child strategy. So
+/// [backpressure](LayoutWriterContext::backpressure) scope, which it also gives to its child strategy. So
 /// the blocks that it holds use the compression ratio that the strategies below it measure. It
 /// releases the reservation of an emitted block after the child takes the block.
 #[derive(Clone)]
@@ -142,15 +142,15 @@ impl LayoutStrategy for RepartitionStrategy {
         let block_len = options.effective_block_len(&dtype);
         let block_size_minimum = options.block_size_minimum;
         let repartition_session = session.clone();
-        let ctx = ctx.with_child_size_scope();
-        let size_scope = ctx.size_scope().clone();
+        let ctx = ctx.with_child_scope();
+        let backpressure = ctx.backpressure().clone();
 
         let repartitioned_stream = try_stream! {
             let canonical_stream = stream.peekable();
             pin_mut!(canonical_stream);
 
             let mut ctx = repartition_session.create_execution_ctx();
-            let mut chunks = ChunksBuffer::new(block_size_minimum, block_len, size_scope);
+            let mut chunks = ChunksBuffer::new(block_size_minimum, block_len, backpressure);
             while let Some(chunk) = canonical_stream.as_mut().next().await {
                 let (sequence_id, chunk, defined) = chunk?;
                 let mut sequence_pointer = sequence_id.descend();
@@ -219,7 +219,7 @@ impl LayoutStrategy for RepartitionStrategy {
 }
 
 /// Whole blocks removed from [`ChunksBuffer`], paired with their byte reservations.
-type ExactBlocks = (Vec<(ArrayRef, Mask)>, Vec<BufferedBytesReservation>);
+type ExactBlocks = (Vec<(ArrayRef, Mask)>, Vec<BackpressureReservation>);
 
 /// Buffers blocks until they hold enough rows and bytes to emit.
 ///
@@ -230,23 +230,23 @@ struct ChunksBuffer {
     /// snapshot taken at push time.
     /// This avoids accounting mismatches when interior-mutable arrays (e.g. `SharedArray`)
     /// change their reported size after being pushed.
-    data: VecDeque<(ArrayRef, Mask, BufferedBytesReservation)>,
+    data: VecDeque<(ArrayRef, Mask, BackpressureReservation)>,
     row_count: usize,
     nbytes: u64,
     block_size_minimum: u64,
     block_len_multiple: usize,
-    size_scope: SizeScope,
+    backpressure: Backpressure,
 }
 
 impl ChunksBuffer {
-    fn new(block_size_minimum: u64, block_len_multiple: usize, size_scope: SizeScope) -> Self {
+    fn new(block_size_minimum: u64, block_len_multiple: usize, backpressure: Backpressure) -> Self {
         Self {
             data: Default::default(),
             row_count: 0,
             nbytes: 0,
             block_size_minimum,
             block_len_multiple,
-            size_scope,
+            backpressure,
         }
     }
 
@@ -295,7 +295,7 @@ impl ChunksBuffer {
         self.row_count += chunk.len();
         self.nbytes += nb;
         self.data
-            .push_back((chunk, defined, self.size_scope.reserve(nb)));
+            .push_back((chunk, defined, self.backpressure.reserve_pending(nb)));
         Ok(())
     }
 
@@ -309,11 +309,11 @@ impl ChunksBuffer {
         self.row_count += chunk.len();
         self.nbytes += nb;
         self.data
-            .push_front((chunk, defined, self.size_scope.reserve(nb)));
+            .push_front((chunk, defined, self.backpressure.reserve_pending(nb)));
         Ok(())
     }
 
-    fn pop_front(&mut self) -> Option<(ArrayRef, Mask, BufferedBytesReservation)> {
+    fn pop_front(&mut self) -> Option<(ArrayRef, Mask, BackpressureReservation)> {
         let res = self.data.pop_front();
         if let Some((chunk, _, reservation)) = res.as_ref() {
             self.row_count -= chunk.len();
@@ -360,6 +360,7 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::root;
+    use vortex_io::Backpressure;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_session::VortexSession;
@@ -668,7 +669,7 @@ mod tests {
     #[test]
     fn chunks_buffer_reserves_held_bytes() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let tracker = SizeScope::new();
+        let tracker = Backpressure::new();
         let mut buf = ChunksBuffer::new(0, 6, tracker.clone());
 
         buf.push_back(
@@ -681,7 +682,7 @@ mod tests {
             Mask::new_true(4),
             &mut ctx,
         )?;
-        assert_eq!(tracker.uncompressed_bytes(), 64);
+        assert_eq!(tracker.pending_bytes(), 64);
 
         // The split chunk counts in full until the caller drops the returned reservations, and
         // its remainder has its own reservation.
@@ -690,13 +691,13 @@ mod tests {
             blocks.iter().map(|(block, _)| block.len()).sum::<usize>(),
             6
         );
-        assert_eq!(tracker.uncompressed_bytes(), 80);
+        assert_eq!(tracker.pending_bytes(), 80);
 
         drop(reservations);
-        assert_eq!(tracker.uncompressed_bytes(), 16);
+        assert_eq!(tracker.pending_bytes(), 16);
 
         drop(buf);
-        assert_eq!(tracker.uncompressed_bytes(), 0);
+        assert_eq!(tracker.pending_bytes(), 0);
         Ok(())
     }
 
@@ -719,7 +720,7 @@ mod tests {
         let s1 = arr.slice(0..block_len)?;
         let s2 = arr.slice(block_len..n)?;
 
-        let mut buf = ChunksBuffer::new(0, block_len, SizeScope::new());
+        let mut buf = ChunksBuffer::new(0, block_len, Backpressure::new());
         let (d1, d2) = (Mask::new_true(s1.len()), Mask::new_true(s2.len()));
         buf.push_back(s1, d1, &mut ctx)?;
         buf.push_back(s2, d2, &mut ctx)?;
@@ -743,7 +744,7 @@ mod tests {
     #[test]
     fn exact_blocks_carry_the_definedness_on_their_rows() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let mut buf = ChunksBuffer::new(0, 3, SizeScope::new());
+        let mut buf = ChunksBuffer::new(0, 3, Backpressure::new());
         buf.push_back(
             buffer![1i32, 2].into_array(),
             Mask::from_iter([true, false]),
@@ -774,7 +775,7 @@ mod tests {
     #[test]
     fn split_chunk_keeps_definedness_and_reserves_remainder() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let tracker = SizeScope::new();
+        let tracker = Backpressure::new();
         let mut buf = ChunksBuffer::new(0, 4, tracker.clone());
         buf.push_back(
             buffer![1i32, 2].into_array(),
@@ -786,7 +787,7 @@ mod tests {
             Mask::from_iter([false, true, true, false]),
             &mut ctx,
         )?;
-        assert_eq!(tracker.uncompressed_bytes(), 24);
+        assert_eq!(tracker.pending_bytes(), 24);
 
         let (blocks, reservations) = buf.collect_exact_blocks(&mut ctx)?;
         let defined_masks: Vec<_> = blocks.iter().map(|(_, defined)| defined.clone()).collect();
@@ -794,10 +795,10 @@ mod tests {
             Mask::concat(defined_masks.iter())?,
             Mask::from_iter([true, false, false, true])
         );
-        assert_eq!(tracker.uncompressed_bytes(), 32);
+        assert_eq!(tracker.pending_bytes(), 32);
 
         drop(reservations);
-        assert_eq!(tracker.uncompressed_bytes(), 8);
+        assert_eq!(tracker.pending_bytes(), 8);
 
         let (remainder, defined, reservation) = buf
             .pop_front()
@@ -806,7 +807,7 @@ mod tests {
         assert_eq!(defined, Mask::from_iter([true, false]));
 
         drop(reservation);
-        assert_eq!(tracker.uncompressed_bytes(), 0);
+        assert_eq!(tracker.pending_bytes(), 0);
         Ok(())
     }
 }

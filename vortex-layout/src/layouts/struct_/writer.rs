@@ -41,10 +41,10 @@ use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::layouts::struct_::StructLayout;
+use crate::layouts::struct_::normalize::normalize_field;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
-use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 use crate::sequence::fully_defined;
@@ -142,34 +142,17 @@ impl LayoutStrategy for StructStrategy {
             let (sequence_id, chunk, defined) = chunk?;
             let mut sequence_pointer = sequence_id.descend();
             let mut ctx = columns_session.create_execution_ctx();
-            let struct_chunk = chunk.clone().execute::<StructArray>(&mut ctx)?;
-            let mut columns: Vec<SequentialChunk> = Vec::new();
-            let validity = is_nullable
-                .then(|| chunk.validity()?.execute_mask(chunk.len(), &mut ctx))
-                .transpose()?;
-
-            // Fields are written unmasked, so each field is defined only where its ancestors
-            // define the struct and the struct is valid. Validity is written as a plain boolean
-            // column without per-row definedness (any outer null struct masks it on read).
-            let field_definedness = match &validity {
-                Some(validity) => {
-                    let field_definedness = &defined & validity;
-                    columns.push(fully_defined(
-                        sequence_pointer.advance(),
-                        validity.clone().into_array(),
-                    ));
-                    field_definedness
-                }
-                None => defined,
-            };
-
-            columns.extend(struct_chunk.iter_unmasked_fields().map(|field| {
-                (
-                    sequence_pointer.advance(),
-                    field.clone(),
-                    field_definedness.clone(),
-                )
-            }));
+            let struct_chunk = chunk.execute::<StructArray>(&mut ctx)?;
+            let visible = struct_chunk.struct_validity().execute_mask(struct_chunk.len(), &mut ctx)?;
+            let field_definedness = &defined & &visible;
+            let mut columns = Vec::with_capacity(struct_chunk.names().len() + usize::from(is_nullable));
+            if is_nullable {
+                columns.push(fully_defined(sequence_pointer.advance(), visible.into_array()));
+            }
+            for field in struct_chunk.iter_unmasked_fields() {
+                let field = normalize_field(field.clone(), &field_definedness, &mut ctx)?;
+                columns.push((sequence_pointer.advance(), field, field_definedness.clone()));
+            }
 
             Ok(columns)
         });

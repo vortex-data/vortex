@@ -488,6 +488,36 @@ async fn arrow_stream_projects_across_chunks() -> VortexResult<()> {
     Ok(())
 }
 
+/// Sparse predicates read the selected leaves; dense selections still evaluate the full batch.
+#[rstest]
+#[case::sparse(vec![1u64, 3001], 2)]
+#[case::dense((0..4000u64).filter(|row| row % 10 != 0).collect(), 4)]
+#[tokio::test]
+async fn predicate_only_reads_selected_chunks(
+    #[case] indices: Vec<u64>,
+    #[case] expected_reads: usize,
+) -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = write(&session, table().as_ref()).await?;
+    let source = Arc::new(CountingSegmentSource::new(segments));
+    let scan_source: Arc<dyn SegmentSource> = Arc::<CountingSegmentSource>::clone(&source);
+    let expected = Buffer::from_iter(indices.iter().copied().filter(|row| row % 3 != 0));
+    let scan = builder(&session, &scan_source, &layout)?
+        .with_row_indices(StrictSortedBuffer::try_new(Buffer::from(indices))?)
+        .with_projection(row_idx().bind(layout.dtype())?)
+        .with_some_filter(Some(
+            gt(get_item("strings", root()), lit("")).bind(layout.dtype())?,
+        ));
+    let actual = collect_scan(scan.dtype().clone(), scan).await?;
+    assert_arrays_eq!(
+        actual,
+        expected.into_array(),
+        &mut session.create_execution_ctx()
+    );
+    assert_eq!(source.requests(), expected_reads);
+    Ok(())
+}
+
 /// V2 rejects list layouts: their element ranges are only known once their offsets are read.
 #[tokio::test]
 async fn list_layouts_return_an_error() -> VortexResult<()> {
