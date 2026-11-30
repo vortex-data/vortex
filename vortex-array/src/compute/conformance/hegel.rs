@@ -1499,13 +1499,13 @@ mod tests {
                 .vortex_expect("valid runend")
                 .into_array();
 
-        // TODO: re-enable `is_sorted` once `RunEndIsSortedKernel` restricts to active physical
-        // runs on sliced `RunEndArray`s (otherwise inactive leading/trailing runs taint `is_sorted`).
-        let options = EncodingCheckOptions {
-            is_sorted: false,
-            ..Default::default()
-        };
-        check_encoding_roundtrip_and_ops(&tc, &runend, &canonical, &options, &mut ctx)
-            .vortex_expect("runend harness check");
+        check_encoding_roundtrip_and_ops(
+            &tc,
+            &runend,
+            &canonical,
+            &EncodingCheckOptions::default(),
+            &mut ctx,
+        )
+        .vortex_expect("runend harness check");
     }
 }

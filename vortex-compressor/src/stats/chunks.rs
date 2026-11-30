@@ -55,16 +55,17 @@ fn padded<T: Copy>(values: &[T]) -> [T; 64] {
 /// value before them, using [`NativePType::is_eq`] (bitwise equality for floats so `NaN`s do not
 /// inflate run counts and `-0.0` stays distinct from `+0.0`).
 ///
-/// The count is branch-free and at most 64, so a `u8` accumulator lets the comparison use
-/// full-width byte lanes.
-#[allow(clippy::inline_always)]
+/// Counting equal pairs into a `u64` accumulator lets LLVM accumulate the bitwise SIMD comparison
+/// masks directly with `psubq` instead of narrowing and negating to `u8` lanes on every iteration.
+#[allow(clippy::inline_always, clippy::cast_possible_truncation)]
 #[inline(always)]
 pub(super) fn count_transitions<T: NativePType>(prev: &T, values: &[T]) -> u8 {
     debug_assert!(!values.is_empty() && values.len() <= 64);
-    u8::from(!values[0].is_eq(*prev))
+    let eq = u64::from(values[0].is_eq(*prev))
         + values
             .iter()
             .zip(&values[1..])
-            .map(|(a, b)| u8::from(!a.is_eq(*b)))
-            .sum::<u8>()
+            .map(|(a, b)| u64::from(a.is_eq(*b)))
+            .sum::<u64>();
+    (values.len() as u64 - eq) as u8
 }
