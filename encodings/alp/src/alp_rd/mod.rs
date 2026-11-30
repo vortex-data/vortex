@@ -60,11 +60,23 @@ pub trait RDEncoderExt {
     /// Each value is split into a left and right component, which are compressed individually.
     // TODO(joe): make fallible
     fn encode(&self, array: ArrayView<'_, Primitive>) -> ALPRDArray;
+
+    /// Encode a set of floating point values with ALP-RD, leaving `left_parts` as an uncompressed
+    /// `u16` [`PrimitiveArray`] so a cascading compressor can choose its encoding directly.
+    fn encode_unpacked_left(&self, array: ArrayView<'_, Primitive>) -> ALPRDArray;
 }
 
 impl RDEncoderExt for RDEncoder {
     fn encode(&self, array: ArrayView<'_, Primitive>) -> ALPRDArray {
-        match_each_alp_float_ptype!(array.ptype(), |P| { encode_generic::<P>(self, array) })
+        match_each_alp_float_ptype!(array.ptype(), |P| {
+            encode_generic::<P>(self, array, true)
+        })
+    }
+
+    fn encode_unpacked_left(&self, array: ArrayView<'_, Primitive>) -> ALPRDArray {
+        match_each_alp_float_ptype!(array.ptype(), |P| {
+            encode_generic::<P>(self, array, false)
+        })
     }
 }
 
@@ -79,7 +91,11 @@ fn patch_chunk_offsets(exception_positions: &[u64], len: usize) -> Buffer<u64> {
         .collect()
 }
 
-fn encode_generic<T>(encoder: &RDEncoder, array: ArrayView<'_, Primitive>) -> ALPRDArray
+fn encode_generic<T>(
+    encoder: &RDEncoder,
+    array: ArrayView<'_, Primitive>,
+    bitpack_left: bool,
+) -> ALPRDArray
 where
     T: ALPRDFloat + NativePType,
     T::UINT: NativePType,
@@ -88,18 +104,22 @@ where
         split_parts(encoder, array.as_slice::<T>());
     let len = left_parts.len();
 
-    // Bit-pack down the encoded left-parts array that have been dictionary encoded.
     let primitive_left = PrimitiveArray::new(
         Buffer::from(left_parts),
         array
             .validity()
             .vortex_expect("ALP RD validity should be derivable"),
     );
-    // SAFETY: by construction, all values in left_parts can be packed to left_bit_width.
-    let packed_left = unsafe {
-        bitpack_encode_unchecked(primitive_left, encoder.left_bit_width())
-            .vortex_expect("bitpack_encode_unchecked should succeed for left parts")
-            .into_array()
+    let left_parts_array = if bitpack_left {
+        // Bit-pack down the encoded left-parts array that have been dictionary encoded.
+        // SAFETY: by construction, all values in left_parts can be packed to left_bit_width.
+        unsafe {
+            bitpack_encode_unchecked(primitive_left, encoder.left_bit_width())
+                .vortex_expect("bitpack_encode_unchecked should succeed for left parts")
+                .into_array()
+        }
+    } else {
+        primitive_left.into_array()
     };
 
     let primitive_right = PrimitiveArray::new(Buffer::from(right_parts), Validity::NonNullable);
@@ -140,8 +160,8 @@ where
     });
 
     ALPRD::try_new(
-        DType::Primitive(T::PTYPE, packed_left.dtype().nullability()),
-        packed_left,
+        DType::Primitive(T::PTYPE, left_parts_array.dtype().nullability()),
+        left_parts_array,
         Buffer::<u16>::copy_from(encoder.codes()),
         packed_right,
         encoder.right_bit_width(),

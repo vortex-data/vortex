@@ -2421,3 +2421,114 @@ fn wrapped_encoding_builds_from_inner_output() -> VortexResult<()> {
     assert_arrays_eq!(&compressed, &input, &mut ctx);
     Ok(())
 }
+
+#[derive(Debug)]
+struct PullExcludedScheme;
+
+impl Scheme for PullExcludedScheme {
+    fn scheme_name(&self) -> &'static str {
+        "vortex.test.pull_excluded"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches_integer_primitive(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn ancestor_exclusions(&self) -> Vec<crate::scheme::AncestorExclusion> {
+        vec![crate::scheme::AncestorExclusion {
+            ancestor: IntDictScheme.id(),
+            children: crate::scheme::ChildSelection::One(1),
+        }]
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        CompressionEstimate::Verdict(EstimateVerdict::Skip)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn is_scheme_allowed_checks_registration_exclusions_and_cascade_budget() {
+    let compressor = CascadingCompressor::new(vec![&IntDictScheme, &PullExcludedScheme]);
+    let root_ctx = CompressorContext::new();
+
+    // Registered schemes are allowed at root when cascades remain.
+    assert!(compressor.is_scheme_allowed(IntDictScheme.id(), &root_ctx));
+    assert!(compressor.is_scheme_allowed(PullExcludedScheme.id(), &root_ctx));
+    // Unregistered schemes are not allowed.
+    assert!(!compressor.is_scheme_allowed(FloatDictScheme.id(), &root_ctx));
+    // Exhausted cascade budget disallows child cascading.
+    assert!(!compressor.is_scheme_allowed(IntDictScheme.id(), &root_ctx.clone().as_leaf()));
+
+    // Self-exclusion: IntDict is disallowed beneath IntDict.
+    let under_dict_codes = root_ctx.clone().descend_with_scheme(IntDictScheme.id(), 1);
+    assert!(!compressor.is_scheme_allowed(IntDictScheme.id(), &under_dict_codes));
+    // Pull exclusion: PullExcludedScheme excludes itself under IntDict child 1.
+    assert!(!compressor.is_scheme_allowed(PullExcludedScheme.id(), &under_dict_codes));
+    // Different child index does not trigger child-1 pull exclusion.
+    let under_dict_values = root_ctx.clone().descend_with_scheme(IntDictScheme.id(), 0);
+    assert!(compressor.is_scheme_allowed(PullExcludedScheme.id(), &under_dict_values));
+
+    // Root exclusion: IntDict is excluded from list offsets.
+    let under_list_offsets =
+        root_ctx.descend_with_scheme(ROOT_SCHEME_ID, structural::root_list_children::OFFSETS);
+    assert!(!compressor.is_scheme_allowed(IntDictScheme.id(), &under_list_offsets));
+    assert!(compressor.is_scheme_allowed(PullExcludedScheme.id(), &under_list_offsets));
+}
+
+/// Even when no scheme is eligible for a child, `compress_child` still compacts sliced children
+/// and collapses constant non-canonical children to `ConstantArray`.
+#[test]
+fn compress_child_compacts_and_collapses_constants_with_no_eligible_schemes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressor = CascadingCompressor::new(vec![]);
+    let parent_ctx = CompressorContext::new();
+
+    // A non-canonical constant child (sliced DictArray of a single repeated value) must still
+    // collapse to ConstantArray.
+    let full = PrimitiveArray::new(buffer![7i32; 256], Validity::NonNullable).into_array();
+    let dict = dict_encode(&full, &mut ctx)?.into_array();
+    let sliced_const = SliceArray::new(dict, 10..200).into_array();
+    assert!(!sliced_const.is_canonical());
+    let collapsed =
+        compressor.compress_child(&sliced_const, &parent_ctx, IntDictScheme.id(), 0, &mut ctx)?;
+    assert!(
+        collapsed.is::<Constant>(),
+        "expected Constant, got {}",
+        collapsed.encoding_id()
+    );
+    assert_arrays_eq!(&collapsed, &sliced_const, &mut ctx);
+
+    // A non-constant sliced non-canonical child must be compacted so it does not retain the full
+    // backing buffer.
+    let big = PrimitiveArray::new(
+        (0..10_000i32).collect::<Buffer<i32>>(),
+        Validity::NonNullable,
+    )
+    .into_array();
+    let sliced = SliceArray::new(big, 100..116).into_array();
+    assert!(!sliced.is_canonical());
+    let compacted =
+        compressor.compress_child(&sliced, &parent_ctx, IntDictScheme.id(), 0, &mut ctx)?;
+    assert!(compacted.nbytes() <= 16 * 4);
+    assert_arrays_eq!(&compacted, &sliced, &mut ctx);
+    Ok(())
+}
