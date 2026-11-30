@@ -84,13 +84,12 @@ use vortex::scalar_fn::builtin::operators::FloatOrder;
 use vortex_arrow::ArrowSessionExt;
 
 use super::BuiltInConverter;
+use super::Child;
 use super::ConversionStep;
 use super::Convertible;
 use super::ConvertibleCtx;
 use super::ConvertibleFixedArity;
-use super::Scoped;
 use super::convert_children;
-use super::recognize_builtin;
 use crate::convert::exprs::column_field;
 use crate::convert::exprs::is_infallible;
 use crate::row_index::RowIndex;
@@ -145,11 +144,12 @@ macro_rules! built_in_rules {
 pub fn default_convert<'a>(
     expr: &'a PhysicalExprRef,
     ctx: &Ctx<'_>,
+    type_hint: Option<&Field>,
 ) -> DFResult<Option<ConversionStep<'a>>> {
     macro_rules! dispatch {
         ($($rule:ident,)*) => {
             $(
-                if let Some(step) = $rule::recognize(expr, ctx)? {
+                if let Some(step) = $rule::recognize(expr, ctx, type_hint)? {
                     return Ok(Some(step));
                 }
             )*
@@ -167,12 +167,17 @@ pub fn default_convert<'a>(
 pub fn default_convert_recursive<'a>(
     expr: &'a PhysicalExprRef,
     ctx: &Ctx<'_>,
-    mut recur: impl FnMut(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
+    type_hint: Option<&Field>,
+    mut recur: impl FnMut(
+        &'a PhysicalExprRef,
+        &ConvertibleCtx<'_>,
+        Option<&Field>,
+    ) -> DFResult<Option<Expression>>,
 ) -> DFResult<Option<Expression>> {
     macro_rules! dispatch {
         ($($rule:ident,)*) => {
             $(
-                if let Some((children, state)) = recognize_builtin::<$rule>(expr, ctx)? {
+                if let Some((children, state)) = $rule::recognize_builtin(expr, ctx, type_hint)? {
                     return match convert_children(&children, ctx, &mut recur)? {
                         Some(children) => state.construct(children, ctx),
                         None => Ok(None),
@@ -193,7 +198,11 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertRowIndex {
     type DF = RowIndex;
     type Children = [Expression; 0];
 
-    fn convert_fixed(_expr: &'a Self::DF, _ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+    fn convert_fixed(
+        _expr: &'a Self::DF,
+        _ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         Ok(Some((Vec::new(), Self)))
     }
 
@@ -213,7 +222,11 @@ pub struct ConvertBinary {
 impl<'a> BuiltInConverter<'a> for ConvertBinary {
     type DF = df_expr::BinaryExpr;
 
-    fn convert(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+    fn convert(
+        expr: &'a Self::DF,
+        ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         let Some(operator) = try_operator_from_df(expr.op()) else {
             return Ok(None);
         };
@@ -236,7 +249,7 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
         }
 
         if !matches!(operator, BinaryOperator::Compare(_)) {
-            let children = vec![Scoped::Same(expr.left()), Scoped::Same(expr.right())];
+            let children = vec![Child::new(expr.left()), Child::new(expr.right())];
             let convertible = ConvertBinary {
                 operator,
                 bitwise_floats,
@@ -252,10 +265,10 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
             (Some(_), Some(_)) => {
                 vortex_panic!("Both binary operands cannot inherit extension metadata")
             }
-            (Some(left), None) => (vec![Scoped::Same(expr.right())], Some(left), None),
-            (None, Some(right)) => (vec![Scoped::Same(expr.left())], None, Some(right)),
+            (Some(left), None) => (vec![Child::new(expr.right())], Some(left), None),
+            (None, Some(right)) => (vec![Child::new(expr.left())], None, Some(right)),
             (None, None) => (
-                vec![Scoped::Same(expr.left()), Scoped::Same(expr.right())],
+                vec![Child::new(expr.left()), Child::new(expr.right())],
                 None,
                 None,
             ),
@@ -382,7 +395,8 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertColumn {
     fn convert_fixed(
         expr: &'a df_expr::Column,
         ctx: &Ctx,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         if ctx.scope.is_some() {
             return Ok(None);
         }
@@ -410,7 +424,11 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLambdaVariable<'a> {
     type DF = df_expr::LambdaVariable;
     type Children = [Expression; 0];
 
-    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+    fn convert_fixed(
+        expr: &'a Self::DF,
+        ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         let Some(params) = ctx.scope else {
             return Ok(None);
         };
@@ -436,8 +454,12 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLiteral {
     type DF = df_expr::Literal;
     type Children = [Expression; 0];
 
-    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
-        let scalar = match ctx.literal_operand {
+    fn convert_fixed(
+        expr: &'a Self::DF,
+        ctx: &Ctx,
+        type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
+        let scalar = match type_hint {
             Some(field) => ctx.import_literal_for_operand(expr, field)?,
             None => {
                 let field = expr.return_field(ctx.schema)?;
@@ -448,8 +470,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLiteral {
     }
 
     fn construct_fixed(self, []: [Expression; 0], _ctx: &Ctx) -> DFResult<Option<Expression>> {
-        let Self { scalar } = self;
-        Ok(Some(lit(scalar)))
+        Ok(Some(lit(self.scalar)))
     }
 }
 
@@ -476,7 +497,8 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertCast {
     fn convert_fixed(
         expr: &'a df_expr::CastExpr,
         ctx: &Ctx,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         let Some(pushdown) = classify_cast(expr, ctx.schema)? else {
             return Ok(None);
         };
@@ -488,7 +510,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertCast {
         };
         let dtype = dtype.with_nullability(Nullability::from(expr.nullable(ctx.schema)?));
         Ok(Some((
-            vec![Scoped::Same(expr.expr())],
+            vec![Child::new(expr.expr())],
             Self { pushdown, dtype },
         )))
     }
@@ -623,13 +645,17 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertNot {
     type DF = df_expr::NotExpr;
     type Children = [Expression; 1];
 
-    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+    fn convert_fixed(
+        expr: &'a Self::DF,
+        ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         if expr.arg().data_type(ctx.schema)? != DataType::Boolean {
             return Err(exec_datafusion_err!(
                 "NOT requires a Boolean operand: {expr}"
             ));
         }
-        Ok(Some((vec![Scoped::Same(expr.arg())], Self)))
+        Ok(Some((vec![Child::new(expr.arg())], Self)))
     }
 
     fn construct_fixed(self, [arg]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
@@ -644,8 +670,12 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertIsNull {
     type DF = df_expr::IsNullExpr;
     type Children = [Expression; 1];
 
-    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
-        Ok(Some((vec![Scoped::Same(expr.arg())], Self)))
+    fn convert_fixed(
+        expr: &'a Self::DF,
+        _ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
+        Ok(Some((vec![Child::new(expr.arg())], Self)))
     }
 
     fn construct_fixed(self, [arg]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
@@ -660,8 +690,12 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertIsNotNull {
     type DF = df_expr::IsNotNullExpr;
     type Children = [Expression; 1];
 
-    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
-        Ok(Some((vec![Scoped::Same(expr.arg())], Self)))
+    fn convert_fixed(
+        expr: &'a Self::DF,
+        _ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
+        Ok(Some((vec![Child::new(expr.arg())], Self)))
     }
 
     fn construct_fixed(self, [arg]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
@@ -678,13 +712,17 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLike {
     type DF = df_expr::LikeExpr;
     type Children = [Expression; 2];
 
-    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+    fn convert_fixed(
+        expr: &'a Self::DF,
+        _ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         let options = LikeOptions {
             negated: expr.negated(),
             case_insensitive: expr.case_insensitive(),
         };
         Ok(Some((
-            vec![Scoped::Same(expr.expr()), Scoped::Same(expr.pattern())],
+            vec![Child::new(expr.expr()), Child::new(expr.pattern())],
             Self { options },
         )))
     }
@@ -712,7 +750,11 @@ pub struct ConvertInList {
 impl<'a> BuiltInConverter<'a> for ConvertInList {
     type DF = df_expr::InListExpr;
 
-    fn convert(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+    fn convert(
+        expr: &'a Self::DF,
+        ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         let value_type = expr.expr().data_type(ctx.schema)?;
         if expr.is_empty() || !supported_data_types(&value_type) {
             return Ok(None);
@@ -740,13 +782,12 @@ impl<'a> BuiltInConverter<'a> for ConvertInList {
             .map(|literal| ctx.import_literal_for_operand(literal, &field))
             .collect::<DFResult<Option<Vec<_>>>>()?;
 
-        let mut children = vec![Scoped::Same(expr.expr())];
+        let mut children = vec![Child::new(expr.expr())];
         if elements.is_none() {
-            children.extend(
-                expr.list()
-                    .iter()
-                    .map(|literal| Scoped::WithLiteralOperand(literal, Arc::clone(&field))),
-            );
+            children.extend(expr.list().iter().map(|literal| Child {
+                type_hint: Some(Arc::clone(&field)),
+                ..Child::new(literal)
+            }));
         }
         let convertible = Self {
             negated: expr.negated(),
@@ -812,7 +853,8 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertGetField<'a> {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         ctx: &Ctx,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         if !expr.fun().inner().is::<GetFieldFunc>() {
             return Ok(None);
         }
@@ -850,7 +892,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertGetField<'a> {
             steps.push((field, name));
             field = child_field;
         }
-        Ok(Some((vec![Scoped::Same(source)], Self { steps, field })))
+        Ok(Some((vec![Child::new(source)], Self { steps, field })))
     }
 
     fn construct_fixed(
@@ -903,7 +945,11 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertTryVariantGet<'a> {
     type DF = ScalarFunctionExpr;
     type Children = [Expression; 1];
 
-    fn convert_fixed(expr: &'a Self::DF, _ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+    fn convert_fixed(
+        expr: &'a Self::DF,
+        _ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         if expr.name() != TRY_VARIANT_GET {
             return Ok(None);
         }
@@ -924,7 +970,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertTryVariantGet<'a> {
             return Ok(None);
         }
         let path = fields.split('.').map(VariantPathElement::field).collect();
-        Ok(Some((vec![Scoped::Same(input)], Self { expr, path })))
+        Ok(Some((vec![Child::new(input)], Self { expr, path })))
     }
 
     fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> DFResult<Option<Expression>> {
@@ -962,7 +1008,8 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertOctetLength {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         ctx: &Ctx,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         if !expr.fun().inner().is::<OctetLengthFunc>() {
             return Ok(None);
         }
@@ -983,7 +1030,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertOctetLength {
         let Some(dtype) = ctx.arrow_dtype(&field)? else {
             return Ok(None);
         };
-        Ok(Some((vec![Scoped::Same(input)], Self { dtype })))
+        Ok(Some((vec![Child::new(input)], Self { dtype })))
     }
 
     fn construct_fixed(self, [input]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
@@ -1004,7 +1051,8 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArrayLength {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         ctx: &Ctx,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         if !expr.fun().inner().is::<ArrayLength>() {
             return Ok(None);
         }
@@ -1022,7 +1070,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArrayLength {
         let Some(dtype) = ctx.arrow_dtype(&field)? else {
             return Ok(None);
         };
-        Ok(Some((vec![Scoped::Same(input)], Self { dtype })))
+        Ok(Some((vec![Child::new(input)], Self { dtype })))
     }
 
     fn construct_fixed(self, [input]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
@@ -1041,14 +1089,15 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLower {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         if !expr.fun().inner().is::<LowerFunc>() {
             return Ok(None);
         }
         let [input] = expr.args() else {
             return Err(exec_datafusion_err!("lower requires exactly one argument"));
         };
-        Ok(Some((vec![Scoped::Same(input)], Self)))
+        Ok(Some((vec![Child::new(input)], Self)))
     }
 
     fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> DFResult<Option<Expression>> {
@@ -1071,7 +1120,8 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertStrpos {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         if !expr.fun().inner().is::<StrposFunc>() {
             return Ok(None);
         }
@@ -1086,7 +1136,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertStrpos {
             _ => return Ok(None),
         };
         Ok(Some((
-            vec![Scoped::Same(input), Scoped::Same(search)],
+            vec![Child::new(input), Child::new(search)],
             Self { narrow },
         )))
     }
@@ -1119,7 +1169,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertStrpos {
 fn convert_like_pattern<'a, F: ScalarUDFImpl>(
     expr: &'a ScalarFunctionExpr,
     make_pattern: impl FnOnce(&str) -> String,
-) -> DFResult<Option<(Vec<Scoped<'a>>, String)>> {
+) -> DFResult<Option<(Vec<Child<'a>>, String)>> {
     if !expr.fun().inner().is::<F>() {
         return Ok(None);
     }
@@ -1137,7 +1187,7 @@ fn convert_like_pattern<'a, F: ScalarUDFImpl>(
         return Ok(None);
     };
     let pattern = make_pattern(&escape_like(needle));
-    Ok(Some((vec![Scoped::Same(input)], pattern)))
+    Ok(Some((vec![Child::new(input)], pattern)))
 }
 
 fn construct_like_pattern(
@@ -1165,7 +1215,8 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertContains {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         let Some((children, pattern)) =
             convert_like_pattern::<ContainsFunc>(expr, |needle| format!("%{needle}%"))?
         else {
@@ -1191,7 +1242,8 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertStartsWith {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         let Some((children, pattern)) =
             convert_like_pattern::<StartsWithFunc>(expr, |needle| format!("{needle}%"))?
         else {
@@ -1217,7 +1269,8 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertEndsWith {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         let Some((children, pattern)) =
             convert_like_pattern::<EndsWithFunc>(expr, |needle| format!("%{needle}"))?
         else {
@@ -1245,7 +1298,8 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArraySum {
     fn convert_fixed(
         expr: &'a ScalarFunctionExpr,
         _ctx: &Ctx,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         if !expr.fun().inner().is::<ArraySum>() {
             return Ok(None);
         }
@@ -1254,7 +1308,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArraySum {
                 "array_sum requires exactly one argument"
             ));
         };
-        Ok(Some((vec![Scoped::Same(input)], Self)))
+        Ok(Some((vec![Child::new(input)], Self)))
     }
 
     fn construct_fixed(self, [input]: [Expression; 1], _ctx: &Ctx) -> DFResult<Option<Expression>> {
@@ -1275,7 +1329,11 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArrayTransform<'a> {
     type DF = HigherOrderFunctionExpr;
     type Children = [Expression; 2];
 
-    fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+    fn convert_fixed(
+        expr: &'a Self::DF,
+        ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         let function_impl: &dyn std::any::Any = expr.fun().inner().as_ref();
         if !function_impl.is::<ArrayTransform>() {
             return Ok(None);
@@ -1298,7 +1356,13 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArrayTransform<'a> {
         let element_dtype = element.as_ref().clone();
         let scope = StructFields::from_iter([(param.as_str(), element_dtype.clone())]);
         Ok(Some((
-            vec![Scoped::Same(list), Scoped::With(lambda.body(), scope)],
+            vec![
+                Child::new(list),
+                Child {
+                    new_scope: Some(scope),
+                    ..Child::new(lambda.body())
+                },
+            ],
             Self {
                 param,
                 element_dtype,
@@ -1348,7 +1412,11 @@ pub struct ConvertCase {
 impl<'a> BuiltInConverter<'a> for ConvertCase {
     type DF = df_expr::CaseExpr;
 
-    fn convert(expr: &'a Self::DF, ctx: &Ctx) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
+    fn convert(
+        expr: &'a Self::DF,
+        ctx: &Ctx,
+        _type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
         if expr.expr().is_some() {
             return Ok(None);
         }
@@ -1358,9 +1426,9 @@ impl<'a> BuiltInConverter<'a> for ConvertCase {
             if condition.data_type(ctx.schema)? != DataType::Boolean {
                 return Err(exec_datafusion_err!("CASE WHEN must be Boolean"));
             }
-            children.extend([Scoped::Same(condition), Scoped::Same(value)]);
+            children.extend([Child::new(condition), Child::new(value)]);
         }
-        children.extend(expr.else_expr().into_iter().map(Scoped::Same));
+        children.extend(expr.else_expr().into_iter().map(Child::new));
         let n_children = children.len();
         Ok(Some((
             children,

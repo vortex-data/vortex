@@ -62,37 +62,32 @@ pub(super) use impls::supported_data_types;
 #[cfg(test)]
 pub(super) use impls::try_operator_from_df;
 
-/// A selected expression child and the scope in which it should be converted.
+/// A selected DataFusion child and the inputs for its conversion.
 #[derive(Debug)]
-pub enum Scoped<'a> {
-    /// Convert in the parent's scope.
-    Same(&'a PhysicalExprRef),
-    /// Convert with these lambda parameters as the native root, replacing the enclosing scope.
-    With(&'a PhysicalExprRef, StructFields),
-    /// Convert a literal with the field of the operand it is compared with.
-    WithLiteralOperand(&'a PhysicalExprRef, FieldRef),
+pub struct Child<'a> {
+    /// The selected physical expression.
+    pub expr: &'a PhysicalExprRef,
+    /// Scope to use for this child's subtree, if it introduces lambda parameters.
+    pub new_scope: Option<StructFields>,
+    /// Arrow field hint passed to this child's recognition.
+    pub type_hint: Option<FieldRef>,
 }
 
-impl<'a> Scoped<'a> {
-    /// The selected DataFusion expression.
-    pub fn expr(&self) -> &'a PhysicalExprRef {
-        match self {
-            Self::Same(expr) | Self::With(expr, _) | Self::WithLiteralOperand(expr, _) => expr,
+impl<'a> Child<'a> {
+    /// Select an expression in the current scope.
+    pub fn new(expr: &'a PhysicalExprRef) -> Self {
+        Self {
+            expr,
+            new_scope: None,
+            type_hint: None,
         }
     }
 
-    /// Derive the context for this child from the parent's context.
+    /// Derive the context for this child's subtree.
     pub fn context<'ctx>(&'ctx self, parent: &ConvertibleCtx<'ctx>) -> ConvertibleCtx<'ctx> {
-        match self {
-            Self::Same(_) => *parent,
-            Self::With(_, scope) => ConvertibleCtx {
-                scope: Some(scope),
-                ..*parent
-            },
-            Self::WithLiteralOperand(_, field) => ConvertibleCtx {
-                literal_operand: Some(field.as_ref()),
-                ..*parent
-            },
+        ConvertibleCtx {
+            scope: self.new_scope.as_ref().or(parent.scope),
+            ..*parent
         }
     }
 }
@@ -106,8 +101,6 @@ pub struct ConvertibleCtx<'a> {
     pub session: &'a VortexSession,
     /// Lambda parameters read by the native root, or `None` for scan input columns.
     pub scope: Option<&'a StructFields>,
-    /// Operand field whose extension metadata a literal can inherit.
-    pub literal_operand: Option<&'a Field>,
 }
 
 impl<'a> ConvertibleCtx<'a> {
@@ -117,7 +110,6 @@ impl<'a> ConvertibleCtx<'a> {
             schema,
             session,
             scope: None,
-            literal_operand: None,
         }
     }
 
@@ -257,7 +249,7 @@ impl<'a> ConvertibleCtx<'a> {
 
 /// The inputs and construction state of a recognized expression.
 pub struct ConversionStep<'a> {
-    children: Vec<Scoped<'a>>,
+    children: Vec<Child<'a>>,
     finish: Box<FinishStep<'a>>,
 }
 
@@ -267,7 +259,7 @@ type FinishStep<'a> =
 impl<'a> ConversionStep<'a> {
     /// Select the children of a rule and how to build its result from their conversions.
     pub fn new(
-        children: Vec<Scoped<'a>>,
+        children: Vec<Child<'a>>,
         finish: impl FnOnce(Vec<Expression>, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>> + 'a,
     ) -> Self {
         Self {
@@ -278,7 +270,7 @@ impl<'a> ConversionStep<'a> {
 
     /// Convert to the given child in the current scope, preserving its value and nullability.
     pub fn identity(input: &'a PhysicalExprRef) -> Self {
-        Self::new(vec![Scoped::Same(input)], |children, _ctx| {
+        Self::new(vec![Child::new(input)], |children, _ctx| {
             let count = children.len();
             let [input] = children.try_into().map_err(|_| {
                 exec_datafusion_err!("Identity conversion expects one child, found {count}")
@@ -288,7 +280,7 @@ impl<'a> ConversionStep<'a> {
     }
 
     /// The expressions to convert, in the order expected by [`Self::finish`].
-    pub fn children(&self) -> &[Scoped<'a>] {
+    pub fn children(&self) -> &[Child<'a>] {
         &self.children
     }
 
@@ -306,7 +298,11 @@ impl<'a> ConversionStep<'a> {
     pub(super) fn convert_recursive(
         self,
         ctx: &ConvertibleCtx<'_>,
-        recur: impl FnMut(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
+        recur: impl FnMut(
+            &'a PhysicalExprRef,
+            &ConvertibleCtx<'_>,
+            Option<&Field>,
+        ) -> DFResult<Option<Expression>>,
     ) -> DFResult<Option<Expression>> {
         let Some(children) = convert_children(&self.children, ctx, recur)? else {
             return Ok(None);
@@ -317,17 +313,22 @@ impl<'a> ConversionStep<'a> {
 
 /// Try to recognize a node in the default converter's fallback rules.
 pub trait ConversionRule: Send + Sync {
-    /// Return a step for a supported node, or `None` to try another rule.
+    /// Return a step for this node and its type hint, or `None` to try another rule.
     fn recognize<'a>(
         &self,
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
+        type_hint: Option<&Field>,
     ) -> DFResult<Option<ConversionStep<'a>>>;
 }
 
 impl<F> ConversionRule for F
 where
-    F: for<'a> Fn(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<ConversionStep<'a>>>
+    F: for<'a> Fn(
+            &'a PhysicalExprRef,
+            &ConvertibleCtx<'_>,
+            Option<&Field>,
+        ) -> DFResult<Option<ConversionStep<'a>>>
         + Send
         + Sync,
 {
@@ -335,8 +336,9 @@ where
         &self,
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
+        type_hint: Option<&Field>,
     ) -> DFResult<Option<ConversionStep<'a>>> {
-        self(expr, ctx)
+        self(expr, ctx, type_hint)
     }
 }
 
@@ -374,6 +376,7 @@ where
         &self,
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
+        _type_hint: Option<&Field>,
     ) -> DFResult<Option<ConversionStep<'a>>> {
         let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() else {
             return Ok(None);
@@ -391,15 +394,21 @@ pub trait Convertible<'a> {
     fn recognize(
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
+        type_hint: Option<&Field>,
     ) -> DFResult<Option<ConversionStep<'a>>>;
 
     /// Convert this node, passing each selected child and its context to `recur`.
     fn convert_recursive(
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
-        recur: impl FnMut(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
+        type_hint: Option<&Field>,
+        recur: impl FnMut(
+            &'a PhysicalExprRef,
+            &ConvertibleCtx<'_>,
+            Option<&Field>,
+        ) -> DFResult<Option<Expression>>,
     ) -> DFResult<Option<Expression>> {
-        let Some(step) = Self::recognize(expr, ctx)? else {
+        let Some(step) = Self::recognize(expr, ctx, type_hint)? else {
             return Ok(None);
         };
         step.convert_recursive(ctx, recur)
@@ -410,9 +419,10 @@ impl<'a, T: BuiltInConverter<'a>> Convertible<'a> for T {
     fn recognize(
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
+        type_hint: Option<&Field>,
     ) -> DFResult<Option<ConversionStep<'a>>> {
         Ok(
-            recognize_builtin::<Self>(expr, ctx)?.map(|(children, state)| {
+            Self::recognize_builtin(expr, ctx, type_hint)?.map(|(children, state)| {
                 ConversionStep::new(children, move |children, ctx| {
                     state.construct(children, ctx)
                 })
@@ -423,9 +433,14 @@ impl<'a, T: BuiltInConverter<'a>> Convertible<'a> for T {
     fn convert_recursive(
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
-        recur: impl FnMut(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
+        type_hint: Option<&Field>,
+        recur: impl FnMut(
+            &'a PhysicalExprRef,
+            &ConvertibleCtx<'_>,
+            Option<&Field>,
+        ) -> DFResult<Option<Expression>>,
     ) -> DFResult<Option<Expression>> {
-        let Some((children, state)) = recognize_builtin::<Self>(expr, ctx)? else {
+        let Some((children, state)) = Self::recognize_builtin(expr, ctx, type_hint)? else {
             return Ok(None);
         };
         let Some(children) = convert_children(&children, ctx, recur)? else {
@@ -436,33 +451,39 @@ impl<'a, T: BuiltInConverter<'a>> Convertible<'a> for T {
 }
 
 fn convert_children<'a>(
-    children: &[Scoped<'a>],
+    children: &[Child<'a>],
     ctx: &ConvertibleCtx<'_>,
-    mut recur: impl FnMut(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
+    mut recur: impl FnMut(
+        &'a PhysicalExprRef,
+        &ConvertibleCtx<'_>,
+        Option<&Field>,
+    ) -> DFResult<Option<Expression>>,
 ) -> DFResult<Option<Vec<Expression>>> {
     children
         .iter()
-        .map(|child| recur(child.expr(), &child.context(ctx)))
+        .map(|child| recur(child.expr, &child.context(ctx), child.type_hint.as_deref()))
         .collect()
-}
-
-fn recognize_builtin<'a, T: BuiltInConverter<'a>>(
-    expr: &'a PhysicalExprRef,
-    ctx: &ConvertibleCtx<'_>,
-) -> DFResult<Option<(Vec<Scoped<'a>>, T)>> {
-    let Some(expr) = expr.downcast_ref::<T::DF>() else {
-        return Ok(None);
-    };
-    T::convert(expr, ctx)
 }
 
 trait BuiltInConverter<'a>: Sized + 'a {
     type DF: PhysicalExpr;
 
+    fn recognize_builtin(
+        expr: &'a PhysicalExprRef,
+        ctx: &ConvertibleCtx<'_>,
+        type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
+        let Some(expr) = expr.downcast_ref::<Self::DF>() else {
+            return Ok(None);
+        };
+        Self::convert(expr, ctx, type_hint)
+    }
+
     fn convert(
         expr: &'a Self::DF,
         ctx: &ConvertibleCtx<'_>,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>>;
+        type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>>;
 
     fn construct(
         self,
@@ -482,7 +503,8 @@ trait ConvertibleFixedArity<'a>: Sized {
     fn convert_fixed(
         expr: &'a Self::DF,
         ctx: &ConvertibleCtx<'_>,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>>;
+        type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>>;
 
     /// Construct from the fixed-size array, using the supplied context.
     fn construct_fixed(
@@ -498,8 +520,9 @@ impl<'a, T: ConvertibleFixedArity<'a> + 'a> BuiltInConverter<'a> for T {
     fn convert(
         expr: &'a <Self as BuiltInConverter<'a>>::DF,
         ctx: &ConvertibleCtx<'_>,
-    ) -> DFResult<Option<(Vec<Scoped<'a>>, Self)>> {
-        <T as ConvertibleFixedArity<'a>>::convert_fixed(expr, ctx)
+        type_hint: Option<&Field>,
+    ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
+        <T as ConvertibleFixedArity<'a>>::convert_fixed(expr, ctx, type_hint)
     }
 
     fn construct(

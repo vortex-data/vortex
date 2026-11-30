@@ -146,7 +146,6 @@ use crate::convert::ConvertIsNull;
 use crate::convert::ConvertNot;
 use crate::convert::Convertible;
 use crate::convert::ConvertibleCtx as Ctx;
-use crate::convert::Scoped;
 use crate::convert::TryToDataFusion;
 use crate::convert::default_convert;
 use crate::convert::default_convert_recursive;
@@ -3202,7 +3201,7 @@ fn test_column_conversion_uses_schema_index(
     let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 1));
     let session = VortexSession::default();
     assert_eq!(
-        convert_with_subset(&expr, &Ctx::new(&schema, &session))?,
+        convert_with_subset(&expr, &Ctx::new(&schema, &session), None)?,
         expected
     );
     assert_eq!(
@@ -3217,7 +3216,7 @@ fn test_column_bounds_validation_skips_dynamic_filters() -> DFResult<()> {
     let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
     let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 1));
     let session = VortexSession::default();
-    assert!(convert_with_subset(&expr, &Ctx::new(&schema, &session)).is_err());
+    assert!(convert_with_subset(&expr, &Ctx::new(&schema, &session), None).is_err());
     assert!(
         DefaultExpressionConverter::new(session)
             .try_convert(&expr, &schema)
@@ -4043,12 +4042,15 @@ fn coalesce_rule() -> impl ConversionRule {
 fn convert_with_custom_coalesce(
     expr: &Arc<dyn PhysicalExpr>,
     ctx: &Ctx<'_>,
+    type_hint: Option<&Field>,
     visited: &mut Vec<String>,
 ) -> DFResult<Option<Expression>> {
     visited.push(expr.to_string());
-    if let Some(converted) = default_convert_recursive(expr, ctx, |expr, ctx| {
-        convert_with_custom_coalesce(expr, ctx, visited)
-    })? {
+    if let Some(converted) =
+        default_convert_recursive(expr, ctx, type_hint, |expr, ctx, type_hint| {
+            convert_with_custom_coalesce(expr, ctx, type_hint, visited)
+        })?
+    {
         return Ok(Some(converted));
     }
     if let Some(scalar_fn) = expr.downcast_ref::<ScalarFunctionExpr>()
@@ -4056,7 +4058,7 @@ fn convert_with_custom_coalesce(
         && let [input] = scalar_fn.args()
     {
         // A one-argument coalesce is the identity, including for null inputs.
-        return convert_with_custom_coalesce(input, ctx, visited);
+        return convert_with_custom_coalesce(input, ctx, None, visited);
     }
     Ok(None)
 }
@@ -4083,14 +4085,14 @@ fn test_one_step_custom_child_under_native_parents() -> anyhow::Result<()> {
     let converter = DefaultExpressionConverter::new(session.clone());
     assert!(converter.try_convert(&expr, &schema)?.is_none());
     assert!(
-        default_convert_recursive(&custom, &Ctx::new(&schema, &session), |_, _| {
+        default_convert_recursive(&custom, &Ctx::new(&schema, &session), None, |_, _, _| {
             Err(exec_datafusion_err!("Unsupported nodes must not recurse"))
         })?
         .is_none()
     );
     let mut visited = Vec::new();
     let converted =
-        convert_with_custom_coalesce(&expr, &Ctx::new(&schema, &session), &mut visited)?
+        convert_with_custom_coalesce(&expr, &Ctx::new(&schema, &session), None, &mut visited)?
             .ok_or_else(|| exec_datafusion_err!("Expected custom conversion"))?;
     assert_eq!(
         visited,
@@ -4190,13 +4192,18 @@ fn test_one_step_selects_function_inputs(
     let session = VortexSession::default();
     let converter = DefaultExpressionConverter::new(session.clone());
     let mut selected = Vec::new();
-    let converted =
-        default_convert_recursive(&expr, &Ctx::new(&schema, &session), |child, child_ctx| {
+    let parent_hint = Field::new("parent", DataType::Int32, false);
+    let converted = default_convert_recursive(
+        &expr,
+        &Ctx::new(&schema, &session),
+        Some(&parent_hint),
+        |child, child_ctx, type_hint| {
             assert!(child_ctx.scope.is_none());
-            assert!(child_ctx.literal_operand.is_none());
+            assert!(type_hint.is_none());
             selected.push(child);
             Ok(Some(get_item("a", root())))
-        })?;
+        },
+    )?;
     assert_eq!(selected.len(), 1);
     assert!(Arc::ptr_eq(selected[0], &source));
     assert_eq!(converted, converter.try_convert(&expr, &schema)?);
@@ -4215,13 +4222,17 @@ fn test_one_step_imports_in_list_literals_before_traversal() -> anyhow::Result<(
     let session = VortexSession::default();
     let converter = DefaultExpressionConverter::new(session.clone());
     let mut selected = Vec::new();
-    let converted =
-        default_convert_recursive(&expr, &Ctx::new(&schema, &session), |child, child_ctx| {
+    let converted = default_convert_recursive(
+        &expr,
+        &Ctx::new(&schema, &session),
+        None,
+        |child, child_ctx, type_hint| {
             assert!(child_ctx.scope.is_none());
-            assert!(child_ctx.literal_operand.is_none());
+            assert!(type_hint.is_none());
             selected.push(child);
             Ok(Some(convert(Arc::clone(child), &schema)?))
-        })?;
+        },
+    )?;
     assert_eq!(selected.len(), 1);
     let original_children = expr.children();
     for (selected, original) in selected.iter().zip(original_children) {
@@ -4229,6 +4240,28 @@ fn test_one_step_imports_in_list_literals_before_traversal() -> anyhow::Result<(
     }
     assert_eq!(converted, converter.try_convert(&expr, &schema)?);
     Ok(())
+}
+
+fn convert_hinted_float<'a>(
+    expr: &'a Arc<dyn PhysicalExpr>,
+    _ctx: &Ctx<'_>,
+    type_hint: Option<&Field>,
+) -> DFResult<Option<ConversionStep<'a>>> {
+    if !type_hint
+        .is_some_and(|field| field.extension_type_name() == Some(REJECT_VALUE_EXTENSION_NAME))
+    {
+        return Ok(None);
+    }
+    let Some(ScalarValue::Float64(value)) = expr
+        .downcast_ref::<df_expr::Literal>()
+        .map(|literal| literal.value())
+    else {
+        return Ok(None);
+    };
+    let value = *value;
+    Ok(Some(ConversionStep::new(Vec::new(), move |_, _| {
+        Ok(Some(lit(value)))
+    })))
 }
 
 #[rstest]
@@ -4272,21 +4305,27 @@ fn test_one_step_in_list_custom_literals_preserve_signed_zero(
 
     let mut visited = 0;
     let ctx = Ctx::new(&schema, &session);
-    let converted = default_convert_recursive(&expr, &ctx, |child, child_ctx| {
+    let converted = default_convert_recursive(&expr, &ctx, None, |child, _ctx, type_hint| {
         visited += 1;
         if let Some(literal) = child.downcast_ref::<df_expr::Literal>() {
-            assert_eq!(child_ctx.literal_operand, Some(&field));
+            assert_eq!(type_hint, Some(&field));
             let ScalarValue::Float64(value) = literal.value() else {
                 panic!("Expected a float literal");
             };
             Ok(Some(lit(*value)))
         } else {
-            assert!(child_ctx.literal_operand.is_none());
+            assert!(type_hint.is_none());
             Ok(Some(get_item("a", root())))
         }
     })?
     .ok_or_else(|| exec_datafusion_err!("Expected custom IN-list conversion"))?;
     assert_eq!(visited, zeros.len() + 1);
+    let registered =
+        DefaultExpressionConverter::new(session.clone()).with_rule(convert_hinted_float);
+    assert_eq!(
+        registered.try_convert(&expr, &schema)?,
+        Some(converted.clone())
+    );
 
     let input = VortexStructArray::from_fields(&[(
         "a",
@@ -4318,7 +4357,7 @@ fn test_one_step_constructor_declines_fallible_children(
     let fallible = is_null(Numeric.new_expr(NumericOperator::Div, [lit(1i32), lit(0i32)]));
     let mut children = [get_item("a", root()), fallible].into_iter();
     assert!(
-        default_convert_recursive(&expr, &Ctx::new(&schema, &session), |_, _| Ok(
+        default_convert_recursive(&expr, &Ctx::new(&schema, &session), None, |_, _, _| Ok(
             children.next()
         ))?
         .is_none()
@@ -4336,7 +4375,7 @@ fn test_fixed_arity_converter_rejects_wrong_arity(
     let session = VortexSession::default();
     let schema = Schema::empty();
     let ctx = Ctx::new(&schema, &session);
-    let step = ConvertNot::recognize(&expr, &ctx)?.expect("Expected NOT converter");
+    let step = ConvertNot::recognize(&expr, &ctx, None)?.expect("Expected NOT converter");
     let error = step.finish(vec![lit(true); arity], &ctx).unwrap_err();
     assert!(error.to_string().contains("Cannot construct expression"));
     Ok(())
@@ -4362,13 +4401,17 @@ fn test_one_step_case_child_order(#[values(false, true)] with_else: bool) -> any
     }
     let mut children = children.into_iter();
     let mut selected = Vec::new();
-    let converted =
-        default_convert_recursive(&expr, &Ctx::new(&schema, &session), |child, child_ctx| {
+    let converted = default_convert_recursive(
+        &expr,
+        &Ctx::new(&schema, &session),
+        None,
+        |child, child_ctx, type_hint| {
             assert!(child_ctx.scope.is_none());
-            assert!(child_ctx.literal_operand.is_none());
+            assert!(type_hint.is_none());
             selected.push(child);
             Ok(children.next())
-        })?;
+        },
+    )?;
     assert_eq!(selected.len(), if with_else { 3 } else { 2 });
     assert!(Arc::ptr_eq(selected[0], &condition));
     assert!(Arc::ptr_eq(selected[1], &value));
@@ -4398,7 +4441,7 @@ fn test_one_step_ignores_unreferenced_unsupported_field() -> anyhow::Result<()> 
     ));
     let session = VortexSession::default();
     let converted =
-        convert_with_custom_coalesce(&expr, &Ctx::new(&schema, &session), &mut Vec::new())?;
+        convert_with_custom_coalesce(&expr, &Ctx::new(&schema, &session), None, &mut Vec::new())?;
     assert_eq!(
         converted,
         Some(Compare.new_expr(
@@ -4424,7 +4467,7 @@ fn test_variable_arity_converter_rejects_wrong_arity(
     let session = VortexSession::default();
     let schema = Schema::empty();
     let ctx = Ctx::new(&schema, &session);
-    let step = ConvertCase::recognize(&expr, &ctx)?.expect("Expected CASE converter");
+    let step = ConvertCase::recognize(&expr, &ctx, None)?.expect("Expected CASE converter");
     let error = step.finish(vec![lit(true); arity], &ctx).unwrap_err();
     assert!(error.to_string().contains("Expected 2 converted children"));
     Ok(())
@@ -4433,14 +4476,19 @@ fn test_variable_arity_converter_rejects_wrong_arity(
 fn convert_with_subset(
     expr: &Arc<dyn PhysicalExpr>,
     ctx: &Ctx<'_>,
+    type_hint: Option<&Field>,
 ) -> DFResult<Option<Expression>> {
-    if let Some(converted) = ConvertNot::convert_recursive(expr, ctx, convert_with_subset)? {
+    if let Some(converted) =
+        ConvertNot::convert_recursive(expr, ctx, type_hint, convert_with_subset)?
+    {
         return Ok(Some(converted));
     }
-    if let Some(converted) = ConvertIsNull::convert_recursive(expr, ctx, convert_with_subset)? {
+    if let Some(converted) =
+        ConvertIsNull::convert_recursive(expr, ctx, type_hint, convert_with_subset)?
+    {
         return Ok(Some(converted));
     }
-    ConvertColumn::convert_recursive(expr, ctx, convert_with_subset)
+    ConvertColumn::convert_recursive(expr, ctx, type_hint, convert_with_subset)
 }
 
 #[test]
@@ -4451,7 +4499,7 @@ fn test_compose_public_converters_with_borrowed_inputs() -> anyhow::Result<()> {
         df_expr::IsNullExpr::new(Arc::new(df_expr::Column::new("a", 0))),
     )));
     let session = VortexSession::default();
-    let converted = convert_with_subset(&expr, &Ctx::new(&schema, &session))?
+    let converted = convert_with_subset(&expr, &Ctx::new(&schema, &session), None)?
         .ok_or_else(|| exec_datafusion_err!("Expected subset conversion"))?;
     assert_eq!(converted, not(is_null(get_item("a", root()))));
     let input = session.arrow().from_arrow_record_batch(batch, &schema)?;
@@ -4468,8 +4516,8 @@ fn test_boxed_converter_borrows_expression_not_context() -> anyhow::Result<()> {
     let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
     let session = VortexSession::default();
     let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 0));
-    let step =
-        default_convert(&expr, &Ctx::new(&schema, &session))?.expect("Expected column converter");
+    let step = default_convert(&expr, &Ctx::new(&schema, &session), None)?
+        .expect("Expected column converter");
     assert!(step.children().is_empty());
     let converted = step.finish(Vec::new(), &Ctx::new(&schema, &session))?;
     assert_eq!(converted, Some(get_item("a", root())));
@@ -4485,7 +4533,7 @@ fn test_boxed_converter_preserves_conversion_errors() {
         0,
         0,
     )));
-    assert!(default_convert(&expr, &Ctx::new(&schema, &session)).is_err());
+    assert!(default_convert(&expr, &Ctx::new(&schema, &session), None).is_err());
 }
 
 #[rstest]
@@ -4505,25 +4553,28 @@ fn test_array_transform_selects_child_scopes(
     )?;
     let converter = DefaultExpressionConverter::new(session.clone());
     let mut visited = Vec::new();
-    let mut recur = |expr: &Arc<dyn PhysicalExpr>, child_ctx: &Ctx<'_>| {
-        visited.push((Arc::clone(expr), child_ctx.scope.cloned()));
-        converter.convert_tree(expr, child_ctx)
-    };
+    let mut recur =
+        |expr: &Arc<dyn PhysicalExpr>, child_ctx: &Ctx<'_>, type_hint: Option<&Field>| {
+            assert!(type_hint.is_none());
+            visited.push((Arc::clone(expr), child_ctx.scope.cloned()));
+            converter.convert_tree(expr, child_ctx, type_hint)
+        };
     let converted = if boxed {
-        let step = default_convert(&expr, &ctx)?.expect("Expected array transform converter");
-        assert!(matches!(
-            step.children(),
-            [Scoped::Same(_), Scoped::With(_, _)]
-        ));
+        let step = default_convert(&expr, &ctx, None)?.expect("Expected array transform converter");
+        let [list, body] = step.children() else {
+            panic!("Expected a list and a lambda body");
+        };
+        assert!(list.new_scope.is_none());
+        assert!(body.new_scope.is_some());
         let children = step
             .children()
             .iter()
-            .map(|child| recur(child.expr(), &child.context(&ctx)))
+            .map(|child| recur(child.expr, &child.context(&ctx), child.type_hint.as_deref()))
             .collect::<DFResult<Option<Vec<_>>>>()?
             .expect("Expected both children to convert");
         step.finish(children, &ctx)?
     } else {
-        ConvertArrayTransform::convert_recursive(&expr, &ctx, recur)?
+        ConvertArrayTransform::convert_recursive(&expr, &ctx, None, recur)?
     };
     assert_eq!(converted, converter.try_convert(&expr, &schema)?);
     assert_eq!(visited.len(), 2);
@@ -4592,8 +4643,8 @@ fn test_array_transform_rejects_changed_list_element_type() -> anyhow::Result<()
         plus_one_body,
         &schema,
     )?;
-    let step =
-        ConvertArrayTransform::recognize(&expr, &ctx)?.expect("Expected array transform converter");
+    let step = ConvertArrayTransform::recognize(&expr, &ctx, None)?
+        .expect("Expected array transform converter");
     let replacement = Scalar::list(
         Arc::new(DType::Utf8(Nullability::NonNullable)),
         vec![Scalar::from("changed")],

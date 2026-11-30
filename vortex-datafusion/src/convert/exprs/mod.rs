@@ -300,14 +300,17 @@ impl DefaultExpressionConverter {
         &self,
         expr: &Arc<dyn PhysicalExpr>,
         ctx: &ConvertibleCtx<'_>,
+        type_hint: Option<&Field>,
     ) -> DFResult<Option<Expression>> {
         let recur =
-            |expr: &Arc<dyn PhysicalExpr>, ctx: &ConvertibleCtx<'_>| self.convert_tree(expr, ctx);
-        if let Some(converted) = default_convert_recursive(expr, ctx, recur)? {
+            |expr: &Arc<dyn PhysicalExpr>, ctx: &ConvertibleCtx<'_>, type_hint: Option<&Field>| {
+                self.convert_tree(expr, ctx, type_hint)
+            };
+        if let Some(converted) = default_convert_recursive(expr, ctx, type_hint, recur)? {
             return Ok(Some(converted));
         }
         for rule in &self.rules {
-            if let Some(step) = rule.recognize(expr, ctx)? {
+            if let Some(step) = rule.recognize(expr, ctx, type_hint)? {
                 return step.convert_recursive(ctx, recur);
             }
         }
@@ -336,7 +339,7 @@ impl DefaultExpressionConverter {
         else {
             return Ok(None);
         };
-        let Some(converted) = self.convert_tree(expr, &ctx)? else {
+        let Some(converted) = self.convert_tree(expr, &ctx, None)? else {
             return Ok(None);
         };
         // `return_field` names the field by formatting the whole expression. For the IN list of a
