@@ -779,81 +779,25 @@ impl PivcoData {
             self.last_block_len
         };
 
+        // Metadata-only `SliceReduce`: trim only `block_headers` in O(1) without reading
+        // `block_headers` or touching `tree_payload` / `raw_bits`. `PivcoPlugin::serialize`
+        // trims and rebases payloads via `host_trim`.
         let stride = block_header_stride(has_extra_bits);
-        let (new_headers, new_tree_payload, new_raw_bits, new_tree_base, new_raw_base) =
-            if self.is_on_host() {
-                let hdr_host = self.block_headers.as_host();
-                let first_hdr =
-                    PivcoBlockOffset::read_at(hdr_host.as_ref(), first_block, has_extra_bits);
-                let end_hdr =
-                    PivcoBlockOffset::read_at(hdr_host.as_ref(), end_block, has_extra_bits);
-
-                let new_headers = BufferHandle::new_host(hdr_host.slice_with_alignment(
-                    first_block * stride..(end_block + 1) * stride,
-                    Alignment::of::<u32>(),
-                ));
-
-                let old_tree_base = self.tree_base_offset as usize;
-                let rel_tree_start = (first_hdr.tree_byte_offset as usize) - old_tree_base;
-                let rel_tree_end = (end_hdr.tree_byte_offset as usize) - old_tree_base;
-                let new_tree_payload = BufferHandle::new_host(
-                    self.tree_payload
-                        .as_host()
-                        .slice_with_alignment(rel_tree_start..rel_tree_end, Alignment::of::<u32>()),
-                );
-                let new_tree_base = first_hdr.tree_byte_offset;
-
-                let (new_raw_bits, new_raw_base) = if has_extra_bits {
-                    let old_raw_base = self.raw_base_word_offset as usize;
-                    let rel_raw_start = ((first_hdr.raw_word_offset as usize) - old_raw_base) * 8;
-                    let rel_raw_end = ((end_hdr.raw_word_offset as usize) - old_raw_base) * 8;
-                    (
-                        BufferHandle::new_host(self.raw_bits.as_host().slice_with_alignment(
-                            rel_raw_start..rel_raw_end,
-                            Alignment::of::<u64>(),
-                        )),
-                        first_hdr.raw_word_offset,
-                    )
-                } else {
-                    (
-                        BufferHandle::new_host(
-                            ByteBufferMut::with_capacity_aligned(0, Alignment::of::<u64>())
-                                .freeze(),
-                        ),
-                        0,
-                    )
-                };
-                (
-                    new_headers,
-                    new_tree_payload,
-                    new_raw_bits,
-                    new_tree_base,
-                    new_raw_base,
-                )
-            } else {
-                // Zero-sync device `SliceReduce`: trim only `block_headers` in O(1) without
-                // reading or copying device-resident `tree_payload` / `raw_bits`.
-                (
-                    self.block_headers
-                        .slice(first_block * stride..(end_block + 1) * stride),
-                    self.tree_payload.clone(),
-                    self.raw_bits.clone(),
-                    self.tree_base_offset,
-                    self.raw_base_word_offset,
-                )
-            };
+        let new_headers = self
+            .block_headers
+            .slice(first_block * stride..(end_block + 1) * stride);
 
         Self::try_new_with_cached_tree_bytes(
             block_shift,
             new_offset,
             new_last_block_len,
-            new_tree_base,
-            new_raw_base,
+            self.tree_base_offset,
+            self.raw_base_word_offset,
             Arc::clone(&self.tree),
             Arc::clone(&self.tree_bytes),
             new_headers,
-            new_tree_payload,
-            new_raw_bits,
+            self.tree_payload.clone(),
+            self.raw_bits.clone(),
         )
     }
 

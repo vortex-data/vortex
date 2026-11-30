@@ -220,11 +220,7 @@ where
     let mut out = BufferMut::<T>::with_capacity_in(out_len, ctx.allocator().clone());
     let out_uninit = &mut out.spare_capacity_mut()[..out_len];
 
-    if plan.block_ordered {
-        take_ordered_blocks::<T, I>(data, array_len, indices, index_validity, &plan, out_uninit)?;
-    } else {
-        take_scattered_blocks::<T, I>(data, array_len, indices, index_validity, &plan, out_uninit)?;
-    }
+    take_grouped_blocks::<T, I>(data, array_len, indices, index_validity, &plan, out_uninit)?;
 
     // SAFETY: Every slot in `0..out_len` was initialized via `MaybeUninit::write` above.
     unsafe { out.set_len(out_len) };
@@ -234,7 +230,6 @@ where
 struct TakeBlockPlan {
     hits_per_block: Vec<u32>,
     max_pos_per_block: Vec<u16>,
-    block_ordered: bool,
 }
 
 fn scan_take_blocks<I: IntegerPType>(
@@ -248,8 +243,6 @@ fn scan_take_blocks<I: IntegerPType>(
     let block_mask = (1usize << block_shift) - 1;
     let mut hits_per_block = vec![0u32; num_blocks];
     let mut max_pos_per_block = vec![0u16; num_blocks];
-    let mut block_ordered = true;
-    let mut prev_block = 0usize;
 
     match index_validity {
         Mask::AllTrue(_) => {
@@ -258,10 +251,6 @@ fn scan_take_blocks<I: IntegerPType>(
                 let pos = offset + idx;
                 let b = pos >> block_shift;
                 let in_b = (pos & block_mask) as u16;
-                if b < prev_block {
-                    block_ordered = false;
-                }
-                prev_block = b;
                 hits_per_block[b] += 1;
                 max_pos_per_block[b] = max_pos_per_block[b].max(in_b);
             }
@@ -273,10 +262,6 @@ fn scan_take_blocks<I: IntegerPType>(
                     let pos = offset + idx;
                     let b = pos >> block_shift;
                     let in_b = (pos & block_mask) as u16;
-                    if b < prev_block {
-                        block_ordered = false;
-                    }
-                    prev_block = b;
                     hits_per_block[b] += 1;
                     max_pos_per_block[b] = max_pos_per_block[b].max(in_b);
                 }
@@ -288,79 +273,10 @@ fn scan_take_blocks<I: IntegerPType>(
     Ok(TakeBlockPlan {
         hits_per_block,
         max_pos_per_block,
-        block_ordered,
     })
 }
 
-fn take_ordered_blocks<T, I>(
-    data: &PivcoData,
-    array_len: usize,
-    indices: &[I],
-    index_validity: &Mask,
-    plan: &TakeBlockPlan,
-    out_uninit: &mut [MaybeUninit<T>],
-) -> VortexResult<()>
-where
-    T: NativePType,
-    u64: AsPrimitive<T>,
-    I: IntegerPType,
-{
-    let block_shift = data.block_shift();
-    let block_values = 1usize << block_shift;
-    let block_mask = block_values - 1;
-    let offset = usize::from(data.offset());
-
-    let mut decoder = data.block_decoder(array_len)?;
-    let mut scratch: Option<Vec<MaybeUninit<T>>> = None;
-    let mut cur_block = usize::MAX;
-
-    let mut write_valid = |dst: &mut MaybeUninit<T>, raw_idx: I| -> VortexResult<()> {
-        let pos = offset + raw_idx.as_();
-        let b = pos >> block_shift;
-        let in_block = pos & block_mask;
-        if (plan.hits_per_block[b] as usize) <= SCALAR_BLOCK_HIT_THRESHOLD {
-            let val: T = decoder.decode_value_at(b, in_block)?.as_();
-            dst.write(val);
-        } else {
-            let buf = scratch.get_or_insert_with(|| vec![MaybeUninit::uninit(); block_values]);
-            if b != cur_block {
-                let end = usize::from(plan.max_pos_per_block[b]) + 1;
-                decoder.decode_range_into::<T, _>(b, 0, end, &mut buf[..end], |u| u.as_())?;
-                cur_block = b;
-            }
-            // SAFETY: `in_block <= max_pos_per_block[b]`, initialized above.
-            dst.write(unsafe { buf[in_block].assume_init() });
-        }
-        Ok(())
-    };
-
-    match index_validity {
-        Mask::AllTrue(_) => {
-            for (dst, &raw_idx) in out_uninit.iter_mut().zip(indices) {
-                write_valid(dst, raw_idx)?;
-            }
-        }
-        Mask::Values(mv) => {
-            let mut cursor = 0usize;
-            for (start, end) in mv.bit_buffer().set_slices() {
-                for dst in &mut out_uninit[cursor..start] {
-                    dst.write(T::default());
-                }
-                for (dst, &raw_idx) in out_uninit[start..end].iter_mut().zip(&indices[start..end]) {
-                    write_valid(dst, raw_idx)?;
-                }
-                cursor = end;
-            }
-            for dst in &mut out_uninit[cursor..] {
-                dst.write(T::default());
-            }
-        }
-        Mask::AllFalse(_) => unreachable!("handled by caller"),
-    }
-    Ok(())
-}
-
-fn take_scattered_blocks<T, I>(
+fn take_grouped_blocks<T, I>(
     data: &PivcoData,
     array_len: usize,
     indices: &[I],

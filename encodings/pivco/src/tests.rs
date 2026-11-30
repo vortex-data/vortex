@@ -617,11 +617,12 @@ fn test_sliced_serialize_trims_and_rebases() -> VortexResult<()> {
     let full_tree_len = enc.data().tree_payload().len();
     let full_raw_len = enc.data().raw_bits().len();
 
-    // Slice into blocks 1..3 (non-zero `tree_base_offset` and `raw_base_word_offset`).
+    // Slice into blocks 1..3: `slice` is metadata-only (keeps payload handles untrimmed),
+    // and `serialize` trims and rebases `hdr[0]` to zero.
     let range = 1_100..2_600;
     let sliced_data = enc.data().slice(prim.len(), range.clone())?;
-    assert!(sliced_data.tree_base_offset() > 0);
-    assert!(sliced_data.raw_base_word_offset() > 0);
+    assert_eq!(sliced_data.tree_payload().len(), full_tree_len);
+    assert_eq!(sliced_data.raw_bits().len(), full_raw_len);
     let sliced = Pivco::try_new(
         prim.dtype().clone(),
         range.len(),
