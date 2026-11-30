@@ -133,6 +133,7 @@ The additional authenticated data (AAD) is the concatenation of these bytes:
    | 3   | Statistics segment | None.                                                       |
    | 4   | Footer segment     | The postscript binding, as given below.                     |
    | 5   | Metadata segment   | The UTF-8 bytes of its key, without a length.               |
+   | 6   | Per-key statistics | Its position as a little-endian `uint16`, then its field indices as little-endian `uint32`s. |
 
 A segment moved within or between files fails to decrypt.
 
