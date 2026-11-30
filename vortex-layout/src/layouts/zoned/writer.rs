@@ -414,6 +414,9 @@ fn default_zoned_aggregate_fns(dtype: &DType) -> Arc<[AggregateFnRef]> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+    use std::sync::LazyLock;
+
     use futures::stream;
     use rstest::rstest;
     use vortex_array::ArrayContext;
@@ -431,7 +434,7 @@ mod tests {
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::builders::builder_with_capacity;
+    use vortex_array::builders::builder_with_capacity_in;
     use vortex_array::dtype::FieldName;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -439,6 +442,7 @@ mod tests {
     use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::extension::datetime::Timestamp;
     use vortex_array::validity::Validity;
+    use vortex_buffer::BufferAllocatorRef;
     use vortex_error::VortexExpect;
     use vortex_expr::root;
     use vortex_io::runtime::Handle;
@@ -651,13 +655,15 @@ mod tests {
         }
     }
 
-    /// `array` as a chunked array of `chunk_len`-row chunks.
-    fn chunked(array: &ArrayRef, chunk_len: usize) -> VortexResult<ArrayRef> {
-        let chunks = (0..array.len())
-            .step_by(chunk_len)
-            .map(|start| array.slice(start..(start + chunk_len).min(array.len())))
-            .collect::<VortexResult<Vec<_>>>()?;
-        Ok(ChunkedArray::from_iter(chunks).into_array())
+    /// Builds the rows in a range of a test column.
+    type Column = fn(Range<usize>) -> ArrayRef;
+
+    /// The first `ROWS` rows of `column`, as one array for each `len` rows.
+    fn arrays_of(column: Column, len: usize) -> Vec<ArrayRef> {
+        (0..ROWS)
+            .step_by(len)
+            .map(|start| column(start..(start + len).min(ROWS)))
+            .collect()
     }
 
     fn write(
@@ -705,26 +711,24 @@ mod tests {
         })
     }
 
-    /// The zone table that `layout` should hold for `array`: the partials of each aggregate the
+    /// The zone table that `layout` should hold for `column`: the partials of each aggregate the
     /// layout kept, computed over the rows of each zone as one array, so nothing is merged.
-    fn expected_zone_table(layout: &LayoutRef, array: &ArrayRef) -> VortexResult<ArrayRef> {
+    fn expected_zone_table(layout: &LayoutRef, column: Column) -> VortexResult<ArrayRef> {
         let zoned_layout = layout.as_::<Zoned>();
-        let zone_len = zoned_layout.zone_len();
         let mut ctx = SESSION.create_execution_ctx();
-        let zones = (0..array.len())
-            .step_by(zone_len)
-            .map(|start| array.slice(start..(start + zone_len).min(array.len())))
-            .collect::<VortexResult<Vec<_>>>()?;
+        let zones = arrays_of(column, zoned_layout.zone_len());
+        let column_dtype = zones[0].dtype();
 
         let mut names = Vec::new();
         let mut fields = Vec::new();
         for aggregate_fn in zoned_layout.aggregate_fns().iter() {
-            let dtype = aggregate_state_dtype(array.dtype(), aggregate_fn)
+            let dtype = aggregate_state_dtype(column_dtype, aggregate_fn)
                 .vortex_expect("kept state")
                 .as_nullable();
-            let mut builder = builder_with_capacity(&dtype, zones.len());
+            let mut builder =
+                builder_with_capacity_in(&dtype, zones.len(), BufferAllocatorRef::static_ref());
             for zone in &zones {
-                let mut accumulator = aggregate_fn.accumulator(array.dtype())?;
+                let mut accumulator = aggregate_fn.accumulator(column_dtype)?;
                 accumulator.accumulate(zone, &mut ctx)?;
                 builder.append_scalar(&accumulator.partial_scalar()?.cast(&dtype)?)?;
             }
@@ -747,8 +751,8 @@ mod tests {
         (10..=15).contains(&i) || i == 20
     }
 
-    fn nullable_ints() -> ArrayRef {
-        PrimitiveArray::from_option_iter((0..ROWS).map(|i| {
+    fn nullable_ints(rows: Range<usize>) -> ArrayRef {
+        PrimitiveArray::from_option_iter(rows.map(|i| {
             (!is_null_row(i)).then(|| i32::try_from((i * 37) % 23).vortex_expect("fits i32"))
         }))
         .into_array()
@@ -756,9 +760,9 @@ mod tests {
 
     /// Every third string is longer than the bound of the default min and max, so some zones
     /// record a truncated bound.
-    fn nullable_strings() -> ArrayRef {
+    fn nullable_strings(rows: Range<usize>) -> ArrayRef {
         let long_suffix = "x".repeat(default_bounded_stat_max_bytes().get() + 16);
-        VarBinViewArray::from_iter_nullable_str((0..ROWS).map(|i| {
+        VarBinViewArray::from_iter_nullable_str(rows.map(|i| {
             (!is_null_row(i)).then(|| {
                 let suffix = if i % 3 == 0 { long_suffix.as_str() } else { "" };
                 format!("{:02}{suffix}", (i * 37) % 23)
@@ -770,7 +774,7 @@ mod tests {
     /// The zone table holds the aggregates of each zone's rows, however the input is chunked.
     #[rstest]
     fn zones_need_not_line_up_with_chunks(
-        #[values(nullable_ints(), nullable_strings())] array: ArrayRef,
+        #[values(nullable_ints as Column, nullable_strings as Column)] column: Column,
         // Chunks smaller than a zone, larger than a zone, and unaligned with the zones.
         #[values(3, 16, 7)] chunk_len: usize,
     ) -> VortexResult<()> {
@@ -779,13 +783,14 @@ mod tests {
             FlatLayoutStrategy::default(),
             zoned(5),
         );
-        let (segments, layout) = write(strategy, chunked(&array, chunk_len)?)?;
+        let chunks = ChunkedArray::from_iter(arrays_of(column, chunk_len)).into_array();
+        let (segments, layout) = write(strategy, chunks)?;
 
         assert_eq!(layout.as_::<Zoned>().zone_len(), 5);
         assert_eq!(layout.as_::<Zoned>().nzones(), ROWS.div_ceil(5));
         assert_arrays_eq!(
             zone_table(&layout, &segments)?,
-            expected_zone_table(&layout, &array)?,
+            expected_zone_table(&layout, column)?,
             &mut SESSION.create_execution_ctx()
         );
         Ok(())
