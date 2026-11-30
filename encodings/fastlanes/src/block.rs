@@ -19,7 +19,7 @@ use num_traits::WrappingAdd;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::Primitive;
-use vortex_array::arrays::patched::PatchKernel;
+use vortex_array::arrays::patched::PatchReplace;
 use vortex_array::block::Block;
 use vortex_array::block::BlockBuf;
 use vortex_array::block::BlockOp;
@@ -191,7 +191,7 @@ struct PackedSource<T: PhysicalPType, S> {
     /// The position of the first row within the first chunk.
     offset: usize,
     patches: Option<BlockPatches<T>>,
-    wrapper_patches: Option<PatchKernel<T>>,
+    wrapper_patches: Option<PatchReplace<T>>,
 }
 
 enum PackedWidths {
@@ -207,8 +207,8 @@ impl<T: PhysicalPType, S: UnpackStrategy<T>> PackedSource<T, S> {
         if let Some(patches) = &mut self.patches {
             patches.apply(start, values, validity);
         }
-        if let Some(patches) = &self.wrapper_patches {
-            patches.apply(start, values);
+        if let Some(patches) = &mut self.wrapper_patches {
+            patches.apply(start, values, validity);
         }
     }
 
@@ -278,7 +278,7 @@ impl<T: PhysicalPType, S: UnpackStrategy<T>> PackedSource<T, S> {
 impl<T: PhysicalPType, S: UnpackStrategy<T> + Send> BlockSource for PackedSource<T, S> {
     fn try_absorb(&mut self, op: &dyn BlockOp) -> bool {
         if self.wrapper_patches.is_none()
-            && let Some(patches) = (op as &dyn Any).downcast_ref::<PatchKernel<T>>()
+            && let Some(patches) = (op as &dyn Any).downcast_ref::<PatchReplace<T>>()
         {
             self.wrapper_patches = Some(patches.clone());
             return true;

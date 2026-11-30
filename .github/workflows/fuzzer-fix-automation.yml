@@ -43,7 +43,9 @@ jobs:
     # job sees the caller's event, never "workflow_call". Allow each caller:
     # - workflow_dispatch: a manual run of this workflow or of a fuzz-* workflow.
     # - workflow_run: the in-pipeline attempt-fix job in run-fuzzer.yml, which
-    #   the fuzz-* workflows start after each Fuzz Build.
+    #   the fuzz-* workflows start after each Fuzz Build on the default branch
+    #   (workflow_run always sets github.ref to the default branch, so check
+    #   head_branch explicitly to avoid autofixing feature-branch crashes against develop).
     # - issues: fuzzer-issue-autofix.yml.
     # The write federation rule trusts this workflow on the default branch.
     # To handle a crash reported on another ref, dispatch this workflow on the
@@ -51,7 +53,8 @@ jobs:
     if: >-
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
       (github.event_name == 'workflow_dispatch' ||
-       github.event_name == 'workflow_run' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.head_branch == github.event.repository.default_branch) ||
        github.event_name == 'issues')
 
     runs-on: ubuntu-latest
@@ -158,8 +161,11 @@ jobs:
 
           # Use only the first match. More than one match gives a multi-line value,
           # and a multi-line value can add outputs of its own.
-          TARGET=$(grep -oP '(?<=\*\*Target\*\*: `)[^`]+' "$BODY_FILE" | head -n 1 || true)
-          CRASH_FILE=$(grep -oP '(?<=\*\*Crash File\*\*: `)[^`]+' "$BODY_FILE" | head -n 1 || true)
+          TARGET=$(jq -r '.title // ""' "$WORK_DIR/issue.json" |
+            sed -n 's/^Fuzzing Crash: .* in \([a-z0-9_]*\)$/\1/p' |
+            head -n 1)
+          CRASH_FILE=$(grep -oP '(\*\*)?Crash File(\*\*)?: `\K[^`]+' \
+            "$BODY_FILE" | head -n 1 || true)
           ARTIFACT_URL=$(grep -oP 'https://[^\s)]+/artifacts/[0-9]+' "$BODY_FILE" | head -n 1 || true)
 
           # The target must be the name of a fuzz target in this repository.
@@ -440,18 +446,13 @@ jobs:
             the last review, and keep scratch files under `${{ env.WORK_DIR }}`. You cannot
             commit, push or open a pull request yourself.
 
-            Maintainers follow your work on the issue, and the run can stop at its turn
-            limit. Write each comment to a file under `${{ env.WORK_DIR }}` and post it with
-            `gh issue comment ${{ env.ISSUE_NUMBER }} --body-file <file>`:
-
-            1. After the analysis: the root cause, the crash location, and the code at that
-               location in fenced blocks.
-            2. At the end: the full changed functions, the regression test, the commands you
-               ran with their results, and the reviewer's last verdict with its findings. If
-               you did not fix the crash, explain why a person must fix it and the approach
-               that you suggest.
-
-            Each comment must be complete without the other.
+            Maintainers read your result on the issue. At the end, write one comment to a
+            file under `${{ env.WORK_DIR }}` and post it with
+            `gh issue comment ${{ env.ISSUE_NUMBER }} --body-file <file>`. It holds the root
+            cause, the crash location with its code in fenced blocks, the full changed
+            functions, the regression test, the commands you ran with their results, and
+            the reviewer's last verdict with its findings. If you did not fix the crash,
+            explain why a person must fix it and the approach that you suggest.
           # Opus 5.5 defaults to medium effort. This job runs rarely and a wrong fix
           # costs a maintainer's review, so it runs at high. The review skill sets
           # its own model, effort and tools in .claude/skills/fuzz-fix-review/SKILL.md.
@@ -760,12 +761,12 @@ jobs:
             state="❌ failed"
             detail=$(cat <<'EOF'
           The attempt could not start, because this issue does not have the crash details it
-          needs. It reads these lines from the issue body, in the format that the fuzz
-          pipeline's report uses:
+          needs. It reads the target from the issue title and these lines from
+          the issue body, in the format that the fuzz pipeline's report uses:
 
           ```
-          **Target**: `<fuzz target>`
-          **Crash File**: `<crash file name>`
+          Fuzzing Crash: <error> in <fuzz target>
+          Crash File: `<crash file name>`
           https://github.com/<owner>/<repo>/actions/runs/<run>/artifacts/<id>
           ```
           EOF
@@ -803,7 +804,7 @@ jobs:
             detail="The fix session failed before it changed any code. The run has the cause; its summary lists the session's turns and any denied tool calls."
           elif [ "$CLAUDE_OUTCOME" = success ] && [ "$CRASH_REPRODUCED" = true ] && [ "$HAS_CHANGES" = false ]; then
             state="❌ no fix"
-            detail="The session changed no code. Its comments on this issue explain why a person needs to fix the crash."
+            detail="The session changed no code. Its comment on this issue explains why a person needs to fix the crash."
           else
             state="❌ failed"
             fix_state=retry
