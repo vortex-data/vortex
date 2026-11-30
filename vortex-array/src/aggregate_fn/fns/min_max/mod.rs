@@ -41,13 +41,13 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::dtype::half::f16;
-use crate::expr::stats::Precision;
-use crate::expr::stats::Stat;
-use crate::expr::stats::StatsProvider;
-use crate::expr::stats::StatsProviderExt;
 use crate::partial_ord::partial_max;
 use crate::partial_ord::partial_min;
 use crate::scalar::Scalar;
+use crate::stats::Precision;
+use crate::stats::Stat;
+use crate::stats::StatsProvider;
+use crate::stats::StatsProviderExt;
 
 static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "max"]));
 
@@ -579,20 +579,19 @@ mod tests {
     use crate::dtype::BigCast;
     use crate::dtype::DType;
     use crate::dtype::DecimalDType;
-    use crate::dtype::DecimalType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::extension::ExtDType;
     use crate::dtype::extension::ExtId;
     use crate::dtype::extension::ExtVTable;
-    use crate::expr::stats::Precision;
-    use crate::expr::stats::Stat;
-    use crate::expr::stats::StatsProvider;
     use crate::extension::datetime::TimeUnit;
     use crate::match_each_decimal_value_type;
     use crate::scalar::DecimalValue;
     use crate::scalar::Scalar;
     use crate::scalar::ScalarValue;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
+    use crate::stats::StatsProvider;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -717,6 +716,63 @@ mod tests {
         Ok(())
     }
 
+    /// The null rows hold the type's extremes, which the masked integer kernel must not read,
+    /// in a full 64-row word and in the partial word after it.
+    #[test]
+    fn integer_min_max_ignores_values_under_nulls() -> VortexResult<()> {
+        let values: Buffer<i16> = (0..100)
+            .map(|i| match i % 6 {
+                0 => i16::MIN,
+                3 => i16::MAX,
+                _ => i,
+            })
+            .collect();
+        let array = PrimitiveArray::new(values, Validity::from_iter((0..100).map(|i| i % 3 != 0)));
+        let result = min_max(
+            &array.into_array(),
+            &mut SESSION.create_execution_ctx(),
+            NumericalAggregateOpts::default(),
+        )?
+        .vortex_expect("has valid rows");
+        assert_eq!(i16::try_from(&result.min)?, 1);
+        assert_eq!(i16::try_from(&result.max)?, 98);
+        Ok(())
+    }
+
+    /// The null rows hold infinities and NaNs, which the masked float kernel must not read, in a
+    /// full 64-row word and in the partial word after it. Valid NaNs are skipped by default.
+    #[test]
+    fn float_min_max_ignores_values_under_nulls() -> VortexResult<()> {
+        let values: Buffer<f64> = (0..100)
+            .map(|i| match i % 6 {
+                0 => f64::NEG_INFINITY,
+                3 => f64::INFINITY,
+                4 if i == 4 => f64::NAN,
+                _ => f64::from(i) - 50.5,
+            })
+            .collect();
+        let validity = Validity::from_iter((0..100).map(|i| i % 3 != 0));
+        let array = PrimitiveArray::new(values, validity).into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let result = min_max(&array, &mut ctx, NumericalAggregateOpts::default())?
+            .vortex_expect("has valid rows");
+        assert_eq!(f64::try_from(&result.min)?, -49.5);
+        assert_eq!(f64::try_from(&result.max)?, 47.5);
+
+        // Including NaNs, the valid NaN poisons both extrema.
+        let mut acc = Accumulator::try_new(
+            MinMax,
+            NumericalAggregateOpts::include_nans(),
+            array.dtype().clone(),
+        )?;
+        acc.accumulate(&array, &mut ctx)?;
+        let result = MinMaxResult::from_scalar(&acc.finish()?)?.vortex_expect("has valid rows");
+        assert!(f64::try_from(&result.min)?.is_nan());
+        assert!(f64::try_from(&result.max)?.is_nan());
+        Ok(())
+    }
+
     #[test]
     fn test_prim_nan() -> VortexResult<()> {
         let array = PrimitiveArray::new(
@@ -831,6 +887,87 @@ mod tests {
         let result = result.vortex_expect("should have result");
         assert!(f64::try_from(&result.min.cast(&result.min.dtype().as_nullable())?)?.is_nan());
         assert!(f64::try_from(&result.max.cast(&result.max.dtype().as_nullable())?)?.is_nan());
+        Ok(())
+    }
+
+    /// The null rows hold NaNs and extremes, which the masked float kernel must not read, in a
+    /// full 64-row word and in the partial word after it, whether NaNs are skipped or not.
+    #[test]
+    fn float_min_max_ignores_nans_under_nulls() -> VortexResult<()> {
+        let values: Buffer<f64> = (0..100)
+            .map(|i| match i % 6 {
+                0 => f64::NEG_INFINITY,
+                3 => f64::NAN,
+                _ => f64::from(i),
+            })
+            .collect();
+        let array = PrimitiveArray::new(values, Validity::from_iter((0..100).map(|i| i % 3 != 0)));
+        let mut ctx = SESSION.create_execution_ctx();
+        for options in [NumericalAggregateOpts::default(), KEEP_NANS] {
+            let result =
+                min_max(&array.clone().into_array(), &mut ctx, options)?.vortex_expect("valid");
+            assert_eq!(f64::try_from(&result.min)?, 1.0);
+            assert_eq!(f64::try_from(&result.max)?, 98.0);
+        }
+        Ok(())
+    }
+
+    /// The total order puts `-0.0` below `0.0`, although they compare equal as floats.
+    #[rstest]
+    #[case::negative_zero_is_the_min(&[0.0, 1.0, -0.0, 0.0], -0.0, 1.0)]
+    #[case::positive_zero_is_the_max(&[-1.0, -0.0, 0.0, -0.0], -1.0, 0.0)]
+    #[case::negative_zero_alone(&[-0.0, -0.0], -0.0, -0.0)]
+    #[case::positive_zero_alone(&[0.0, 0.0], 0.0, 0.0)]
+    fn float_min_max_orders_signed_zeros(
+        #[case] values: &[f32],
+        #[case] min: f32,
+        #[case] max: f32,
+    ) -> VortexResult<()> {
+        let array = PrimitiveArray::from_iter(values.iter().copied()).into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+        let result =
+            min_max(&array, &mut ctx, NumericalAggregateOpts::default())?.vortex_expect("valid");
+        assert_eq!(f32::try_from(&result.min)?.to_bits(), min.to_bits());
+        assert_eq!(f32::try_from(&result.max)?.to_bits(), max.to_bits());
+        Ok(())
+    }
+
+    /// Infinities are values, not NaNs, so they never poison the result.
+    #[test]
+    fn float_min_max_of_infinities_is_not_poisoned() -> VortexResult<()> {
+        let array = PrimitiveArray::new(
+            buffer![1.0f64, f64::INFINITY, -2.0, f64::NEG_INFINITY],
+            Validity::from_iter([true, true, true, false]),
+        )
+        .into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+        let result = min_max(&array, &mut ctx, KEEP_NANS)?.vortex_expect("valid");
+        assert_eq!(f64::try_from(&result.min)?, -2.0);
+        assert_eq!(f64::try_from(&result.max)?, f64::INFINITY);
+        Ok(())
+    }
+
+    /// A valid NaN after the first valid value still poisons, and only NaN values is no result
+    /// when they are skipped.
+    #[test]
+    fn float_min_max_masked_nans() -> VortexResult<()> {
+        let validity = || Validity::from_iter((0..70).map(|i| i % 2 == 0));
+        let late_nan: Buffer<f64> = (0..70)
+            .map(|i| if i == 66 { f64::NAN } else { f64::from(i) })
+            .collect();
+        let only_nans: Buffer<f64> = (0..70)
+            .map(|i| if i % 2 == 0 { f64::NAN } else { f64::from(i) })
+            .collect();
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let late_nan = PrimitiveArray::new(late_nan, validity()).into_array();
+        assert_poisoned(min_max(&late_nan, &mut ctx, KEEP_NANS)?)?;
+        let skipped =
+            min_max(&late_nan, &mut ctx, NumericalAggregateOpts::default())?.vortex_expect("valid");
+        assert_eq!(f64::try_from(&skipped.max)?, 68.0);
+
+        let only_nans = PrimitiveArray::new(only_nans, validity()).into_array();
+        assert!(min_max(&only_nans, &mut ctx, NumericalAggregateOpts::default())?.is_none());
         Ok(())
     }
 
@@ -1006,12 +1143,13 @@ mod tests {
 
     #[test]
     fn test_decimal() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let decimal = DecimalArray::new(
-            buffer![100i32, 2000i32, 200i32],
+            buffer![100i16, 2000, 200],
             DecimalDType::new(4, 2),
             Validity::from_iter([true, false, true]),
+            &mut ctx,
         );
-        let mut ctx = SESSION.create_execution_ctx();
         let result = min_max(
             &decimal.into_array(),
             &mut ctx,
@@ -1047,18 +1185,10 @@ mod tests {
         #[case] values: Vec<Option<i8>>,
         #[case] nullable: bool,
         #[case] expected: Option<(i8, i8)>,
-        #[values(
-            DecimalType::I8,
-            DecimalType::I16,
-            DecimalType::I32,
-            DecimalType::I64,
-            DecimalType::I128,
-            DecimalType::I256
-        )]
-        storage: DecimalType,
+        #[values(2, 4, 9, 18, 38, 76)] precision: u8,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let decimal_dtype = DecimalDType::new(9, 2);
+        let decimal_dtype = DecimalDType::new(precision, 2);
         let validity = if nullable {
             Validity::from_iter(values.iter().map(Option::is_some))
         } else {
@@ -1069,7 +1199,7 @@ mod tests {
             max: Scalar::decimal(max.into(), decimal_dtype, Nullability::NonNullable),
         });
 
-        match_each_decimal_value_type!(storage, |T| {
+        match_each_decimal_value_type!(decimal_dtype.canonical_values_type(), |T| {
             let buffer: Buffer<T> = values
                 .iter()
                 .enumerate()
@@ -1080,7 +1210,7 @@ mod tests {
                     None => T::MAX,
                 })
                 .collect();
-            let array = DecimalArray::new(buffer, decimal_dtype, validity).into_array();
+            let array = DecimalArray::new(buffer, decimal_dtype, validity, &mut ctx).into_array();
             let actual = min_max(&array, &mut ctx, NumericalAggregateOpts::default())?;
             assert_eq!(actual, expected);
             if let Some(actual) = actual {
@@ -1093,37 +1223,16 @@ mod tests {
         })
     }
 
-    #[rstest]
-    #[case::one_element(buffer![100i8])]
-    #[case::min_max(buffer![1i8, 100i8])]
-    #[case::negative_min(buffer![-100i8, 1i8])]
-    fn test_decimal_value_outside_precision_errors(#[case] values: Buffer<i8>) -> VortexResult<()> {
-        // 100 and -100 do not fit in decimal(2, 0), and `DecimalArray::new` does not check the
-        // values.
-        let decimal = DecimalArray::new(values, DecimalDType::new(2, 0), Validity::NonNullable);
-        let mut ctx = SESSION.create_execution_ctx();
-        let err = min_max(
-            &decimal.into_array(),
-            &mut ctx,
-            NumericalAggregateOpts::default(),
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("does not fit in precision"),
-            "unexpected error: {err}"
-        );
-        Ok(())
-    }
-
     #[test]
     fn test_decimal_value_outside_precision_in_null_slot() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         // The out-of-range value sits in a null slot, so it must be ignored.
         let decimal = DecimalArray::new(
             buffer![5i8, 100i8],
             DecimalDType::new(2, 0),
             Validity::from_iter([true, false]),
+            &mut ctx,
         );
-        let mut ctx = SESSION.create_execution_ctx();
         let result = min_max(
             &decimal.into_array(),
             &mut ctx,

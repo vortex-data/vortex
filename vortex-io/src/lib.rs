@@ -10,11 +10,13 @@
 //! This crate provides core traits for positioned and streaming IO, and via feature
 //! flags implements the core traits for several common async runtimes and backing stores.
 
+pub use backpressure::*;
 pub use io_buf::*;
 pub use limit::*;
 pub use read_at::*;
 pub use write::*;
 
+mod backpressure;
 pub mod compat;
 pub mod filesystem;
 mod io_buf;
@@ -24,6 +26,7 @@ pub mod object_store;
 mod read_at;
 pub mod request;
 pub mod runtime;
+pub mod segments;
 pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod std_file;

@@ -28,6 +28,7 @@ use vortex_array::match_each_decimal_value_type;
 use vortex_array::match_each_native_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
+use vortex_array::validity::Validity;
 use vortex_buffer::BufferString;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -47,18 +48,22 @@ const CONSTANT_SCHEME_ID: SchemeId = SchemeId {
 /// conservatively return false. All-valid arrays reuse the ordinary constant check.
 pub(crate) fn is_constant_for_compression(
     array: &ArrayRef,
+    allow_masked: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     let mask = array.validity()?.execute_mask(array.len(), ctx)?;
     let Some(first) = mask.first() else {
         return Ok(!array.is_empty());
     };
+    if !allow_masked && !mask.all_true() {
+        return Ok(false);
+    }
 
     Ok(match array.clone().execute::<Columnar>(ctx)? {
         Columnar::Constant(_) => true,
         Columnar::Canonical(Canonical::Extension(array)) => {
             // Compare storage before consulting extension min/max, which can hide NaNs.
-            is_constant_for_compression(array.storage_array(), ctx)?
+            is_constant_for_compression(array.storage_array(), allow_masked, ctx)?
         }
         Columnar::Canonical(_) if mask.all_true() => is_constant(array, ctx)?,
         Columnar::Canonical(Canonical::Primitive(array)) => {
@@ -153,11 +158,12 @@ fn is_constant_varbinview(array: ArrayView<'_, VarBinView>, mask: &Mask, first: 
 /// Returns an error if [`compress_constant`] fails.
 pub(crate) fn compress_as_constant(
     array: ArrayRef,
+    compress_validity: impl FnOnce(Validity, &mut ExecutionCtx) -> VortexResult<Validity>,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let before_nbytes = array.nbytes();
     let _winner_span = trace::winner_compress_span(CONSTANT_SCHEME_ID, before_nbytes).entered();
-    let compressed = compress_constant(&array, exec_ctx)?;
+    let compressed = compress_constant(&array, compress_validity, exec_ctx)?;
 
     let after_nbytes = compressed.nbytes();
     let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
@@ -169,13 +175,18 @@ pub(crate) fn compress_as_constant(
 
 /// Encodes an array whose valid values are all equal.
 ///
-/// Returns a [`ConstantArray`], wrapped in a [`MaskedArray`] when the array has some nulls, or a
-/// null [`ConstantArray`] when the array is all-null.
+/// Returns a [`ConstantArray`], wrapped in a [`MaskedArray`] with the validity compressed by
+/// `compress_validity` when the array has some nulls, or a null [`ConstantArray`] when the array
+/// is all-null.
 ///
 /// # Errors
 ///
 /// Returns an error if computing validity or extracting the constant scalar fails.
-fn compress_constant(source: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+fn compress_constant(
+    source: &ArrayRef,
+    compress_validity: impl FnOnce(Validity, &mut ExecutionCtx) -> VortexResult<Validity>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     let validity = source.validity()?;
     let mask = validity.execute_mask(source.len(), ctx)?;
 
@@ -191,6 +202,7 @@ fn compress_constant(source: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<
     if mask.all_true() {
         Ok(const_arr)
     } else {
+        let validity = compress_validity(validity, ctx)?;
         Ok(MaskedArray::try_new(const_arr, validity, ctx)?.into_array())
     }
 }

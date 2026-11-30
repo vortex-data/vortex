@@ -92,10 +92,9 @@ fn deprecated_builder_constructors_keep_their_signatures() {
     let _: fn(Nullability) -> super::PrimitiveBuilder<i32> = super::PrimitiveBuilder::<i32>::new;
     let _: fn(Nullability, usize) -> super::PrimitiveBuilder<i32> =
         super::PrimitiveBuilder::<i32>::with_capacity;
-    let _: fn(DecimalDType, Nullability) -> super::DecimalBuilder =
-        super::DecimalBuilder::new::<i128>;
+    let _: fn(DecimalDType, Nullability) -> super::DecimalBuilder = super::DecimalBuilder::new;
     let _: fn(usize, DecimalDType, Nullability) -> super::DecimalBuilder =
-        super::DecimalBuilder::with_capacity::<i128>;
+        super::DecimalBuilder::with_capacity;
     let _: fn(ExtDTypeRef) -> super::ExtensionBuilder = super::ExtensionBuilder::new;
     let _: fn(ExtDTypeRef, usize) -> super::ExtensionBuilder =
         super::ExtensionBuilder::with_capacity;
@@ -791,6 +790,7 @@ fn create_test_scalars_for_dtype(dtype: &DType, count: usize) -> Vec<Scalar> {
 
     for i in 0..count {
         let scalar = match dtype {
+            DType::FixedSizeBinary(..) => vortex_panic!("FixedSizeBinary is not supported yet"),
             DType::Null => Scalar::null(dtype.clone()),
             DType::Bool(n) => Scalar::bool(i % 2 == 0, *n),
             DType::Primitive(ptype, n) => match ptype {

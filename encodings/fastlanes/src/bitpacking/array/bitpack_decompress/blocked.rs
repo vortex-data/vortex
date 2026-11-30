@@ -3,7 +3,6 @@
 
 //! Decoding bit-packed arrays whose blocks each have their own bit width.
 
-use std::mem;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
@@ -31,6 +30,7 @@ use crate::FL_CHUNK_SIZE;
 use crate::bitpacking::array::block_range;
 use crate::bitpacking::array::validate_primitive_offsets;
 use crate::unpack_iter::BitPacked as BitPackedUnpack;
+use crate::unpack_iter::physical_output;
 
 /// Unpacks a bit-packed array with block `offsets` into a primitive array.
 pub fn unpack_array_blocked(
@@ -174,7 +174,8 @@ fn decode_blocks<T: BitPackedUnpack>(
     output: &mut [MaybeUninit<T>],
 ) {
     let packed = array.packed_slice::<T::Physical>();
-    let mut scratch = [const { MaybeUninit::<T>::uninit() }; FL_CHUNK_SIZE];
+    let output = physical_output(output);
+    let mut scratch = [const { MaybeUninit::<T::Physical>::uninit() }; FL_CHUNK_SIZE];
     let base = offsets[0];
     let mut skip = usize::from(array.offset());
     let mut written = 0;
@@ -188,17 +189,14 @@ fn decode_blocks<T: BitPackedUnpack>(
         let dst = &mut output[written..][..len];
         if len == FL_CHUNK_SIZE {
             // SAFETY: The boundaries have been validated against the packed length and physical
-            // type, and `dst` holds exactly one block. `T` and its physical type have the same
-            // layout.
+            // type, and `dst` holds exactly one block.
             unsafe {
-                let dst: &mut [T::Physical] = mem::transmute(dst);
-                BitPacking::unchecked_unpack(bit_width, block, dst);
+                BitPacking::unchecked_unpack_uninit(bit_width, block, dst);
             }
         } else {
             // SAFETY: As above, with the scratch block as the destination.
             unsafe {
-                let unpacked: &mut [T::Physical] = mem::transmute(&mut scratch[..]);
-                BitPacking::unchecked_unpack(bit_width, block, unpacked);
+                BitPacking::unchecked_unpack_uninit(bit_width, block, &mut scratch);
             }
             dst.copy_from_slice(&scratch[skip..][..len]);
         }
@@ -227,12 +225,7 @@ pub fn unpack_single_blocked(
         && primitive.buffer_handle().is_on_host()
     {
         match_each_unsigned_integer_ptype!(primitive.ptype(), |I| {
-            let offsets = primitive.as_slice::<I>();
-            (
-                AsPrimitive::<u64>::as_(offsets[0]),
-                AsPrimitive::<u64>::as_(offsets[block]),
-                AsPrimitive::<u64>::as_(offsets[block + 1]),
-            )
+            block_boundaries(primitive.as_slice::<I>(), block)
         })
     } else {
         let base = u64::try_from(&offsets.execute_scalar(0, ctx)?)?;
@@ -263,6 +256,15 @@ pub fn unpack_single_blocked(
         .as_();
         Ok(Scalar::primitive(value, array.dtype().nullability()))
     })
+}
+
+/// The first boundary of `offsets` and the two boundaries of `block`, widened to `u64`.
+fn block_boundaries<I: AsPrimitive<u64>>(offsets: &[I], block: usize) -> (u64, u64, u64) {
+    (
+        AsPrimitive::<u64>::as_(offsets[0]),
+        AsPrimitive::<u64>::as_(offsets[block]),
+        AsPrimitive::<u64>::as_(offsets[block + 1]),
+    )
 }
 
 #[cfg(test)]

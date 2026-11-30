@@ -23,6 +23,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 
 pub fn take_canonical_array_non_nullable_indices(
     array: &ArrayRef,
@@ -66,6 +67,7 @@ pub fn take_canonical_array(
     let indices_slice_non_opt = indices_non_opt.as_slice();
 
     match array.dtype() {
+        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         DType::Bool(_) => {
             let bool_array = array.clone().execute::<BoolArray>(ctx)?;
             let vec_values = bool_array.to_bit_buffer().iter().collect::<Vec<_>>();
@@ -97,6 +99,7 @@ pub fn take_canonical_array(
                     d,
                     validity,
                     indices_slice_non_opt,
+                    ctx,
                 ))
             })
         }
@@ -190,6 +193,7 @@ fn take_decimal<D: NativeDecimalType>(
     decimal_type: &DecimalDType,
     validity: Validity,
     indices: &[usize],
+    ctx: &mut ExecutionCtx,
 ) -> ArrayRef {
     let buf = array.buffer::<D>();
     let vec_values = buf.as_slice();
@@ -200,6 +204,7 @@ fn take_decimal<D: NativeDecimalType>(
             .collect::<Buffer<D>>(),
         *decimal_type,
         validity,
+        ctx,
     )
     .into_array()
 }

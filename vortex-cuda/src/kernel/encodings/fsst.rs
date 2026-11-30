@@ -116,7 +116,7 @@ impl CudaExecute for FSSTExecutor {
         }
 
         if validity.definitely_all_null() {
-            let views = ctx.copy_to_device(vec![0i128; fsst.len()])?.await?;
+            let views = ctx.copy_to_device(&vec![0i128; fsst.len()])?;
             return Ok(Canonical::VarBinView(unsafe {
                 VarBinViewArray::new_handle_unchecked(views, Arc::from([]), dtype, validity)
             }));
@@ -230,13 +230,11 @@ where
     } = codes_offsets.into_data_parts();
     let (validity_bit_offset, validity_bits) = cuda_validity(&validity, len, ctx).await?;
 
-    let (symbols, symbol_lengths, validity_device, codes_bytes, codes_offsets) = futures::try_join!(
-        ctx.copy_to_device(symbols_u64)?,
-        ctx.copy_to_device(symbol_lengths)?,
-        ctx.ensure_on_device(validity_bits),
-        ctx.ensure_on_device(codes_bytes_handle),
-        ctx.ensure_on_device(codes_offsets_buffer),
-    )?;
+    let symbols = ctx.copy_to_device(&symbols_u64)?;
+    let symbol_lengths = ctx.copy_to_device(&symbol_lengths)?;
+    let validity_device = ctx.ensure_on_device(validity_bits)?;
+    let codes_bytes = ctx.ensure_on_device(codes_bytes_handle)?;
+    let codes_offsets = ctx.ensure_on_device(codes_offsets_buffer)?;
 
     // The kernel gates store widths on `out_pos % N` relative to the base, so the base must
     // satisfy the widest store (u128 → 16).
@@ -300,7 +298,7 @@ where
     .vortex_expect("total_size fits in usize");
 
     if total_size == 0 {
-        let views = ctx.copy_to_device(vec![0i128; num_strings])?.await?;
+        let views = ctx.copy_to_device(&vec![0i128; num_strings])?;
         return Ok(Canonical::VarBinView(unsafe {
             VarBinViewArray::new_handle_unchecked(views, Arc::from([]), dtype, validity)
         }));
@@ -320,14 +318,12 @@ where
 
     let (validity_bit_offset, validity_bits) = cuda_validity(&validity, num_strings, ctx).await?;
 
-    let (symbols, symbol_lengths, output_offsets, validity_device, codes_bytes, codes_offsets) = futures::try_join!(
-        ctx.copy_to_device(symbols_u64)?,
-        ctx.copy_to_device(symbol_lengths)?,
-        ctx.copy_to_device(output_offsets)?,
-        ctx.ensure_on_device(validity_bits),
-        ctx.ensure_on_device(codes_bytes_handle),
-        ctx.ensure_on_device(codes_offsets_buffer),
-    )?;
+    let symbols = ctx.copy_to_device(&symbols_u64)?;
+    let symbol_lengths = ctx.copy_to_device(&symbol_lengths)?;
+    let output_offsets = ctx.copy_to_device(&output_offsets)?;
+    let validity_device = ctx.ensure_on_device(validity_bits)?;
+    let codes_bytes = ctx.ensure_on_device(codes_bytes_handle)?;
+    let codes_offsets = ctx.ensure_on_device(codes_offsets_buffer)?;
 
     // The kernel checks store alignment relative to the base via
     // `out_pos % N`, so the base must satisfy the widest store (u128 → 16).
@@ -502,6 +498,51 @@ mod tests {
             .await?
             .into_array();
         assert_arrays_eq!(fsst_array, host_result, &mut ctx);
+        Ok(())
+    }
+
+    /// Deterministically exercises `Scratch::push` with `cursor == 16` by encoding
+    /// all bytes as 1-byte escaped literals instead of relying on compressor training.
+    #[crate::test]
+    async fn test_cuda_fsst_scratch_cursor_16_boundary() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
+            .vortex_expect("failed to create execution context");
+
+        let escape = |bytes: &[u8]| -> Vec<u8> { bytes.iter().flat_map(|&b| [255u8, b]).collect() };
+        let row0 = b"x";
+        let row1 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let row0_codes = escape(row0);
+        let row1_codes = escape(row1);
+        let codes = VarBinArray::from_iter(
+            [Some(row0_codes.as_slice()), Some(row1_codes.as_slice())],
+            DType::Binary(Nullability::NonNullable),
+        );
+        let uncompressed_lengths =
+            PrimitiveArray::from_iter([u32::try_from(row0.len())?, u32::try_from(row1.len())?])
+                .into_array();
+        let fsst_array = FSST::try_new(
+            DType::Binary(Nullability::NonNullable),
+            Buffer::empty(),
+            Buffer::empty(),
+            codes,
+            uncompressed_lengths,
+            cuda_ctx.execution_ctx(),
+        )?
+        .into_array();
+
+        let gpu_result = FSSTExecutor
+            .execute(fsst_array.clone(), &mut cuda_ctx)
+            .await
+            .vortex_expect("GPU decompression failed");
+        assert_eq!(gpu_result.dtype(), &DType::Binary(Nullability::NonNullable));
+        assert_device_resident(&gpu_result);
+
+        let host_result = gpu_result
+            .into_host(cuda_ctx.execution_ctx())
+            .await?
+            .into_array();
+        assert_arrays_eq!(host_result, fsst_array, &mut ctx);
         Ok(())
     }
 

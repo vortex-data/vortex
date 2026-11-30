@@ -8,14 +8,23 @@ name: Codspeed Benchmarking
 #   unrelated to the PR being tested.
 # - `workflow_dispatch`: groups by branch and queues if run on develop.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || '' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'push' && format('{0}-{1}', github.ref, github.sha)
+        || format('{0}-{1}', github.event.pull_request.head.repo.full_name || github.repository, github.head_ref || github.ref_name) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' && github.event_name != 'merge_group' }}
 on:
   push:
     branches: [develop]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
-  workflow_dispatch: { }
+  merge_group: { }
+  workflow_dispatch:
+    inputs:
+      run_cuda:
+        description: "Run CUDA benchmarks"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -27,21 +36,46 @@ env:
 
 jobs:
   changes:
-    name: "Detect CUDA changes"
+    name: "Detect benchmark and CUDA changes"
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       pull-requests: read
     outputs:
-      run-cuda-benchmarks: ${{ github.event_name != 'pull_request' || steps.filter.outputs.cuda == 'true' }}
+      run-codspeed: >-
+        ${{ github.event_name == 'push'
+            || github.event_name == 'workflow_dispatch'
+            || (github.event_name == 'pull_request'
+                && (contains(github.event.pull_request.labels.*.name, 'changelog/performance')
+                    || contains(github.event.pull_request.labels.*.name, 'bench/codspeed')
+                    || steps.filter.outputs.bench == 'true')) }}
+      run-cuda-benchmarks: >-
+        ${{ github.event_name == 'push'
+            || (github.event_name == 'workflow_dispatch' && inputs.run_cuda != false)
+            || (github.event_name == 'pull_request'
+                && steps.filter.outputs.cuda == 'true'
+                && (contains(github.event.pull_request.labels.*.name, 'changelog/performance')
+                    || contains(github.event.pull_request.labels.*.name, 'bench/codspeed')
+                    || steps.filter.outputs.bench == 'true')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        if: github.event_name == 'pull_request'
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d  # v4
         id: filter
         if: github.event_name == 'pull_request'
         with:
           filters: |
+            bench:
+              - "**/benches/**"
+              - "vortex-bench/**"
+              - "vortex-python/benchmark/**"
+              - "benchmarks/**"
+              - "scripts/codspeed_bench_counts.json"
+              - "scripts/codspeed_shards.py"
+              - "scripts/bench-taskset.sh"
+              - "scripts/setup-benchmark.sh"
+              - ".github/workflows/codspeed.yml"
             cuda:
               - "vortex-cuda/**"
               # Only this workflow defines the CUDA benchmark jobs.
@@ -52,7 +86,7 @@ jobs:
   # slots, keeping allocation modes separate. It reads only manifests and committed estimates.
   plan-codspeed:
     name: "Plan Codspeed shards"
-    if: github.event.pull_request.draft != true
+    needs: [changes]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -60,8 +94,17 @@ jobs:
       shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        if: needs.changes.outputs.run-codspeed == 'true'
       - id: plan
-        run: python3 scripts/codspeed_shards.py plan >> "$GITHUB_OUTPUT"
+        env:
+          RUN_CODSPEED: ${{ needs.changes.outputs.run-codspeed }}
+        run: |
+          if [ "$RUN_CODSPEED" = "true" ]; then
+            python3 scripts/codspeed_shards.py plan >> "$GITHUB_OUTPUT"
+          else
+            echo "active=[]" >> "$GITHUB_OUTPUT"
+            echo "shards={}" >> "$GITHUB_OUTPUT"
+          fi
 
   bench-codspeed:
     needs: [plan-codspeed]
@@ -174,7 +217,8 @@ jobs:
 
   bench-codspeed-python:
     name: "Benchmark with Codspeed (Python)"
-    if: github.event.pull_request.draft != true
+    needs: [changes]
+    if: needs.changes.outputs.run-codspeed == 'true'
     timeout-minutes: 45
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
@@ -240,7 +284,8 @@ jobs:
   # Compile on smaller VMs from the same CPU family as the measurement hosts. Globally
   # enabled features also affect build scripts, so the build host must support them.
   bench-codspeed-cpu-features-build:
-    if: github.event.pull_request.draft != true && github.repository == 'vortex-data/vortex'
+    needs: [changes]
+    if: github.repository == 'vortex-data/vortex'
     strategy:
       fail-fast: false
       matrix: &cpu-feature-matrix
@@ -270,27 +315,40 @@ jobs:
             rustflags: "-C target-feature=+neon -C force-frame-pointers=yes"
     name: "Build Codspeed CPU benchmarks (${{ matrix.features }})"
     timeout-minutes: 30
+    # Matrix legs are required checks in ruleset 2474110; when gated off, expand on ubuntu-latest
+    # and fast-pass without launching EC2 build instances.
     runs-on: >-
-      runs-on=${{ github.run_id }}/region=us-east-1/runner=${{ matrix.build-runner }}/tag=bench-codspeed-cpu-features-build-${{ matrix.features }}
+      ${{ needs.changes.outputs.run-codspeed == 'true'
+          && format('runs-on={0}/region=us-east-1/runner={1}/tag=bench-codspeed-cpu-features-build-{2}', github.run_id, matrix.build-runner, matrix.features)
+          || 'ubuntu-latest' }}
     steps:
+      - name: Skip non-performance run
+        if: needs.changes.outputs.run-codspeed != 'true'
+        run: echo "Skipping CodSpeed CPU benchmark build (no performance label or benchmark file changes)."
       - parallel:
           - uses: runs-on/action@v2
+            if: needs.changes.outputs.run-codspeed == 'true'
             with:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+            if: needs.changes.outputs.run-codspeed == 'true'
       - parallel:
           - uses: ./.github/actions/setup-prebuild
+            if: needs.changes.outputs.run-codspeed == 'true'
             with:
               enable-sccache: "true"
           - uses: ./.github/actions/system-info
+            if: needs.changes.outputs.run-codspeed == 'true'
       - parallel:
           - name: Install Codspeed
+            if: needs.changes.outputs.run-codspeed == 'true'
             uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
             with:
               tool: cargo-codspeed
           # Select individual targets: selecting packages also links their untagged binaries,
           # including nearly all of vortex-array, even though this job never measures them.
           - name: Select tagged benchmark targets
+            if: needs.changes.outputs.run-codspeed == 'true'
             id: select
             run: |
               python3 - <<'EOF' >> "$GITHUB_OUTPUT"
@@ -311,6 +369,7 @@ jobs:
               print("benches=" + " ".join(f"--bench {name}" for name in sorted({bench for _, bench in tagged})))
               EOF
       - name: Build benchmarks
+        if: needs.changes.outputs.run-codspeed == 'true'
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
           VORTEX_BENCH_VARIANT: ${{ matrix.features }}
@@ -322,8 +381,10 @@ jobs:
           cargo codspeed build --locked -m walltime --profile bench \
             ${{ steps.select.outputs.packages }} ${{ steps.select.outputs.benches }}
       - name: Package benchmark executables
+        if: needs.changes.outputs.run-codspeed == 'true'
         run: tar -C target -I 'zstd -T0 -3' -cf codspeed-cpu-benchmarks.tar.zst codspeed
       - name: Upload benchmark executables
+        if: needs.changes.outputs.run-codspeed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: codspeed-cpu-benchmarks-${{ matrix.features }}
@@ -335,8 +396,8 @@ jobs:
   # Only measurements need metal. Reuse the build matrix to keep each artifact paired
   # with the matching CPU family, image, and benchmark-name filter.
   bench-codspeed-cpu-features:
-    if: github.repository == 'vortex-data/vortex'
-    needs: [bench-codspeed-cpu-features-build]
+    if: github.repository == 'vortex-data/vortex' && needs.changes.outputs.run-codspeed == 'true'
+    needs: [changes, bench-codspeed-cpu-features-build]
     strategy:
       fail-fast: false
       matrix: *cpu-feature-matrix
@@ -394,7 +455,7 @@ jobs:
   bench-codspeed-cuda-build:
     needs: [changes]
     if: >-
-      !cancelled() && github.repository == 'vortex-data/vortex' &&
+      github.repository == 'vortex-data/vortex' &&
       needs.changes.outputs.run-cuda-benchmarks == 'true'
     name: "Build Codspeed CUDA benchmarks"
     timeout-minutes: 30
@@ -427,6 +488,7 @@ jobs:
             --bench bitpacked_cuda \
             --bench dynamic_dispatch_cuda \
             --bench alp_cuda \
+            --bench alprd_cuda \
             --bench date_time_parts_cuda \
             --bench delta_cuda \
             --bench dict_cuda \
@@ -497,6 +559,7 @@ jobs:
           run: >-
             cargo codspeed run
             --bench bitpacked_cuda --bench dynamic_dispatch_cuda --bench alp_cuda
+            --bench alprd_cuda
             --bench date_time_parts_cuda --bench delta_cuda --bench dict_cuda
             --bench fsst_cuda --bench runend_cuda
           token: ${{ secrets.CODSPEED_TOKEN }}

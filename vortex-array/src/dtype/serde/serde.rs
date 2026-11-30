@@ -34,6 +34,20 @@ use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ForeignExtDType;
 use crate::dtype::session::DTypeSessionExt;
 
+impl<'de> Deserialize<'de> for DecimalDType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "DecimalDType")]
+        struct Fields {
+            precision: u8,
+            scale: i8,
+        }
+
+        let fields = Fields::deserialize(deserializer)?;
+        Self::try_new(fields.precision, fields.scale).map_err(de::Error::custom)
+    }
+}
+
 /// Serialize Nullability as a boolean
 impl Serialize for Nullability {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -96,6 +110,13 @@ impl Serialize for DType {
             }
             DType::Utf8(n) => serializer.serialize_newtype_variant("DType", 4, "Utf8", n),
             DType::Binary(n) => serializer.serialize_newtype_variant("DType", 5, "Binary", n),
+            DType::FixedSizeBinary(size, n) => {
+                let mut state =
+                    serializer.serialize_tuple_variant("DType", 13, "FixedSizeBinary", 2)?;
+                state.serialize_field(size)?;
+                state.serialize_field(n)?;
+                state.end()
+            }
             DType::List(element_dtype, n) => {
                 let mut state = serializer.serialize_tuple_variant("DType", 6, "List", 2)?;
                 state.serialize_field(element_dtype.as_ref())?;
@@ -190,6 +211,7 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, DType> {
             "Variant",
             "Extension",
             "Map",
+            "FixedSizeBinary",
         ];
 
         struct DTypeVisitor<'a> {
@@ -236,6 +258,12 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, DType> {
                     "Binary" => {
                         let n = access.newtype_variant()?;
                         Ok(DType::Binary(n))
+                    }
+                    "FixedSizeBinary" => {
+                        #[derive(Deserialize)]
+                        struct Fields(u32, Nullability);
+                        let Fields(size, n) = access.newtype_variant()?;
+                        Ok(DType::FixedSizeBinary(size, n))
                     }
                     "List" => access.newtype_variant_seed(ListFieldsSeed {
                         session: self.session,
