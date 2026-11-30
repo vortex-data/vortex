@@ -1025,7 +1025,13 @@ impl<'a, T> CudaViewMut<'a, T> {
 }
 
 /// Host memory that copies can read from or write into.
-pub trait HostSlice<T> {
+///
+/// # Safety
+///
+/// Once the guard returned with a slice finishes or drops, CUDA work enqueued on `stream`
+/// through that slice must no longer access it. For page-locked memory, return a guard that
+/// waits for the copy to finish before the caller can reuse or free the memory.
+pub unsafe trait HostSlice<T> {
     /// The number of elements.
     fn len(&self) -> usize;
 
@@ -1090,7 +1096,9 @@ fn borrowed<'a, T>(slice: &[T], stream: &'a CudaStream) -> Result<SyncOnDrop<'a>
     })
 }
 
-impl<T> HostSlice<T> for [T] {
+// SAFETY: `borrowed` waits for copies of page-locked memory. CUDA stages pageable copies
+// without retaining the slice.
+unsafe impl<T> HostSlice<T> for [T] {
     fn len(&self) -> usize {
         <[T]>::len(self)
     }
@@ -1111,7 +1119,8 @@ impl<T> HostSlice<T> for [T] {
     }
 }
 
-impl<T, const N: usize> HostSlice<T> for [T; N] {
+// SAFETY: `borrowed` gives the array the same guard as a slice over its elements.
+unsafe impl<T, const N: usize> HostSlice<T> for [T; N] {
     fn len(&self) -> usize {
         N
     }
@@ -1132,7 +1141,8 @@ impl<T, const N: usize> HostSlice<T> for [T; N] {
     }
 }
 
-impl<T> HostSlice<T> for Vec<T> {
+// SAFETY: `borrowed` gives the vector the same guard as a slice over its elements.
+unsafe impl<T> HostSlice<T> for Vec<T> {
     fn len(&self) -> usize {
         Vec::len(self)
     }

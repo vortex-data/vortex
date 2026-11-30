@@ -180,7 +180,8 @@ fn events_are_pooled() -> Result<(), DriverError> {
 /// A host slice whose acquisition fails before a copy can be enqueued.
 struct FailedHostSlice(DriverError);
 
-impl HostSlice<u32> for FailedHostSlice {
+// SAFETY: Neither method returns a slice that CUDA could access.
+unsafe impl HostSlice<u32> for FailedHostSlice {
     fn len(&self) -> usize {
         4
     }
@@ -234,23 +235,26 @@ fn rejects_access_from_another_context() -> Result<(), DriverError> {
 /// A host slice and its independently reported length.
 struct ShortHostSlice([u32; 4], usize);
 
-impl HostSlice<u32> for ShortHostSlice {
+// SAFETY: Both methods return the underlying array's slice and guard.
+unsafe impl HostSlice<u32> for ShortHostSlice {
     fn len(&self) -> usize {
         self.1
     }
 
     unsafe fn stream_synced_slice<'a>(
         &'a self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> Result<(&'a [u32], SyncOnDrop<'a>), DriverError> {
-        Ok((&self.0, SyncOnDrop::none()))
+        // SAFETY: The caller may use the slice only for work enqueued before the guard drops.
+        unsafe { self.0.stream_synced_slice(stream) }
     }
 
     unsafe fn stream_synced_mut_slice<'a>(
         &'a mut self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> Result<(&'a mut [u32], SyncOnDrop<'a>), DriverError> {
-        Ok((&mut self.0, SyncOnDrop::none()))
+        // SAFETY: The caller may use the slice only for work enqueued before the guard drops.
+        unsafe { self.0.stream_synced_mut_slice(stream) }
     }
 }
 
