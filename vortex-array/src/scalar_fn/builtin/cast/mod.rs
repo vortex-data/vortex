@@ -198,6 +198,32 @@ impl ScalarFnVTable for Cast {
         Ok(dtype.clone())
     }
 
+    fn supports(&self, target: &DType, args: &[DType]) -> Option<bool> {
+        let [source] = args else {
+            return Some(false);
+        };
+        if source == target || TemporalCast::classify(source, target).is_some() {
+            return Some(true);
+        }
+        if check_extension_cast(source, target).is_err() {
+            return Some(false);
+        }
+        // The same dispatch as `cast_canonical`: the canonical encoding of the source decides.
+        match source {
+            DType::Bool(_) => <Bool as CastKernel>::supports(source, target),
+            DType::Primitive(..) => <Primitive as CastKernel>::supports(source, target),
+            DType::Decimal(..) => <Decimal as CastKernel>::supports(source, target),
+            DType::Utf8(_) | DType::Binary(_) => {
+                <VarBinView as CastKernel>::supports(source, target)
+            }
+            DType::List(..) => <ListView as CastKernel>::supports(source, target),
+            DType::FixedSizeList(..) => <FixedSizeList as CastKernel>::supports(source, target),
+            DType::Map(..) => <Map as CastKernel>::supports(source, target),
+            // Null and Extension cast through `CastReduce`, and Struct through `struct_cast`.
+            _ => None,
+        }
+    }
+
     fn execute(
         &self,
         target_dtype: &DType,

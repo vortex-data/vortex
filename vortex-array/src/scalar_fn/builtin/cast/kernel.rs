@@ -11,7 +11,6 @@ use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
-use crate::kernel::ParentDesc;
 use crate::matcher::Matcher;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar_fn::builtin::cast::Cast;
@@ -63,9 +62,10 @@ pub trait CastKernel: VTable {
     /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`, when `Self`
     /// is the canonical encoding of `source`.
     ///
-    /// `source` and `target` always differ: an identity cast is supported for every dtype.
-    /// Returns `None` when the encoding does not declare its support. See
-    /// [`ExecuteParentKernel::supports`].
+    /// [`Cast`]'s [`ScalarFnVTable::supports`](crate::scalar_fn::ScalarFnVTable::supports) asks
+    /// this of the canonical encoding of `source`. `source` and `target` always differ: an
+    /// identity cast is supported for every dtype. Returns `None` when the encoding does not
+    /// declare its support.
     fn supports(_source: &DType, _target: &DType) -> Option<bool> {
         None
     }
@@ -117,19 +117,5 @@ where
             return Ok(Some(array.array().clone()));
         }
         <V as CastKernel>::cast(array, dtype, ctx)
-    }
-
-    fn supports(&self, parent: &ParentDesc<'_>, children: &[DType]) -> Option<bool> {
-        let ParentDesc::ScalarFn(scalar_fn) = parent else {
-            return None;
-        };
-        let target = scalar_fn.as_opt::<Cast>()?;
-        let [source] = children else {
-            return Some(false);
-        };
-        if source == target {
-            return Some(true);
-        }
-        <V as CastKernel>::supports(source, target)
     }
 }

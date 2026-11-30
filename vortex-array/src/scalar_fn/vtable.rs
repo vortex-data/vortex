@@ -156,6 +156,17 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     /// violated.
     fn return_dtype(&self, options: &Self::Options, args: &[DType]) -> VortexResult<DType>;
 
+    /// Returns whether [`execute`](Self::execute) handles arguments of these dtypes.
+    ///
+    /// This is what [`VTable::supports`](crate::array::VTable::supports) answers for a
+    /// [`ScalarFnArray`] bound to this function. Unlike [`return_dtype`](Self::return_dtype), it
+    /// must return `Some(false)` for every argument dtypes that `execute` rejects for a dtype
+    /// reason. Failures that depend on values do not count. Returns `None` when the function does
+    /// not declare its support.
+    fn supports(&self, _options: &Self::Options, _args: &[DType]) -> Option<bool> {
+        None
+    }
+
     /// Bind whatever in the options depends on the argument dtypes, such as the body of a
     /// `Lambda`, returning the bound options.
     ///

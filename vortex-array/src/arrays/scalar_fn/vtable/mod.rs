@@ -121,6 +121,10 @@ impl VTable for ScalarFn {
         Ok(())
     }
 
+    fn supports(&self, data: &ScalarFnData, children: &[DType]) -> Option<bool> {
+        data.scalar_fn().supports(children)
+    }
+
     fn nbuffers(_array: ArrayView<'_, Self>) -> usize {
         0
     }

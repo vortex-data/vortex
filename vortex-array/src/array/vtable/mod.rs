@@ -95,6 +95,21 @@ pub trait VTable: 'static + Clone + Sized + Send + Sync + Debug {
         slots: &[Option<ArrayRef>],
     ) -> VortexResult<()>;
 
+    /// Returns whether arrays of this encoding with `data` can execute children of these dtypes,
+    /// one per slot, in slot order.
+    ///
+    /// This is the dtype-only part of [`validate`](Self::validate) and `execute`: it answers
+    /// before any child exists, for example while planning. A `ScalarFnArray` is an array of the
+    /// `ScalarFn` encoding whose data is the bound function, so this also answers whether a
+    /// scalar function is defined for its argument dtypes, such as a cast from `i32` to `u32`.
+    ///
+    /// Failures that depend on values, such as overflow or a null written to a non-nullable
+    /// dtype, do not make a dtype unsupported. Returns `None` when the encoding does not declare
+    /// its support.
+    fn supports(&self, _data: &Self::TypedArrayData, _children: &[DType]) -> Option<bool> {
+        None
+    }
+
     /// Returns the number of top-level buffers in the array.
     fn nbuffers(array: ArrayView<'_, Self>) -> usize;
 
