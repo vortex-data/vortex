@@ -10,10 +10,12 @@ use vortex::array::ExecutionCtx;
 use vortex::array::arrays::ListArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::list::ListDataParts;
+use vortex::array::arrays::list::validate_offset_slice_values;
 use vortex::array::match_each_integer_ptype;
 use vortex::dtype::IntegerPType;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
+use vortex::error::vortex_ensure_eq;
 
 use super::ConversionCache;
 use super::all_invalid;
@@ -57,6 +59,16 @@ pub(crate) fn new_exporter(
         return Ok(all_invalid::new_exporter());
     }
 
+    let offsets = offsets.execute::<PrimitiveArray>(ctx)?;
+    vortex_ensure_eq!(
+        offsets.len(),
+        array_len + 1,
+        "ListArray must have one more offset than lists"
+    );
+    match_each_integer_ptype!(offsets.ptype(), |O| {
+        validate_offset_slice_values(offsets.as_slice::<O>(), num_elements)?;
+    });
+
     let values_key = elements.addr();
     // Check if we have a cached vector and extract it if we do.
     let cached_elements = cache
@@ -85,8 +97,6 @@ pub(crate) fn new_exporter(
             shared_elements
         }
     };
-
-    let offsets = offsets.execute::<PrimitiveArray>(ctx)?;
 
     let exporter = match_each_integer_ptype!(offsets.ptype(), |O| {
         Box::new(ListExporter {
@@ -362,6 +372,27 @@ mod tests {
 "#
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_export_rejects_malformed_offsets() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = buffer![10i32, 20, 30, 40].into_array();
+        for bad_offsets in [
+            buffer![-1i32, 1, 2, 4].into_array(),
+            buffer![0u32, 3, 1, 4].into_array(),
+            buffer![0u32, 2, 99, 100].into_array(),
+        ] {
+            // SAFETY: structural invariants hold; offset values are intentionally malformed.
+            let list = unsafe {
+                ListArray::new_unchecked(elements.clone(), bad_offsets, Validity::NonNullable)
+            };
+            assert!(
+                new_array_exporter(list.into_array(), &ConversionCache::default(), &mut ctx)
+                    .is_err()
+            );
+        }
         Ok(())
     }
 }

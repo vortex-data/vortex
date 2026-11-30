@@ -17,18 +17,19 @@ use vortex_array::arrays::ListView;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
+use vortex_array::arrays::list::validate_offset_slice_values;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::listview::ListViewDataParts;
 use vortex_array::arrays::listview::ListViewRebuildMode;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::matcher::Matcher;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 
@@ -49,7 +50,7 @@ impl Matcher for ArrowListExportable {
 
 #[allow(rustdoc::broken_intra_doc_links)]
 /// Convert a Vortex VarBinArray into an Arrow [`GenericListArray`](arrow_array:array::GenericListArray).
-pub(super) fn to_arrow_list<O: OffsetSizeTrait + NativePType>(
+pub(super) fn to_arrow_list<O: OffsetSizeTrait + IntegerPType>(
     array: ArrayRef,
     elements_field: &FieldRef,
     options: &ArrowExportOptions,
@@ -89,7 +90,7 @@ pub(super) fn to_arrow_list<O: OffsetSizeTrait + NativePType>(
 
 #[allow(rustdoc::broken_intra_doc_links)]
 /// Convert a Vortex VarBinArray into an Arrow [`GenericListArray`](arrow_array:array::GenericListArray).
-fn list_to_list<O: OffsetSizeTrait + NativePType>(
+fn list_to_list<O: OffsetSizeTrait + IntegerPType>(
     array: &ListArray,
     elements_field: &FieldRef,
     options: &ArrowExportOptions,
@@ -107,10 +108,15 @@ fn list_to_list<O: OffsetSizeTrait + NativePType>(
         .into_primitive()
         .to_buffer::<O>();
 
-    validate_arrow_offsets(offsets.as_slice(), array.len(), array.elements().len())?;
+    vortex_ensure_eq!(
+        offsets.len(),
+        array.len() + 1,
+        "ListArray must have one more offset than lists"
+    );
+    validate_offset_slice_values(offsets.as_slice(), array.elements().len())?;
 
-    // SAFETY: `validate_arrow_offsets` verified that `offsets` is non-empty, starts at `>= 0`,
-    // is monotonically non-decreasing, and ends within `array.elements().len()`.
+    // SAFETY: `validate_offset_slice_values` verified that `offsets` is non-empty, starts at
+    // `>= 0`, is monotonically non-decreasing, and ends within `array.elements().len()`.
     let offsets = unsafe { offsets.into_arrow_offset_buffer_unchecked() };
 
     let elements = array.elements().clone().execute_arrow_with_options(
@@ -131,62 +137,6 @@ fn list_to_list<O: OffsetSizeTrait + NativePType>(
         elements,
         null_buffer,
     )?))
-}
-
-/// Validates that `offsets` satisfies Arrow `OffsetBuffer` and `GenericListArray` invariants:
-/// length `expected_len + 1`, non-negative, monotonically non-decreasing, and bounded by
-/// `elements_len`.
-fn validate_arrow_offsets<O: OffsetSizeTrait + NativePType>(
-    offsets: &[O],
-    expected_len: usize,
-    elements_len: usize,
-) -> VortexResult<()> {
-    vortex_ensure_eq!(
-        offsets.len(),
-        expected_len + 1,
-        "ListArray must have one more offset than lists"
-    );
-    if !is_sorted_chunked(offsets)
-        && let Some(idx) = offsets.windows(2).position(|w| w[0] > w[1])
-    {
-        vortex_bail!(
-            "List offsets must be sorted, but offset {} at index {idx} exceeds offset {} at index {}",
-            offsets[idx],
-            offsets[idx + 1],
-            idx + 1
-        );
-    }
-    let zero = O::usize_as(0);
-    let first = offsets[0];
-    let last = offsets[expected_len];
-    vortex_ensure!(
-        first >= zero,
-        "List start offset {first} must be non-negative"
-    );
-    vortex_ensure!(
-        last.as_usize() <= elements_len,
-        "List max offset {last} exceeds elements length {elements_len}"
-    );
-    Ok(())
-}
-
-fn is_sorted_chunked<O: OffsetSizeTrait>(slice: &[O]) -> bool {
-    const CHUNK: usize = 64;
-    if slice.len() < 2 {
-        return true;
-    }
-    let (lhs_chunks, lhs_rem) = slice[..slice.len() - 1].as_chunks::<CHUNK>();
-    let (rhs_chunks, rhs_rem) = slice[1..].as_chunks::<CHUNK>();
-    for (a, b) in lhs_chunks.iter().zip(rhs_chunks.iter()) {
-        let mut sorted = true;
-        for i in 0..CHUNK {
-            sorted &= a[i] <= b[i];
-        }
-        if !sorted {
-            return false;
-        }
-    }
-    lhs_rem.iter().zip(rhs_rem).all(|(a, b)| a <= b)
 }
 
 fn list_view_zctl<O: OffsetSizeTrait + NativePType>(

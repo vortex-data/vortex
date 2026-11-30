@@ -339,7 +339,7 @@ pub(crate) fn checked_list_range<P: IntegerPType>(
 
 /// Validates that `offsets_slice` is non-empty, monotonically non-decreasing, non-negative,
 /// and bounded by `elements_len`.
-pub(crate) fn validate_offset_slice_values<P: IntegerPType>(
+pub fn validate_offset_slice_values<P: IntegerPType>(
     offsets_slice: &[P],
     elements_len: usize,
 ) -> VortexResult<()> {

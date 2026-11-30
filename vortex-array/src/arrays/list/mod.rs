@@ -9,9 +9,8 @@ pub use array::ListDataParts;
 pub use array::ListSlots;
 pub use array::ListSlotsView;
 pub(crate) use array::checked_list_range;
-pub(crate) use array::checked_offset_to_usize;
 pub use array::known_offset_span;
-pub(crate) use array::validate_offset_slice_values;
+pub use array::validate_offset_slice_values;
 pub use vtable::ListArray;
 
 pub(crate) mod compute;

@@ -13,11 +13,13 @@ use vortex::array::arrays::ListViewArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::list::ListArrayExt;
 use vortex::array::arrays::list::ListArraySlotsExt;
+use vortex::array::arrays::list::validate_offset_slice_values;
 use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_integer_ptype;
 use vortex::array::validity::Validity;
-use vortex::dtype::NativePType;
+use vortex::buffer::Buffer;
+use vortex::dtype::IntegerPType;
 use vortex::dtype::Nullability;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure_eq;
@@ -91,7 +93,7 @@ impl CudaExecute for ListExecutor {
     }
 }
 
-async fn list_views_typed<O: DeviceRepr + NativePType>(
+async fn list_views_typed<O: DeviceRepr + IntegerPType>(
     offsets: PrimitiveArray,
     elements: ArrayRef,
     validity: Validity,
@@ -102,6 +104,9 @@ async fn list_views_typed<O: DeviceRepr + NativePType>(
         buffer: offsets_buffer,
         ..
     } = offsets.into_data_parts();
+
+    let host_offsets = Buffer::<O>::from_byte_buffer(offsets_buffer.try_to_host()?.await?);
+    validate_offset_slice_values(host_offsets.as_slice(), elements.len())?;
 
     let offsets_device = ctx.ensure_on_device(offsets_buffer)?;
     let offsets_view = offsets_device.cuda_view::<O>()?;
@@ -220,6 +225,33 @@ mod tests {
 
         assert_arrays_eq!(list, gpu_result, &mut ctx);
 
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::negative(vec![-1i32, 1, 2, 4])]
+    #[case::unsorted(vec![0i32, 3, 1, 4])]
+    #[case::out_of_bounds(vec![0i32, 2, 99, 100])]
+    #[crate::test]
+    async fn test_cuda_list_rejects_malformed_offsets(
+        #[case] bad_offsets: Vec<i32>,
+    ) -> VortexResult<()> {
+        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
+            .vortex_expect("failed to create execution context");
+
+        let elements =
+            PrimitiveArray::new(buffer![10i32, 20, 30, 40], Validity::NonNullable).into_array();
+        let offsets =
+            PrimitiveArray::new(Buffer::from(bad_offsets), Validity::NonNullable).into_array();
+        // SAFETY: structural invariants hold; offset values are intentionally malformed.
+        let list = unsafe { ListArray::new_unchecked(elements, offsets, Validity::NonNullable) };
+
+        assert!(
+            ListExecutor
+                .execute(list.into_array(), &mut cuda_ctx)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 }

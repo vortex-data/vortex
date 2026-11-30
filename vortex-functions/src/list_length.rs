@@ -10,15 +10,19 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::List;
 use vortex_array::arrays::ListView;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
+use vortex_array::arrays::list::validate_offset_slice_values;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
+use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::match_each_integer_ptype;
 use vortex_array::matcher::Matcher;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
@@ -30,6 +34,7 @@ use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -138,7 +143,7 @@ pub(crate) fn list_length(
         // Length array is exactly the sizes child
         (lv.sizes().clone(), lv.listview_validity())
     } else if let Some(l) = any_list.as_opt::<List>() {
-        let lengths = list_length_from_offsets(l)?;
+        let lengths = list_length_from_offsets(l, ctx)?;
         (lengths, l.list_validity())
     } else {
         let dtype = any_list.dtype();
@@ -157,10 +162,23 @@ pub(crate) fn list_length(
     }
 }
 
-/// Calculate the lengths of `ListArray` elements via the `offsets` child:
+/// Validate `offsets` and calculate the lengths of `ListArray` elements via the `offsets` child:
 /// `length[i] = offsets[i + 1] - offsets[i]`.
-fn list_length_from_offsets(list: ArrayView<'_, List>) -> VortexResult<ArrayRef> {
-    let offsets = list.offsets();
+fn list_length_from_offsets(
+    list: ArrayView<'_, List>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let offsets = list.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+    vortex_ensure_eq!(
+        offsets.len(),
+        list.len() + 1,
+        "ListArray must have one more offset than lists"
+    );
+    let elements_len = list.elements().len();
+    match_each_integer_ptype!(offsets.ptype(), |P| {
+        validate_offset_slice_values(offsets.as_slice::<P>(), elements_len)?;
+    });
+    let offsets = offsets.into_array();
     let n = offsets.len().saturating_sub(1);
 
     offsets
@@ -412,5 +430,22 @@ mod tests {
     fn test_display() {
         let expr = list_length(root());
         assert_eq!(expr.to_string(), "vortex.list.length($)");
+    }
+
+    #[rstest]
+    #[case::negative(buffer![-1i32, 1, 2, 4].into_array())]
+    #[case::unsorted(buffer![0u32, 3, 1, 4].into_array())]
+    #[case::out_of_bounds(buffer![0u32, 2, 99, 100].into_array())]
+    fn test_list_length_rejects_malformed_offsets(
+        #[case] bad_offsets: ArrayRef,
+    ) -> VortexResult<()> {
+        let elements = buffer![10i32, 20, 30, 40].into_array();
+        // SAFETY: structural invariants hold; offset values are intentionally malformed.
+        let list =
+            unsafe { ListArray::new_unchecked(elements, bad_offsets, Validity::NonNullable) };
+        let lengths = list.into_array().apply(&list_length(root()))?;
+        let mut ctx = SESSION.create_execution_ctx();
+        assert!(lengths.execute::<ArrayRef>(&mut ctx).is_err());
+        Ok(())
     }
 }

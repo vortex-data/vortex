@@ -1371,7 +1371,17 @@ fn test_unchecked_malformed_offsets_rejected_by_consumers(
             .is_err()
     );
 
-    assert!(list.compact(&mut ctx).is_err());
+    // Non-nullable compact may return `self` in O(1) when endpoints already span `elements`,
+    // deferring interior offset validation until a consumer reads them; nullable compact must
+    // rebuild and reject malformed offsets immediately.
+    if let Ok(compacted) = list.compact(&mut ctx) {
+        assert!(
+            compacted
+                .into_array()
+                .execute::<ListViewArray>(&mut ctx)
+                .is_err()
+        );
+    }
     assert!(nullable_list.compact(&mut ctx).is_err());
 
     let elem_dtype = Arc::new(DType::Primitive(I32, Nullability::NonNullable));

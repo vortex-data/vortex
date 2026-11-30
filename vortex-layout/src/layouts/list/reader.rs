@@ -9,16 +9,21 @@ use futures::future::BoxFuture;
 use futures::try_join;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ListArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::list::validate_offset_slice_values;
+use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
@@ -314,7 +319,9 @@ impl ListReader {
 
             let offsets = offsets.await?;
             validate_offsets_shape(row_count, &offsets)?;
-            let lengths = list_lengths_from_offsets(offsets)?;
+            let mut exec_ctx = reader.session.create_execution_ctx();
+            let lengths =
+                list_lengths_from_offsets(offsets, reader.elements.row_count(), &mut exec_ctx)?;
             let lengths = if mask.all_true() {
                 lengths
             } else {
@@ -660,8 +667,18 @@ fn rebase_offsets(offsets: ArrayRef, first: u64) -> VortexResult<ArrayRef> {
     offsets.numeric(constant, NumericOperator::Sub)
 }
 
-/// Compute `offsets[i + 1] - offsets[i]` as the unmasked list length values.
-fn list_lengths_from_offsets(offsets: ArrayRef) -> VortexResult<ArrayRef> {
+/// Validate `offsets` and compute `offsets[i + 1] - offsets[i]` as the unmasked list length values.
+fn list_lengths_from_offsets(
+    offsets: ArrayRef,
+    elements_row_count: u64,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let offsets = offsets.execute::<PrimitiveArray>(ctx)?;
+    let max_offset = usize::try_from(elements_row_count).unwrap_or(usize::MAX);
+    match_each_integer_ptype!(offsets.ptype(), |P| {
+        validate_offset_slice_values(offsets.as_slice::<P>(), max_offset)?;
+    });
+    let offsets = offsets.into_array();
     let len = offsets.len().saturating_sub(1);
     offsets
         .slice(1..offsets.len())?
@@ -1525,6 +1542,37 @@ mod tests {
         assert!(
             !list.offsets().is::<Primitive>(),
             "ListReader must not eagerly materialize non-primitive offsets"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::negative(buffer![-1i32, 1, 2, 4].into_array())]
+    #[case::unsorted(buffer![0u32, 3, 1, 4].into_array())]
+    #[case::out_of_bounds(buffer![0u32, 2, 99, 100].into_array())]
+    #[tokio::test]
+    async fn list_length_projection_rejects_malformed_offsets(
+        #[case] bad_offsets: ArrayRef,
+    ) -> VortexResult<()> {
+        let session = layout_test_session().with_tokio();
+        let segments = Arc::new(TestSegments::default());
+        let elements =
+            write_flat_child(buffer![10i32, 20, 30, 40].into_array(), &segments, &session).await?;
+        let offsets = write_flat_child(bad_offsets, &segments, &session).await?;
+        let list_dtype = DType::List(Arc::new(elements.dtype().clone()), Nullability::NonNullable);
+        let layout = ListLayout::new(list_dtype, elements, offsets, None).into_layout();
+        let reader = layout.new_reader(
+            "list".into(),
+            segments,
+            &session,
+            &LayoutReaderContext::new(),
+        )?;
+        let expr = list_length(root()).bind(reader.dtype())?;
+        assert!(
+            reader
+                .projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?
+                .await
+                .is_err()
         );
         Ok(())
     }

@@ -22,7 +22,7 @@ use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
 use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::arrays::list::ListArrayExt;
 use crate::arrays::list::ListArraySlotsExt;
-use crate::arrays::list::checked_offset_to_usize;
+use crate::arrays::list::validate_offset_slice_values;
 use crate::arrays::listview::ListViewArrayExt;
 use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::listview::ListViewRebuildMode;
@@ -91,24 +91,15 @@ pub fn list_view_from_list(list: ListArray, ctx: &mut ExecutionCtx) -> VortexRes
     })
 }
 
-/// Builds a sizes array by computing differences between consecutive offsets, validating in the same
-/// pass that `0 <= offsets[i] <= offsets[i + 1] <= elements_len`.
+/// Builds a sizes array by validating `offsets` and computing differences between consecutive
+/// offsets.
 fn build_sizes_from_offsets<O: IntegerPType>(
     offsets: &PrimitiveArray,
     elements_len: usize,
     allocator: &BufferAllocatorRef,
 ) -> VortexResult<ArrayRef> {
     let offsets_slice = offsets.as_slice::<O>();
-    vortex_ensure!(
-        !offsets_slice.is_empty(),
-        "Offsets must have at least one element, [0] for an empty list"
-    );
-    vortex_ensure!(
-        offsets_slice[0] >= O::zero(),
-        "offsets minimum {} outside valid range [0, {}]",
-        offsets_slice[0],
-        offsets_slice[offsets_slice.len() - 1]
-    );
+    validate_offset_slice_values(offsets_slice, elements_len)?;
 
     let len = offsets_slice.len() - 1;
     let mut sizes_builder =
@@ -119,24 +110,8 @@ fn build_sizes_from_offsets<O: IntegerPType>(
 
     // Compute sizes as the difference between consecutive offsets.
     for i in 0..len {
-        let start = offsets_slice[i];
-        let end = offsets_slice[i + 1];
-        vortex_ensure!(
-            start <= end,
-            "offsets must be sorted, but offset {start} at index {i} is greater than \
-             offset {end} at index {}",
-            i + 1
-        );
-        // `0 <= offsets_slice[0] <= start <= end`, so `end - start` cannot underflow or overflow.
-        sizes_range.set_value(i, end - start);
+        sizes_range.set_value(i, offsets_slice[i + 1] - offsets_slice[i]);
     }
-
-    let last = checked_offset_to_usize(offsets_slice[len])?;
-    vortex_ensure!(
-        last <= elements_len,
-        "Max offset {} is beyond the length of the elements array {elements_len}",
-        offsets_slice[len]
-    );
 
     // SAFETY: We have initialized all values in the range.
     unsafe {
