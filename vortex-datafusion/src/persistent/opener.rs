@@ -3003,19 +3003,15 @@ mod tests {
                     ..Default::default()
                 }),
         );
-        let config_a = FileScanConfigBuilder::new(
-            ObjectStoreUrl::parse("memory://store-a/")?,
-            Arc::clone(&shared_source) as Arc<dyn FileSource>,
-        )
-        .build();
-        let config_b = FileScanConfigBuilder::new(
-            ObjectStoreUrl::parse("memory://store-b/")?,
+        let store_url = ObjectStoreUrl::parse("memory://shared-store/")?;
+        let config = FileScanConfigBuilder::new(
+            store_url,
             Arc::clone(&shared_source) as Arc<dyn FileSource>,
         )
         .build();
 
-        let opener_a = shared_source.create_file_opener(Arc::clone(&store_a), &config_a, 0)?;
-        let opener_b = shared_source.create_file_opener(Arc::clone(&store_b), &config_b, 0)?;
+        let opener_a = shared_source.create_file_opener(Arc::clone(&store_a), &config, 0)?;
+        let opener_b = shared_source.create_file_opener(Arc::clone(&store_b), &config, 0)?;
 
         // Keep `stream_a` alive while opening `stream_b` with identical size, epoch timestamp,
         // and no `e_tag`/`version` to prove both source caches and the shared footer cache stay

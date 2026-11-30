@@ -44,6 +44,7 @@ use vortex::scan::execution::driver::ChunkBudget;
 use vortex::scan::prepare::WeakScanCache;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
+use vortex_utils::aliases::dash_map::Entry;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use super::cache::FileCache;
@@ -226,8 +227,11 @@ pub struct VortexSource {
 }
 
 /// Per-store file caches shared across partitions and executions of a [`VortexSource`].
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct StoreCaches {
+    /// Store instance these caches belong to; invalidates if a new store is registered at the
+    /// same [`ObjectStoreUrl`].
+    store: Weak<dyn ObjectStore>,
     /// Shared layout readers keyed by path with their object generation so replacements overwrite
     /// stale entries while concurrent partitions of the same file generation share one reader.
     pub(crate) layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
@@ -239,6 +243,25 @@ pub(crate) struct StoreCaches {
     pub(crate) natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
     /// Shared physical Arrow schemas of each file, keyed by path with their object generation.
     pub(crate) file_schemas: Arc<FileCache<SchemaRef>>,
+}
+
+impl StoreCaches {
+    fn new(store: &Arc<dyn ObjectStore>) -> Self {
+        Self {
+            store: Arc::downgrade(store),
+            layout_readers: Arc::default(),
+            segment_sources: Arc::default(),
+            scan_caches: Arc::default(),
+            natural_splits: Arc::default(),
+            file_schemas: Arc::default(),
+        }
+    }
+
+    fn matches_store(&self, store: &Arc<dyn ObjectStore>) -> bool {
+        self.store
+            .upgrade()
+            .is_some_and(|cached| Arc::ptr_eq(&cached, store))
+    }
 }
 
 impl VortexSource {
@@ -391,11 +414,24 @@ impl VortexSource {
             Arc::new(DefaultVortexReaderFactory::new(Arc::clone(&object_store)))
         });
 
-        let caches = self
-            .store_caches
-            .entry(base_config.object_store_url.clone())
-            .or_default()
-            .clone();
+        let caches = if let Some(entry) = self.store_caches.get(&base_config.object_store_url)
+            && entry.matches_store(&object_store)
+        {
+            entry.clone()
+        } else {
+            match self
+                .store_caches
+                .entry(base_config.object_store_url.clone())
+            {
+                Entry::Occupied(mut entry) => {
+                    if !entry.get().matches_store(&object_store) {
+                        entry.insert(StoreCaches::new(&object_store));
+                    }
+                    entry.get().clone()
+                }
+                Entry::Vacant(entry) => entry.insert(StoreCaches::new(&object_store)).clone(),
+            }
+        };
 
         let opener = VortexOpener {
             partition,
