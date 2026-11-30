@@ -13,14 +13,14 @@ use vortex_error::VortexExpect;
 use vortex_parquet_variant::ParquetVariant;
 
 /// Encoded unshredded row. An absent row and a present Variant null have different validity.
-pub(crate) struct VariantRow {
+pub struct VariantRow {
     valid: bool,
     metadata: Vec<u8>,
     value: Vec<u8>,
 }
 
 impl VariantRow {
-    pub(crate) fn new(row: Option<Variant<'_, '_>>) -> Self {
+    pub fn new(row: Option<Variant<'_, '_>>) -> Self {
         let valid = row.is_some();
         let mut builder = VariantBuilder::new();
         builder.append_value(row.unwrap_or(Variant::Null));
@@ -32,7 +32,7 @@ impl VariantRow {
         }
     }
 
-    pub(crate) fn arbitrary_rows(
+    pub fn arbitrary_rows(
         u: &mut Unstructured<'_>,
         nullability: Nullability,
         len: usize,
@@ -57,7 +57,7 @@ impl VariantRow {
             .collect()
     }
 
-    pub(crate) fn array<'a>(
+    pub fn array<'a>(
         rows: impl Iterator<Item = &'a Self> + Clone,
         nullability: Nullability,
     ) -> ArrayRef {
