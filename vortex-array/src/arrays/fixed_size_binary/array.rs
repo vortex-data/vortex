@@ -43,7 +43,7 @@ pub struct FixedSizeBinarySlots {
     pub validity_child: Option<ArrayRef>,
 }
 
-/// The values buffer of a [`FixedSizeBinaryArray`](crate::arrays::FixedSizeBinaryArray).
+/// The values buffer of a [`FixedSizeBinaryArray`].
 ///
 /// Values are stored back to back: row `i` occupies bytes `i * byte_width..(i + 1) * byte_width`
 /// of the buffer, where `byte_width` comes from [`DType::FixedSizeBinary`]. Null rows still

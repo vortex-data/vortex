@@ -79,6 +79,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      issues: write
 
   tag:
     needs: [prepare, checks]

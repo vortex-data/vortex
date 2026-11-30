@@ -38,16 +38,22 @@ impl StdFileSystem {
     }
 }
 
-fn walk(dir: &Path, out: &mut Vec<FileListing>) -> io::Result<()> {
+fn walk(dir: &Path, strip_dot: bool, out: &mut Vec<FileListing>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            walk(&entry.path(), out)?;
+            walk(&entry.path(), strip_dot, out)?;
         } else {
             let metadata = entry.metadata()?;
+            let entry_path = entry.path();
+            let path = if strip_dot {
+                entry_path.strip_prefix(".").unwrap_or(&entry_path)
+            } else {
+                &entry_path
+            };
             out.push(FileListing {
-                path: entry.path().to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
                 size: Some(metadata.len()),
             });
         }
@@ -58,10 +64,14 @@ fn walk(dir: &Path, out: &mut Vec<FileListing>) -> io::Result<()> {
 #[async_trait]
 impl FileSystem for StdFileSystem {
     fn list(&self, prefix: &str) -> BoxStream<'_, VortexResult<FileListing>> {
-        let dir = PathBuf::from(prefix);
+        let (dir, strip_dot) = if prefix.is_empty() {
+            (PathBuf::from("."), true)
+        } else {
+            (PathBuf::from(prefix), false)
+        };
         let listing = self.handle.spawn_blocking(move || {
             let mut out = Vec::new();
-            walk(&dir, &mut out)?;
+            walk(&dir, strip_dot, &mut out)?;
             Ok::<_, io::Error>(out)
         });
         stream::once(listing)
@@ -103,5 +113,42 @@ impl FileSystem for StdFileSystem {
             .spawn_blocking(move || fs::remove_file(path))
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures::TryStreamExt;
+    use vortex_error::VortexResult;
+
+    use super::*;
+    use crate::filesystem::FileSystemRef;
+    use crate::runtime::BlockingRuntime;
+    use crate::runtime::current::CurrentThreadRuntime;
+
+    #[test]
+    fn test_std_fs_empty_prefix_list_strips_dot() -> VortexResult<()> {
+        let runtime = CurrentThreadRuntime::new();
+        let fs_ref: FileSystemRef = Arc::new(StdFileSystem::new(runtime.handle()));
+
+        runtime.block_on(async {
+            let listed = fs_ref.list("").try_collect::<Vec<_>>().await?;
+            assert!(
+                listed
+                    .iter()
+                    .all(|l| !l.path.starts_with("./") && !l.path.starts_with(".\\"))
+            );
+            let cargo_toml = fs_ref.head("Cargo.toml").await?.unwrap();
+            let nested = Path::new("src")
+                .join("lib.rs")
+                .to_string_lossy()
+                .into_owned();
+            let lib_rs = fs_ref.head(&nested).await?.unwrap();
+            assert!(listed.contains(&cargo_toml));
+            assert!(listed.contains(&lib_rs));
+            Ok(())
+        })
     }
 }

@@ -81,9 +81,11 @@ impl CastKernel for FixedSizeBinary {
                     array.len(),
                     ctx.allocator().clone(),
                 );
+                let values = array.values();
+                let width = array.byte_width() as usize;
                 for index in 0..array.len() {
                     if mask.value(index) {
-                        builder.append_value(array.value(index));
+                        builder.append_value(&values[index * width..(index + 1) * width]);
                     } else {
                         builder.append_null();
                     }

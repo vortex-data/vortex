@@ -61,24 +61,30 @@ struct Scope {
 /// The compressed bytes out and the uncompressed bytes in, over all the recorded samples.
 #[derive(Debug, Default)]
 struct Ratio {
-    uncompressed: AtomicU64,
-    compressed: AtomicU64,
+    totals: Mutex<RatioTotals>,
+}
+
+#[derive(Debug, Default)]
+struct RatioTotals {
+    uncompressed: u64,
+    compressed: u64,
 }
 
 impl Ratio {
     fn record(&self, uncompressed: u64, compressed: u64) {
-        self.uncompressed.fetch_add(uncompressed, Ordering::Relaxed);
-        self.compressed.fetch_add(compressed, Ordering::Relaxed);
+        let mut totals = self.totals.lock();
+        totals.uncompressed = totals.uncompressed.saturating_add(uncompressed);
+        totals.compressed = totals.compressed.saturating_add(compressed);
     }
 
     fn measured(&self, extra_uncompressed: u64) -> Option<f64> {
-        let uncompressed = self.uncompressed.load(Ordering::Relaxed);
-        if uncompressed == 0 {
+        let totals = self.totals.lock();
+        if totals.uncompressed == 0 {
             return None;
         }
 
-        let compressed = self.compressed.load(Ordering::Relaxed);
-        Some(compressed as f64 / (uncompressed + extra_uncompressed) as f64)
+        let denominator = totals.uncompressed.saturating_add(extra_uncompressed);
+        Some(totals.compressed as f64 / denominator as f64)
     }
 }
 
@@ -279,6 +285,7 @@ impl Drop for BackpressureReservation {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::Barrier;
 
     use super::*;
 
@@ -328,5 +335,57 @@ mod tests {
         drop(pending);
         drop(root.child());
         assert!(scope.upgrade().is_none());
+    }
+
+    #[test]
+    fn ratio_accumulates_samples_and_extra_uncompressed() {
+        let ratio = Ratio::default();
+        assert_eq!(ratio.measured(0), None);
+        assert_eq!(ratio.measured(100), None);
+
+        ratio.record(0, 50);
+        assert_eq!(ratio.measured(0), None);
+
+        ratio.record(100, 50);
+        assert_eq!(ratio.measured(0), Some(1.0));
+        assert_eq!(ratio.measured(100), Some(0.5));
+
+        ratio.record(100, 20);
+        assert_eq!(ratio.measured(0), Some(0.6));
+    }
+
+    #[test]
+    fn concurrent_ratio_record_never_collapses_pending_estimate() {
+        let root = Backpressure::new();
+        let child = root.child();
+        let _pending = child.reserve_pending(1000);
+        let start = Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            let recorder = child.clone();
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..10_000 {
+                    recorder.record_ratio(100, 40);
+                }
+            });
+
+            start.wait();
+            for _ in 0..10_000 {
+                let estimate = root.estimated_pending_bytes();
+                assert!(
+                    estimate == 1000 || estimate == 400,
+                    "unexpected torn estimate: {estimate}"
+                );
+                let ratio = root.compression_ratio();
+                assert!(
+                    ratio == 1.0 || (ratio - 0.4).abs() < 1e-12,
+                    "unexpected torn ratio: {ratio}"
+                );
+            }
+        });
+
+        assert_eq!(root.estimated_pending_bytes(), 400);
     }
 }

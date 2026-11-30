@@ -85,7 +85,7 @@ impl LayoutStrategy for ConstantStrategy {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
 
-        if !supports_constant_detection(&dtype) {
+        if !matches!(dtype, DType::FixedSizeBinary(..)) && !supports_constant_detection(&dtype) {
             return self
                 .child
                 .write_stream(ctx, segment_sink, stream, eof, session)
@@ -178,8 +178,7 @@ fn supports_constant_detection(dtype: &DType) -> bool {
         | DType::Primitive(..)
         | DType::Decimal(..)
         | DType::Utf8(_)
-        | DType::Binary(_)
-        | DType::FixedSizeBinary(..) => true,
+        | DType::Binary(_) => true,
         DType::List(element, _) | DType::FixedSizeList(element, ..) => {
             supports_constant_detection(element)
         }
@@ -189,7 +188,8 @@ fn supports_constant_detection(dtype: &DType) -> bool {
         }
         DType::Struct(fields, _) => fields.fields().all(|f| supports_constant_detection(&f)),
         DType::Extension(ext) => supports_constant_detection(ext.storage_dtype()),
-        DType::Union(..) | DType::Variant(_) => false,
+        // Nested collections compare their elements when checking for a constant run.
+        DType::FixedSizeBinary(..) | DType::Union(..) | DType::Variant(_) => false,
     }
 }
 
