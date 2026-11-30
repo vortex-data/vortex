@@ -151,10 +151,7 @@ pub fn merged_statistics(paths: &[&str]) -> Option<Arc<MergedStatistics>> {
             stats[index] = merged.merge_unordered(&column_stats_set(file, path), dtype);
         }
     }
-    let merged = Arc::new(MergedStatistics {
-        fields,
-        stats,
-    });
+    let merged = Arc::new(MergedStatistics { fields, stats });
 
     if cache.len() >= MAX_CACHED_FILE_SETS {
         cache.clear();
