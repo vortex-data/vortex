@@ -137,13 +137,16 @@ impl BlockProgram {
         let mut changed = OutputValidity::new();
         let dst = cast::uninit_bytes_mut(&mut output.spare_capacity_mut()[..len]);
         let offset = self.source.block_offset() % BLOCK_LEN;
-        let direct = match self.ops.as_slice() {
-            [] => true,
-            [op] => edits_output(op.as_ref()),
+        // The source writes its own type into the output's bytes, and a lone op overwrites them
+        // with the output type, which has the same width.
+        let source_type = self.types[0];
+        let direct = match self.ops.len() {
+            0 => true,
+            1 => self.in_place(0),
             _ => false,
         };
         if direct
-            && self.types[0] == T::BLOCK_TYPE
+            && source_type.byte_width() == size_of::<T>()
             && let Some(source) = self.source.output_source()
         {
             let mut start = 0;
@@ -155,7 +158,7 @@ impl BlockProgram {
                 let out = BlockOut {
                     bytes,
                     len: n,
-                    ty: T::BLOCK_TYPE,
+                    ty: source_type,
                     filled: 0,
                 };
                 let mut window = None;
@@ -164,7 +167,7 @@ impl BlockProgram {
                 vortex_ensure!(
                     written.bytes.as_ptr() == address
                         && written.bytes.len() == n * size_of::<T>()
-                        && written.ty == T::BLOCK_TYPE,
+                        && written.ty == source_type,
                     "source must initialize the supplied output block"
                 );
                 if let [op] = self.ops.as_mut_slice() {
@@ -174,14 +177,14 @@ impl BlockProgram {
                             "in_place",
                             "output",
                             "output",
-                            T::BLOCK_TYPE,
+                            source_type,
                             T::BLOCK_TYPE
                         ));
                     }
                     let span = BlockInOut {
                         bytes: written.bytes,
                         len: n,
-                        in_type: T::BLOCK_TYPE,
+                        in_type: source_type,
                         out_type: T::BLOCK_TYPE,
                     };
                     let patched = op.process(Block {
@@ -208,8 +211,7 @@ impl BlockProgram {
 
     /// Whether `ops[i]` may overwrite its input: it supports it and keeps the width.
     fn in_place(&self, i: usize) -> bool {
-        self.ops[i].supports_in_place()
-            && self.types[i].byte_width() == self.types[i + 1].byte_width()
+        overwrites_in_place(self.ops[i].as_ref(), self.types[i], self.types[i + 1])
     }
 
     /// Run the source through every op, block by block, into `target`, starting each block's
@@ -378,10 +380,10 @@ impl BlockProgram {
     }
 }
 
-/// Whether `op`, as a program's only op over a source that writes into the output, edits each
-/// block there in place when it keeps the source's type.
-pub(crate) fn edits_output(op: &dyn BlockOp) -> bool {
-    op.prefers_output() && op.supports_in_place()
+/// Whether `op`, reading `from` and writing `to`, may overwrite its input: it supports it and
+/// keeps the width.
+pub(crate) fn overwrites_in_place(op: &dyn BlockOp, from: BlockType, to: BlockType) -> bool {
+    op.supports_in_place() && from.byte_width() == to.byte_width()
 }
 
 /// The bytes of a scratch block the program allocated.
