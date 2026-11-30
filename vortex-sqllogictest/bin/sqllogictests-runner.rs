@@ -27,6 +27,7 @@ use vortex::VortexSessionDefault;
 use vortex::editions::CORE_2026_08_3;
 use vortex::editions::EditionSessionExt;
 use vortex::session::VortexSession;
+use vortex::utils::parallelism::get_available_parallelism;
 use vortex_datafusion::VortexFormatFactory;
 use vortex_datafusion::VortexTableOptions;
 use vortex_sqllogictest::duckdb::DuckDB;
@@ -318,7 +319,7 @@ fn main() -> anyhow::Result<ExitCode> {
             .iter()
             .filter(|trial| !args.is_filtered_out(trial))
             .count();
-        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let cpus = get_available_parallelism().unwrap_or(1);
         args.test_threads = Some(selected.clamp(1, cpus));
     }
 
