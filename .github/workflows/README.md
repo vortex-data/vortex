@@ -40,8 +40,7 @@ The [workflow][tag-src] runs these jobs in order:
    macOS and Linux on ARM64 and x86-64, and Windows on x86-64. It attaches all five archives to the
    draft only after every build succeeds.
 
-To run a check before a release only, add it to `release-checks.yml`. The crates.io publish dry
-run is not a release check: it runs in the merge queue, in `ci.yml`.
+To run a check before a release only, add it to `release-checks.yml`.
 
 ## 2. Publish
 
