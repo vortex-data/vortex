@@ -109,6 +109,8 @@ fn prepare_defaults_row_range_to_full_root_and_caches_lazy_root() -> VortexResul
     assert_eq!(first.rows(), &(0..12));
     assert_eq!(second.rows(), &(0..12));
     assert_eq!(inits.load(Ordering::SeqCst), 1);
+    // Scans that share a cache read through one registration with the session's scheduler.
+    assert!(Arc::ptr_eq(&first.source, &second.source));
     Ok(())
 }
 
