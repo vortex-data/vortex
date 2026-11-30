@@ -26,6 +26,7 @@ use crate::arrays::slice::SliceKernel;
 use crate::assert_arrays_eq;
 use crate::builtins::ArrayBuiltins;
 use crate::patches::Patches;
+use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::serde::SerializeOptions;
 use crate::serde::SerializedArray;
@@ -194,7 +195,7 @@ fn compare_replaces_value_and_validity() -> VortexResult<()> {
     let patches = Patches::new(3, 0, buffer![0u8, 1].into_array(), values, None, &mut ctx)?;
     let array = Patched::from_array_and_patches(base, &patches, &mut ctx)?.into_array();
     let rhs = ConstantArray::new(3i32, 3).into_array();
-    let compared = array.compare(rhs, CompareOperator::Eq)?;
+    let compared = array.compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
     assert_arrays_eq!(
         compared,
         BoolArray::from_iter([Some(true), None, Some(false)]),

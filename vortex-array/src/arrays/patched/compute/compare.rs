@@ -18,6 +18,7 @@ use crate::arrays::patched::PatchedArrayExt;
 use crate::arrays::patched::PatchedArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::scalar_fn::builtin::compare::CompareKernel;
+use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 
 impl CompareKernel for Patched {
@@ -35,11 +36,11 @@ impl CompareKernel for Patched {
         };
         let base = array
             .inner()
-            .compare(rhs.clone(), op)?
+            .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?
             .execute::<BoolArray>(ctx)?;
         let patches = array.absolute_patches(ctx)?.map_values(|values| {
             let rhs = ConstantArray::new(constant.clone(), values.len()).into_array();
-            values.compare(rhs, op)
+            values.compare(rhs, op, CompareMode::TOTAL_ORDER)
         })?;
         Ok(Some(base.patch(&patches, ctx)?.into_array()))
     }
