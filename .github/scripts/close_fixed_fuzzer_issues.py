@@ -65,12 +65,16 @@ def fetch_open_fuzzer_issues(repo: str) -> list[dict]:
 
 
 def parse_issue(issue: dict) -> FuzzerIssue | None:
-    """Extract target, crash file, and artifact URL from an issue body."""
+    """Extract target from an issue title, the rest from its body."""
     body = issue.get("body", "")
 
-    target_match = re.search(r"\*\*Target\*\*:\s*`([^`]+)`", body)
-    crash_file_match = re.search(r"\*\*Crash File\*\*:\s*`([^`]+)`", body)
-    artifact_url_match = re.search(r"\*\*Crash Artifact\*\*:\s*(https://\S+)", body)
+    target_match = re.search(r" in (\w+)$", issue.get("title", "").strip())
+    crash_file_match = re.search(
+        r"(?:\*\*)?Crash File(?:\*\*)?:\s*`([^`]+)`", body
+    )
+    artifact_url_match = re.search(
+        r"(?:\*\*)?Crash Artifact(?:\*\*)?:\s*(https://\S+)", body
+    )
 
     if not target_match or not crash_file_match:
         return None
