@@ -170,7 +170,7 @@ impl AggregateStatsAccumulator {
     ) -> VortexResult<Option<(StructArray, Arc<[AggregateFnRef]>)>> {
         let mut table = self.table.lock();
         let zone_len = self.zone_len.get();
-        if table.rows % zone_len != 0 {
+        if !table.rows.is_multiple_of(zone_len) {
             table.close_zone()?;
         }
         let zones = table.rows.div_ceil(zone_len);
@@ -214,7 +214,7 @@ impl ZoneTable {
         }
 
         self.rows += piece.len;
-        if self.rows % zone_len.get() == 0 {
+        if self.rows.is_multiple_of(zone_len.get()) {
             self.close_zone()?;
         }
         Ok(())
