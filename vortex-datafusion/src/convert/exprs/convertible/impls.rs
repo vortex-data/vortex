@@ -83,15 +83,17 @@ use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex::scalar_fn::builtin::operators::FloatOrder;
 use vortex_arrow::ArrowSessionExt;
 
-use super::Constructible;
+use super::BuiltInConverter;
+use super::ConversionStep;
 use super::Convertible;
 use super::ConvertibleCtx;
 use super::ConvertibleFixedArity;
-use super::MayConvert;
 use super::MustConvert;
 use super::Scoped;
 use super::Unsupported;
-use super::may;
+use super::finish_recursive;
+use super::optional;
+use super::recognize_builtin;
 use crate::convert::exprs::column_field;
 use crate::convert::exprs::is_infallible;
 use crate::row_index::RowIndex;
@@ -112,73 +114,86 @@ fn converts_as_arrow(dtype: &DType) -> bool {
     )
 }
 
-/// Select the first supported converter, borrowing its inputs and boxing its construction state.
+macro_rules! built_in_rules {
+    ($dispatch:ident) => {
+        $dispatch! {
+            ConvertRowIndex,
+            ConvertBinary,
+            ConvertColumn,
+            ConvertLambdaVariable,
+            ConvertLiteral,
+            ConvertCast,
+            ConvertNot,
+            ConvertIsNull,
+            ConvertIsNotNull,
+            ConvertLike,
+            ConvertInList,
+            ConvertGetField,
+            ConvertOctetLength,
+            ConvertArrayLength,
+            ConvertLower,
+            ConvertStrpos,
+            ConvertContains,
+            ConvertStartsWith,
+            ConvertEndsWith,
+            ConvertArraySum,
+            ConvertTryVariantGet,
+            ConvertArrayTransform,
+            ConvertCase,
+        }
+    };
+}
+
+/// Recognize a node using the first matching built-in rule.
 pub fn default_convert<'a>(
     expr: &'a PhysicalExprRef,
     ctx: &Ctx<'_>,
-) -> MayConvert<(Vec<Scoped<'a>>, Box<dyn Constructible + 'a>)> {
-    ConvertRowIndex::recognize_boxed(expr, ctx)?;
-    ConvertBinary::recognize_boxed(expr, ctx)?;
-    ConvertColumn::recognize_boxed(expr, ctx)?;
-    ConvertLambdaVariable::recognize_boxed(expr, ctx)?;
-    ConvertLiteral::recognize_boxed(expr, ctx)?;
-    ConvertCast::recognize_boxed(expr, ctx)?;
-    ConvertNot::recognize_boxed(expr, ctx)?;
-    ConvertIsNull::recognize_boxed(expr, ctx)?;
-    ConvertIsNotNull::recognize_boxed(expr, ctx)?;
-    ConvertLike::recognize_boxed(expr, ctx)?;
-    ConvertInList::recognize_boxed(expr, ctx)?;
-    ConvertGetField::recognize_boxed(expr, ctx)?;
-    ConvertOctetLength::recognize_boxed(expr, ctx)?;
-    ConvertArrayLength::recognize_boxed(expr, ctx)?;
-    ConvertLower::recognize_boxed(expr, ctx)?;
-    ConvertStrpos::recognize_boxed(expr, ctx)?;
-    ConvertContains::recognize_boxed(expr, ctx)?;
-    ConvertStartsWith::recognize_boxed(expr, ctx)?;
-    ConvertEndsWith::recognize_boxed(expr, ctx)?;
-    ConvertArraySum::recognize_boxed(expr, ctx)?;
-    ConvertTryVariantGet::recognize_boxed(expr, ctx)?;
-    ConvertArrayTransform::recognize_boxed(expr, ctx)?;
-    ConvertCase::recognize_boxed(expr, ctx)?;
-    Ok(Unsupported)
+) -> DFResult<Option<ConversionStep<'a>>> {
+    macro_rules! dispatch {
+        ($($rule:ident,)*) => {
+            $(
+                if let Some(step) = $rule::recognize(expr, ctx)? {
+                    return Ok(Some(step));
+                }
+            )*
+        };
+    }
+
+    built_in_rules!(dispatch);
+    Ok(None)
 }
 
-/// Convert a supported node using the caller's recursion for its selected children.
+/// Convert a node with the built-in rules and the caller's recursion.
 ///
-/// Inputs borrow from `expr`; converters remain on the stack and are consumed after recursion.
+/// Inputs borrow from `expr`, and construction state stays on the stack.
 pub fn default_convert_recursive<'a>(
     expr: &'a PhysicalExprRef,
     ctx: &Ctx<'_>,
-    mut recur: impl FnMut(Scoped<'a>) -> MustConvert<Expression>,
-) -> MayConvert<Expression> {
-    may(ConvertRowIndex::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertBinary::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertColumn::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertLambdaVariable::convert_recursive(
-        expr, ctx, &mut recur,
-    ))?;
-    may(ConvertLiteral::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertCast::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertNot::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertIsNull::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertIsNotNull::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertLike::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertInList::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertGetField::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertOctetLength::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertArrayLength::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertLower::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertStrpos::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertContains::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertStartsWith::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertEndsWith::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertArraySum::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertTryVariantGet::convert_recursive(expr, ctx, &mut recur))?;
-    may(ConvertArrayTransform::convert_recursive(
-        expr, ctx, &mut recur,
-    ))?;
-    may(ConvertCase::convert_recursive(expr, ctx, &mut recur))?;
-    Ok(Unsupported)
+    recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
+) -> DFResult<Option<Expression>> {
+    default_convert_recursive_with_fallback(expr, ctx, recur, || Ok(None))
+}
+
+pub(in crate::convert::exprs) fn default_convert_recursive_with_fallback<'a>(
+    expr: &'a PhysicalExprRef,
+    ctx: &Ctx<'_>,
+    mut recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
+    fallback: impl FnOnce() -> DFResult<Option<Expression>>,
+) -> DFResult<Option<Expression>> {
+    macro_rules! dispatch {
+        ($($rule:ident,)*) => {
+            $(
+                if let Some((children, state)) = recognize_builtin::<$rule>(expr, ctx)? {
+                    return finish_recursive(children, ctx, &mut recur, |children, ctx| {
+                        optional(state.construct(children, ctx))
+                    });
+                }
+            )*
+        };
+    }
+
+    built_in_rules!(dispatch);
+    fallback()
 }
 
 struct ConvertRowIndex;
@@ -204,7 +219,7 @@ pub struct ConvertBinary {
     right: Option<(df_expr::Literal, FieldRef)>,
 }
 
-impl<'a> Convertible<'a> for ConvertBinary {
+impl<'a> BuiltInConverter<'a> for ConvertBinary {
     type DF = df_expr::BinaryExpr;
 
     fn convert(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
@@ -284,7 +299,7 @@ impl<'a> Convertible<'a> for ConvertBinary {
                         "Wrong number of converted binary operands: {n}"
                     )));
                 };
-                let right = lit(ctx.import_literal_for_operand(&right.0, &right.1)?);
+                let right = lit(ctx.require_literal_for_operand(&right.0, &right.1)?);
                 (left, right)
             }
             (Some(left), None) => {
@@ -293,7 +308,7 @@ impl<'a> Convertible<'a> for ConvertBinary {
                         "Wrong number of converted binary operands: {n}"
                     )));
                 };
-                let left = lit(ctx.import_literal_for_operand(&left.0, &left.1)?);
+                let left = lit(ctx.require_literal_for_operand(&left.0, &left.1)?);
                 (left, right)
             }
             (Some(_), Some(_)) => {
@@ -307,8 +322,8 @@ impl<'a> Convertible<'a> for ConvertBinary {
         {
             return Err(Ok(Unsupported));
         }
-        let dtype = ctx.node_dtype(&left)?;
-        if !dtype.eq_ignore_nullability(&ctx.node_dtype(&right)?) {
+        let dtype = ctx.require_node_dtype(&left)?;
+        if !dtype.eq_ignore_nullability(&ctx.require_node_dtype(&right)?) {
             return Err(Ok(Unsupported));
         }
 
@@ -414,10 +429,10 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLiteral {
 
     fn convert_fixed(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
         let scalar = match ctx.literal_operand {
-            Some(field) => ctx.import_literal_for_operand(expr, field)?,
+            Some(field) => ctx.require_literal_for_operand(expr, field)?,
             None => {
                 let field = expr.return_field(ctx.schema).map_err(Err)?;
-                ctx.import_literal(expr, &field)?
+                ctx.require_literal(expr, &field)?
             }
         };
         Ok((Vec::new(), Self { scalar }))
@@ -458,14 +473,14 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertCast {
         // non-nullable. Match the expression's runtime nullability rather than narrowing
         // to the target field's metadata.
         let dtype = ctx
-            .arrow_dtype(expr.target_field())?
+            .require_arrow_dtype(expr.target_field())?
             .with_nullability(Nullability::from(expr.nullable(ctx.schema).map_err(Err)?));
         Ok((vec![Scoped::Same(expr.expr())], Self { pushdown, dtype }))
     }
 
     fn construct_fixed(self, [child]: [Expression; 1], ctx: &Ctx) -> MustConvert<Expression> {
         let Self { pushdown, dtype } = self;
-        let child_dtype = ctx.node_dtype(&child)?;
+        let child_dtype = ctx.require_node_dtype(&child)?;
         let dtype_already_matches = child_dtype.eq_ignore_nullability(&dtype);
         match pushdown {
             // Matching Arrow types do not imply matching Vortex dtypes, e.g. for extensions.
@@ -684,7 +699,7 @@ pub struct ConvertInList {
     n_children: usize,
 }
 
-impl<'a> Convertible<'a> for ConvertInList {
+impl<'a> BuiltInConverter<'a> for ConvertInList {
     type DF = df_expr::InListExpr;
 
     fn convert(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
@@ -712,7 +727,7 @@ impl<'a> Convertible<'a> for ConvertInList {
         let elements = literals
             .flatten()
             .unique()
-            .map(|literal| ctx.import_literal_for_operand(literal, &field))
+            .map(|literal| ctx.require_literal_for_operand(literal, &field))
             .collect::<MustConvert<Vec<_>>>();
 
         let mut children = vec![Scoped::Same(expr.expr())];
@@ -755,7 +770,7 @@ impl<'a> Convertible<'a> for ConvertInList {
         if !is_infallible(&value) {
             return Err(Ok(Unsupported));
         }
-        let value_dtype = ctx.node_dtype(&value)?;
+        let value_dtype = ctx.require_node_dtype(&value)?;
 
         let elements = if let Some(literals) = elements {
             literals
@@ -835,7 +850,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertGetField<'a> {
         for (parent_field, name) in steps {
             // Check the Vortex dtype instead of the Arrow extension name, because the session
             // imports an unknown extension name as a plain struct that `get_item` reads directly.
-            if let DType::Extension(ext_dtype) = ctx.node_dtype(&source)? {
+            if let DType::Extension(ext_dtype) = ctx.require_node_dtype(&source)? {
                 if !ctx
                     .session
                     .arrow()
@@ -897,12 +912,12 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertTryVariantGet<'a> {
     }
 
     fn construct_fixed(self, [input]: [Expression; 1], ctx: &Ctx) -> MustConvert<Expression> {
-        if !ctx.node_dtype(&input)?.is_variant() {
+        if !ctx.require_node_dtype(&input)?.is_variant() {
             return Err(Ok(Unsupported));
         }
         // The return field keeps extension metadata, including metadata from a Variant type hint.
         let field = self.expr.return_field(ctx.schema).map_err(Err)?;
-        let dtype = ctx.arrow_dtype(&field)?.as_nullable();
+        let dtype = ctx.require_arrow_dtype(&field)?.as_nullable();
         if !converts_as_arrow(&dtype) {
             return Err(Ok(Unsupported));
         }
@@ -940,7 +955,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertOctetLength {
             return Err(Ok(Unsupported));
         }
         let dtype =
-            ctx.arrow_dtype(&Field::new("", expr.return_type().clone(), expr.nullable()))?;
+            ctx.require_arrow_dtype(&Field::new("", expr.return_type().clone(), expr.nullable()))?;
         Ok((vec![Scoped::Same(input)], Self { dtype }))
     }
 
@@ -975,7 +990,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArrayLength {
             return Err(Ok(Unsupported));
         }
         let dtype =
-            ctx.arrow_dtype(&Field::new("", expr.return_type().clone(), expr.nullable()))?;
+            ctx.require_arrow_dtype(&Field::new("", expr.return_type().clone(), expr.nullable()))?;
         Ok((vec![Scoped::Same(input)], Self { dtype }))
     }
 
@@ -1056,7 +1071,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertStrpos {
         let position = strpos(input, search);
         if narrow {
             // DataFusion only returns Int32 for strings with 32-bit offsets, whose positions fit.
-            let nullable = ctx.node_dtype(&position)?.nullability();
+            let nullable = ctx.require_node_dtype(&position)?.nullability();
             Ok(cast(position, DType::Primitive(PType::I32, nullable)))
         } else {
             Ok(position)
@@ -1224,7 +1239,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArrayTransform<'a> {
             return Err(Ok(Unsupported));
         };
         let field = list.return_field(ctx.schema).map_err(Err)?;
-        let DType::List(element, _) = ctx.arrow_dtype(&field)? else {
+        let DType::List(element, _) = ctx.require_arrow_dtype(&field)? else {
             return Err(Ok(Unsupported));
         };
         let element_dtype = element.as_ref().clone();
@@ -1239,7 +1254,7 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertArrayTransform<'a> {
     }
 
     fn construct_fixed(self, [list, body]: [Expression; 2], ctx: &Ctx) -> MustConvert<Expression> {
-        let DType::List(element, _) = ctx.node_dtype(&list)? else {
+        let DType::List(element, _) = ctx.require_node_dtype(&list)? else {
             return Err(Ok(Unsupported));
         };
         // The caller may substitute the list, but the body was converted in the selected scope.
@@ -1269,7 +1284,7 @@ pub struct ConvertCase {
     n_children: usize,
 }
 
-impl<'a> Convertible<'a> for ConvertCase {
+impl<'a> BuiltInConverter<'a> for ConvertCase {
     type DF = df_expr::CaseExpr;
 
     fn convert(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
@@ -1328,13 +1343,15 @@ fn escape_like(literal: &str) -> String {
 }
 
 fn ensure_string(expr: &Expression, ctx: &Ctx) -> MustConvert<()> {
-    if !ctx.node_dtype(expr)?.is_utf8() {
+    if !ctx.require_node_dtype(expr)?.is_utf8() {
         return Err(Ok(Unsupported));
     }
     Ok(())
 }
 
-pub(crate) fn try_operator_from_df(value: &DFOperator) -> MustConvert<BinaryOperator> {
+pub(in crate::convert::exprs) fn try_operator_from_df(
+    value: &DFOperator,
+) -> MustConvert<BinaryOperator> {
     match value {
         DFOperator::Eq => Ok(BinaryOperator::Compare(CompareOperator::Eq)),
         DFOperator::NotEq => Ok(BinaryOperator::Compare(CompareOperator::NotEq)),
@@ -1409,7 +1426,7 @@ fn compares_float_bits(left: &DataType, right: &DataType) -> MustConvert<bool> {
     }
 }
 
-pub(crate) fn supported_data_types(dt: &DataType) -> bool {
+pub(in crate::convert::exprs) fn supported_data_types(dt: &DataType) -> bool {
     use DataType::*;
 
     // For dictionary and run-end encoded types, check if the value type is supported. Arrow's

@@ -3,6 +3,7 @@
 
 //! Protocols and context for converting one DataFusion expression at a time.
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use arrow_schema::Field;
@@ -11,9 +12,12 @@ use arrow_schema::Schema;
 use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
 use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
 use datafusion_common::DataFusionError;
+use datafusion_common::Result as DFResult;
 use datafusion_common::exec_datafusion_err;
+use datafusion_expr::ScalarUDFImpl;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::PhysicalExprRef;
+use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_plan::expressions as df_expr;
 use vortex::array::VortexSessionExecute as _;
 use vortex::dtype::DType;
@@ -52,44 +56,22 @@ pub use impls::ConvertStrpos;
 pub use impls::ConvertTryVariantGet;
 pub use impls::default_convert;
 pub use impls::default_convert_recursive;
+pub(super) use impls::default_convert_recursive_with_fallback;
 #[cfg(test)]
 pub(super) use impls::supported_data_types;
 #[cfg(test)]
 pub(super) use impls::try_operator_from_df;
 
-/// A valid expression that this converter does not support.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Unsupported;
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Unsupported;
 
-/// A successful conversion, an unsupported expression (`Err(Ok(Unsupported))`), or an error.
-pub type MustConvert<T> = Result<T, Result<Unsupported, DataFusionError>>;
+pub(super) type MustConvert<T> = Result<T, Result<Unsupported, DataFusionError>>;
 
-/// A converter that did not match (`Ok(Unsupported)`), or a conversion or error to return.
-///
-/// Using `?` tries another converter only when this one did not match.
-pub type MayConvert<T> = Result<Unsupported, Result<T, DataFusionError>>;
-
-/// Adapt a converter-chain result so `?` propagates unsupported conversions and errors.
-///
-/// A converted value becomes `Ok(value)`; unsupported conversions become `Err(Ok(Unsupported))`.
-/// Conversion errors are preserved.
-pub fn must<T>(x: MayConvert<T>) -> MustConvert<T> {
-    match x {
-        Ok(Unsupported) => Err(Ok(Unsupported)),
-        Err(Ok(value)) => Ok(value),
-        Err(Err(err)) => Err(Err(err)),
-    }
-}
-
-/// Adapt a required conversion so `?` continues a converter chain only when it is unsupported.
-///
-/// Unsupported conversions become `Ok(Unsupported)`; converted values and errors short-circuit
-/// the chain through `Err`.
-pub fn may<T>(x: MustConvert<T>) -> MayConvert<T> {
-    match x {
-        Ok(value) => Err(Ok(value)),
-        Err(Ok(Unsupported)) => Ok(Unsupported),
-        Err(Err(err)) => Err(Err(err)),
+fn optional<T>(result: MustConvert<T>) -> DFResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(Ok(Unsupported)) => Ok(None),
+        Err(Err(error)) => Err(error),
     }
 }
 
@@ -107,7 +89,7 @@ pub enum Scoped<'a> {
 impl<'a> Scoped<'a> {
     /// Call `convert` with the selected expression and its conversion context.
     pub fn with_context<T>(
-        self,
+        &self,
         ctx: &ConvertibleCtx<'_>,
         convert: impl FnOnce(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> T,
     ) -> T {
@@ -116,7 +98,7 @@ impl<'a> Scoped<'a> {
             Self::With(expr, scope) => convert(
                 expr,
                 &ConvertibleCtx {
-                    scope: Some(&scope),
+                    scope: Some(scope),
                     ..*ctx
                 },
             ),
@@ -156,7 +138,11 @@ impl<'a> ConvertibleCtx<'a> {
     }
 
     /// Resolve an Arrow field through the session registry; unknown types are unsupported.
-    pub fn arrow_dtype(&self, field: &Field) -> MustConvert<DType> {
+    pub fn arrow_dtype(&self, field: &Field) -> DFResult<Option<DType>> {
+        optional(self.require_arrow_dtype(field))
+    }
+
+    fn require_arrow_dtype(&self, field: &Field) -> MustConvert<DType> {
         self.session
             .arrow()
             .from_arrow_field(field)
@@ -167,7 +153,11 @@ impl<'a> ConvertibleCtx<'a> {
     ///
     /// Resolve only the input fields read by the converted expression. Resolving a whole Arrow
     /// schema here would reject otherwise supported expressions because of unrelated fields.
-    pub fn node_dtype(&self, expr: &Expression) -> MustConvert<DType> {
+    pub fn node_dtype(&self, expr: &Expression) -> DFResult<Option<DType>> {
+        optional(self.require_node_dtype(expr))
+    }
+
+    fn require_node_dtype(&self, expr: &Expression) -> MustConvert<DType> {
         let ConvertibleCtx {
             schema,
             session,
@@ -183,7 +173,7 @@ impl<'a> ConvertibleCtx<'a> {
             let field = schema
                 .field_with_name(name.as_ref())
                 .map_err(|_| Ok(Unsupported))?;
-            return self.arrow_dtype(field);
+            return self.require_arrow_dtype(field);
         }
         match expr {
             Expression::Root => match scope {
@@ -200,7 +190,7 @@ impl<'a> ConvertibleCtx<'a> {
             } => {
                 let dtypes = children
                     .iter()
-                    .map(|child| self.node_dtype(child))
+                    .map(|child| self.require_node_dtype(child))
                     .collect::<MustConvert<Vec<_>>>()?;
                 scalar_fn.return_dtype(&dtypes).map_err(|_| Ok(Unsupported))
             }
@@ -217,10 +207,18 @@ impl<'a> ConvertibleCtx<'a> {
         &self,
         literal: &df_expr::Literal,
         operand_field: &Field,
+    ) -> DFResult<Option<Scalar>> {
+        optional(self.require_literal_for_operand(literal, operand_field))
+    }
+
+    fn require_literal_for_operand(
+        &self,
+        literal: &df_expr::Literal,
+        operand_field: &Field,
     ) -> MustConvert<Scalar> {
         let field = literal.return_field(self.schema).map_err(Err)?;
         if field.extension_type_name().is_some() || operand_field.extension_type_name().is_none() {
-            return self.import_literal(literal, &field);
+            return self.require_literal(literal, &field);
         }
 
         let mut field = field.as_ref().clone();
@@ -231,7 +229,7 @@ impl<'a> ConvertibleCtx<'a> {
             }
         }
 
-        self.import_literal(literal, &field)
+        self.require_literal(literal, &field)
     }
 
     /// Imports one scalar through the session's Arrow plugins, preserving `field`'s metadata.
@@ -242,7 +240,15 @@ impl<'a> ConvertibleCtx<'a> {
     /// Check that literals with extension metadata or a nested importer export back to the same
     /// Arrow value. An importer can map several Arrow values to one Vortex value, such as every
     /// non-zero `arrow.bool8` to true. DataFusion still distinguishes the original values.
-    pub fn import_literal(&self, literal: &df_expr::Literal, field: &Field) -> MustConvert<Scalar> {
+    pub fn import_literal(
+        &self,
+        literal: &df_expr::Literal,
+        field: &Field,
+    ) -> DFResult<Option<Scalar>> {
+        optional(self.require_literal(literal, field))
+    }
+
+    fn require_literal(&self, literal: &df_expr::Literal, field: &Field) -> MustConvert<Scalar> {
         let array = literal.value().to_array().map_err(Err)?;
         if array.len() != 1 {
             return Err(Err(exec_datafusion_err!(
@@ -251,7 +257,7 @@ impl<'a> ConvertibleCtx<'a> {
             )));
         }
 
-        self.arrow_dtype(field)?;
+        self.require_arrow_dtype(field)?;
 
         let mut ctx = self.session.create_execution_ctx();
         let imported = self
@@ -280,75 +286,216 @@ impl<'a> ConvertibleCtx<'a> {
     }
 }
 
-/// Convert a specific DataFusion expression type to a Vortex expression.
-///
-/// This API is "single step". The implementor merely defines how to recognize one-level of a
-/// DataFusion expression. The caller is responsible for orchestrating a recursive tree walk.
-///
-/// Implementors must define:
-///
-/// 1. The type of DataFusion expression which they convert.
-///
-/// 2. The DataFusion children which they need converted and any state they need for later
-///    conversion.
-///
-/// 3. How to construct the converted Vortex expression given children which the caller has
-///    converted to Vortex.
-pub trait Convertible<'a>: Sized + 'a {
-    /// The DataFusion expression matched by this converter.
-    type DF: PhysicalExpr;
+/// The inputs and construction state of a recognized expression.
+pub struct ConversionStep<'a> {
+    children: Vec<Scoped<'a>>,
+    finish: Box<FinishStep<'a>>,
+}
 
-    /// Recognize (or not) an expression which we can convert to a Vortex expression.
+type FinishStep<'a> =
+    dyn FnOnce(Vec<Expression>, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>> + 'a;
+
+impl<'a> ConversionStep<'a> {
+    /// Select the children of a rule and how to build its result from their conversions.
+    pub fn new(
+        children: Vec<Scoped<'a>>,
+        finish: impl FnOnce(Vec<Expression>, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>> + 'a,
+    ) -> Self {
+        Self {
+            children,
+            finish: Box::new(finish),
+        }
+    }
+
+    /// Convert to the given child in the current scope, preserving its value and nullability.
+    pub fn identity(input: &'a PhysicalExprRef) -> Self {
+        Self::new(vec![Scoped::Same(input)], |children, _ctx| {
+            let count = children.len();
+            let [input] = children.try_into().map_err(|_| {
+                exec_datafusion_err!("Identity conversion expects one child, found {count}")
+            })?;
+            Ok(Some(input))
+        })
+    }
+
+    /// The expressions to convert, in the order expected by [`Self::finish`].
+    pub fn children(&self) -> &[Scoped<'a>] {
+        &self.children
+    }
+
+    /// Construct the native expression from the converted children in the parent's context.
+    ///
+    /// Returns `None` when the converted children cannot be used by this rule.
+    pub fn finish(
+        self,
+        children: Vec<Expression>,
+        ctx: &ConvertibleCtx<'_>,
+    ) -> DFResult<Option<Expression>> {
+        (self.finish)(children, ctx)
+    }
+
+    pub(super) fn convert_recursive(
+        self,
+        ctx: &ConvertibleCtx<'_>,
+        recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
+    ) -> DFResult<Option<Expression>> {
+        finish_recursive(self.children, ctx, recur, self.finish)
+    }
+}
+
+/// Try to recognize a node in the default converter's fallback rules.
+pub trait ConversionRule: Send + Sync {
+    /// Return a step for a supported node, or `None` to try another rule.
+    fn recognize<'a>(
+        &self,
+        expr: &'a PhysicalExprRef,
+        ctx: &ConvertibleCtx<'_>,
+    ) -> DFResult<Option<ConversionStep<'a>>>;
+}
+
+impl<F> ConversionRule for F
+where
+    F: for<'a> Fn(&'a PhysicalExprRef, &ConvertibleCtx<'_>) -> DFResult<Option<ConversionStep<'a>>>
+        + Send
+        + Sync,
+{
+    fn recognize<'a>(
+        &self,
+        expr: &'a PhysicalExprRef,
+        ctx: &ConvertibleCtx<'_>,
+    ) -> DFResult<Option<ConversionStep<'a>>> {
+        self(expr, ctx)
+    }
+}
+
+/// Adapt a rule for a specific DataFusion scalar UDF implementation.
+pub fn scalar_udf<U: ScalarUDFImpl>(
+    select: impl for<'a> Fn(
+        &'a ScalarFunctionExpr,
+        &ConvertibleCtx<'_>,
+    ) -> DFResult<Option<ConversionStep<'a>>>
+    + Send
+    + Sync,
+) -> impl ConversionRule {
+    ScalarUdfRule {
+        select,
+        udf: PhantomData::<fn() -> U>,
+    }
+}
+
+struct ScalarUdfRule<U, F> {
+    select: F,
+    udf: PhantomData<fn() -> U>,
+}
+
+impl<U, F> ConversionRule for ScalarUdfRule<U, F>
+where
+    U: ScalarUDFImpl,
+    F: for<'a> Fn(
+            &'a ScalarFunctionExpr,
+            &ConvertibleCtx<'_>,
+        ) -> DFResult<Option<ConversionStep<'a>>>
+        + Send
+        + Sync,
+{
+    fn recognize<'a>(
+        &self,
+        expr: &'a PhysicalExprRef,
+        ctx: &ConvertibleCtx<'_>,
+    ) -> DFResult<Option<ConversionStep<'a>>> {
+        let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() else {
+            return Ok(None);
+        };
+        if ScalarFunctionExpr::try_downcast_func::<U>(call).is_none() {
+            return Ok(None);
+        }
+        (self.select)(call, ctx)
+    }
+}
+
+/// Select an individual converter and use it with caller-owned traversal.
+pub trait Convertible<'a> {
+    /// Select the inputs and construction state for this node, or return `None`.
     fn recognize(
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
-    ) -> MayConvert<(Vec<Scoped<'a>>, Self)> {
-        let Some(expr) = expr.downcast_ref::<Self::DF>() else {
-            return Ok(Unsupported);
-        };
-        may(Self::convert(expr, ctx))
-    }
+    ) -> DFResult<Option<ConversionStep<'a>>>;
 
-    /// Recognize (or not) an expression which we can convert to a Vortex expression.
-    fn recognize_boxed(
+    /// Convert this node with a callback for its selected children.
+    fn convert_recursive(
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
-    ) -> MayConvert<(Vec<Scoped<'a>>, Box<dyn Constructible + 'a>)> {
-        may(
-            must(Self::recognize(expr, ctx)).map(|(children, convertible)| {
-                (
-                    children,
-                    Box::new(convertible) as Box<dyn Constructible + 'a>,
-                )
+        recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
+    ) -> DFResult<Option<Expression>> {
+        let Some(step) = Self::recognize(expr, ctx)? else {
+            return Ok(None);
+        };
+        step.convert_recursive(ctx, recur)
+    }
+}
+
+impl<'a, T: BuiltInConverter<'a>> Convertible<'a> for T {
+    fn recognize(
+        expr: &'a PhysicalExprRef,
+        ctx: &ConvertibleCtx<'_>,
+    ) -> DFResult<Option<ConversionStep<'a>>> {
+        Ok(
+            recognize_builtin::<Self>(expr, ctx)?.map(|(children, state)| {
+                ConversionStep::new(children, move |children, ctx| {
+                    optional(state.construct(children, ctx))
+                })
             }),
         )
     }
 
-    /// Try this converter, using the caller's recursion to convert its selected inputs.
-    ///
-    /// The callback receives each child and is responsible for handling its scope.
-    ///
-    /// Returns `Err(Ok(Unsupported))` for an unsupported node, child, or constructed expression.
     fn convert_recursive(
         expr: &'a PhysicalExprRef,
         ctx: &ConvertibleCtx<'_>,
-        recur: impl FnMut(Scoped<'a>) -> MustConvert<Expression>,
-    ) -> MustConvert<Expression> {
-        let (children, convertible) = must(Self::recognize(expr, ctx))?;
-        let children = children
-            .into_iter()
-            .map(recur)
-            .collect::<MustConvert<Vec<_>>>()?;
-        convertible.construct(children, ctx)
+        recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
+    ) -> DFResult<Option<Expression>> {
+        let Some((children, state)) = recognize_builtin::<Self>(expr, ctx)? else {
+            return Ok(None);
+        };
+        finish_recursive(children, ctx, recur, |children, ctx| {
+            optional(state.construct(children, ctx))
+        })
     }
+}
 
-    /// Convert a specific DataFusion expression to a Vortex expression.
+fn finish_recursive<'a>(
+    children: Vec<Scoped<'a>>,
+    ctx: &ConvertibleCtx<'_>,
+    recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
+    finish: impl FnOnce(Vec<Expression>, &ConvertibleCtx<'_>) -> DFResult<Option<Expression>>,
+) -> DFResult<Option<Expression>> {
+    let Some(children) = children
+        .into_iter()
+        .map(recur)
+        .collect::<DFResult<Option<Vec<_>>>>()?
+    else {
+        return Ok(None);
+    };
+    finish(children, ctx)
+}
+
+fn recognize_builtin<'a, T: BuiltInConverter<'a>>(
+    expr: &'a PhysicalExprRef,
+    ctx: &ConvertibleCtx<'_>,
+) -> DFResult<Option<(Vec<Scoped<'a>>, T)>> {
+    let Some(expr) = expr.downcast_ref::<T::DF>() else {
+        return Ok(None);
+    };
+    optional(T::convert(expr, ctx))
+}
+
+trait BuiltInConverter<'a>: Sized + 'a {
+    type DF: PhysicalExpr;
+
     fn convert(
         expr: &'a Self::DF,
         ctx: &ConvertibleCtx<'_>,
     ) -> MustConvert<(Vec<Scoped<'a>>, Self)>;
 
-    /// Given Vortex expressions for our children, construct a Vortex expression for ourselves.
     fn construct(
         self,
         children: Vec<Expression>,
@@ -356,28 +503,8 @@ pub trait Convertible<'a>: Sized + 'a {
     ) -> MustConvert<Expression>;
 }
 
-/// A converter whose concrete type has been erased for deferred construction.
-pub trait Constructible {
-    /// Given Vortex expressions for our children, construct a Vortex expression for ourselves.
-    fn construct(
-        self: Box<Self>,
-        children: Vec<Expression>,
-        ctx: &ConvertibleCtx<'_>,
-    ) -> MustConvert<Expression>;
-}
-
-impl<'a, T: Convertible<'a>> Constructible for T {
-    fn construct(
-        self: Box<Self>,
-        children: Vec<Expression>,
-        ctx: &ConvertibleCtx<'_>,
-    ) -> MustConvert<Expression> {
-        <T as Convertible<'a>>::construct(*self, children, ctx)
-    }
-}
-
 /// Typed construction for fixed-arity converters, adapted to [`Convertible`] below.
-pub trait ConvertibleFixedArity<'a>: Sized {
+trait ConvertibleFixedArity<'a>: Sized {
     /// The DataFusion expression matched by this converter.
     type DF: PhysicalExpr;
     /// The converted children, represented by an `[Expression; N]` array.
@@ -397,11 +524,11 @@ pub trait ConvertibleFixedArity<'a>: Sized {
     ) -> MustConvert<Expression>;
 }
 
-impl<'a, T: ConvertibleFixedArity<'a> + 'a> Convertible<'a> for T {
+impl<'a, T: ConvertibleFixedArity<'a> + 'a> BuiltInConverter<'a> for T {
     type DF = <T as ConvertibleFixedArity<'a>>::DF;
 
     fn convert(
-        expr: &'a <Self as Convertible<'a>>::DF,
+        expr: &'a <Self as BuiltInConverter<'a>>::DF,
         ctx: &ConvertibleCtx<'_>,
     ) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
         <T as ConvertibleFixedArity<'a>>::convert_fixed(expr, ctx)

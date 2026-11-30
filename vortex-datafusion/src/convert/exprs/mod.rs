@@ -12,7 +12,6 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Schema;
-use datafusion_common::DataFusionError;
 use datafusion_common::Result as DFResult;
 use datafusion_common::exec_datafusion_err;
 use datafusion_common::tree_node::Transformed as DFTransformed;
@@ -35,11 +34,10 @@ use vortex::layout::layouts::row_idx;
 use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 
+use self::convertible::ConversionRule;
 use self::convertible::ConvertibleCtx;
-use self::convertible::MustConvert;
-use self::convertible::Unsupported;
-use self::convertible::default_convert_recursive;
-use self::convertible::must;
+use self::convertible::Scoped;
+use self::convertible::default_convert_recursive_with_fallback;
 use crate::row_index::RowIndex;
 
 pub mod convertible;
@@ -254,6 +252,7 @@ pub struct DefaultExpressionConverter {
     /// `FixedSizeBinary[16]`) convert correctly instead of hitting the static,
     /// non-plugin-aware `DType::from_arrow`.
     session: VortexSession,
+    rules: Vec<Box<dyn ConversionRule>>,
 }
 
 impl Default for DefaultExpressionConverter {
@@ -266,7 +265,52 @@ impl DefaultExpressionConverter {
     /// Create a converter that resolves Arrow extension types using `session`'s
     /// dtype registry.
     pub fn new(session: VortexSession) -> Self {
-        Self { session }
+        Self {
+            session,
+            rules: Vec::new(),
+        }
+    }
+
+    /// Add a fallback rule that runs after the built-ins, in registration order.
+    ///
+    /// The rule can select inputs at any node, including inside lambda bodies. The first
+    /// rule to select a step determines its conversion, and its children use the same rules.
+    ///
+    /// ```
+    /// use datafusion_functions::core::coalesce::CoalesceFunc;
+    /// use vortex_datafusion::convert::ConversionStep;
+    /// use vortex_datafusion::convert::DefaultExpressionConverter;
+    /// use vortex_datafusion::convert::scalar_udf;
+    ///
+    /// let _converter = DefaultExpressionConverter::default().with_rule(
+    ///     scalar_udf::<CoalesceFunc>(|call, _ctx| {
+    ///         Ok(match call.args() {
+    ///             [input] => Some(ConversionStep::identity(input)),
+    ///             _ => None,
+    ///         })
+    ///     }),
+    /// );
+    /// ```
+    pub fn with_rule(mut self, rule: impl ConversionRule + 'static) -> Self {
+        self.rules.push(Box::new(rule));
+        self
+    }
+
+    fn convert_tree(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        ctx: &ConvertibleCtx<'_>,
+    ) -> DFResult<Option<Expression>> {
+        let recur =
+            |child: Scoped<'_>| child.with_context(ctx, |expr, ctx| self.convert_tree(expr, ctx));
+        default_convert_recursive_with_fallback(expr, ctx, recur, || {
+            for rule in &self.rules {
+                if let Some(step) = rule.recognize(expr, ctx)? {
+                    return step.convert_recursive(ctx, recur);
+                }
+            }
+            Ok(None)
+        })
     }
 
     /// Convert `expr` and check that it returns the dtype DataFusion expects.
@@ -274,43 +318,41 @@ impl DefaultExpressionConverter {
         &self,
         expr: &Arc<dyn PhysicalExpr>,
         schema: &Schema,
-    ) -> MustConvert<Expression> {
+    ) -> DFResult<Option<Expression>> {
         let ctx = ConvertibleCtx::new(schema, &self.session);
         let columns = collect_columns(expr);
         let mut column_indices = Vec::with_capacity(columns.len());
         for column in columns {
-            column_field(&column, schema).map_err(Err)?;
+            column_field(&column, schema)?;
             column_indices.push(column.index());
         }
         column_indices.sort_unstable();
         column_indices.dedup();
-        let input_dtype = self
+        let Ok(input_dtype) = self
             .session
             .arrow()
-            .from_arrow_schema(
-                &schema
-                    .project(&column_indices)
-                    .map_err(DataFusionError::from)
-                    .map_err(Err)?,
-            )
-            .map_err(|_| Ok(Unsupported))?;
-        let converted = convert_tree(expr, &ctx)?;
+            .from_arrow_schema(&schema.project(&column_indices)?)
+        else {
+            return Ok(None);
+        };
+        let Some(converted) = self.convert_tree(expr, &ctx)? else {
+            return Ok(None);
+        };
         // `return_field` names the field by formatting the whole expression. For the IN list of a
         // hash join filter, with thousands of keys, that costs more than the conversion. A
         // predicate has no field metadata, so its type and nullability are enough.
-        let expected_dtype = if expr.data_type(schema).map_err(Err)? == DataType::Boolean {
-            DType::Bool(expr.nullable(schema).map_err(Err)?.into())
+        let expected_dtype = if expr.data_type(schema)? == DataType::Boolean {
+            DType::Bool(expr.nullable(schema)?.into())
         } else {
-            ctx.arrow_dtype(expr.return_field(schema).map_err(Err)?.as_ref())?
+            let Some(dtype) = ctx.arrow_dtype(expr.return_field(schema)?.as_ref())? else {
+                return Ok(None);
+            };
+            dtype
         };
-        if !converted
+        let matches = converted
             .return_dtype(&input_dtype)
-            .map_err(|_| Ok(Unsupported))?
-            .eq_ignore_nullability(&expected_dtype)
-        {
-            return Err(Ok(Unsupported));
-        }
-        Ok(converted)
+            .is_ok_and(|dtype| dtype.eq_ignore_nullability(&expected_dtype));
+        Ok(matches.then_some(converted))
     }
 }
 
@@ -325,11 +367,7 @@ impl ExpressionConverter for DefaultExpressionConverter {
         if DynamicFilterTracking::classify(expr).contains_dynamic_filter() {
             return Ok(None);
         }
-        match self.convert_checked(expr, schema) {
-            Ok(converted) => Ok(Some(converted)),
-            Err(Ok(Unsupported)) => Ok(None),
-            Err(Err(error)) => Err(error),
-        }
+        self.convert_checked(expr, schema)
     }
 }
 
@@ -346,12 +384,6 @@ fn column_field<'a>(column: &df_expr::Column, schema: &'a Schema) -> DFResult<&'
         .get(column.index())
         .map(Arc::as_ref)
         .ok_or_else(|| exec_datafusion_err!("Column {column} is out of bounds"))
-}
-
-fn convert_tree(expr: &Arc<dyn PhysicalExpr>, ctx: &ConvertibleCtx<'_>) -> MustConvert<Expression> {
-    must(default_convert_recursive(expr, ctx, |child| {
-        child.with_context(ctx, convert_tree)
-    }))
 }
 
 #[cfg(test)]
