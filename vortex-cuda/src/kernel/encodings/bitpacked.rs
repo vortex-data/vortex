@@ -36,6 +36,7 @@ use vortex_cuda_driver::PushKernelArg;
 
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
+use crate::CudaReadGuards;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
 use crate::kernel::patches::build_gpu_patches;
@@ -209,19 +210,18 @@ where
         None
     };
 
-    let patches_arg = build_gpu_patches(device_patches.as_ref(), ctx.stream())?;
+    let stream = ctx.stream().clone();
+    let mut guards = CudaReadGuards::new();
+    let patches_arg = build_gpu_patches(device_patches.as_ref(), &stream, &mut guards)?;
 
-    ctx.launch_kernel_config(&cuda_function, config, output_len, |args| {
+    let launch_result = ctx.launch_kernel_config(&cuda_function, config, output_len, |args| {
         args.arg(&input_view)
             .arg(&mut output_slice)
             .arg(&reference)
             .arg(&patches_arg);
-    })?;
-
-    // Patch-free decodes need no host synchronization.
-    if device_patches.is_some() {
-        ctx.synchronize_stream()?;
-    }
+    });
+    guards.finish_after(launch_result, "BitPacked patch buffers")?;
+    drop(device_patches);
 
     let output_buf = CudaDeviceBuffer::new(output_slice)?;
     let output_handle =
