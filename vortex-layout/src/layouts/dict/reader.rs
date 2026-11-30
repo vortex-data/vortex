@@ -30,6 +30,8 @@ use vortex_expr::direct_bound_annotations;
 use vortex_expr::label_bound_tree;
 use vortex_expr::root;
 use vortex_expr::transform::partition_bound_annotations;
+use vortex_expr::traversal::TraversalOrder;
+use vortex_expr::traversal::pre_order_visit_down;
 use vortex_functions::is_negative_cost;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -147,11 +149,6 @@ impl DictReader {
     }
 
     fn values_eval(&self, expr: &BoundExpression) -> SharedArrayFuture {
-        // This is unsound since we cannot be sure that all the values are referenced in the query
-        // after applying the filter, so if the expression is fallible this might fail when it
-        // shouldn't.
-        // TODO(joe): fixme
-
         self.values_evals
             .get_or_insert_valid_with(expr, is_shared_future_usable, || {
                 let expr = expr.detach_identity();
@@ -164,6 +161,22 @@ impl DictReader {
                     .shared()
             })
     }
+}
+
+fn is_infallible_expr(expr: &BoundExpression) -> bool {
+    let mut infallible = true;
+    pre_order_visit_down(expr, |node: &BoundExpression| {
+        infallible &= node
+            .as_scalar()
+            .is_none_or(|scalar_fn| scalar_fn.signature().is_infallible());
+        Ok(if infallible {
+            TraversalOrder::Continue
+        } else {
+            TraversalOrder::Stop
+        })
+    })
+    .vortex_expect("bound expression traversal cannot fail");
+    infallible
 }
 
 // On expression pushdown, "inner" is packed as field with this name.
@@ -251,9 +264,6 @@ impl LayoutReader for DictReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<MaskFuture> {
-        // TODO(joe): fix up expr partitioning with fallibility and strictness annotations
-        let values_eval = self.values_eval(expr);
-
         // We register interest on the entire codes row_range for now, there
         // is no straightforward shift into the codes domain we can do to the expression
         // without reading values.
@@ -263,6 +273,36 @@ impl LayoutReader for DictReader {
                 .projection_evaluation(row_range, &root, MaskFuture::new_true(mask.len()))?;
 
         let session = self.session.clone();
+
+        if !is_infallible_expr(expr) {
+            let values_eval = self.values_array();
+            let expr = expr.detach_identity();
+            return Ok(MaskFuture::new(mask.len(), async move {
+                let (codes, values) =
+                    try_join!(codes_eval, values_eval.map_err(VortexError::from))?;
+                let mask = mask.await?;
+                if mask.all_false() {
+                    return Ok(mask);
+                }
+
+                let mut ctx = session.create_execution_ctx();
+                let active_codes = if mask.all_true() {
+                    codes
+                } else {
+                    codes.filter(mask.clone())?
+                };
+                let dict_mask = values
+                    .take(active_codes)?
+                    .apply_bound(&expr)?
+                    .fill_null(false)?
+                    .execute::<Mask>(&mut ctx)?;
+
+                Ok(mask.intersect_by_rank(&dict_mask))
+            }));
+        }
+
+        // TODO(joe): fix up expr partitioning with fallibility and strictness annotations
+        let values_eval = self.values_eval(expr);
 
         Ok(MaskFuture::new(mask.len(), async move {
             // Join on the I/O futures first, before the mask.
@@ -387,6 +427,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::scalar::NumericOperator;
     use vortex_array::session::ArraySession;
     use vortex_array::validity::Validity;
     use vortex_btrblocks::BtrBlocksCompressorBuilder;
@@ -401,8 +442,10 @@ mod tests {
     use vortex_expr::cast;
     use vortex_expr::eq;
     use vortex_expr::get_item;
+    use vortex_expr::gt;
     use vortex_expr::is_not_null;
     use vortex_expr::lit;
+    use vortex_expr::numeric;
     use vortex_expr::pack;
     use vortex_expr::root;
     use vortex_functions::expr::byte_length;
@@ -1079,5 +1122,38 @@ mod tests {
             .execute::<Mask>(&mut ctx)?;
         assert_eq!(mask, Mask::new_true(4));
         Ok(())
+    }
+
+    #[test]
+    fn test_dict_reader_filter_evaluation_skips_unreferenced_fallible_values() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let values =
+                write_flat_layout(buffer![0i32, 1, 2].into_array(), &segments, &session).await?;
+            let codes =
+                write_flat_layout(buffer![0u8, 1, 2, 1].into_array(), &segments, &session).await?;
+            let layout =
+                DictLayout::new_with_all_values_referenced(values, codes, true).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+
+            let predicate = gt(numeric(NumericOperator::Div, lit(12i32), root()), lit(0i32))
+                .bind(reader.dtype())?;
+
+            // Range 1..4 only references values 1 and 2, so the unused 0 must not trigger div-by-0.
+            let range_mask = reader
+                .filter_evaluation(&(1..4), &predicate, MaskFuture::new_true(3))?
+                .await?;
+            assert_eq!(range_mask, Mask::new_true(3));
+
+            // Full range with row 0 masked out must also skip the masked-out 0.
+            let input_mask = Mask::from_iter([false, true, true, true]);
+            let masked_result = reader
+                .filter_evaluation(&(0..4), &predicate, MaskFuture::ready(input_mask.clone()))?
+                .await?;
+            assert_eq!(masked_result, input_mask);
+            Ok(())
+        })
     }
 }
