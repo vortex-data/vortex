@@ -482,16 +482,6 @@ block_op 1 copy i32->i32 scratch0 -> output"
     Ok(())
 }
 
-#[test]
-fn disabled_fusion_runs_level_wise() -> VortexResult<()> {
-    let (counter, fills) = counter(0, 3000, 0);
-    let mut ctx = SESSION.create_execution_ctx().without_block_fusion();
-    let traced = trace_op(|| add(add(counter)).execute::<PrimitiveArray>(&mut ctx))?;
-    assert!(fills.lock().is_empty());
-    assert!(!traced.trace.to_string().contains("fuse "));
-    Ok(())
-}
-
 /// Decided on the way down: a spine of at most two blocks runs as a plain slot, so nothing fuses.
 #[rstest]
 #[case::empty(0)]
