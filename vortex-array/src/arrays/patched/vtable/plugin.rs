@@ -8,7 +8,6 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
-use vortex_session::registry::CachedId;
 
 use crate::ArrayDeserialization;
 use crate::ArrayId;
@@ -25,30 +24,29 @@ use crate::arrays::patched::Patched;
 use crate::arrays::patched::PatchedArrayExt;
 use crate::arrays::patched::PatchedArraySlotsExt;
 use crate::arrays::patched::PatchedSlots;
+use crate::arrays::patched::bool_patches_id;
+use crate::arrays::patched::float_patches_id;
+use crate::arrays::patched::integer_patches_id;
 use crate::dtype::PType;
 use crate::patches::PATCH_CHUNK_SIZE;
 use crate::patches::PatchesMetadata;
 
-// Editions select wire IDs independently. Sharing the in-memory Patched kernels does not
-// extend an existing ID to another dtype family or a new value-changing operation.
-static BOOL_PATCHES: CachedId = CachedId::new("vortex.bool.patches");
-static INTEGER_PATCHES: CachedId = CachedId::new("vortex.integer.patches");
-static FLOAT_PATCHES: CachedId = CachedId::new("vortex.float.patches");
-
 impl PatchStrategy {
     fn to_wire(self) -> (ArrayId, i32) {
         match self {
-            Self::Bool(BoolPatchStrategy::Replace) => (*BOOL_PATCHES, 0),
-            Self::Integer(IntegerPatchStrategy::Replace) => (*INTEGER_PATCHES, 0),
-            Self::Float(FloatPatchStrategy::Replace) => (*FLOAT_PATCHES, 0),
+            Self::Bool(BoolPatchStrategy::Replace) => (bool_patches_id(), 0),
+            Self::Integer(IntegerPatchStrategy::Replace) => (integer_patches_id(), 0),
+            Self::Float(FloatPatchStrategy::Replace) => (float_patches_id(), 0),
         }
     }
 
     fn from_wire(id: ArrayId, operation: i32) -> VortexResult<Self> {
         match (id, operation) {
-            (id, 0) if id == *BOOL_PATCHES => Ok(Self::Bool(BoolPatchStrategy::Replace)),
-            (id, 0) if id == *INTEGER_PATCHES => Ok(Self::Integer(IntegerPatchStrategy::Replace)),
-            (id, 0) if id == *FLOAT_PATCHES => Ok(Self::Float(FloatPatchStrategy::Replace)),
+            (id, 0) if id == bool_patches_id() => Ok(Self::Bool(BoolPatchStrategy::Replace)),
+            (id, 0) if id == integer_patches_id() => {
+                Ok(Self::Integer(IntegerPatchStrategy::Replace))
+            }
+            (id, 0) if id == float_patches_id() => Ok(Self::Float(FloatPatchStrategy::Replace)),
             _ => vortex_bail!("Unsupported patch operation {operation} for {id}"),
         }
     }
@@ -85,7 +83,7 @@ impl ArrayPlugin for Patched {
     }
 
     fn write_ids(&self) -> Vec<ArrayId> {
-        vec![*BOOL_PATCHES, *INTEGER_PATCHES, *FLOAT_PATCHES]
+        vec![bool_patches_id(), integer_patches_id(), float_patches_id()]
     }
 
     fn serialize(
@@ -237,7 +235,7 @@ mod tests {
         let valid = patches(2, 3, Some(PType::U8));
         let decode = |bytes: Vec<u8>, children: &[crate::ArrayRef]| {
             let parts = ArrayDeserialization::new(
-                *super::INTEGER_PATCHES,
+                super::integer_patches_id(),
                 children[0].dtype(),
                 2050,
                 &bytes,

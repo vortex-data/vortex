@@ -13,9 +13,30 @@ use std::sync::LazyLock;
 
 pub use array::*;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
+
+use crate::ArrayId;
 
 pub(crate) fn initialize(session: &VortexSession) {
     vtable::kernels::initialize(session);
+}
+
+/// Serialized ID for bool replacement patches.
+pub fn bool_patches_id() -> ArrayId {
+    static ID: CachedId = CachedId::new("vortex.bool.patches");
+    *ID
+}
+
+/// Serialized ID for float replacement patches.
+pub fn float_patches_id() -> ArrayId {
+    static ID: CachedId = CachedId::new("vortex.float.patches");
+    *ID
+}
+
+/// Serialized ID for integer replacement patches.
+pub fn integer_patches_id() -> ArrayId {
+    static ID: CachedId = CachedId::new("vortex.integer.patches");
+    *ID
 }
 
 /// Flag indicating if experimental patched array support is enabled.
