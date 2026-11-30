@@ -9,8 +9,8 @@ the simulation benchmarks are split into shards of at most `CAP` benchmarks each
 slots to balance recorded target runtimes, including setup inside each benchmark binary. On pull
 requests without a full-suite label, `plan --mode selective --changed-files <file>` scopes
 simulation shards, bare-metal `#[cpu_features]` targets, Python benchmarks, and CUDA benchmarks to
-the crates with non-test changes. The plan reads manifests, benchmark counts, and durations, so it
-needs no Rust toolchain.
+the crates with non-test changes and their workspace dependents. The plan reads manifests,
+benchmark counts, and durations, so it needs no Rust toolchain.
 
     python3 scripts/codspeed_shards.py plan [--mode MODE] [--changed-files FILE] >> "$GITHUB_OUTPUT"
     python3 scripts/codspeed_shards.py counts job-log.txt [...] > scripts/codspeed_bench_counts.json
@@ -73,24 +73,6 @@ PACKAGE_FEATURES: dict[str, tuple[str, ...]] = {
     "vortex-spatial": ("_test-harness",),
 }
 
-# Production crates without their own CodSpeed simulation `[[bench]]` targets whose hot paths are
-# exercised by downstream/umbrella benchmark crates.
-PROXY_BENCH_PACKAGES: dict[str, tuple[str, ...]] = {
-    "vortex-array-macros": ("vortex-array",),
-    "vortex-btrblocks": ("vortex", "vortex-compressor"),
-    "vortex-edition": ("vortex",),
-    "vortex-error": ("vortex-array", "vortex"),
-    "vortex-io": ("vortex-file", "vortex-layout"),
-    "vortex-ipc": ("vortex",),
-    "vortex-json": ("vortex",),
-    "vortex-scan": ("vortex-file", "vortex-layout"),
-    "vortex-session": ("vortex-array", "vortex"),
-    "vortex-utils": ("vortex-array", "vortex"),
-    "vortex-uuid": ("vortex",),
-    "vortex-zigzag": ("vortex",),
-    "vortex-zstd": ("vortex",),
-}
-
 # Workspace packages whose non-test changes trigger the Python or CUDA CodSpeed jobs.
 PYTHON_BENCH_PACKAGES = frozenset({"vortex-python", "vortex-python-abi", "vortex-scan"})
 CUDA_BENCH_PACKAGES = frozenset(
@@ -107,10 +89,15 @@ CUDA_BENCH_PACKAGES = frozenset(
 # Shared benchmark infrastructure paths that upgrade a selective PR run to the full CPU/Python suite.
 FULL_SUITE_EXACT_PATHS = frozenset(
     {
+        ".cargo/config.toml",
         ".github/workflows/codspeed.yml",
         ".github/workflows/pr-bench-dispatch.yml",
+        "Cargo.lock",
+        "Cargo.toml",
         "rust-toolchain.toml",
         "scripts/bench-taskset.sh",
+        "scripts/codspeed_bench_counts.json",
+        "scripts/codspeed_bench_durations.json",
         "scripts/codspeed_shards.py",
         "scripts/setup-benchmark.sh",
     }
@@ -133,7 +120,6 @@ IGNORED_ROOT_FILES = frozenset(
         ".clang-format",
         ".gitignore",
         ".yamllint.yaml",
-        "Cargo.lock",
         "REUSE.toml",
         "_typos.toml",
     }
@@ -146,11 +132,10 @@ IGNORED_TEST_FILENAMES = frozenset(
         "prop_tests.rs",
         "soundness_tests.rs",
         "test.rs",
-        "test_utils.rs",
         "tests.rs",
     }
 )
-IGNORED_TEST_SEGMENTS = frozenset({"test_harness", "tests"})
+IGNORED_TEST_SEGMENTS = frozenset({"tests"})
 
 CPU_FEATURES_ATTR = "#[vortex_bench_support::cpu_features"
 
@@ -272,12 +257,63 @@ def _normalize_rel_path(raw_path: str) -> str:
     return path.lstrip("/")
 
 
+def discover_workspace_dependents(root: Path = REPO_ROOT) -> dict[str, set[str]]:
+    """Return `{package: direct_dependents}` from workspace `[dependencies]` and `[build-dependencies]`."""
+    members = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]
+    manifests: dict[str, dict[str, object]] = {}
+    for member in members:
+        for manifest_dir in sorted(root.glob(member)):
+            manifest_path = manifest_dir / "Cargo.toml"
+            if not manifest_path.is_file():
+                continue
+            manifest = tomllib.loads(manifest_path.read_text())
+            package = manifest.get("package", {}).get("name")
+            if package:
+                manifests[package] = manifest
+
+    workspace_packages = set(manifests)
+    dependents: dict[str, set[str]] = {package: set() for package in workspace_packages}
+    for package, manifest in manifests.items():
+        sections: list[object] = [manifest.get("dependencies"), manifest.get("build-dependencies")]
+        targets = manifest.get("target")
+        if isinstance(targets, dict):
+            for target_cfg in targets.values():
+                if isinstance(target_cfg, dict):
+                    sections.extend((target_cfg.get("dependencies"), target_cfg.get("build-dependencies")))
+        for section in sections:
+            if not isinstance(section, dict):
+                continue
+            for dep_key, dep_spec in section.items():
+                dep_name = dep_spec.get("package", dep_key) if isinstance(dep_spec, dict) else dep_key
+                if dep_name in workspace_packages and dep_name != package:
+                    dependents[dep_name].add(package)
+    return dependents
+
+
+def expand_workspace_dependents(packages: Iterable[str], root: Path = REPO_ROOT) -> set[str]:
+    """Return `packages` plus all workspace packages that transitively depend on them."""
+    dependents = discover_workspace_dependents(root)
+    expanded: set[str] = set()
+    stack = list(packages)
+    while stack:
+        current = stack.pop()
+        if current in expanded:
+            continue
+        expanded.add(current)
+        stack.extend(dependents.get(current, ()))
+    return expanded
+
+
+def _is_bench_source_path(path: str) -> bool:
+    return path.startswith(("vortex-python/benchmark/", "benchmarks/")) or "/benches/" in f"/{path}"
+
+
 def is_non_benchmark_path(raw_path: str) -> bool:
     """Return True when `raw_path` is a test, doc, or metadata file that cannot affect benchmarks."""
     path = _normalize_rel_path(raw_path)
     if not path:
         return True
-    if path.startswith(("vortex-python/benchmark/", "benchmarks/")) or "/benches/" in f"/{path}":
+    if _is_bench_source_path(path):
         return False
     if path in IGNORED_ROOT_FILES or path.startswith(("LICENSE", *IGNORED_TOP_LEVEL_PREFIXES)):
         return True
@@ -301,19 +337,28 @@ def is_cuda_infra_path(raw_path: str) -> bool:
     return _normalize_rel_path(raw_path) in CUDA_INFRA_PATHS
 
 
-def touched_workspace_packages(changed_paths: Iterable[str], root: Path = REPO_ROOT) -> set[str]:
-    """Map changed repository paths to workspace packages, ignoring test-only and doc files."""
+def _classify_touched_packages(changed_paths: Iterable[str], root: Path = REPO_ROOT) -> tuple[set[str], set[str]]:
+    """Return `(all_touched, lib_touched)` workspace packages for changed non-test paths."""
     workspace_packages = discover_workspace_packages(root)
-    touched: set[str] = set()
+    all_touched: set[str] = set()
+    lib_touched: set[str] = set()
     for raw_path in changed_paths:
         path = _normalize_rel_path(raw_path)
         if not path or is_non_benchmark_path(path):
             continue
         for rel_dir, package in workspace_packages:
             if path == rel_dir or path.startswith(f"{rel_dir}/"):
-                touched.add(package)
+                all_touched.add(package)
+                if not _is_bench_source_path(path):
+                    lib_touched.add(package)
                 break
-    return touched
+    return all_touched, lib_touched
+
+
+def touched_workspace_packages(changed_paths: Iterable[str], root: Path = REPO_ROOT) -> set[str]:
+    """Map changed repository paths to workspace packages, ignoring test-only and doc files."""
+    all_touched, _ = _classify_touched_packages(changed_paths, root)
+    return all_touched
 
 
 def load_counts(path: Path = COUNTS_PATH) -> dict[Target, int]:
@@ -456,7 +501,7 @@ def plan_workflow(
     if not all_cpu_targets:
         raise SystemExit("no benchmark carries `#[cpu_features]`; CPU walltime job has nothing to measure")
 
-    touched = touched_workspace_packages(paths, root) if mode != "full" else set()
+    touched, lib_touched = _classify_touched_packages(paths, root) if mode != "full" else (set(), set())
     cuda_touched = bool(touched & CUDA_BENCH_PACKAGES) or any(is_cuda_infra_path(p) for p in paths)
     full_cpu_suite = mode in ("full", "full-cpu") or any(is_full_suite_path(p) for p in paths)
 
@@ -467,9 +512,7 @@ def plan_workflow(
         run_python = True
         run_cuda = enable_cuda if mode == "full" else (enable_cuda and cuda_touched)
     else:
-        expanded = set(touched)
-        for package in touched:
-            expanded.update(PROXY_BENCH_PACKAGES.get(package, ()))
+        expanded = touched | expand_workspace_dependents(lib_touched, root)
         sim_targets = [target for target in all_sim_targets if target[0] in expanded]
         counts = _target_counts_and_durations(sim_targets, known, durations, warn_missing=True)
         shards = plan(counts, durations=durations, min_shard_seconds=MIN_SELECTIVE_SHARD_SECONDS)
