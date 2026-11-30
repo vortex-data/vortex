@@ -1413,6 +1413,15 @@ mod tests {
     use crate::tests::capture_logs;
 
     #[test]
+    fn test_device_slice_seal_binds_element_type() {
+        fn element_identity<T, D: DeviceSlice<T>>(element: D::DeviceSliceElement) -> T {
+            element
+        }
+
+        assert_eq!(element_identity::<_, CudaSlice<u32>>(42), 42);
+    }
+
+    #[test]
     fn finish_returns_error_without_logging_or_retrying_on_drop() {
         let calls = Cell::new(0);
         let error = DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE);
