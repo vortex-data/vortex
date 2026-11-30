@@ -270,7 +270,7 @@ pub async fn generate_sorted_clickbench(basepath: impl AsRef<Path>) -> anyhow::R
         .await?;
     let source_parquet_dir = source_base.join(Format::Parquet.name());
 
-    let temp_root = temp_download_filepath();
+    let temp_root = temp_download_filepath(basepath);
     let result =
         generate_sorted_clickbench_inner(&source_parquet_dir, &output_parquet_dir, &temp_root);
     if result.is_err() {

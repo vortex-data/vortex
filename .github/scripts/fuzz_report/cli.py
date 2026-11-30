@@ -133,6 +133,7 @@ def _build_template_variables(
         "CRASH_LOCATION": crash_info.crash_location,
         "STACK_TRACE_RAW": stack_trace,
         "DEBUG_OUTPUT": crash_info.debug_output,
+        "HARNESS_OUTPUT": _truncate(crash_info.harness_output, 2000),
         "SEED_HASH": crash_info.seed_hash,
         "STACK_TRACE_HASH": crash_info.stack_trace_hash,
         "MESSAGE_HASH": crash_info.message_hash,

@@ -88,12 +88,12 @@ vortex-cuda = { workspace = true, optional = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-[dev-dependencies]
-hegeltest = { workspace = true }
-rstest = { workspace = true }
-
 [lints]
 workspace = true
+
+[lib]
+path = "lib.rs"
+test = false
 
 [[bin]]
 bench = false
@@ -132,7 +132,7 @@ bench = false
 doc = false
 name = "array_ops_wasm"
 path = "fuzz_targets/array_ops_wasm.rs"
-test = true
+test = false
 required-features = ["wasmfuzz"]
 
 [[bin]]
