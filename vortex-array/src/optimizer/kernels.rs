@@ -40,6 +40,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::array::ArrayDataRef;
 use crate::array::VTable;
 use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::AnyScalarFn;
@@ -66,7 +67,7 @@ pub(crate) trait DynReduceParentKernel: Debug + Send + Sync + 'static {
     ) -> VortexResult<Option<ArrayRef>>;
 
     /// See [`ArrayParentReduceRule::supports`].
-    fn supports(&self, _metadata: &dyn Any, _children: &[DType]) -> bool {
+    fn supports(&self, _parent: &ArrayDataRef, _children: &[DType]) -> bool {
         false
     }
 }
@@ -160,8 +161,8 @@ where
         self.rule.reduce_parent(child, parent, child_idx)
     }
 
-    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> bool {
-        self.rule.supports(metadata, children)
+    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
+        self.rule.supports(parent, children)
     }
 }
 
@@ -208,7 +209,7 @@ pub trait DynExecuteParentKernel: Debug + Send + Sync + 'static {
     ) -> VortexResult<Option<ArrayRef>>;
 
     /// See [`ExecuteParentKernel::supports`].
-    fn supports(&self, _metadata: &dyn Any, _children: &[DType]) -> bool {
+    fn supports(&self, _parent: &ArrayDataRef, _children: &[DType]) -> bool {
         false
     }
 }
@@ -260,8 +261,8 @@ where
         self.kernel.execute_parent(child, parent, child_idx, ctx)
     }
 
-    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> bool {
-        self.kernel.supports(metadata, children)
+    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
+        self.kernel.supports(parent, children)
     }
 }
 
@@ -470,36 +471,37 @@ impl ArrayKernels {
             .contains_key(&hash_fn_id(parent, child))
     }
 
-    /// Returns whether `parent` with this `metadata` can execute children of these dtypes, one
-    /// per slot.
+    /// Returns whether `parent` can execute children of these dtypes, one per slot.
     ///
-    /// `parent` is an encoding id, or a scalar function id whose `metadata` is its options. The
-    /// answer comes from the rules and kernels already registered for `parent` on the canonical
-    /// encoding of `children[0]`: the dtypes are supported if any of them supports them.
-    pub fn supports(&self, parent: Id, metadata: &dyn Any, children: &[DType]) -> bool {
+    /// `parent` is the parent's vtable and data, without children: an existing array's
+    /// [`ArrayRef::array_data`](crate::ArrayRef::array_data), an
+    /// [`ArrayData`](crate::array::ArrayData) built for the question, or, for a scalar function,
+    /// [`ScalarFnRef::array_data`]. The answer comes from the rules and kernels already
+    /// registered for the parent on the canonical encoding of `children[0]`: the dtypes are
+    /// supported if any of them supports them.
+    pub fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
         let Some(child) = children.first().and_then(canonical_encoding_id) else {
             return false;
         };
         let reduce = self.reduce_parent.load();
         let execute = self.execute_parent.load();
         reduce
-            .get(parent, child)
+            .get(parent.id(), child)
             .into_iter()
             .flatten()
-            .any(|rule| rule.supports(metadata, children))
+            .any(|rule| rule.supports(parent, children))
             || execute
-                .get(&hash_fn_id(parent, child))
+                .get(&hash_fn_id(parent.id(), child))
                 .into_iter()
                 .flat_map(|kernels| kernels.iter())
-                .any(|kernel| kernel.supports(metadata, children))
+                .any(|kernel| kernel.supports(parent, children))
     }
 
     /// Returns whether a `ScalarFnArray` bound to `scalar_fn` can execute arguments of these
     /// dtypes: its own [`ScalarFnVTable::supports`], or any rule or kernel registered for it on
     /// the canonical encoding of `args[0]`, as [`Self::supports`] asks.
     pub fn supports_scalar_fn(&self, scalar_fn: &ScalarFnRef, args: &[DType]) -> bool {
-        scalar_fn.supports(args)
-            || self.supports(scalar_fn.id(), scalar_fn.options().as_any(), args)
+        scalar_fn.supports(args) || self.supports(&scalar_fn.array_data(), args)
     }
 
     /// Return the currently published parent-reduce kernel snapshot.

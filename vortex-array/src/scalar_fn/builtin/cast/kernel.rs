@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::any::Any;
-
 use vortex_error::VortexResult;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayView;
 use crate::array::VTable;
+use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
@@ -101,8 +101,8 @@ where
         <V as CastReduce>::cast(array, dtype)
     }
 
-    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> bool {
-        match (metadata.downcast_ref::<DType>(), children) {
+    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
+        match (cast_target(parent), children) {
             (Some(target), [source]) => <V as CastReduce>::supports(source, target),
             _ => false,
         }
@@ -133,10 +133,15 @@ where
         <V as CastKernel>::cast(array, dtype, ctx)
     }
 
-    fn supports(&self, metadata: &dyn Any, children: &[DType]) -> bool {
-        match (metadata.downcast_ref::<DType>(), children) {
+    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
+        match (cast_target(parent), children) {
             (Some(target), [source]) => <V as CastKernel>::supports(source, target),
             _ => false,
         }
     }
+}
+
+/// The target dtype of a cast parent: the options of the `Cast` bound to the `ScalarFn` encoding.
+fn cast_target(parent: &ArrayDataRef) -> Option<&DType> {
+    parent.as_opt::<ScalarFn>()?.scalar_fn().as_opt::<Cast>()
 }
