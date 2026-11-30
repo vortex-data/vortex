@@ -29,6 +29,7 @@ pub(crate) use builder::AggregateStatsAccumulator;
 pub(crate) use legacy_builder::LegacyStatsAccumulator;
 pub(crate) use legacy_builder::legacy_stat_values;
 pub use plugin::ZonedPlugin;
+pub use plugin::zoned_v2_id;
 use prost::Message;
 pub use schema::MAX_IS_TRUNCATED;
 pub use schema::MIN_IS_TRUNCATED;

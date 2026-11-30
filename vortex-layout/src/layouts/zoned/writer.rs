@@ -44,10 +44,12 @@ use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::LegacyStatsAccumulator;
 use crate::layouts::zoned::LegacyStatsLayout;
+use crate::layouts::zoned::ZoneMapSpec;
 use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::legacy_stat_values;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
+use crate::layouts::zoned::zoned_v2_id;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -65,11 +67,11 @@ use crate::sequence::SequentialStreamExt;
 /// final partial chunk, and writing fails if a chunk violates these bounds.
 #[derive(Clone, Debug)]
 pub struct ZonedLayoutOptions {
-    /// The zone maps of every column that `field_overrides` does not cover. An empty list
-    /// writes no zone maps.
+    /// The zone maps of every column that `field_overrides` does not cover, in the order a
+    /// reader evaluates them, so put the cheapest first. An empty list writes no zone maps.
     ///
-    /// **Note**: a column holds at most one zone map for now, so a write fails for a column
-    /// with more.
+    /// The zone lengths are independent of each other. A column with several zone maps is
+    /// written as `vortex.zoned.v2`, and the write fails if it does not permit that layout.
     pub zone_maps: Vec<ZoneMapOptions>,
     /// Zone maps for the column at exactly this path, instead of `zone_maps`. An empty list
     /// writes no zone maps.
@@ -168,8 +170,8 @@ impl ZoneMapAggregates {
     }
 }
 
-/// Writes a data child plus an auxiliary per-zone stats child, choosing the zone map of each
-/// column by its field path.
+/// Writes a data child plus an auxiliary stats child per zone map, choosing the zone maps of
+/// each column by its field path.
 pub struct ZonedStrategy {
     child: Arc<dyn LayoutStrategy>,
     stats: Arc<dyn LayoutStrategy>,
@@ -224,17 +226,15 @@ impl LayoutStrategy for ZonedStrategy {
                 .await;
         }
 
-        // Neither the zoned layout nor the legacy layout holds more than one zone table.
-        vortex_ensure!(
-            zone_map_options.len() == 1,
-            "A column holds at most one zone map, got {}",
-            zone_map_options.len()
-        );
-
         // Readers before `vortex.zoned` only know the legacy `vortex.stats` layout. If the write
         // does not permit either layout, the column gets no zone map.
         if !ctx.allows_layout(&Zoned.id()) {
             if ctx.allows_layout(&LegacyStats.id()) {
+                vortex_ensure!(
+                    zone_map_options.len() == 1,
+                    "{} zone maps for one column cannot be written as legacy vortex.stats",
+                    zone_map_options.len()
+                );
                 return self
                     .write_legacy_stream(
                         ctx,
@@ -251,6 +251,16 @@ impl LayoutStrategy for ZonedStrategy {
                 .child
                 .write_stream(ctx, segment_sink, stream, eof, session)
                 .await;
+        }
+
+        // Several zone maps need `vortex.zoned.v2`. Like a forbidden aggregate, a write that
+        // does not permit it fails rather than silently dropping zone maps the caller asked for.
+        if zone_map_options.len() > 1 && !ctx.allows_layout(&zoned_v2_id()) {
+            vortex_bail!(
+                "{} zone maps for one column need layout {}, which is not permitted by ctx",
+                zone_map_options.len(),
+                zoned_v2_id()
+            );
         }
 
         let dtype = stream.dtype().clone();
@@ -358,15 +368,17 @@ impl LayoutStrategy for ZonedStrategy {
                     session,
                 )
                 .await?;
-            written.push((zone_len, aggregate_fns, zones_layout));
+            written.push((
+                ZoneMapSpec::try_new(&dtype, zone_len, aggregate_fns)?,
+                zones_layout,
+            ));
         }
 
-        // The builder allows at most one zone map for a column. Without any stats, we just
-        // return the child layout.
-        let Some((zone_len, aggregate_fns, zones_layout)) = written.pop() else {
+        // Without any stats, we just return the child layout.
+        if written.is_empty() {
             return Ok(data_layout);
-        };
-        Ok(ZonedLayout::try_new(data_layout, zones_layout, zone_len, aggregate_fns)?.into_layout())
+        }
+        Ok(ZonedLayout::try_new_zone_maps(data_layout, written)?.into_layout())
     }
 }
 
@@ -1018,14 +1030,9 @@ mod tests {
         Ok(())
     }
 
-    /// Neither `vortex.zoned` nor the legacy `vortex.stats` holds more than one zone table.
-    #[rstest]
-    #[case::zoned(LayoutWriterContext::new(ArrayContext::empty()))]
-    #[case::legacy(
-        LayoutWriterContext::new(ArrayContext::empty())
-            .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]))
-    )]
-    fn several_zone_maps_per_column_are_rejected(#[case] ctx: LayoutWriterContext) {
+    /// The legacy `vortex.stats` layout holds one zone table, so several zone maps fail the write.
+    #[test]
+    fn several_zone_maps_cannot_be_written_as_legacy_stats() {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
@@ -1034,13 +1041,15 @@ mod tests {
                 ..Default::default()
             },
         );
+        let ctx = LayoutWriterContext::new(ArrayContext::empty())
+            .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]));
 
         let error = write_with(ctx, strategy, buffer![1i32, 2, 3].into_array())
             .err()
             .vortex_expect("several zone maps must fail the write");
 
         assert!(
-            error.to_string().contains("at most one zone map"),
+            error.to_string().contains("cannot be written as legacy"),
             "{error}"
         );
     }
