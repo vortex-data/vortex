@@ -148,7 +148,7 @@ impl PatchedData {
         let flag = Arc::new(AtomicBool::new(false));
         let previous = self
             .positions_checked
-            .compare_and_swap(&None::<Arc<AtomicBool>>, Some(flag.clone()));
+            .compare_and_swap(&None::<Arc<AtomicBool>>, Some(Arc::clone(&flag)));
         previous.as_ref().cloned().unwrap_or(flag)
     }
 }
