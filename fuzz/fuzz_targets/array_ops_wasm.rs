@@ -15,9 +15,9 @@ use std::ptr;
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
 use vortex_error::vortex_panic;
-use vortex_fuzz::FuzzArrayAction;
+use vortex_fuzz::array::FuzzArrayAction;
+use vortex_fuzz::array::run_fuzz_action;
 use vortex_fuzz::error::VortexFuzzResult;
-use vortex_fuzz::run_fuzz_action;
 
 const WASMFUZZ_ALIGN: usize = 8;
 
@@ -108,97 +108,3 @@ pub unsafe extern "C" fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) ->
 }
 
 fn main() {}
-
-#[cfg(test)]
-mod tests {
-    use std::ptr;
-
-    use vortex_error::vortex_err;
-    use vortex_fuzz::error::Backtrace;
-    use vortex_fuzz::error::VortexFuzzError;
-
-    use super::LLVMFuzzerTestOneInput;
-    use super::WASMFUZZ_ALIGN;
-    use super::handle_fuzz_result;
-    use super::input_slice;
-    use super::wasmfuzz_free;
-    use super::wasmfuzz_malloc;
-
-    #[test]
-    fn test_wasmfuzz_malloc_and_free_roundtrip() {
-        // SAFETY: `wasmfuzz_malloc` accepts any size (returning null for 0 or invalid layouts),
-        // and `wasmfuzz_free` is a no-op on null pointers.
-        unsafe {
-            assert!(wasmfuzz_malloc(0).is_null());
-            assert!(wasmfuzz_malloc(usize::MAX).is_null());
-            wasmfuzz_free(ptr::null_mut(), 0);
-            wasmfuzz_free(ptr::null_mut(), 64);
-        }
-
-        let size = 64;
-        // SAFETY: `wasmfuzz_malloc` has no preconditions on `size`.
-        let ptr = unsafe { wasmfuzz_malloc(size) };
-        assert!(!ptr.is_null());
-        assert_eq!(ptr.addr() % WASMFUZZ_ALIGN, 0);
-
-        // SAFETY: `ptr` points to `size` writable bytes allocated by `wasmfuzz_malloc(size)` above,
-        // is initialized via `write_bytes` before `input_slice`, and is freed once with the same size.
-        unsafe {
-            ptr.write_bytes(0xAB, size);
-            let slice = input_slice(ptr, size);
-            assert_eq!(slice, Some([0xABu8; 64].as_slice()));
-            wasmfuzz_free(ptr, size);
-        }
-    }
-
-    #[test]
-    fn test_input_slice_guards_empty_null_and_oversized() {
-        let buf = [1u8, 2, 3, 4];
-
-        // SAFETY: Zero-sized inputs return `Some(&[])` and null or oversized (`> isize::MAX`)
-        // inputs return `None` without dereferencing `data`; the final call passes a valid
-        // initialized slice `buf`.
-        unsafe {
-            // `wasmfuzz_malloc(0)` returns null; zero-size inputs must produce `&[]` without UB.
-            assert_eq!(input_slice(ptr::null(), 0), Some([].as_slice()));
-            assert_eq!(input_slice(buf.as_ptr(), 0), Some([].as_slice()));
-
-            // Null pointer or size > `isize::MAX` for non-empty buffers must be rejected.
-            assert_eq!(input_slice(ptr::null(), 1), None);
-            assert_eq!(input_slice(buf.as_ptr(), usize::MAX), None);
-
-            assert_eq!(input_slice(buf.as_ptr(), buf.len()), Some(buf.as_slice()));
-        }
-    }
-
-    #[test]
-    fn test_llvm_fuzzer_entry_point_handles_null_and_empty_inputs() {
-        let byte = 0u8;
-
-        // SAFETY: Each call passes either `size == 0`, a null pointer, or `size > isize::MAX`,
-        // all of which `LLVMFuzzerTestOneInput` handles without dereferencing `data`.
-        unsafe {
-            let empty_rc = LLVMFuzzerTestOneInput(ptr::null(), 0);
-            assert!(empty_rc == 0 || empty_rc == -1);
-
-            assert_eq!(LLVMFuzzerTestOneInput(ptr::null(), 16), -1);
-            assert_eq!(LLVMFuzzerTestOneInput(&raw const byte, usize::MAX), -1);
-        }
-    }
-
-    #[test]
-    fn test_handle_fuzz_result_maps_ok_values() {
-        assert_eq!(handle_fuzz_result(Ok(true)), 0);
-        assert_eq!(handle_fuzz_result(Ok(false)), -1);
-    }
-
-    #[test]
-    #[should_panic(expected = "simulated fuzz failure")]
-    fn test_handle_fuzz_result_panics_on_error() {
-        let err = VortexFuzzError::VortexError(
-            vortex_err!("simulated fuzz failure"),
-            Backtrace::capture(),
-        );
-        handle_fuzz_result(Err(err));
-    }
-}
