@@ -12,7 +12,10 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
+import org.apache.spark.sql.execution.datasources.v2.{
+  DataSourceV2Relation,
+  DataSourceV2ScanRelation
+}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 
@@ -145,12 +148,15 @@ private[spark] object ScanColumnAlignment {
       val allEqual = widened.size == group.size &&
         widened.forall(_._2 == widened.head._2)
 
-      if (!allEqual) {
+      // Older Spark versions keep the original relation, including its expression IDs,
+      // inside the canonicalized scan. Use one source relation for equivalent scans.
+      val source = group.head.relation
+      if (!allEqual || !group.forall(_.relation.sameResult(source))) {
         return Seq.empty
       }
 
       widened.map { case (relation, scan, output) =>
-        val wide = withScan(relation, scan, output)
+        val wide = withScan(relation, source, scan, output)
         wide.setTagValue(
           Original,
           relation.getTagValue(Original).getOrElse(relation)
@@ -239,7 +245,7 @@ private[spark] object ScanColumnAlignment {
                 build(wide, schema)
                   .filter(_.readSchema() == schema)
                   .map { scan =>
-                    val narrow = withScan(wide, scan, needed)
+                    val narrow = withScan(wide, wide.relation, scan, needed)
                     parent match {
                       case project: Project
                           if project.projectList == narrow.output =>
@@ -259,10 +265,12 @@ private[spark] object ScanColumnAlignment {
     */
   private def withScan(
       relation: DataSourceV2ScanRelation,
+      source: DataSourceV2Relation,
       scan: VortexScan,
       output: Seq[AttributeReference]
   ): DataSourceV2ScanRelation = {
     val args = relation.productIterator.map(_.asInstanceOf[AnyRef]).toArray
+    args(0) = source
     args(1) = scan
     args(2) = output
     relation.makeCopy(args).asInstanceOf[DataSourceV2ScanRelation]
