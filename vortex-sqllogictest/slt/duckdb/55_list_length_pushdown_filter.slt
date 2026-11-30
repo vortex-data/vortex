@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # Two list columns so we can exercise list-length pushdown over the same and
 # different columns, in both SELECT and WHERE.
 statement ok
@@ -36,19 +34,17 @@ WHERE array_length(a) >= 4;
 ----
 <REGEX>:"Filters".*vortex\.list\.length.*"SELECT projections".*vortex\.list\.length
 
-query I
+query I rowsort
 SELECT array_length(a) FROM '$__TEST_DIR__/list-length.vortex'
-WHERE array_length(a) >= 4
-ORDER BY id;
+WHERE array_length(a) >= 4;
 ----
 4
 5
 
 # array_length(expr, dim) is not pushed, so DuckDB evaluates the filter.
-query I
+query I rowsort
 SELECT id FROM '$__TEST_DIR__/list-length.vortex'
-WHERE array_length(a, 1) >= 4
-ORDER BY id;
+WHERE array_length(a, 1) >= 4;
 ----
 2
 4

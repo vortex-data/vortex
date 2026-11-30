@@ -97,13 +97,14 @@ impl VTable for BitPacked {
         slots: &[Option<ArrayRef>],
     ) -> VortexResult<()> {
         vortex_ensure_eq!(slots.len(), BitPackedSlots::COUNT);
+        let ptype = PType::try_from(dtype)?;
         let bp_slots = BitPackedSlotsView::from_slots(slots);
         let validity = child_to_validity(bp_slots.validity_child, dtype.nullability());
         let patches =
             PatchesData::patches_from_slots(data.patches_data.as_ref(), len, slots, PATCH_SLOTS);
         BitPackedData::validate(
             &data.packed,
-            dtype.as_ptype(),
+            ptype,
             &validity,
             patches.as_ref(),
             data.bit_width,

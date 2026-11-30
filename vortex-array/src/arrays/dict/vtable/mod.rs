@@ -5,6 +5,7 @@ use std::hash::Hasher;
 
 use num_traits::AsPrimitive;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_panic;
 use vortex_mask::AllOr;
@@ -35,8 +36,11 @@ use crate::arrays::ConstantArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBinView;
+use crate::arrays::dict::DictArrayExt;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::arrays::dict::compute::rules::RULES;
+use crate::arrays::dict::compute::select::has_fallible_scalar_fn;
+use crate::arrays::dict::compute::select::select_codes;
 use crate::arrays::dict::execute::take_canonical;
 use crate::arrays::varbinview::BinaryView;
 use crate::buffer::BufferHandle;
@@ -52,6 +56,7 @@ use crate::match_each_integer_ptype;
 use crate::match_each_varbin_builder;
 use crate::require_child;
 use crate::scalar::Scalar;
+use crate::validity::Validity;
 
 mod kernel;
 mod operations;
@@ -151,6 +156,54 @@ impl VTable for Dict {
             )));
         }
 
+        if array.values().is_empty() {
+            let mask = array
+                .codes()
+                .validity()?
+                .execute_mask(array.codes().len(), ctx)?;
+            vortex_ensure!(
+                mask.all_false(),
+                "Cannot take non-null indices from an empty array"
+            );
+            return Ok(ExecutionResult::done(ConstantArray::new(
+                Scalar::null(array.dtype().as_nullable()),
+                array.codes().len(),
+            )));
+        }
+
+        let array = if let Validity::Array(validity) = array.codes().validity()?
+            && super::compute::contains_fallible_scalar_fn(&validity)
+        {
+            let mask = Validity::Array(validity).execute_mask(array.codes().len(), ctx)?;
+            if mask.all_false() {
+                return Ok(ExecutionResult::done(ConstantArray::new(
+                    Scalar::null(array.dtype().as_nullable()),
+                    array.codes().len(),
+                )));
+            }
+            let codes = array.codes().as_::<Primitive>();
+            let validity = Validity::from_mask(mask, codes.dtype().nullability());
+            let materialized = PrimitiveArray::try_from_buffer_handle(
+                codes.buffer_handle().clone(),
+                codes.ptype(),
+                validity,
+            )?
+            .into_array();
+            // SAFETY: `materialized` has the same length, dtype, and values as `array.codes()`.
+            unsafe {
+                DictArray::new_unchecked(materialized, array.values().clone())
+                    .set_all_values_referenced(array.has_all_values_referenced())
+            }
+        } else {
+            array
+        };
+
+        if !array.has_all_values_referenced()
+            && has_fallible_scalar_fn(array.values())
+            && let Some(selected) = select_codes(array.as_view(), array.codes().clone(), Some(ctx))?
+        {
+            return Ok(ExecutionResult::done(selected));
+        }
         let array = require_child!(array, array.values(), DictSlots::VALUES => AnyCanonical);
 
         let DictParts { values, codes, .. } = array.into_parts();
@@ -167,11 +220,16 @@ impl VTable for Dict {
         builder: &mut dyn ArrayBuilder,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        if !array.is_empty() && !array.codes().validity()?.definitely_all_null() {
+        if !array.is_empty()
+            && !array.values().is_empty()
+            && !array.codes().validity()?.definitely_all_null()
+            && !super::compute::contains_fallible_scalar_fn(array.codes())
+        {
             let values = array.values();
 
-            if array.len() <= values.len() / sparse_take_ratio(array.dtype())
-                && !values.is::<AnyCanonical>()
+            if (array.len() <= values.len() / sparse_take_ratio(array.dtype())
+                && !values.is::<AnyCanonical>())
+                || (!array.has_all_values_referenced() && has_fallible_scalar_fn(values))
             {
                 // A Dict with few codes over encoded values is usually a lazy `take`. Execute it
                 // so the take kernel of the values (ALP-RD, BitPacked, the OnPair token-run
@@ -364,6 +422,7 @@ mod tests {
     use super::*;
     use crate::VortexSessionExecute;
     use crate::arrays::ChunkedArray;
+    use crate::arrays::NullArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::VarBinViewArray;
     use crate::arrays::dict::DictArray;
@@ -542,6 +601,26 @@ mod tests {
             DType::Utf8(Nullable),
         );
         assert_arrays_eq!(builder.finish_into_varbinview(), expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn append_to_builder_rejects_non_null_indices_from_empty_null_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let taken = NullArray::new(0)
+            .into_array()
+            .take(PrimitiveArray::from_iter([0u32, 1]).into_array())?;
+
+        let mut builder = builder_with_capacity_in(&DType::Null, 4, ctx.allocator());
+        builder.append_null();
+        assert!(taken.append_to_builder(builder.as_mut(), &mut ctx).is_err());
+        assert_eq!(builder.len(), 1);
+
+        let all_null_taken = NullArray::new(0)
+            .into_array()
+            .take(PrimitiveArray::from_option_iter([None::<u32>, None]).into_array())?;
+        all_null_taken.append_to_builder(builder.as_mut(), &mut ctx)?;
+        assert_eq!(builder.len(), 3);
         Ok(())
     }
 }
