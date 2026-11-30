@@ -265,7 +265,7 @@ private[spark] object ScanColumnAlignment {
     val args = relation.productIterator.map(_.asInstanceOf[AnyRef]).toArray
     args(1) = scan
     args(2) = output
-    relation.makeCopy(args)
+    relation.makeCopy(args).asInstanceOf[DataSourceV2ScanRelation]
   }
 
   /** Whether `relation` is a Vortex scan of only columns and filters, which a
