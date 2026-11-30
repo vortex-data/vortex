@@ -29,4 +29,5 @@ vortex-session = { workspace = true }
 [dev-dependencies]
 hegeltest = { workspace = true }
 rand = { workspace = true }
+rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness-hegel"] }

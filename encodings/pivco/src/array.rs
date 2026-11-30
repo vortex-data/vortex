@@ -56,6 +56,7 @@ use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
 
 use crate::codec::BlockReader;
+use crate::codec::DEFAULT_BLOCK_SHIFT;
 use crate::codec::DecodeWorkspace;
 use crate::codec::MAX_BLOCK_SHIFT;
 use crate::codec::MIN_BLOCK_SHIFT;
@@ -397,11 +398,16 @@ impl PivcoData {
             "PivcoArray last_block_len {} must be in 1..={block_values}",
             self.last_block_len
         );
-        let total_end = usize::from(self.offset) + len;
+        let total_end = usize::from(self.offset).checked_add(len).ok_or_else(|| {
+            vortex_err!(
+                "PivcoArray offset ({}) + len ({len}) overflows usize",
+                self.offset
+            )
+        })?;
         let last_block_start = (expected_blocks - 1) * block_values;
         vortex_ensure!(
             last_block_start < total_end
-                && total_end <= last_block_start + usize::from(self.last_block_len),
+                && total_end - last_block_start <= usize::from(self.last_block_len),
             "PivcoArray offset ({}) + len ({len}) out of bounds for {expected_blocks} blocks with last_block_len {}",
             self.offset,
             self.last_block_len
@@ -499,7 +505,8 @@ impl PivcoData {
     /// zero-based (the common unsliced case).
     pub(crate) fn host_trim(&self, len: usize) -> VortexResult<Self> {
         if len == 0 {
-            if self.tree_bytes.as_ref() == EMPTY_TREE_BYTES
+            if self.block_shift == DEFAULT_BLOCK_SHIFT
+                && self.tree_bytes.as_ref() == EMPTY_TREE_BYTES
                 && self.tree_base_offset == 0
                 && self.raw_base_word_offset == 0
                 && self.block_headers.is_empty()
@@ -509,7 +516,7 @@ impl PivcoData {
                 return Ok(self.clone());
             }
             return Self::try_new_with_cached_tree_bytes(
-                self.block_shift,
+                DEFAULT_BLOCK_SHIFT,
                 0,
                 0,
                 0,

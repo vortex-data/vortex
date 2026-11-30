@@ -12,6 +12,7 @@ use prost::Message as _;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use rstest::rstest;
 use vortex_array::ArrayDeserialization;
 use vortex_array::ArrayPlugin;
 use vortex_array::IntoArray;
@@ -20,6 +21,8 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::compute::conformance::cast::test_cast_conformance;
+use vortex_array::compute::conformance::consistency::test_array_consistency;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
 use vortex_array::compute::conformance::hegel::draw_validity_for;
@@ -466,7 +469,25 @@ fn test_empty_canonical_wire_form() -> VortexResult<()> {
         .serialize(&enc, &SESSION)?
         .vortex_expect("serialize");
     let meta = PivcoMetadata::decode(ser.metadata.as_slice())?;
+    assert_eq!(
+        meta.block_shift,
+        u32::from(crate::codec::DEFAULT_BLOCK_SHIFT)
+    );
     assert_eq!(meta.tree_bytes, EMPTY_TREE_BYTES);
+
+    // Encoding an empty array with non-default block_shift still serializes to canonical shift 12.
+    for shift in [10u8, 13] {
+        let shifted = Pivco::encode_with_options(
+            &empty_prim,
+            PivcoOptions::pha().with_block_shift(shift),
+            &mut ctx,
+        )?
+        .into_array();
+        let ser_shifted = PivcoPlugin
+            .serialize(&shifted, &SESSION)?
+            .vortex_expect("serialize shifted empty");
+        assert_eq!(ser_shifted.metadata, ser.metadata);
+    }
 
     let bufs: Vec<BufferHandle> = ser
         .buffers
@@ -503,7 +524,30 @@ fn test_empty_canonical_wire_form() -> VortexResult<()> {
     let slice_meta = PivcoMetadata::decode(ser_slice.metadata.as_slice())?;
     assert_eq!(slice_meta.tree_bytes, EMPTY_TREE_BYTES);
 
-    // Reject non-canonical `len == 0` wire forms (`[]`, `[TAG_LEAF, 1]`, multi-symbol tree).
+    // Reject non-canonical `len == 0` wire forms (`[]`, `[TAG_LEAF, 1]`, multi-symbol tree)
+    // and non-canonical `block_shift != 12`.
+    for bad_shift in [10u32, 11, 13] {
+        let bad_meta = PivcoMetadata {
+            block_shift: bad_shift,
+            ..meta.clone()
+        };
+        assert!(
+            PivcoPlugin
+                .deserialize(
+                    ArrayDeserialization::new(
+                        crate::pivco_id(),
+                        enc.dtype(),
+                        0,
+                        &bad_meta.encode_to_vec(),
+                        &bufs,
+                        &[],
+                    ),
+                    &SESSION,
+                )
+                .is_err(),
+            "expected empty PivcoArray with block_shift={bad_shift} to be rejected"
+        );
+    }
     for bad_tree in [vec![], vec![0, 1], vec![1, 0, 0, 0, 1]] {
         let bad_meta = PivcoMetadata {
             tree_bytes: bad_tree,
@@ -1198,5 +1242,68 @@ fn test_untrimmed_windowed_slice_trims_on_serialize() -> VortexResult<()> {
     )?;
     let expected = prim.into_array().slice(1_100..2_600)?;
     assert_arrays_eq!(deser, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_deserialize_rejects_usize_max_len_without_overflow() -> VortexResult<()> {
+    let block_shift = crate::codec::DEFAULT_BLOCK_SHIFT;
+    let block_values = 1u32 << block_shift;
+    let meta = PivcoMetadata {
+        offset: 0,
+        last_block_len: block_values,
+        block_shift: u32::from(block_shift),
+        tree_bytes: EMPTY_TREE_BYTES.to_vec(),
+        has_validity: false,
+    };
+    let empty_buf = BufferHandle::new_host(
+        ByteBufferMut::with_capacity_aligned(0, Alignment::of::<u64>()).freeze(),
+    );
+    let bufs = [empty_buf.clone(), empty_buf.clone(), empty_buf];
+    let dtype = DType::Primitive(PType::U32, Nullability::NonNullable);
+    let res = PivcoPlugin.deserialize(
+        ArrayDeserialization::new(
+            crate::pivco_id(),
+            &dtype,
+            usize::MAX,
+            &meta.encode_to_vec(),
+            &bufs,
+            &[],
+        ),
+        &SESSION,
+    );
+    assert!(res.is_err());
+    Ok(())
+}
+
+#[rstest]
+#[case::non_nullable_u32(
+    PrimitiveArray::from_iter((0..256u32).map(|i| if i % 7 == 0 { i * 100 } else { i % 4 })),
+    PivcoOptions::pha()
+)]
+#[case::nullable_i32(
+    PrimitiveArray::from_option_iter(
+        (0..256i32).map(|i| (i % 5 != 0).then_some(if i % 3 == 0 { i * 10 } else { i % 8 }))
+    ),
+    PivcoOptions::op_pha()
+)]
+#[case::multi_block_u64(
+    make_wide_ebits_u64(2_200, 19),
+    PivcoOptions::pha().with_block_shift(10)
+)]
+#[case::nullable_multi_block_i16(
+    PrimitiveArray::from_option_iter(
+        (0..1_400i16).map(|i| (i % 11 != 0).then_some(if i % 7 == 0 { i } else { i % 13 }))
+    ),
+    PivcoOptions::ph().with_block_shift(10)
+)]
+fn test_pivco_conformance(
+    #[case] input: PrimitiveArray,
+    #[case] opts: PivcoOptions,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let encoded = Pivco::encode_with_options(&input, opts, &mut ctx)?.into_array();
+    test_array_consistency(&encoded, &mut ctx);
+    test_cast_conformance(&encoded, &mut ctx);
     Ok(())
 }

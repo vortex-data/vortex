@@ -28,6 +28,7 @@ use crate::array::PivcoMetadata;
 use crate::array::PivcoSlots;
 use crate::array::checked_num_blocks_for;
 use crate::array::pivco_id;
+use crate::codec::DEFAULT_BLOCK_SHIFT;
 use crate::codec::MAX_BLOCK_SHIFT;
 use crate::codec::MIN_BLOCK_SHIFT;
 use crate::tree::EMPTY_TREE_BYTES;
@@ -121,6 +122,11 @@ impl ArrayPlugin for PivcoPlugin {
         );
         let last_block_len = u16::try_from(metadata.last_block_len)?;
         if len == 0 {
+            vortex_ensure_eq!(
+                block_shift,
+                DEFAULT_BLOCK_SHIFT,
+                "Empty PivcoArray must have canonical block_shift {DEFAULT_BLOCK_SHIFT}"
+            );
             vortex_ensure_eq!(offset, 0, "Empty PivcoArray must have offset 0");
             vortex_ensure_eq!(
                 last_block_len,
