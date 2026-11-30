@@ -49,6 +49,7 @@ use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
 use vortex_io::session::RuntimeSession;
 use vortex_layout::session::LayoutSession;
+use vortex_pivco::Pivco;
 use vortex_sequence::Sequence;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
@@ -835,5 +836,54 @@ async fn core_2025_10_0_writes_legacy_zone_maps() -> VortexResult<()> {
     );
 
     assert_eq!(statistics.paths().len(), 5);
+    Ok(())
+}
+
+/// `vortex.pivco` is rejected by the default frozen `core` edition and round-trips through a
+/// `.vortex` file once `UNSTABLE` is enabled.
+#[tokio::test]
+async fn unstable_pivco_edition_gating() -> VortexResult<()> {
+    let prim = PrimitiveArray::from_iter((0..2_048u32).map(|i| i % 37));
+    let pivco_compressor = |chunk: &ArrayRef, ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
+        if !chunk.dtype().is_int() {
+            return Ok(chunk.clone());
+        }
+        let p = chunk.clone().execute::<PrimitiveArray>(ctx)?;
+        Ok(Pivco::encode(&p, ctx)?.into_array())
+    };
+
+    let core_session = VortexSession::default();
+    let core_strategy = WriteStrategyBuilder::from_session(&core_session)
+        .with_compressor(pivco_compressor)
+        .build();
+    let mut core_buf = ByteBufferMut::empty();
+    let err = core_session
+        .write_options()
+        .with_strategy(core_strategy)
+        .write(&mut core_buf, prim.clone().into_array().to_array_stream())
+        .await
+        .err()
+        .ok_or_else(|| vortex_err!("CORE edition unexpectedly permitted vortex.pivco"))?;
+    assert!(
+        err.to_string()
+            .contains("Serialized array ID vortex.pivco not permitted by ctx"),
+        "unexpected error: {err}"
+    );
+
+    let unstable_session = VortexSession::default();
+    unstable_session.enable_edition(UNSTABLE)?;
+    let unstable_strategy = WriteStrategyBuilder::from_session(&unstable_session)
+        .with_compressor(pivco_compressor)
+        .build();
+    let mut unstable_buf = ByteBufferMut::empty();
+    unstable_session
+        .write_options()
+        .with_strategy(unstable_strategy)
+        .write(
+            &mut unstable_buf,
+            prim.clone().into_array().to_array_stream(),
+        )
+        .await?;
+    assert_written_values(&unstable_session, unstable_buf, prim.into_array()).await?;
     Ok(())
 }

@@ -11087,6 +11087,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
@@ -11830,6 +11831,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-onpair",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
@@ -12191,6 +12193,21 @@ dependencies = [
  "rstest",
  "vortex-array",
  "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-pivco"
+version = "0.1.0"
+dependencies = [
+ "hegeltest",
+ "num-traits",
+ "prost 0.14.4",
+ "rand 0.10.3",
+ "vortex-array",
  "vortex-buffer",
  "vortex-error",
  "vortex-mask",
