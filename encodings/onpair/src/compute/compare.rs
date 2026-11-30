@@ -219,6 +219,16 @@ mod tests {
         )?
         .expect("OnPair CompareKernel should handle a constant needle");
         assert_arrays_eq!(eq, BoolArray::from_iter([true, false, true]), &mut ctx);
+        assert!(
+            <OnPair as CompareKernel>::compare(
+                sliced.as_view(),
+                &rhs,
+                CompareOperator::Lt,
+                &mut ctx,
+            )?
+            .is_none(),
+            "ordering compare against a non-empty needle must fall back to canonical"
+        );
         Ok(())
     }
 }

@@ -352,7 +352,7 @@ mod tests {
             (None, None)
         );
 
-        // All-null array.
+        // All-null narrow and wide arrays.
         let all_null = DecimalArray::new(
             buffer![1i32, 2],
             DecimalDType::new(9, 2),
@@ -367,6 +367,23 @@ mod tests {
                 stats.distinct_count()
             ),
             (0, 2, Some(0))
+        );
+
+        let all_null_wide = DecimalArray::new(
+            buffer![1i128, 2],
+            DecimalDType::new(38, 2),
+            Validity::AllInvalid,
+            &mut ctx,
+        );
+        let stats = DecimalStats::generate_opts(&all_null_wide, COUNT_DISTINCT, &mut ctx);
+        assert_eq!(
+            (
+                stats.value_count(),
+                stats.null_count(),
+                stats.distinct_count(),
+                stats.average_run_length(),
+            ),
+            (0, 2, Some(0), Some(0))
         );
     }
 }

@@ -429,6 +429,21 @@ mod tests {
         assert_eq!(stats.average_run_length, 1);
         assert_eq!(stats.distinct_count(), Some(2));
 
+        // Empty and all-null arrays hit the early-return branches without inspecting values.
+        let empty = PrimitiveArray::new(Buffer::<f64>::empty(), Validity::NonNullable);
+        let stats = FloatStats::generate_opts(&empty, opts, &mut ctx);
+        assert_eq!(stats.value_count, 0);
+        assert_eq!(stats.null_count, 0);
+        assert_eq!(stats.average_run_length, 0);
+        assert_eq!(stats.distinct_count(), None);
+
+        let all_null = PrimitiveArray::new(buffer![1.0f64, f64::NAN], Validity::AllInvalid);
+        let stats = FloatStats::generate_opts(&all_null, opts, &mut ctx);
+        assert_eq!(stats.value_count, 0);
+        assert_eq!(stats.null_count, 2);
+        assert_eq!(stats.average_run_length, 0);
+        assert_eq!(stats.distinct_count(), Some(0));
+
         // Leading null, all-null middle chunk, and mid-byte mask offset.
         let values: Vec<f64> = (0..200)
             .map(|i| if i == 1 { f64::NAN } else { 1.0 })

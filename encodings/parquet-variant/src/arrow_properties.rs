@@ -19,6 +19,7 @@ use parquet_variant::Variant as PqVariant;
 use parquet_variant::VariantBuilderExt;
 use parquet_variant_compute::VariantArrayBuilder;
 use parquet_variant_compute::shred_variant;
+use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -94,19 +95,16 @@ fn check_variant_round_trip(tc: &TestCase) -> VortexResult<()> {
     check_generated_containers(tc, array, &mut ctx)
 }
 
-#[test]
-fn empty_arrow_transport() -> VortexResult<()> {
+#[rstest]
+fn empty_arrow_transport(#[values(false, true)] nullable: bool) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    for nullable in [false, true] {
-        let arrow_variant = VariantArrayBuilder::new(0).build();
-        let empty = ParquetVariant::from_arrow_variant_with_nullability(
-            &arrow_variant,
-            nullable,
-            &SESSION.arrow(),
-        )?;
-        check_containers(empty, &mut ctx)?;
-    }
-    Ok(())
+    let arrow_variant = VariantArrayBuilder::new(0).build();
+    let empty = ParquetVariant::from_arrow_variant_with_nullability(
+        &arrow_variant,
+        nullable,
+        &SESSION.arrow(),
+    )?;
+    check_containers(empty, &mut ctx)
 }
 
 #[hegel::test(test_cases = 25, print_blob = true)]

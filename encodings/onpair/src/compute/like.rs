@@ -210,6 +210,29 @@ mod tests {
         Ok(())
     }
 
+    /// A slice keeps the whole `codes` child, so its rows start past the first code.
+    #[cfg_attr(miri, ignore)]
+    #[rstest]
+    fn like_on_sliced_array(
+        #[values("example", "https://%", "%example%", "%")] pattern: &str,
+    ) -> VortexResult<()> {
+        let values = values();
+        let array = compress(&values)?
+            .into_array()
+            .slice(5..37)?
+            .optimize_ctx(&SESSION)?
+            .try_downcast::<OnPair>()
+            .map_err(|array| vortex_err!("expected OnPair, got {}", array.encoding_id()))?;
+        let result = kernel_like(&array, pattern, LikeOptions::default())?
+            .ok_or_else(|| vortex_err!("the kernel declined {pattern:?}"))?;
+        let sliced_values = values.into_array().slice(5..37)?;
+        let pattern_arr = ConstantArray::new(pattern, sliced_values.len()).into_array();
+        let expected =
+            Like::try_new(sliced_values, pattern_arr, LikeOptions::default())?.into_array();
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
     #[rstest]
     #[case("", Some(Pattern::Equals(b"".to_vec())))]
     #[case("a\\%", Some(Pattern::Equals(b"a%".to_vec())))]
