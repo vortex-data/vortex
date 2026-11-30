@@ -72,6 +72,17 @@ impl<'a> Arbitrary<'a> for TypecheckInput {
     }
 }
 
+/// Whether every scalar function in `expr` has a wire form.
+fn is_serializable(expr: &Expression) -> bool {
+    let own = match expr {
+        Expression::Scalar { scalar_fn, .. } => {
+            matches!(scalar_fn.options().serialize(), Ok(Some(_)))
+        }
+        _ => true,
+    };
+    own && expr.children().iter().all(is_serializable)
+}
+
 fn execute(array: VortexResult<ArrayRef>) -> VortexResult<ArrayRef> {
     let mut ctx = SESSION.create_execution_ctx();
     Ok(array?.execute::<Canonical>(&mut ctx)?.into_array())
@@ -109,10 +120,12 @@ fuzz_target!(|input: TypecheckInput| -> Corpus {
         "optimize_recursive changed dtype of {expr} to {optimized}"
     );
 
-    // Serialization round trips the expression.
-    let proto = expr.serialize_proto().vortex_expect("serialize_proto");
-    let decoded = Expression::from_proto(&proto, &SESSION).vortex_expect("from_proto");
-    assert_eq!(decoded, expr, "proto round trip");
+    // Serialization round trips the expression, unless one of its functions has no wire form.
+    if is_serializable(&expr) {
+        let proto = expr.serialize_proto().vortex_expect("serialize_proto");
+        let decoded = Expression::from_proto(&proto, &SESSION).vortex_expect("from_proto");
+        assert_eq!(decoded, expr, "proto round trip");
+    }
 
     // Execution produces the inferred dtype, and optimization preserves values.
     let baseline = match execute(array.clone().apply(&expr)) {
