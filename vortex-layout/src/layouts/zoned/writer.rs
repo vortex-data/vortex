@@ -428,13 +428,17 @@ mod tests {
     use vortex_array::aggregate_fn::fns::sum::Sum;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builders::builder_with_capacity;
+    use vortex_array::dtype::FieldName;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
     use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::extension::datetime::Timestamp;
-    use vortex_buffer::Buffer;
+    use vortex_array::validity::Validity;
     use vortex_error::VortexExpect;
     use vortex_expr::root;
     use vortex_io::runtime::Handle;
@@ -647,14 +651,13 @@ mod tests {
         }
     }
 
-    /// `values` as a chunked array of `chunk_len`-row chunks.
-    fn chunked(values: &[i32], chunk_len: usize) -> ArrayRef {
-        ChunkedArray::from_iter(
-            values
-                .chunks(chunk_len)
-                .map(|chunk| chunk.iter().copied().collect::<Buffer<i32>>().into_array()),
-        )
-        .into_array()
+    /// `array` as a chunked array of `chunk_len`-row chunks.
+    fn chunked(array: &ArrayRef, chunk_len: usize) -> VortexResult<ArrayRef> {
+        let chunks = (0..array.len())
+            .step_by(chunk_len)
+            .map(|start| array.slice(start..(start + chunk_len).min(array.len())))
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(ChunkedArray::from_iter(chunks).into_array())
     }
 
     fn write(
@@ -702,30 +705,113 @@ mod tests {
         })
     }
 
-    /// The zone table is the same however the input is chunked.
+    /// The zone table that `layout` should hold for `array`: the partials of each aggregate the
+    /// layout kept, computed over the rows of each zone as one array, so nothing is merged.
+    fn expected_zone_table(layout: &LayoutRef, array: &ArrayRef) -> VortexResult<ArrayRef> {
+        let zoned_layout = layout.as_::<Zoned>();
+        let zone_len = zoned_layout.zone_len();
+        let mut ctx = SESSION.create_execution_ctx();
+        let zones = (0..array.len())
+            .step_by(zone_len)
+            .map(|start| array.slice(start..(start + zone_len).min(array.len())))
+            .collect::<VortexResult<Vec<_>>>()?;
+
+        let mut names = Vec::new();
+        let mut fields = Vec::new();
+        for aggregate_fn in zoned_layout.aggregate_fns().iter() {
+            let dtype = aggregate_state_dtype(array.dtype(), aggregate_fn)
+                .vortex_expect("kept state")
+                .as_nullable();
+            let mut builder = builder_with_capacity(&dtype, zones.len());
+            for zone in &zones {
+                let mut accumulator = aggregate_fn.accumulator(array.dtype())?;
+                accumulator.accumulate(zone, &mut ctx)?;
+                builder.append_scalar(&accumulator.partial_scalar()?.cast(&dtype)?)?;
+            }
+            names.push(FieldName::from(aggregate_fn.to_string()));
+            fields.push(builder.finish());
+        }
+
+        let nzones = zones.len();
+        let table = StructArray::try_new(names.into(), fields, nzones, Validity::NonNullable)?;
+        Ok(table.into_array())
+    }
+
+    /// The number of rows in the columns below: ten 5-row zones and a final zone of 2 rows.
+    const ROWS: usize = 52;
+
+    /// Whether row `i` of the columns below is null. Rows `10..15` are one zone that is all null.
+    /// Rows 15 and 20 each start a zone and are followed by a chunk boundary in one of the
+    /// chunkings below, so each is a piece that is all null in a zone that also holds values.
+    fn is_null_row(i: usize) -> bool {
+        (10..=15).contains(&i) || i == 20
+    }
+
+    fn nullable_ints() -> ArrayRef {
+        PrimitiveArray::from_option_iter((0..ROWS).map(|i| {
+            (!is_null_row(i)).then(|| i32::try_from((i * 37) % 23).vortex_expect("fits i32"))
+        }))
+        .into_array()
+    }
+
+    /// Every third string is longer than the bound of the default min and max, so some zones
+    /// record a truncated bound.
+    fn nullable_strings() -> ArrayRef {
+        let long_suffix = "x".repeat(default_bounded_stat_max_bytes().get() + 16);
+        VarBinViewArray::from_iter_nullable_str((0..ROWS).map(|i| {
+            (!is_null_row(i)).then(|| {
+                let suffix = if i % 3 == 0 { long_suffix.as_str() } else { "" };
+                format!("{:02}{suffix}", (i * 37) % 23)
+            })
+        }))
+        .into_array()
+    }
+
+    /// The zone table holds the aggregates of each zone's rows, however the input is chunked.
     #[rstest]
-    #[case::chunks_smaller_than_zones(3)]
-    #[case::chunks_larger_than_zones(16)]
-    #[case::chunks_unaligned(7)]
-    fn zones_need_not_line_up_with_chunks(#[case] chunk_len: usize) -> VortexResult<()> {
-        let values: Vec<i32> = (0..50).map(|i| (i * 37) % 23).collect();
-        let strategy = || {
-            ZonedStrategy::new(
-                ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-                FlatLayoutStrategy::default(),
-                zoned(5),
-            )
-        };
-        let (segments, layout) = write(strategy(), chunked(&values, chunk_len))?;
-        // Chunks of exactly one zone each never combine partials.
-        let (aligned_segments, aligned) = write(strategy(), chunked(&values, 5))?;
+    fn zones_need_not_line_up_with_chunks(
+        #[values(nullable_ints(), nullable_strings())] array: ArrayRef,
+        // Chunks smaller than a zone, larger than a zone, and unaligned with the zones.
+        #[values(3, 16, 7)] chunk_len: usize,
+    ) -> VortexResult<()> {
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            zoned(5),
+        );
+        let (segments, layout) = write(strategy, chunked(&array, chunk_len)?)?;
 
         assert_eq!(layout.as_::<Zoned>().zone_len(), 5);
+        assert_eq!(layout.as_::<Zoned>().nzones(), ROWS.div_ceil(5));
         assert_arrays_eq!(
             zone_table(&layout, &segments)?,
-            zone_table(&aligned, &aligned_segments)?,
+            expected_zone_table(&layout, &array)?,
             &mut SESSION.create_execution_ctx()
         );
+        Ok(())
+    }
+
+    /// A chunk with no rows adds nothing to any zone. The zoned writer used to reject it.
+    #[rstest]
+    #[case::between_zones(&[3, 0, 3])]
+    #[case::inside_a_zone(&[2, 0, 4])]
+    #[case::first(&[0, 3, 3])]
+    #[case::last(&[3, 3, 0])]
+    fn empty_chunks_add_no_zones(#[case] chunk_lens: &[usize]) -> VortexResult<()> {
+        let layout = write_chunks(LayoutWriterContext::new(ArrayContext::empty()), chunk_lens)?;
+
+        assert_eq!(layout.row_count(), 6);
+        assert_eq!(layout.as_::<Zoned>().nzones(), 2);
+        Ok(())
+    }
+
+    /// A stream with no rows has no zones, so the data child is written without a zone map.
+    #[test]
+    fn a_stream_of_empty_chunks_writes_no_zone_map() -> VortexResult<()> {
+        let layout = write_chunks(LayoutWriterContext::new(ArrayContext::empty()), &[0])?;
+
+        assert_eq!(layout.row_count(), 0);
+        assert!(!layout.is::<Zoned>());
         Ok(())
     }
 }
