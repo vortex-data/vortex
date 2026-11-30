@@ -134,10 +134,75 @@ mod tests {
     use parquet_variant::VariantPath;
     use parquet_variant_compute::GetOptions;
     use parquet_variant_compute::variant_get;
+    use parquet_variant_compute::variant_to_json;
     use rstest::rstest;
+    use vortex::array::VortexSessionExecute;
+    use vortex::array::arrays::StructArray;
+    use vortex::array::arrays::struct_::StructArrayExt;
+    use vortex::array::stream::ArrayStreamAdapter;
+    use vortex::array::stream::ArrayStreamExt;
+    use vortex::buffer::ByteBufferMut;
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex::file::WriteOptionsSessionExt;
+    use vortex::file::WriteStrategyBuilder;
+    use vortex_arrow::ArrowSessionExt;
+    use vortex_arrow::ExecuteArrowExt;
 
     use super::*;
     use crate::jsonbench::Shredding;
+    use crate::jsonbench::inferred::InferredWriter;
+
+    #[tokio::test]
+    async fn inferred_vortex_preserves_later_mismatched_values() -> anyhow::Result<()> {
+        let session = &crate::SESSION;
+        crate::enable_unstable_bench_variant_edition();
+        let documents = [r#"{"k":1,"extra":"a"}"#, r#"{"k":"1","other":true}"#];
+        let chunks = documents
+            .iter()
+            .map(|line| -> anyhow::Result<_> {
+                let mut skipped = 0;
+                let batch = variant_batch(&[(*line).to_owned()], None, &mut skipped)?;
+                assert_eq!(skipped, 0);
+                let schema = batch.schema();
+                Ok(session.arrow().from_arrow_record_batch(batch, &schema)?)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let stream = ArrayStreamAdapter::new(
+            chunks[0].dtype().clone(),
+            futures::stream::iter(chunks.into_iter().map(Ok)),
+        );
+        let mut bytes = ByteBufferMut::empty();
+        let strategy = InferredWriter(WriteStrategyBuilder::from_session(session).build());
+        let summary = session
+            .write_options()
+            .with_strategy(Arc::new(strategy))
+            .write(&mut bytes, stream)
+            .await?;
+        assert_eq!(summary.row_count(), 2);
+        let tree = summary.footer().layout().display_tree().to_string();
+        assert!(tree.contains("vortex.variant"), "{tree}");
+        let actual = session
+            .open_options()
+            .open_buffer(bytes)?
+            .scan()?
+            .into_array_stream()?
+            .read_all()
+            .await?;
+        let mut ctx = session.create_execution_ctx();
+        let table = actual.execute::<StructArray>(&mut ctx)?;
+        let arrow = table
+            .unmasked_field_by_name("data")?
+            .clone()
+            .execute_arrow(None, &mut ctx)?;
+        let actual = variant_to_json(&arrow)?;
+        for (row, expected) in documents.iter().enumerate() {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(actual.value(row))?,
+                serde_json::from_str::<serde_json::Value>(expected)?
+            );
+        }
+        Ok(())
+    }
 
     #[rstest]
     #[case::unshredded(Shredding::None)]

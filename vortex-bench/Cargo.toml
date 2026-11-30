@@ -63,6 +63,7 @@ parquet = { workspace = true, features = [
     "object_store",
     "variant_experimental",
 ] }
+parquet-variant = { workspace = true }
 parquet-variant-compute = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
@@ -94,6 +95,5 @@ wkb = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
-parquet-variant = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
