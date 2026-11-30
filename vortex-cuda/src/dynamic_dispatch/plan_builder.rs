@@ -1243,10 +1243,12 @@ impl FusedPlan {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::DictArray;
     use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::SliceArray;
     use vortex::array::builtins::ArrayBuiltins;
     use vortex::dtype::DType;
     use vortex::dtype::Nullability;
