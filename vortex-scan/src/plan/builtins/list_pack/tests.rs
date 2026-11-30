@@ -422,3 +422,49 @@ fn decreasing_offsets_fail_the_scan() -> VortexResult<()> {
     );
     Ok(())
 }
+
+/// Contiguous, all-valid non-nullable lists preserve stored offset types and reject negative or
+/// decreasing offsets on the unmasked fast path.
+#[test]
+fn all_valid_lists_preserve_offsets_and_reject_invalid_bounds() -> VortexResult<()> {
+    for (ptype, base) in [(PType::I32, 0), (PType::I32, 3), (PType::U16, 3)] {
+        let store = Store::default();
+        let lists = lists(
+            &store,
+            &Lengths::Varied.get(LISTS),
+            None,
+            ptype,
+            base,
+            |total| integers(&store, total),
+        )?;
+        let mask = Mask::new_true(LISTS);
+        let run = run(&store, &lists.plan, mask.clone(), false)?;
+        for array in &run.arrays {
+            let list = array
+                .as_opt::<List>()
+                .ok_or_else(|| vortex_err!("a list column emits list arrays, got {array}"))?;
+            assert_eq!(list.offsets().dtype().as_ptype(), ptype);
+        }
+        assert_selected(&lists.array, &mask, run.arrays)?;
+    }
+
+    let store = Store::default();
+    let (_, elements) = integers(&store, 4)?;
+    let negative = PrimitiveArray::from_iter([-2i32, 0, 2, 4]).into_array();
+    let plan = ListPackPlan::try_new(
+        Nullability::NonNullable,
+        3,
+        elements,
+        store.flat(&negative)?,
+        None,
+    )?
+    .into_plan();
+    let Err(error) = run(&store, &plan, Mask::new_true(3), false) else {
+        return Err(vortex_err!("negative offsets must fail the scan"));
+    };
+    assert!(
+        error.to_string().contains("Negative list offset"),
+        "{error}"
+    );
+    Ok(())
+}

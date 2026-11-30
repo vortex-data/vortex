@@ -3,6 +3,8 @@
 
 //! Assembling lists once their offsets, and then their elements, have been read.
 
+use std::ops::Sub;
+
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
@@ -10,8 +12,10 @@ use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::match_each_integer_ptype;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
@@ -112,8 +116,6 @@ impl ListSource {
     /// hold: their output offsets, and the mask of those elements over the element rows they
     /// span. The mask is `None` when they hold no element.
     fn plan(&self, cx: &mut Cx<'_>) -> VortexResult<(Lists, Option<(u64, Mask)>)> {
-        let raw = stored_offsets(cx, OFFSETS_INLET, &self.offsets_dtype, self.mask.len())?;
-        let raw = raw.as_slice();
         let validity = if self.nullability.is_nullable() {
             Some(join_inlet(
                 cx,
@@ -130,6 +132,18 @@ impl ListSource {
             }
             None => Mask::new_true(self.mask.true_count()),
         };
+
+        if self.mask.all_true() && valid.all_true() {
+            let raw = join_inlet(cx, OFFSETS_INLET, &self.offsets_dtype)?
+                .execute::<PrimitiveArray>(cx.exec())?;
+            vortex_ensure_eq!(raw.len(), self.mask.len() + 1);
+            return match_each_integer_ptype!(self.offsets_dtype.as_ptype(), |T| {
+                rebase_all_valid::<T>(raw, validity)
+            });
+        }
+
+        let raw = stored_offsets(cx, OFFSETS_INLET, &self.offsets_dtype, self.mask.len())?;
+        let raw = raw.as_slice();
 
         let mut offsets = BufferMut::<u64>::with_capacity(self.mask.true_count() + 1);
         offsets.push(0);
@@ -207,6 +221,54 @@ impl ListSource {
         let list = unsafe { ListArray::new_unchecked(elements, lists.offsets, lists.validity) };
         Ok(Step::Final(list.into_array()))
     }
+}
+
+/// Rebases contiguous, all-valid list offsets in their stored integer type without round-tripping
+/// through `u64` or walking a validity iterator.
+fn rebase_all_valid<T>(
+    raw: PrimitiveArray,
+    validity: Option<ArrayRef>,
+) -> VortexResult<(Lists, Option<(u64, Mask)>)>
+where
+    T: NativePType + PartialOrd + Sub<Output = T> + TryInto<u64>,
+{
+    let slice = raw.as_slice::<T>();
+    vortex_ensure!(slice.is_sorted(), "List offsets decrease");
+    let first = slice[0];
+    let last = slice[slice.len() - 1];
+    let start: u64 = first
+        .try_into()
+        .map_err(|_| vortex_err!("Negative list offset"))?;
+    let end: u64 = last
+        .try_into()
+        .map_err(|_| vortex_err!("Negative list offset"))?;
+    let total = end - start;
+    let offsets = if first == T::default() {
+        raw.into_array()
+    } else {
+        let rebased = match raw.try_into_buffer_mut::<T>() {
+            Ok(mut buf) => {
+                for v in buf.as_mut_slice() {
+                    *v = *v - first;
+                }
+                buf.freeze()
+            }
+            Err(shared) => {
+                Buffer::<T>::from_trusted_len_iter(shared.as_slice().iter().map(|&v| v - first))
+            }
+        };
+        PrimitiveArray::new(rebased, Validity::NonNullable).into_array()
+    };
+    let lists = Lists {
+        offsets,
+        elements: total,
+        validity: validity.map_or(Validity::NonNullable, Validity::Array),
+    };
+    if total == 0 {
+        return Ok((lists, None));
+    }
+    let len = usize::try_from(total)?;
+    Ok((lists, Some((start, Mask::new_true(len)))))
 }
 
 impl Source for ListSource {

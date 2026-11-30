@@ -117,7 +117,7 @@ pub(crate) fn row_chunks(rows: Range<u64>, rows_per_chunk: usize) -> Vec<Range<u
 /// partitions whose edges fall off the chunk grid, and a short edge chunk would cost a whole
 /// chunk's planning and conjunct setup for a few rows.
 pub(crate) fn scan_chunks(rows: Range<u64>, rows_per_chunk: usize) -> Vec<Range<u64>> {
-    let mut chunks = row_chunks(rows, rows_per_chunk);
+    let mut chunks = row_chunks(rows.clone(), rows_per_chunk);
     let short = |chunk: &Range<u64>| chunk.end - chunk.start < rows_per_chunk as u64 / 2;
     if chunks.len() > 1 && chunks.last().is_some_and(short) {
         let last = chunks.pop().vortex_expect("more than one chunk");
@@ -126,6 +126,11 @@ pub(crate) fn scan_chunks(rows: Range<u64>, rows_per_chunk: usize) -> Vec<Range<
     if chunks.len() > 1 && short(&chunks[0]) {
         let first = chunks.remove(0);
         chunks[0].start = first.start;
+    }
+    // A range smaller than two chunks cannot yield two full chunks; keep it whole rather than
+    // cutting a split into two undersized halves across a grid line.
+    if chunks.len() == 2 && rows.end - rows.start < 2 * rows_per_chunk as u64 {
+        return vec![rows];
     }
     chunks
 }
@@ -193,6 +198,8 @@ impl Planner for ChunkPlanner {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use rstest::rstest;
 
     use super::MAX_ROWS_PER_CHUNK;
@@ -200,6 +207,7 @@ mod tests {
     use super::list_rows_per_chunk;
     use super::partition_block_rows;
     use super::partition_row_range;
+    use super::scan_chunks;
 
     /// Chunks of list scans hold about half a million elements, in whole blocks of 1,024 rows
     /// and never more rows than any other chunk.
@@ -250,5 +258,17 @@ mod tests {
             rows.iter().filter(|rows| !rows.is_empty()).count(),
             with_rows
         );
+    }
+
+    #[rstest]
+    #[case::straddling_split(1075..2637, 1024, vec![1075..2637])]
+    #[case::two_full_chunks(0..2048, 1024, vec![0..1024, 1024..2048])]
+    #[case::over_two_chunks(500..2600, 1024, vec![500..1024, 1024..2048, 2048..2600])]
+    fn splits_under_two_chunks_stay_whole(
+        #[case] rows: Range<u64>,
+        #[case] rows_per_chunk: usize,
+        #[case] expected: Vec<Range<u64>>,
+    ) {
+        assert_eq!(scan_chunks(rows, rows_per_chunk), expected);
     }
 }
