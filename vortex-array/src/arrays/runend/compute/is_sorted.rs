@@ -47,17 +47,11 @@ impl DynAggregateKernel for RunEndIsSortedKernel {
             } else if !options.strict && active_range.len() <= 1 {
                 true
             } else {
-                let values = array.values();
-                let check = if options.strict {
-                    is_strict_sorted
+                let sliced_values = array.values().slice(active_range)?;
+                if options.strict {
+                    is_strict_sorted(&sliced_values, ctx)?
                 } else {
-                    is_sorted
-                };
-                if active_range == (0..values.len()) {
-                    check(values, ctx)?
-                } else {
-                    let sliced_values = values.slice(active_range)?;
-                    check(&sliced_values, ctx)?
+                    is_sorted(&sliced_values, ctx)?
                 }
             }
         };
