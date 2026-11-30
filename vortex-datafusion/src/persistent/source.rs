@@ -387,10 +387,9 @@ impl VortexSource {
             .clone()
             .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory));
 
-        let vortex_reader_factory = self
-            .vortex_reader_factory
-            .clone()
-            .unwrap_or_else(|| Arc::new(DefaultVortexReaderFactory::new(object_store)));
+        let vortex_reader_factory = self.vortex_reader_factory.clone().unwrap_or_else(|| {
+            Arc::new(DefaultVortexReaderFactory::new(Arc::clone(&object_store)))
+        });
 
         let caches = self
             .store_caches
@@ -401,6 +400,7 @@ impl VortexSource {
         let opener = VortexOpener {
             partition,
             session: self.session.clone(),
+            object_store,
             vortex_reader_factory,
             projection: self.projection.clone(),
             filter: self.vortex_predicate.clone(),

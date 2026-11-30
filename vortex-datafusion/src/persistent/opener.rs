@@ -44,6 +44,7 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream;
 use object_store::ObjectMeta;
+use object_store::ObjectStore;
 use tracing::Instrument;
 use vortex::dtype::DType;
 use vortex::error::VortexError;
@@ -100,6 +101,7 @@ pub(crate) struct VortexOpener {
     /// The partition this opener is assigned to. Only used for labeling metrics.
     pub partition: usize,
     pub session: VortexSession,
+    pub object_store: Arc<dyn ObjectStore>,
     pub vortex_reader_factory: Arc<dyn VortexReaderFactory>,
     /// Optional table schema projection. The indices are w.r.t. the `table_schema`, which is
     /// all fields in the final scan result not including the partition columns.
@@ -262,6 +264,7 @@ impl FileOpener for VortexOpener {
                 .project_schema(self.table_schema.table_schema())?,
         );
         let session = self.session.clone();
+        let object_store = Arc::clone(&self.object_store);
         let metrics_registry = Arc::clone(&self.metrics_registry);
         let scan_metrics = self.scan_metrics.clone();
         let labels = vec![
@@ -359,6 +362,7 @@ impl FileOpener for VortexOpener {
                         .file_metadata
                         .as_any()
                         .downcast_ref::<CachedVortexMetadata>()
+                        .filter(|vortex_metadata| vortex_metadata.matches_store(&object_store))
                         .map(|vortex_metadata| vortex_metadata.footer().clone())
                 });
             let footer_cache_hit = cached_footer.is_some();
@@ -380,7 +384,7 @@ impl FileOpener for VortexOpener {
                     file.path(),
                     CachedFileMetadataEntry::new(
                         file.object_meta.clone(),
-                        Arc::new(CachedVortexMetadata::new(&vxf)),
+                        Arc::new(CachedVortexMetadata::new(&vxf, &object_store)),
                     ),
                 );
             }
@@ -951,6 +955,7 @@ mod tests {
     use datafusion::arrow::datatypes::UInt32Type;
     use datafusion::arrow::util::display::FormatOptions;
     use datafusion::arrow::util::pretty::pretty_format_batches_with_options;
+    use datafusion::datasource::file_format::FileFormat;
     use datafusion::logical_expr::col;
     use datafusion::logical_expr::lit;
     use datafusion::physical_expr::planner::logical2physical;
@@ -1261,6 +1266,7 @@ mod tests {
         VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            object_store: Arc::clone(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
             projection: ProjectionExprs::from_indices(&[0], table_schema.file_schema()),
             filter,
@@ -1717,6 +1723,7 @@ mod tests {
         let make_opener = |filter| VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            object_store: Arc::clone(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(Arc::clone(
                 &object_store,
             ))),
@@ -1815,6 +1822,7 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            object_store: Arc::clone(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
             projection: ProjectionExprs::from_indices(&[0, 1, 2], &table_schema),
             filter: None,
@@ -1997,6 +2005,7 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            object_store: Arc::clone(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(Arc::clone(
                 &object_store,
             ))),
@@ -2071,6 +2080,7 @@ mod tests {
         VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            object_store: Arc::clone(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
             projection,
             filter: None,
@@ -2289,6 +2299,7 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
+            object_store: Arc::clone(&object_store),
             vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(Arc::clone(
                 &object_store,
             ))),
@@ -2965,20 +2976,25 @@ mod tests {
         let store_b = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let file_path = "part.vortex";
         let batch_a = record_batch!(("a", Int32, vec![Some(1), Some(2)]))?;
-        let batch_b = record_batch!(("a", Int32, vec![Some(8), Some(9)]))?;
-        let size_a =
-            write_arrow_to_vortex(Arc::clone(&store_a), file_path, batch_a.clone()).await?;
-        let size_b =
-            write_arrow_to_vortex(Arc::clone(&store_b), file_path, batch_b.clone()).await?;
+        let batch_b = record_batch!(("b", Int32, vec![Some(8), Some(9)]))?;
+        let size_a = write_arrow_to_vortex(Arc::clone(&store_a), file_path, batch_a).await?;
+        let size_b = write_arrow_to_vortex(Arc::clone(&store_b), file_path, batch_b).await?;
         assert_eq!(size_a, size_b);
 
+        let table_schema = TableSchema::from(Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ])));
+        let cache: Arc<FileMetadataCache> = Arc::new(
+            DefaultCache::<Path, CachedFileMetadataEntry>::new(64 * 1024 * 1024),
+        );
         let shared_source = Arc::new(
-            VortexSource::new(TableSchema::from(batch_a.schema()), SESSION.clone()).with_options(
-                VortexTableOptions {
+            VortexSource::new(table_schema.clone(), SESSION.clone())
+                .with_file_metadata_cache(cache)
+                .with_options(VortexTableOptions {
                     scan_v2,
                     ..Default::default()
-                },
-            ),
+                }),
         );
         let config_a = FileScanConfigBuilder::new(
             ObjectStoreUrl::parse("memory://store-a/")?,
@@ -2991,37 +3007,78 @@ mod tests {
         )
         .build();
 
-        let opener_a = shared_source.create_file_opener(store_a, &config_a, 0)?;
-        let opener_b = shared_source.create_file_opener(store_b, &config_b, 0)?;
+        let opener_a = shared_source.create_file_opener(Arc::clone(&store_a), &config_a, 0)?;
+        let opener_b = shared_source.create_file_opener(Arc::clone(&store_b), &config_b, 0)?;
 
         // Keep `stream_a` alive while opening `stream_b` with identical size, epoch timestamp,
-        // and no `e_tag`/`version` to prove per-store caches never collide across stores.
+        // and no `e_tag`/`version` to prove both source caches and the shared footer cache stay
+        // isolated across stores.
         let file = PartitionedFile::new(file_path, size_a);
         let stream_a = opener_a.open(file.clone())?.await?;
-        let stream_b = opener_b.open(file)?.await?;
+        let stream_b = opener_b.open(file.clone())?.await?;
 
-        let out_a = concat_batches(&batch_a.schema(), &stream_a.try_collect::<Vec<_>>().await?)?;
-        let out_b = concat_batches(&batch_b.schema(), &stream_b.try_collect::<Vec<_>>().await?)?;
+        let out_a = concat_batches(
+            table_schema.file_schema(),
+            &stream_a.try_collect::<Vec<_>>().await?,
+        )?;
+        let out_b = concat_batches(
+            table_schema.file_schema(),
+            &stream_b.try_collect::<Vec<_>>().await?,
+        )?;
         let mut exec_ctx = SESSION.create_execution_ctx();
         assert_arrays_eq!(
-            SESSION
-                .arrow()
-                .from_arrow_array(Arc::clone(out_a.column(0)), batch_a.schema().field(0))?,
-            SESSION
-                .arrow()
-                .from_arrow_array(Arc::clone(batch_a.column(0)), batch_a.schema().field(0))?,
+            SESSION.arrow().from_arrow_array(
+                Arc::clone(out_a.column(0)),
+                table_schema.file_schema().field(0)
+            )?,
+            SESSION.arrow().from_arrow_array(
+                Arc::new(Int32Array::from(vec![Some(1), Some(2)])),
+                table_schema.file_schema().field(0)
+            )?,
             &mut exec_ctx
         );
         assert_arrays_eq!(
-            SESSION
-                .arrow()
-                .from_arrow_array(Arc::clone(out_b.column(0)), batch_b.schema().field(0))?,
-            SESSION
-                .arrow()
-                .from_arrow_array(Arc::clone(batch_b.column(0)), batch_b.schema().field(0))?,
+            SESSION.arrow().from_arrow_array(
+                Arc::clone(out_b.column(1)),
+                table_schema.file_schema().field(1)
+            )?,
+            SESSION.arrow().from_arrow_array(
+                Arc::new(Int32Array::from(vec![Some(8), Some(9)])),
+                table_schema.file_schema().field(1)
+            )?,
             &mut exec_ctx
         );
-        assert_eq!(shared_source.store_caches.len(), 2);
+
+        // Also verify `VortexFormat::infer_schema` and `infer_stats` do not collide in the
+        // runtime's shared `FileMetadataCache` across stores.
+        let session_ctx = TestSessionContext::default().session;
+        let format = crate::VortexFormat::new(SESSION.clone());
+        let meta = file.object_meta;
+        let schema_a = format
+            .infer_schema(&session_ctx.state(), &store_a, std::slice::from_ref(&meta))
+            .await?;
+        let schema_b = format
+            .infer_schema(&session_ctx.state(), &store_b, std::slice::from_ref(&meta))
+            .await?;
+        assert_eq!(schema_a.fields().len(), 1);
+        assert_eq!(schema_a.field(0).name(), "a");
+        assert_eq!(schema_b.fields().len(), 1);
+        assert_eq!(schema_b.field(0).name(), "b");
+
+        let stats_a = format
+            .infer_stats(&session_ctx.state(), &store_a, Arc::clone(&schema_a), &meta)
+            .await?;
+        let stats_b = format
+            .infer_stats(&session_ctx.state(), &store_b, Arc::clone(&schema_b), &meta)
+            .await?;
+        assert_eq!(
+            stats_a.column_statistics[0].min_value.get_value(),
+            Some(&ScalarValue::Int32(Some(1)))
+        );
+        assert_eq!(
+            stats_b.column_statistics[0].min_value.get_value(),
+            Some(&ScalarValue::Int32(Some(8)))
+        );
 
         Ok(())
     }

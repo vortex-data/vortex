@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::Arc;
+use std::sync::Weak;
+
 use datafusion_common::HashMap;
 use datafusion_execution::cache::cache_manager::CachedFileMetadataEntry;
 use datafusion_execution::cache::cache_manager::FileMetadata;
 use object_store::ObjectMeta;
+use object_store::ObjectStore;
 use object_store::path::Path;
 use vortex::file::Footer;
 use vortex::file::VortexFile;
@@ -62,15 +66,24 @@ pub(crate) fn is_cached_metadata_valid(entry: &CachedFileMetadataEntry, meta: &O
 /// [`FileMetadataCache`]: datafusion_execution::cache::cache_manager::FileMetadataCache
 pub struct CachedVortexMetadata {
     footer: Footer,
+    store: Weak<dyn ObjectStore>,
 }
 
 impl CachedVortexMetadata {
-    /// Create a new cached metadata entry from a VortexFile.
-    pub fn new(vortex_file: &VortexFile) -> Self {
+    /// Create a new cached metadata entry scoped to `store`.
+    pub fn new(vortex_file: &VortexFile, store: &Arc<dyn ObjectStore>) -> Self {
         let footer = vortex_file.footer();
         Self {
             footer: footer.clone(),
+            store: Arc::downgrade(store),
         }
+    }
+
+    /// Returns whether this cached entry belongs to `store`.
+    pub(crate) fn matches_store(&self, store: &Arc<dyn ObjectStore>) -> bool {
+        self.store
+            .upgrade()
+            .is_some_and(|cached| Arc::ptr_eq(&cached, store))
     }
 
     /// Get the cached footer.

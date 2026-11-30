@@ -528,6 +528,7 @@ impl FileFormat for VortexFormat {
                             .file_metadata
                             .as_any()
                             .downcast_ref::<CachedVortexMetadata>()
+                        && cached_vortex.matches_store(&store)
                     {
                         let inferred_schema = session
                             .arrow()
@@ -537,7 +538,7 @@ impl FileFormat for VortexFormat {
 
                     // Not entry or invalid - open the file
                     let reader = Arc::new(ObjectStoreReadAt::new_with_allocator(
-                        store,
+                        Arc::clone(&store),
                         object.location.clone(),
                         session.handle(),
                         session.allocator(),
@@ -551,7 +552,7 @@ impl FileFormat for VortexFormat {
                         .await?;
 
                     // Cache the metadata
-                    let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
+                    let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf, &store));
                     let entry = CachedFileMetadataEntry::new(object.clone(), cached_metadata);
                     cache.put(&object.location, entry);
 
@@ -602,6 +603,7 @@ impl FileFormat for VortexFormat {
                         .file_metadata
                         .as_any()
                         .downcast_ref::<CachedVortexMetadata>()
+                        .filter(|m| m.matches_store(&store))
                         .map(|m| {
                             (
                                 m.footer().dtype().clone(),
@@ -616,7 +618,7 @@ impl FileFormat for VortexFormat {
                 None => {
                     // Not entry - open the file
                     let reader = Arc::new(ObjectStoreReadAt::new_with_allocator(
-                        store,
+                        Arc::clone(&store),
                         object.location.clone(),
                         session.handle(),
                         session.allocator(),
@@ -636,7 +638,7 @@ impl FileFormat for VortexFormat {
                         })?;
 
                     // Cache the metadata
-                    let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
+                    let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf, &store));
                     let entry = CachedFileMetadataEntry::new(object.clone(), file_metadata);
                     file_metadata_cache.put(&object.location, entry);
 
