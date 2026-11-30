@@ -4,7 +4,7 @@
 //! One IO service for every byte source a plan reads.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
@@ -61,12 +61,10 @@ pub struct SourcesIoService {
 type SharedOpen = Shared<BoxFuture<'static, Result<SourceId, Arc<VortexError>>>>;
 
 /// Mints every service's ids, so that ids from different services never collide.
-static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 fn mint() -> SourceId {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    assert!(id != u32::MAX, "ran out of source ids");
-    SourceId(id)
+    SourceId(NEXT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 struct Inner {

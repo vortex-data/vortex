@@ -44,11 +44,11 @@ pub use sources::SourcesIoService;
 /// it. There is no default and no public constructor, so no planner can name a source it was not
 /// given.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SourceId(u32);
+pub struct SourceId(u64);
 
 impl SourceId {
     /// The id's number, unique within the process. For messages and ordering.
-    pub fn index(self) -> u32 {
+    pub fn index(self) -> u64 {
         self.0
     }
 }
