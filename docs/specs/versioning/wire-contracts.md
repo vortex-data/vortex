@@ -11,6 +11,24 @@ These rules apply to array plugins, layouts, and any other serialized component 
 children. Apply them before a format leaves the [unstable edition](editions.md#unstable): after it
 is frozen, the contract can no longer change.
 
+## Choosing a wire ID for a container
+
+Use a generic wire ID when the container has the same decoding rule across its supported data
+types. For example, `vortex.chunked` concatenates its chunks in order. Each chunk has the outer
+array's data type and its own encoding. The same rule describes both integer and string chunks.
+
+Use separate wire IDs when data type families need to evolve independently. For example, one
+in-memory encoding, `vortex.patches`, implements patching for booleans, integers, and floats.
+Its serializer selects `vortex.bool.patches`, `vortex.integer.patches`, or `vortex.float.patches`
+from the patch strategy. The reader interprets the operation number within that wire ID and checks
+that the strategy accepts the outer data type. All three currently define operation zero as
+replacement: the patch value replaces the base value at the specified position.
+
+An edition can therefore permit integer patches independently of float patches. A future decimal
+replacement could reuse the same children and compute kernels under its own wire ID. The integer
+contract would stay unchanged. Likewise, adding a bitwise operation that a frozen integer format
+cannot represent would require a new integer wire ID, without versioning boolean or float patches.
+
 ## Locating children
 
 The position of every child must follow from the metadata and data type alone:
