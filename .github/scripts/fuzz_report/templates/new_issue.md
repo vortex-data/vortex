@@ -9,7 +9,11 @@
 ```
 {{PANIC_MESSAGE}}
 ```
-
+{% if HARNESS_OUTPUT %}
+```
+{{HARNESS_OUTPUT}}
+```
+{% endif %}
 <details>
 <summary>Stack Trace</summary>
 
