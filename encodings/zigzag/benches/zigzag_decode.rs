@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Decode 64 Ki signed sensor residuals represented as ZigZag over nine-bit packed integers.
+//! Decode signed integers stored as ZigZag over nine-bit packed integers or over Pco pages.
 
 #![expect(clippy::unwrap_used)]
 
@@ -48,19 +48,9 @@ fn packed_sensor_residuals(bencher: Bencher) {
         .bench_values(|(array, mut ctx)| array.execute::<PrimitiveArray>(&mut ctx).unwrap());
 }
 
-/// The compact compressor's integer-runs golden fixture, with its standard 8 Ki Pco pages.
-#[divan::bench]
-fn pco_integer_runs(bencher: Bencher) {
-    bench_pco_runs(bencher, false);
-}
-
-/// Integer run data with missing measurements.
+/// Runs of ZigZag-encoded integers with one value in eleven missing, in Pco's 8 Ki pages.
 #[divan::bench]
 fn pco_nullable_runs(bencher: Bencher) {
-    bench_pco_runs(bencher, true);
-}
-
-fn bench_pco_runs(bencher: Bencher, nullable: bool) {
     let mut rng = StdRng::seed_from_u64(103);
     let mut values = Vec::with_capacity(16_384);
     while values.len() < 16_384 {
@@ -70,16 +60,12 @@ fn bench_pco_runs(bencher: Bencher, nullable: bool) {
         values.extend(std::iter::repeat_n(encoded, run));
     }
     values.truncate(16_384);
-    let encoded = if nullable {
-        PrimitiveArray::from_option_iter(
-            values
-                .into_iter()
-                .enumerate()
-                .map(|(i, v)| (i % 11 != 0).then_some(v)),
-        )
-    } else {
-        PrimitiveArray::from_iter(values)
-    };
+    let encoded = PrimitiveArray::from_option_iter(
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (i % 11 != 0).then_some(v)),
+    );
     let pco = Pco::from_primitive(
         encoded.as_view(),
         8,

@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use onpair::CompactDictionaryView;
 use prost::Message;
+use rstest::rstest;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -21,12 +22,14 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::VarBinBuilder;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::consistency::test_array_consistency;
+use vortex_array::compute::conformance::filter::test_filter_conformance;
 use vortex_array::compute::conformance::take::test_take_conformance;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
@@ -220,7 +223,9 @@ fn test_onpair_u64_codes_offsets() -> vortex_error::VortexResult<()> {
 
     // Equality compare drives CodesWindow over the u64 codes_offsets.
     let needle = ConstantArray::new("https://www.example.com/page", wide.len()).into_array();
-    let eq = wide.into_array().compare(needle, CompareOperator::Eq)?;
+    let eq = wide
+        .into_array()
+        .compare(needle, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
     assert_arrays_eq!(
         &eq,
         &BoolArray::from_iter([true, false, false, false, true]),
@@ -639,8 +644,49 @@ fn test_onpair_probe_consistency() -> vortex_error::VortexResult<()> {
         }
 
         test_array_consistency(&array, &mut ctx);
+        test_filter_conformance(&array, &mut ctx);
     }
 
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::utf8(sample_input())]
+#[case::utf8_nullable(VarBinArray::from_iter(
+    [Some("hello"), None, Some("world"), Some("test"), None],
+    DType::Utf8(Nullability::Nullable),
+))]
+#[case::binary(VarBinArray::from_iter(
+    [b"alpha".as_slice(), b"beta", b"gamma", b"delta", b"epsilon"].map(Some),
+    DType::Binary(Nullability::NonNullable),
+))]
+#[case::binary_nullable(VarBinArray::from_iter(
+    [Some(b"foo".as_slice()), None, Some(b"bar"), None, Some(b"baz")],
+    DType::Binary(Nullability::Nullable),
+))]
+#[case::single(VarBinArray::from_iter(
+    ["single element"].map(Some),
+    DType::Utf8(Nullability::NonNullable),
+))]
+#[case::empty_strings(VarBinArray::from_iter(
+    ["", "test", "", "hello", ""].map(Some),
+    DType::Utf8(Nullability::NonNullable),
+))]
+fn test_onpair_consistency_and_filter_conformance(
+    #[case] varbin: VarBinArray,
+) -> vortex_error::VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let encoded = compress_onpair(&varbin.into_array(), &mut ctx)?.into_array();
+    test_array_consistency(&encoded, &mut ctx);
+    test_filter_conformance(&encoded, &mut ctx);
+    if encoded.len() > 2 {
+        let sliced = encoded
+            .slice(1..encoded.len() - 1)?
+            .optimize_ctx(&SESSION)?;
+        assert!(sliced.is::<OnPair>());
+        test_array_consistency(&sliced, &mut ctx);
+        test_filter_conformance(&sliced, &mut ctx);
+    }
     Ok(())
 }
 
@@ -664,6 +710,69 @@ fn test_onpair_take_shares_dict() -> vortex_error::VortexResult<()> {
 
     let expected = input.into_array().take(indices)?;
     assert_arrays_eq!(typed.into_array(), expected, &mut ctx);
+    Ok(())
+}
+
+/// The take kernel ignores null indices, so their values may be anything, even out of bounds.
+#[rstest]
+#[case::gather(300, 2_000, 1)]
+#[case::prefix(1_500, 40, 1)]
+#[case::scattered(1_500, 40, 47)]
+#[case::decode_all(1_500, 2_000, 1)]
+fn test_dict_over_onpair_null_indices_out_of_bounds(
+    #[case] len: u32,
+    #[case] range: u32,
+    #[case] stride: u32,
+) -> vortex_error::VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let input = take_input();
+    let arr = compress_onpair(&input.clone().into_array(), &mut ctx)?;
+    let valid = (0..len).map(|i| i % 3 != 0).collect::<Vec<_>>();
+    let selected = (0..len).map(|i| (i % range) * stride);
+    let values = selected
+        .clone()
+        .zip(&valid)
+        .map(|(row, &valid)| if valid { row } else { u32::MAX })
+        .collect::<BufferMut<u32>>();
+    let indices = PrimitiveArray::new(values.freeze(), Validity::from_iter(valid.iter().copied()))
+        .into_array();
+    let dict = DictArray::try_new(indices, arr.into_array())?.into_array();
+
+    let in_bounds = selected
+        .zip(&valid)
+        .map(|(row, &valid)| valid.then_some(row));
+    let expected = input
+        .into_array()
+        .take(PrimitiveArray::from_option_iter(in_bounds).into_array())?;
+    assert_arrays_eq!(dict, expected, &mut ctx);
+    Ok(())
+}
+
+/// A periodic sample can see a single row even when the full take spans the dictionary.
+#[test]
+fn test_dict_over_onpair_with_periodic_indices() -> vortex_error::VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let rows = 16_385u32;
+    let input = VarBinArray::from_iter(
+        (0..rows).map(|row| Some(format!("https://example.com/items/{row}"))),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    let encoded = compress_onpair(&input, &mut ctx)?.into_array();
+
+    for range in [41, rows] {
+        let codes = PrimitiveArray::from_iter((0..rows).map(|i| {
+            if i.is_multiple_of(16) {
+                rows - 1
+            } else {
+                (i % range) * 151 % rows
+            }
+        }))
+        .into_array();
+        let dict = DictArray::try_new(codes.clone(), encoded.clone())?.into_array();
+        assert_arrays_eq!(dict, input.take(codes)?, &mut ctx);
+    }
     Ok(())
 }
 

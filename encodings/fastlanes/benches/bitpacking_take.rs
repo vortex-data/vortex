@@ -19,7 +19,6 @@ use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::arrays::DictArray;
 use vortex_array::arrays::Patched;
 use vortex_array::arrays::PiecewiseSequenceArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -687,97 +686,14 @@ fn bench_piecewise_take(bencher: Bencher, packed: ArrayRef, indices: ArrayRef) {
         });
 }
 
-/// Numeric dictionary decoding with a 512-entry lookup table and 9-bit codes.
+/// Sliced integer telemetry with an outlier every 211 rows, patched by a Patched wrapper over
+/// BitPacked: a million rows, enough that a standalone patch is worth fusing.
 #[divan::bench]
-fn dictionary_packed_codes(bencher: Bencher) {
-    let rows = 65_536u32;
-    let code = |row: u32| (row.wrapping_mul(2_654_435_761) >> 23) as u16;
-    let value = |index: u16| u64::from(index) * 12_001 + 781;
-    let mut ctx = SESSION.create_execution_ctx();
-    let codes = PrimitiveArray::from_iter((0..rows).map(code));
-    let packed = BitPackedData::encode(&codes.into_array(), 9, &mut ctx).unwrap();
-    let values = PrimitiveArray::from_iter((0..512).map(value));
-    let dict = DictArray::try_new(packed.into_array(), values.into_array())
-        .unwrap()
-        .into_array();
-    let result = dict.clone().execute::<PrimitiveArray>(&mut ctx).unwrap();
-    assert!(
-        result
-            .as_slice::<u64>()
-            .iter()
-            .copied()
-            .eq((0..rows).map(code).map(value))
-    );
-    bencher
-        .counter(ItemsCount::new(rows))
-        .with_inputs(|| (dict.clone(), SESSION.create_execution_ctx()))
-        .bench_values(|(dict, mut ctx)| dict.execute::<PrimitiveArray>(&mut ctx).unwrap());
-}
-
-/// The repeated dictionary codes produced by RunEndArray::to_dict.
-#[divan::bench]
-fn dictionary_run_codes(bencher: Bencher) {
-    let runs = 4096u64;
-    let lengths = (0..runs).map(|i| 1 + (i * 7) % 31);
-    let rows = lengths.clone().sum::<u64>() as usize;
-    let indices = PiecewiseSequenceArray::try_new(
-        PrimitiveArray::from_iter(0..runs).into_array(),
-        PrimitiveArray::from_iter(lengths.clone()).into_array(),
-        ConstantArray::new(0u64, runs as usize).into_array(),
-        rows,
-    )
-    .unwrap();
-    let value = |i: u64| i.wrapping_mul(2_654_435_761);
-    let dict = DictArray::try_new(
-        indices.into_array(),
-        PrimitiveArray::from_iter((0..runs).map(value)).into_array(),
-    )
-    .unwrap()
-    .into_array();
-    let result = dict
-        .clone()
-        .execute::<PrimitiveArray>(&mut SESSION.create_execution_ctx())
-        .unwrap();
-    assert!(
-        result.as_slice::<u64>().iter().copied().eq((0..runs)
-            .zip(lengths)
-            .flat_map(|(run, len)| std::iter::repeat_n(value(run), len as usize)))
-    );
-    bencher
-        .counter(ItemsCount::new(rows))
-        .with_inputs(|| (dict.clone(), SESSION.create_execution_ctx()))
-        .bench_values(|(array, mut ctx)| array.execute::<PrimitiveArray>(&mut ctx).unwrap());
-}
-
-/// The two representations share the packed bytes and originate from the same exceptions.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum PatchStorage {
-    Native,
-    Wrapper,
-}
-
-/// Sliced integer telemetry with an outlier every 211 rows, patched by a Patched wrapper.
-#[divan::bench(args = [65_536, 1 << 20])]
-fn patched_packed_decode(bencher: Bencher, rows: u32) {
-    bench_patched_packed(bencher, PatchStorage::Wrapper, rows, 211);
-}
-
-/// The same telemetry with BitPacked's own exceptions.
-#[divan::bench(args = [65_536, 1 << 20])]
-fn native_packed_decode(bencher: Bencher, rows: u32) {
-    bench_patched_packed(bencher, PatchStorage::Native, rows, 211);
-}
-
-/// One wrapper patch in every FastLanes chunk.
-#[divan::bench]
-fn wrapper_one_patch_per_chunk(bencher: Bencher) {
-    bench_patched_packed(bencher, PatchStorage::Wrapper, 1 << 20, 1024);
-}
-
-fn bench_patched_packed(bencher: Bencher, storage: PatchStorage, rows: u32, stride: usize) {
+fn patched_packed_decode(bencher: Bencher) {
+    let rows = 1u32 << 20;
     let mut ctx = SESSION.create_execution_ctx();
     let reading = |row: u32| {
-        if (row as usize).is_multiple_of(stride) {
+        if (row as usize).is_multiple_of(211) {
             rows + row
         } else {
             row.wrapping_mul(2_654_435_761) >> 23
@@ -786,25 +702,21 @@ fn bench_patched_packed(bencher: Bencher, storage: PatchStorage, rows: u32, stri
     let values = PrimitiveArray::from_iter((0..rows).map(reading));
     let native = BitPackedData::encode(&values.into_array(), 9, &mut ctx).unwrap();
     let patches = native.patches().unwrap();
-    let packed = match storage {
-        PatchStorage::Native => native.into_array(),
-        PatchStorage::Wrapper => {
-            let inner = BitPacked::try_new(
-                native.packed().clone(),
-                PType::U32,
-                Validity::NonNullable,
-                None,
-                9,
-                native.len(),
-                native.offset(),
-            )
-            .unwrap();
-            Patched::from_array_and_patches(inner.into_array(), &patches, &mut ctx)
-                .unwrap()
-                .into_array()
-        }
-    };
-    let patched = packed.slice(31..rows as usize - 49).unwrap();
+    let inner = BitPacked::try_new(
+        native.packed().clone(),
+        PType::U32,
+        Validity::NonNullable,
+        None,
+        9,
+        native.len(),
+        native.offset(),
+    )
+    .unwrap();
+    let patched = Patched::from_array_and_patches(inner.into_array(), &patches, &mut ctx)
+        .unwrap()
+        .into_array()
+        .slice(31..rows as usize - 49)
+        .unwrap();
     bencher
         .counter(ItemsCount::new(patched.len()))
         .with_inputs(|| (patched.clone(), SESSION.create_execution_ctx()))

@@ -186,9 +186,8 @@ fn canonicalize_sparse_fixed_size_list(
         });
 }
 
-/// Sparse counters with 1% or 10% observations, optionally missing between observations, whole
-/// or sliced off chunk boundaries.
-#[divan::bench(args = [(100, false, false), (10, true, false), (100, true, true), (10, false, true)])]
+/// Sparse counters with 10% observations and the rows between them missing.
+#[divan::bench(args = [(10, true, false)])]
 fn primitive_patches(bencher: Bencher, (stride, null_fill, sliced): (usize, bool, bool)) {
     let len = 65_536u32;
     let mut ctx = SESSION.create_execution_ctx();
