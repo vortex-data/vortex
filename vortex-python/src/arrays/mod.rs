@@ -251,7 +251,7 @@ impl ArrowExport {
 
         let export_field = match target_field {
             Some(field) => Some(field),
-            None if array.dtype().is_extension() => {
+            None if array.dtype().is_extension() || array.dtype().is_variant() => {
                 let default_field = session()
                     .arrow()
                     .default_arrow_export_field(array.dtype())?;
