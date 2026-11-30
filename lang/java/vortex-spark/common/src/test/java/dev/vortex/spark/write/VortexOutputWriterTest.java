@@ -72,7 +72,7 @@ final class VortexOutputWriterTest {
                     new GenericArrayData(new Object[] {value, null}),
                     new ArrayBasedMapData(new GenericArrayData(new Object[] {value}), new GenericArrayData(new long[] {i}))
                 });
-                writer.write(new GenericInternalRow(new Object[] {row}), 0);
+                writer.write(new GenericInternalRow(new Object[] {i < 9 ? row : null}), 0);
             }
             root.setRowCount(11);
             assertEquals(vector.getBufferSize(), writer.batchBytes());

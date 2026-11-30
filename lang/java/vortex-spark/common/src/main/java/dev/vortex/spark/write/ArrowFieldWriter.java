@@ -135,11 +135,16 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
 
     /** Arrow bytes the values appended since the last {@link #reset} take, nested values included. */
     final long batchBytes() {
-        return bitmapBytes(count) + valueBytes();
+        return batchBytes(count);
+    }
+
+    // Arrow pads every struct child to its parent's length, including trailing null structs.
+    private long batchBytes(int slots) {
+        return slots == 0 ? 0 : bitmapBytes(slots) + valueBytes(slots);
     }
 
     /** Bytes beyond the validity bitmap: values, offsets and children. */
-    abstract long valueBytes();
+    abstract long valueBytes(int slots);
 
     static long bitmapBytes(int values) {
         return (values + 7L) / 8;
@@ -160,8 +165,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return bitmapBytes(count);
+        long valueBytes(int slots) {
+            return bitmapBytes(slots);
         }
 
         @Override
@@ -176,8 +181,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return count;
+        long valueBytes(int slots) {
+            return slots;
         }
 
         @Override
@@ -192,8 +197,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return 2L * count;
+        long valueBytes(int slots) {
+            return 2L * slots;
         }
 
         @Override
@@ -208,8 +213,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return 4L * count;
+        long valueBytes(int slots) {
+            return 4L * slots;
         }
 
         @Override
@@ -224,8 +229,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return 8L * count;
+        long valueBytes(int slots) {
+            return 8L * slots;
         }
 
         @Override
@@ -240,8 +245,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return 4L * count;
+        long valueBytes(int slots) {
+            return 4L * slots;
         }
 
         @Override
@@ -256,8 +261,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return 8L * count;
+        long valueBytes(int slots) {
+            return 8L * slots;
         }
 
         @Override
@@ -274,8 +279,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return offsetBytes(count) + dataBytes;
+        long valueBytes(int slots) {
+            return offsetBytes(slots) + dataBytes;
         }
 
         @Override
@@ -305,8 +310,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return offsetBytes(count) + dataBytes;
+        long valueBytes(int slots) {
+            return offsetBytes(slots) + dataBytes;
         }
 
         @Override
@@ -329,8 +334,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return 4L * count;
+        long valueBytes(int slots) {
+            return 4L * slots;
         }
 
         @Override
@@ -345,8 +350,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return 8L * count;
+        long valueBytes(int slots) {
+            return 8L * slots;
         }
 
         @Override
@@ -361,8 +366,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return 8L * count;
+        long valueBytes(int slots) {
+            return 8L * slots;
         }
 
         @Override
@@ -382,8 +387,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return 16L * count;
+        long valueBytes(int slots) {
+            return 16L * slots;
         }
 
         @Override
@@ -406,10 +411,10 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
+        long valueBytes(int slots) {
             long bytes = 0;
             for (ArrowFieldWriter<?> child : children) {
-                bytes += child.batchBytes();
+                bytes += child.batchBytes(slots);
             }
             return bytes;
         }
@@ -443,8 +448,8 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
-            return offsetBytes(count) + elements.batchBytes();
+        long valueBytes(int slots) {
+            return offsetBytes(slots) + elements.batchBytes();
         }
 
         @Override
@@ -478,9 +483,9 @@ abstract class ArrowFieldWriter<V extends FieldVector> {
         }
 
         @Override
-        long valueBytes() {
+        long valueBytes(int slots) {
             // The entries struct has a validity bitmap of its own, one bit per entry.
-            return offsetBytes(count) + bitmapBytes(keys.count) + keys.batchBytes() + values.batchBytes();
+            return offsetBytes(slots) + bitmapBytes(keys.count) + keys.batchBytes() + values.batchBytes();
         }
 
         @Override
