@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Time zones of the timestamp values that DuckDB compares with a zoned Vortex column.
-//!
-//! A DuckDB zoned timestamp is a UTC instant without a time zone, so its values convert to Vortex
-//! timestamps in `UTC`. A Vortex column keeps the time zone it was written with, and Vortex only
-//! compares timestamps of the same time zone. Both sides hold UTC instants, so a value takes the
-//! time zone of the column it is compared with.
-
 use std::sync::Arc;
 
 use vortex::dtype::DType;
@@ -19,8 +12,8 @@ use vortex::expr::traversal::NodeExt;
 use vortex::expr::traversal::Transformed;
 use vortex::extension::datetime::AnyTemporal;
 use vortex::extension::datetime::TemporalMetadata;
-use vortex::scalar::Scalar;
 use vortex::functions::dynamic::DynamicComparison;
+use vortex::scalar::Scalar;
 use vortex::scalar_fn::builtin::literal::Literal;
 
 /// Gives the timestamp literals and dynamic values in `expr` the time zone of the zoned timestamp
@@ -40,9 +33,7 @@ pub(super) fn align_time_zones(expr: Expression, scope: &DType) -> VortexResult<
         };
 
         if let Some(options) = node.as_opt::<DynamicComparison>() {
-            // The dtype of the dynamic value cannot be read here. DuckDB's values convert in
-            // `UTC`, so a column in `UTC` needs no new comparison.
-            if time_zone(&zoned) == Some("UTC") {
+            if aligned_dtype(options.dtype(), &zoned).is_none() {
                 return Ok(Transformed::no(node));
             }
             let (operator, default) = (options.operator(), options.default());
@@ -128,10 +119,10 @@ mod tests {
     use vortex::extension::datetime::TimeUnit;
     use vortex::extension::datetime::Timestamp;
     use vortex::extension::datetime::TimestampOptions;
-    use vortex::scalar::Scalar;
-    use vortex::scalar::ScalarValue;
     use vortex::functions::between::BetweenOptions;
     use vortex::functions::between::StrictComparison;
+    use vortex::scalar::Scalar;
+    use vortex::scalar::ScalarValue;
 
     use super::align_time_zones;
 
