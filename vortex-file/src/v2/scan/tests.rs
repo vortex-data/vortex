@@ -158,6 +158,70 @@ fn lists(rows: std::ops::Range<i32>) -> VortexResult<ArrayRef> {
     .into_array())
 }
 
+/// An engine's byte partitions of a scan whose projection reads long lists are cut on the scan's
+/// chunks, finer than row blocks, so a file of few blocks still gives every partition rows. The
+/// filter never moves them: partitions opened with different filters still tile the file.
+#[rstest]
+#[case::lists(root(), None, 10)]
+#[case::filtered_lists(root(), Some(gt(get_item("ints", root()), lit(5_000i32))), 10)]
+#[case::no_list(get_item("ints", root()), None, 3)]
+#[case::list_in_the_filter_only(
+    get_item("ints", root()),
+    Some(is_null(get_item("lists", root()))),
+    3
+)]
+#[tokio::test]
+async fn long_list_projections_cut_partitions_on_their_chunks(
+    #[case] projection: Expression,
+    #[case] filter: Option<Expression>,
+    #[case] with_rows: usize,
+) -> VortexResult<()> {
+    let (rows, list_len, partitions) = (20_000u64, 256u64, 16u64);
+    let mut ctx = SESSION.create_execution_ctx();
+    let lists = ListArray::try_new(
+        Buffer::from_iter((0..rows * list_len).map(|element| (element % 7) as u8)).into_array(),
+        Buffer::from_iter((0..=rows).map(|row| row * list_len)).into_array(),
+        Validity::from_iter((0..rows).map(|row| row % 7 != 0)),
+        &mut ctx,
+    )?;
+    let ints = Buffer::from_iter(0..rows as i32).into_array();
+    let input = StructArray::from_fields(&[("ints", ints), ("lists", lists.into_array())])?;
+    let dtype = input.dtype().clone();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, input.into_array().to_array_stream())
+        .await?;
+    let file_size = buf.len() as u64;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let scan = ScanBuilder::new(SESSION.clone(), file.scan_file())
+        .with_projection(projection.bind(&dtype)?)
+        .with_some_filter(filter.map(|filter| filter.bind(&dtype)).transpose()?)
+        .prepare()?;
+    let partition_rows: Vec<_> = (0..partitions)
+        .map(|partition| {
+            scan.partition_row_range(
+                file_size * partition / partitions..file_size * (partition + 1) / partitions,
+                file_size,
+            )
+        })
+        .collect();
+    assert_eq!(partition_rows[0].start, 0);
+    assert_eq!(partition_rows[partition_rows.len() - 1].end, rows);
+    for pair in partition_rows.windows(2) {
+        assert_eq!(pair[0].end, pair[1].start);
+    }
+    assert_eq!(
+        partition_rows
+            .iter()
+            .filter(|rows| !rows.is_empty())
+            .count(),
+        with_rows
+    );
+    Ok(())
+}
+
 /// A file whose list column is written as a list layout, which the V2 scan reads under filters
 /// and row ranges.
 #[rstest]

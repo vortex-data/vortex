@@ -26,6 +26,8 @@ pub use crate::execution::cache::ScanCache;
 pub use crate::execution::cache::WeakScanCache;
 use crate::execution::io::segment_ranges;
 use crate::execution::list_rows_per_chunk;
+use crate::execution::partition_block_rows;
+pub use crate::execution::partition_row_range;
 use crate::execution::rows_per_chunk;
 use crate::plan::Eval;
 use crate::plan::ListPack;
@@ -181,7 +183,11 @@ impl ScanBuilder {
             }
         };
         let values = cache.values();
-        let list_chunk_rows = list_chunk_rows(&projection, filter.as_deref(), row_count)?;
+        let (projected_list_rows, list_chunk_rows) =
+            list_chunk_rows(&projection, filter.as_deref(), row_count)?;
+        // Partitions opened at different times may hold different filters, so their grid is that
+        // of the lists the projection reads.
+        let partition_block_rows = partition_block_rows(projected_list_rows);
         let chunk_rows = if let Some(rows) = list_chunk_rows {
             rows
         } else if let Some(rows) = filtered_chunk_rows {
@@ -208,12 +214,14 @@ impl ScanBuilder {
             row_offset: self.row_offset,
             values,
             chunk_rows,
+            partition_block_rows,
         })
     }
 }
 
-/// The rows of a chunk of a scan whose projection or filter reads lists, sized by the elements
-/// those lists hold over the file. `None` for a scan that reads no list.
+/// The rows of a chunk of a scan that reads lists, sized by the elements those lists hold over
+/// the file: first for the lists the projection reads alone, then for those the projection or
+/// the filter reads. `None` where no list is read.
 #[expect(
     clippy::mutable_key_type,
     reason = "plans hash by address, which building their lazy children never changes"
@@ -222,17 +230,19 @@ fn list_chunk_rows(
     projection: &PlanRef,
     filter: Option<&FilterPlans>,
     row_count: u64,
-) -> VortexResult<Option<usize>> {
+) -> VortexResult<(Option<usize>, Option<usize>)> {
+    let rows = |lists: &[u64]| {
+        (row_count > 0 && !lists.is_empty())
+            .then(|| list_rows_per_chunk(row_count, lists.iter().sum()))
+    };
     let mut lists = Vec::new();
     let mut seen = FxHashSet::default();
-    let predicates = filter.into_iter().flat_map(|filter| filter.predicates());
-    for plan in std::iter::once(projection).chain(predicates) {
+    list_elements(projection, &mut seen, &mut lists)?;
+    let projected = rows(&lists);
+    for plan in filter.into_iter().flat_map(|filter| filter.predicates()) {
         list_elements(plan, &mut seen, &mut lists)?;
     }
-    if row_count == 0 || lists.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(list_rows_per_chunk(row_count, lists.iter().sum())))
+    Ok((projected, rows(&lists)))
 }
 
 /// Collects the elements the lists of every [`ListPack`] under `plan` hold in all, each list

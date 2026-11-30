@@ -56,7 +56,6 @@ use vortex::layout::LayoutReader;
 use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
-use vortex::layout::scan::v2::partition_row_range;
 use vortex::layout::segments::SegmentSource;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
@@ -500,21 +499,33 @@ impl FileOpener for VortexOpener {
                     // one applies it again, so the scan may stop evaluating one that rejects
                     // almost nothing.
                     .with_skip_unselective_dynamic(true);
-                // Every partition maps the same byte boundary to the same row boundary.
-                let mut rows = match byte_range {
-                    Some(bytes) => {
-                        partition_row_range(bytes, file.object_meta.size, vxf.row_count())
-                    }
-                    None => 0..vxf.row_count(),
-                };
-                let selection = file
+                let has_selection = if let Some(selection) = file
                     .extensions
                     .get::<VortexAccessPlan>()
-                    .and_then(VortexAccessPlan::selection);
+                    .and_then(VortexAccessPlan::selection)
+                {
+                    builder = builder.with_selection(selection.clone());
+                    true
+                } else {
+                    false
+                };
+                let handle = vxf.session().handle();
+                // Lowering and planning a wide file is real CPU: it runs where compute runs. Every
+                // partition of the file plans from the same cache.
+                let scan = handle
+                    .spawn_cpu(move || builder.prepare())
+                    .await
+                    .map_err(|e| exec_datafusion_err!("Failed to plan Vortex scan: {e}"))?;
+                // Every partition maps the same byte boundary to the same row boundary, on the
+                // grid of the scan's chunks.
+                let mut rows = match byte_range {
+                    Some(bytes) => scan.partition_row_range(bytes, file.object_meta.size),
+                    None => 0..vxf.row_count(),
+                };
                 // Without a filter or a selection every row is output, so a limit is the first
                 // rows of the partition and the scan reads only those.
                 if unfiltered
-                    && selection.is_none()
+                    && !has_selection
                     && let Some((limit, _)) = &native_limit
                 {
                     rows.end = rows.end.min(rows.start.saturating_add(*limit));
@@ -522,16 +533,7 @@ impl FileOpener for VortexOpener {
                 if rows.is_empty() {
                     return Ok(stream::empty().boxed());
                 }
-                builder = builder.with_row_range(rows);
-                if let Some(selection) = selection {
-                    builder = builder.with_selection(selection.clone());
-                }
-                let handle = vxf.session().handle();
-                // Lowering and planning a wide file is real CPU: it runs where compute runs.
-                let scan = handle
-                    .spawn_cpu(move || builder.prepare())
-                    .await
-                    .map_err(|e| exec_datafusion_err!("Failed to plan Vortex scan: {e}"))?;
+                let scan = scan.with_row_range(rows);
                 let driver = match scan_concurrency {
                     Some(concurrency) => ScanDriver::new(handle, concurrency, has_output_ordering),
                     None => ScanDriver::with_budget(handle, chunk_budget, has_output_ordering),
@@ -906,6 +908,7 @@ mod tests {
     use vortex::io::VortexWrite;
     use vortex::io::object_store::ObjectStoreWrite;
     use vortex::layout::scan::metrics::ScanMetrics;
+    use vortex::layout::scan::v2::partition_row_range;
     use vortex::metrics::DefaultMetricsRegistry;
     use vortex::metrics::MetricValue;
     use vortex::scan::selection::Selection;
