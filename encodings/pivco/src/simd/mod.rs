@@ -888,6 +888,51 @@ fn pack_flat_codes_tail_scalar(
     }
 }
 
+/// Packs 64 `0/1` bytes (each byte must be strictly `0` or `1`) into one `u64` bitmask in `O(1)`
+/// SIMD / SWAR instructions.
+#[inline]
+pub(crate) fn pack_64_bytes01(chunk64: &[u8]) -> u64 {
+    let chunk64 = &chunk64[..64];
+    debug_assert!(chunk64.iter().all(|&b| b <= 1));
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `cfg` guarantees NEON and `chunk64.len() == 64`.
+        return unsafe { neon::pack_64_bytes01_neon(chunk64) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86::features().avx2 {
+            // SAFETY: Runtime CPUID verified `avx2` and `chunk64.len() == 64`.
+            return unsafe { x86::pack_64_bytes01_avx2(chunk64) };
+        }
+    }
+    #[allow(unreachable_code)]
+    pack_64_bytes01_scalar(chunk64)
+}
+
+#[inline]
+pub(crate) fn pack_64_bytes01_scalar(chunk64: &[u8]) -> u64 {
+    let mut out = 0u64;
+    for blk in 0..8 {
+        let base = blk * 8;
+        let word = u64::from_le_bytes([
+            chunk64[base],
+            chunk64[base + 1],
+            chunk64[base + 2],
+            chunk64[base + 3],
+            chunk64[base + 4],
+            chunk64[base + 5],
+            chunk64[base + 6],
+            chunk64[base + 7],
+        ]);
+        // Each byte is `0` or `1`: bit `8*k` * `1 << (56 - 7*k)` lands at bit `56 + k`,
+        // with strictly zero cross-lane carry into bits `56..64`.
+        let byte_bits = ((word & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080)) >> 56;
+        out |= byte_bits << (blk * 8);
+    }
+    out
+}
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon;
 #[cfg(target_arch = "x86_64")]

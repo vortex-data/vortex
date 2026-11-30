@@ -4,14 +4,13 @@
 //! [`Pivco`] array definition, [`PivcoData`] encapsulated operations, [`VTable`],
 //! [`ValidityVTable`], and [`OperationsVTable`].
 
-#![cfg_attr(test, expect(clippy::cast_possible_truncation))]
+#![expect(clippy::cast_possible_truncation)]
 
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::mem::MaybeUninit;
-#[cfg(test)]
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -39,6 +38,7 @@ use vortex_array::match_each_integer_ptype;
 use vortex_array::require_validity;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::OperationsVTable;
 use vortex_array::vtable::VTable;
@@ -46,6 +46,7 @@ use vortex_array::vtable::ValidityVTable;
 use vortex_array::vtable::child_to_validity;
 use vortex_array::vtable::validity_to_child;
 use vortex_buffer::Alignment;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
@@ -62,9 +63,11 @@ use crate::codec::MAX_BLOCK_SHIFT;
 use crate::codec::MIN_BLOCK_SHIFT;
 use crate::codec::PivcoBlockOffset;
 use crate::codec::PivcoOptions;
+use crate::codec::RankPredicate;
 use crate::codec::block_header_stride;
 use crate::codec::encode_primitive_slice;
 use crate::codec::validate_block_headers;
+use crate::pow2_bin::encode_pow2_bin;
 use crate::pow2_bin::max_nonneg_u64;
 use crate::pow2_bin::sym_max_value;
 use crate::tree::EMPTY_TREE_BYTES;
@@ -129,6 +132,14 @@ pub struct PivcoData {
     raw_bits: BufferHandle,
 }
 
+/// Result of evaluating a direct spine-walking constant comparison on [`PivcoData`].
+pub(crate) enum ConstantCompareResult {
+    /// Constant boolean result for all valid elements.
+    Constant(bool),
+    /// Per-element packed bitmap result.
+    Bits(BitBuffer),
+}
+
 /// Host-pinned reusable multi-block decoder for a [`PivcoData`] chunk.
 pub(crate) struct PivcoBlockDecoder<'a> {
     reader: BlockReader<'a>,
@@ -164,6 +175,16 @@ impl<'a> PivcoBlockDecoder<'a> {
             dst_slice,
             map_out,
         )
+    }
+
+    /// Decodes a single element `(block_idx, pos_in_block)` via top-down `O(depth)` point access.
+    #[inline]
+    pub(crate) fn decode_value_at(
+        &self,
+        block_idx: usize,
+        pos_in_block: usize,
+    ) -> VortexResult<u64> {
+        self.reader.decode_value_at(block_idx, pos_in_block)
     }
 }
 
@@ -726,7 +747,6 @@ impl PivcoData {
         Ok(PrimitiveArray::new(out.freeze(), validity))
     }
 
-    #[cfg(test)]
     pub(crate) fn slice(&self, len: usize, range: Range<usize>) -> VortexResult<Self> {
         let block_shift = self.block_shift;
         let block_values = 1usize << block_shift;
@@ -759,82 +779,149 @@ impl PivcoData {
             self.last_block_len
         };
 
+        // Metadata-only `SliceReduce`: trim only `block_headers` in O(1) without reading
+        // `block_headers` or touching `tree_payload` / `raw_bits`. `PivcoPlugin::serialize`
+        // trims and rebases payloads via `host_trim`.
         let stride = block_header_stride(has_extra_bits);
-        let (new_headers, new_tree_payload, new_raw_bits, new_tree_base, new_raw_base) =
-            if self.is_on_host() {
-                let hdr_host = self.block_headers.as_host();
-                let first_hdr =
-                    PivcoBlockOffset::read_at(hdr_host.as_ref(), first_block, has_extra_bits);
-                let end_hdr =
-                    PivcoBlockOffset::read_at(hdr_host.as_ref(), end_block, has_extra_bits);
-
-                let new_headers = BufferHandle::new_host(hdr_host.slice_with_alignment(
-                    first_block * stride..(end_block + 1) * stride,
-                    Alignment::of::<u32>(),
-                ));
-
-                let old_tree_base = self.tree_base_offset as usize;
-                let rel_tree_start = (first_hdr.tree_byte_offset as usize) - old_tree_base;
-                let rel_tree_end = (end_hdr.tree_byte_offset as usize) - old_tree_base;
-                let new_tree_payload = BufferHandle::new_host(
-                    self.tree_payload
-                        .as_host()
-                        .slice_with_alignment(rel_tree_start..rel_tree_end, Alignment::of::<u32>()),
-                );
-                let new_tree_base = first_hdr.tree_byte_offset;
-
-                let (new_raw_bits, new_raw_base) = if has_extra_bits {
-                    let old_raw_base = self.raw_base_word_offset as usize;
-                    let rel_raw_start = ((first_hdr.raw_word_offset as usize) - old_raw_base) * 8;
-                    let rel_raw_end = ((end_hdr.raw_word_offset as usize) - old_raw_base) * 8;
-                    (
-                        BufferHandle::new_host(self.raw_bits.as_host().slice_with_alignment(
-                            rel_raw_start..rel_raw_end,
-                            Alignment::of::<u64>(),
-                        )),
-                        first_hdr.raw_word_offset,
-                    )
-                } else {
-                    (
-                        BufferHandle::new_host(
-                            ByteBufferMut::with_capacity_aligned(0, Alignment::of::<u64>())
-                                .freeze(),
-                        ),
-                        0,
-                    )
-                };
-                (
-                    new_headers,
-                    new_tree_payload,
-                    new_raw_bits,
-                    new_tree_base,
-                    new_raw_base,
-                )
-            } else {
-                // Zero-sync device `SliceReduce`: trim only `block_headers` in O(1) without
-                // reading or copying device-resident `tree_payload` / `raw_bits`.
-                (
-                    self.block_headers
-                        .slice(first_block * stride..(end_block + 1) * stride),
-                    self.tree_payload.clone(),
-                    self.raw_bits.clone(),
-                    self.tree_base_offset,
-                    self.raw_base_word_offset,
-                )
-            };
+        let new_headers = self
+            .block_headers
+            .slice(first_block * stride..(end_block + 1) * stride);
 
         Self::try_new_with_cached_tree_bytes(
             block_shift,
             new_offset,
             new_last_block_len,
-            new_tree_base,
-            new_raw_base,
+            self.tree_base_offset,
+            self.raw_base_word_offset,
             Arc::clone(&self.tree),
             Arc::clone(&self.tree_bytes),
             new_headers,
-            new_tree_payload,
-            new_raw_bits,
+            self.tree_payload.clone(),
+            self.raw_bits.clone(),
         )
+    }
+
+    pub(crate) fn compare_constant_u64(
+        &self,
+        len: usize,
+        rhs_u64: u64,
+        operator: CompareOperator,
+    ) -> VortexResult<Option<ConstantCompareResult>> {
+        if !self.is_on_host() {
+            return Ok(None);
+        }
+        let tree = &self.tree;
+        match operator {
+            CompareOperator::Eq | CompareOperator::NotEq => {
+                let negate = operator == CompareOperator::NotEq;
+                let (sym, ebits, _) = encode_pow2_bin(rhs_u64);
+                let rank = tree.sym_to_rank[usize::from(sym)];
+                let sym_present = tree
+                    .rank_to_sym
+                    .get(usize::from(rank))
+                    .is_some_and(|&s| s == sym);
+
+                if !sym_present {
+                    // Even for `rhs_u64 >= 32` (`ebits > 0`), if its `Pow2-Bin` bucket is completely
+                    // absent from the chunk's tree, `Eq` is 100% `false` in `O(1)`.
+                    return Ok(Some(ConstantCompareResult::Constant(negate)));
+                }
+
+                // Direct spine-walking equality when `ebits == 0` (`rhs_u64 < 32`).
+                if ebits == 0 {
+                    if tree.rank_to_sym.len() == 1 {
+                        return Ok(Some(ConstantCompareResult::Constant(!negate)));
+                    }
+                    let reader = self.block_reader(len)?;
+                    let bits = reader.evaluate_spine_predicate(RankPredicate::Eq(rank), negate)?;
+                    return Ok(Some(ConstantCompareResult::Bits(bits)));
+                }
+
+                Ok(None)
+            }
+            CompareOperator::Lt
+            | CompareOperator::Lte
+            | CompareOperator::Gt
+            | CompareOperator::Gte => {
+                // Normalize all 4 ordering ops on `u >= 0` to `(u < threshold) ^ negate`.
+                let (threshold, negate) = match operator {
+                    CompareOperator::Lt => {
+                        if rhs_u64 == 0 {
+                            return Ok(Some(ConstantCompareResult::Constant(false)));
+                        }
+                        (rhs_u64, false)
+                    }
+                    CompareOperator::Gte => {
+                        if rhs_u64 == 0 {
+                            return Ok(Some(ConstantCompareResult::Constant(true)));
+                        }
+                        (rhs_u64, true)
+                    }
+                    CompareOperator::Lte => {
+                        if rhs_u64 == u64::MAX {
+                            return Ok(Some(ConstantCompareResult::Constant(true)));
+                        }
+                        (rhs_u64 + 1, false)
+                    }
+                    CompareOperator::Gt => {
+                        if rhs_u64 == u64::MAX {
+                            return Ok(Some(ConstantCompareResult::Constant(false)));
+                        }
+                        (rhs_u64 + 1, true)
+                    }
+                    _ => unreachable!(),
+                };
+
+                if !tree.is_order_preserving {
+                    // Even in `Huffman` mode, `u < 1` (`u == 0`) or `u >= 1` (`u != 0`) is an exact
+                    // `sym == 0` spine query.
+                    if threshold == 1 {
+                        let rank0 = tree.sym_to_rank[0];
+                        let has_zero = tree
+                            .rank_to_sym
+                            .get(usize::from(rank0))
+                            .is_some_and(|&s| s == 0);
+                        if !has_zero {
+                            return Ok(Some(ConstantCompareResult::Constant(negate)));
+                        }
+                        if tree.rank_to_sym.len() == 1 {
+                            return Ok(Some(ConstantCompareResult::Constant(!negate)));
+                        }
+                        let reader = self.block_reader(len)?;
+                        let bits =
+                            reader.evaluate_spine_predicate(RankPredicate::Eq(rank0), negate)?;
+                        return Ok(Some(ConstantCompareResult::Bits(bits)));
+                    }
+                    return Ok(None);
+                }
+
+                // In `OrderPreserving` mode (`rank_to_sym` strictly sorted):
+                let (target_sym, _ebits, target_raw) = encode_pow2_bin(threshold);
+                let split_rank = tree.rank_to_sym.partition_point(|&s| s < target_sym) as u8;
+                let target_sym_present = tree
+                    .rank_to_sym
+                    .get(usize::from(split_rank))
+                    .is_some_and(|&s| s == target_sym);
+
+                // `u < threshold` is 100% decided by `rank < split_rank` whenever EITHER:
+                // 1. `target_raw == 0` (every `threshold <= 32` AND every Pow2-Bin boundary), OR
+                // 2. `target_sym` is absent from this chunk's active alphabet.
+                if target_raw == 0 || !target_sym_present {
+                    if split_rank == 0 {
+                        return Ok(Some(ConstantCompareResult::Constant(negate)));
+                    }
+                    if usize::from(split_rank) == tree.rank_to_sym.len() {
+                        return Ok(Some(ConstantCompareResult::Constant(!negate)));
+                    }
+                    let reader = self.block_reader(len)?;
+                    let bits =
+                        reader.evaluate_spine_predicate(RankPredicate::Lt(split_rank), negate)?;
+                    return Ok(Some(ConstantCompareResult::Bits(bits)));
+                }
+
+                Ok(None)
+            }
+        }
     }
 
     /// `log2(block_values)` in `10..=13`.

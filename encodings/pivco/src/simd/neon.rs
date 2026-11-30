@@ -36,6 +36,7 @@ use core::arch::aarch64::vld1q_u8;
 use core::arch::aarch64::vmovn_u16;
 use core::arch::aarch64::vmvn_u8;
 use core::arch::aarch64::vpaddlq_u8;
+use core::arch::aarch64::vpaddq_u8;
 use core::arch::aarch64::vqtbl1q_u8;
 use core::arch::aarch64::vqtbl2_u8;
 use core::arch::aarch64::vqtbl2q_u8;
@@ -60,6 +61,7 @@ use core::arch::aarch64::vst1q_u8;
 use core::arch::aarch64::vst2q_u8;
 use core::arch::aarch64::vst4q_u8;
 use core::arch::aarch64::vtbl1_u8;
+use core::arch::aarch64::vtstq_u8;
 use core::arch::aarch64::vzip1q_u8;
 use core::arch::aarch64::vzip2q_u8;
 
@@ -683,4 +685,28 @@ pub(super) unsafe fn unpack_flat_d6_neon(
         idx += 8;
     }
     unpack_flat_tail_scalar(6, idx, len, packed, c2s, out);
+}
+
+pub(super) static BIT_WEIGHTS_16: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+/// Packs 64 `0/1` bytes into one `u64` bitmask using 4x16B pairwise reduction.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn pack_64_bytes01_neon(chunk64: &[u8]) -> u64 {
+    let ptr = chunk64.as_ptr();
+    let vone = vdupq_n_u8(1);
+    let vweights = unsafe { vld1q_u8(BIT_WEIGHTS_16.as_ptr()) };
+    let v0 = unsafe { vld1q_u8(ptr) };
+    let v1 = unsafe { vld1q_u8(ptr.add(16)) };
+    let v2 = unsafe { vld1q_u8(ptr.add(32)) };
+    let v3 = unsafe { vld1q_u8(ptr.add(48)) };
+    let w0 = vandq_u8(vtstq_u8(v0, vone), vweights);
+    let w1 = vandq_u8(vtstq_u8(v1, vone), vweights);
+    let w2 = vandq_u8(vtstq_u8(v2, vone), vweights);
+    let w3 = vandq_u8(vtstq_u8(v3, vone), vweights);
+    let t0 = vpaddq_u8(w0, w1);
+    let t1 = vpaddq_u8(w2, w3);
+    let u0 = vpaddq_u8(t0, t1);
+    let packed = vget_low_u8(vpaddq_u8(u0, u0));
+    vget_lane_u64::<0>(vreinterpret_u64_u8(packed))
 }
