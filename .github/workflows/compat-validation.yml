@@ -2,7 +2,7 @@ name: Compat Validation
 
 on:
   schedule:
-    - cron: "0 6 * * 1"  # Monday 6am UTC
+    - cron: "0 */6 * * *"  # Every 6 hours UTC
   workflow_call:
     inputs:
       mode:
@@ -10,6 +10,16 @@ on:
         required: true
         default: "all"
         type: string
+      ref:
+        description: "Commit to check; empty checks the commit the run started from"
+        required: false
+        type: string
+        default: ""
+      check_editions:
+        description: "Also run edition write + oldest-reader checks"
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
     inputs:
       mode:
@@ -20,12 +30,17 @@ on:
         options:
           - last
           - all
+      check_editions:
+        description: "Also run edition write + oldest-reader checks"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   compat-test:
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=compat-validation', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-west-2') || 'us-east-1'))
+          && format('runs-on={0}/runner=amd64-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=compat-validation', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
           || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
@@ -35,11 +50,23 @@ jobs:
             with:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: ./.github/actions/setup-prebuild
+            with:
+              ref: ${{ inputs.ref }}
+      - id: setup
+        uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: ${{ github.repository == 'vortex-data/vortex' && 'true' || 'false' }}
       - name: Run compat tests
+        env:
+          MODE: ${{ inputs.mode || (github.event_name == 'schedule' && 'all' || 'last') }}
         run: |
-          MODE="${{ inputs.mode || 'last' }}"
-          uv run vortex-test/compat-gen/scripts/compat.py check \
+          uv run vortex-test/compat-gen/scripts/compat.py --profile ci check \
             --mode "$MODE"
+      - name: Run edition compat tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (inputs.check_editions || github.event_name == 'schedule') }}
+        run: |
+          if ! grep -q "check-editions" vortex-test/compat-gen/scripts/compat.py; then
+            echo "Skipping edition compat tests: checked-out ref predates check-editions"
+            exit 0
+          fi
+          uv run vortex-test/compat-gen/scripts/compat.py --profile ci check-editions

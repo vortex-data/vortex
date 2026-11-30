@@ -14,9 +14,9 @@ use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
-use vortex_array::expr::Expression;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
 use vortex_layout::scan::metrics::ScanUsage;
@@ -153,6 +153,11 @@ impl VortexFile {
     /// Statistics can be used for query optimization and data exploration.
     pub fn file_stats(&self) -> Option<&FileStatistics> {
         self.footer.statistics()
+    }
+
+    /// The user-defined metadata segments loaded for this file.
+    pub(crate) fn metadata(&self) -> &Arc<HashMap<String, ByteBuffer>> {
+        &self.metadata
     }
 
     /// Returns the user-defined metadata segments loaded for this file.

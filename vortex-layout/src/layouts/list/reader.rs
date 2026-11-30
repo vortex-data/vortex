@@ -19,12 +19,13 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::expr::BoundExpression;
-use vortex_array::expr::root;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_expr::ArrayExprExt;
+use vortex_expr::BoundExpression;
+use vortex_expr::root;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -223,7 +224,7 @@ impl ListReader {
     ) -> VortexResult<ArrayFuture> {
         // Crop to the smallest contiguous row range containing every selected list.
         let Some(selected_rows) = selected_row_range(&mask) else {
-            let empty = Canonical::empty(expr.dtype()).into_array();
+            let empty = Canonical::try_empty(expr.dtype())?.into_array();
             return Ok(async move { Ok(empty) }.boxed());
         };
 
@@ -633,13 +634,13 @@ mod tests {
     use vortex_array::arrays::ListViewArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::expr::Expression;
-    use vortex_array::expr::cast;
-    use vortex_array::expr::gt;
-    use vortex_array::expr::is_not_null;
-    use vortex_array::expr::is_null;
-    use vortex_array::expr::lit;
     use vortex_buffer::buffer;
+    use vortex_expr::Expression;
+    use vortex_expr::cast;
+    use vortex_expr::gt;
+    use vortex_expr::is_not_null;
+    use vortex_expr::lit;
+    use vortex_functions::expr::is_null;
     use vortex_functions::expr::list_length;
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;

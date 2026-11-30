@@ -111,6 +111,7 @@ arrow-buffer = "60.1.0"
 arrow-cast = "60.1.0"
 arrow-data = "60.1.0"
 arrow-ipc = "60.1.0"
+arrow-ord = "60.1.0"
 arrow-row = "60.1.0"
 arrow-schema = "60.1.0"
 arrow-select = "60.1.0"
@@ -161,8 +162,8 @@ datafusion-sqllogictest = { version = "56.0.0" }
 divan = { package = "codspeed-divan-compat", version = "6.0.0" }
 enum-iterator = "2.0.0"
 env_logger = "0.11"
-fastlanes = { version = "0.8.2", features = ["runtime"] }
-fearless_simd = "1.0.0"
+fastlanes = { version = "0.8.3", features = ["runtime"] }
+fearless_simd = "1.2.0"
 fearless_simd_macros = "0.1.0"
 flatbuffers = "25.2.10"
 fsst-rs = "0.7.0"
@@ -171,8 +172,8 @@ fuzzy-matcher = "0.3"
 geo = "0.31.0"
 geo-traits = "0.3.0"
 geo-types = "0.7.19"
-geoarrow = "0.9.0"
-geoarrow-cast = "0.9.0"
+geoarrow = "0.10.0"
+geoarrow-cast = "0.10.0"
 geozero = { version = "0.14", default-features = false, features = [
     "with-geo",
     "with-wkb",
@@ -228,10 +229,10 @@ prost = "0.14"
 prost-build = "0.14"
 prost-types = "0.14"
 protox = "0.9.1"
-pyo3 = { version = "0.29.0" }
-pyo3-bytes = "0.7"
-pyo3-log = "0.13.0"
-pyo3-object_store = "0.12.0"
+pyo3 = { version = "0.30.1" }
+pyo3-bytes = "0.8"
+pyo3-log = "0.13.5"
+pyo3-object_store = "0.13.0"
 quote = "1.0.44"
 rand = "0.10.3"
 rand_distr = "0.6"
@@ -474,12 +475,22 @@ debug = false
 debug-assertions = true
 incremental = false
 
+# Speeds up unzipping DuckDB in vortex-duckdb's build script.
+[profile.ci.package.zip]
+opt-level = 3
+
+[profile.ci.package.flate2]
+opt-level = 3
+
+[profile.ci.package.zlib-rs]
+opt-level = 3
+
+[profile.ci.package.miniz_oxide]
+opt-level = 3
+
+[profile.ci.package.crc32fast]
+opt-level = 3
+
 # This improved build times significantly for default common cases that we use locally
 [profile.dev.package.vortex-fastlanes]
 debug = false
-
-[patch.crates-io]
-geoarrow = { version = "=0.9.0", git = "https://github.com/geoarrow/geoarrow-rs", rev = "ff61a948ac890b0e3071edd68825d081c4d06ac8" }
-geoarrow-array = { version = "=0.9.0", git = "https://github.com/geoarrow/geoarrow-rs", rev = "ff61a948ac890b0e3071edd68825d081c4d06ac8" }
-geoarrow-cast = { version = "=0.9.0", git = "https://github.com/geoarrow/geoarrow-rs", rev = "ff61a948ac890b0e3071edd68825d081c4d06ac8" }
-geoarrow-schema = { version = "=0.9.0", git = "https://github.com/geoarrow/geoarrow-rs", rev = "ff61a948ac890b0e3071edd68825d081c4d06ac8" }

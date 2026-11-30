@@ -8,6 +8,7 @@ mod ctx;
 pub use ctx::CompressorContext;
 pub use ctx::MAX_CASCADE;
 
+mod encoded;
 pub(crate) mod estimate;
 mod exclusion;
 use std::fmt;
@@ -15,6 +16,14 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+pub use encoded::Child;
+pub use encoded::ChildDecision;
+pub use encoded::ChildKind;
+pub use encoded::ChildPolicy;
+pub use encoded::ChildRequest;
+pub use encoded::Encoded;
+pub use encoded::EncodedChildren;
+pub use encoded::EncodedCtor;
 pub use estimate::CompressionEstimate;
 pub use estimate::DeferredEstimate;
 pub use estimate::EstimateFn;
@@ -28,6 +37,7 @@ use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 
 use crate::CascadingCompressor;
 use crate::stats::ArrayAndStats;
@@ -57,26 +67,24 @@ impl fmt::Display for SchemeId {
 /// A single compression encoding that the [`CascadingCompressor`] can select from.
 ///
 /// The compressor evaluates every registered scheme whose [`matches`] returns `true` for a given
-/// array, picks the one with the highest [`expected_compression_ratio`], and calls [`compress`] on
+/// array, picks the one with the highest [`expected_compression_ratio`], and calls [`encode`] on
 /// the winner.
 ///
-/// One of the key features of the compressor in this crate is that schemes may "cascade". A
-/// scheme's [`compress`] can call back into the compressor via
-/// [`CascadingCompressor::compress_child`] to compress child or transformed arrays, building up
-/// multiple encoding layers (e.g. frame-of-reference and then bit-packing).
+/// One of the key features of the compressor in this crate is that schemes may "cascade": the
+/// children of an encoding are compressed in turn, building up multiple encoding layers (e.g.
+/// frame-of-reference and then bit-packing).
 ///
-/// # Scheme IDs
+/// # Children
 ///
-/// Every scheme has a globally unique name returned by [`scheme_name`]. The [`SchemeExt::id`]
-/// method (auto-implemented, cannot be overridden) wraps that name in an opaque [`SchemeId`] used
-/// for equality, hashing, and exclusion rules (see below).
+/// A scheme does not compress its children itself. [`encode`] returns an [`Encoded`], which lists
+/// the children to compress, the children to keep as they are, and a constructor; the compressor
+/// compresses the children and calls the constructor. Every child is compressed unless the scheme
+/// explicitly keeps it, and a scheme that stores a validity registers it, so validity is
+/// compressed too. In debug builds the compressor rejects a built array that holds a canonical
+/// array the scheme did not register.
 ///
-/// # Cascading and children
-///
-/// Schemes that produce child arrays for further compression must declare [`num_children`] > 0.
-/// Each child should be identified by a stable index. Cascading schemes should use
-/// [`CascadingCompressor::compress_child`] to compress each child array, which handles cascade
-/// level / budget tracking and context management automatically.
+/// Each child compressed with [`Child::new`] gets a stable index, recorded with the scheme in the
+/// cascade history. Exclusion rules refer to children by these indices.
 ///
 /// No scheme may appear twice in a cascade (descendant) chain (enforced by the compressor). This
 /// keeps the search space a tree.
@@ -96,6 +104,9 @@ impl fmt::Display for SchemeId {
 ///
 /// # Implementing a scheme
 ///
+/// A scheme implements [`encode`]. The deprecated [`compress`], which compresses the children
+/// itself, remains only for schemes written before `encode`.
+///
 /// [`expected_compression_ratio`] should return
 /// `CompressionEstimate::Deferred(DeferredEstimate::Sample)` when a cheap heuristic is not
 /// available, asking the compressor to estimate via sampling. Implementors should return an
@@ -111,10 +122,10 @@ impl fmt::Display for SchemeId {
 ///
 /// [`scheme_name`]: Scheme::scheme_name
 /// [`matches`]: Scheme::matches
+/// [`encode`]: Scheme::encode
 /// [`compress`]: Scheme::compress
 /// [`expected_compression_ratio`]: Scheme::expected_compression_ratio
 /// [`stats_options`]: Scheme::stats_options
-/// [`num_children`]: Scheme::num_children
 /// [`descendant_exclusions`]: Scheme::descendant_exclusions
 /// [`ancestor_exclusions`]: Scheme::ancestor_exclusions
 pub trait Scheme: AsDynScheme + Debug + Send + Sync {
@@ -128,7 +139,7 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     ///
     /// Every declared ID must be permitted for the scheme to be used. Cascaded children are
     /// compressed by other schemes, which declare their own IDs, so only arrays constructed
-    /// directly by [`compress`](Scheme::compress) belong here. Canonical arrays the scheme
+    /// directly by [`encode`](Scheme::encode) belong here. Canonical arrays the scheme
     /// merely rearranges do not need to be declared.
     ///
     /// For most encodings this is the in-memory encoding ID. An encoding with several wire
@@ -160,7 +171,9 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// Schemes to exclude from specific children's subtrees (push direction).
     ///
     /// Each rule says: "when I cascade through child Y, do not use scheme X anywhere in that
-    /// subtree." Only meaningful when [`num_children`](Scheme::num_children) > 0.
+    /// subtree." Only meaningful for schemes that register children with [`Child::new`].
+    /// Structural container boundaries (such as structs, lists, list views, and maps) start a
+    /// fresh root context for their children, offsets, and sizes, so exclusions do not cross them.
     fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
         Vec::new()
     }
@@ -185,6 +198,25 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// The default is `0`, which charges the sample for every byte it produced.
     fn fixed_nbytes(&self, _compressed: &ArrayRef) -> u64 {
         0
+    }
+
+    /// Number of independent fixed-cost chunks the scheme writes for `data`, used to scale
+    /// [`Scheme::fixed_nbytes`] from the sample to the full array.
+    ///
+    /// Defaults to `1` (a single fixed table paid once for the whole array). Schemes whose fixed
+    /// metadata repeats per chunk of valid values (such as Pco's per-chunk tANS tables) return
+    /// their physical chunk count from `data`'s validity so the estimator scales the sample's
+    /// average per-chunk fixed overhead by physical chunks rather than logical rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if computing the chunk count (such as counting valid values) fails.
+    fn fixed_nbytes_chunks(
+        &self,
+        _data: &ArrayAndStats,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        Ok(1)
     }
 
     /// Cheaply estimate the compression ratio for this scheme on the given array.
@@ -220,18 +252,51 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
         _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate;
 
-    /// Compress the array using this scheme.
+    /// Encodes the array with this scheme, leaving its children for the compressor.
+    ///
+    /// Register every child of the result in [`Encoded::compress`], or in [`Encoded::keep`] to
+    /// leave it uncompressed, and register the encoding's own validity with
+    /// [`Encoded::with_validity`].
+    ///
+    /// Every scheme should implement this. The default makes the compressor call the deprecated
+    /// [`compress`](Self::compress) instead, so that schemes written before `encode` keep working.
     ///
     /// # Errors
     ///
-    /// Returns an error if compression fails.
+    /// Returns an error if encoding fails.
+    fn encode(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: &CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        Ok(Encoded::uses_compress())
+    }
+
+    /// Compresses the array using this scheme, compressing its children itself.
+    ///
+    /// The compressor calls this only for a scheme that does not implement
+    /// [`encode`](Self::encode).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if compression fails. The default always returns an error, since the
+    /// scheme then implements neither this nor `encode`.
+    #[deprecated(
+        note = "implement `Scheme::encode` instead, which leaves the children to the compressor"
+    )]
     fn compress(
         &self,
-        compressor: &CascadingCompressor,
-        data: &ArrayAndStats,
-        compress_ctx: CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef>;
+        _compressor: &CascadingCompressor,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        vortex_bail!(
+            "scheme {} implements neither Scheme::encode nor Scheme::compress",
+            self.scheme_name()
+        )
+    }
 }
 
 impl PartialEq for dyn Scheme {

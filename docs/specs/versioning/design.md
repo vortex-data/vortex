@@ -234,6 +234,21 @@ format, and reader version.
 6. **Recorded reader requirements are sound.** Each recorded origin version supplies readers for
    every member of the edition, but applications must register those implementations to use them.
 
+The `core` editions frozen before these rules were checked have known exceptions. The recorded
+minimum of `core2025.06.0` was corrected once, from `0.40.0` to `0.42.0`. Some files that the
+current writer produces under earlier frozen `core` editions cannot be read identically by the
+recorded minimum version:
+
+- Writer-side wire-format incompatibilities under `core2025.*`: FSST's 3-buffer format, RunEnd over
+  `utf8`, BitPacked's `patch_chunk_offsets` child, narrow DecimalByteParts MSP storage, Pco format
+  v4, Zstd null-skipping lengths, and Struct validity-child ordering.
+- Old-reader Arrow-export and canonicalization bugs: timezone-aware timestamps (`0.36.0`, `0.42.0`),
+  `i256` decimals and sparse `utf8` (`0.36.0`), and `keys_sorted` metadata dropped during Arrow
+  export (`0.85.0` for `core2026.08.2`/`core2026.08.3`).
+
+`vortex-test/compat-gen/accepted-edition-failures.json` lists the grandfathered exceptions, and the
+compatibility check fails if a new one appears or a listed one starts passing.
+
 Together, these rules establish the relationship:
 
 ```text
@@ -254,7 +269,8 @@ indefinitely. Drafts have no recorded minimum version or frozen guarantee, and t
 change or be removed. A format intended for `core` can progress to `preview` for broader testing,
 then to `core` for default use. Promotion preserves its wire ID and interpretation. The
 [registry instructions](editions.md#format-testing-and-promotion) cover promotion, freezing, and
-recording the minimum version.
+recording the minimum version. Before a format is promoted, its contract should follow the
+[wire contract guidelines](wire-contracts.md) so later versions can extend it safely.
 
 ## Compression
 

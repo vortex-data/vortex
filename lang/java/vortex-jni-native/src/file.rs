@@ -227,7 +227,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readMetadata(
     options: JObject,
 ) -> jobject {
     try_or_throw(&mut env, |env| {
-        let session = unsafe { session_ref(session_ptr) };
+        let session = unsafe { session_ref(session_ptr) }?;
         let file = open_uri_file(env, session, &uri, &options, true)?;
         metadata_to_java(env, metadata_segments(&file))
     })
@@ -248,7 +248,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readMetadataFromReadable(
     length: jlong,
 ) -> jobject {
     try_or_throw(&mut env, |env| {
-        let session = unsafe { session_ref(session_ptr) };
+        let session = unsafe { session_ref(session_ptr) }?;
         let file = open_readable_file(env, session, &readable, &name, length, true)?;
         metadata_to_java(env, metadata_segments(&file))
     })
@@ -274,7 +274,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readStatistics(
     options: JObject,
 ) -> jobject {
     try_or_throw(&mut env, |env| {
-        let session = unsafe { session_ref(session_ptr) };
+        let session = unsafe { session_ref(session_ptr) }?;
         let file = open_uri_file(env, session, &uri, &options, false)?;
         let statistics = read_column_statistics(&file)?;
         Ok(column_statistics_to_java(env, file.footer(), statistics)?.into_raw())
@@ -295,7 +295,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readStatisticsFromReadabl
     length: jlong,
 ) -> jobject {
     try_or_throw(&mut env, |env| {
-        let session = unsafe { session_ref(session_ptr) };
+        let session = unsafe { session_ref(session_ptr) }?;
         let file = open_readable_file(env, session, &readable, &name, length, false)?;
         let statistics = read_column_statistics(&file)?;
         Ok(column_statistics_to_java(env, file.footer(), statistics)?.into_raw())
@@ -322,7 +322,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_splitsFromReadable(
     columns: JObjectArray,
 ) -> jlongArray {
     try_or_throw(&mut env, |env| {
-        let session = unsafe { session_ref(session_ptr) };
+        let session = unsafe { session_ref(session_ptr) }?;
         let file = open_readable_file(env, session, &readable, &name, length, false)?;
 
         let field_mask = scanned_fields(env, &columns, &file)?;
@@ -381,7 +381,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_listFiles(
     options: JObject,
 ) -> jobject {
     try_or_throw(&mut env, |env| {
-        let session = unsafe { session_ref(session_ptr) };
+        let session = unsafe { session_ref(session_ptr) }?;
         let root_path: String = path.try_to_string(env)?;
         let url = parse_uri_or_path(&root_path)?;
 
@@ -428,7 +428,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_delete(
     options: JObject,
 ) {
     try_or_throw(&mut env, |env| {
-        let session = unsafe { session_ref(session_ptr) };
+        let session = unsafe { session_ref(session_ptr) }?;
         let mut delete_uris = Vec::new();
 
         let num_uris = uris.len(env)?;

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import textwrap
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -23,6 +24,7 @@ class CrashInfo:
     normalized_message: str
     message_hash: str
     crash_type: str
+    harness_output: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -304,11 +306,10 @@ _MAX_RAW_TRACE_LINES = 40
 
 def _truncate_trace(raw: str) -> str:
     """Truncate a raw stack trace to _MAX_RAW_TRACE_LINES."""
-    lines = raw.splitlines()
-    if len(lines) <= _MAX_RAW_TRACE_LINES:
-        return raw
+    lines = textwrap.dedent(raw).splitlines()
     kept = lines[:_MAX_RAW_TRACE_LINES]
-    kept.append(f"   ... ({len(lines) - _MAX_RAW_TRACE_LINES} more frames truncated)")
+    if len(lines) > _MAX_RAW_TRACE_LINES:
+        kept.append(f"... ({len(lines) - _MAX_RAW_TRACE_LINES} more frames truncated)")
     return "\n".join(kept)
 
 
@@ -406,6 +407,7 @@ def extract_crash_info(log_path: str | Path, crash_path: str | Path | None = Non
     stack_frames = extract_stack_frames(log_content)
     stack_trace_raw = extract_stack_trace_raw(log_content)
     debug_output = extract_debug_output(log_content)
+    harness = re.search(r"^Running: .*\n((?:.*\n)*?)thread .* panicked at", log_content, re.M)
 
     # Compute hashes
     stack_trace_hash = compute_hash("\n".join(stack_frames[:5]))
@@ -432,4 +434,5 @@ def extract_crash_info(log_path: str | Path, crash_path: str | Path | None = Non
         normalized_message=normalized_msg,
         message_hash=message_hash,
         crash_type=crash_type,
+        harness_output=harness.group(1).strip() if harness else "",
     )

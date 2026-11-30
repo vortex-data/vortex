@@ -111,11 +111,12 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType::I32;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::root;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
+    use vortex_expr::ArrayExprExt;
+    use vortex_expr::lit;
+    use vortex_expr::root;
     use vortex_functions::expr::list_contains;
     use vortex_functions::expr::list_contains_opts;
     use vortex_functions::list_contains::ListContainsOptions;
@@ -237,6 +238,7 @@ mod tests {
 
         let sql = ListContainsOptions {
             sql_null_semantics: true,
+            ..Default::default()
         };
         let result = array
             .apply(&list_contains_opts(lit(set), root(), sql))
@@ -299,7 +301,10 @@ mod tests {
         let expr = list_contains_opts(
             lit(list_scalar),
             root(),
-            ListContainsOptions { sql_null_semantics },
+            ListContainsOptions {
+                sql_null_semantics,
+                ..Default::default()
+            },
         )
         .bind(seq.dtype())?
         .optimize_recursive()?;

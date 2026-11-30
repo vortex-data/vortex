@@ -25,7 +25,6 @@ dependencies {
     errorprone(libs.errorprone.core)
     errorprone(libs.nopen.checker)
 
-    implementation(libs.guava)
     compileOnly(libs.errorprone.annotations)
     compileOnly(libs.nopen.annotations)
     api(libs.roaringbitmap)
@@ -93,9 +92,8 @@ tasks.withType<Test>().all {
     )
 }
 
-// shade guava and arrow dependencies
+// shade arrow and jackson dependencies
 tasks.withType<ShadowJar> {
-    relocate("com.google.common", "dev.vortex.relocated.com.google.common")
     relocate("org.apache.arrow", "dev.vortex.relocated.org.apache.arrow") {
         // exclude C Data Interface since JNI cannot be relocated
         exclude("org.apache.arrow.c.jni.JniWrapper")
@@ -133,7 +131,9 @@ val libExt =
 // bundled resources always use the `lib` prefix so that NativeLoader can build one name.
 val bundledLibraryName = "libvortex_jni$libExt"
 val cargoLibraryName = if (osShortName == "win") "vortex_jni$libExt" else bundledLibraryName
-val nativeLibrary = rustWorkspaceDir.resolve("target/debug/$cargoLibraryName")
+val isCi = System.getenv("CI") == "true"
+val cargoProfileDir = if (isCi) "ci" else "debug"
+val nativeLibrary = rustWorkspaceDir.resolve("target/$cargoProfileDir/$cargoLibraryName")
 val nativeLibraryDir = "src/main/resources/native/$osShortName-$osArch"
 
 val buildJniLibrary =
@@ -148,7 +148,11 @@ val buildJniLibrary =
 
         workingDir = rustWorkspaceDir
         executable = "cargo"
-        args("build", "--package", "vortex-jni")
+        if (isCi) {
+            args("build", "--profile", "ci", "--locked", "--package", "vortex-jni")
+        } else {
+            args("build", "--package", "vortex-jni")
+        }
     }
 
 tasks.register<Copy>("makeTestFiles") {

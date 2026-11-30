@@ -407,6 +407,7 @@ impl ArrayKernels {
     /// The executor invokes registered kernels in registration order before falling through to
     /// later registered kernels for the same key. `parent` is usually the parent array's encoding
     /// id. For `ScalarFnArray`, it is the scalar function id, for example `Cast.id()`.
+    /// Kernels registered under [`AnyScalarFn::id`] run after the function-specific kernels.
     ///
     /// If kernels have already been registered for the same pair, this kernel is appended after
     /// them; registering for an existing key cannot override built-in kernels installed earlier.
@@ -518,6 +519,24 @@ impl Deref for KernelSession {
 
     fn deref(&self) -> &ArrayKernels {
         &self.kernels
+    }
+}
+
+#[cfg(any(test, feature = "_test-harness"))]
+impl KernelSession {
+    pub fn retain(&self, mut keep: impl FnMut(&dyn Debug) -> bool) -> Self {
+        let mut reduce_parent = ParentReduceKernels::clone(&self.kernels.reduce_parent.load());
+        for kernels in reduce_parent.kernels.values_mut() {
+            *kernels = kernels.iter().filter(|k| keep(k)).copied().collect();
+        }
+        let mut execute_parent = ParentExecutionKernels::clone(&self.kernels.execute_parent.load());
+        for kernels in execute_parent.values_mut() {
+            *kernels = kernels.iter().filter(|k| keep(k)).cloned().collect();
+        }
+        let this = Self::empty();
+        this.kernels.reduce_parent.store(Arc::new(reduce_parent));
+        this.kernels.execute_parent.store(Arc::new(execute_parent));
+        this
     }
 }
 
