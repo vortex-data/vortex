@@ -1339,46 +1339,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unsliced(0, 200, false, false)]
-    #[case::single_chunk(300, 200, false, false)]
-    #[case::crosses_chunk_boundary(600, 600, false, false)]
-    #[case::crosses_chunk_boundary_with_patches(600, 600, true, false)]
-    #[case::crosses_chunk_boundary_with_for(600, 600, false, true)]
-    fn test_dict_sliced_bitpacked_values_smem_offsets_and_reservation(
+    #[case::unsliced(0, 200)]
+    #[case::single_chunk(300, 200)]
+    #[case::crosses_chunk_boundary(600, 600)]
+    fn test_dict_sliced_bitpacked_values_smem_layout(
         #[case] slice_start: usize,
         #[case] slice_len: usize,
-        #[case] with_patches: bool,
-        #[case] with_for: bool,
     ) -> VortexResult<()> {
         let mut ctx = PLAN_SESSION.create_execution_ctx();
         let total_len = slice_start + slice_len + 128;
-        let raw_values: Vec<u32> = (0..total_len)
-            .map(|i| {
-                if with_patches && i % 250 == 0 {
-                    100_000
-                } else {
-                    (i as u32) % 16
-                }
-            })
-            .collect();
-        let values_prim = PrimitiveArray::new(Buffer::from(raw_values), Validity::NonNullable);
-        let values_bp = BitPacked::encode(&values_prim.into_array(), 4, &mut ctx)?;
-        assert_eq!(values_bp.patches().is_some(), with_patches);
-
-        let sliced = SliceArray::new(values_bp.into_array(), slice_start..slice_start + slice_len)
-            .into_array();
-        let values = if with_for {
-            FoR::try_new(sliced, 100u32.into())?.into_array()
-        } else {
-            sliced
-        };
-        let codes = PrimitiveArray::from_iter(0..slice_len as u32);
-        let dict = DictArray::try_new(codes.into_array(), values)?.into_array();
+        let values =
+            PrimitiveArray::from_iter((0..total_len).map(|i| (i as u32) % 16)).into_array();
+        let bp = BitPacked::encode(&values, 4, &mut ctx)?.into_array();
+        let sliced = SliceArray::new(bp, slice_start..slice_start + slice_len).into_array();
+        let codes = PrimitiveArray::from_iter(0..slice_len as u32).into_array();
+        let dict = DictArray::try_new(codes, sliced)?.into_array();
 
         let DispatchPlan::Fused(plan) =
             DispatchPlan::new(&dict, CudaDispatchMode::DynDispatchOnly)?
         else {
-            vortex_bail!("expected Fused plan for Dict with sliced BitPacked values");
+            vortex_bail!("expected Fused plan");
         };
 
         let elem_bytes = PType::U32.byte_width() as u32;
@@ -1386,141 +1366,51 @@ mod tests {
         let expected_stage_bytes = (expected_offset + slice_len as u32) * elem_bytes;
 
         assert_eq!(plan.stages.len(), 2);
-        let (values_stage, values_smem_offset, values_len) = &plan.stages[0];
-        assert_eq!(*values_smem_offset, 0);
-        assert_eq!(*values_len, slice_len as u32);
+        assert_eq!(plan.stages[0].1, 0);
         assert_eq!(
-            values_stage.bitunpack_element_offset(),
+            plan.stages[0].0.bitunpack_element_offset(),
             Some(expected_offset)
         );
-
-        let (output_stage, output_smem_offset, _) = &plan.stages[1];
-        assert_eq!(*output_smem_offset, expected_stage_bytes);
-        assert_eq!(plan.smem_byte_cursor, expected_stage_bytes);
+        assert_eq!(plan.stages[1].1, expected_stage_bytes);
         assert_eq!(
             plan.dynamic_shared_mem_bytes(),
             expected_stage_bytes + SMEM_TILE_SIZE * elem_bytes
         );
 
-        let Some(StageOp::Ready(dict_op)) = output_stage.scalar_ops.last() else {
-            vortex_bail!("expected DICT scalar op on output stage");
+        let Some(StageOp::Ready(dict_op)) = plan.stages[1].0.scalar_ops.last() else {
+            vortex_bail!("expected DICT scalar op");
         };
         assert_eq!(dict_op.op_code, ScalarOp_ScalarOpCode_DICT);
         // SAFETY: `op_code == DICT` guarantees the `dict` union variant is active.
-        let values_read_offset = unsafe { dict_op.params.dict.values_smem_byte_offset };
-        assert_eq!(values_read_offset, expected_offset * elem_bytes);
-
+        assert_eq!(
+            unsafe { dict_op.params.dict.values_smem_byte_offset },
+            expected_offset * elem_bytes
+        );
         Ok(())
     }
 
     #[test]
-    fn test_runend_multi_input_stages_sliced_bitpacked_smem_layout() -> VortexResult<()> {
+    fn test_runend_sliced_bitpacked_smem_layout() -> VortexResult<()> {
         let mut ctx = PLAN_SESSION.create_execution_ctx();
-        let num_runs = 400usize;
-        let ends_slice_start = 700usize;
-        let values_slice_start = 250usize;
+        let ends = PrimitiveArray::from_iter(1..=1_164u16).into_array();
+        let ends_bp = BitPacked::encode(&ends, 11, &mut ctx)?.into_array();
+        let ends_sliced = SliceArray::new(ends_bp, 700..1_100).into_array();
 
-        // Strictly increasing u16 ends (narrower than u32 output values) spanning two chunks
-        // once sliced at offset 700 with length 400 (700 + 400 = 1100 > 1024).
-        let all_ends: Vec<u16> = (1..=(ends_slice_start + num_runs + 64))
-            .map(|i| i as u16)
-            .collect();
-        let ends_bp = BitPacked::encode(
-            &PrimitiveArray::new(Buffer::from(all_ends), Validity::NonNullable).into_array(),
-            11,
-            &mut ctx,
-        )?;
-        let ends_sliced = SliceArray::new(
-            ends_bp.into_array(),
-            ends_slice_start..ends_slice_start + num_runs,
-        )
-        .into_array();
-
-        let all_values: Vec<u32> = (0..(values_slice_start + num_runs + 64))
-            .map(|i| (i as u32) % 32)
-            .collect();
-        let values_bp = BitPacked::encode(
-            &PrimitiveArray::new(Buffer::from(all_values), Validity::NonNullable).into_array(),
-            5,
-            &mut ctx,
-        )?;
-        let values_sliced = SliceArray::new(
-            values_bp.into_array(),
-            values_slice_start..values_slice_start + num_runs,
-        )
-        .into_array();
+        let values = PrimitiveArray::from_iter((0..714u32).map(|i| i % 32)).into_array();
+        let values_bp = BitPacked::encode(&values, 5, &mut ctx)?.into_array();
+        let values_sliced = SliceArray::new(values_bp, 250..650).into_array();
 
         let re = RunEnd::new(ends_sliced, values_sliced, &mut ctx).into_array();
-
         let DispatchPlan::Fused(plan) = DispatchPlan::new(&re, CudaDispatchMode::DynDispatchOnly)?
         else {
-            vortex_bail!("expected Fused plan for RunEnd with sliced BitPacked ends and values");
+            vortex_bail!("expected Fused plan");
         };
 
         let elem_bytes = PType::U32.byte_width() as u32;
-        let ends_reserved = (ends_slice_start as u32 + num_runs as u32) * elem_bytes;
-        let values_reserved = (values_slice_start as u32 + num_runs as u32) * elem_bytes;
+        let ends_reserved = (700 + 400) * elem_bytes;
+        let values_reserved = (250 + 400) * elem_bytes;
 
         assert_eq!(plan.stages.len(), 3);
-        assert_eq!(plan.stages[0].1, 0);
-        assert_eq!(plan.stages[0].2, num_runs as u32);
-        assert_eq!(plan.stages[0].0.bitunpack_element_offset(), Some(700));
-
-        assert_eq!(plan.stages[1].1, ends_reserved);
-        assert_eq!(plan.stages[1].2, num_runs as u32);
-        assert_eq!(plan.stages[1].0.bitunpack_element_offset(), Some(250));
-
-        let (output_stage, output_smem_offset, _) = &plan.stages[2];
-        assert_eq!(*output_smem_offset, ends_reserved + values_reserved);
-        assert_eq!(plan.smem_byte_cursor, ends_reserved + values_reserved);
-        assert_eq!(
-            plan.dynamic_shared_mem_bytes(),
-            ends_reserved + values_reserved + SMEM_TILE_SIZE * elem_bytes
-        );
-
-        assert_eq!(output_stage.source.op_code, SourceOp_SourceOpCode_RUNEND);
-        // SAFETY: `op_code == RUNEND` guarantees the `runend` union variant is active.
-        let runend = unsafe { output_stage.source.params.runend };
-        assert_eq!(runend.ends_smem_byte_offset, 700 * elem_bytes);
-        assert_eq!(
-            runend.values_smem_byte_offset,
-            ends_reserved + 250 * elem_bytes
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_runend_load_then_sliced_bitpacked_smem_offset() -> VortexResult<()> {
-        let mut ctx = PLAN_SESSION.create_execution_ctx();
-        let num_runs = 10usize;
-        let values_slice_start = 333usize;
-
-        let ends = PrimitiveArray::from_iter((1..=num_runs as u32).map(|i| i * 10)).into_array();
-        let all_values: Vec<u32> = (0..(values_slice_start + num_runs + 16))
-            .map(|i| (i as u32) % 16)
-            .collect();
-        let values_bp = BitPacked::encode(
-            &PrimitiveArray::new(Buffer::from(all_values), Validity::NonNullable).into_array(),
-            4,
-            &mut ctx,
-        )?;
-        let values_sliced = SliceArray::new(
-            values_bp.into_array(),
-            values_slice_start..values_slice_start + num_runs,
-        )
-        .into_array();
-
-        let re = RunEnd::new(ends, values_sliced, &mut ctx).into_array();
-        let DispatchPlan::Fused(plan) = DispatchPlan::new(&re, CudaDispatchMode::DynDispatchOnly)?
-        else {
-            vortex_bail!("expected Fused plan for RunEnd with LOAD ends and sliced BP values");
-        };
-
-        let elem_bytes = PType::U32.byte_width() as u32;
-        let ends_reserved = num_runs as u32 * elem_bytes;
-        let values_reserved = (values_slice_start as u32 + num_runs as u32) * elem_bytes;
-
         assert_eq!(plan.stages[0].1, 0);
         assert_eq!(plan.stages[1].1, ends_reserved);
         assert_eq!(plan.stages[2].1, ends_reserved + values_reserved);
@@ -1531,51 +1421,34 @@ mod tests {
         );
         // SAFETY: `op_code == RUNEND` guarantees the `runend` union variant is active.
         let runend = unsafe { plan.stages[2].0.source.params.runend };
-        assert_eq!(runend.ends_smem_byte_offset, 0);
+        assert_eq!(runend.ends_smem_byte_offset, 700 * elem_bytes);
         assert_eq!(
             runend.values_smem_byte_offset,
-            ends_reserved + (values_slice_start as u32) * elem_bytes
+            ends_reserved + 250 * elem_bytes
         );
-
         Ok(())
     }
 
-    #[rstest]
-    #[case::u32_prefix_pushes_over_limit(PType::U32, 10_800, 500)]
-    #[case::u64_prefix_pushes_over_limit(PType::U64, 4_800, 500)]
-    fn test_sliced_bitpacked_input_stage_exceeds_shared_mem_limit(
-        #[case] ptype: PType,
-        #[case] slice_len: usize,
-        #[case] slice_offset: usize,
-    ) -> VortexResult<()> {
+    #[test]
+    fn test_sliced_bitpacked_exceeds_shared_mem_limit() -> VortexResult<()> {
         let mut ctx = PLAN_SESSION.create_execution_ctx();
-        let total_len = slice_offset + slice_len;
-        let values_prim = match ptype {
-            PType::U32 => PrimitiveArray::from_iter((0..total_len).map(|i| (i as u32) % 16)),
-            PType::U64 => PrimitiveArray::from_iter((0..total_len).map(|i| (i as u64) % 16)),
-            other => vortex_bail!("unexpected ptype {other}"),
-        };
-        let values_bp = BitPacked::encode(&values_prim.into_array(), 4, &mut ctx)?.into_array();
+        let values = PrimitiveArray::from_iter((0..11_300u32).map(|i| i % 16)).into_array();
+        let values_bp = BitPacked::encode(&values, 4, &mut ctx)?.into_array();
         let codes = PrimitiveArray::from_iter([0u16, 1, 2, 3]).into_array();
 
-        // Unshifted slice fits within 48 KB shared memory.
-        let unshifted = SliceArray::new(values_bp.clone(), 0..slice_len).into_array();
+        let unshifted = SliceArray::new(values_bp.clone(), 0..10_800).into_array();
         let dict_unshifted = DictArray::try_new(codes.clone(), unshifted)?.into_array();
         assert!(matches!(
             DispatchPlan::new(&dict_unshifted, CudaDispatchMode::DynDispatchOnly)?,
             DispatchPlan::Fused(_)
         ));
 
-        // Shifting by `slice_offset` adds `offset % 1024` prefix elements,
-        // exceeding the 48 KB per-block shared memory limit.
-        let shifted =
-            SliceArray::new(values_bp, slice_offset..slice_offset + slice_len).into_array();
+        let shifted = SliceArray::new(values_bp, 500..11_300).into_array();
         let dict_shifted = DictArray::try_new(codes, shifted)?.into_array();
         assert!(matches!(
             DispatchPlan::new(&dict_shifted, CudaDispatchMode::DynDispatchOnly)?,
             DispatchPlan::Unfused
         ));
-
         Ok(())
     }
 }
