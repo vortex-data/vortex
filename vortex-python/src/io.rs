@@ -150,7 +150,7 @@ pub fn read_url<'py>(
     let store = store
         .map(|store| store.extract::<AnyVortexStore>())
         .transpose()?;
-    let dataset = open_dataset(py, vec![url.to_string()], store, None, true)?;
+    let dataset = open_dataset(py, vec![url.to_string()], store, None, true, false)?;
     let indices = row_indices(py, indices)?;
     let (indices, row_range) = match (indices, row_range) {
         (Some(indices), Some((start, end))) => {
