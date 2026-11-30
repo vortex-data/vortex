@@ -9,6 +9,7 @@
 use rstest::rstest;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::dtype::DType;
 use crate::dtype::DecimalDType;
@@ -24,6 +25,27 @@ use crate::scalar::DecimalValue;
 use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
 use crate::scalar::decimal_numeric_result_dtype;
+
+#[test]
+#[allow(clippy::mutable_key_type)]
+fn decimal_scalars_differing_only_in_nullability_hash_equal() {
+    let decimal_dtype = DecimalDType::new(5, 2);
+    let non_nullable = Scalar::decimal(
+        DecimalValue::I32(12345),
+        decimal_dtype,
+        Nullability::NonNullable,
+    );
+    let nullable = Scalar::decimal(
+        DecimalValue::I32(12345),
+        decimal_dtype,
+        Nullability::Nullable,
+    );
+    let (non_nullable, nullable) = (non_nullable.as_decimal(), nullable.as_decimal());
+    assert_eq!(non_nullable, nullable);
+
+    let set: HashSet<_> = [non_nullable, nullable].into_iter().collect();
+    assert_eq!(set.len(), 1);
+}
 
 #[rstest]
 #[case::u16_max(
