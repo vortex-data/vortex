@@ -22,9 +22,16 @@ vortex-session = { workspace = true }
 zigzag = { workspace = true }
 
 [dev-dependencies]
+divan = { workspace = true }
 hegeltest = { workspace = true }
+mimalloc = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness-hegel"] }
+vortex-fastlanes = { workspace = true }
+
+[[bench]]
+name = "zigzag_decode"
+harness = false
 
 [lints]
 workspace = true
