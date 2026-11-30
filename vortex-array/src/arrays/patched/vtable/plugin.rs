@@ -15,7 +15,6 @@ use crate::ArrayRef;
 use crate::ArraySerialization;
 use crate::IntoArray;
 use crate::VTable;
-use crate::VortexSessionExecute;
 use crate::arrays::patched::BoolPatchStrategy;
 use crate::arrays::patched::FloatPatchStrategy;
 use crate::arrays::patched::IntegerPatchStrategy;
@@ -24,7 +23,6 @@ use crate::arrays::patched::Patched;
 use crate::arrays::patched::PatchedArrayExt;
 use crate::arrays::patched::PatchedArraySlotsExt;
 use crate::arrays::patched::PatchedSlots;
-use crate::arrays::patched::indices::visit_chunks;
 use crate::dtype::PType;
 use crate::patches::PATCH_CHUNK_SIZE;
 use crate::patches::PatchesMetadata;
@@ -102,7 +100,7 @@ impl ArrayPlugin for Patched {
     fn deserialize(
         &self,
         parts: ArrayDeserialization<'_>,
-        session: &VortexSession,
+        _session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
         vortex_ensure_eq!(parts.serialized_id, VTable::id(self));
         vortex_ensure!(parts.buffers.is_empty());
@@ -141,20 +139,21 @@ impl ArrayPlugin for Patched {
             .ok_or_else(|| vortex_err!("Patch range overflow"))?;
         let chunks = end.div_ceil(PATCH_CHUNK_SIZE) - offset / PATCH_CHUNK_SIZE;
         vortex_ensure_eq!(usize::try_from(metadata.chunk_offsets_len())?, chunks);
+        let indices_dtype = metadata.indices_dtype()?;
+        vortex_ensure_eq!(indices_dtype.as_ptype(), PType::U16);
+        vortex_ensure_eq!(metadata.offset_within_chunk(), 0);
         let children = parts.children;
         let inner = children.get(PatchedSlots::INNER, parts.dtype, parts.len)?;
-        let indices = children.get(
-            PatchedSlots::PATCH_INDICES,
-            &metadata.indices_dtype()?,
-            count,
-        )?;
+        let indices = children.get(PatchedSlots::PATCH_INDICES, &indices_dtype, count)?;
         let values = children.get(PatchedSlots::PATCH_VALUES, parts.dtype, count)?;
-        let offsets = children.get(PatchedSlots::PATCH_CHUNK_OFFSETS, &offsets_dtype, chunks)?;
-        let mut ctx = session.create_execution_ctx();
-        vortex_ensure_eq!(indices.dtype().as_ptype(), PType::U16);
-        vortex_ensure_eq!(metadata.offset_within_chunk(), 0);
-        visit_chunks::<true>(&indices, &offsets, offset, parts.len, &mut ctx, |_, _| {})?;
-        Ok(Self::from_relative(inner, indices, values, offsets, offset, strategy)?.into_array())
+        let offsets = children.get(PatchedSlots::LANE_OFFSETS, &offsets_dtype, chunks)?;
+        // Shape and dtype are cheap to check here. Reading sortedness and bounds here would
+        // decompress the position children even for a metadata-only read with allow_unknown.
+        // The first operation that uses positions validates their contents before indexing.
+        Ok(
+            Self::from_relative(inner, indices, values, offsets, offset, strategy, false)?
+                .into_array(),
+        )
     }
 }
 
@@ -170,6 +169,8 @@ mod tests {
     use crate::ArrayDeserialization;
     use crate::ArrayPlugin;
     use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::array::new_foreign_array;
     use crate::arrays::Patched;
     use crate::dtype::PType;
     use crate::patches::PatchesMetadata;
@@ -223,9 +224,25 @@ mod tests {
             .encode_to_vec()
         };
         assert!(decode(integer(Some(valid)), &children).is_ok());
+        let reject_positions = |children: &[crate::ArrayRef]| {
+            let array = decode(integer(Some(valid)), children).unwrap();
+            assert!(
+                array
+                    .execute_scalar(0, &mut session.create_execution_ctx())
+                    .is_err()
+            );
+        };
         let reject = |bytes| assert!(decode(bytes, &children).is_err());
         for metadata in [
             None,
+            Some(PatchesMetadata::new(
+                2,
+                0,
+                PType::U32,
+                Some(3),
+                Some(PType::U8),
+                None,
+            )),
             Some(patches(0, 3, Some(PType::U8))),
             Some(patches(2051, 3, Some(PType::U8))),
             Some(patches(2, 3, None)),
@@ -250,12 +267,12 @@ mod tests {
         for indices in [[1024u16, 1], [1, 1024], [1, 2050]] {
             let mut malformed = children.clone();
             malformed[1] = buffer![indices[0], indices[1]].into_array();
-            assert!(decode(integer(Some(valid)), &malformed).is_err());
+            reject_positions(&malformed);
         }
         let mut duplicate = children.clone();
         duplicate[1] = buffer![3u16, 3].into_array();
         duplicate[3] = buffer![0u8, 2, 2].into_array();
-        assert!(decode(integer(Some(valid)), &duplicate).is_err());
+        reject_positions(&duplicate);
         let mut absolute = Vec::new();
         absolute.push(0x0a); // field 1, reserved for absolute indices
         let payload = valid.encode_to_vec();
@@ -263,8 +280,30 @@ mod tests {
         absolute.extend(payload);
         absolute.extend([0x10, 0]);
         reject(absolute);
+        session.allow_unknown();
+        let mut opaque = children.clone();
+        opaque[1] = new_foreign_array(
+            "test.unknown_indices".into(),
+            children[1].dtype().clone(),
+            children[1].len(),
+            vec![],
+            vec![],
+            Default::default(),
+        )
+        .unwrap();
+        let array = decode(integer(Some(valid)), &opaque).unwrap();
+        assert!(
+            ArrayPlugin::serialize(&Patched, &array, &session)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            array
+                .execute_scalar(0, &mut session.create_execution_ctx())
+                .is_err()
+        );
         let mut inconsistent = children;
         inconsistent[3] = buffer![0u8, 2, 1].into_array();
-        assert!(decode(integer(Some(valid)), &inconsistent).is_err());
+        reject_positions(&inconsistent);
     }
 }

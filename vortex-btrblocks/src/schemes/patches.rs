@@ -64,7 +64,9 @@ pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResul
     )
 }
 
-/// Patch children and the information needed to rebuild their encoding.
+/// Patches a scheme stores as they are, registered as kept children.
+///
+/// Patches hold the few values an encoding cannot represent, so they are not compressed further.
 pub(crate) enum KeptPatches {
     /// The encoding has no patches.
     None,
@@ -85,7 +87,7 @@ pub(crate) enum KeptPatches {
 }
 
 impl KeptPatches {
-    /// Registers external chunk-relative indices for cascade compression and returns the kept children.
+    /// Returns the arrays of `patches` as kept children of `scheme`, numbered from `index`.
     ///
     /// The patches go in a [`Patched`] array around the encoding when `use_experimental_patches`
     /// is set, and inside the encoding otherwise. `array` is the input that `patches` patch.
@@ -96,7 +98,6 @@ impl KeptPatches {
     pub(crate) fn new(
         scheme: &dyn Scheme,
         index: usize,
-        compress: &mut Vec<Child>,
         array: &ArrayRef,
         patches: Option<Patches>,
         ctx: &mut ExecutionCtx,
@@ -107,10 +108,10 @@ impl KeptPatches {
 
         if use_experimental_patches() {
             let patched = Patched::from_array_and_patches(array.clone(), &patches, ctx)?;
-            compress.push(Child::new(scheme, index, patched.patch_indices().clone()));
             let keep = vec![
-                Child::new(scheme, index + 1, patched.patch_values().clone()),
-                Child::new(scheme, index + 2, patched.patch_chunk_offsets().clone()),
+                Child::new(scheme, index, patched.lane_offsets().clone()),
+                Child::new(scheme, index + 1, patched.patch_indices().clone()),
+                Child::new(scheme, index + 2, patched.patch_values().clone()),
             ];
             return Ok((Self::Patched(patched.into_array()), keep));
         }
@@ -202,18 +203,17 @@ impl KeptPatches {
             }
             Self::Patched(patched) => {
                 let inner = build(None)?;
-                let [patch_indices] = children.compressed()?;
-                let [patch_values, patch_chunk_offsets] = children.kept()?;
+                let [lane_offsets, patch_indices, patch_values] = children.kept()?;
                 let slots = PatchedSlots {
                     inner,
-                    patch_chunk_offsets,
+                    lane_offsets,
                     patch_indices,
                     patch_values,
                 }
                 .into_slots();
                 // SAFETY: the encoding replaces the placeholder, its input, which it matches except
                 // where the patches override it, so the patched values are unchanged; the array
-                // has no statistics yet. Compressing the positions preserves their values.
+                // has no statistics yet. The patches' arrays were kept as they were.
                 unsafe { patched.with_slots(slots) }
             }
         }

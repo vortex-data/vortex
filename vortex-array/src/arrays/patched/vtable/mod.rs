@@ -8,6 +8,8 @@ mod slice;
 #[cfg(test)]
 mod tests;
 
+use std::sync::atomic::Ordering;
+
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
@@ -43,7 +45,8 @@ use crate::arrays::patched::PatchedArraySlotsExt;
 use crate::arrays::patched::PatchedData;
 use crate::arrays::patched::PatchedSlots;
 use crate::arrays::patched::PatchedSlotsView;
-use crate::arrays::patched::indices::visit_chunks;
+use crate::arrays::patched::indices::visit_array_chunks;
+use crate::arrays::patched::indices::visit_positions;
 use crate::block::Block;
 use crate::block::BlockOp;
 use crate::block::Values;
@@ -88,7 +91,7 @@ impl VTable for Patched {
             slots.patch_indices.dtype().is_unsigned_int()
                 && slots.patch_indices.dtype().as_ptype() == PType::U16
         );
-        for positions in [slots.patch_indices, slots.patch_chunk_offsets] {
+        for positions in [slots.patch_indices, slots.lane_offsets] {
             vortex_ensure!(positions.dtype().is_unsigned_int() && !positions.dtype().is_nullable());
         }
         let offset = data.offset;
@@ -96,7 +99,10 @@ impl VTable for Patched {
             .checked_add(len)
             .ok_or_else(|| vortex_err!("Patch range overflow"))?;
         let chunks = end.div_ceil(PATCH_CHUNK_SIZE) - offset / PATCH_CHUNK_SIZE;
-        vortex_ensure_eq!(slots.patch_chunk_offsets.len(), chunks);
+        vortex_ensure_eq!(slots.lane_offsets.len(), chunks);
+        // Safe construction can pair cloned metadata with different children. Validate their
+        // contents on first use, independently of the source array.
+        data.positions_checked.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -146,23 +152,16 @@ impl VTable for Patched {
             let offset = array.offset;
             let bit_offset = output.offset();
             let bytes = output.as_mut_slice();
-            visit_chunks::<false>(
-                array.patch_indices(),
-                array.patch_chunk_offsets(),
-                offset,
-                array.len(),
-                ctx,
-                |base, local| {
-                    let replacements = replacement_bits.slice(first..first + local.len());
-                    first += local.len();
-                    for (&position, value) in local.iter().zip(replacements.iter()) {
-                        let bit = base + usize::from(position) - offset + bit_offset;
-                        let shift = bit % 8;
-                        let byte = &mut bytes[bit / 8];
-                        *byte = (*byte & !(1 << shift)) | (u8::from(value) << shift);
-                    }
-                },
-            )?;
+            visit_array_chunks(array.as_view(), ctx, |base, local| {
+                let replacements = replacement_bits.slice(first..first + local.len());
+                first += local.len();
+                for (&position, value) in local.iter().zip(replacements.iter()) {
+                    let bit = base + usize::from(position) - offset + bit_offset;
+                    let shift = bit % 8;
+                    let byte = &mut bytes[bit / 8];
+                    *byte = (*byte & !(1 << shift)) | (u8::from(value) << shift);
+                }
+            })?;
             return Ok(ExecutionResult::done(
                 BoolArray::new(output.freeze(), validity).into_array(),
             ));
@@ -196,6 +195,9 @@ impl VTable for Patched {
             .execute::<PrimitiveArray>(ctx)?
             .to_buffer::<u16>();
         let offsets = decode_sorted_positions(array.patch_chunk_offsets(), ctx)?;
+        if !array.positions_checked.load(Ordering::Relaxed) {
+            visit_positions(array, &indices, &offsets, |_, _| {})?;
+        }
         let values = array
             .patch_values()
             .clone()

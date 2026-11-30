@@ -14,6 +14,7 @@ use crate::arrays::PrimitiveArray;
 use crate::arrays::patched::Patched;
 use crate::arrays::patched::PatchedArrayExt;
 use crate::arrays::patched::PatchedArraySlotsExt;
+use crate::arrays::patched::indices::ensure_positions;
 use crate::arrays::patched::indices::lower_bound;
 use crate::arrays::slice::SliceKernel;
 use crate::match_each_unsigned_integer_ptype;
@@ -27,6 +28,7 @@ impl SliceKernel for Patched {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let inner = array.inner().slice(range.clone())?.optimize_ctx(ctx)?;
+        ensure_positions(array, ctx)?;
         let first = lower_bound(array, range.start, ctx)?;
         let last = lower_bound(array, range.end, ctx)?;
         if first == last {
@@ -57,8 +59,16 @@ impl SliceKernel for Patched {
             .optimize_ctx(ctx)?;
         let values = array.patch_values().slice(first..last)?.optimize_ctx(ctx)?;
         Ok(Some(
-            Patched::from_relative(inner, indices, values, offsets, offset, array.strategy())?
-                .into_array(),
+            Patched::from_relative(
+                inner,
+                indices,
+                values,
+                offsets,
+                offset,
+                array.strategy(),
+                true,
+            )?
+            .into_array(),
         ))
     }
 }

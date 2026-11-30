@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::atomic::Ordering;
+
 use num_traits::ToPrimitive;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -13,6 +15,7 @@ use crate::ExecutionCtx;
 use crate::arrays::Patched;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::patched::PatchedArrayExt;
 use crate::arrays::patched::PatchedArraySlotsExt;
 use crate::match_each_unsigned_integer_ptype;
 use crate::patches::PATCH_CHUNK_SIZE;
@@ -44,6 +47,42 @@ pub(super) fn chunk_start(
         });
     }
     usize::try_from(&offsets.execute_scalar(chunk, ctx)?)
+}
+
+/// Wire metadata describes the children but cannot prove that their contents are sorted.
+/// Defer executing the position children until an operation first uses them. This also
+/// lets inspection and copying retain unknown encodings without trying to execute them.
+pub(super) fn ensure_positions(
+    array: ArrayView<'_, Patched>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    if !array.positions_checked.load(Ordering::Relaxed) {
+        visit_array_chunks(array, ctx, |_, _| {})?;
+    }
+    Ok(())
+}
+
+pub(super) fn visit_array_chunks(
+    array: ArrayView<'_, Patched>,
+    ctx: &mut ExecutionCtx,
+    visit: impl FnMut(usize, &[u16]),
+) -> VortexResult<()> {
+    let indices = array
+        .patch_indices()
+        .clone()
+        .execute::<PrimitiveArray>(ctx)?;
+    let offsets = array
+        .patch_chunk_offsets()
+        .clone()
+        .execute::<PrimitiveArray>(ctx)?;
+    match_each_unsigned_integer_ptype!(offsets.ptype(), |I| {
+        visit_positions(
+            array,
+            indices.as_slice::<u16>(),
+            offsets.as_slice::<I>(),
+            visit,
+        )
+    })
 }
 
 pub(super) fn lower_bound(
@@ -78,49 +117,44 @@ pub(super) fn lower_bound(
 }
 
 /// Visit each chunk with its physical row origin and local positions.
-pub(super) fn visit_chunks<const VALIDATE: bool>(
-    indices: &ArrayRef,
-    offsets: &ArrayRef,
-    offset: usize,
-    len: usize,
-    ctx: &mut ExecutionCtx,
+pub(super) fn visit_positions(
+    array: ArrayView<'_, Patched>,
+    local: &[u16],
+    starts: &[impl ToPrimitive],
     mut visit: impl FnMut(usize, &[u16]),
 ) -> VortexResult<()> {
-    let indices = indices.clone().execute::<PrimitiveArray>(ctx)?;
-    let local = indices.as_slice::<u16>();
-    let offsets = offsets.clone().execute::<PrimitiveArray>(ctx)?;
-    let end = offset
-        .checked_add(len)
-        .ok_or_else(|| vortex_err!("Patch range overflow"))?;
+    let validate = !array.positions_checked.load(Ordering::Relaxed);
+    let offset = array.offset;
+    let end = offset + array.len(); // Checked when validating the array shape.
     let first_chunk = offset / PATCH_CHUNK_SIZE;
-    vortex_ensure_eq!(offsets.len(), end.div_ceil(PATCH_CHUNK_SIZE) - first_chunk);
-    match_each_unsigned_integer_ptype!(offsets.ptype(), |I| {
-        let starts = offsets.as_slice::<I>();
-        vortex_ensure!(starts.first() == Some(&0));
-        let mut start = 0;
-        let ends = starts
-            .iter()
-            .skip(1)
-            .map(|n| n.to_usize())
-            .chain(std::iter::once(Some(local.len())));
-        for (chunk, stop) in ends.enumerate() {
-            let stop = stop.ok_or_else(|| vortex_err!("Chunk offset exceeds usize"))?;
-            let entries = local
-                .get(start..stop)
-                .ok_or_else(|| vortex_err!("Invalid patch chunk range"))?;
-            let base = (first_chunk + chunk) * PATCH_CHUNK_SIZE;
-            if VALIDATE {
-                vortex_ensure!(entries.is_sorted_by(|a, b| a < b));
-                if let (Some(&first), Some(&last)) = (entries.first(), entries.last()) {
-                    vortex_ensure!(usize::from(last) < PATCH_CHUNK_SIZE);
-                    vortex_ensure!(
-                        base + usize::from(first) >= offset && base + usize::from(last) < end
-                    );
-                }
+    vortex_ensure_eq!(starts.len(), end.div_ceil(PATCH_CHUNK_SIZE) - first_chunk);
+    vortex_ensure!(starts.first().and_then(ToPrimitive::to_usize) == Some(0));
+    let mut start = 0;
+    let ends = starts
+        .iter()
+        .skip(1)
+        .map(|n| n.to_usize())
+        .chain(std::iter::once(Some(local.len())));
+    for (chunk, stop) in ends.enumerate() {
+        let stop = stop.ok_or_else(|| vortex_err!("Chunk offset exceeds usize"))?;
+        let entries = local
+            .get(start..stop)
+            .ok_or_else(|| vortex_err!("Invalid patch chunk range"))?;
+        let base = (first_chunk + chunk) * PATCH_CHUNK_SIZE;
+        if validate {
+            vortex_ensure!(entries.is_sorted_by(|a, b| a < b));
+            if let (Some(&first), Some(&last)) = (entries.first(), entries.last()) {
+                vortex_ensure!(usize::from(last) < PATCH_CHUNK_SIZE);
+                vortex_ensure!(
+                    base + usize::from(first) >= offset && base + usize::from(last) < end
+                );
             }
-            visit(base, entries);
-            start = stop;
         }
-        Ok(())
-    })
+        visit(base, entries);
+        start = stop;
+    }
+    if validate {
+        array.positions_checked.store(true, Ordering::Relaxed);
+    }
+    Ok(())
 }

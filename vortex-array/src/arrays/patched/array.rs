@@ -4,6 +4,8 @@
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
@@ -13,7 +15,7 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 
 use super::indices::local_position;
-use super::indices::visit_chunks;
+use super::indices::visit_array_chunks;
 use crate::Array;
 use crate::ArrayEq;
 use crate::ArrayHash;
@@ -114,10 +116,21 @@ impl PatchStrategy {
 }
 
 /// Scalar metadata accompanying the four child arrays.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Debug)]
 pub struct PatchedData {
     pub(super) offset: usize,
     pub(super) strategy: PatchStrategy,
+    pub(super) positions_checked: AtomicBool,
+}
+
+impl Clone for PatchedData {
+    fn clone(&self) -> Self {
+        Self {
+            offset: self.offset,
+            strategy: self.strategy,
+            positions_checked: AtomicBool::new(self.positions_checked.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl fmt::Display for PatchedData {
@@ -128,13 +141,13 @@ impl fmt::Display for PatchedData {
 
 impl ArrayHash for PatchedData {
     fn array_hash<H: Hasher>(&self, state: &mut H, _mode: EqMode) {
-        self.hash(state);
+        (self.offset, self.strategy).hash(state);
     }
 }
 
 impl ArrayEq for PatchedData {
     fn array_eq(&self, other: &Self, _mode: EqMode) -> bool {
-        self == other
+        self.offset == other.offset && self.strategy == other.strategy
     }
 }
 
@@ -149,25 +162,25 @@ pub struct PatchedSlots {
     /// Replacement values and their validity.
     #[slot(2)]
     pub patch_values: ArrayRef,
-    /// Starting patch position for each physical patch chunk.
+    /// Starting patch position for each physical chunk. The field name is retained for scheme callers.
     #[slot(3)]
-    pub patch_chunk_offsets: ArrayRef,
+    pub lane_offsets: ArrayRef,
 }
 
 /// Access the patch description on an owned or borrowed array.
 pub trait PatchedArrayExt: TypedArrayRef<Patched> {
+    /// Starting patch position for each physical chunk.
+    fn patch_chunk_offsets(&self) -> &ArrayRef {
+        self.as_ref().as_::<Patched>().lane_offsets()
+    }
+
     /// Reconstruct absolute positions for kernels that consume shared `Patches`.
     fn absolute_patches(&self, ctx: &mut ExecutionCtx) -> VortexResult<Patches> {
         let slots = self.as_ref().as_::<Patched>();
         let mut rows = Vec::with_capacity(slots.patch_indices().len());
-        visit_chunks::<false>(
-            slots.patch_indices(),
-            slots.patch_chunk_offsets(),
-            self.offset,
-            self.len(),
-            ctx,
-            |base, local| rows.extend(local.iter().map(|&i| base as u64 + u64::from(i))),
-        )?;
+        visit_array_chunks(slots, ctx, |base, local| {
+            rows.extend(local.iter().map(|&i| base as u64 + u64::from(i)))
+        })?;
         // SAFETY: Patched construction validates sorted positions, value count, and chunk starts.
         // Chunk starts are normalized to this view, including a partial first chunk.
         Ok(unsafe {
@@ -263,6 +276,7 @@ impl Patched {
             offsets,
             offset,
             strategy,
+            true,
         )
     }
 
@@ -273,17 +287,27 @@ impl Patched {
         offsets: ArrayRef,
         offset: usize,
         strategy: PatchStrategy,
+        positions_checked: bool,
     ) -> VortexResult<PatchedArray> {
         let dtype = inner.dtype().clone();
         let len = inner.len();
-        let data = PatchedData { offset, strategy };
+        let data = PatchedData {
+            offset,
+            strategy,
+            positions_checked: AtomicBool::new(false),
+        };
         let slots = PatchedSlots {
             inner,
             patch_indices: indices,
             patch_values: values,
-            patch_chunk_offsets: offsets,
+            lane_offsets: offsets,
         };
-        Array::try_from_parts(ArrayParts::new(Self, dtype, len, data, slots.into_slots()))
+        let array =
+            Array::try_from_parts(ArrayParts::new(Self, dtype, len, data, slots.into_slots()))?;
+        array
+            .positions_checked
+            .store(positions_checked, Ordering::Relaxed);
+        Ok(array)
     }
 }
 
@@ -368,7 +392,7 @@ mod tests {
         assert!(ArrayRef::ptr_eq(&rebuilt.inner, &required));
         assert!(ArrayRef::ptr_eq(&rebuilt.patch_indices, &optional));
         assert!(ArrayRef::ptr_eq(&rebuilt.patch_values, &required));
-        assert!(ArrayRef::ptr_eq(&rebuilt.patch_chunk_offsets, &optional));
+        assert!(ArrayRef::ptr_eq(&rebuilt.lane_offsets, &optional));
         assert_eq!(rebuilt.inner.len(), required.len());
         assert_eq!(rebuilt.patch_values.len(), required.len());
     }

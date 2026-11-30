@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::atomic::Ordering;
+
 use vortex_error::VortexResult;
 
 use crate::ArrayView;
@@ -34,6 +36,7 @@ impl ValidityVTable<Patched> for Patched {
                     array.patch_chunk_offsets().clone(),
                     array.offset,
                     PatchStrategy::Bool(BoolPatchStrategy::Replace),
+                    array.positions_checked.load(Ordering::Relaxed),
                 )?
                 .into_array(),
             )),

@@ -115,19 +115,11 @@ impl BitPackingScheme {
             validity,
         } = BitPacked::into_parts(packed);
 
-        let (mut compress, bit_width) = match bit_widths {
+        let (compress, bit_width) = match bit_widths {
             BitWidths::Global(bw) => (Vec::new(), Some(bw)),
             BitWidths::Blocked(block_offsets) => (vec![Child::new(self, 0, block_offsets)], None),
         };
-        let patch_index = usize::from(self.mode == BitPackingSchemeMode::V2);
-        let (patches, keep) = KeptPatches::new(
-            self,
-            patch_index,
-            &mut compress,
-            data.array(),
-            patches,
-            exec_ctx,
-        )?;
+        let (patches, keep) = KeptPatches::new(self, 1, data.array(), patches, exec_ctx)?;
 
         Ok(Some(
             Encoded::new(compress, keep, move |children, _| {
@@ -194,9 +186,12 @@ impl Scheme for BitPackingScheme {
         }
     }
 
-    /// Children: block offsets in v2, then external patch positions when enabled.
+    /// Children: block offsets=0 in v2 mode.
     fn num_children(&self) -> usize {
-        usize::from(self.mode == BitPackingSchemeMode::V2) + usize::from(use_experimental_patches())
+        match self.mode {
+            BitPackingSchemeMode::V1 => 0,
+            BitPackingSchemeMode::V2 => 1,
+        }
     }
 
     fn expected_compression_ratio(
@@ -215,7 +210,7 @@ impl Scheme for BitPackingScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    /// Children: block offsets=0 in v2 mode; patch children follow.
+    /// Children: block offsets=0 in v2 mode; patches, kept, from 1 on.
     fn encode(
         &self,
         data: &ArrayAndStats,

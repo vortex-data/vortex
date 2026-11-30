@@ -20,6 +20,7 @@ use crate::arrays::patched::PatchedArrayExt;
 use crate::arrays::patched::PatchedArraySlotsExt;
 use crate::arrays::patched::PatchedSlots;
 use crate::arrays::patched::indices::chunk_start;
+use crate::arrays::patched::indices::ensure_positions;
 use crate::arrays::patched::indices::local_position;
 use crate::patches::PATCH_CHUNK_SIZE;
 use crate::scalar::Scalar;
@@ -33,6 +34,7 @@ impl OperationsVTable<Patched> for Patched {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         let array = state.array();
+        ensure_positions(array, ctx)?;
         let (PatchStrategy::Bool(BoolPatchStrategy::Replace)
         | PatchStrategy::Integer(IntegerPatchStrategy::Replace)
         | PatchStrategy::Float(FloatPatchStrategy::Replace)) = array.strategy();
