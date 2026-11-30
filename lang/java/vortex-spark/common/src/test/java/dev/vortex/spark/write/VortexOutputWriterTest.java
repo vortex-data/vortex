@@ -52,6 +52,34 @@ final class VortexOutputWriterTest {
     Path tempDir;
 
     @Test
+    void batchBytesMatchesExportedNestedVectors() {
+        StructType nested = new StructType()
+                .add("name", DataTypes.StringType, true)
+                .add("price", DataTypes.createDecimalType(9, 2), true)
+                .add("tags", DataTypes.createArrayType(DataTypes.StringType, true), true)
+                .add("counts", DataTypes.createMapType(DataTypes.StringType, DataTypes.LongType), true);
+        StructType schema = new StructType().add("nested", nested, true);
+        try (BufferAllocator allocator = new RootAllocator();
+                VectorSchemaRoot root = VectorSchemaRoot.create(SparkToArrowSchema.convert(schema), allocator)) {
+            root.allocateNew();
+            FieldVector vector = root.getVector(0);
+            ArrowFieldWriter<?> writer = ArrowFieldWriter.create(vector, nested);
+            for (int i = 0; i < 11; i++) {
+                UTF8String value = UTF8String.fromString("value-" + i);
+                GenericInternalRow row = new GenericInternalRow(new Object[] {
+                    i % 3 == 1 ? null : value,
+                    org.apache.spark.sql.types.Decimal.apply(new java.math.BigDecimal("12.34")),
+                    new GenericArrayData(new Object[] {value, null}),
+                    new ArrayBasedMapData(new GenericArrayData(new Object[] {value}), new GenericArrayData(new long[] {i}))
+                });
+                writer.write(new GenericInternalRow(new Object[] {row}), 0);
+            }
+            root.setRowCount(11);
+            assertEquals(vector.getBufferSize(), writer.batchBytes());
+        }
+    }
+
+    @Test
     void anUnsetBatchSizeFallsBackToTheDefault() {
         assertEquals(DEFAULT, VortexOutputWriter.configuredBatchSize(VortexOptions.empty()));
     }
