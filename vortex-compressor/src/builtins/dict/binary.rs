@@ -7,21 +7,21 @@
 //! for external compatibility.
 
 use vortex_array::ArrayId;
-use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::VTable;
 use vortex_array::arrays::Dict;
+use vortex_array::builders::dict::dict_encode_by_frequency;
 use vortex_error::VortexResult;
 
 use super::bytes_candidate::bytes_dictionary_estimate;
-use super::bytes_candidate::compress_bytes_dictionary;
-use crate::CascadingCompressor;
+use super::dictionary_encoded;
 use crate::builtins::IntDictScheme;
 use crate::scheme::ChildSelection;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::DescendantExclusion;
+use crate::scheme::Encoded;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::stats::ArrayAndStats;
@@ -70,13 +70,14 @@ impl Scheme for BinaryDictScheme {
         bytes_dictionary_estimate(&BinaryDictScheme)
     }
 
-    fn compress(
+    /// Children: values=0, codes=1. The codes carry the validity.
+    fn encode(
         &self,
-        compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        compress_bytes_dictionary(&BinaryDictScheme, compressor, data, compress_ctx, exec_ctx)
+    ) -> VortexResult<Encoded> {
+        let dict = dict_encode_by_frequency(data.array(), exec_ctx)?;
+        Ok(dictionary_encoded(self, &dict))
     }
 }

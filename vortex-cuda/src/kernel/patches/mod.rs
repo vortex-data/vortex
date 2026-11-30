@@ -16,14 +16,13 @@ use vortex::error::vortex_bail;
 use vortex_cuda_driver::CudaStream;
 use vortex_cuda_driver::DeviceRepr;
 
-use crate::CudaBufferExt;
+use crate::CudaReadGuards;
 use crate::kernel::patches::gpu::ChunkOffsetType;
 use crate::kernel::patches::gpu::ChunkOffsetType_CO_U8;
 use crate::kernel::patches::gpu::ChunkOffsetType_CO_U16;
 use crate::kernel::patches::gpu::ChunkOffsetType_CO_U32;
 use crate::kernel::patches::gpu::ChunkOffsetType_CO_U64;
 use crate::kernel::patches::gpu::GPUPatches;
-use crate::kernel::patches::gpu::PATCH_DERIVE_INDICES_BASE;
 use crate::kernel::patches::types::DevicePatches;
 
 // Safe because `GPUPatches` contains only raw pointers, POD integers, and an enum.
@@ -40,8 +39,8 @@ impl GPUPatches {
         offset: 0,
         offset_within_chunk: 0,
         num_patches: 0,
+        first_chunk: 0,
         n_chunks: 0,
-        indices_base: 0,
     };
 }
 
@@ -56,28 +55,28 @@ pub(crate) fn ptype_to_chunk_offset_type(ptype: PType) -> VortexResult<ChunkOffs
     }
 }
 
-/// Build a [`GPUPatches`] kernel argument from optional device-resident patches.
+/// Build a [`GPUPatches`] kernel argument from optional device-resident patches, registering
+/// read guards on `stream` so callers track patch buffer reads across kernel launch.
 ///
 /// When `device_patches` is `None`, returns a sentinel value whose NULL
 /// `chunk_offsets` signals "no patches" to the kernel.
-pub(crate) fn build_gpu_patches(
-    device_patches: Option<&DevicePatches>,
-    stream: &CudaStream,
+pub(crate) fn build_gpu_patches<'a>(
+    device_patches: Option<&'a DevicePatches>,
+    stream: &'a CudaStream,
+    guards: &mut CudaReadGuards<'a>,
 ) -> VortexResult<GPUPatches> {
     #[expect(clippy::cast_possible_truncation)]
     match device_patches {
         Some(p) => Ok(GPUPatches {
-            chunk_offsets: p.chunk_offsets.cuda_device_ptr(stream)? as _,
+            chunk_offsets: guards.track_read(&p.chunk_offsets, stream)? as _,
             chunk_offset_type: ptype_to_chunk_offset_type(p.chunk_offset_ptype)?,
-            indices: p.indices.cuda_device_ptr(stream)? as _,
-            values: p.values.cuda_device_ptr(stream)? as _,
+            indices: guards.track_read(&p.indices, stream)? as _,
+            values: guards.track_read(&p.values, stream)? as _,
             offset: p.offset as u32,
             offset_within_chunk: p.offset_within_chunk as u32,
             num_patches: p.num_patches as u32,
+            first_chunk: p.first_chunk as u32,
             n_chunks: p.n_chunks as u32,
-            indices_base: p
-                .indices_base
-                .map_or(PATCH_DERIVE_INDICES_BASE, |base| base as u32),
         }),
         None => Ok(GPUPatches::NULL_PATCHES),
     }

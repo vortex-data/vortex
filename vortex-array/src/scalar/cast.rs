@@ -16,13 +16,15 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::match_each_native_ptype;
 use crate::scalar::Scalar;
+use crate::scalar_fn::builtin::cast::TemporalCast;
 use crate::scalar_fn::builtin::cast::check_extension_cast;
 
 impl Scalar {
     /// Cast this scalar to another data type.
     ///
-    /// A cast can change the top-level nullability of an extension dtype. A scalar of dtype
-    /// [`DType::Null`] can also become a typed null of any nullable dtype.
+    /// A cast can change the top-level nullability of an extension dtype, or perform an exact
+    /// conversion between two temporal dtypes. A scalar of dtype [`DType::Null`] can also become a
+    /// typed null of any nullable dtype.
     ///
     /// # Errors
     ///
@@ -41,6 +43,9 @@ impl Scalar {
             return Scalar::try_new(target_dtype.clone(), self.value().cloned());
         }
 
+        if let Some(cast) = TemporalCast::classify(self.dtype(), target_dtype) {
+            return cast.cast_scalar(self, target_dtype);
+        }
         check_extension_cast(self.dtype(), target_dtype)?;
 
         if let (Some(source), Some(target)) = (self.dtype().as_map_opt(), target_dtype.as_map_opt())
@@ -82,9 +87,7 @@ impl Scalar {
             DType::Utf8(_) => vortex_bail!(
                 "Cannot cast utf8 to {target_dtype}: UTF-8 scalars can only be cast to UTF-8 types with different nullability"
             ),
-            DType::Binary(_) => vortex_bail!(
-                "Cannot cast binary to {target_dtype}: binary scalars can only be cast to binary types with different nullability"
-            ),
+            DType::Binary(_) | DType::FixedSizeBinary(..) => cast_binary(self, target_dtype),
             DType::List(..) | DType::FixedSizeList(..) => self.as_list().cast(target_dtype),
             DType::Map(..) => self.as_map().cast(target_dtype),
             DType::Struct(..) => self.as_struct().cast(target_dtype),
@@ -105,6 +108,20 @@ impl Scalar {
         Self::try_new(dtype.as_nullable(), value)
             .vortex_expect("Casting to nullable should always succeed")
     }
+}
+
+/// Casts a non-null binary or fixed-size binary scalar to another binary dtype.
+///
+/// Any fixed-size binary value is also a binary value. A binary value becomes a fixed-size binary
+/// value only if its length equals the target byte width.
+fn cast_binary(scalar: &Scalar, target_dtype: &DType) -> VortexResult<Scalar> {
+    vortex_ensure!(
+        matches!(target_dtype, DType::Binary(_) | DType::FixedSizeBinary(..)),
+        "Cannot cast {} to {target_dtype}: binary scalars can only be cast to binary or fixed-size binary types",
+        scalar.dtype()
+    );
+
+    Scalar::try_new(target_dtype.clone(), scalar.value().cloned())
 }
 
 /// Casts `value` to `ptype` like the bool array cast: true is one, false is zero.
