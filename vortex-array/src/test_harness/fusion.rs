@@ -13,17 +13,24 @@ use crate::Canonical;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::assert_arrays_eq;
+use crate::builders::builder_with_capacity_in;
 
-/// Execute `array` to canonical with block fusion off, then on, assert both give the same values
-/// and dtype, and return the fusion steps of the fused run's trace: see [`fusion_lines`].
+/// Execute `array` to canonical, assert it gives the same values and dtype as reading it row by
+/// row, and return the fusion steps of the execution's trace: see [`fusion_lines`].
 ///
-/// The fused run takes `array` itself, so a leaf it alone owns can be decoded in place.
+/// Row reads probe each encoding's scalar access rather than the batch executor, so they never
+/// fuse. The execution takes `array` itself, so a leaf it alone owns can be decoded in place.
 pub fn fusion_trace(array: ArrayRef, session: &VortexSession) -> VortexResult<String> {
-    let expected = array
-        .clone()
-        .execute::<Canonical>(&mut session.create_execution_ctx().with_block_fusion(false))?
-        .into_array();
-    let mut ctx = session.create_execution_ctx().with_block_fusion(true);
+    let expected = {
+        let mut ctx = session.create_execution_ctx();
+        let mut probe = array.repeated_probe();
+        let mut builder = builder_with_capacity_in(array.dtype(), array.len(), ctx.allocator());
+        for index in 0..array.len() {
+            builder.append_scalar(&probe.execute_scalar(index, &mut ctx)?)?;
+        }
+        builder.finish()
+    };
+    let mut ctx = session.create_execution_ctx();
     let traced = trace_op(|| array.execute::<Canonical>(&mut ctx))?;
     let output = traced.output.into_array();
     vortex_ensure_eq!(output.dtype(), expected.dtype());

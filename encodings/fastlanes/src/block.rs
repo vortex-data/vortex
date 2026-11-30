@@ -550,7 +550,7 @@ block_op 0 copy u32->u32 scratch0 -> output"
 
     /// A spine child's validity can be lazy over its own children: Dict's is a dict of its codes
     /// over the values' validity. The chain takes the validity of the executed leaf, so fusing
-    /// decodes the codes no more often than level-wise execution does.
+    /// decodes the codes once.
     #[test]
     fn lazy_child_validity_executes_once() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
@@ -560,21 +560,18 @@ block_op 0 copy u32->u32 scratch0 -> output"
             PrimitiveArray::from_option_iter((0..7u32).map(|i| (i != 3).then_some(i * 100)));
         let dict = DictArray::try_new(codes, values.into_array())?.into_array();
         let array = FoR::try_new(dict, Scalar::from(5u32))?.into_array();
-        let packed_executions = |fusion: bool| -> VortexResult<usize> {
-            let mut ctx = SESSION.create_execution_ctx().with_block_fusion(fusion);
-            let traced = trace_op(|| array.clone().execute::<PrimitiveArray>(&mut ctx))?;
-            Ok(traced
-                .trace
-                .to_string()
-                .lines()
-                .filter(|line| {
-                    line.trim().starts_with("execute_until ")
-                        && line.contains("root=fastlanes.bitpacked")
-                })
-                .count())
-        };
-        assert_eq!(packed_executions(false)?, 1);
-        assert_eq!(packed_executions(true)?, 1);
+        let mut exec_ctx = SESSION.create_execution_ctx();
+        let traced = trace_op(|| array.clone().execute::<PrimitiveArray>(&mut exec_ctx))?;
+        let packed_executions = traced
+            .trace
+            .to_string()
+            .lines()
+            .filter(|line| {
+                line.trim().starts_with("execute_until ")
+                    && line.contains("root=fastlanes.bitpacked")
+            })
+            .count();
+        assert_eq!(packed_executions, 1);
         assert_fuses_like_execute(&array, 1)
     }
 

@@ -42,7 +42,7 @@ use crate::array::Array;
 use crate::array::ArrayId;
 use crate::array::ArrayParts;
 use crate::array::ArrayView;
-use crate::array::vtable::NotSupported;
+use crate::array::vtable::OperationsVTable;
 use crate::array::vtable::ValidityVTable;
 use crate::array::vtable::with_empty_buffers;
 use crate::arrays::Primitive;
@@ -54,6 +54,7 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::require_spine;
+use crate::scalar::Scalar;
 use crate::session::ArraySession;
 use crate::test_harness::fusion::fusion_lines;
 use crate::test_harness::fusion::fusion_trace;
@@ -104,9 +105,23 @@ impl ValidityVTable<Counter> for Counter {
     }
 }
 
+impl OperationsVTable<Counter> for Counter {
+    type ProbeState = ();
+
+    fn scalar_at(
+        array: ArrayView<'_, Counter>,
+        index: usize,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Scalar> {
+        Ok(Scalar::from(
+            array.data().start + i32::try_from(index).unwrap_or(i32::MAX),
+        ))
+    }
+}
+
 impl VTable for Counter {
     type TypedArrayData = CounterData;
-    type OperationsVTable = NotSupported;
+    type OperationsVTable = Self;
     type ValidityVTable = Self;
 
     fn id(&self) -> ArrayId {
@@ -271,9 +286,34 @@ impl ValidityVTable<TestOp> for TestOp {
     }
 }
 
+impl OperationsVTable<TestOp> for TestOp {
+    type ProbeState = ();
+
+    fn scalar_at(
+        array: ArrayView<'_, TestOp>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Scalar> {
+        let child = array.slots()[0]
+            .as_ref()
+            .unwrap_or_else(|| vortex_panic!("child"))
+            .execute_scalar(index, ctx)?;
+        Ok(match array.data().0 {
+            TestOpKind::AddOne => Scalar::from(
+                child
+                    .as_primitive()
+                    .typed_value::<i32>()
+                    .unwrap_or_else(|| vortex_panic!("non-null i32"))
+                    + 1,
+            ),
+            TestOpKind::Pass => child,
+        })
+    }
+}
+
 impl VTable for TestOp {
     type TypedArrayData = TestOpData;
-    type OperationsVTable = NotSupported;
+    type OperationsVTable = Self;
     type ValidityVTable = Self;
 
     fn id(&self) -> ArrayId {
@@ -383,7 +423,7 @@ fn add(child: ArrayRef) -> ArrayRef {
 // Harness
 // ---------------------------------------------------------------------------------------------
 
-/// Execute `array` with fusion off and on, check they agree, and return the fused run's fusion
+/// Execute `array`, check it agrees with reading it row by row, and return the execution's fusion
 /// steps.
 fn fused(array: ArrayRef) -> VortexResult<String> {
     fusion_trace(array, &SESSION)
@@ -457,7 +497,7 @@ block_op 1 in_place i32->i32 leaf -> leaf"
 
     // `Pass` returns the shared leaf itself, so the leaf reaches the ops above still shared.
     let shared = leaf();
-    let mut ctx = SESSION.create_execution_ctx().with_block_fusion(true);
+    let mut ctx = SESSION.create_execution_ctx();
     let traced = trace_op(|| {
         add(add(op(TestOpKind::Pass, shared.clone()))).execute::<PrimitiveArray>(&mut ctx)
     })?;
@@ -479,16 +519,6 @@ block_op 1 copy i32->i32 scratch0 -> output"
         PrimitiveArray::from_iter(2..3002i32),
         &mut ctx
     );
-    Ok(())
-}
-
-#[test]
-fn disabled_fusion_runs_level_wise() -> VortexResult<()> {
-    let (counter, fills) = counter(0, 3000, 0);
-    let mut ctx = SESSION.create_execution_ctx().with_block_fusion(false);
-    let traced = trace_op(|| add(add(counter)).execute::<PrimitiveArray>(&mut ctx))?;
-    assert!(fills.lock().is_empty());
-    assert!(!traced.trace.to_string().contains("fuse "));
     Ok(())
 }
 
@@ -529,7 +559,7 @@ impl crate::matcher::Matcher for NotTestOp {
 #[test]
 fn fused_arrays_never_leave_execute_until() -> VortexResult<()> {
     let (counter, _) = counter(3, 3000, 0);
-    let mut ctx = SESSION.create_execution_ctx().with_block_fusion(true);
+    let mut ctx = SESSION.create_execution_ctx();
     let output = add(add(counter)).execute_until::<NotTestOp>(&mut ctx)?;
     assert!(output.is::<Primitive>(), "{}", output.encoding_id());
     assert_arrays_eq!(output, PrimitiveArray::from_iter(5..3005i32), &mut ctx);
@@ -562,7 +592,7 @@ fn parents_with_kernels_are_not_fused() -> VortexResult<()> {
         .kernels()
         .register_execute_parent_kernel(TestOp.id(), Primitive, DeclineKernel);
     let (counter, _) = counter(0, 3000, 0);
-    let mut ctx = session.create_execution_ctx().with_block_fusion(true);
+    let mut ctx = session.create_execution_ctx();
     let traced = trace_op(|| add(add(counter)).execute::<PrimitiveArray>(&mut ctx))?;
     // Decided on the way down: neither spine request can fuse, so both run as plain slots.
     assert_eq!(
