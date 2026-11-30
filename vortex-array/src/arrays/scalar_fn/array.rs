@@ -50,9 +50,7 @@ impl ScalarFnData {
 impl From<&ScalarFnRef> for ArrayDataRef {
     fn from(scalar_fn: &ScalarFnRef) -> Self {
         ArrayData::new(
-            ScalarFn {
-                id: scalar_fn.id(),
-            },
+            ScalarFn { id: scalar_fn.id() },
             ScalarFnData {
                 scalar_fn: scalar_fn.clone(),
             },

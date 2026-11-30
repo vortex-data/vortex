@@ -245,7 +245,6 @@ where
 
         self.kernel.execute_parent(child, parent, child_idx, ctx)
     }
-
 }
 
 impl<V, K> DynSupports for RegisteredExecuteParentKernel<V, K>
@@ -273,7 +272,9 @@ struct ScalarFnSupports<F>(F);
 
 impl<F: ScalarFnVTable> Debug for ScalarFnSupports<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("ScalarFnSupports").field(&self.0.id()).finish()
+        f.debug_tuple("ScalarFnSupports")
+            .field(&self.0.id())
+            .finish()
     }
 }
 
@@ -628,7 +629,9 @@ impl KernelSession {
         let this = Self::empty();
         this.kernels.reduce_parent.store(Arc::new(reduce_parent));
         this.kernels.execute_parent.store(Arc::new(execute_parent));
-        this.kernels.supports.store(self.kernels.supports.load_full());
+        this.kernels
+            .supports
+            .store(self.kernels.supports.load_full());
         this
     }
 }
@@ -679,9 +682,8 @@ impl<S: SessionExt> ArrayKernelsExt for S {}
 mod tests {
     use std::sync::LazyLock;
 
-    use vortex_session::VortexSession;
-
     use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use super::ArrayKernelsExt;
     use super::KernelSession;
@@ -693,6 +695,8 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::PType;
+    use crate::extension::datetime::TimeUnit;
+    use crate::extension::datetime::Timestamp;
     use crate::scalar_fn::ScalarFnVTable;
     use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::boolean::Boolean;
@@ -721,7 +725,15 @@ mod tests {
         assert!(kernels.supports(&lifted, std::slice::from_ref(&i32)));
         assert!(kernels.supports(&existing, std::slice::from_ref(&i32)));
         // Nothing declares a cast from i32 to Utf8.
-        assert!(!kernels.supports(&Cast.bind(utf8), &[i32]));
+        assert!(!kernels.supports(&Cast.bind(utf8), std::slice::from_ref(&i32)));
+        // `Cast` declares the temporal casts it executes itself.
+        let timestamp = |unit| DType::Extension(Timestamp::new(unit, NonNullable).erased());
+        assert!(kernels.supports(
+            &Cast.bind(timestamp(TimeUnit::Nanoseconds)),
+            &[timestamp(TimeUnit::Milliseconds)]
+        ));
+        // FixedSizeBinary has no canonical encoding, so no kernel answers for it.
+        assert!(!kernels.supports(&Cast.bind(i32), &[DType::FixedSizeBinary(16, NonNullable)]));
         Ok(())
     }
 

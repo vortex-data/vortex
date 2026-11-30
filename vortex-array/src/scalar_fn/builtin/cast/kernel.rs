@@ -94,7 +94,6 @@ where
         }
         <V as CastReduce>::cast(array, dtype)
     }
-
 }
 
 /// Adapts a [`CastKernel`] impl into an [`ExecuteParentKernel`] for `ScalarFnArray(Cast, ...)`.
