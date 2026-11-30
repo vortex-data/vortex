@@ -36,8 +36,10 @@ use vortex_cuda_driver::PushKernelArg;
 
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
+use crate::CudaReadGuards;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
+use crate::kernel::checked_grid_dim_x;
 use crate::kernel::patches::build_gpu_patches;
 use crate::kernel::patches::types::load_device_patches;
 use crate::kernel::patches::types::slice_device_patches;
@@ -150,7 +152,7 @@ pub fn bitpacked_cuda_kernel(
 
 pub fn bitpacked_cuda_launch_config(output_width: usize, len: usize) -> VortexResult<LaunchConfig> {
     let thread_count = bitpacked_thread_count(output_width);
-    let num_blocks = u32::try_from(len.div_ceil(1024))?;
+    let num_blocks = checked_grid_dim_x(len.div_ceil(1024))?;
     Ok(LaunchConfig {
         grid_dim: (num_blocks, 1, 1),
         block_dim: (thread_count, 1, 1),
@@ -209,19 +211,18 @@ where
         None
     };
 
-    let patches_arg = build_gpu_patches(device_patches.as_ref(), ctx.stream())?;
+    let stream = ctx.stream().clone();
+    let mut guards = CudaReadGuards::new();
+    let patches_arg = build_gpu_patches(device_patches.as_ref(), &stream, &mut guards)?;
 
-    ctx.launch_kernel_config(&cuda_function, config, output_len, |args| {
+    let launch_result = ctx.launch_kernel_config(&cuda_function, config, output_len, |args| {
         args.arg(&input_view)
             .arg(&mut output_slice)
             .arg(&reference)
             .arg(&patches_arg);
-    })?;
-
-    // Patch-free decodes need no host synchronization.
-    if device_patches.is_some() {
-        ctx.synchronize_stream()?;
-    }
+    });
+    guards.finish_after(launch_result, "BitPacked patch buffers")?;
+    drop(device_patches);
 
     let output_buf = CudaDeviceBuffer::new(output_slice)?;
     let output_handle =
@@ -846,6 +847,37 @@ mod tests {
 
         assert_arrays_eq!(gpu_result, gpu_sliced, &mut ctx);
 
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty(32, 0, Ok((0, 32)))]
+    #[case::single_chunk_u32(32, 1024, Ok((1, 32)))]
+    #[case::single_chunk_u64(64, 1024, Ok((1, 16)))]
+    #[case::u32_max_elements(32, u32::MAX as usize, Ok((4_194_304, 32)))]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::max_grid_dim(32, (i32::MAX as usize) * 1024, Ok((i32::MAX as u32, 32)))
+    )]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::over_max_grid_dim(32, (i32::MAX as usize) * 1024 + 1, Err(()))
+    )]
+    fn test_bitpacked_cuda_launch_config_grid_bounds(
+        #[case] output_width: usize,
+        #[case] len: usize,
+        #[case] expected: Result<(u32, u32), ()>,
+    ) -> VortexResult<()> {
+        let actual = bitpacked_cuda_launch_config(output_width, len);
+        match expected {
+            Ok((blocks, threads)) => {
+                let config = actual?;
+                assert_eq!(config.grid_dim, (blocks, 1, 1));
+                assert_eq!(config.block_dim, (threads, 1, 1));
+                assert_eq!(config.shared_mem_bytes, 0);
+            }
+            Err(()) => assert!(actual.is_err()),
+        }
         Ok(())
     }
 }

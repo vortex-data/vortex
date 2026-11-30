@@ -697,13 +697,15 @@ impl FusedPlan {
         let mut device_buffers = Vec::with_capacity(self.source_buffers.len());
         let mut source_ptrs = Vec::with_capacity(self.source_buffers.len());
 
-        // Copy each source buffer to the device and record its pointer.
+        // Copy each source buffer to the device and record its address.
+        // Reads of every buffer in `device_buffers` are ordered and tracked around kernel launch
+        // in `MaterializedPlan::execute`.
         for source_buf in self.source_buffers {
             let source_buf = source_buf.ok_or_else(|| {
                 vortex_err!("all source buffer slots must be filled before materialize")
             })?;
             let device_buf = ctx.ensure_on_device(source_buf)?;
-            source_ptrs.push(device_buf.cuda_device_ptr(ctx.stream())?);
+            source_ptrs.push(device_buf.cuda_device_address()?);
             device_buffers.push(device_buf);
         }
 

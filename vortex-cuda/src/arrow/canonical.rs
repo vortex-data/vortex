@@ -59,16 +59,15 @@ use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_err;
 use vortex::extension::datetime::AnyTemporal;
 use vortex_cuda_driver::CudaSlice;
-use vortex_cuda_driver::DevicePtr;
 use vortex_cuda_driver::LaunchConfig;
 use vortex_cuda_driver::PushKernelArg;
-use vortex_cuda_driver::SyncOnDrop;
 use vortex_cuda_driver::sys;
 use vortex_onpair::OnPair;
 
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
 use crate::CudaExecutionCtx;
+use crate::CudaReadGuards;
 use crate::DictionaryExport;
 use crate::VarBinExportLayout;
 use crate::arrow::ARROW_DEVICE_CUDA;
@@ -709,19 +708,11 @@ fn gather_binary_values(
         // Data buffers are passed indirectly via a device pointer table rather than as `CudaView`
         // launch args. Keep their read guards alive until after `arrow_binary_gather` is enqueued
         // so cross-stream frees wait for the kernel to finish reading them.
-        let data_buffer_views = data_buffers
-            .iter()
-            .map(|buffer| buffer.cuda_view::<u8>())
-            .collect::<VortexResult<Vec<_>>>()?;
         let stream = ctx.stream().clone();
-        let mut ptr_values = Vec::with_capacity(data_buffer_views.len().max(1));
-        let mut data_buffer_read_records = Vec::with_capacity(data_buffer_views.len());
-        for view in &data_buffer_views {
-            let (ptr, record_read) = view.device_ptr(&stream).map_err(|err| {
-                VortexError::external(err).with_context("Arrow Binary data buffer pointer")
-            })?;
-            ptr_values.push(ptr);
-            data_buffer_read_records.push(record_read);
+        let mut ptr_values = Vec::with_capacity(data_buffers.len().max(1));
+        let mut guards = CudaReadGuards::with_capacity(data_buffers.len());
+        for buffer in data_buffers {
+            ptr_values.push(guards.track_read(buffer, &stream)?);
         }
         if ptr_values.is_empty() {
             // Kernels never dereference this when all views are inline, but the argument
@@ -739,18 +730,7 @@ fn gather_binary_values(
                 .arg(&len_u64)
                 .arg(&total_bytes_u64);
         });
-        let finish_result = SyncOnDrop::finish_all(data_buffer_read_records).map_err(|err| {
-            VortexError::external(err).with_context("Arrow Binary data buffer tracking")
-        });
-        launch_result.inspect_err(|_| {
-            if let Err(error) = &finish_result {
-                error!(
-                    %error,
-                    "Failed to track Arrow Binary data buffers after launch failure"
-                );
-            }
-        })?;
-        finish_result?;
+        guards.finish_after(launch_result, "Arrow Binary data buffers")?;
     }
 
     Ok(
@@ -852,7 +832,7 @@ fn export_arrow_bitmap(
     let allocation_bytes = output_bytes.next_multiple_of(CUDF_VALIDITY_BUFFER_PADDING);
     // cuDF reads both validity and bool values as 4-byte-aligned mask words.
     if bitmap
-        .cuda_device_ptr(ctx.stream())?
+        .cuda_device_address()?
         .is_multiple_of(size_of::<u32>() as u64)
         && bitmap.has_zeroed_tail_padding(output_bytes, allocation_bytes)?
     {
