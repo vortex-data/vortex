@@ -28,10 +28,10 @@ use vortex::array::arrays::StructArray;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::buffer::ByteBufferMut;
 use vortex::error::VortexResult;
+use vortex::file::ContentDefinedChunkingOptions;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
-use vortex::layout::layouts::cdc::ContentDefinedChunkingOptions;
 use vortex::session::VortexSession;
 use vortex::utils::aliases::hash_set::HashSet;
 
@@ -115,7 +115,7 @@ async fn write_file(
 ) -> VortexResult<(Vec<u8>, Vec<u64>)> {
     let strategy = if cdc {
         WriteStrategyBuilder::from_session(session)
-            .with_content_defined_chunking(ContentDefinedChunkingOptions::default())
+            .with_data_strategy(ContentDefinedChunkingOptions::default())
             .build()
     } else {
         WriteStrategyBuilder::from_session(session).build()

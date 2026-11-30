@@ -4144,7 +4144,7 @@ async fn test_content_defined_chunking_roundtrip() -> VortexResult<()> {
     let expected = st.clone();
 
     let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-        .with_content_defined_chunking(ContentDefinedChunkingOptions {
+        .with_data_strategy(ContentDefinedChunkingOptions {
             min_chunk_bytes: 32 * 1024,
             max_chunk_bytes: 128 * 1024,
             boundary_mask_bits: 13,
@@ -4205,7 +4205,7 @@ async fn test_content_defined_chunking_with_list_layout() -> VortexResult<()> {
     let st = StructArray::from_fields(&[("lists", lists)])?.into_array();
 
     let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-        .with_content_defined_chunking(ContentDefinedChunkingOptions {
+        .with_data_strategy(ContentDefinedChunkingOptions {
             min_chunk_bytes: 16 * 1024,
             max_chunk_bytes: 64 * 1024,
             boundary_mask_bits: 10,
@@ -4216,6 +4216,42 @@ async fn test_content_defined_chunking_with_list_layout() -> VortexResult<()> {
         .write_options()
         .with_strategy(strategy)
         .write(&mut buf, st.to_array_stream())
+        .await?;
+
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buf)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(actual, st, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_content_defined_chunking_composes_with_compact_compressor() -> VortexResult<()> {
+    let st = StructArray::from_fields(&[(
+        "values",
+        PrimitiveArray::from_iter(0..20_000i64).into_array(),
+    )])?
+    .into_array();
+
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+        .with_data_strategy(ContentDefinedChunkingOptions {
+            min_chunk_bytes: 16 * 1024,
+            max_chunk_bytes: 64 * 1024,
+            boundary_mask_bits: 10,
+        })
+        .with_btrblocks_builder(BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact())
+        .build();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut buf, st.clone().to_array_stream())
         .await?;
 
     let actual = SESSION

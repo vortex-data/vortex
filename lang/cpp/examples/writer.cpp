@@ -14,7 +14,7 @@ using dtype::Nullable;
 using enum ValidityType;
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
+    if (argc < 2 || (argc == 3 && std::string_view(argv[2]) != "--cdc") || argc > 3) {
         return 1;
     }
 
@@ -48,7 +48,8 @@ int main(int argc, char **argv) {
         {"height", Array::primitive<uint16_t>(height_buffer, validity)},
     });
 
-    Writer writer = Writer::open(session, argv[1], dtype);
+    const WriteOptions options {.content_defined_chunking = (argc == 3)};
+    Writer writer = Writer::open(session, argv[1], dtype, options);
     writer.push({array, array2});
     writer.finish();
     // docs:end:example

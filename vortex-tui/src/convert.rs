@@ -16,6 +16,7 @@ use vortex::array::stream::ArrayStreamAdapter;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::error::VortexExpect;
 use vortex::error::vortex_err;
+use vortex::file::ContentDefinedChunkingOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
 use vortex::session::VortexSession;
@@ -41,6 +42,11 @@ pub struct ConvertArgs {
     /// Compression strategy.
     #[arg(short, long, default_value = "btrblocks")]
     pub strategy: Strategy,
+
+    /// Partition columns at content-defined chunk boundaries for deduplication on
+    /// content-addressed storage.
+    #[arg(long)]
+    pub content_defined_chunking: bool,
 
     /// Execute quietly. No output will be printed.
     #[arg(short, long)]
@@ -100,12 +106,19 @@ pub async fn exec_convert(session: &VortexSession, flags: ConvertArgs) -> anyhow
     if matches!(flags.strategy, Strategy::Compact) {
         compressor = compressor.with_compact();
     }
-    let strategy = WriteStrategyBuilder::from_session(session).with_btrblocks_builder(compressor);
+    let builder = WriteStrategyBuilder::from_session(session).with_btrblocks_builder(compressor);
+    let strategy = if flags.content_defined_chunking {
+        builder
+            .with_data_strategy(ContentDefinedChunkingOptions::default())
+            .build()
+    } else {
+        builder.build()
+    };
 
     let mut file = File::create(output_path).await?;
     session
         .write_options()
-        .with_strategy(strategy.build())
+        .with_strategy(strategy)
         .write(&mut file, ArrayStreamAdapter::new(dtype, vortex_stream))
         .await?;
     file.shutdown().await?;

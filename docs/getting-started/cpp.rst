@@ -201,7 +201,9 @@ Writing to a file
 ^^^^^^^^^^^^^^^^^
 
 Once we're done with the arrays, we need to initialize the Writer and push
-arrays into it. ``finish()`` call writes the file footer. If you don't call it and
+arrays into it. ``WriteOptions`` is an optional aggregate (like ``ScanOptions``) for
+enabling ``compact`` compression or ``content_defined_chunking`` when writing to
+content-addressed storage. ``finish()`` call writes the file footer. If you don't call it and
 let Writer go out of scope, the file will be visibly corrupted.
 
 Now you can build the example and read back the generated files:

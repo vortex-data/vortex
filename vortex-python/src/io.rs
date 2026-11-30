@@ -25,6 +25,7 @@ use vortex::buffer::Buffer;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::error::VortexError;
 use vortex::error::VortexResult;
+use vortex::file::ContentDefinedChunkingOptions;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
@@ -330,6 +331,7 @@ fn write_to<'py>(
     PyVortexWriteOptions {
         use_compact_encodings: false,
         edition,
+        content_defined_chunking: None,
     }
     .write_to(py, iter, output)
 }
@@ -344,6 +346,7 @@ fn write_to<'py>(
 pub(crate) struct PyVortexWriteOptions {
     use_compact_encodings: bool,
     edition: Option<String>,
+    content_defined_chunking: Option<ContentDefinedChunkingOptions>,
 }
 
 #[pymethods]
@@ -354,6 +357,7 @@ impl PyVortexWriteOptions {
         Self {
             use_compact_encodings: false,
             edition: None,
+            content_defined_chunking: None,
         }
     }
 
@@ -389,6 +393,7 @@ impl PyVortexWriteOptions {
         Self {
             use_compact_encodings: true,
             edition: None,
+            content_defined_chunking: None,
         }
     }
 
@@ -419,6 +424,64 @@ impl PyVortexWriteOptions {
         Ok(Self {
             use_compact_encodings: self.use_compact_encodings,
             edition: Some(edition),
+            content_defined_chunking: self.content_defined_chunking.clone(),
+        })
+    }
+
+    /// Return a copy of these options that partitions columns at content-defined boundaries.
+    ///
+    /// Boundaries are chosen by a rolling hash over each column's values rather than fixed row
+    /// counts, so files written from edited versions of the same dataset stay mostly
+    /// byte-identical and deduplicate well on content-addressed storage such as Hugging Face Xet.
+    ///
+    /// This is an experimental write mode that trades cross-chunk dictionary encoding and block
+    /// coalescing for deduplication-friendly output. Zone maps and per-chunk compression still
+    /// apply, and any Vortex reader can open the resulting file.
+    ///
+    /// Parameters
+    /// ----------
+    /// min_chunk_bytes : int | None
+    ///     Minimum serialized value bytes per chunk before rolling-hash cut candidates are
+    ///     accepted. Defaults to 128 KiB.
+    /// max_chunk_bytes : int | None
+    ///     Maximum serialized value bytes per chunk before forcing a cut. Defaults to 1 MiB.
+    /// boundary_mask_bits : int | None
+    ///     Number of leading rolling-hash zero bits required for a boundary candidate (`1..=63`).
+    ///     Defaults to ``15``.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``min_chunk_bytes >= max_chunk_bytes`` or ``boundary_mask_bits`` is outside
+    ///     ``1..=63``.
+    ///
+    /// Examples
+    /// --------
+    ///
+    /// >>> import vortex as vx
+    /// >>> a = vx.array([0, 1, 2, 3, None, 4])
+    /// >>> vx.io.VortexWriteOptions.default().with_content_defined_chunking().write(a, "a.vortex") # doctest: +SKIP
+    #[pyo3(signature = (*, min_chunk_bytes = None, max_chunk_bytes = None, boundary_mask_bits = None))]
+    pub fn with_content_defined_chunking(
+        &self,
+        min_chunk_bytes: Option<u64>,
+        max_chunk_bytes: Option<u64>,
+        boundary_mask_bits: Option<u32>,
+    ) -> PyResult<Self> {
+        let defaults = ContentDefinedChunkingOptions::default();
+        let options = ContentDefinedChunkingOptions {
+            min_chunk_bytes: min_chunk_bytes.unwrap_or(defaults.min_chunk_bytes),
+            max_chunk_bytes: max_chunk_bytes.unwrap_or(defaults.max_chunk_bytes),
+            boundary_mask_bits: boundary_mask_bits.unwrap_or(defaults.boundary_mask_bits),
+        };
+        options
+            .validate()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
+        Ok(Self {
+            use_compact_encodings: self.use_compact_encodings,
+            edition: self.edition.clone(),
+            content_defined_chunking: Some(options),
         })
     }
 
@@ -506,9 +569,12 @@ impl PyVortexWriteOptions {
         if self.use_compact_encodings {
             compressor = compressor.with_compact();
         }
-        let strategy = WriteStrategyBuilder::from_session(session)
-            .with_btrblocks_builder(compressor)
-            .build();
+        let builder =
+            WriteStrategyBuilder::from_session(session).with_btrblocks_builder(compressor);
+        let strategy = match &self.content_defined_chunking {
+            Some(cdc) => builder.with_data_strategy(cdc.clone()).build(),
+            None => builder.build(),
+        };
         session.write_options().with_strategy(strategy)
     }
 }

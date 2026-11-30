@@ -64,6 +64,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
 
@@ -107,6 +108,27 @@ impl Default for ContentDefinedChunkingOptions {
 }
 
 impl ContentDefinedChunkingOptions {
+    /// Validate that the chunking options are self-consistent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `min_chunk_bytes >= max_chunk_bytes` or if `boundary_mask_bits` is
+    /// outside `1..=63`.
+    pub fn validate(&self) -> VortexResult<()> {
+        vortex_ensure!(
+            self.min_chunk_bytes < self.max_chunk_bytes,
+            "min_chunk_bytes ({}) must be smaller than max_chunk_bytes ({})",
+            self.min_chunk_bytes,
+            self.max_chunk_bytes
+        );
+        vortex_ensure!(
+            (1..=63).contains(&self.boundary_mask_bits),
+            "boundary_mask_bits must be in 1..=63, got {}",
+            self.boundary_mask_bits
+        );
+        Ok(())
+    }
+
     fn boundary_mask(&self) -> u64 {
         if self.boundary_mask_bits == 0 || self.boundary_mask_bits > 63 {
             vortex_panic!(

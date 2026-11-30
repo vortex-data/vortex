@@ -993,6 +993,27 @@ public final class JNIWriterTest {
     }
 
     @Test
+    public void testContentDefinedChunkingRoundTrip() throws IOException {
+        Path outputPath = tempDir.resolve("cdc.vortex");
+        String writePath = outputPath.toAbsolutePath().toUri().toString();
+        Session session = Session.create();
+
+        try (BufferAllocator allocator = new RootAllocator()) {
+            try (VortexWriter writer = VortexWriter.builder(session, writePath, personSchema(), allocator)
+                    .contentDefinedChunking(true)
+                    .build()) {
+                writePeopleBatch(writer, allocator);
+                VortexWriteSummary summary = writer.finish();
+                assertEquals(3L, summary.rowCount());
+            }
+
+            try (DataSource ds = DataSource.open(session, writePath)) {
+                assertEquals(3L, ds.rowCount().value());
+            }
+        }
+    }
+
+    @Test
     @Disabled
     public void testParquetVariantRoundTrip() throws IOException {
         Path outputPath = tempDir.resolve("test_parquet_variant.vortex");

@@ -583,6 +583,21 @@ typedef struct {
     bool ordered;
 } vx_scan_options;
 
+/**
+ * File write options. All fields are optional; zero-initialize this struct for default behavior.
+ */
+typedef struct {
+    /**
+     * If true, use compact encodings that trade read throughput for smaller file size.
+     */
+    bool compact;
+    /**
+     * If true, partition columns at content-defined boundaries so edited versions of a dataset
+     * deduplicate well on content-addressed storage.
+     */
+    bool content_defined_chunking;
+} vx_write_options;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -1669,6 +1684,19 @@ int vx_session_enable_edition(const vx_session *session, vx_view name, vx_error 
  */
 vx_array_sink *
 vx_array_sink_open_file(const vx_session *session, vx_view path, const vx_dtype *dtype, vx_error **error_out);
+
+/**
+ * Opens a writable array stream configured by `options`, where sink is used to push values into
+ * the stream.
+ *
+ * `options` may be NULL, which selects the default write options. To close the stream close the
+ * sink with `vx_array_sink_close`. "path" is copied.
+ */
+vx_array_sink *vx_array_sink_open_file_opts(const vx_session *session,
+                                            vx_view path,
+                                            const vx_dtype *dtype,
+                                            const vx_write_options *options,
+                                            vx_error **error_out);
 
 /**
  * Push an array into a file sink.

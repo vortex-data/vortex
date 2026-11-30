@@ -9,12 +9,14 @@ use futures::channel::mpsc;
 use futures::channel::mpsc::Sender;
 use vortex::array::ArrayRef;
 use vortex::array::stream::ArrayStreamAdapter;
+use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_err;
+use vortex::file::ContentDefinedChunkingOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
 use vortex::file::WriteSummary;
@@ -98,6 +100,17 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
     })))
 }
 
+/// File write options. All fields are optional; zero-initialize this struct for default behavior.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct vx_write_options {
+    /// If true, use compact encodings that trade read throughput for smaller file size.
+    pub compact: bool,
+    /// If true, partition columns at content-defined boundaries so edited versions of a dataset
+    /// deduplicate well on content-addressed storage.
+    pub content_defined_chunking: bool,
+}
+
 /// Opens a writable array stream, where sink is used to push values into the stream.
 /// To close the stream close the sink with `vx_array_sink_close`.
 /// "path" is copied.
@@ -108,9 +121,45 @@ pub unsafe extern "C-unwind" fn vx_array_sink_open_file(
     dtype: *const vx_dtype,
     error_out: *mut *mut vx_error,
 ) -> *mut vx_array_sink {
+    unsafe { vx_array_sink_open_file_opts(session, path, dtype, std::ptr::null(), error_out) }
+}
+
+/// Opens a writable array stream configured by `options`, where sink is used to push values into
+/// the stream.
+///
+/// `options` may be NULL, which selects the default write options. To close the stream close the
+/// sink with `vx_array_sink_close`. "path" is copied.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn vx_array_sink_open_file_opts(
+    session: *const vx_session,
+    path: vx_view,
+    dtype: *const vx_dtype,
+    options: *const vx_write_options,
+    error_out: *mut *mut vx_error,
+) -> *mut vx_array_sink {
     try_or_default(error_out, || {
         vortex_ensure!(!session.is_null(), "null session");
-        let strategy = WriteStrategyBuilder::from_session(vx_session::as_ref(session)).build();
+        let session_ref = vx_session::as_ref(session);
+        let opts = if options.is_null() {
+            vx_write_options::default()
+        } else {
+            unsafe { *options }
+        };
+
+        let mut builder = WriteStrategyBuilder::from_session(session_ref);
+        if opts.compact {
+            builder = builder.with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(session_ref).with_compact(),
+            );
+        }
+        let strategy = if opts.content_defined_chunking {
+            builder
+                .with_data_strategy(ContentDefinedChunkingOptions::default())
+                .build()
+        } else {
+            builder.build()
+        };
+
         unsafe { vx_array_sink_open_file_with_strategy(session, path, dtype, strategy) }
     })
 }
@@ -469,6 +518,47 @@ mod tests {
             vx_error_free(error);
 
             vx_dtype_free(dtype);
+            vx_session_free(session);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_sink_write_options_cdc_and_compact() {
+        unsafe {
+            let session = vx_session_new();
+            let temp_file = NamedTempFile::new().unwrap();
+            let path = vx_view::from_str(temp_file.path().to_str().unwrap());
+
+            let dtype = DType::Primitive(vortex::dtype::PType::I32, false.into());
+            let vx_dtype_ptr = vx_dtype::new(dtype);
+            let expected = PrimitiveArray::from_iter(0..4096i32).into_array();
+            let vx_array_ptr = vx_array::new(expected.clone());
+
+            let options = vx_write_options {
+                compact: true,
+                content_defined_chunking: true,
+            };
+            let mut error = std::ptr::null_mut();
+            let sink = vx_array_sink_open_file_opts(
+                session,
+                path,
+                vx_dtype_ptr,
+                &raw const options,
+                &raw mut error,
+            );
+            assert!(error.is_null());
+
+            vx_array_sink_push(sink, vx_array_ptr, &raw mut error);
+            assert!(error.is_null());
+            vx_array_free(vx_array_ptr);
+
+            vx_array_sink_close(sink, &raw mut error);
+            assert!(error.is_null());
+
+            assert_written(session, path, expected);
+
+            vx_dtype_free(vx_dtype_ptr);
             vx_session_free(session);
         }
     }
