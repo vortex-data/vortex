@@ -3,6 +3,7 @@
 
 package dev.vortex.spark;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.nio.file.Path;
@@ -12,6 +13,7 @@ import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.VariantType$;
+import org.apache.spark.unsafe.types.VariantVal;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -69,5 +71,29 @@ public final class VortexVariantTest {
         assertEquals(
                 data.selectExpr(projection).orderBy("id").collectAsList(),
                 read.selectExpr(projection).orderBy("id").collectAsList());
+    }
+
+    @Test
+    void explicitStructSchemaPreservesVariantBytes() {
+        Dataset<Row> data = spark.sql("SELECT 1L AS id, parse_json('{\"a\":17}') AS v, "
+                + "named_struct('inner', parse_json('{\"b\":true}')) AS s");
+        Path output = tempDir.resolve("variant-as-struct");
+        data.write().format("vortex").mode(SaveMode.Overwrite).save(output.toString());
+
+        Row original = data.first();
+        Row stored = spark.read()
+                .format("vortex")
+                .schema("id long, v struct<metadata:binary,value:binary>, "
+                        + "s struct<inner:struct<metadata:binary,value:binary>>")
+                .load(output.toString())
+                .first();
+        assertVariantBytes(original.getAs("v"), stored.getStruct(1));
+        assertVariantBytes(
+                original.getStruct(2).getAs("inner"), stored.getStruct(2).getStruct(0));
+    }
+
+    private static void assertVariantBytes(VariantVal variant, Row storage) {
+        assertArrayEquals(variant.getMetadata(), (byte[]) storage.getAs("metadata"));
+        assertArrayEquals(variant.getValue(), (byte[]) storage.getAs("value"));
     }
 }
