@@ -47,14 +47,9 @@ layout.buildDirectory = layout.projectDirectory.dir("build/${project.name}")
 val commonSourceDir = rootProject.file("vortex-spark/common/src")
 val versionSourceDir = project.file("src")
 
-// Sources shared by several Spark lines: `spark4` holds what every Spark 4 line has, such as the
-// VARIANT type, and `spark41` what Spark 4.1 added, such as variant extraction pushdown.
+// Spark 4 connectors share the VARIANT implementation.
 val sharedSourceDirs =
-    when (sparkLine) {
-        "4.0" -> listOf("spark4")
-        "4.1", "4.2" -> listOf("spark4", "spark41")
-        else -> emptyList()
-    }.map { rootProject.file("vortex-spark/$it/src") }
+    if (sparkLine.startsWith("4.")) listOf(rootProject.file("vortex-spark/spark4/src")) else emptyList()
 val sourceRoots = listOf(commonSourceDir) + sharedSourceDirs + listOf(versionSourceDir)
 
 fun sourceDirs(path: String) = sourceRoots.map { it.resolve(path) }

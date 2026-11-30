@@ -51,7 +51,7 @@ public final class VortexVariantTest {
                         "case when id % 11 = 0 then null else parse_json(concat("
                                 + "'{\"a\": ', id, ', \"b\": \"s', id % 7, '\", \"c\": [', id, ', true, null]}'"
                                 + ")) end AS v",
-                        "named_struct('inner', parse_json(concat('[', id, ', \"x\"]'))) AS s");
+                        "case when id % 13 = 0 then null else named_struct('inner', parse_json(concat('[', id, ', \"x\"]'))) end AS s");
         Path output = tempDir.resolve("variants");
         data.write().format("vortex").mode(SaveMode.Overwrite).save(output.toString());
 
