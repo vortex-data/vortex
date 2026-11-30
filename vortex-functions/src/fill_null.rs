@@ -18,9 +18,9 @@ use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::install::Encoding;
+use vortex_array::install::InstallExt;
 use vortex_array::kernel::ExecuteParentKernel;
-use vortex_array::optimizer::kernels::ArrayKernelsExt;
-use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::fill_null::short_circuit;
 use vortex_array::validity::Validity;
@@ -35,11 +35,10 @@ use crate::zip::Zip;
 
 /// Registers `Zip`-backed [`FillNull`] kernels for nested canonical encodings.
 pub(crate) fn initialize(session: &VortexSession) {
-    let kernels = session.kernels();
-    kernels.register_execute_parent_kernel(FillNull.id(), Struct, StructFillNullKernel);
-    kernels.register_execute_parent_kernel(FillNull.id(), ListView, ZipFillNullKernel);
-    kernels.register_execute_parent_kernel(FillNull.id(), FixedSizeList, ZipFillNullKernel);
-    kernels.register_execute_parent_kernel(FillNull.id(), Map, ZipFillNullKernel);
+    session.install(Encoding::extend(Struct).execute_parent(FillNull, StructFillNullKernel));
+    session.install(Encoding::extend(ListView).execute_parent(FillNull, ZipFillNullKernel));
+    session.install(Encoding::extend(FixedSizeList).execute_parent(FillNull, ZipFillNullKernel));
+    session.install(Encoding::extend(Map).execute_parent(FillNull, ZipFillNullKernel));
 }
 
 /// Fills null struct rows with the fields of a struct scalar.

@@ -119,6 +119,7 @@ pub mod expr;
 pub mod extension;
 pub mod flatbuffers;
 mod hash;
+pub mod install;
 pub mod iter;
 pub mod kernel;
 pub mod mask;
