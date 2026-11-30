@@ -302,9 +302,8 @@ Fusion covers primitive arrays and extension types stored as primitives, and tod
 BitPacked, ALP and DateTimeParts take part. Each block's validity starts as the leaf source's, and
 an op may edit it a row or a 64-bit word at a time, such as a patch that nulls a row or an
 intersection with a side input's validity. Only edited blocks are copied into the output's
-validity. Disable fusion with `ExecutionCtx::with_block_fusion(false)`. Traces show each
-`ExecuteSpine` or `ExecuteSlot`, `fuse start`, `fuse extend`, `fuse absorb` and `drive`, and how
-each op ran over the first block.
+validity. Fusion is always on. Traces show each `ExecuteSpine` or `ExecuteSlot`, `fuse start`,
+`fuse extend`, `fuse absorb` and `drive`, and how each op ran over the first block.
 
 ### Walkthrough: a Leaf and Two Ops
 
