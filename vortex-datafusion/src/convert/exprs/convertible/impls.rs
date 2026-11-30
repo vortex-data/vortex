@@ -689,41 +689,30 @@ impl<'a> Convertible<'a> for ConvertInList {
 
     fn convert(expr: &'a Self::DF, ctx: &Ctx) -> MustConvert<(Vec<Scoped<'a>>, Self)> {
         let value_type = expr.expr().data_type(ctx.schema).map_err(Err)?;
-        if expr.is_empty()
-            || !expr.list().iter().all(|expr| expr.is::<df_expr::Literal>())
-            || !supported_data_types(&value_type)
-        {
+        if expr.is_empty() || !supported_data_types(&value_type) {
             return Err(Ok(Unsupported));
         }
+
+        let literals = expr
+            .list()
+            .iter()
+            .map(|element| element.downcast_ref::<df_expr::Literal>());
+        let run_end_encoded = matches!(value_type, DataType::RunEndEncoded(..));
         // DataFusion reads the nulls of a run-end encoded list from its physical validity, which
         // is always empty, so it ignores a NULL element that SQL, and Vortex, do not.
-        if matches!(value_type, DataType::RunEndEncoded(..))
-            && expr.list().iter().any(|element| {
-                element
-                    .downcast_ref::<df_expr::Literal>()
-                    .is_some_and(|literal| literal.value().is_null())
-            })
-        {
+        if literals.clone().any(|literal| {
+            literal.is_none_or(|literal| run_end_encoded && literal.value().is_null())
+        }) {
             return Err(Ok(Unsupported));
         }
         let field = expr.expr().return_field(ctx.schema).map_err(Err)?;
 
         // The needle provides extension metadata that DataFusion often omits from its literals.
         // A hash join filter can repeat build-side keys, so import each distinct literal once.
-        let literals = expr
-            .list()
-            .iter()
-            .map(|element| {
-                element
-                    .downcast_ref::<df_expr::Literal>()
-                    .cloned()
-                    .ok_or(Ok(Unsupported))
-            })
-            .collect::<MustConvert<Vec<_>>>()?;
         let elements = literals
-            .into_iter()
+            .flatten()
             .unique()
-            .map(|literal| ctx.import_literal_for_operand(&literal, &field))
+            .map(|literal| ctx.import_literal_for_operand(literal, &field))
             .collect::<MustConvert<Vec<_>>>();
 
         let mut children = vec![Scoped::Same(expr.expr())];
