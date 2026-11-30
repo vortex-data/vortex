@@ -19,8 +19,12 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::dict::TakeExecute;
+use vortex_array::arrays::filter::FilterKernel;
+use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::cast::test_cast_conformance;
 use vortex_array::compute::conformance::consistency::test_array_consistency;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
@@ -29,6 +33,11 @@ use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::kernel::ExecuteParentKernel;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::compare::CompareKernel;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
@@ -37,7 +46,12 @@ use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
+use vortex_zigzag::ZigZag;
+use vortex_zigzag::ZigZagArraySlotsExt;
+use vortex_zigzag::ZigZagSlots;
+use vortex_zigzag::zigzag_encode;
 
 use crate::Pivco;
 use crate::PivcoArrayExt;
@@ -54,6 +68,7 @@ use crate::bitmap_rans::BM_MARKER_SPARSE_ZERO;
 use crate::bitmap_rans::compute_bernoulli_freqs;
 use crate::codec::DecodeWorkspace;
 use crate::codec::PivcoBlockOffset;
+use crate::compute::PivcoZigZagKernel;
 use crate::pow2_bin::MAX_SYMS;
 use crate::pow2_bin::encode_pow2_bin;
 use crate::pow2_bin::sym_max_value;
@@ -70,6 +85,8 @@ use crate::simd::merge_vec_vec;
 use crate::simd::merge_vec_vec_in_place_left;
 use crate::simd::merge_vec_vec_in_place_right;
 use crate::simd::merge_vec_vec_scalar;
+use crate::simd::pack_64_bytes01;
+use crate::simd::pack_64_bytes01_scalar;
 use crate::simd::pack_flat_codes;
 use crate::simd::popcount_bits;
 use crate::simd::popcount_bits_scalar;
@@ -81,6 +98,7 @@ use crate::tree::PivcoTree;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     vortex_array::initialize(&session);
+    vortex_zigzag::initialize(&session);
     crate::initialize(&session);
     session
 });
@@ -1667,5 +1685,259 @@ fn test_simd_merge_exhaustive_16bit() {
         merge_vec_cst_scalar(&bm, 16, &left, 99, &mut expected);
         merge_vec_cst(&bm, 16, &left, 99, &mut actual);
         assert_eq!(actual, expected, "vec_cst mask={mask:#06x}");
+    }
+}
+
+fn draw_signed_primitive(tc: &TestCase, len: usize) -> PrimitiveArray {
+    let ptype = match tc.draw(gs::integers::<u8>().max_value(3)) {
+        0 => PType::I8,
+        1 => PType::I16,
+        2 => PType::I32,
+        _ => PType::I64,
+    };
+    let nullability = if tc.draw(gs::booleans()) {
+        Nullability::Nullable
+    } else {
+        Nullability::NonNullable
+    };
+    let validity = draw_validity_for(tc, nullability, len);
+    let seed = tc.draw(gs::integers::<u64>());
+    let mut rng = StdRng::seed_from_u64(seed);
+    let pattern = tc.draw(gs::integers::<u8>().max_value(3));
+
+    macro_rules! gen_signed {
+        ($T:ty) => {{
+            let vals: Vec<$T> = match pattern {
+                0 => {
+                    let v = rng.random::<$T>();
+                    vec![v; len]
+                }
+                1 => (0..len)
+                    .map(|_| {
+                        let mag = rng.random_range(0..=30i8) as $T;
+                        if rng.random::<bool>() { -mag } else { mag }
+                    })
+                    .collect(),
+                2 => {
+                    let extremes: [$T; 6] = [<$T>::MIN, <$T>::MIN + 1, -1, 0, 1, <$T>::MAX];
+                    (0..len)
+                        .map(|_| extremes[rng.random_range(0..extremes.len())])
+                        .collect()
+                }
+                _ => (0..len).map(|_| rng.random::<$T>()).collect(),
+            };
+            PrimitiveArray::new(Buffer::from_iter(vals), validity)
+        }};
+    }
+
+    match ptype {
+        PType::I8 => gen_signed!(i8),
+        PType::I16 => gen_signed!(i16),
+        PType::I32 => gen_signed!(i32),
+        PType::I64 => gen_signed!(i64),
+        _ => unreachable!(),
+    }
+}
+
+#[hegel::test(test_cases = 100, print_blob = true)]
+fn hegel_zigzag_pivco_compute_ops(tc: TestCase) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let opts = draw_pivco_options(&tc);
+    let len = match tc.draw(gs::integers::<u8>().max_value(3)) {
+        0 => 0,
+        1 => tc.draw(gs::integers::<usize>().min_value(1).max_value(128)),
+        2 => tc.draw(gs::integers::<usize>().min_value(129).max_value(1_050)),
+        _ => tc.draw(gs::integers::<usize>().min_value(1_051).max_value(2_500)),
+    };
+    let signed = draw_signed_primitive(&tc, len);
+    let zz = zigzag_encode(signed.as_view()).vortex_expect("zigzag encode");
+    let encoded_unsigned = zz
+        .encoded()
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)
+        .vortex_expect("zigzag encoded primitive");
+    let pivco_child = Pivco::encode_with_options(&encoded_unsigned, opts, &mut ctx)
+        .vortex_expect("encode zigzag unsigned child")
+        .into_array();
+    let fused = ZigZag::try_new(pivco_child)
+        .vortex_expect("wrap ZigZag(Pivco)")
+        .into_array();
+
+    check_encoding_roundtrip_and_ops(
+        &tc,
+        &fused,
+        &signed.into_array(),
+        &EncodingCheckOptions::default(),
+        &mut ctx,
+    )
+    .vortex_expect("ZigZag(Pivco) roundtrip and ops");
+}
+
+#[test]
+fn test_compute_pushdowns_execute_without_fallback() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let len = 4_500usize;
+    let prim = PrimitiveArray::from_iter((0..len as u64).map(|i| match i % 20 {
+        0..=14 => 0,
+        15..=17 => 1,
+        18 => 5,
+        _ => 1_024 + (i % 64),
+    }));
+    let pivco =
+        Pivco::encode_with_options(&prim, PivcoOptions::op_pha().with_block_shift(10), &mut ctx)?;
+
+    // 1. SliceReduce returns `Some` and matches canonical.
+    let sliced = <Pivco as SliceReduce>::slice(pivco.as_view(), 500..3_600)?
+        .vortex_expect("SliceReduce must handle Pivco");
+    assert_arrays_eq!(
+        sliced,
+        prim.clone().into_array().slice(500..3_600)?,
+        &mut ctx
+    );
+
+    // 2. CompareKernel (`Eq` and `Lt`) returns `Some` on OP-PHA and matches canonical.
+    for (op, rhs_val) in [
+        (CompareOperator::Eq, 1u64),
+        (CompareOperator::NotEq, 5u64),
+        (CompareOperator::Lt, 5u64),
+        (CompareOperator::Gte, 32u64),
+    ] {
+        let rhs = ConstantArray::new(Scalar::from(rhs_val), len).into_array();
+        let actual = <Pivco as CompareKernel>::compare(pivco.as_view(), &rhs, op, &mut ctx)?
+            .vortex_expect("CompareKernel must push down OP-PHA predicate");
+        let expected = prim
+            .clone()
+            .into_array()
+            .compare(rhs, op, CompareMode::TOTAL_ORDER)?;
+        assert_arrays_eq!(actual, expected, &mut ctx);
+    }
+
+    // 3. FilterKernel (sparse mask <= 1/8 selectivity) returns `Some` and matches canonical.
+    let mask = Mask::from_iter((0..len).map(|i| i % 37 == 0));
+    let filtered = <Pivco as FilterKernel>::filter(pivco.as_view(), &mask, &mut ctx)?
+        .vortex_expect("FilterKernel must push down sparse mask");
+    assert_arrays_eq!(filtered, prim.clone().into_array().filter(mask)?, &mut ctx);
+
+    // 4. TakeExecute (sparse indices <= 1/8 selectivity, both ordered and scattered) returns `Some`.
+    let scattered_idx = PrimitiveArray::from_iter([
+        4_499u32, 0, 1_024, 2_050, 7, 3_100, 1_025, 1_026, 1_027, 1_028, 1_029,
+    ]);
+    let taken = <Pivco as TakeExecute>::take(
+        pivco.as_view(),
+        &scattered_idx.clone().into_array(),
+        &mut ctx,
+    )?
+    .vortex_expect("TakeExecute must push down sparse take");
+    assert_arrays_eq!(
+        taken,
+        prim.into_array().take(scattered_idx.into_array())?,
+        &mut ctx
+    );
+
+    // 5. Fused `PivcoZigZagKernel` executes `ZigZag(Pivco)` directly without intermediate unsigned buffer.
+    let signed = PrimitiveArray::from_iter((0..2_200i32).map(|i| if i % 2 == 0 { i } else { -i }));
+    let zz = zigzag_encode(signed.as_view())?;
+    let unsigned = zz.encoded().clone().execute::<PrimitiveArray>(&mut ctx)?;
+    let child = Pivco::encode_with_options(
+        &unsigned,
+        PivcoOptions::pha().with_block_shift(10),
+        &mut ctx,
+    )?;
+    let fused = ZigZag::try_new(child.clone().into_array())?;
+    let fused_out = PivcoZigZagKernel
+        .execute_parent(
+            child.as_view(),
+            fused.as_view(),
+            ZigZagSlots::ENCODED,
+            &mut ctx,
+        )?
+        .vortex_expect("PivcoZigZagKernel must execute ZigZag(Pivco)");
+    assert_arrays_eq!(fused_out, signed.into_array(), &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_compare_edge_cases_shift13_u64_and_root_tail_mask() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Non-multiple-of-64 length at block_shift = 13 to exercise root tail masking + u64 extremes.
+    let len = 8_219usize;
+    let prim = PrimitiveArray::from_iter((0..len as u64).map(|i| match i % 7 {
+        0..=3 => 0,
+        4 => 1,
+        5 => 31,
+        _ => u64::MAX,
+    }));
+    let pivco =
+        Pivco::encode_with_options(&prim, PivcoOptions::op_pha().with_block_shift(13), &mut ctx)?
+            .into_array();
+
+    for rhs_val in [0u64, 1, 31, 32, 64, u64::MAX] {
+        let rhs = ConstantArray::new(Scalar::from(rhs_val), len).into_array();
+        for op in [
+            CompareOperator::Eq,
+            CompareOperator::NotEq,
+            CompareOperator::Lt,
+            CompareOperator::Lte,
+            CompareOperator::Gt,
+            CompareOperator::Gte,
+        ] {
+            let actual = pivco
+                .clone()
+                .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
+            let expected =
+                prim.clone()
+                    .into_array()
+                    .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
+            assert_arrays_eq!(actual, expected, &mut ctx);
+        }
+    }
+
+    // Signed negative constant against non-negative signed PivcoArray (`i32` with nulls).
+    let signed_nonneg = PrimitiveArray::from_option_iter(
+        (0..1_100i32).map(|i| if i % 11 == 0 { None } else { Some(i % 19) }),
+    );
+    let signed_pivco = Pivco::encode_with_options(
+        &signed_nonneg,
+        PivcoOptions::op_pha().with_block_shift(10),
+        &mut ctx,
+    )?
+    .into_array();
+    let neg_rhs = ConstantArray::new(Scalar::from(-5i32), 1_100).into_array();
+    for op in [
+        CompareOperator::Eq,
+        CompareOperator::NotEq,
+        CompareOperator::Lt,
+        CompareOperator::Lte,
+        CompareOperator::Gt,
+        CompareOperator::Gte,
+    ] {
+        let actual = signed_pivco
+            .clone()
+            .compare(neg_rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
+        let expected = signed_nonneg.clone().into_array().compare(
+            neg_rhs.clone(),
+            op,
+            CompareMode::TOTAL_ORDER,
+        )?;
+        assert_arrays_eq!(actual, expected, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_simd_pack_64_bytes01_matches_scalar() {
+    let mut rng = StdRng::seed_from_u64(0x6401_51D0);
+    for case in 0..256u32 {
+        let chunk: [u8; 64] = match case {
+            0 => [0u8; 64],
+            1 => [1u8; 64],
+            2..=65 => {
+                let mut arr = [0u8; 64];
+                arr[(case - 2) as usize] = 1;
+                arr
+            }
+            _ => std::array::from_fn(|_| rng.random_range(0..=1u8)),
+        };
+        assert_eq!(pack_64_bytes01(&chunk), pack_64_bytes01_scalar(&chunk));
     }
 }

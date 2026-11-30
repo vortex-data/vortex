@@ -12199,6 +12199,7 @@ dependencies = [
  "vortex-error",
  "vortex-mask",
  "vortex-session",
+ "vortex-zigzag",
 ]
 
 [[package]]
