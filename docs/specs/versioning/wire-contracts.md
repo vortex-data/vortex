@@ -11,25 +11,8 @@ These rules apply to array plugins, layouts, and any other serialized component 
 children. Apply them before a format leaves the [unstable edition](editions.md#unstable): after it
 is frozen, the contract can no longer change.
 
-## Choosing a wire ID for a container
-
-An edition permits a container by its wire ID. If several data types share a generic wire ID,
-permitting that ID allows a writer to emit any data type covered by its contract. Use a generic
-ID when support for those types can be a single compatibility promise. Give each family its own
-ID when readers may gain support for different families in different releases.
-
-For example, boolean, integer, and float patches share the in-memory encoding `vortex.patches`.
-On disk, the patch strategy selects `vortex.bool.patches`, `vortex.integer.patches`, or
-`vortex.float.patches`. The reader interprets the operation number within that ID and checks the
-outer data type. All three currently use operation zero to replace the base value at a patch
-position.
-
-Suppose an edition permits integer patches and a later writer adds decimal patches. Giving
-decimal patches their own wire ID keeps them outside the earlier edition. A writer targeting that
-edition can still emit integer patches. A later edition can
-permit the decimal ID, and its reader can reuse the same in-memory container. Likewise, if a
-future integer strategy combines bits in a way a frozen integer reader cannot decode, only the
-integer family needs a new wire ID.
+For array encodings, choose which data types a reader must support under each ID. See
+[Data type families and array wire IDs](array-wire-ids.md).
 
 ## Locating children
 
