@@ -5,6 +5,7 @@
 //! events, stored in a single Variant column.
 
 mod data;
+pub(crate) mod inferred;
 
 use std::fmt::Display;
 use std::fs;
