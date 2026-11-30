@@ -21,11 +21,8 @@ use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
 use vortex_compressor::scheme::Child;
-use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
-use vortex_compressor::scheme::DescendantExclusion;
-use vortex_compressor::scheme::EstimateScore;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -41,90 +38,7 @@ use crate::CascadingCompressor;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
-use crate::SchemeExt;
-use crate::schemes::integer::BitPackingScheme;
-use crate::schemes::integer::DeltaScheme;
-use crate::schemes::integer::EliasFanoScheme;
-use crate::schemes::integer::FoRScheme;
-use crate::schemes::integer::IntDictScheme;
-use crate::schemes::integer::IntRLEScheme;
-#[cfg(feature = "pco")]
-use crate::schemes::integer::PcoScheme as IntPcoScheme;
-use crate::schemes::integer::RunEndScheme;
-use crate::schemes::integer::SequenceScheme;
-use crate::schemes::integer::SparseScheme;
-use crate::schemes::integer::ZigZagScheme;
 use crate::schemes::patches::KeptPatches;
-
-/// Cached result of checking whether any `left_parts` cascading scheme is allowed.
-#[derive(Debug, Clone, Copy)]
-struct CascadeLeftParts(bool);
-
-/// Internal sample-estimation wrapper carrying the `cascade_left` decision into
-/// [`CascadingCompressor::estimate_with_sample`], which constructs a fresh [`ArrayAndStats`] for
-/// the sample rows.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-struct ALPRDSampleScheme {
-    cascade_left: bool,
-}
-
-static ALPRD_CASCADE_LEFT: ALPRDSampleScheme = ALPRDSampleScheme { cascade_left: true };
-static ALPRD_PREPACKED_LEFT: ALPRDSampleScheme = ALPRDSampleScheme {
-    cascade_left: false,
-};
-
-/// Returns `true` when at least one integer scheme that can beat `RDEncoder`'s fixed
-/// `left_bit_width`-bit packing on `left_parts` is allowed under `compress_ctx`.
-fn should_cascade_left_parts(
-    compressor: &CascadingCompressor,
-    compress_ctx: &CompressorContext,
-) -> bool {
-    let candidates = [
-        RunEndScheme.id(),
-        IntRLEScheme.id(),
-        SparseScheme.id(),
-        #[cfg(feature = "pco")]
-        IntPcoScheme.id(),
-    ];
-    candidates
-        .into_iter()
-        .any(|id| compressor.is_scheme_allowed(id, compress_ctx))
-}
-
-/// Exclusions for child 0 (`left_parts`), which holds unsigned `u16` dictionary codes in `0..8`
-/// with a fast `left_bit_width`-bit `BitPacked` fallback.
-fn left_parts_descendant_exclusions() -> Vec<DescendantExclusion> {
-    vec![
-        DescendantExclusion {
-            excluded: BitPackingScheme::default().id(),
-            children: ChildSelection::One(0),
-        },
-        DescendantExclusion {
-            excluded: IntDictScheme.id(),
-            children: ChildSelection::One(0),
-        },
-        DescendantExclusion {
-            excluded: FoRScheme::default().id(),
-            children: ChildSelection::One(0),
-        },
-        DescendantExclusion {
-            excluded: ZigZagScheme.id(),
-            children: ChildSelection::One(0),
-        },
-        DescendantExclusion {
-            excluded: DeltaScheme::new(1.0).id(),
-            children: ChildSelection::One(0),
-        },
-        DescendantExclusion {
-            excluded: SequenceScheme.id(),
-            children: ChildSelection::One(0),
-        },
-        DescendantExclusion {
-            excluded: EliasFanoScheme.id(),
-            children: ChildSelection::One(0),
-        },
-    ]
-}
 
 /// ALPRD (ALP with Real Double) encoding variant.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -150,10 +64,6 @@ impl Scheme for ALPRDScheme {
         1
     }
 
-    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
-        left_parts_descendant_exclusions()
-    }
-
     fn expected_compression_ratio(
         &self,
         data: &ArrayAndStats,
@@ -165,93 +75,19 @@ impl Scheme for ALPRDScheme {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
 
-        CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
-            move |compressor, data, _best_so_far, compress_ctx, exec_ctx| {
-                let cascade_left = should_cascade_left_parts(compressor, &compress_ctx);
-                data.get_or_insert_with(|| CascadeLeftParts(cascade_left));
-                let sample_scheme: &dyn Scheme = if cascade_left {
-                    &ALPRD_CASCADE_LEFT
-                } else {
-                    &ALPRD_PREPACKED_LEFT
-                };
-                let score =
-                    compressor.estimate_with_sample(sample_scheme, data, compress_ctx, exec_ctx)?;
-                Ok(match score {
-                    EstimateScore::FiniteCompression(ratio) => EstimateVerdict::Ratio(ratio),
-                    EstimateScore::ZeroBytes => EstimateVerdict::Skip,
-                })
-            },
-        )))
+        CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    /// Child 0 is `left_parts` when a cascading integer scheme is allowed (falling back to
-    /// `RDEncoder`'s fixed-width bit-packing whenever cascading does not beat it); patches are
-    /// kept from child 1 on. `left_parts` stores the input's validity, which is registered.
+    /// Child 0 is `left_parts` (falling back to `RDEncoder`'s fixed-width bit-packing whenever
+    /// cascading does not beat it); patches are kept from child 1 on. `left_parts` stores the
+    /// input's validity, which is registered.
     fn encode(
         &self,
         data: &ArrayAndStats,
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        let cascade_left = data.get_or_insert_with(|| CascadeLeftParts(false)).0
-            && !compress_ctx.finished_cascading();
-        encode_alprd(self, data, cascade_left, exec_ctx)
-    }
-
-    #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
-    fn compress(
-        &self,
-        _compressor: &CascadingCompressor,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        unimplemented!("{} compresses through Scheme::encode", self.scheme_name())
-    }
-}
-
-impl Scheme for ALPRDSampleScheme {
-    fn scheme_name(&self) -> &'static str {
-        ALPRDScheme.scheme_name()
-    }
-
-    fn matches(&self, canonical: &Canonical) -> bool {
-        ALPRDScheme.matches(canonical)
-    }
-
-    fn produced_encodings(&self) -> Vec<ArrayId> {
-        ALPRDScheme.produced_encodings()
-    }
-
-    fn num_children(&self) -> usize {
-        ALPRDScheme.num_children()
-    }
-
-    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
-        left_parts_descendant_exclusions()
-    }
-
-    fn expected_compression_ratio(
-        &self,
-        _data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
-    ) -> CompressionEstimate {
-        CompressionEstimate::Verdict(EstimateVerdict::Skip)
-    }
-
-    fn encode(
-        &self,
-        data: &ArrayAndStats,
-        compress_ctx: &CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Encoded> {
-        encode_alprd(
-            self,
-            data,
-            self.cascade_left && !compress_ctx.finished_cascading(),
-            exec_ctx,
-        )
+        encode_alprd(self, data, !compress_ctx.finished_cascading(), exec_ctx)
     }
 
     #[expect(clippy::unimplemented, reason = "replaced by `encode`")]
@@ -412,9 +248,11 @@ mod tests {
     use vortex_compressor::CascadingCompressor;
     use vortex_error::VortexResult;
     use vortex_fastlanes::BitPacked;
+    use vortex_fastlanes::BitPackedArrayExt;
     use vortex_sparse::Sparse;
 
     use super::ALPRDScheme;
+    use crate::BtrBlocksCompressorBuilder;
     use crate::SESSION;
     use crate::schemes::boolean::BoolRunEndScheme;
     use crate::schemes::integer::RunEndScheme;
@@ -554,6 +392,41 @@ mod tests {
         assert!(alprd.left_parts_patches().is_some());
         assert!(compressed.validity()?.to_array(len).nbytes() < 100);
         assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn alprd_cuda_mode_keeps_bitpacked_left_parts() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = run_clustered_floats(16_384).into_array();
+
+        let default_compressed = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .unrestricted()
+            .build()
+            .compress(&input, &mut ctx)?;
+        let default_alprd = default_compressed
+            .as_opt::<ALPRD>()
+            .expect("expected ALPRD in default mode");
+        assert!(
+            !default_alprd.left_parts().is::<BitPacked>(),
+            "expected cascaded non-BitPacked left_parts in default mode, got {}",
+            default_alprd.left_parts().encoding_id()
+        );
+
+        let cuda_compressed = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .unrestricted()
+            .only_cuda_compatible()
+            .build()
+            .compress(&input, &mut ctx)?;
+        let cuda_alprd = cuda_compressed
+            .as_opt::<ALPRD>()
+            .expect("expected ALPRD in CUDA mode");
+        let bp = cuda_alprd
+            .left_parts()
+            .as_opt::<BitPacked>()
+            .expect("CUDA mode must keep BitPacked left_parts for fused GPU decode");
+        assert!(bp.patches().is_none());
+        assert_arrays_eq!(cuda_compressed, input, &mut ctx);
         Ok(())
     }
 }

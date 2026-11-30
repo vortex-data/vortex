@@ -9,6 +9,9 @@ use vortex_array::ArrayId;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::Masked;
+use vortex_compressor::scheme::ChildDecision;
+use vortex_compressor::scheme::ChildKind;
+use vortex_compressor::scheme::ChildRequest;
 use vortex_decimal_byte_parts::decimal_byte_parts_v2_id;
 use vortex_fastlanes::bitpacked_v2_id;
 use vortex_fastlanes::for_v2_id;
@@ -123,6 +126,26 @@ impl CompressionMode {
             // Multi-part DecimalByteParts arrays, FoR arrays with per-chunk references and
             // BitPacked arrays with per-block bit widths have no CUDA decode kernel.
             Self::Cuda => vec![decimal_byte_parts_v2_id(), for_v2_id(), bitpacked_v2_id()],
+        }
+    }
+}
+
+/// Keeps ALP-RD `left_parts` (child 0) canonical in CUDA mode so `ALPRDScheme` falls back to
+/// fixed-width `BitPacked`, which the fused GPU ALP-RD decoder requires.
+#[derive(Debug)]
+struct CudaChildPolicy(Option<Arc<dyn ChildPolicy>>);
+
+impl ChildPolicy for CudaChildPolicy {
+    fn decide(&self, request: &ChildRequest<'_>) -> ChildDecision {
+        if matches!(
+            request.kind,
+            ChildKind::Cascade { scheme, index: 0 } if scheme == float::ALPRDScheme.id()
+        ) {
+            return ChildDecision::Keep;
+        }
+        match &self.0 {
+            Some(inner) => inner.decide(request),
+            None => request.requested,
         }
     }
 }
@@ -267,12 +290,17 @@ impl BtrBlocksCompressorBuilder {
         let allow_constant = allowed(&Constant.id());
         let allow_masked = allowed(&Masked.id());
 
+        let child_policy: Option<Arc<dyn ChildPolicy>> = match self.mode {
+            CompressionMode::Cuda => Some(Arc::new(CudaChildPolicy(self.child_policy.clone()))),
+            _ => self.child_policy.clone(),
+        };
+
         // The child policy and built-in allowlist apply to the Variant storage compressor too.
         let configure = |compressor: CascadingCompressor| {
             let compressor = compressor
                 .with_allow_constant(allow_constant)
                 .with_allow_masked(allow_masked);
-            match &self.child_policy {
+            match &child_policy {
                 Some(policy) => compressor.with_child_policy(Arc::clone(policy)),
                 None => compressor,
             }
