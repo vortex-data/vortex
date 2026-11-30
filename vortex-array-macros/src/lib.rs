@@ -888,7 +888,9 @@ fn to_screaming_snake_case(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use proc_macro2::Span;
     use quote::quote;
+    use syn::Ident;
     use syn::ItemStruct;
     use syn::Path;
 
@@ -896,16 +898,18 @@ mod tests {
     use super::expand_array_slots;
     use super::to_screaming_snake_case;
 
-    fn expand(encoding: &str, item: proc_macro2::TokenStream) -> syn::Result<syn::File> {
+    fn expand(encoding: &str, item: proc_macro2::TokenStream) -> syn::Result<String> {
         let encoding: Path = syn::parse_str(encoding)?;
         let item_struct: ItemStruct = syn::parse2(item)?;
         let tokens = expand_array_slots(encoding, item_struct)?;
-        syn::parse2(tokens)
+        let file: syn::File = syn::parse2(tokens.clone())?;
+        assert!(!file.items.is_empty());
+        Ok(tokens.to_string())
     }
 
     #[test]
     fn expands_valid_slot_layouts() {
-        let valid_cases = [
+        let valid_cases: [(&str, proc_macro2::TokenStream, &[&str], &[&str]); 4] = [
             (
                 "crate::encodings::Patched",
                 quote! {
@@ -919,6 +923,15 @@ mod tests {
                         pub r#type: std::option::Option<ArrayRef>,
                     }
                 },
+                &[
+                    "pub const INNER : usize = 0usize ;",
+                    "pub const TYPE : usize = 1usize ;",
+                    "pub const PATCH_VALUES : usize = 2usize ;",
+                    "pub const COUNT : usize = 3usize ;",
+                    "pub const NAMES : [& 'static str ; 3usize] = [\"inner\" , \"type\" , \"patch_values\"] ;",
+                    "Kept doc attribute.",
+                ],
+                &["# [slot"],
             ),
             (
                 "Chunked",
@@ -930,6 +943,14 @@ mod tests {
                         pub chunk_offsets: ArrayRef,
                     }
                 },
+                &[
+                    "pub const CHUNK_OFFSETS : usize = 0usize ;",
+                    "pub const CHUNKS_OFFSET : usize = 1usize ;",
+                    "pub const FIXED_COUNT : usize = 1usize ;",
+                    "pub const FIXED_NAMES : [& 'static str ; 1usize] = [\"chunk_offsets\"] ;",
+                    "SlotSlice",
+                ],
+                &["# [slot"],
             ),
             (
                 "Union",
@@ -939,13 +960,39 @@ mod tests {
                         pub children: Vec<ArrayRef>,
                     }
                 },
+                &[
+                    "pub const CHILDREN_OFFSET : usize = 0usize ;",
+                    "pub const FIXED_COUNT : usize = 0usize ;",
+                    "pub const FIXED_NAMES : [& 'static str ; 0usize] = [] ;",
+                    "SlotSlice",
+                ],
+                &["# [slot"],
             ),
-            ("Null", quote! { pub struct NullSlots {} }),
+            (
+                "Null",
+                quote! { pub struct NullSlots {} },
+                &[
+                    "pub const COUNT : usize = 0usize ;",
+                    "pub const NAMES : [& 'static str ; 0usize] = [] ;",
+                ],
+                &[],
+            ),
         ];
 
-        for (encoding, item) in valid_cases {
-            let file = expand(encoding, item).expect("valid slot struct should expand");
-            assert!(!file.items.is_empty());
+        for (encoding, item, expected, forbidden) in valid_cases {
+            let expanded = expand(encoding, item).expect("valid slot struct should expand");
+            for snippet in expected {
+                assert!(
+                    expanded.contains(snippet),
+                    "expected `{snippet}` in expansion for {encoding}:\n{expanded}"
+                );
+            }
+            for snippet in forbidden {
+                assert!(
+                    !expanded.contains(snippet),
+                    "did not expect `{snippet}` in expansion for {encoding}:\n{expanded}"
+                );
+            }
         }
 
         assert_eq!(to_screaming_snake_case("camelCase"), "CAMEL_CASE");
@@ -960,7 +1007,19 @@ mod tests {
                 "does not support generic slot structs",
             ),
             (
+                quote! { pub struct FooSlots<'a> { #[slot(0)] pub a: ArrayRef } },
+                "does not support generic slot structs",
+            ),
+            (
+                quote! { pub struct FooSlots where u32: Copy { #[slot(0)] pub a: ArrayRef } },
+                "does not support generic slot structs",
+            ),
+            (
                 quote! { pub struct FooSlots(ArrayRef); },
+                "requires a struct with named fields",
+            ),
+            (
+                quote! { pub struct FooSlots; },
                 "requires a struct with named fields",
             ),
             (
@@ -970,6 +1029,10 @@ mod tests {
             (
                 quote! { pub struct FooSlots { #[slot(0)] #[slot(1)] pub child: ArrayRef } },
                 "has more than one `#[slot(..)]` attribute",
+            ),
+            (
+                quote! { pub struct FooSlots { #[slot(0, 1)] pub child: ArrayRef } },
+                "expected `#[slot(N)]` or `#[slot(N..)]`",
             ),
             (
                 quote! { pub struct FooSlots { #[slot(0..1)] pub child: Vec<ArrayRef> } },
@@ -1004,6 +1067,14 @@ mod tests {
                     }
                 },
                 "claimed by both `first` and `second`",
+            ),
+            (
+                quote! {
+                    pub struct FooSlots {
+                        #[slot(1)] pub second: ArrayRef,
+                    }
+                },
+                "no field claims slot index 0",
             ),
             (
                 quote! {
@@ -1049,6 +1120,19 @@ mod tests {
             let err = expand("Foo", item).unwrap_err().to_string();
             assert!(err.contains(expected), "expected `{expected}`, got `{err}`");
         }
-        assert!(RESERVED_FIELD_NAMES.contains(&"validity"));
+
+        for reserved in RESERVED_FIELD_NAMES {
+            let ident = Ident::new(reserved, Span::call_site());
+            let err = expand(
+                "Foo",
+                quote! { pub struct FooSlots { #[slot(0)] pub #ident: ArrayRef } },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("shadows"),
+                "expected reserved name `{reserved}` to be rejected, got `{err}`"
+            );
+        }
     }
 }
