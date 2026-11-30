@@ -8,7 +8,7 @@
     "write_compression": 3
   },
   "vortex-alp": {
-    "alp_chain_decode": 8,
+    "alp_chain_decode": 4,
     "alp_compress": 36,
     "alp_fsl_take": 2,
     "alp_rd_take_chunked": 4,
@@ -100,7 +100,7 @@
     "lane_kernels": 7
   },
   "vortex-datetime-parts": {
-    "date_time_parts_decode": 4,
+    "date_time_parts_decode": 3,
     "split_temporal": 6
   },
   "vortex-decimal-byte-parts": {
@@ -123,7 +123,7 @@
     "bitpack_compare_sweep": 56,
     "bitpacking_filter": 0,
     "bitpacking_list_contains": 5,
-    "bitpacking_take": 52,
+    "bitpacking_take": 46,
     "canonicalize_bench": 14,
     "cast_bitpacked": 6,
     "chunked_fsl_take": 2,
@@ -190,7 +190,7 @@
     "sequence_probe": 2
   },
   "vortex-sparse": {
-    "sparse_canonical": 10,
+    "sparse_canonical": 7,
     "sparse_dict_codes": 4,
     "sparse_pushdown": 5
   },
@@ -211,6 +211,6 @@
     "l2_norm": 6
   },
   "vortex-zigzag": {
-    "zigzag_decode": 3
+    "zigzag_decode": 2
   }
 }
