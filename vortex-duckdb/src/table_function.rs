@@ -42,7 +42,6 @@ use vortex::expr::proto::ExprSerializeProtoExt;
 use vortex::metrics::tracing::get_global_labels;
 use vortex::proto::expr as expr_pb;
 use vortex::scalar::Scalar;
-use vortex::scan::planning::driver::Run;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::SESSION;
@@ -69,6 +68,7 @@ use crate::projection::Filter;
 use crate::projection::Projection;
 use crate::projection::ProjectionInput;
 use crate::projection::is_optional_table_filter;
+use crate::scan_v2::ThreadRun;
 
 // Duckdb has two state machines for an extension. The outer one is the table
 // function state machine which calls the file reader state machine.
@@ -224,7 +224,7 @@ pub struct LocalState {
     /// DuckDB's global multi-file lock; see `OpenFileReader`.
     pub(crate) retired_files: Vec<Arc<FileScanState>>,
     /// The planning run on which this thread runs the chunks of V2 scans.
-    pub(crate) run: Run,
+    pub(crate) run: ThreadRun,
     /// Chunks of a V2 batch that this thread has yet to export, in reverse order.
     pub(crate) pending: Vec<ArrayRef>,
 
@@ -430,7 +430,7 @@ pub fn init_local(bind_data: &BindState, global: &GlobalState) -> LocalState {
         split: None,
         file: None,
         retired_files: Vec::new(),
-        run: Run::new(),
+        run: ThreadRun::default(),
         pending: Vec::new(),
         finished: false,
     }

@@ -615,3 +615,51 @@ fn test_vortex_scan_v2_matches_v1(#[case] query: &str) -> Result<()> {
     assert_eq!(v2, v1);
     Ok(())
 }
+
+#[rstest]
+#[case::full_list_sum("SELECT CAST(list_sum(l) AS BIGINT) FROM ? ORDER BY a")]
+#[case::filtered_list_len(
+    "SELECT CAST(len(l) AS BIGINT) FROM ? WHERE a BETWEEN 1200 AND 1250 ORDER BY a"
+)]
+#[case::limit_list_len("SELECT CAST(len(l) AS BIGINT) FROM ? WHERE a = 0 LIMIT 1")]
+fn test_vortex_scan_v2_list_matches_v1(#[case] query: &str) -> Result<()> {
+    let rows = 8_000i32;
+    let elems_per_row = 128i32;
+    let elements = (0..rows * elems_per_row)
+        .map(|i| i % 7)
+        .collect::<PrimitiveArray>()
+        .into_array();
+    let offsets = (0..=rows)
+        .map(|r| r * elems_per_row)
+        .collect::<PrimitiveArray>()
+        .into_array();
+    let lists = ListArray::try_new(
+        elements,
+        offsets,
+        Validity::NonNullable,
+        &mut SESSION.create_execution_ctx(),
+    )?
+    .into_array();
+    let file = RUNTIME.block_on(write_vortex_file(
+        [
+            (
+                "a",
+                (0..i64::from(rows))
+                    .collect::<PrimitiveArray>()
+                    .into_array(),
+            ),
+            ("l", lists),
+        ]
+        .into_iter(),
+    ));
+    let path = file.path().to_string_lossy();
+
+    let _scan_v2 = ScanV2Guard::acquire();
+    crate::set_scan_v2(false);
+    let v1 = query_i64_column(&path, query)?;
+    crate::set_scan_v2(true);
+    let v2 = query_i64_column(&path, query)?;
+
+    assert_eq!(v2, v1);
+    Ok(())
+}

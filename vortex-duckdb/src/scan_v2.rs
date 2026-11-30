@@ -45,8 +45,23 @@ use vortex::scan::selection::Selection;
 use crate::RUNTIME;
 
 /// The chunks a thread runs beside each other on its run, so one chunk's reads overlap another's
-/// compute.
-const CHUNKS_PER_THREAD: usize = 1;
+/// compute across two-round list reads.
+const CHUNKS_PER_THREAD: usize = 3;
+
+/// Per-thread planning state for a V2 scan, retaining completed batches while keeping lookahead
+/// chunks advancing onto their reads.
+#[derive(Default)]
+pub(crate) struct ThreadRun {
+    run: Run,
+    ready: VecDeque<ArrayRef>,
+}
+
+impl ThreadRun {
+    pub(crate) fn clear(&mut self) {
+        self.run = Run::new();
+        self.ready.clear();
+    }
+}
 
 /// One file's V2 scan, shared by the threads scanning it.
 pub(crate) struct FileScan {
@@ -58,6 +73,8 @@ pub(crate) struct FileScan {
     exhausted: AtomicBool,
     /// The rows of the chunks taken so far, for DuckDB's progress bar.
     rows_taken: AtomicU64,
+    /// Whether the scan's filter updates dynamically across parts.
+    dynamic: bool,
 }
 
 /// What a thread takes from the file next.
@@ -114,6 +131,7 @@ impl FileScan {
             exhausted: AtomicBool::new(queue.is_empty()),
             queue: Mutex::new(queue),
             rows_taken: AtomicU64::new(0),
+            dynamic,
         })
     }
 
@@ -132,29 +150,33 @@ impl FileScan {
         100.0 * self.rows_taken.load(Ordering::Relaxed) as f64 / total as f64
     }
 
-    /// The next array of this file for the thread whose run is `run`, or `None` once the file has
-    /// no more work for the thread. Keeps the thread's run fed with chunks from the file, and
-    /// waits for reads on the calling thread.
-    pub(crate) fn next_array(&self, run: &mut Run) -> VortexResult<Option<ArrayRef>> {
+    /// The next array of this file for the thread whose state is `state`, or `None` once the file
+    /// has no more work for the thread. Keeps lookahead chunks fed and stepped onto their reads
+    /// before returning a ready batch, waiting on the calling thread only when no batch is ready.
+    pub(crate) fn next_array(&self, state: &mut ThreadRun) -> VortexResult<Option<ArrayRef>> {
+        let limit = if self.dynamic { 1 } else { CHUNKS_PER_THREAD };
         loop {
-            while run.live_roots() < CHUNKS_PER_THREAD {
+            while state.run.live_roots() + state.ready.len() < limit {
                 match self.next_work() {
                     Some(Work::Chunk(scope, chunk)) => {
-                        run.admit(chunk, scope, self.io.session());
+                        state.run.admit(chunk, scope, self.io.session());
                     }
-                    Some(Work::Batch(array)) => return Ok(Some(array)),
+                    Some(Work::Batch(array)) => state.ready.push_back(array),
                     None => break,
                 }
             }
-            match run.advance()? {
-                Progress::Batch(batch) => return Ok(Some(batch.array)),
+            match state.run.advance()? {
+                Progress::Batch(batch) => state.ready.push_back(batch.array),
                 Progress::Spawn(scope, child) => {
-                    run.admit(child, scope, self.io.session());
+                    state.run.admit(child, scope, self.io.session());
                 }
                 Progress::RootDone(_) => {}
-                Progress::Idle => return Ok(None),
+                Progress::Idle => return Ok(state.ready.pop_front()),
                 Progress::Waiting => {
-                    RUNTIME.block_on(future::poll_fn(|cx| run.poll_completion(cx)))?;
+                    if let Some(array) = state.ready.pop_front() {
+                        return Ok(Some(array));
+                    }
+                    RUNTIME.block_on(future::poll_fn(|cx| state.run.poll_completion(cx)))?;
                 }
             }
         }
