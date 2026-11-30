@@ -31,6 +31,7 @@ use crate::CudaReadGuards;
 use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
+use crate::kernel::checked_grid_dim_x;
 use crate::kernel::patches::build_gpu_patches;
 use crate::kernel::patches::types::load_device_patches;
 
@@ -108,7 +109,7 @@ where
     let cuda_function = ctx
         .load_function_with_suffixes("alp", &[enc_suffix.as_str(), float_suffix.as_str(), "32t"])?;
 
-    let num_blocks = u32::try_from(aligned_len.div_ceil(1024))?;
+    let num_blocks = checked_grid_dim_x(aligned_len.div_ceil(1024))?;
     let config = LaunchConfig {
         grid_dim: (num_blocks, 1, 1),
         block_dim: (ALP_THREADS_PER_BLOCK, 1, 1),
