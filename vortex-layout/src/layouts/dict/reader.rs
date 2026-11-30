@@ -307,6 +307,9 @@ impl LayoutReader for DictReader {
         let session = self.session.clone();
 
         if !can_eval_filter_on_values(expr, self.codes.dtype().is_nullable()) {
+            // TODO(connor): Split an unsafe predicate as `split_expression_for_pushdown` splits a
+            // projection, so that its safe subexpressions still run once per value instead of once
+            // per row.
             let total_row_count = self.layout.row_count();
             let is_full_range = row_range.start == 0 && row_range.end == total_row_count;
             let layout_all_values_referenced = self.layout.has_all_values_referenced();
@@ -344,7 +347,6 @@ impl LayoutReader for DictReader {
             }));
         }
 
-        // TODO(joe): fix up expr partitioning with fallibility and strictness annotations
         let values_eval = self.values_eval(expr);
 
         Ok(MaskFuture::new(mask.len(), async move {
