@@ -112,9 +112,14 @@ fn is_infallible(array: &ArrayView<'_, ScalarFn>) -> bool {
         return false;
     }
 
-    let from = array.get_child(0).dtype();
+    let child = array.get_child(0);
+    let from = child.dtype();
     let to = array.dtype();
-    let null_safe = to.is_nullable() || !from.is_nullable();
+    let null_safe = to.is_nullable()
+        || !from.is_nullable()
+        || child
+            .validity()
+            .is_ok_and(|validity| validity.definitely_no_nulls());
 
     null_safe && casts_non_null_values_losslessly(from, to)
 }

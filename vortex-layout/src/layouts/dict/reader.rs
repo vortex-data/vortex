@@ -375,18 +375,22 @@ mod tests {
     use vortex_array::aggregate_fn::fns::min_max::min_max;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Dict;
+    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::arrays::dict::DictArrayExt;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldName;
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::session::ArraySession;
     use vortex_array::validity::Validity;
     use vortex_btrblocks::BtrBlocksCompressorBuilder;
+    use vortex_buffer::BitBuffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
@@ -416,6 +420,7 @@ mod tests {
     use crate::LayoutId;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
+    use crate::arrays::shared::Shared;
     use crate::layouts::dict::DictLayout;
     use crate::layouts::dict::reader::PUSHDOWN_ANNOTATION;
     use crate::layouts::dict::reader::split_expression_for_pushdown;
@@ -1053,5 +1058,26 @@ mod tests {
             assert_eq!(i32::try_from(&masked_mm.max)?, 10);
             Ok(())
         })
+    }
+
+    #[test]
+    fn test_shared_all_valid_dict_cast_terminates() -> VortexResult<()> {
+        let session = VortexSession::empty().with::<ArraySession>();
+        let mut ctx = session.create_execution_ctx();
+        let values = Shared::new(
+            BoolArray::new(
+                BitBuffer::from_iter([true, false, true]),
+                Validity::AllValid,
+            )
+            .into_array(),
+        )
+        .into_array();
+        let codes = buffer![0u8, 2, 0, 2].into_array();
+        let dict = DictArray::try_new(codes, values)?.into_array();
+        let mask = dict
+            .cast(DType::Bool(Nullability::NonNullable))?
+            .execute::<Mask>(&mut ctx)?;
+        assert_eq!(mask, Mask::new_true(4));
+        Ok(())
     }
 }
