@@ -22,13 +22,11 @@ use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::list_from_list_view;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
@@ -46,7 +44,6 @@ use vortex_arrow::ExecuteArrowExt;
 use vortex_arrow::level_validity;
 use vortex_arrow::to_arrow_null_buffer;
 use vortex_buffer::BufferMut;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
@@ -265,65 +262,44 @@ fn logical_shredded_from_parquet_field(
         .names()
         .iter()
         .all(|name| matches!(name.as_ref(), "value" | "typed_value"));
-    if only_parquet_fields {
-        let validity = field_struct.validity()?;
-        let value = field_struct
-            .unmasked_field_by_name_opt("value")
-            .map(|value| {
-                if validity.definitely_no_nulls() {
-                    Ok(value.clone())
-                } else {
-                    value
-                        .clone()
-                        .mask(validity.to_array(value.len()))?
-                        .optimize_ctx(ctx)
-                }
-            })
-            .transpose()?;
-        let Some(typed_value) = field_struct.unmasked_field_by_name_opt("typed_value") else {
-            let Some(value) = value else {
-                return Ok(None);
-            };
-            let field_validity = inferred_shredded_field_validity(Some(&value), None, ctx)?;
-            let parquet_field =
-                ParquetVariant::try_new(field_validity, metadata.clone(), Some(value), None)?;
-            return VariantArray::try_new(parquet_field.into_array(), None)
-                .map(|array| Some(array.into_array()));
-        };
-        // `unmasked_field_by_name_opt` intentionally ignores the parent struct validity.
-        // Reapply it here so null wrapper rows become null typed/raw rows downstream.
-        let typed_value = if validity.definitely_no_nulls() {
-            typed_value.clone()
-        } else {
-            typed_value
-                .clone()
-                .mask(validity.to_array(typed_value.len()))?
-                .optimize_ctx(ctx)?
-        };
-
-        let Some(value) = value else {
-            // Fully shredded field: recurse through the typed subtree and expose its
-            // logical shape directly.
-            return logical_shredded_from_parquet_typed_value(metadata, typed_value, ctx).map(Some);
-        };
-
-        // Partially shredded terminal object: keep raw `value` available as the nested
-        // Variant core storage while exposing any typed children as nested `shredded`.
-        let validity = inferred_shredded_field_validity(Some(&value), Some(&typed_value), ctx)?;
-        let parquet_field =
-            ParquetVariant::try_new(validity, metadata.clone(), Some(value), Some(typed_value))?;
-        let shredded = parquet_field
-            .typed_value()
-            .cloned()
-            .map(|typed_value| {
-                logical_shredded_from_parquet_typed_value(metadata, typed_value, ctx)
-            })
-            .transpose()?;
-        return VariantArray::try_new(core_storage_without_typed_value(&parquet_field)?, shredded)
-            .map(|array| Some(array.into_array()));
+    if !only_parquet_fields {
+        return logical_shredded_from_parquet_typed_value(metadata, field_struct.into_array(), ctx)
+            .map(Some);
     }
 
-    logical_shredded_from_parquet_typed_value(metadata, field_struct.into_array(), ctx).map(Some)
+    let validity = field_struct.struct_validity();
+    let mut child = |name: &str| {
+        field_struct
+            .unmasked_field_by_name_opt(name)
+            .map(|child| mask_shredded_child(child, &validity, ctx))
+            .transpose()
+    };
+    let value = child("value")?;
+    let typed_value = child("typed_value")?;
+
+    let core = value
+        .map(|value| {
+            let validity = match &typed_value {
+                Some(typed) => {
+                    let len = field_struct.len();
+                    let raw = value.validity()?.execute_mask(len, ctx)?;
+                    let typed = typed.validity()?.execute_mask(len, ctx)?;
+                    Validity::from_mask(&raw | &typed, Nullability::Nullable)
+                }
+                None => value.validity()?.into_nullable(),
+            };
+            ParquetVariant::try_new(validity, metadata.clone(), Some(value), None)
+        })
+        .transpose()?;
+    let shredded = typed_value
+        .map(|typed| logical_shredded_from_parquet_typed_value(metadata, typed, ctx))
+        .transpose()?;
+    match core {
+        Some(core) => Ok(Some(
+            VariantArray::try_new(core.into_array(), shredded)?.into_array(),
+        )),
+        None => Ok(shredded),
+    }
 }
 
 /// Returns the metadata of each list element: the metadata of the row whose list holds it.
@@ -348,27 +324,19 @@ fn element_metadata(
     metadata.take(rows.freeze().into_array())
 }
 
-fn inferred_shredded_field_validity(
-    value: Option<&ArrayRef>,
-    typed_value: Option<&ArrayRef>,
+/// Applies wrapper validity to a child before the wrapper is removed.
+fn mask_shredded_child(
+    child: &ArrayRef,
+    validity: &Validity,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<Validity> {
-    let len = value
-        .or(typed_value)
-        .map(ArrayRef::len)
-        .vortex_expect("at least one shredded field child");
-    let value_mask = value
-        .map(|value| value.validity()?.execute_mask(len, ctx))
-        .transpose()?;
-    let typed_mask = typed_value
-        .map(|typed_value| typed_value.validity()?.execute_mask(len, ctx))
-        .transpose()?;
-    let validity = match (value_mask, typed_mask) {
-        (Some(value_mask), Some(typed_mask)) => &value_mask | &typed_mask,
-        (Some(mask), None) | (None, Some(mask)) => mask,
-        (None, None) => unreachable!("at least one shredded field child"),
-    };
-    Ok(Validity::from_mask(validity, Nullability::Nullable))
+) -> VortexResult<ArrayRef> {
+    if validity.definitely_no_nulls() {
+        return Ok(child.clone());
+    }
+    child
+        .clone()
+        .mask(validity.to_array(child.len()))?
+        .optimize_ctx(ctx)
 }
 
 /// Reconstructs a Parquet `typed_value` tree from the storage-agnostic canonical shredded tree.
@@ -446,55 +414,25 @@ fn parquet_shredded_field_from_logical(
     logical_field: ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let len = logical_field.len();
-
-    // A partially shredded field read from a file can be lazy, such as the pack of the columns
-    // that store it, which hides that it is a Variant.
-    let logical_field = if logical_field.dtype().is_variant() && !logical_field.is::<Variant>() {
-        logical_field.execute::<VariantArray>(ctx)?.into_array()
-    } else {
-        logical_field
-    };
-
-    // Partially shredded fields canonicalize to a nested Variant whose core storage holds the
-    // residual `value` and whose own shredded tree holds the typed children.
-    if let Some(variant) = logical_field.as_opt::<Variant>() {
-        // The core storage of a Variant read from a file can be chunked or masked.
-        let core = prepare_variant_for_export(variant.core_storage().clone(), None, ctx)?;
-        let core = core.as_::<ParquetVariant>();
-        let value = core.value().cloned().ok_or_else(|| {
+    if logical_field.dtype().is_variant() {
+        let storage = prepare_variant_for_export(logical_field, None, ctx)?;
+        let storage = storage.as_::<ParquetVariant>();
+        let value = storage.value().ok_or_else(|| {
             vortex_err!("cannot rebuild Parquet shredded field: partially shredded Variant has no residual value")
         })?;
-        let typed_value = variant
-            .shredded()
-            .cloned()
-            .map(|shredded| parquet_typed_value_from_logical_shredded(shredded, ctx))
-            .transpose()?;
 
-        let mut names = vec![FieldName::from("value")];
-        let mut fields = vec![value];
-        if let Some(typed_value) = typed_value {
-            names.push(FieldName::from("typed_value"));
-            fields.push(typed_value);
+        // A missing field has a non-null wrapper with both children null. Bytes and typed
+        // values hidden under the nested Variant's validity must stay hidden in that wrapper.
+        let validity = storage.parquet_variant_validity();
+        let mut fields = vec![("value", mask_shredded_child(value, &validity, ctx)?)];
+        if let Some(typed) = storage.typed_value() {
+            fields.push(("typed_value", mask_shredded_child(typed, &validity, ctx)?));
         }
-        return Ok(StructArray::try_new(
-            FieldNames::from_iter(names),
-            fields,
-            len,
-            Validity::NonNullable,
-        )?
-        .into_array());
+        return StructArray::try_from_iter(fields).map(IntoArray::into_array);
     }
 
-    // Fully shredded field: rebuild its typed subtree and wrap it in a `typed_value`-only shell.
     let typed_value = parquet_typed_value_from_logical_shredded(logical_field, ctx)?;
-    Ok(StructArray::try_new(
-        FieldNames::from_iter([FieldName::from("typed_value")]),
-        vec![typed_value],
-        len,
-        Validity::NonNullable,
-    )?
-    .into_array())
+    StructArray::try_from_iter([("typed_value", typed_value)]).map(IntoArray::into_array)
 }
 
 /// Non-slot accessors and Arrow conversion for Parquet Variant storage arrays.

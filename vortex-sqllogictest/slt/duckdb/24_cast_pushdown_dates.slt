@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 COPY (SELECT '2020-01-01 02:20:30' ts) TO '$__TEST_DIR__/cast_pushdown-date.vortex';
 
@@ -19,11 +17,10 @@ COPY (SELECT * FROM (
 ) AS t(d))
 TO '$__TEST_DIR__/cast_pushdown-date-filter.vortex';
 
-query D
+query D rowsort
 SELECT d FROM '$__TEST_DIR__/cast_pushdown-date-filter.vortex'
 WHERE d >= DATE '1993-07-01'
-  AND d < DATE '1993-07-01' + INTERVAL '3' MONTH
-ORDER BY d;
+  AND d < DATE '1993-07-01' + INTERVAL '3' MONTH;
 ----
 1993-07-15
 1993-08-20

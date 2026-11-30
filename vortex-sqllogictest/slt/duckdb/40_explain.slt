@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 query I
-COPY (SELECT * FROM (VALUES ('Hello'), ('Hi'), ('Hey')) AS t(str)) TO '${WORK_DIR}/explain.vortex';
+COPY (SELECT * FROM (VALUES ('Hello'), ('Hi'), ('Hey')) AS t(str))
+TO '${TMP_FILE}';
 ----
 3
 
 query TT
-EXPLAIN (FORMAT json) SELECT * FROM '${WORK_DIR}/explain.vortex';
+EXPLAIN (FORMAT json) SELECT * FROM '${TMP_FILE}';
 ----
 physical_plan [
     {

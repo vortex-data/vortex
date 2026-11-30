@@ -26,8 +26,8 @@ The [workflow][tag-src] runs these jobs in order:
 
 1. `prepare` checks that the commit is on `develop`.
 2. `checks` runs the [Release Checks][checks-src] at the commit. These are the checks that pull
-   requests do not run: the workspace Rust tests on Linux ARM64, packaging dry runs for Python and
-   crates.io, compatibility across all published releases and frozen core editions, musl, Windows, the CPU feature tiers,
+   requests do not run: the workspace Rust tests on Linux ARM64, a packaging dry run for Python,
+   compatibility across all published releases and frozen core editions, musl, Windows, the CPU feature tiers,
    the minimum supported Rust version, minimal dependency versions, per-crate builds with all
    features and with the tokio dispatcher, Clippy without default features, sanitizers and Miri.
    If any check fails, the workflow stops before it drafts or tags anything. Fix the failure on
