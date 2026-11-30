@@ -36,10 +36,10 @@ pub(crate) fn draw_ptype(tc: &TestCase) -> PType {
 
 /// Draws a [`DType`] with at most `depth` levels of nested containers.
 ///
-/// Structs and unions have one to three children. Map keys are non-nullable primitives.
+/// Structs and unions have one to three children. Map keys are non-nullable child dtypes.
 /// Extension dtypes are not drawn, because they need a registered extension.
 pub(crate) fn draw_dtype(tc: &TestCase, depth: u8) -> DType {
-    let kinds = if depth == 0 { 7 } else { 12 };
+    let kinds = if depth == 0 { 8 } else { 13 };
     let nullability = Nullability::from(tc.draw(gs::booleans()));
     let child = || draw_dtype(tc, depth - 1);
     let width = || tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
@@ -55,24 +55,28 @@ pub(crate) fn draw_dtype(tc: &TestCase, depth: u8) -> DType {
         }
         4 => DType::Utf8(nullability),
         5 => DType::Binary(nullability),
-        6 => DType::Variant(nullability),
-        7 => DType::List(Arc::new(child()), nullability),
-        8 => DType::FixedSizeList(
+        6 => DType::FixedSizeBinary(tc.draw(gs::integers::<u32>()), nullability),
+        7 => DType::Variant(nullability),
+        8 => DType::List(Arc::new(child()), nullability),
+        9 => DType::FixedSizeList(
             Arc::new(child()),
             tc.draw(gs::integers::<u32>()),
             nullability,
         ),
-        9 => DType::struct_(
+        10 => DType::struct_(
             (0..width()).map(|i| (format!("f{i}"), child())),
             nullability,
         ),
-        10 => DType::map(
-            DType::Primitive(draw_ptype(tc), Nullability::NonNullable),
-            child(),
-            tc.draw(gs::booleans()),
-            nullability,
-        )
-        .vortex_expect("map keys are non-nullable"),
+        11 => {
+            let raw_key = child();
+            let key = if matches!(raw_key, DType::Null) {
+                DType::Bool(Nullability::NonNullable)
+            } else {
+                raw_key.as_nonnullable()
+            };
+            DType::map(key, child(), tc.draw(gs::booleans()), nullability)
+                .vortex_expect("map keys are non-nullable")
+        }
         _ => {
             let n = width();
             DType::Union(

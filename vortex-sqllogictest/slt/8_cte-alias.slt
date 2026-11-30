@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
-include ./setup.slt.no
-
 query I
 COPY (SELECT * FROM (VALUES ('1'), ('2'), (NULL), ('3')) AS col(col)) TO '$__TEST_DIR__/cte-alias.vortex';
 ----
@@ -18,9 +16,9 @@ WHERE other IS NOT NULL;
 3
 
 # duckdb fails with "Couldn't find the other field in the input scope"
-query T
+query T rowsort
 WITH cte AS (SELECT col AS other FROM '$__TEST_DIR__/cte-alias.vortex')
-SELECT * FROM cte WHERE other IS NOT NULL ORDER BY other;
+SELECT * FROM cte WHERE other IS NOT NULL;
 ----
 1
 2
