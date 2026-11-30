@@ -3,37 +3,56 @@
 
 use std::sync::Arc;
 
+use futures::stream;
 use prost::Message;
+use vortex_array::ArrayContext;
+use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::VariantArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::scalar::Scalar;
 use vortex_array::test_harness::check_metadata;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::lit;
 use vortex_expr::mask;
 use vortex_io::runtime::single::block_on;
+use vortex_io::session::RuntimeSession;
+use vortex_io::session::RuntimeSessionExt;
+use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use super::Variant;
 use super::VariantLayout;
 use super::VariantLayoutMetadata;
 use super::storage_dtype;
+use super::writer::VariantStrategy;
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
 use crate::LayoutId;
 use crate::LayoutRef;
+use crate::LayoutStrategy;
+use crate::LayoutWriterContext;
 use crate::VTable;
 use crate::layout_children;
+use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
 use crate::layouts::flat::FlatLayout;
+use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::struct_::Struct;
 use crate::layouts::struct_::StructLayout;
+use crate::layouts::struct_::writer::StructStrategy;
 use crate::segments::SegmentId;
 use crate::segments::TestSegments;
+use crate::sequence::SequenceId;
+use crate::sequence::SequentialStreamAdapter;
+use crate::sequence::SequentialStreamExt;
+use crate::session::LayoutSession;
 use crate::session::LayoutSessionExt;
 use crate::test::SESSION;
 
@@ -221,5 +240,51 @@ fn variant_rejects_invalid_shredded_dtype() -> VortexResult<()> {
         err.to_string()
             .contains("invalid shredded dtype in Variant layout")
     );
+    Ok(())
+}
+
+#[test]
+fn alternating_completeness_writes_separate_runs() -> VortexResult<()> {
+    let (mut ids, eof) = SequenceId::root().split();
+    let core = ConstantArray::new(Scalar::variant(Scalar::from(9i32)), 2).into_array();
+    let dtype = core.dtype().clone();
+    let chunks = [true, true, false, true]
+        .into_iter()
+        .map(|complete| {
+            let shredded =
+                PrimitiveArray::from_option_iter([Some(9i32), complete.then_some(9)]).into_array();
+            Ok((
+                ids.advance(),
+                VariantArray::try_new(core.clone(), Some(shredded))?.into_array(),
+            ))
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    let input =
+        SequentialStreamAdapter::new(dtype, stream::iter(chunks.into_iter().map(Ok))).sendable();
+    drop(ids);
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let columns = Arc::new(StructStrategy::new(
+        flat.clone(),
+        Arc::new(ChunkedLayoutStrategy::new(flat.clone())),
+    ));
+    let strategy = VariantStrategy::new(columns, flat);
+    let ctx = LayoutWriterContext::new(ArrayContext::empty());
+    let layout = block_on(|handle| async move {
+        let session = VortexSession::empty()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>()
+            .with_handle(handle);
+        strategy
+            .write_stream(ctx, Arc::new(TestSegments::default()), input, eof, &session)
+            .await
+    })?;
+    let runs = layout.children()?;
+    assert_eq!(
+        runs.iter()
+            .map(|child| child.row_count())
+            .collect::<Vec<_>>(),
+        [4, 2, 2]
+    );
+    assert!(runs.iter().all(|child| child.is::<Variant>()));
     Ok(())
 }
