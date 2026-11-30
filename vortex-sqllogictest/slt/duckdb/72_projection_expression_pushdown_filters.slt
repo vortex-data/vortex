@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # str has storage_index=1. This tests cases where column_index (i.e. 0 in
 # SELECT strlen(str)) is different from storage_index.
 statement ok
@@ -12,29 +10,27 @@ statement ok
 INSERT INTO pep_test VALUES (0, 'Hello', 0), (1, 'Hi', 1), (2, 'Hey', 2);
 
 statement ok
-COPY (SELECT * FROM pep_test) TO '${WORK_DIR}/pe-pushdown.vortex';
+COPY (SELECT * FROM pep_test) TO '${TMP_FILE}';
 
 # explain: strlen with filter using strlen
 query TT
 EXPLAIN (FORMAT json)
-SELECT strlen(str) FROM '${WORK_DIR}/pe-pushdown.vortex'
+SELECT strlen(str) FROM '${TMP_FILE}'
 WHERE strlen(str) > 2;
 ----
 <REGEX>:SELECT projections
 
-query I
-SELECT strlen(str) AS l FROM '${WORK_DIR}/pe-pushdown.vortex'
-WHERE strlen(str) > 2
-ORDER BY strlen(str);
+query I rowsort
+SELECT strlen(str) AS l FROM '${TMP_FILE}'
+WHERE strlen(str) > 2;
 ----
 3
 5
 
 # Same, but filter expression has multiple children
-query I
-SELECT strlen(str) AS l FROM '${WORK_DIR}/pe-pushdown.vortex'
-WHERE strlen(str) * 2 > 4
-ORDER BY strlen(str);
+query I rowsort
+SELECT strlen(str) AS l FROM '${TMP_FILE}'
+WHERE strlen(str) * 2 > 4;
 ----
 3
 5
@@ -42,6 +38,6 @@ ORDER BY strlen(str);
 # explain: len() in WHERE conflicts with strlen() in SELECT, no pushdown
 query TT
 EXPLAIN (FORMAT json)
-SELECT strlen(str) FROM '${WORK_DIR}/pe-pushdown.vortex' WHERE len(str) > 2;
+SELECT strlen(str) FROM '${TMP_FILE}' WHERE len(str) > 2;
 ----
 <!REGEX>:SELECT projections
