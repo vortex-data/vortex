@@ -10,6 +10,8 @@ use anyhow::Result;
 use geo_types::LineString;
 use geo_types::Polygon;
 use num_traits::AsPrimitive;
+use parking_lot::Mutex;
+use parking_lot::MutexGuard;
 use rstest::rstest;
 use tempfile::NamedTempFile;
 use vortex::array::IntoArray;
@@ -42,6 +44,7 @@ use vortex_spatial::extension::SpatialMetadata;
 use vortex_spatial::extension::WellKnownBinary;
 use wkb::writer::WriteOptions;
 
+use super::load_spatial;
 use crate::RUNTIME;
 use crate::SESSION;
 use crate::cpp;
@@ -381,7 +384,7 @@ fn test_geometry() {
     });
 
     let conn = database_connection();
-    conn.query("INSTALL spatial; LOAD spatial;").unwrap();
+    load_spatial(&conn).unwrap();
     let file_path = file.path().to_string_lossy();
     let result = conn
         .query(&format!("SELECT SUM(ST_Area(geometry)) FROM '{file_path}'"))
@@ -556,6 +559,28 @@ fn query_i64_column(path: &str, query: &str) -> Result<Vec<i64>> {
     Ok(values)
 }
 
+struct ScanV2Guard {
+    previous: bool,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl ScanV2Guard {
+    fn acquire() -> Self {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let lock = LOCK.lock();
+        Self {
+            previous: crate::scan_v2(),
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for ScanV2Guard {
+    fn drop(&mut self) {
+        crate::set_scan_v2(self.previous);
+    }
+}
+
 #[rstest]
 #[case::filtered_count("SELECT count(*) FROM ? WHERE b < 100")]
 #[case::filtered_max("SELECT max(a) FROM ? WHERE b BETWEEN 300 AND 310")]
@@ -581,12 +606,12 @@ fn test_vortex_scan_v2_matches_v1(#[case] query: &str) -> Result<()> {
     ));
     let path = file.path().to_string_lossy();
 
+    let _scan_v2 = ScanV2Guard::acquire();
     crate::set_scan_v2(false);
     let v1 = query_i64_column(&path, query)?;
     crate::set_scan_v2(true);
-    let v2 = query_i64_column(&path, query);
-    crate::set_scan_v2(false);
+    let v2 = query_i64_column(&path, query)?;
 
-    assert_eq!(v2?, v1);
+    assert_eq!(v2, v1);
     Ok(())
 }

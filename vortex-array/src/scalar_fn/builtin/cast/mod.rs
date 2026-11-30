@@ -51,6 +51,14 @@ use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
 
+/// Returns whether a cast from `from` to `to` cannot fail on a non-null value.
+pub fn casts_non_null_values_losslessly(from: &DType, to: &DType) -> bool {
+    match (from, to) {
+        (DType::Primitive(from, _), DType::Primitive(to, _)) => from.casts_losslessly_to(*to),
+        (from, to) => from.as_nullable() == to.as_nullable(),
+    }
+}
+
 /// Checks that a cast involving an extension dtype changes only its top-level nullability or
 /// creates typed nulls of a nullable dtype from an untyped [`DType::Null`].
 ///

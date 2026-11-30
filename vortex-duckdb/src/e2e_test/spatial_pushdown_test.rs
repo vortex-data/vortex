@@ -18,6 +18,7 @@ use vortex_spatial::extension::Dimension;
 use vortex_spatial::extension::Point;
 use vortex_spatial::extension::SpatialMetadata;
 
+use super::load_spatial;
 use crate::RUNTIME;
 use crate::SESSION;
 use crate::cpp::duckdb_string_t;
@@ -86,7 +87,7 @@ fn spatial_database() -> (Database, Connection) {
     db.register_vortex_scan_replacement().unwrap();
     crate::initialize(&db).unwrap();
     let conn = db.connect().unwrap();
-    conn.query("INSTALL spatial; LOAD spatial;").unwrap();
+    load_spatial(&conn).unwrap();
     // Must follow `LOAD spatial`: the overrides copy spatial's catalog entries.
     db.register_spatial_overrides().unwrap();
     (db, conn)
