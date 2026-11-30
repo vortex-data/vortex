@@ -258,20 +258,13 @@ impl CompareMode {
         self == Self::TOTAL_ORDER
     }
 
-    /// Returns this mode with one fixed order for each type that values of `dtype` do not
-    /// contain, because that order cannot change their comparison. Equal comparisons are then
-    /// equal expressions.
-    ///
-    /// For example, the order of floats is [`FloatOrder::TotalOrder`] when `dtype` contains no
-    /// floats.
+    /// Keeps only orders that can affect a comparison of values of `dtype`.
     pub fn for_dtype(self, dtype: &DType) -> Self {
-        let mut mode = self;
-
-        if !contains_float(dtype) {
-            mode.float_order = Some(FloatOrder::TotalOrder);
+        if contains_float(dtype) {
+            self
+        } else {
+            Self::UNSPECIFIED
         }
-
-        mode
     }
 
     /// Returns whether comparing values of `dtype` with `operator` in this mode always gives the

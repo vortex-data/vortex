@@ -18,8 +18,7 @@ use vortex::scalar_fn::builtin::operators::FloatOrder;
 /// The comparison semantics of DuckDB.
 const DUCKDB_MODE: CompareMode = CompareMode::new(FloatOrder::Canonical);
 
-/// Returns the compare mode of DuckDB for operands of `dtype`. It is the total order when `dtype`
-/// holds no floats.
+/// Returns the compare mode of DuckDB for operands of `dtype`. A float-free dtype leaves the float order unspecified.
 pub(super) fn compare_mode(dtype: &DType) -> CompareMode {
     DUCKDB_MODE.for_dtype(dtype)
 }

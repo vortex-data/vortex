@@ -96,6 +96,7 @@ impl ScalarFnVTable for DynamicComparison {
                 lhs
             );
         }
+        dynamic.compare_mode.float_order_for(lhs)?;
         Ok(DType::Bool(
             lhs.nullability() | dynamic.rhs.dtype.nullability(),
         ))

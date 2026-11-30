@@ -136,7 +136,7 @@ impl Display for ListContainsOptions {
         if self.sql_null_semantics {
             write!(f, "sql_null_semantics")?;
         }
-        if !self.compare_mode.is_total_order() {
+        if self.compare_mode.float_order().is_some() && !self.compare_mode.is_total_order() {
             if self.sql_null_semantics {
                 write!(f, ", ")?;
             }
@@ -317,6 +317,7 @@ impl ScalarFnVTable for ListContains {
             );
         }
 
+        options.compare_mode.float_order_for(needle_dtype)?;
         Ok(DType::Bool(
             options.result_nullability(list_dtype, needle_dtype),
         ))
@@ -1706,6 +1707,19 @@ mod tests {
             ListContains::try_new_opts(lists, needles, options).map(IntoArray::into_array),
             expected,
         )
+    }
+
+    #[test]
+    fn unspecified_order_rejects_float_membership_during_binding() {
+        let set = lit(f64_set(vec![0.0]));
+        let predicate = in_list_with_mode(root(), set, CompareMode::UNSPECIFIED);
+        let error = predicate.bind(&PType::F64.into()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires an explicit float order"),
+            "{error}"
+        );
     }
 
     /// A constant needle and a constant list do not fold to the bitwise answer of scalar

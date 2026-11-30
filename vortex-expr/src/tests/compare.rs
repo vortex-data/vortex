@@ -180,13 +180,12 @@ fn test_struct_comparison() {
 
 const CANONICAL: CompareMode = CompareMode::new(FloatOrder::Canonical);
 
-/// A comparison with a literal that has no floats uses the total order, so rewrites that need the
-/// total order still apply to it. A float literal keeps the requested mode.
+/// Only literals whose dtype contains floats retain the requested order.
 #[rstest]
-#[case::integer(Scalar::from(1i32), CompareMode::TOTAL_ORDER)]
-#[case::string(Scalar::from("a"), CompareMode::TOTAL_ORDER)]
+#[case::integer(Scalar::from(1i32), CompareMode::UNSPECIFIED)]
+#[case::string(Scalar::from("a"), CompareMode::UNSPECIFIED)]
 #[case::float(Scalar::from(1.0f64), CANONICAL)]
-#[case::integer_list(int_list_scalar(), CompareMode::TOTAL_ORDER)]
+#[case::integer_list(int_list_scalar(), CompareMode::UNSPECIFIED)]
 fn compare_with_mode_keeps_default_mode_without_floats(
     #[case] value: Scalar,
     #[case] expected: CompareMode,

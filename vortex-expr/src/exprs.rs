@@ -224,9 +224,8 @@ pub fn binary_with_mode(
 ///
 /// [`eq`] and the other comparison shorthands leave the float order unspecified.
 ///
-/// A comparison with a literal uses the total order for each type that the literal's dtype does
-/// not contain, such as floats for an integer literal, because that order cannot change the
-/// comparison. The result is the same, and rewrites that need the total order still apply to it.
+/// A literal with a float-free dtype lets the builder discard the float order. Equivalent
+/// integer and string comparisons then have identical options.
 pub fn compare_with_mode(
     operator: CompareOperator,
     compare_mode: CompareMode,

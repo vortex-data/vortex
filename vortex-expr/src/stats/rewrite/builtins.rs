@@ -20,7 +20,6 @@ use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
@@ -259,19 +258,18 @@ fn compare_falsify<P: NonNanProof>(
     // The statistics are bounds in total order. Each other float order is a coarser order that
     // total order refines, so these bounds stay valid when the stat comparisons use the mode of
     // the predicate.
-    let cmp = |operator, a, b| {
-        compare_with_mode(operator, options.compare_mode(), a, b)
-            .vortex_expect("min and max preserve the operand dtype of the bound comparison")
-    };
+    let cmp = |operator, a, b| compare_with_mode(operator, options.compare_mode(), a, b);
 
     Ok(match options.operator() {
         CompareOperator::Eq => {
             let left = min(lhs, session)
                 .zip(max(rhs, session))
-                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b))
+                .transpose()?;
             let right = min(rhs, session)
                 .zip(max(lhs, session))
-                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b))
+                .transpose()?;
             or_collect(left.into_iter().chain(right))
                 .map(|value_predicate| {
                     with_non_nan_guards::<P>([lhs, rhs], value_predicate, session)
@@ -286,8 +284,8 @@ fn compare_falsify<P: NonNanProof>(
                 with_non_nan_guards::<P>(
                     [lhs, rhs],
                     and(
-                        cmp(CompareOperator::Eq, min_lhs, max_rhs),
-                        cmp(CompareOperator::Eq, max_lhs, min_rhs),
+                        cmp(CompareOperator::Eq, min_lhs, max_rhs)?,
+                        cmp(CompareOperator::Eq, max_lhs, min_rhs)?,
                     ),
                     session,
                 )
@@ -297,28 +295,28 @@ fn compare_falsify<P: NonNanProof>(
         CompareOperator::Gt => max(lhs, session)
             .zip(min(rhs, session))
             .map(|(a, b)| {
-                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Lte, a, b), session)
+                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Lte, a, b)?, session)
             })
             .transpose()?
             .flatten(),
         CompareOperator::Gte => max(lhs, session)
             .zip(min(rhs, session))
             .map(|(a, b)| {
-                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Lt, a, b), session)
+                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Lt, a, b)?, session)
             })
             .transpose()?
             .flatten(),
         CompareOperator::Lt => min(lhs, session)
             .zip(max(rhs, session))
             .map(|(a, b)| {
-                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Gte, a, b), session)
+                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Gte, a, b)?, session)
             })
             .transpose()?
             .flatten(),
         CompareOperator::Lte => min(lhs, session)
             .zip(max(rhs, session))
             .map(|(a, b)| {
-                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Gt, a, b), session)
+                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Gt, a, b)?, session)
             })
             .transpose()?
             .flatten(),
@@ -370,10 +368,7 @@ fn compare_satisfy(
     let rhs = expr.child(1);
 
     // As in `compare_falsify`, the total-order bounds stay valid in the mode of the predicate.
-    let cmp = |operator, a, b| {
-        compare_with_mode(operator, options.compare_mode(), a, b)
-            .vortex_expect("min and max preserve the operand dtype of the bound comparison")
-    };
+    let cmp = |operator, a, b| compare_with_mode(operator, options.compare_mode(), a, b);
 
     let value_predicate = match options.operator() {
         CompareOperator::Gt => min(lhs, session)
@@ -390,7 +385,7 @@ fn compare_satisfy(
             .map(|(a, b)| cmp(CompareOperator::Lte, a, b)),
         CompareOperator::Eq | CompareOperator::NotEq => None,
     };
-    let Some(value_predicate) = value_predicate else {
+    let Some(value_predicate) = value_predicate.transpose()? else {
         return Ok(None);
     };
     let (Some(lhs_nulls), Some(rhs_nulls)) = (null_count(lhs, session), null_count(rhs, session))
@@ -883,8 +878,24 @@ mod tests {
             nested_struct_dtype(),
             vec![Scalar::primitive(1.0f32, Nullability::Nullable)],
         );
-        assert_rewrite_eq!(falsify(&lt_eq(col("n"), lit(struct_scalar.clone())))?, None);
-        assert_rewrite_eq!(falsify(&eq(col("n"), lit(struct_scalar)))?, None);
+        assert_rewrite_eq!(
+            falsify(&compare_with_mode(
+                CompareOperator::Lte,
+                CompareMode::TOTAL_ORDER,
+                col("n"),
+                lit(struct_scalar.clone())
+            ))?,
+            None
+        );
+        assert_rewrite_eq!(
+            falsify(&compare_with_mode(
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+                col("n"),
+                lit(struct_scalar)
+            ))?,
+            None
+        );
         Ok(())
     }
 

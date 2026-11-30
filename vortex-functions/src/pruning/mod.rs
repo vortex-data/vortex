@@ -16,7 +16,6 @@ use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
 use vortex_expr::ScalarFnExprExt;
@@ -342,28 +341,29 @@ fn list_contains_falsify<P: NonNanProof>(
     let mode = expr.as_::<ListContains>().compare_mode;
     // The large-set shortcut computes its bounds with Scalar's total order.
     if elements.len() > MAX_LIST_ELEMENT_FALSIFICATIONS
-        && !mode.for_dtype(needle.dtype()).is_total_order()
+        && !mode.agrees_with_total_order(CompareOperator::Eq, needle.dtype(), None)
     {
         return Ok(None);
     }
-    let cmp = |operator, lhs, rhs| {
-        compare_with_mode(operator, mode, lhs, rhs)
-            .vortex_expect("list elements and needle statistics have matching dtypes")
-    };
+    let cmp = |operator, lhs, rhs| compare_with_mode(operator, mode, lhs, rhs);
     let value_predicate = if elements.len() > MAX_LIST_ELEMENT_FALSIFICATIONS
         && let Some((low, high)) = non_null_bounds(&elements)
     {
         Some(or(
-            cmp(CompareOperator::Lt, value_max, lit(low.clone())),
-            cmp(CompareOperator::Gt, value_min, lit(high.clone())),
+            cmp(CompareOperator::Lt, value_max, lit(low.clone()))?,
+            cmp(CompareOperator::Gt, value_min, lit(high.clone()))?,
         ))
     } else {
-        and_collect(elements.iter().map(|value| {
-            or(
-                cmp(CompareOperator::Lt, value_max.clone(), lit(value.clone())),
-                cmp(CompareOperator::Gt, value_min.clone(), lit(value.clone())),
-            )
-        }))
+        let comparisons = elements
+            .iter()
+            .map(|value| {
+                Ok(or(
+                    cmp(CompareOperator::Lt, value_max.clone(), lit(value.clone()))?,
+                    cmp(CompareOperator::Gt, value_min.clone(), lit(value.clone()))?,
+                ))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        and_collect(comparisons)
     };
     value_predicate
         .map(|value_predicate| with_non_nan_guards::<P>([needle], value_predicate, session))
