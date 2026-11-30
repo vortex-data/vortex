@@ -50,11 +50,10 @@ pub trait ExecuteParentKernel<V: VTable>: Debug + Send + Sync + 'static {
 
     /// Returns whether this kernel executes `parent` for children of these dtypes, one per slot.
     ///
-    /// Registered execute-parent kernels are the only place support is declared.
-    /// [`ArrayKernels::supports`](crate::optimizer::kernels::ArrayKernels::supports) asks this
-    /// only when `V` is the canonical encoding of `children[0]`, and the children are supported
-    /// if any kernel registered there says so. A kernel on any other encoding is a fast path: it
-    /// never changes what a parent supports, and keeps the default.
+    /// Registering the kernel puts this in the session's one map of support declarations,
+    /// beside the scalar functions' own. It counts only when `V` is the canonical encoding of
+    /// `children[0]`: a kernel on any other encoding is a fast path, never changes what a parent
+    /// supports, and keeps the default.
     ///
     /// `parent` is the parent's vtable and data, without children. For a scalar function it is
     /// the `ScalarFn` encoding bound to the function, so a cast reads its target with

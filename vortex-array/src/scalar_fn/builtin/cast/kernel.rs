@@ -62,11 +62,11 @@ pub trait CastKernel: VTable {
     ) -> VortexResult<Option<ArrayRef>>;
 
     /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`, when `Self`
-    /// is the canonical encoding of `source` and the dtypes differ.
+    /// is the canonical encoding of `source`.
     ///
     /// [`CastExecuteAdaptor`] answers [`ExecuteParentKernel::supports`] with it, so registering
-    /// the adaptor registers the cast's support: the session's execute-parent kernels are the
-    /// only place support is declared.
+    /// the adaptor registers the cast's support. [`Cast`] declares the identity and temporal
+    /// casts itself.
     fn supports(_source: &DType, _target: &DType) -> bool {
         false
     }
@@ -123,10 +123,7 @@ where
 
     fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
         match (cast_target(parent), children) {
-            // The identity cast, which `execute_parent` returns unchanged.
-            (Some(target), [source]) => {
-                source == target || <V as CastKernel>::supports(source, target)
-            }
+            (Some(target), [source]) => <V as CastKernel>::supports(source, target),
             _ => false,
         }
     }
