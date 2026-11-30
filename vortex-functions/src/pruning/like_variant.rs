@@ -88,23 +88,17 @@ mod tests {
     }
 
     #[test]
-    fn test_like_variant_borrowed_patterns() {
+    fn test_like_variant_parsing() {
         assert_borrowed_exact("simple", "simple");
         assert_borrowed_prefix("prefix%", "prefix");
         assert_borrowed_prefix("first%rest_stuff", "first");
-    }
 
-    #[test]
-    fn test_like_variant_escaped_patterns() {
         assert_owned_prefix(r"\%%", "%");
         assert_owned_prefix(r"\_%", "_");
         assert_owned_prefix(r"\\%", "\\");
         assert_owned_exact(r"\%", "%");
         assert_owned_exact("trailing\\", "trailing\\");
-    }
 
-    #[test]
-    fn test_like_variant_unsupported_patterns() {
         assert_eq!(LikeVariant::from_str("%suffix"), None);
         assert_eq!(LikeVariant::from_str(r"%\%%"), None);
         assert_eq!(LikeVariant::from_str("_pattern"), None);

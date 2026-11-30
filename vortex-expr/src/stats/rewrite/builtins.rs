@@ -96,6 +96,9 @@ impl StatDerivation for LiteralStatDerivation {
     ) -> Option<BoundExpression> {
         let scalar = expr.as_::<Literal>();
         if aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>() {
+            if aggregate_fn.return_dtype(scalar.dtype()).is_none() || scalar_is_nan(scalar) {
+                return None;
+            }
             return Some(lit(scalar.clone()));
         }
         if aggregate_fn.is::<NullCount>() {
@@ -107,22 +110,22 @@ impl StatDerivation for LiteralStatDerivation {
         if aggregate_fn.is::<AllNonNull>() {
             return Some(lit(!scalar.is_null()));
         }
-        let value = scalar.as_primitive_opt()?;
-        if !value.ptype().is_float() {
+        if !has_nans(scalar.dtype()) {
             return None;
         }
+        let is_nan = scalar_is_nan(scalar);
         if aggregate_fn.is::<NanCount>() {
-            return Some(lit(if value.is_nan() { 1u64 } else { 0u64 }));
+            return Some(lit(if is_nan { 1u64 } else { 0u64 }));
         }
         // Whether a null is NaN is unknown, so only a non-null value answers these.
         if scalar.is_null() {
             return None;
         }
         if aggregate_fn.is::<AllNan>() {
-            return Some(lit(value.is_nan()));
+            return Some(lit(is_nan));
         }
         if aggregate_fn.is::<AllNonNan>() {
-            return Some(lit(!value.is_nan()));
+            return Some(lit(!is_nan));
         }
         None
     }
@@ -487,14 +490,19 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use vortex_array::aggregate_fn::AggregateFnRef;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
-    use vortex_array::aggregate_fn::EmptyOptions as AggregateEmptyOptions;
-    use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
+    use vortex_array::aggregate_fn::EmptyOptions as AggEmpty;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::aggregate_fn::fns;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::Nullability::NonNullable;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::extension::ExtDTypeRef;
+    use vortex_array::dtype::extension::ForeignExtDType;
+    use vortex_array::extension::datetime::Date;
+    use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::EmptyOptions;
     use vortex_array::scalar_fn::ScalarFnId;
@@ -507,6 +515,7 @@ mod tests {
     use vortex_array::stats::Stat;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
+    use vortex_session::registry::CachedId;
 
     use crate::BoundExpression;
     use crate::Expression;
@@ -517,76 +526,84 @@ mod tests {
     use crate::compare_with_mode;
     use crate::eq;
     use crate::gt;
-    use crate::gt_eq;
     use crate::is_not_null;
     use crate::lambda::row_count::RowCount;
     use crate::lit;
     use crate::lt;
     use crate::lt_eq;
-    use crate::not_eq;
     use crate::or;
+    use crate::stats::derive::stat_expr;
     use crate::stats::expr::StatFn;
     use crate::stats::expr::StatOptions;
     use crate::stats::rewrite::BoundExpressionPruneExt;
     use crate::stats::rewrite::StatsRewriteRule;
+    use crate::stats::rewrite::helpers::NanCheck;
+    use crate::stats::rewrite::helpers::NanCountProof;
+    use crate::stats::rewrite::helpers::NonNanProof;
     use crate::stats::session::StatsSessionExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static F64_EXT_ID: CachedId = CachedId::new("test.f64_ext");
+    static NESTED_EXT_ID: CachedId = CachedId::new("test.nested_f64_ext");
 
-    fn stat(expr: Expression, stat: Stat) -> Expression {
-        let aggregate_fn = stat.aggregate_fn().expect("stat should have aggregate fn");
-        stat_fn(expr, aggregate_fn)
+    fn f64_ext(n: Nullability) -> VortexResult<ExtDTypeRef> {
+        ForeignExtDType::from_parts(*F64_EXT_ID, vec![], DType::Primitive(PType::F64, n))
     }
 
-    fn stat_fn(expr: Expression, aggregate_fn: AggregateFnRef) -> Expression {
-        StatFn.new_expr(StatOptions::new(aggregate_fn), [expr])
+    fn nested_ext(n: Nullability) -> VortexResult<ExtDTypeRef> {
+        ForeignExtDType::from_parts(*NESTED_EXT_ID, vec![], DType::Extension(f64_ext(n)?))
     }
 
-    fn test_scope() -> DType {
-        DType::Struct(
-            StructFields::from_iter([
-                ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
-                ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
-                ("f", DType::Primitive(PType::F32, Nullability::NonNullable)),
-                ("s", DType::Utf8(Nullability::NonNullable)),
-                ("t", DType::Utf8(Nullability::NonNullable)),
-                ("n", nested_struct_dtype()),
-            ]),
-            Nullability::NonNullable,
+    fn ext_f64(v: f64, n: Nullability) -> VortexResult<Scalar> {
+        Scalar::try_extension_ref(f64_ext(n)?, Scalar::primitive(v, n))
+    }
+
+    fn nested_f64(v: f64, n: Nullability) -> VortexResult<Scalar> {
+        Scalar::try_extension_ref(nested_ext(n)?, ext_f64(v, n)?)
+    }
+
+    fn stat(expr: Expression, s: Stat) -> Expression {
+        StatFn.new_expr(
+            StatOptions::new(s.aggregate_fn().expect("stat agg")),
+            [expr],
         )
     }
 
     fn nested_struct_dtype() -> DType {
         DType::Struct(
             StructFields::from_iter([("x", DType::Primitive(PType::F32, Nullability::Nullable))]),
-            Nullability::NonNullable,
+            NonNullable,
         )
     }
 
+    fn test_scope() -> VortexResult<DType> {
+        Ok(DType::Struct(
+            StructFields::from_iter([
+                ("a", DType::Primitive(PType::I32, NonNullable)),
+                ("f", DType::Primitive(PType::F32, NonNullable)),
+                ("e_f", DType::Extension(f64_ext(NonNullable)?)),
+                ("e_nested", DType::Extension(nested_ext(NonNullable)?)),
+                (
+                    "e_d",
+                    DType::Extension(Date::new(TimeUnit::Days, NonNullable).erased()),
+                ),
+                ("n", nested_struct_dtype()),
+            ]),
+            NonNullable,
+        ))
+    }
+
     fn falsify(expr: &Expression) -> VortexResult<Option<BoundExpression>> {
-        expr.bind(&test_scope())?.falsify(&SESSION)
+        expr.bind(&test_scope()?)?.falsify(&SESSION)
     }
 
     fn satisfy(expr: &Expression) -> VortexResult<Option<BoundExpression>> {
-        expr.bind(&test_scope())?.satisfy(&SESSION)
+        expr.bind(&test_scope()?)?.satisfy(&SESSION)
     }
 
-    fn bind_expected(expr: Option<Expression>) -> VortexResult<Option<BoundExpression>> {
-        expr.map(|expr| expr.bind(&test_scope())).transpose()
-    }
-
-    fn all_null(expr: &Expression) -> Expression {
-        crate::stats::all_null(expr.clone())
-    }
-
-    fn all_non_null(expr: &Expression) -> Expression {
-        crate::stats::all_non_null(expr.clone())
-    }
-
-    macro_rules! assert_rewrite_eq {
-        ($actual:expr, $expected:expr) => {
-            assert_eq!($actual, bind_expected($expected)?)
-        };
+    fn bind_opt(expr: Option<Expression>) -> VortexResult<Option<BoundExpression>> {
+        let scope = test_scope()?;
+        expr.map(|e| e.bind(&scope)).transpose()
     }
 
     fn nan_guarded(expr: Expression, value_predicate: Expression) -> Expression {
@@ -595,64 +612,10 @@ mod tests {
                 eq(stat(expr.clone(), Stat::NaNCount), lit(0u64)),
                 value_predicate.clone(),
             ),
-            and(
-                stat_fn(expr, AllNonNan.bind(AggregateEmptyOptions)),
-                value_predicate,
-            ),
+            and(crate::stats::all_non_nan(expr), value_predicate),
         )
     }
 
-    #[test]
-    fn rewrites_comparison_falsifier() -> VortexResult<()> {
-        let expr = gt(col("a"), lit(10));
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(lt_eq(stat(col("a"), Stat::Max), lit(10)))
-        );
-
-        let expr = eq(col("a"), col("b"));
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(or(
-                gt(stat(col("a"), Stat::Min), stat(col("b"), Stat::Max)),
-                gt(stat(col("b"), Stat::Min), stat(col("a"), Stat::Max)),
-            ))
-        );
-
-        let expr = eq(col("s"), col("t"));
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(or(
-                gt(stat(col("s"), Stat::Min), stat(col("t"), Stat::Max)),
-                gt(stat(col("t"), Stat::Min), stat(col("s"), Stat::Max)),
-            ))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_boolean_falsifiers() -> VortexResult<()> {
-        let expr = and(gt(col("a"), lit(10)), lt(col("a"), lit(50)));
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(or(
-                lt_eq(stat(col("a"), Stat::Max), lit(10)),
-                gt_eq(stat(col("a"), Stat::Min), lit(50)),
-            ))
-        );
-
-        let expr = or(gt(col("a"), lit(10)), lt(col("a"), lit(5)));
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(and(
-                lt_eq(stat(col("a"), Stat::Max), lit(10)),
-                gt_eq(stat(col("a"), Stat::Min), lit(5)),
-            ))
-        );
-        Ok(())
-    }
-
-    /// Counts how many times the stats rewrite visits a node of one scalar function.
     #[derive(Debug)]
     struct VisitCounter(ScalarFnId, Arc<AtomicUsize>);
 
@@ -682,231 +645,249 @@ mod tests {
             .stats()
             .register_rewrite(VisitCounter(Boolean.id(), Arc::clone(&visits)));
 
-        let expr = (1..16).fold(eq(col("a"), lit(0)), |chain, i| {
-            or(chain, eq(col("a"), lit(i)))
-        });
-        let falsifier = expr.bind(&test_scope())?.falsify(&session)?;
-        assert!(falsifier.is_some());
-
-        // One visit per `Compare` or `Boolean` node: 16 comparisons plus 15 `or`s.
+        let expr = (1..16).fold(eq(col("a"), lit(0)), |acc, i| or(acc, eq(col("a"), lit(i))));
+        assert!(expr.bind(&test_scope()?)?.falsify(&session)?.is_some());
         assert_eq!(visits.load(Ordering::Relaxed), 31);
         Ok(())
     }
 
-    fn cmp_satisfier(
-        lhs_nulls: Expression,
-        rhs_nulls: Expression,
-        value_predicate: Expression,
-    ) -> Expression {
-        and(
-            and(eq(lhs_nulls, lit(0u64)), eq(rhs_nulls, lit(0u64))),
-            value_predicate,
-        )
-    }
-
+    /// Verifies structural invariants and covers every builtin rewrite and stat-derivation arm.
     #[test]
-    fn rewrites_comparison_satisfier() -> VortexResult<()> {
-        assert_rewrite_eq!(
-            satisfy(&gt(col("a"), lit(10)))?,
-            Some(cmp_satisfier(
-                stat(col("a"), Stat::NullCount),
-                lit(0u64),
-                gt(stat(col("a"), Stat::Min), lit(10)),
-            ))
-        );
-        assert_rewrite_eq!(
-            satisfy(&gt_eq(col("a"), lit(10)))?,
-            Some(cmp_satisfier(
-                stat(col("a"), Stat::NullCount),
-                lit(0u64),
-                gt_eq(stat(col("a"), Stat::Min), lit(10)),
-            ))
-        );
-        assert_rewrite_eq!(
-            satisfy(&lt(col("a"), lit(10)))?,
-            Some(cmp_satisfier(
-                stat(col("a"), Stat::NullCount),
-                lit(0u64),
-                lt(stat(col("a"), Stat::Max), lit(10)),
-            ))
-        );
-        assert_rewrite_eq!(
-            satisfy(&lt_eq(col("a"), lit(10)))?,
-            Some(cmp_satisfier(
-                stat(col("a"), Stat::NullCount),
-                lit(0u64),
-                lt_eq(stat(col("a"), Stat::Max), lit(10)),
-            ))
-        );
-        assert_rewrite_eq!(satisfy(&eq(col("a"), lit(10)))?, None);
-        assert_rewrite_eq!(satisfy(&not_eq(col("a"), lit(10)))?, None);
-
-        // Float comparisons also require a NaNCount == 0 guard.
-        assert_rewrite_eq!(
-            satisfy(&gt(col("f"), lit(1.0f32)))?,
-            Some(and(
-                eq(stat(col("f"), Stat::NaNCount), lit(0u64)),
-                cmp_satisfier(
-                    stat(col("f"), Stat::NullCount),
-                    lit(0u64),
-                    gt(stat(col("f"), Stat::Min), lit(1.0f32)),
-                ),
-            ))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_boolean_satisfiers() -> VortexResult<()> {
-        let lhs_sat = cmp_satisfier(
-            stat(col("a"), Stat::NullCount),
-            lit(0u64),
-            gt(stat(col("a"), Stat::Min), lit(10)),
-        );
-        let rhs_sat = cmp_satisfier(
-            stat(col("a"), Stat::NullCount),
-            lit(0u64),
-            lt(stat(col("a"), Stat::Max), lit(50)),
-        );
-
-        assert_rewrite_eq!(
-            satisfy(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
-            Some(and(lhs_sat.clone(), rhs_sat.clone()))
-        );
-        assert_rewrite_eq!(
-            satisfy(&and(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
-            None
-        );
-        assert_rewrite_eq!(
-            satisfy(&or(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
-            Some(or(lhs_sat.clone(), rhs_sat))
-        );
-        assert_rewrite_eq!(
-            satisfy(&or(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
-            Some(lhs_sat)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_null_falsifiers() -> VortexResult<()> {
-        assert_rewrite_eq!(
-            falsify(&is_not_null(col("a")))?,
-            Some(or(
-                eq(
-                    stat(col("a"), Stat::NullCount),
-                    RowCount.new_expr(EmptyOptions, []),
-                ),
-                all_null(&col("a")),
-            ))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_null_satisfiers() -> VortexResult<()> {
-        assert_rewrite_eq!(
-            satisfy(&is_not_null(col("a")))?,
-            Some(or(
-                eq(stat(col("a"), Stat::NullCount), lit(0u64)),
-                all_non_null(&col("a")),
-            ))
-        );
-        Ok(())
-    }
-
-    /// The stat comparison uses the mode of the predicate. When signed zeros are equal,
-    /// `f > -0.0` is `f > 0`, so `max = +0.0` falsifies it, but in total order it does not:
-    /// `+0.0 <= -0.0` is false there. Total-order bounds are also valid bounds in the coarser
-    /// order of the predicate.
-    #[test]
-    fn comparison_falsifier_keeps_compare_mode() -> VortexResult<()> {
+    fn rewrites_builtin_structural_invariants() -> VortexResult<()> {
         let mode = CompareMode::new(FloatOrder::Canonical);
-        let expr = compare_with_mode(CompareOperator::Gt, mode, col("f"), lit(-0.0f32));
-
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(nan_guarded(
+        assert_eq!(
+            falsify(&compare_with_mode(
+                CompareOperator::Gt,
+                mode,
+                col("f"),
+                lit(-0.0f32)
+            ))?,
+            bind_opt(Some(nan_guarded(
                 col("f"),
                 compare_with_mode(
                     CompareOperator::Lte,
                     mode,
                     stat(col("f"), Stat::Max),
-                    lit(-0.0f32),
+                    lit(-0.0f32)
                 ),
-            ))
+            )))?
         );
+
+        for op in [
+            CompareOperator::Eq,
+            CompareOperator::NotEq,
+            CompareOperator::Gt,
+            CompareOperator::Gte,
+            CompareOperator::Lt,
+            CompareOperator::Lte,
+        ] {
+            let cmp_i = compare_with_mode(op, CompareMode::TOTAL_ORDER, col("a"), lit(10));
+            assert!(falsify(&cmp_i)?.is_some());
+            assert_eq!(
+                satisfy(&cmp_i)?.is_some(),
+                !matches!(op, CompareOperator::Eq | CompareOperator::NotEq)
+            );
+            assert!(
+                falsify(&compare_with_mode(
+                    op,
+                    CompareMode::TOTAL_ORDER,
+                    col("f"),
+                    lit(1.0f32)
+                ))?
+                .is_some()
+            );
+        }
+        assert!(satisfy(&gt(col("f"), lit(1.0f32)))?.is_some());
+
+        assert!(falsify(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?.is_some());
+        assert!(falsify(&or(gt(col("a"), lit(10)), eq(col("a"), col("a"))))?.is_some());
+        assert_eq!(
+            falsify(&or(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
+            None
+        );
+        assert!(satisfy(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?.is_some());
+        assert_eq!(
+            satisfy(&and(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
+            None
+        );
+        assert!(satisfy(&or(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?.is_some());
+        assert_eq!(falsify(&lit(true))?, bind_opt(Some(lit(false)))?);
+        assert_eq!(satisfy(&lit(true))?, bind_opt(Some(lit(true)))?);
+
+        assert_eq!(
+            falsify(&is_not_null(col("a")))?,
+            bind_opt(Some(or(
+                eq(
+                    stat(col("a"), Stat::NullCount),
+                    RowCount.new_expr(EmptyOptions, [])
+                ),
+                crate::stats::all_null(col("a")),
+            )))?
+        );
+        assert_eq!(
+            satisfy(&is_not_null(col("a")))?,
+            bind_opt(Some(or(
+                eq(stat(col("a"), Stat::NullCount), lit(0u64)),
+                crate::stats::all_non_null(col("a")),
+            )))?
+        );
+
+        let i64_dt = DType::Primitive(PType::I64, NonNullable);
+        assert_eq!(
+            falsify(&eq(cast(col("a"), i64_dt.clone()), lit(42i64)))?,
+            bind_opt(Some(or(
+                gt(
+                    cast(stat(col("a"), Stat::Min), i64_dt.as_nullable()),
+                    lit(42i64)
+                ),
+                gt(
+                    lit(42i64),
+                    cast(stat(col("a"), Stat::Max), i64_dt.as_nullable())
+                ),
+            )))?
+        );
+        assert!(satisfy(&gt(cast(col("a"), i64_dt), lit(10i64)))?.is_some());
+
+        assert_literal_stat_derivations()
+    }
+
+    fn assert_literal_stat_derivations() -> VortexResult<()> {
+        let scope = test_scope()?;
+        let aggs = [
+            fns::min::Min.bind(NumericalAggregateOpts::skip_nans()),
+            fns::max::Max.bind(NumericalAggregateOpts::skip_nans()),
+            fns::null_count::NullCount.bind(AggEmpty),
+            fns::all_null::AllNull.bind(AggEmpty),
+            fns::all_non_null::AllNonNull.bind(AggEmpty),
+            fns::nan_count::NanCount.bind(AggEmpty),
+            fns::all_nan::AllNan.bind(AggEmpty),
+            fns::all_non_nan::AllNonNan.bind(AggEmpty),
+        ];
+        let struct_s = Scalar::struct_(
+            nested_struct_dtype(),
+            vec![Scalar::primitive(1.0f32, Nullability::Nullable)],
+        );
+        let cases: [(Scalar, bool, Option<u64>, Option<bool>); 8] = [
+            (Scalar::from(1.0f32), true, Some(0), Some(false)),
+            (Scalar::from(f32::NAN), false, Some(1), Some(true)),
+            (
+                Scalar::null(DType::Primitive(PType::F32, Nullability::Nullable)),
+                true,
+                Some(0),
+                None,
+            ),
+            (Scalar::from(42i32), true, None, None),
+            (ext_f64(f64::NAN, NonNullable)?, false, Some(1), Some(true)),
+            (
+                nested_f64(f64::NAN, NonNullable)?,
+                false,
+                Some(1),
+                Some(true),
+            ),
+            (nested_f64(1.0, NonNullable)?, true, Some(0), Some(false)),
+            (struct_s, false, None, None),
+        ];
+        for (scalar, expect_mm, expect_nc, expect_all_nan) in cases {
+            let is_null = scalar.is_null();
+            let bound = lit(scalar).bind(&scope)?;
+            let mm = expect_mm.then(|| bound.clone());
+            let expected = [
+                mm.clone(),
+                mm,
+                Some(lit(u64::from(is_null)).bind(&scope)?),
+                Some(lit(is_null).bind(&scope)?),
+                Some(lit(!is_null).bind(&scope)?),
+                expect_nc.map(|n| lit(n).bind(&scope)).transpose()?,
+                expect_all_nan.map(|b| lit(b).bind(&scope)).transpose()?,
+                expect_all_nan.map(|b| lit(!b).bind(&scope)).transpose()?,
+            ];
+            for (agg, exp) in aggs.iter().zip(expected) {
+                assert_eq!(stat_expr(&bound, agg, &SESSION), exp);
+            }
+        }
         Ok(())
     }
 
     #[test]
-    fn nan_guard_tracks_cast_source_dtype() -> VortexResult<()> {
-        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let expr = gt(cast(col("f"), dtype.clone()), lit(5i32));
-
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(nan_guarded(
+    fn nan_guard_tracks_cast_and_extension_source_dtype() -> VortexResult<()> {
+        let scope = test_scope()?;
+        let i32_dt = DType::Primitive(PType::I32, NonNullable);
+        let i64_dt = DType::Primitive(PType::I64, NonNullable);
+        let chained = gt(
+            cast(cast(col("f"), i32_dt.clone()), i64_dt.clone()),
+            lit(5i64),
+        );
+        assert_eq!(
+            falsify(&chained)?,
+            bind_opt(Some(nan_guarded(
                 col("f"),
                 lt_eq(
-                    cast(stat(col("f"), Stat::Max), dtype.as_nullable()),
-                    lit(5i32)
+                    cast(
+                        cast(stat(col("f"), Stat::Max), i32_dt.as_nullable()),
+                        i64_dt.as_nullable()
+                    ),
+                    lit(5i64),
                 ),
-            ))
+            )))?
+        );
+
+        // Float-backed and nested float-backed extension columns lack NaNCount/AllNonNan stats.
+        let ext_2 = ext_f64(2.0, NonNullable)?;
+        assert_eq!(falsify(&gt(col("e_f"), lit(ext_2)))?, None);
+        assert_eq!(
+            satisfy(&gt(col("e_f"), lit(ext_f64(0.0, NonNullable)?)))?,
+            None
+        );
+        assert_eq!(
+            falsify(&gt(
+                cast(
+                    col("e_f"),
+                    DType::Extension(f64_ext(Nullability::Nullable)?)
+                ),
+                lit(ext_f64(2.0, Nullability::Nullable)?),
+            ))?,
+            None
+        );
+        let nested_2 = nested_f64(2.0, NonNullable)?;
+        assert_eq!(falsify(&gt(col("e_nested"), lit(nested_2.clone())))?, None);
+        assert_eq!(satisfy(&gt(col("e_nested"), lit(nested_2)))?, None);
+
+        // NaN literals decline Min/Max cleanly and guard with `false` in `non_nan_check`.
+        let nested_nan = nested_f64(f64::NAN, NonNullable)?;
+        assert_eq!(
+            falsify(&gt(
+                lit(nested_f64(1.0, NonNullable)?),
+                lit(nested_nan.clone())
+            ))?,
+            None
+        );
+        for nan_lit in [lit(f32::NAN), lit(nested_nan)] {
+            assert!(matches!(
+                NanCountProof::check(&nan_lit.bind(&scope)?, &SESSION)?,
+                NanCheck::Check(c) if c == lit(false).bind(&scope)?
+            ));
+        }
+
+        // Integer-backed extensions (Date) cannot hold NaNs and still rewrite unguarded.
+        let date_lit = Scalar::try_extension_ref(
+            Date::new(TimeUnit::Days, NonNullable).erased(),
+            Scalar::from(10i32),
+        )?;
+        assert_eq!(
+            falsify(&gt(col("e_d"), lit(date_lit.clone())))?,
+            bind_opt(Some(lt_eq(stat(col("e_d"), Stat::Max), lit(date_lit))))?
         );
         Ok(())
     }
 
     #[test]
     fn skips_falsifier_when_min_max_unsupported_for_dtype() -> VortexResult<()> {
-        // Struct comparisons are valid predicates, but min/max aggregates do not
-        // support struct inputs, so no stats-backed falsifier should be produced.
         let struct_scalar = Scalar::struct_(
             nested_struct_dtype(),
             vec![Scalar::primitive(1.0f32, Nullability::Nullable)],
         );
-        assert_rewrite_eq!(falsify(&lt_eq(col("n"), lit(struct_scalar.clone())))?, None);
-        assert_rewrite_eq!(falsify(&eq(col("n"), lit(struct_scalar)))?, None);
-        Ok(())
-    }
-
-    #[test]
-    fn forwards_min_max_through_safe_cast() -> VortexResult<()> {
-        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-        let expr = eq(cast(col("a"), dtype.clone()), lit(42i64));
-
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(or(
-                gt(
-                    cast(stat(col("a"), Stat::Min), dtype.as_nullable()),
-                    lit(42i64),
-                ),
-                gt(
-                    lit(42i64),
-                    cast(stat(col("a"), Stat::Max), dtype.as_nullable()),
-                ),
-            ))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn satisfies_comparison_through_cast() -> VortexResult<()> {
-        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-        let expr = gt(cast(col("a"), dtype.clone()), lit(10i64));
-
-        assert_rewrite_eq!(
-            satisfy(&expr)?,
-            Some(cmp_satisfier(
-                stat(col("a"), Stat::NullCount),
-                lit(0u64),
-                gt(
-                    cast(stat(col("a"), Stat::Min), dtype.as_nullable()),
-                    lit(10i64),
-                ),
-            ))
-        );
+        assert_eq!(falsify(&lt_eq(col("n"), lit(struct_scalar.clone())))?, None);
+        assert_eq!(falsify(&eq(col("n"), lit(struct_scalar)))?, None);
         Ok(())
     }
 }

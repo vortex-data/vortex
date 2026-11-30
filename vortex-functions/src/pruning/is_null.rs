@@ -126,21 +126,17 @@ mod tests {
     }
 
     #[test]
-    fn falsifies_with_null_count_or_all_non_null() -> VortexResult<()> {
-        let expected = or(
+    fn rewrites_is_null_falsifier_and_satisfier() -> VortexResult<()> {
+        let expected_falsify = or(
             eq(stat(col("a"), Stat::NullCount), lit(0u64)),
             all_non_null(col("a")),
         );
         assert_eq!(
             bind(is_null(col("a")))?.falsify(&SESSION)?,
-            Some(bind(expected)?)
+            Some(bind(expected_falsify)?)
         );
-        Ok(())
-    }
 
-    #[test]
-    fn satisfies_with_null_count_or_all_null() -> VortexResult<()> {
-        let expected = or(
+        let expected_satisfy = or(
             eq(
                 stat(col("a"), Stat::NullCount),
                 RowCount.new_expr(EmptyOptions, []),
@@ -149,7 +145,7 @@ mod tests {
         );
         assert_eq!(
             bind(is_null(col("a")))?.satisfy(&SESSION)?,
-            Some(bind(expected)?)
+            Some(bind(expected_satisfy)?)
         );
         Ok(())
     }
