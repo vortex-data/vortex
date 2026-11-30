@@ -13,6 +13,7 @@ use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::matcher::Matcher;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar_fn::builtin::cast::Cast;
@@ -46,12 +47,6 @@ use crate::scalar_fn::builtin::cast::Cast;
 /// [`test_cast_conformance`]: crate::compute::conformance::cast::test_cast_conformance
 pub trait CastReduce: VTable {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>>;
-
-    /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`, when `Self`
-    /// is the canonical encoding of `source`. See [`CastKernel::supports`].
-    fn supports(_source: &DType, _target: &DType) -> bool {
-        false
-    }
 }
 
 /// Execute kernel for cast: perform the actual value conversion, potentially reading buffers.
@@ -70,10 +65,10 @@ pub trait CastKernel: VTable {
     /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`, when `Self`
     /// is the canonical encoding of `source`.
     ///
-    /// The cast rules and kernels registered for [`Cast`] on the canonical encodings are the
-    /// cases `cast` handles, so a cast is supported if any of their `supports` says so: no list
-    /// of supported casts is kept anywhere else.
-    fn supports(_source: &DType, _target: &DType) -> bool {
+    /// [`CastExecuteAdaptor`] answers [`ExecuteParentKernel::supports`] with it, so registering
+    /// the adaptor registers the cast's support. [`Cast`] declares the identity and temporal
+    /// casts itself. `supports` answers for nested casts, such as a list's elements.
+    fn supports(_supports: SupportsFn<'_>, _source: &DType, _target: &DType) -> bool {
         false
     }
 }
@@ -99,13 +94,6 @@ where
             return Ok(Some(array.array().clone()));
         }
         <V as CastReduce>::cast(array, dtype)
-    }
-
-    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
-        match (cast_target(parent), children) {
-            (Some(target), [source]) => <V as CastReduce>::supports(source, target),
-            _ => false,
-        }
     }
 }
 
@@ -133,9 +121,14 @@ where
         <V as CastKernel>::cast(array, dtype, ctx)
     }
 
-    fn supports(&self, parent: &ArrayDataRef, children: &[DType]) -> bool {
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
         match (cast_target(parent), children) {
-            (Some(target), [source]) => <V as CastKernel>::supports(source, target),
+            (Some(target), [source]) => <V as CastKernel>::supports(supports, source, target),
             _ => false,
         }
     }

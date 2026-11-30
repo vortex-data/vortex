@@ -44,18 +44,15 @@ impl ScalarFnData {
     }
 }
 
-impl ScalarFnRef {
-    /// Returns this function as array data: the vtable and data of a `ScalarFnArray` bound to
-    /// it, without children.
-    ///
-    /// Its id is the function's id, under which the function's rules and kernels are registered,
-    /// so it is the parent for
-    /// [`ArrayKernels::supports`](crate::optimizer::kernels::ArrayKernels::supports).
-    pub fn array_data(&self) -> ArrayDataRef {
+/// A scalar function as array data: the vtable and data of a `ScalarFnArray` bound to it,
+/// without children. Its id is the function's id, under which the function's kernels are
+/// registered.
+impl From<&ScalarFnRef> for ArrayDataRef {
+    fn from(scalar_fn: &ScalarFnRef) -> Self {
         ArrayData::new(
-            ScalarFn { id: self.id() },
+            ScalarFn { id: scalar_fn.id() },
             ScalarFnData {
-                scalar_fn: self.clone(),
+                scalar_fn: scalar_fn.clone(),
             },
         )
         .erased()
