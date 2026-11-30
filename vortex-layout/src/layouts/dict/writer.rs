@@ -206,7 +206,8 @@ impl LayoutStrategy for DictStrategy {
                 let sample_size =
                     u64::try_from(uncompressed_size_in_bytes(&sample, &mut exec_ctx)?)
                         .map_err(|e| vortex_err!("probe size does not fit in u64: {e}"))?;
-                ctx.backpressure().record_probe(sample_size, compressed_size);
+                ctx.backpressure()
+                    .record_probe(sample_size, compressed_size);
                 let codes = compressed.as_ref().and_then(probe_dict_codes);
                 let codes_probe = codes.map(|codes| {
                     let element_size = codes.dtype().element_size().unwrap_or(1) as u64;
