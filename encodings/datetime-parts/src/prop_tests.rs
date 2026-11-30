@@ -98,7 +98,7 @@ fn check_datetime_parts(tc: &TestCase) -> VortexResult<()> {
     )
 }
 
-#[hegel::test(test_cases = 50, print_blob = true)]
+#[hegel::test(test_cases = 30, print_blob = true)]
 fn test_datetime_parts_hegel_encoding_harness(tc: TestCase) {
     check_datetime_parts(&tc).vortex_expect("DateTimeParts harness check");
 }

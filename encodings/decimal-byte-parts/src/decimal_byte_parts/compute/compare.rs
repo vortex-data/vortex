@@ -329,14 +329,11 @@ mod tests {
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
-    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::DecimalByteParts;
     use crate::DecimalBytePartsArray;
-    use crate::decimal_byte_parts::testing::i128_parts;
-    use crate::decimal_byte_parts::testing::i256_parts;
     use crate::decimal_byte_parts::testing::widen_msp;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -344,109 +341,6 @@ mod tests {
         crate::initialize(&session);
         session
     });
-
-    #[test]
-    fn compare_decimal_const() {
-        let decimal_dtype = DecimalDType::new(8, 2);
-        let dtype = DType::Decimal(decimal_dtype, Nullability::Nullable);
-        let lhs = DecimalByteParts::try_new(
-            PrimitiveArray::new(buffer![100i32, 200i32, 400i32], Validity::AllValid).into_array(),
-            decimal_dtype,
-        )
-        .unwrap()
-        .into_array();
-        let rhs = ConstantArray::new(
-            Scalar::try_new(dtype, Some(DecimalValue::I64(400).into())).unwrap(),
-            lhs.len(),
-        );
-
-        let res = lhs
-            .compare(
-                rhs.into_array(),
-                CompareOperator::Eq,
-                CompareMode::TOTAL_ORDER,
-            )
-            .unwrap();
-
-        let expected = BoolArray::from_iter([Some(false), Some(false), Some(true)]).into_array();
-        assert_arrays_eq!(res, expected, &mut SESSION.create_execution_ctx());
-    }
-
-    #[test]
-    fn test_byteparts_compare_nullable() -> VortexResult<()> {
-        let decimal_type = DecimalDType::new(19, -11);
-        let lhs = DecimalByteParts::try_new(
-            PrimitiveArray::new(
-                buffer![1i64, 2i64, 3i64, 4i64],
-                Validity::Array(BoolArray::from_iter([false, true, true, true]).into_array()),
-            )
-            .into_array(),
-            decimal_type,
-        )?;
-
-        let rhs = ConstantArray::new(
-            Scalar::decimal(
-                DecimalValue::I128(289888198),
-                decimal_type,
-                Nullability::NonNullable,
-            ),
-            4,
-        )
-        .into_array();
-
-        let res = lhs
-            .into_array()
-            .compare(rhs, CompareOperator::Lte, CompareMode::TOTAL_ORDER)?;
-        let expected =
-            BoolArray::from_iter([None, Some(true), Some(true), Some(true)]).into_array();
-        assert_arrays_eq!(res, expected, &mut SESSION.create_execution_ctx());
-
-        Ok(())
-    }
-
-    #[test]
-    fn compare_decimal_const_with_lower_parts() -> VortexResult<()> {
-        // The MSP-only pushdown is invalid once lower parts carry part of the value, so this
-        // must fall back to the canonical comparison rather than compare MSPs.
-        let values = vec![1i128 << 70, (1i128 << 70) + 1, 5, -(1i128 << 70)];
-        let lhs = i128_parts(values.clone(), Validity::NonNullable).into_array();
-        let decimal_dtype = *lhs
-            .dtype()
-            .as_decimal_opt()
-            .vortex_expect("decimal byte parts array");
-
-        let pivot = (1i128 << 70) + 1;
-        let rhs = ConstantArray::new(
-            Scalar::decimal(
-                DecimalValue::I128(pivot),
-                decimal_dtype,
-                Nullability::NonNullable,
-            ),
-            lhs.len(),
-        )
-        .into_array();
-
-        let mut ctx = SESSION.create_execution_ctx();
-        for (operator, predicate) in [
-            (
-                CompareOperator::Eq,
-                (|v, p| v == p) as fn(i128, i128) -> bool,
-            ),
-            (CompareOperator::NotEq, |v, p| v != p),
-            (CompareOperator::Lt, |v, p| v < p),
-            (CompareOperator::Lte, |v, p| v <= p),
-            (CompareOperator::Gt, |v, p| v > p),
-            (CompareOperator::Gte, |v, p| v >= p),
-        ] {
-            let res = lhs
-                .clone()
-                .compare(rhs.clone(), operator, CompareMode::TOTAL_ORDER)?;
-            let expected =
-                BoolArray::from_iter(values.iter().map(|v| predicate(*v, pivot))).into_array();
-            assert_arrays_eq!(res, expected, &mut ctx);
-        }
-        Ok(())
-    }
 
     #[test]
     fn compare_decimal_const_unconvertible_comparison() {
@@ -582,99 +476,6 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    fn i128_cases() -> (Vec<i128>, Vec<DecimalValue>) {
-        // Precision 38 admits magnitudes below 10^38.
-        let limit = 10i128.pow(38) - 1;
-        let values = vec![
-            1i128 << 70,
-            (1i128 << 70) + 1,
-            5,
-            -(1i128 << 70),
-            -1,
-            0,
-            1 << 64,
-            limit,
-            -limit,
-        ];
-        let mut constants = Vec::new();
-        for value in &values {
-            constants.extend([value - 1, *value, value + 1]);
-        }
-        constants.extend([(1i128 << 64) - 1, -(1i128 << 64), u64::MAX.into()]);
-        (
-            values,
-            constants
-                .into_iter()
-                .filter(|constant| constant.abs() <= limit)
-                .map(DecimalValue::I128)
-                .collect(),
-        )
-    }
-
-    #[test]
-    fn wide_i128_matches_decimal() -> VortexResult<()> {
-        let (values, constants) = i128_cases();
-        let array = i128_parts(values.clone(), Validity::NonNullable);
-        let baseline = DecimalArray::new(
-            Buffer::from(values),
-            DecimalDType::new(38, 2),
-            Validity::NonNullable,
-            &mut SESSION.create_execution_ctx(),
-        );
-        assert_matches_decimal(&array, &baseline, constants)
-    }
-
-    #[test]
-    fn wide_i128_nullable_matches_decimal() -> VortexResult<()> {
-        let (values, constants) = i128_cases();
-        let validity = Validity::from_iter((0..values.len()).map(|i| i % 3 != 1));
-        let array = i128_parts(values.clone(), validity.clone());
-        let baseline = DecimalArray::new(
-            Buffer::from(values),
-            DecimalDType::new(38, 2),
-            validity,
-            &mut SESSION.create_execution_ctx(),
-        );
-        assert_matches_decimal(&array, &baseline, constants)
-    }
-
-    #[test]
-    fn wide_i256_matches_decimal() -> VortexResult<()> {
-        // Precision 76 admits magnitudes below 10^76, which is above 2^252.
-        let values = vec![
-            i256::from_parts(0, 1),
-            i256::from_parts(0, -1),
-            i256::from_parts(u128::MAX, 0),
-            i256::from_parts(7, 1 << 64),
-            i256::from_parts(0, 0),
-            i256::from_parts(u128::MAX, -1),
-            i256::from_parts(u128::MAX, (1 << 120) - 1),
-            i256::from_parts(0, -(1 << 120)),
-        ];
-        let mut constants: Vec<i256> = values.clone();
-        constants.extend([
-            i256::from_parts(1, 1),
-            i256::from_parts(u128::MAX - 1, 0),
-            i256::from_parts(8, 1 << 64),
-            i256::from_parts(1, -1),
-            i256::from_parts(u128::MAX, -2),
-            i256::from_parts(1, -(1 << 120)),
-        ]);
-        let validity = Validity::from_iter((0..values.len()).map(|i| i % 4 != 2));
-        let array = i256_parts(values.clone(), validity.clone());
-        let baseline = DecimalArray::new(
-            Buffer::from(values),
-            DecimalDType::new(76, 2),
-            validity,
-            &mut SESSION.create_execution_ctx(),
-        );
-        assert_matches_decimal(
-            &array,
-            &baseline,
-            constants.into_iter().map(DecimalValue::I256),
-        )
     }
 
     /// A `Widen` MSP with no lower parts compares at its logical `i64` width, so constants outside

@@ -415,7 +415,6 @@ mod tests {
     use std::f64::consts::PI;
     use std::sync::LazyLock;
 
-    use rstest::rstest;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
@@ -430,139 +429,60 @@ mod tests {
         session
     });
 
-    #[rstest]
-    #[case(0)]
-    #[case(1)]
-    #[case(100)]
-    #[case(1023)]
-    #[case(1024)]
-    #[case(1025)]
-    #[case(2048)]
-    #[case(2049)]
-    fn test_execute_f32(#[case] size: usize) {
+    #[test]
+    fn test_execute_sizes_patches_validity_and_slices() {
         let mut ctx = SESSION.create_execution_ctx();
-        let values = PrimitiveArray::from_iter((0..size).map(|i| i as f32));
-        let encoded = alp_encode(values.as_view(), None, &mut ctx).unwrap();
+        for size in [0usize, 1, 100, 1023, 1024, 1025, 2048, 2049] {
+            let f32s = PrimitiveArray::from_iter((0..size).map(|i| i as f32));
+            let enc = alp_encode(f32s.as_view(), None, &mut ctx).unwrap();
+            assert_arrays_eq!(enc, f32s, &mut ctx);
 
-        assert_arrays_eq!(encoded, values, &mut ctx);
-    }
+            let f64s = PrimitiveArray::from_iter((0..size).map(|i| i as f64));
+            let enc = alp_encode(f64s.as_view(), None, &mut ctx).unwrap();
+            assert_arrays_eq!(enc, f64s, &mut ctx);
 
-    #[rstest]
-    #[case(0)]
-    #[case(1)]
-    #[case(100)]
-    #[case(1023)]
-    #[case(1024)]
-    #[case(1025)]
-    #[case(2048)]
-    #[case(2049)]
-    fn test_execute_f64(#[case] size: usize) {
-        let values = PrimitiveArray::from_iter((0..size).map(|i| i as f64));
-        let encoded =
-            alp_encode(values.as_view(), None, &mut SESSION.create_execution_ctx()).unwrap();
+            let nullable =
+                PrimitiveArray::from_option_iter((0..size).map(|i| (i % 2 == 0).then_some(1.0f32)));
+            let enc = alp_encode(nullable.as_view(), None, &mut ctx).unwrap();
+            assert_arrays_eq!(enc, nullable, &mut ctx);
+        }
+        for size in [100usize, 1023, 1024, 1025, 2048, 2049] {
+            let patched =
+                PrimitiveArray::from_iter((0..size).map(|i| if i % 4 == 3 { PI } else { 1.0f64 }));
+            let enc = alp_encode(patched.as_view(), None, &mut ctx).unwrap();
+            assert!(enc.patches().unwrap().array_len() > 0);
+            assert_arrays_eq!(enc, patched, &mut ctx);
 
-        let mut ctx = SESSION.create_execution_ctx();
-        assert_arrays_eq!(encoded, values, &mut ctx);
-    }
-
-    #[rstest]
-    #[case(100)]
-    #[case(1023)]
-    #[case(1024)]
-    #[case(1025)]
-    #[case(2048)]
-    #[case(2049)]
-    fn test_execute_with_patches(#[case] size: usize) {
-        let values: Vec<f64> = (0..size)
-            .map(|i| match i % 4 {
-                0..=2 => 1.0,
-                _ => PI,
-            })
-            .collect();
-
-        let array = PrimitiveArray::from_iter(values);
-        let encoded =
-            alp_encode(array.as_view(), None, &mut SESSION.create_execution_ctx()).unwrap();
-        assert!(encoded.patches().unwrap().array_len() > 0);
-
-        let mut ctx = SESSION.create_execution_ctx();
-        assert_arrays_eq!(encoded, array, &mut ctx);
-    }
-
-    #[rstest]
-    #[case(0)]
-    #[case(1)]
-    #[case(100)]
-    #[case(1023)]
-    #[case(1024)]
-    #[case(1025)]
-    #[case(2048)]
-    #[case(2049)]
-    fn test_execute_with_validity(#[case] size: usize) {
-        let values: Vec<Option<f32>> = (0..size)
-            .map(|i| if i % 2 == 1 { None } else { Some(1.0) })
-            .collect();
-
-        let array = PrimitiveArray::from_option_iter(values);
-        let encoded =
-            alp_encode(array.as_view(), None, &mut SESSION.create_execution_ctx()).unwrap();
-
-        let mut ctx = SESSION.create_execution_ctx();
-        assert_arrays_eq!(encoded, array, &mut ctx);
-    }
-
-    #[rstest]
-    #[case(100)]
-    #[case(1023)]
-    #[case(1024)]
-    #[case(1025)]
-    #[case(2048)]
-    #[case(2049)]
-    fn test_execute_with_patches_and_validity(#[case] size: usize) {
-        let values: Vec<Option<f64>> = (0..size)
-            .map(|idx| match idx % 3 {
-                0 => Some(1.0),
+            let patched_null = PrimitiveArray::from_option_iter((0..size).map(|i| match i % 3 {
+                0 => Some(1.0f64),
                 1 => None,
                 _ => Some(PI),
-            })
-            .collect();
-
-        let array = PrimitiveArray::from_option_iter(values);
-        let encoded =
-            alp_encode(array.as_view(), None, &mut SESSION.create_execution_ctx()).unwrap();
-        assert!(encoded.patches().unwrap().array_len() > 0);
-
-        let mut ctx = SESSION.create_execution_ctx();
-        assert_arrays_eq!(encoded, array, &mut ctx);
-    }
-
-    #[rstest]
-    #[case(500, 100)]
-    #[case(1000, 200)]
-    #[case(2048, 512)]
-    fn test_execute_sliced_vector(#[case] size: usize, #[case] slice_start: usize) {
-        let values: Vec<Option<f64>> = (0..size)
-            .map(|i| {
-                if i % 5 == 0 {
-                    None
-                } else if i % 4 == 3 {
-                    Some(PI)
-                } else {
-                    Some(1.0)
-                }
-            })
-            .collect();
-
-        let mut ctx = SESSION.create_execution_ctx();
-        let array = PrimitiveArray::from_option_iter(values.clone());
-        let encoded = alp_encode(array.as_view(), None, &mut ctx).unwrap();
-
-        let slice_end = size - slice_start;
-        let sliced_encoded = encoded.slice(slice_start..slice_end).unwrap();
-
-        let expected =
-            PrimitiveArray::from_option_iter(values[slice_start..slice_end].iter().copied());
-        assert_arrays_eq!(sliced_encoded, expected, &mut ctx);
+            }));
+            let enc = alp_encode(patched_null.as_view(), None, &mut ctx).unwrap();
+            assert!(enc.patches().unwrap().array_len() > 0);
+            assert_arrays_eq!(enc, patched_null, &mut ctx);
+        }
+        for (size, slice_start) in [(500usize, 100usize), (1000, 200), (2048, 512)] {
+            let values: Vec<Option<f64>> = (0..size)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        None
+                    } else if i % 4 == 3 {
+                        Some(PI)
+                    } else {
+                        Some(1.0)
+                    }
+                })
+                .collect();
+            let array = PrimitiveArray::from_option_iter(values.clone());
+            let encoded = alp_encode(array.as_view(), None, &mut ctx).unwrap();
+            let slice_end = size - slice_start;
+            assert_arrays_eq!(
+                encoded.slice(slice_start..slice_end).unwrap(),
+                PrimitiveArray::from_option_iter(values[slice_start..slice_end].iter().copied()),
+                &mut ctx
+            );
+        }
     }
 
     /// Regression test for issue #5948: execute_decompress drops patches when chunk_offsets is

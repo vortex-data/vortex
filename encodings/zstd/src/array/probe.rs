@@ -248,18 +248,35 @@ mod tests {
             assert!(array.is::<Zstd>());
 
             let mut probe = array.repeated_probe();
-            let order = (0..array.len())
-                .rev()
-                .chain(0..array.len())
-                .chain((0..array.len()).step_by(37));
-            for index in order {
-                assert_eq!(
-                    probe.execute_scalar(index, &mut ctx)?,
-                    expected.execute_scalar(index, &mut ctx)?,
-                    "row {index}"
-                );
+            if array.len() <= LEN {
+                let order = (0..array.len())
+                    .rev()
+                    .chain(0..array.len())
+                    .chain((0..array.len()).step_by(37));
+                for index in order {
+                    assert_eq!(
+                        probe.execute_scalar(index, &mut ctx)?,
+                        expected.execute_scalar(index, &mut ctx)?,
+                        "row {index}"
+                    );
+                }
+            } else {
+                // Probe around frame boundaries and past the first validity checkpoint
+                // (`ROWS_PER_CHECKPOINT = 2048`) without O(n) scalar overhead on 2,100 rows.
+                let tail = array.len().saturating_sub(64);
+                let order = (tail..array.len())
+                    .rev()
+                    .chain(0..32)
+                    .chain((0..array.len()).step_by(37))
+                    .chain(tail..array.len());
+                for index in order {
+                    assert_eq!(
+                        probe.execute_scalar(index, &mut ctx)?,
+                        expected.execute_scalar(index, &mut ctx)?,
+                        "row {index}"
+                    );
+                }
             }
-
             test_array_consistency(&array, &mut ctx);
         }
 

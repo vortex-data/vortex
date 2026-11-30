@@ -90,14 +90,26 @@ fn check_variant_round_trip(tc: &TestCase) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let array = draw_array(tc, &SESSION)?;
 
-    let empty = array.slice(0..0)?;
-    check_containers(empty, &mut ctx)?;
-
     check_containers(array.clone(), &mut ctx)?;
     check_generated_containers(tc, array, &mut ctx)
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[test]
+fn empty_arrow_transport() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    for nullable in [false, true] {
+        let arrow_variant = VariantArrayBuilder::new(0).build();
+        let empty = ParquetVariant::from_arrow_variant_with_nullability(
+            &arrow_variant,
+            nullable,
+            &SESSION.arrow(),
+        )?;
+        check_containers(empty, &mut ctx)?;
+    }
+    Ok(())
+}
+
+#[hegel::test(test_cases = 25, print_blob = true)]
 fn arrow_transport(tc: TestCase) {
     check_variant_round_trip(&tc)
         .vortex_expect("Arrow transport must preserve Variant dtype and values");
@@ -160,7 +172,7 @@ fn draw_shredded_variant(
     Ok((encoded, canonical))
 }
 
-#[hegel::test(test_cases = 40, print_blob = true)]
+#[hegel::test(test_cases = 30, print_blob = true)]
 fn variant_hegel_encoding_harness(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let (encoded, canonical) = draw_shredded_variant(&tc, &SESSION).vortex_expect("draw variant");

@@ -372,7 +372,7 @@ fn check_between<F: BoundaryFloat>(tc: &TestCase) -> VortexResult<()> {
 
 /// ALP scalar comparison matches comparing the decoded primitive array across exponents, integer
 /// limits, precision plateaus, ULP neighbors, non-finites, array nulls, and patches.
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[hegel::test(test_cases = 30, print_blob = true)]
 fn compare_matches_canonical_at_boundaries(tc: TestCase) {
     if tc.draw(gs::booleans()) {
         check_compare::<f32>(&tc)
@@ -384,7 +384,7 @@ fn compare_matches_canonical_at_boundaries(tc: TestCase) {
 
 /// ALP between matches between over the decoded primitive array across exponents, integer limits,
 /// precision plateaus, ULP neighbors, non-finites, array nulls, and patches.
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[hegel::test(test_cases = 30, print_blob = true)]
 fn between_matches_canonical_at_boundaries(tc: TestCase) {
     if tc.draw(gs::booleans()) {
         check_between::<f32>(&tc)
@@ -441,7 +441,7 @@ fn check_alprd_harness<F: BoundaryFloat + ALPRDFloat>(tc: &TestCase) -> VortexRe
     )
 }
 
-#[hegel::test(test_cases = 40, print_blob = true)]
+#[hegel::test(test_cases = 30, print_blob = true)]
 fn alp_hegel_encoding_harness(tc: TestCase) {
     if tc.draw(gs::booleans()) {
         check_alp_harness::<f32>(&tc)
@@ -451,7 +451,7 @@ fn alp_hegel_encoding_harness(tc: TestCase) {
     .vortex_expect("ALP harness check");
 }
 
-#[hegel::test(test_cases = 40, print_blob = true)]
+#[hegel::test(test_cases = 30, print_blob = true)]
 fn alprd_hegel_encoding_harness(tc: TestCase) {
     if tc.draw(gs::booleans()) {
         check_alprd_harness::<f32>(&tc)

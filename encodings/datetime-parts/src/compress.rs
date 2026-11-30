@@ -272,7 +272,6 @@ mod tests {
     use std::iter;
     use std::sync::LazyLock;
 
-    use rstest::rstest;
     use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -304,205 +303,173 @@ mod tests {
         session
     });
 
-    #[rstest]
-    #[case::empty(&[])]
-    #[case::zero(&[0])]
-    #[case::boundaries(&[i64::from(i32::MIN), i64::from(i32::MAX)])]
-    #[case::below_min(&[i64::from(i32::MIN) - 1])]
-    #[case::above_max(&[i64::from(i32::MAX) + 1])]
-    #[case::both_overflows(&[i64::from(i32::MIN) - 1, 0, i64::from(i32::MAX) + 1, 0])]
-    fn test_day_range_check(#[case] days: &[i64]) -> VortexResult<()> {
-        let day_range_bits = days.iter().fold(0u64, |bits, &day| bits | day_offset(day));
-        assert_eq!(
-            day_range_bits >> 32 == 0,
-            days.iter().all(|&day| i32::try_from(day).is_ok())
-        );
-
-        Ok(())
-    }
-
-    #[rstest]
-    #[case(Validity::NonNullable)]
-    #[case(Validity::AllValid)]
-    #[case(Validity::AllInvalid)]
-    #[case(Validity::from_iter([true, false, true]))]
-    fn test_split_temporal(#[case] validity: Validity) {
+    #[test]
+    fn test_day_range_and_validity() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let milliseconds = PrimitiveArray::new(
-            buffer![
-                86_400i64,            // element with only day component
-                86_400i64 + 1000,     // element with day + second components
-                86_400i64 + 1000 + 1, // element with day + second + sub-second components
-            ],
-            validity.clone(),
-        )
-        .into_array();
-        let temporal_array =
-            TemporalArray::new_timestamp(milliseconds, TimeUnit::Milliseconds, Some("UTC".into()));
-        let TemporalParts {
-            days,
-            seconds,
-            subseconds,
-        } = split_temporal(temporal_array, &mut ctx).unwrap();
-
-        let days_prim = days.execute::<PrimitiveArray>(&mut ctx).unwrap();
-        assert!(
-            days_prim
-                .validity()
-                .vortex_expect("days validity should be derivable")
-                .mask_eq(&validity, days_prim.len(), &mut ctx)
-                .unwrap()
-        );
-        let seconds_prim = seconds.execute::<PrimitiveArray>(&mut ctx).unwrap();
-        assert!(matches!(
-            seconds_prim
-                .validity()
-                .vortex_expect("seconds validity should be derivable"),
-            Validity::NonNullable
-        ));
-        let subseconds_prim = subseconds.execute::<PrimitiveArray>(&mut ctx).unwrap();
-        assert!(matches!(
-            subseconds_prim
-                .validity()
-                .vortex_expect("subseconds validity should be derivable"),
-            Validity::NonNullable
-        ));
-    }
-
-    #[rstest]
-    #[case::seconds(TimeUnit::Seconds)]
-    #[case::milliseconds(TimeUnit::Milliseconds)]
-    #[case::microseconds(TimeUnit::Microseconds)]
-    #[case::nanoseconds(TimeUnit::Nanoseconds)]
-    fn test_empty_timestamps_stay_narrow(#[case] unit: TimeUnit) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let temporal = TemporalArray::new_timestamp(
-            PrimitiveArray::from_iter(iter::empty::<i64>()).into_array(),
-            unit,
-            None,
-        );
-        let parts = DateTimeParts::try_from_temporal(temporal.clone(), &mut ctx)?;
-        assert_eq!(parts.days().dtype().as_ptype(), PType::I32);
-        assert_arrays_eq!(parts, temporal, &mut ctx);
-
-        Ok(())
-    }
-
-    #[rstest]
-    #[case::seconds(TimeUnit::Seconds, PType::I64)]
-    #[case::milliseconds(TimeUnit::Milliseconds, PType::I64)]
-    #[case::microseconds(TimeUnit::Microseconds, PType::I32)]
-    #[case::nanoseconds(TimeUnit::Nanoseconds, PType::I32)]
-    fn test_extreme_timestamps_roundtrip(
-        #[case] unit: TimeUnit,
-        #[case] days_ptype: PType,
-    ) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let temporal = TemporalArray::new_timestamp(
-            PrimitiveArray::from_option_iter([
-                Some(i64::MAX), // Largest storage value.
-                None,           // Null row.
-                Some(i64::MIN), // Smallest storage value.
-                Some(0),        // Unix epoch.
-            ])
-            .into_array(),
-            unit,
-            Some("UTC".into()),
-        );
-        let expected = temporal.clone().into_array();
-
-        let parts = DateTimeParts::try_from_temporal(temporal, &mut ctx)?;
-        assert_eq!(parts.days().dtype().as_ptype(), days_ptype);
-        assert_arrays_eq!(&parts, &expected, &mut ctx);
-        for index in 0..expected.len() {
+        let day_cases: [&[i64]; 6] = [
+            &[],
+            &[0],
+            &[i64::from(i32::MIN), i64::from(i32::MAX)],
+            &[i64::from(i32::MIN) - 1],
+            &[i64::from(i32::MAX) + 1],
+            &[i64::from(i32::MIN) - 1, 0, i64::from(i32::MAX) + 1, 0],
+        ];
+        for days in day_cases {
+            let day_range_bits = days.iter().fold(0u64, |bits, &day| bits | day_offset(day));
             assert_eq!(
-                parts.execute_scalar(index, &mut ctx)?,
-                expected.execute_scalar(index, &mut ctx)?,
+                day_range_bits >> 32 == 0,
+                days.iter().all(|&day| i32::try_from(day).is_ok())
             );
         }
 
-        let array_ctx = ArrayContext::empty();
-        let serialized = parts.clone().into_array().serialize(
-            &array_ctx,
-            &SESSION,
-            &SerializeOptions::default(),
-        )?;
-        let mut bytes = ByteBufferMut::empty();
-        for buffer in serialized {
-            bytes.extend_from_slice(&buffer);
+        for validity in [
+            Validity::NonNullable,
+            Validity::AllValid,
+            Validity::AllInvalid,
+            Validity::from_iter([true, false, true]),
+        ] {
+            let milliseconds = PrimitiveArray::new(
+                buffer![86_400i64, 86_400i64 + 1000, 86_400i64 + 1000 + 1],
+                validity.clone(),
+            )
+            .into_array();
+            let temporal_array = TemporalArray::new_timestamp(
+                milliseconds,
+                TimeUnit::Milliseconds,
+                Some("UTC".into()),
+            );
+            let TemporalParts {
+                days,
+                seconds,
+                subseconds,
+            } = split_temporal(temporal_array, &mut ctx)?;
+            let days_prim = days.execute::<PrimitiveArray>(&mut ctx)?;
+            assert!(
+                days_prim
+                    .validity()
+                    .vortex_expect("days validity")
+                    .mask_eq(&validity, days_prim.len(), &mut ctx)?
+            );
+            assert!(matches!(
+                seconds.execute::<PrimitiveArray>(&mut ctx)?.validity()?,
+                Validity::NonNullable
+            ));
+            assert!(matches!(
+                subseconds.execute::<PrimitiveArray>(&mut ctx)?.validity()?,
+                Validity::NonNullable
+            ));
         }
-        let decoded = SerializedArray::try_from(bytes.freeze())?.decode(
-            expected.dtype(),
-            expected.len(),
-            &ReadContext::new(array_ctx.to_ids()),
-            &SESSION,
-        )?;
-        assert_eq!(
-            decoded.as_::<DateTimeParts>().days().dtype().as_ptype(),
-            days_ptype
-        );
-        assert_arrays_eq!(decoded, expected, &mut ctx);
-
         Ok(())
     }
 
-    #[rstest]
-    #[case::seconds(TimeUnit::Seconds, 1)]
-    #[case::milliseconds(TimeUnit::Milliseconds, 1_000)]
-    fn test_days_at_i32_bounds(
-        #[case] unit: TimeUnit,
-        #[case] ticks_per_second: i64,
-    ) -> VortexResult<()> {
+    #[test]
+    fn test_split_temporal_units_and_bounds() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let ticks_per_day = SECONDS_PER_DAY * ticks_per_second;
-        let max = i64::from(i32::MAX) * ticks_per_day + ticks_per_day - 1;
-        let min = i64::from(i32::MIN) * ticks_per_day - ticks_per_day + 1;
-
-        let temporal = |values: Vec<i64>| {
-            TemporalArray::new_timestamp(PrimitiveArray::from_iter(values).into_array(), unit, None)
-        };
-        let fits = temporal(vec![max, 0, min, max, min, 0, max, min, max]);
-        let parts = DateTimeParts::try_from_temporal(fits.clone(), &mut ctx)?;
-        assert_eq!(parts.days().dtype().as_ptype(), PType::I32);
-        assert_arrays_eq!(parts, fits, &mut ctx);
-
-        // One past each bound, in the 4-wide chunks and in the remainder.
-        for (index, past) in [(1, max + 1), (8, min - 1)] {
-            let mut values = vec![0; 9];
-            values[index] = past;
-            let temporal = temporal(values);
+        for unit in [
+            TimeUnit::Seconds,
+            TimeUnit::Milliseconds,
+            TimeUnit::Microseconds,
+            TimeUnit::Nanoseconds,
+        ] {
+            let temporal = TemporalArray::new_timestamp(
+                PrimitiveArray::from_iter(iter::empty::<i64>()).into_array(),
+                unit,
+                None,
+            );
             let parts = DateTimeParts::try_from_temporal(temporal.clone(), &mut ctx)?;
-            assert_eq!(parts.days().dtype().as_ptype(), PType::I64);
+            assert_eq!(parts.days().dtype().as_ptype(), PType::I32);
             assert_arrays_eq!(parts, temporal, &mut ctx);
         }
 
+        for (unit, days_ptype) in [
+            (TimeUnit::Seconds, PType::I64),
+            (TimeUnit::Milliseconds, PType::I64),
+            (TimeUnit::Microseconds, PType::I32),
+            (TimeUnit::Nanoseconds, PType::I32),
+        ] {
+            let temporal = TemporalArray::new_timestamp(
+                PrimitiveArray::from_option_iter([Some(i64::MAX), None, Some(i64::MIN), Some(0)])
+                    .into_array(),
+                unit,
+                Some("UTC".into()),
+            );
+            let expected = temporal.clone().into_array();
+            let parts = DateTimeParts::try_from_temporal(temporal, &mut ctx)?;
+            assert_eq!(parts.days().dtype().as_ptype(), days_ptype);
+            assert_arrays_eq!(&parts, &expected, &mut ctx);
+            for index in 0..expected.len() {
+                assert_eq!(
+                    parts.execute_scalar(index, &mut ctx)?,
+                    expected.execute_scalar(index, &mut ctx)?,
+                );
+            }
+
+            let array_ctx = ArrayContext::empty();
+            let serialized = parts.clone().into_array().serialize(
+                &array_ctx,
+                &SESSION,
+                &SerializeOptions::default(),
+            )?;
+            let mut bytes = ByteBufferMut::empty();
+            for buffer in serialized {
+                bytes.extend_from_slice(&buffer);
+            }
+            let decoded = SerializedArray::try_from(bytes.freeze())?.decode(
+                expected.dtype(),
+                expected.len(),
+                &ReadContext::new(array_ctx.to_ids()),
+                &SESSION,
+            )?;
+            assert_eq!(
+                decoded.as_::<DateTimeParts>().days().dtype().as_ptype(),
+                days_ptype
+            );
+            assert_arrays_eq!(decoded, expected, &mut ctx);
+        }
         Ok(())
     }
 
-    #[rstest]
-    #[case::seconds(TimeUnit::Seconds)]
-    #[case::milliseconds(TimeUnit::Milliseconds)]
-    fn test_out_of_range_null_slots_split(
-        #[case] unit: TimeUnit,
-        #[values(Validity::from_iter([true, false, true, false, true]), Validity::AllInvalid)]
-        validity: Validity,
-    ) -> VortexResult<()> {
+    #[test]
+    fn test_split_temporal_i32_day_bounds() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let values = PrimitiveArray::new(
-            buffer![
-                0i64,     // Valid epoch.
-                i64::MAX, // Null slot outside the days range.
-                86_400,   // Valid next day.
-                i64::MIN, // Null slot outside the days range.
-                1,        // Valid next second.
-            ],
-            validity,
-        );
-        let temporal = TemporalArray::new_timestamp(values.into_array(), unit, None);
-        let parts = DateTimeParts::try_from_temporal(temporal.clone(), &mut ctx)?;
-        assert_eq!(parts.days().dtype().as_ptype(), PType::I32);
-        assert_arrays_eq!(parts, temporal, &mut ctx);
+        for (unit, ticks_per_second) in [(TimeUnit::Seconds, 1i64), (TimeUnit::Milliseconds, 1_000)]
+        {
+            let ticks_per_day = SECONDS_PER_DAY * ticks_per_second;
+            let max = i64::from(i32::MAX) * ticks_per_day + ticks_per_day - 1;
+            let min = i64::from(i32::MIN) * ticks_per_day - ticks_per_day + 1;
+            let temporal = |values: Vec<i64>| {
+                TemporalArray::new_timestamp(
+                    PrimitiveArray::from_iter(values).into_array(),
+                    unit,
+                    None,
+                )
+            };
+            let fits = temporal(vec![max, 0, min, max, min, 0, max, min, max]);
+            let parts = DateTimeParts::try_from_temporal(fits.clone(), &mut ctx)?;
+            assert_eq!(parts.days().dtype().as_ptype(), PType::I32);
+            assert_arrays_eq!(parts, fits, &mut ctx);
 
+            for (index, past) in [(1, max + 1), (8, min - 1)] {
+                let mut values = vec![0; 9];
+                values[index] = past;
+                let temporal = temporal(values);
+                let parts = DateTimeParts::try_from_temporal(temporal.clone(), &mut ctx)?;
+                assert_eq!(parts.days().dtype().as_ptype(), PType::I64);
+                assert_arrays_eq!(parts, temporal, &mut ctx);
+            }
+
+            for validity in [
+                Validity::from_iter([true, false, true, false, true]),
+                Validity::AllInvalid,
+            ] {
+                let values =
+                    PrimitiveArray::new(buffer![0i64, i64::MAX, 86_400, i64::MIN, 1], validity);
+                let temporal = TemporalArray::new_timestamp(values.into_array(), unit, None);
+                let parts = DateTimeParts::try_from_temporal(temporal.clone(), &mut ctx)?;
+                assert_eq!(parts.days().dtype().as_ptype(), PType::I32);
+                assert_arrays_eq!(parts, temporal, &mut ctx);
+            }
+        }
         Ok(())
     }
 }

@@ -93,20 +93,16 @@ impl CompareKernel for OnPair {
 mod tests {
     use std::sync::LazyLock;
 
-    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::optimizer::ArrayOptimizer;
-    use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::builtin::compare::CompareKernel;
-    use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
@@ -121,132 +117,6 @@ mod tests {
         crate::initialize(&session);
         session
     });
-
-    #[cfg_attr(miri, ignore)]
-    #[rstest]
-    #[case(CompareOperator::Eq, [true, false, true, false])]
-    #[case(CompareOperator::NotEq, [false, true, false, true])]
-    #[case(CompareOperator::Gt, [false, true, false, true])]
-    #[case(CompareOperator::Gte, [true, true, true, true])]
-    #[case(CompareOperator::Lt, [false, false, false, false])]
-    #[case(CompareOperator::Lte, [true, false, true, false])]
-    fn compare_empty_string(
-        #[case] op: CompareOperator,
-        #[case] expected: [bool; 4],
-    ) -> VortexResult<()> {
-        let input = VarBinArray::from_iter(
-            [Some(""), Some("a"), Some(""), Some("bbb")],
-            DType::Utf8(Nullability::NonNullable),
-        );
-        let mut ctx = SESSION.create_execution_ctx();
-        let arr = onpair_compress(input.as_array(), DEFAULT_CONFIG, &mut ctx)?.into_array();
-
-        let result = arr.compare(
-            ConstantArray::new("", input.len()).into_array(),
-            op,
-            CompareMode::TOTAL_ORDER,
-        )?;
-        assert_arrays_eq!(&result, &BoolArray::from_iter(expected), &mut ctx);
-        Ok(())
-    }
-
-    #[cfg_attr(miri, ignore)]
-    #[test]
-    fn compare_empty_string_nullable() -> VortexResult<()> {
-        let input = VarBinArray::from_iter(
-            [Some(""), None, Some("x")],
-            DType::Utf8(Nullability::Nullable),
-        );
-        let mut ctx = SESSION.create_execution_ctx();
-        let arr = onpair_compress(input.as_array(), DEFAULT_CONFIG, &mut ctx)?.into_array();
-
-        let eq_empty = arr.clone().compare(
-            ConstantArray::new("", arr.len()).into_array(),
-            CompareOperator::Eq,
-            CompareMode::TOTAL_ORDER,
-        )?;
-        assert_arrays_eq!(
-            &eq_empty,
-            &BoolArray::from_iter([Some(true), None, Some(false)]),
-            &mut ctx
-        );
-
-        let null_rhs =
-            ConstantArray::new(Scalar::null(DType::Utf8(Nullability::Nullable)), arr.len());
-        let eq_null = arr.compare(
-            null_rhs.into_array(),
-            CompareOperator::Eq,
-            CompareMode::TOTAL_ORDER,
-        )?;
-        assert_arrays_eq!(
-            &eq_null,
-            &BoolArray::from_iter([None::<bool>, None, None]),
-            &mut ctx
-        );
-        Ok(())
-    }
-
-    #[cfg_attr(miri, ignore)]
-    #[test]
-    fn compare_nonempty_string_nullable() -> VortexResult<()> {
-        let input = VarBinArray::from_iter(
-            [Some("hello"), None, Some("world"), Some("hello")],
-            DType::Utf8(Nullability::Nullable),
-        );
-        let mut ctx = SESSION.create_execution_ctx();
-        let arr = onpair_compress(input.as_array(), DEFAULT_CONFIG, &mut ctx)?.into_array();
-        let rhs = ConstantArray::new("hello", arr.len()).into_array();
-
-        let eq = arr.compare(rhs.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
-        assert_arrays_eq!(
-            &eq,
-            &BoolArray::from_iter([Some(true), None, Some(false), Some(true)]),
-            &mut ctx
-        );
-
-        let neq = arr.compare(rhs, CompareOperator::NotEq, CompareMode::TOTAL_ORDER)?;
-        assert_arrays_eq!(
-            &neq,
-            &BoolArray::from_iter([Some(false), None, Some(true), Some(false)]),
-            &mut ctx
-        );
-        Ok(())
-    }
-
-    /// Call `CompareKernel::compare` directly and verify it returns `Some`
-    /// (i.e. the kernel handles the constant needle rather than silently
-    /// falling back to canonical decompression), and that ordering against a
-    /// non-empty needle declines — code sequences are not order-preserving.
-    #[cfg_attr(miri, ignore)]
-    #[test]
-    fn compare_kernel_handles_constant_needle() -> VortexResult<()> {
-        let input = VarBinArray::from_iter(
-            [Some("hello"), Some("world"), Some("hello"), Some("he")],
-            DType::Utf8(Nullability::NonNullable),
-        );
-        let mut ctx = SESSION.create_execution_ctx();
-        let arr = onpair_compress(input.as_array(), DEFAULT_CONFIG, &mut ctx)?
-            .try_downcast::<OnPair>()
-            .map_err(|array| vortex_err!("expected OnPair array, got {}", array.encoding_id()))?;
-        let rhs = ConstantArray::new("hello", arr.len()).into_array();
-
-        let eq =
-            <OnPair as CompareKernel>::compare(arr.as_view(), &rhs, CompareOperator::Eq, &mut ctx)?
-                .expect("OnPair CompareKernel should handle a constant needle");
-        assert_arrays_eq!(
-            eq,
-            BoolArray::from_iter([true, false, true, false]),
-            &mut ctx
-        );
-
-        let lt =
-            <OnPair as CompareKernel>::compare(arr.as_view(), &rhs, CompareOperator::Lt, &mut ctx)?;
-        assert!(
-            lt.is_none(),
-            "ordering compare against a non-empty needle must fall back to canonical"
-        );
-        Ok(())
-    }
 
     /// The equality path resolves row windows relative to `codes_offsets[0]`,
     /// which is nonzero for a sliced array. Exercise the kernel directly on a

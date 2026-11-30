@@ -41,7 +41,7 @@ mod slice;
 mod zstd_buffers;
 
 #[cfg(test)]
-mod test;
+mod tests;
 
 /// Register the Zstd encodings and their optional edition declaration with a Vortex session.
 pub fn initialize(session: &VortexSession) {

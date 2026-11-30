@@ -13,7 +13,6 @@ rust-version = { workspace = true }
 version = { workspace = true }
 
 [dependencies]
-num-traits = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-compute = { workspace = true }
@@ -23,8 +22,9 @@ vortex-session = { workspace = true }
 zigzag = { workspace = true }
 
 [dev-dependencies]
+hegeltest = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { workspace = true, features = ["_test-harness-hegel"] }
 
 [lints]
 workspace = true

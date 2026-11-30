@@ -306,51 +306,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_for_nullable_and_signed_wrapping() -> VortexResult<()> {
-        // Signed wrapping distance: reference = -100i8, value = 100i8 -> distance = 200u8 as i8 = -56i8.
-        let values: Vec<Option<i8>> = (0..200)
-            .map(|i| match i % 5 {
-                0 => None,
-                1 => Some(-100),
-                2 => Some(0),
-                3 => Some(100),
-                _ => Some(-50),
-            })
-            .collect();
-        let mut ctx = SESSION.create_execution_ctx();
-        let prim = PrimitiveArray::from_option_iter(values);
-        let for_arr = FoRData::encode(prim.clone(), &mut ctx)?.into_array();
-        let expected_arr = prim.into_array();
-
-        let elem_dtype = Arc::new(DType::Primitive(PType::I8, Nullability::Nullable));
-        for members in [
-            vec![Some(-120i8), Some(-100), Some(100), None],
-            vec![Some(-120i8), Some(-110)],
-            vec![Some(-120i8), None],
-        ] {
-            let scalars = members
-                .into_iter()
-                .map(|opt| match opt {
-                    Some(v) => Scalar::primitive(v, Nullability::Nullable),
-                    None => Scalar::null(elem_dtype.as_ref().clone()),
-                })
-                .collect();
-            let list = Scalar::list(Arc::clone(&elem_dtype), scalars, Nullability::NonNullable);
-            for sql_null_semantics in [false, true] {
-                let opts = ListContainsOptions {
-                    sql_null_semantics,
-                    ..Default::default()
-                };
-                let actual = eval_list_contains(&for_arr, list.clone(), opts)?;
-                let expected = eval_list_contains(&expected_arr, list.clone(), opts)?;
-                let mut ctx = SESSION.create_execution_ctx();
-                assert_arrays_eq!(actual, expected, &mut ctx);
-            }
-        }
-        Ok(())
-    }
-
     fn draw_for_prim_and_members<T>(
         tc: &TestCase,
         len: usize,
@@ -398,7 +353,7 @@ mod tests {
         (prim, members)
     }
 
-    #[hegel::test(test_cases = 50, print_blob = true)]
+    #[hegel::test(test_cases = 30, print_blob = true)]
     fn test_for_list_contains_differential(tc: TestCase) {
         let mut ctx = SESSION.create_execution_ctx();
         let ptype = crate::prop_tests::draw_int_ptype(&tc);

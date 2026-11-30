@@ -227,66 +227,65 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    fn between_matches_primitive(
-        #[values(false, true)] nullable: bool,
-        #[values(false, true)] sliced: bool,
-        #[values(StrictComparison::Strict, StrictComparison::NonStrict)]
-        lower_strict: StrictComparison,
-        #[values(StrictComparison::Strict, StrictComparison::NonStrict)]
-        upper_strict: StrictComparison,
-    ) -> VortexResult<()> {
+    #[test]
+    fn between_matches_primitive() -> VortexResult<()> {
         let mut ctx = crate::test::SESSION.create_execution_ctx();
-        let (array, expected_input) = encoded(&input(nullable), sliced, &mut ctx)?;
-        let options = BetweenOptions {
-            lower_strict,
-            upper_strict,
-        };
-
-        for (lower, upper) in [(-10, 29), (-3, 4), (5, 5), (100, 200), (i32::MIN, i32::MAX)] {
-            let lower = ConstantArray::new(lower, array.len()).into_array();
-            let upper = ConstantArray::new(upper, array.len()).into_array();
-            let actual = <RLE as BetweenKernel>::between(
-                array.as_::<RLE>(),
-                &lower,
-                &upper,
-                &options,
-                &mut ctx,
-            )?
-            .unwrap_or_else(|| panic!("RLE between must engage for {options:?}"));
-            let expected = expected_input
-                .clone()
-                .between(lower, upper, options.clone())?;
-            assert_arrays_eq!(actual, expected, &mut ctx);
+        for nullable in [false, true] {
+            let base = input(nullable);
+            for sliced in [false, true] {
+                let (array, expected_input) = encoded(&base, sliced, &mut ctx)?;
+                for lower_strict in [StrictComparison::Strict, StrictComparison::NonStrict] {
+                    for upper_strict in [StrictComparison::Strict, StrictComparison::NonStrict] {
+                        let options = BetweenOptions {
+                            lower_strict,
+                            upper_strict,
+                        };
+                        for (lower, upper) in
+                            [(-10, 29), (-3, 4), (5, 5), (100, 200), (i32::MIN, i32::MAX)]
+                        {
+                            let lower = ConstantArray::new(lower, array.len()).into_array();
+                            let upper = ConstantArray::new(upper, array.len()).into_array();
+                            let actual = <RLE as BetweenKernel>::between(
+                                array.as_::<RLE>(),
+                                &lower,
+                                &upper,
+                                &options,
+                                &mut ctx,
+                            )?
+                            .unwrap_or_else(|| panic!("RLE between must engage for {options:?}"));
+                            let expected =
+                                expected_input
+                                    .clone()
+                                    .between(lower, upper, options.clone())?;
+                            assert_arrays_eq!(actual, expected, &mut ctx);
+                        }
+                    }
+                }
+            }
         }
-
         Ok(())
     }
 
     /// When every run value gets the same answer, the result is constant and keeps the nulls.
-    #[rstest]
-    #[case::all_false(CompareOperator::Gt, 100)]
-    #[case::all_true(CompareOperator::Lt, 100)]
-    fn uniform_answers_are_constant(
-        #[case] operator: CompareOperator,
-        #[case] constant: i32,
-        #[values(false, true)] nullable: bool,
-    ) -> VortexResult<()> {
+    #[test]
+    fn uniform_answers_are_constant() -> VortexResult<()> {
         let mut ctx = crate::test::SESSION.create_execution_ctx();
-        let input = input(nullable);
-        let (array, _) = encoded(&input, false, &mut ctx)?;
-        let rhs = ConstantArray::new(constant, array.len()).into_array();
-
-        let actual = <RLE as CompareKernel>::compare(array.as_::<RLE>(), &rhs, operator, &mut ctx)?
-            .unwrap_or_else(|| panic!("RLE compare must engage for {operator:?}"));
-        if !nullable {
-            assert!(actual.is::<Constant>());
+        for nullable in [false, true] {
+            let input = input(nullable);
+            let (array, _) = encoded(&input, false, &mut ctx)?;
+            let input_ref = input.into_array();
+            for (operator, constant) in [(CompareOperator::Gt, 100), (CompareOperator::Lt, 100)] {
+                let rhs = ConstantArray::new(constant, array.len()).into_array();
+                let actual =
+                    <RLE as CompareKernel>::compare(array.as_::<RLE>(), &rhs, operator, &mut ctx)?
+                        .unwrap_or_else(|| panic!("RLE compare must engage for {operator:?}"));
+                if !nullable {
+                    assert!(actual.is::<Constant>());
+                }
+                let expected = input_ref.compare(rhs, operator, CompareMode::TOTAL_ORDER)?;
+                assert_arrays_eq!(actual, expected, &mut ctx);
+            }
         }
-
-        let expected = input
-            .into_array()
-            .compare(rhs, operator, CompareMode::TOTAL_ORDER)?;
-        assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())
     }
 
@@ -314,67 +313,73 @@ mod tests {
 
     /// The expanded answers reuse `values_idx_offsets`, which the compressor may store as
     /// FastLanes Delta.
-    #[rstest]
-    fn compare_and_between_with_delta_offsets(
-        #[values(false, true)] nullable: bool,
-        #[values(false, true)] sliced: bool,
-    ) -> VortexResult<()> {
+    #[test]
+    fn compare_and_between_with_delta_offsets() -> VortexResult<()> {
         let mut ctx = crate::test::SESSION.create_execution_ctx();
-        let expected_input = input(nullable);
-        let rle = RLEData::encode(expected_input.as_view(), &mut ctx)?;
+        for nullable in [false, true] {
+            let base_input = input(nullable);
+            let rle = RLEData::encode(base_input.as_view(), &mut ctx)?;
+            let offsets = rle
+                .values_idx_offsets()
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?;
+            let delta_offsets = Delta::try_from_primitive_array(&offsets, &mut ctx)?.into_array();
+            let base_array = RLE::try_new(
+                rle.values().clone(),
+                rle.indices().clone(),
+                delta_offsets,
+                rle.offset(),
+                rle.len(),
+            )?
+            .into_array();
 
-        let offsets = rle
-            .values_idx_offsets()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)?;
-        let delta_offsets = Delta::try_from_primitive_array(&offsets, &mut ctx)?.into_array();
-        let array = RLE::try_new(
-            rle.values().clone(),
-            rle.indices().clone(),
-            delta_offsets,
-            rle.offset(),
-            rle.len(),
-        )?
-        .into_array();
+            for sliced in [false, true] {
+                let (array, expected_input) = if sliced {
+                    let range = 517..2611;
+                    let sliced = base_array
+                        .slice(range.clone())?
+                        .execute::<ArrayRef>(&mut ctx)?;
+                    assert!(sliced.is::<RLE>());
+                    (sliced, base_input.slice(range)?)
+                } else {
+                    (base_array.clone(), base_input.clone().into_array())
+                };
 
-        let (array, expected_input) = if sliced {
-            let range = 517..2611;
-            let sliced = array.slice(range.clone())?.execute::<ArrayRef>(&mut ctx)?;
-            assert!(sliced.is::<RLE>());
-            (sliced, expected_input.slice(range)?)
-        } else {
-            (array, expected_input.into_array())
-        };
-
-        let rhs = ConstantArray::new(7i32, array.len()).into_array();
-        for operator in ALL_OPERATORS {
-            let actual =
-                <RLE as CompareKernel>::compare(array.as_::<RLE>(), &rhs, operator, &mut ctx)?
+                let rhs = ConstantArray::new(7i32, array.len()).into_array();
+                for operator in ALL_OPERATORS {
+                    let actual = <RLE as CompareKernel>::compare(
+                        array.as_::<RLE>(),
+                        &rhs,
+                        operator,
+                        &mut ctx,
+                    )?
                     .unwrap_or_else(|| panic!("RLE compare must engage for {operator:?}"));
-            let expected =
-                expected_input
-                    .clone()
-                    .compare(rhs.clone(), operator, CompareMode::TOTAL_ORDER)?;
-            assert_arrays_eq!(actual, expected, &mut ctx);
+                    let expected = expected_input.clone().compare(
+                        rhs.clone(),
+                        operator,
+                        CompareMode::TOTAL_ORDER,
+                    )?;
+                    assert_arrays_eq!(actual, expected, &mut ctx);
+                }
+
+                let lower = ConstantArray::new(-3i32, array.len()).into_array();
+                let upper = ConstantArray::new(4i32, array.len()).into_array();
+                let options = BetweenOptions {
+                    lower_strict: StrictComparison::NonStrict,
+                    upper_strict: StrictComparison::Strict,
+                };
+                let actual = <RLE as BetweenKernel>::between(
+                    array.as_::<RLE>(),
+                    &lower,
+                    &upper,
+                    &options,
+                    &mut ctx,
+                )?
+                .unwrap_or_else(|| panic!("RLE between must engage"));
+                let expected = expected_input.between(lower, upper, options)?;
+                assert_arrays_eq!(actual, expected, &mut ctx);
+            }
         }
-
-        let lower = ConstantArray::new(-3i32, array.len()).into_array();
-        let upper = ConstantArray::new(4i32, array.len()).into_array();
-        let options = BetweenOptions {
-            lower_strict: StrictComparison::NonStrict,
-            upper_strict: StrictComparison::Strict,
-        };
-        let actual = <RLE as BetweenKernel>::between(
-            array.as_::<RLE>(),
-            &lower,
-            &upper,
-            &options,
-            &mut ctx,
-        )?
-        .unwrap_or_else(|| panic!("RLE between must engage"));
-        let expected = expected_input.between(lower, upper, options)?;
-        assert_arrays_eq!(actual, expected, &mut ctx);
-
         Ok(())
     }
 }

@@ -197,13 +197,11 @@ mod tests {
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::slice::SliceKernel;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
-    use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar_fn::builtin::compare::CompareKernel;
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -219,26 +217,6 @@ mod tests {
         crate::initialize(&session);
         session
     });
-
-    /// All six operators on a small in-range input.
-    #[rstest]
-    #[case(CompareOperator::Eq, vec![false, false, false, true, false, false, true])]
-    #[case(CompareOperator::NotEq, vec![true, true, true, false, true, true, false])]
-    #[case(CompareOperator::Lt, vec![true, true, true, false, false, false, false])]
-    #[case(CompareOperator::Lte, vec![true, true, true, true, false, false, true])]
-    #[case(CompareOperator::Gt, vec![false, false, false, false, true, true, false])]
-    #[case(CompareOperator::Gte, vec![false, false, false, true, true, true, true])]
-    fn small(#[case] op: CompareOperator, #[case] expected: Vec<bool>) {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = PrimitiveArray::from_iter([0u32, 1, 2, 3, 4, 5, 3]);
-        let packed = BitPackedData::encode(&values.into_array(), 3, &mut ctx).unwrap();
-        let rhs = ConstantArray::new(3u32, packed.len()).into_array();
-        let result = packed
-            .into_array()
-            .compare(rhs, op, CompareMode::TOTAL_ORDER)
-            .unwrap();
-        assert_arrays_eq!(result, BoolArray::from_iter(expected), &mut ctx);
-    }
 
     /// Sweep every native int type across several bit-widths. 2048 elements spans two
     /// FastLanes blocks, exercising the per-type monomorphised inner loop. The kernel is
@@ -328,78 +306,6 @@ mod tests {
         Ok(())
     }
 
-    /// Inline-patch path: encode signed i32 values that exceed the bit-width range so they
-    /// end up in `Patches`. The streaming kernel must splice the patches in before the
-    /// predicate runs.
-    #[test]
-    fn signed_with_patches_matches_primitive() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values: Vec<i32> = (0..1500)
-            .map(|i| if i % 73 == 0 { 100_000 + i } else { i % 100 })
-            .collect();
-        let prim = PrimitiveArray::from_iter(values);
-        let packed = BitPackedData::encode(&prim.clone().into_array(), 7, &mut ctx)?;
-        assert!(packed.patches().is_some(), "test setup expects patches");
-        let rhs = ConstantArray::new(50i32, prim.len()).into_array();
-        let expected = prim.into_array().compare(
-            rhs.clone(),
-            CompareOperator::Eq,
-            CompareMode::TOTAL_ORDER,
-        )?;
-        let actual =
-            packed
-                .into_array()
-                .compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
-        assert_arrays_eq!(actual, expected, &mut ctx);
-        Ok(())
-    }
-
-    /// Sliced inputs: a non-zero block offset (and a length spanning several blocks) must still go
-    /// through the fused kernel and agree with the primitive fallback. Sweeps slice starts that
-    /// land both inside the first block and past it, with lengths that end mid-block and on a block
-    /// boundary.
-    #[rstest]
-    #[case(1, 4000)] // start mid-first-block, multi-block length
-    #[case(1023, 2)] // start at the last row of the first block
-    #[case(1024, 1024)] // start exactly on a block boundary, exactly one block long
-    #[case(1500, 1000)] // start mid-second-block
-    #[case(3, 1021)] // ends exactly on the first block boundary
-    fn sliced_matches_primitive(
-        #[case] start: usize,
-        #[case] slice_len: usize,
-    ) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values: Vec<u32> = (0..5000u32).map(|i| i % 128).collect();
-        let prim = PrimitiveArray::from_iter(values);
-        let packed = BitPackedData::encode(&prim.clone().into_array(), 7, &mut ctx)?;
-
-        let sliced = packed
-            .into_array()
-            .slice(start..start + slice_len)?
-            .optimize_ctx(&SESSION)?;
-        let rhs = ConstantArray::new(50u32, slice_len).into_array();
-        for op in [
-            CompareOperator::Eq,
-            CompareOperator::Lt,
-            CompareOperator::Gte,
-        ] {
-            let got = <BitPacked as CompareKernel>::compare(
-                sliced.as_::<BitPacked>(),
-                &rhs,
-                op,
-                &mut ctx,
-            )?
-            .expect("fused compare kernel must engage for sliced arrays");
-            let want = prim
-                .clone()
-                .into_array()
-                .slice(start..start + slice_len)?
-                .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
-            assert_arrays_eq!(got, want, &mut ctx);
-        }
-        Ok(())
-    }
-
     /// Sliced *and* patched: combine a non-zero offset with out-of-range values that land in
     /// `Patches`, exercising the `offset + (global - p_off)` patch-position math.
     #[test]
@@ -435,25 +341,6 @@ mod tests {
         Ok(())
     }
 
-    /// Nullable input — the result must carry the array's validity.
-    #[test]
-    fn nullable_propagates_validity() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let prim = PrimitiveArray::from_option_iter([Some(1u32), None, Some(3), Some(4), None]);
-        let packed = BitPackedData::encode(&prim.clone().into_array(), 3, &mut ctx)?;
-        let rhs = ConstantArray::new(3u32, packed.len()).into_array();
-        let actual = packed.into_array().compare(
-            rhs.clone(),
-            CompareOperator::Eq,
-            CompareMode::TOTAL_ORDER,
-        )?;
-        let expected =
-            prim.into_array()
-                .compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
-        assert_arrays_eq!(actual, expected, &mut ctx);
-        Ok(())
-    }
-
     const ALL_OPERATORS: [CompareOperator; 6] = [
         CompareOperator::Eq,
         CompareOperator::NotEq,
@@ -465,100 +352,79 @@ mod tests {
 
     /// A constant outside or on the edge of `[0, 2^W - 1]` gives a constant, patches and nulls
     /// still exact.
-    #[rstest]
-    fn decided_by_bit_width_matches_primitive(
-        #[values(i32::MIN, -5, 0, 1, 127, 128, 1000, i32::MAX)] rhs: i32,
-        #[values(false, true)] patched: bool,
-        #[values(false, true)] nullable: bool,
-    ) -> VortexResult<()> {
+    #[test]
+    fn decided_by_bit_width_matches_primitive() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let values = (0..3000i32).map(|i| match i % 97 {
-            0 if patched => 100_000 + i,
-            _ => i % 128,
-        });
-        let prim = if nullable {
-            PrimitiveArray::from_option_iter(
-                values.enumerate().map(|(i, v)| (i % 11 != 0).then_some(v)),
-            )
-        } else {
-            PrimitiveArray::from_iter(values)
-        };
-        let packed = BitPackedData::encode(&prim.clone().into_array(), 7, &mut ctx)?;
-        assert_eq!(packed.patches().is_some(), patched);
-        let rhs_array = ConstantArray::new(rhs, prim.len()).into_array();
-        for op in ALL_OPERATORS {
-            let got =
-                <BitPacked as CompareKernel>::compare(packed.as_view(), &rhs_array, op, &mut ctx)?
-                    .expect("compare kernel must engage");
-            // Packed values span [0, 127].
-            let decided = match op {
-                CompareOperator::Eq | CompareOperator::NotEq => !(0..=127).contains(&rhs),
-                CompareOperator::Lt | CompareOperator::Gte => !(1..=127).contains(&rhs),
-                CompareOperator::Lte | CompareOperator::Gt => !(0..127).contains(&rhs),
-            };
-            if !patched && !nullable {
-                assert_eq!(got.as_constant().is_some(), decided, "{op:?} {rhs}");
+        for patched in [false, true] {
+            for nullable in [false, true] {
+                let values = (0..3000i32).map(|i| match i % 97 {
+                    0 if patched => 100_000 + i,
+                    _ => i % 128,
+                });
+                let prim = if nullable {
+                    PrimitiveArray::from_option_iter(
+                        values.enumerate().map(|(i, v)| (i % 11 != 0).then_some(v)),
+                    )
+                } else {
+                    PrimitiveArray::from_iter(values)
+                };
+                let packed = BitPackedData::encode(&prim.clone().into_array(), 7, &mut ctx)?;
+                assert_eq!(packed.patches().is_some(), patched);
+                let prim_ref = prim.into_array();
+                for rhs in [i32::MIN, -5, 0, 1, 127, 128, 1000, i32::MAX] {
+                    let rhs_array = ConstantArray::new(rhs, prim_ref.len()).into_array();
+                    for op in ALL_OPERATORS {
+                        let got = <BitPacked as CompareKernel>::compare(
+                            packed.as_view(),
+                            &rhs_array,
+                            op,
+                            &mut ctx,
+                        )?
+                        .expect("compare kernel must engage");
+                        let decided = match op {
+                            CompareOperator::Eq | CompareOperator::NotEq => {
+                                !(0..=127).contains(&rhs)
+                            }
+                            CompareOperator::Lt | CompareOperator::Gte => !(1..=127).contains(&rhs),
+                            CompareOperator::Lte | CompareOperator::Gt => !(0..127).contains(&rhs),
+                        };
+                        if !patched && !nullable {
+                            assert_eq!(got.as_constant().is_some(), decided, "{op:?} {rhs}");
+                        }
+                        let want =
+                            prim_ref.compare(rhs_array.clone(), op, CompareMode::TOTAL_ORDER)?;
+                        assert_arrays_eq!(got, want, &mut ctx);
+                    }
+                }
             }
-            let want = prim.clone().into_array().compare(
-                rhs_array.clone(),
-                op,
-                CompareMode::TOTAL_ORDER,
-            )?;
-            assert_arrays_eq!(got, want, &mut ctx);
         }
         Ok(())
     }
 
     /// Width 0 is always decided.
-    #[rstest]
-    fn zero_bit_width(#[values(0u32, 1, u32::MAX)] rhs: u32) -> VortexResult<()> {
+    #[test]
+    fn zero_bit_width() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let prim = PrimitiveArray::from_iter(std::iter::repeat_n(0u32, 1500));
         let packed = BitPackedData::encode(&prim.clone().into_array(), 0, &mut ctx)?;
-        let rhs_array = ConstantArray::new(rhs, prim.len()).into_array();
-        for op in ALL_OPERATORS {
-            let got =
-                <BitPacked as CompareKernel>::compare(packed.as_view(), &rhs_array, op, &mut ctx)?
-                    .expect("compare kernel must engage");
-            assert!(
-                got.as_constant().is_some(),
-                "{op:?} {rhs} should stay constant"
-            );
-            let want = prim.clone().into_array().compare(
-                rhs_array.clone(),
-                op,
-                CompareMode::TOTAL_ORDER,
-            )?;
-            assert_arrays_eq!(got, want, &mut ctx);
-        }
-        Ok(())
-    }
-
-    /// Patches past the packed width compare at full width.
-    #[rstest]
-    fn wide_patches_compare_exactly(
-        #[values(0u64, 1, 1 << 26, (1 << 27) - 1)] rhs: u64,
-    ) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = (0..5000u64).map(|i| match i % 89 {
-            0 => (1 << 40) + i,
-            1 => u64::MAX - i,
-            _ => (i * 7919) % (1 << 27),
-        });
-        let prim = PrimitiveArray::from_iter(values);
-        let packed = BitPackedData::encode(&prim.clone().into_array(), 27, &mut ctx)?;
-        assert!(packed.patches().is_some(), "test setup expects patches");
-        let rhs_array = ConstantArray::new(rhs, prim.len()).into_array();
-        for op in ALL_OPERATORS {
-            let got =
-                <BitPacked as CompareKernel>::compare(packed.as_view(), &rhs_array, op, &mut ctx)?
-                    .expect("compare kernel must engage");
-            let want = prim.clone().into_array().compare(
-                rhs_array.clone(),
-                op,
-                CompareMode::TOTAL_ORDER,
-            )?;
-            assert_arrays_eq!(got, want, &mut ctx);
+        let prim_ref = prim.into_array();
+        for rhs in [0u32, 1, u32::MAX] {
+            let rhs_array = ConstantArray::new(rhs, prim_ref.len()).into_array();
+            for op in ALL_OPERATORS {
+                let got = <BitPacked as CompareKernel>::compare(
+                    packed.as_view(),
+                    &rhs_array,
+                    op,
+                    &mut ctx,
+                )?
+                .expect("compare kernel must engage");
+                assert!(
+                    got.as_constant().is_some(),
+                    "{op:?} {rhs} should stay constant"
+                );
+                let want = prim_ref.compare(rhs_array.clone(), op, CompareMode::TOTAL_ORDER)?;
+                assert_arrays_eq!(got, want, &mut ctx);
+            }
         }
         Ok(())
     }

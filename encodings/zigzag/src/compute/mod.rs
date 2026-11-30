@@ -71,15 +71,12 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::assert_arrays_eq;
     use vortex_array::compute::conformance::binary_numeric::test_binary_numeric_array;
     use vortex_array::compute::conformance::consistency::test_array_consistency;
-    use vortex_array::dtype::DType;
-    use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
-    use vortex_array::scalar::Scalar;
+    use vortex_array::compute::conformance::filter;
+    use vortex_array::compute::conformance::mask;
+    use vortex_array::compute::conformance::take::test_take_conformance;
     use vortex_array::validity::Validity;
-    use vortex_buffer::BitBuffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
@@ -94,58 +91,12 @@ mod tests {
     });
 
     #[test]
-    pub fn nullable_scalar_at() -> VortexResult<()> {
-        let zigzag = zigzag_encode(
-            PrimitiveArray::new(buffer![-189, -160, 1], Validity::AllValid).as_view(),
-        )?;
-        let scalar = zigzag.execute_scalar(1, &mut SESSION.create_execution_ctx())?;
-        assert_eq!(
-            scalar.dtype(),
-            &DType::Primitive(PType::I32, Nullability::Nullable)
-        );
-        assert_eq!(scalar, Scalar::primitive(-160, Nullability::Nullable));
-        Ok(())
-    }
-
-    #[test]
-    fn take_zigzag() -> VortexResult<()> {
-        let zigzag = zigzag_encode(
-            PrimitiveArray::new(buffer![-189, -160, 1], Validity::AllValid).as_view(),
-        )?;
-
-        let indices = buffer![0, 2].into_array();
-        let actual = zigzag.take(indices)?;
-        let expected =
-            zigzag_encode(PrimitiveArray::new(buffer![-189, 1], Validity::AllValid).as_view())?
-                .into_array();
-        assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
-        Ok(())
-    }
-
-    #[test]
-    fn filter_zigzag() -> VortexResult<()> {
-        let zigzag = zigzag_encode(
-            PrimitiveArray::new(buffer![-189, -160, 1], Validity::AllValid).as_view(),
-        )?;
-
-        let filter_mask = BitBuffer::from(vec![true, false, true]).into();
-        let actual = zigzag.filter(filter_mask)?;
-        let expected =
-            zigzag_encode(PrimitiveArray::new(buffer![-189, 1], Validity::AllValid).as_view())?
-                .into_array();
-        assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
-        Ok(())
-    }
-
-    #[test]
     fn test_filter_conformance() -> VortexResult<()> {
-        use vortex_array::compute::conformance::filter::test_filter_conformance;
-
         // Test with i32 values
         let zigzag = zigzag_encode(
             PrimitiveArray::new(buffer![-189i32, -160, 1, 42, -73], Validity::AllValid).as_view(),
         )?;
-        test_filter_conformance(&zigzag.into_array(), &mut SESSION.create_execution_ctx());
+        filter::test_filter_conformance(&zigzag.into_array(), &mut SESSION.create_execution_ctx());
 
         // Test with i64 values
         let zigzag = zigzag_encode(
@@ -155,32 +106,30 @@ mod tests {
             )
             .as_view(),
         )?;
-        test_filter_conformance(&zigzag.into_array(), &mut SESSION.create_execution_ctx());
+        filter::test_filter_conformance(&zigzag.into_array(), &mut SESSION.create_execution_ctx());
 
         // Test with nullable values
         let array =
             PrimitiveArray::from_option_iter([Some(-10i16), None, Some(20), Some(-30), None]);
         let zigzag = zigzag_encode(array.as_view())?;
-        test_filter_conformance(&zigzag.into_array(), &mut SESSION.create_execution_ctx());
+        filter::test_filter_conformance(&zigzag.into_array(), &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
     #[test]
     fn test_mask_conformance() -> VortexResult<()> {
-        use vortex_array::compute::conformance::mask::test_mask_conformance;
-
         // Test with i32 values
         let zigzag = zigzag_encode(
             PrimitiveArray::new(buffer![-100i32, 200, -300, 400, -500], Validity::AllValid)
                 .as_view(),
         )?;
-        test_mask_conformance(&zigzag.into_array(), &mut SESSION.create_execution_ctx());
+        mask::test_mask_conformance(&zigzag.into_array(), &mut SESSION.create_execution_ctx());
 
         // Test with i8 values
         let zigzag = zigzag_encode(
             PrimitiveArray::new(buffer![-127i8, 0, 127, -1, 1], Validity::AllValid).as_view(),
         )?;
-        test_mask_conformance(&zigzag.into_array(), &mut SESSION.create_execution_ctx());
+        mask::test_mask_conformance(&zigzag.into_array(), &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
@@ -191,8 +140,6 @@ mod tests {
     )]
     #[case(buffer![42i32].into_array())]
     fn test_take_zigzag_conformance(#[case] array: ArrayRef) -> VortexResult<()> {
-        use vortex_array::compute::conformance::take::test_take_conformance;
-
         let mut ctx = SESSION.create_execution_ctx();
         let array_primitive = array.execute::<PrimitiveArray>(&mut ctx)?;
         let zigzag = zigzag_encode(array_primitive.as_view())?;

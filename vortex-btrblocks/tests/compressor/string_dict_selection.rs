@@ -3,12 +3,8 @@
 
 //! Regression tests for bounded variable-width dictionary selection.
 
-#![cfg(test)]
-#![allow(clippy::tests_outside_test_module)]
-
 use std::sync::LazyLock;
 
-use rstest::rstest;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::Dict;
@@ -35,55 +31,54 @@ enum Distribution {
     Clustered,
 }
 
-#[rstest]
-#[case::outlined_utf8(4096, 28, false, Distribution::Uniform)]
-#[case::nullable_utf8(4096, 28, true, Distribution::Uniform)]
-#[case::outlined_utf8_8192(8192, 28, false, Distribution::Uniform)]
-#[case::clustered_utf8(4096, 28, false, Distribution::Clustered)]
-fn test_dict_compressed_with_more_values_than_sample(
-    #[case] distinct_count: usize,
-    #[case] value_length: usize,
-    #[case] nullable: bool,
-    #[case] distribution: Distribution,
-) -> VortexResult<()> {
-    let distinct_values = (0..distinct_count)
-        .map(|value| {
-            let mut string = format!("common-prefix-value-{value:08x}");
-            string.extend(std::iter::repeat_n(
-                'x',
-                value_length.saturating_sub(string.len()),
-            ));
-            string
-        })
-        .collect::<Vec<_>>();
-    let values = (0..65_536)
-        .map(|index| {
-            let value_index = match distribution {
-                Distribution::Uniform => index % distinct_values.len(),
-                Distribution::Clustered => index * distinct_values.len() / 65_536,
-            };
-            (!nullable || index % 10 != 0).then_some(distinct_values[value_index].as_bytes())
-        })
-        .collect::<Vec<_>>();
-    let nullability = if nullable {
-        Nullability::Nullable
-    } else {
-        Nullability::NonNullable
-    };
-    let array = VarBinViewArray::from_iter(values, DType::Utf8(nullability)).into_array();
+#[test]
+fn test_dict_compressed_with_more_values_than_sample() -> VortexResult<()> {
+    let cases = [
+        (4096usize, 28usize, false, Distribution::Uniform),
+        (4096, 28, true, Distribution::Uniform),
+        (8192, 28, false, Distribution::Uniform),
+        (4096, 28, false, Distribution::Clustered),
+    ];
     let mut ctx = SESSION.create_execution_ctx();
     let compressor = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(&StringDictScheme)
         .with_new_scheme(&FSSTScheme)
         .build();
-    let compressed = compressor.compress(&array, &mut ctx)?;
+    for (distinct_count, value_length, nullable, distribution) in cases {
+        let distinct_values = (0..distinct_count)
+            .map(|value| {
+                let mut string = format!("common-prefix-value-{value:08x}");
+                string.extend(std::iter::repeat_n(
+                    'x',
+                    value_length.saturating_sub(string.len()),
+                ));
+                string
+            })
+            .collect::<Vec<_>>();
+        let values = (0..65_536)
+            .map(|index| {
+                let value_index = match distribution {
+                    Distribution::Uniform => index % distinct_values.len(),
+                    Distribution::Clustered => index * distinct_values.len() / 65_536,
+                };
+                (!nullable || index % 10 != 0).then_some(distinct_values[value_index].as_bytes())
+            })
+            .collect::<Vec<_>>();
+        let nullability = if nullable {
+            Nullability::Nullable
+        } else {
+            Nullability::NonNullable
+        };
+        let array = VarBinViewArray::from_iter(values, DType::Utf8(nullability)).into_array();
+        let compressed = compressor.compress(&array, &mut ctx)?;
 
-    assert!(
-        compressed.is::<Dict>(),
-        "expected Dict, got {}",
-        compressed.encoding_id()
-    );
-    assert_arrays_eq!(&array, &compressed, &mut ctx);
+        assert!(
+            compressed.is::<Dict>(),
+            "expected Dict, got {}",
+            compressed.encoding_id()
+        );
+        assert_arrays_eq!(&compressed, &array, &mut ctx);
+    }
     Ok(())
 }
 
@@ -106,7 +101,7 @@ fn test_unique_strings_with_common_prefix_not_dict_compressed() -> VortexResult<
         "expected a non-Dict encoding, got {}",
         compressed.encoding_id()
     );
-    assert_arrays_eq!(&array, &compressed, &mut ctx);
+    assert_arrays_eq!(&compressed, &array, &mut ctx);
     Ok(())
 }
 
@@ -130,7 +125,7 @@ fn test_sample_fallback_can_select_dict() -> VortexResult<()> {
         "expected Dict, got {}",
         compressed.encoding_id()
     );
-    assert_arrays_eq!(&array, &compressed, &mut ctx);
+    assert_arrays_eq!(&compressed, &array, &mut ctx);
     Ok(())
 }
 
@@ -161,7 +156,7 @@ fn test_binary_dict_compressed_with_more_values_than_sample() -> VortexResult<()
         "expected Dict, got {}",
         compressed.encoding_id()
     );
-    assert_arrays_eq!(&array, &compressed, &mut ctx);
+    assert_arrays_eq!(&compressed, &array, &mut ctx);
     Ok(())
 }
 

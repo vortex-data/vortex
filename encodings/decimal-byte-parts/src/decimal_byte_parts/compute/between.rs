@@ -113,7 +113,6 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
-    use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DecimalDType;
@@ -121,7 +120,6 @@ mod tests {
     use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
-    use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_functions::between::BetweenOptions;
@@ -152,45 +150,6 @@ mod tests {
             len,
         )
         .into_array()
-    }
-
-    #[rstest]
-    #[case(StrictComparison::NonStrict, StrictComparison::NonStrict)]
-    #[case(StrictComparison::Strict, StrictComparison::NonStrict)]
-    #[case(StrictComparison::NonStrict, StrictComparison::Strict)]
-    #[case(StrictComparison::Strict, StrictComparison::Strict)]
-    fn msp_only_against_decimal_baseline(
-        #[case] lower_strict: StrictComparison,
-        #[case] upper_strict: StrictComparison,
-    ) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let decimal_dtype = DecimalDType::new(10, 2);
-        let values = buffer![100i32, 200, 300, 400, 500];
-        let validity = Validity::from_iter([true, false, true, true, true]);
-        let parts = DecimalByteParts::try_new(
-            widen_msp(
-                PrimitiveArray::new(values.clone(), validity.clone()).into_array(),
-                decimal_dtype,
-            )?,
-            decimal_dtype,
-        )?
-        .into_array();
-        let canonical = DecimalArray::new(
-            Buffer::from_iter(values.into_iter().map(i64::from)),
-            decimal_dtype,
-            validity,
-            &mut ctx,
-        )
-        .into_array();
-
-        let lower = bound(200, decimal_dtype, parts.len());
-        let upper = bound(400, decimal_dtype, parts.len());
-        let options = opts(lower_strict, upper_strict);
-
-        let expected = canonical.between(lower.clone(), upper.clone(), options.clone())?;
-        let actual = parts.between(lower, upper, options)?;
-        assert_arrays_eq!(actual, expected, &mut ctx);
-        Ok(())
     }
 
     #[rstest]

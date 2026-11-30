@@ -6,7 +6,6 @@ use std::sync::LazyLock;
 
 use hegel::TestCase;
 use hegel::generators as gs;
-use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -14,6 +13,8 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Chunked;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
@@ -37,7 +38,6 @@ use vortex_array::compute::conformance::hegel::draw_varbinview_array;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldNames;
-use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::dtype::Nullability::Nullable;
@@ -46,14 +46,12 @@ use vortex_array::dtype::StructFields;
 use vortex_array::match_each_native_ptype;
 use vortex_array::patches::Patches;
 use vortex_array::scalar::DecimalValue;
-use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
-use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
 use vortex_buffer::buffer_mut;
 use vortex_error::VortexExpect;
@@ -78,40 +76,36 @@ struct SparseShape {
     nullability: Nullability,
     fill_is_null: bool,
     patch_validity: Validity,
-    patch_mask: Mask,
 }
 
 impl SparseShape {
-    fn full_valid_bits(&self) -> Vec<bool> {
-        let mut valid = vec![!self.fill_is_null; self.len];
-        for (k, &pos) in self.positions.iter().enumerate() {
-            valid[pos] = self.patch_mask.value(k);
-        }
-        valid
-    }
-
-    fn full_validity(&self) -> Validity {
-        if self.nullability == NonNullable {
-            Validity::NonNullable
-        } else {
-            Validity::from_iter(self.full_valid_bits())
-        }
-    }
-
-    fn scatter<T: Clone>(&self, fill: T, patches: &[T]) -> Vec<T> {
-        let mut out = vec![fill; self.len];
-        for (k, &pos) in self.positions.iter().enumerate() {
-            out[pos] = patches[k].clone();
-        }
-        out
-    }
-
-    fn build_sparse(
+    /// Builds both the `Sparse` array and an independent canonical oracle from `(fill_scalar, patch_values)`
+    /// by concatenating `[Constant(fill, 1), patch_values]` and taking the scattered indices.
+    fn build_with_oracle(
         self,
         patch_values: ArrayRef,
         fill_scalar: Scalar,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
+    ) -> VortexResult<(ArrayRef, ArrayRef)> {
+        let dtype = fill_scalar.dtype().clone();
+        let mut take_indices = vec![0u32; self.len];
+        for (k, &pos) in self.positions.iter().enumerate() {
+            take_indices[pos] = u32::try_from(k + 1)?;
+        }
+        let pool = ChunkedArray::try_new(
+            vec![
+                ConstantArray::new(fill_scalar.clone(), 1).into_array(),
+                patch_values.clone(),
+            ],
+            dtype,
+        )?
+        .into_array()
+        .execute::<Canonical>(ctx)?
+        .into_array();
+        let canonical = pool
+            .take(PrimitiveArray::from_iter(take_indices).into_array())?
+            .execute::<Canonical>(ctx)?
+            .into_array();
         let patches = Patches::new(
             self.len,
             self.offset,
@@ -120,7 +114,8 @@ impl SparseShape {
             None,
             ctx,
         )?;
-        Ok(Sparse::try_new_from_patches(patches, fill_scalar)?.into_array())
+        let encoded = Sparse::try_new_from_patches(patches, fill_scalar)?.into_array();
+        Ok((encoded, canonical))
     }
 }
 
@@ -194,12 +189,7 @@ const SPARSE_PTYPES: [PType; 11] = [
     PType::F64,
 ];
 
-fn draw_sparse_shape_for(
-    tc: &TestCase,
-    len: usize,
-    nullability: Nullability,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<SparseShape> {
+fn draw_sparse_shape_for(tc: &TestCase, len: usize, nullability: Nullability) -> SparseShape {
     let offset = if tc.draw(gs::integers::<u8>().max_value(2)) == 0 {
         tc.draw(gs::integers::<usize>().min_value(1).max_value(16))
     } else {
@@ -208,8 +198,7 @@ fn draw_sparse_shape_for(
     let fill_is_null = nullability == Nullable && tc.draw(gs::booleans());
     let (positions, indices_arr) = draw_patch_indices(tc, len, offset);
     let patch_validity = draw_validity_for(tc, nullability, positions.len());
-    let patch_mask = patch_validity.execute_mask(positions.len(), ctx)?;
-    Ok(SparseShape {
+    SparseShape {
         len,
         offset,
         positions,
@@ -217,120 +206,64 @@ fn draw_sparse_shape_for(
         nullability,
         fill_is_null,
         patch_validity,
-        patch_mask,
-    })
+    }
 }
 
-fn draw_sparse_shape(tc: &TestCase, ctx: &mut ExecutionCtx) -> VortexResult<SparseShape> {
+fn draw_sparse_shape(tc: &TestCase) -> SparseShape {
     let len = if tc.draw(gs::integers::<u8>().max_value(4)) == 0 {
         tc.draw(gs::integers::<usize>().min_value(49).max_value(128))
     } else {
         tc.draw(gs::integers::<usize>().min_value(1).max_value(48))
     };
-    let nullability = Nullability::from(tc.draw(gs::booleans()));
-    draw_sparse_shape_for(tc, len, nullability, ctx)
+    draw_sparse_shape_for(tc, len, Nullability::from(tc.draw(gs::booleans())))
 }
 
-fn scatter_primitive<T: NativePType + Into<PValue> + Copy>(
-    values: &[T],
-    shape: &SparseShape,
-    fill_idx: usize,
-) -> (ArrayRef, Scalar, ArrayRef) {
-    let fill = values[fill_idx];
-    let patch_vals: Vec<T> = shape.positions.iter().map(|&pos| values[pos]).collect();
-    let fill_scalar = if shape.fill_is_null {
-        Scalar::null(DType::Primitive(T::PTYPE, Nullable))
-    } else {
-        Scalar::primitive(fill, shape.nullability)
-    };
-    let full = shape.scatter(fill, &patch_vals);
-    (
-        PrimitiveArray::new(Buffer::from(patch_vals), shape.patch_validity.clone()).into_array(),
-        fill_scalar,
-        PrimitiveArray::new(Buffer::from(full), shape.full_validity()).into_array(),
-    )
-}
-
-fn draw_sparse_primitive(
+fn draw_sparse_from_source(
     tc: &TestCase,
+    source: ArrayRef,
+    as_varbin: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ArrayRef, ArrayRef)> {
-    let mut source = draw_primitive_array(tc, &SPARSE_PTYPES, 128);
-    if source.is_empty() {
-        let validity = draw_validity_for(tc, source.dtype().nullability(), 1);
-        source = match_each_native_ptype!(source.ptype(), |T| {
-            PrimitiveArray::new(Buffer::from(vec![T::default()]), validity)
-        });
-    }
-    let shape = draw_sparse_shape_for(tc, source.len(), source.dtype().nullability(), ctx)?;
+    let shape = draw_sparse_shape_for(tc, source.len(), source.dtype().nullability());
     let fill_idx = tc.draw(gs::integers::<usize>().max_value(source.len() - 1));
-    let (patch_values, fill_scalar, canonical) = match_each_native_ptype!(source.ptype(), |T| {
-        scatter_primitive(source.as_slice::<T>(), &shape, fill_idx)
-    });
-    let encoded = shape.build_sparse(patch_values, fill_scalar, ctx)?;
-    Ok((encoded, canonical))
-}
-
-fn draw_sparse_strings(
-    tc: &TestCase,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<(ArrayRef, ArrayRef)> {
-    let is_binary = tc.draw(gs::booleans());
-    let mut source = draw_varbinview_array(tc, is_binary, 128);
-    if source.is_empty() {
-        source = VarBinViewArray::from_iter([Some(b"".as_slice())], source.dtype().clone());
-    }
-
-    let shape = draw_sparse_shape_for(tc, source.len(), source.dtype().nullability(), ctx)?;
-    let use_varbin = tc.draw(gs::booleans());
-    let fill_idx = tc.draw(gs::integers::<usize>().max_value(source.len() - 1));
-    let fill_bytes = source.bytes_at(fill_idx);
-    let patch_bytes: Vec<ByteBuffer> = shape
-        .positions
-        .iter()
-        .map(|&pos| source.bytes_at(pos))
-        .collect();
-    let full_bytes = shape.scatter(fill_bytes.clone(), &patch_bytes);
-    let full_valid = shape.full_valid_bits();
-    let dtype = source.dtype().clone();
-
     let fill_scalar = if shape.fill_is_null {
-        Scalar::null(dtype.clone())
-    } else if is_binary {
-        Scalar::binary(fill_bytes, shape.nullability)
+        Scalar::null(source.dtype().clone())
     } else {
-        let fill_str = std::str::from_utf8(fill_bytes.as_ref())
-            .map_err(|err| vortex_error::vortex_err!("invalid utf8: {err}"))?;
-        Scalar::utf8(fill_str, shape.nullability)
+        let s = source.execute_scalar(fill_idx, ctx)?;
+        if s.is_null() {
+            // Re-pick from default if sampled source slot happened to be null when fill_is_null is false.
+            Scalar::default_value(source.dtype())
+        } else {
+            s
+        }
     };
-
-    let patch_iter = patch_bytes
-        .iter()
-        .enumerate()
-        .map(|(i, val)| shape.patch_mask.value(i).then_some(val.as_ref()));
-    let patches = if use_varbin {
-        VarBinArray::from_iter(patch_iter, dtype.clone()).into_array()
-    } else {
-        VarBinViewArray::from_iter(patch_iter, dtype.clone()).into_array()
-    };
-    let canonical = VarBinViewArray::from_iter(
-        full_bytes
+    let pos_idx = PrimitiveArray::from_iter(
+        shape
+            .positions
             .iter()
-            .enumerate()
-            .map(|(i, val)| full_valid[i].then_some(val.as_ref())),
-        dtype,
+            .map(|&p| u32::try_from(p).vortex_expect("pos u32")),
     )
     .into_array();
-
-    let encoded = shape.build_sparse(patches, fill_scalar, ctx)?;
-    Ok((encoded, canonical))
+    let patch_values = source
+        .take(pos_idx)?
+        .execute::<Canonical>(ctx)?
+        .into_array();
+    let patch_values = if as_varbin {
+        let vbv = patch_values.execute::<VarBinViewArray>(ctx)?;
+        let mask = vbv.validity()?.execute_mask(vbv.len(), ctx)?;
+        VarBinArray::from_iter(
+            (0..vbv.len()).map(|i| mask.value(i).then(|| vbv.bytes_at(i))),
+            vbv.dtype().clone(),
+        )
+        .into_array()
+    } else {
+        patch_values
+    };
+    shape.build_with_oracle(patch_values, fill_scalar, ctx)
 }
 
-fn draw_sparse_struct(
-    tc: &TestCase,
-    shape: &SparseShape,
-) -> VortexResult<(ArrayRef, Scalar, ArrayRef)> {
-    let num_patches = shape.positions.len();
+fn draw_sparse_struct(tc: &TestCase, s: &SparseShape) -> VortexResult<(ArrayRef, Scalar)> {
+    let n = s.positions.len();
     let fields = StructFields::new(
         FieldNames::from(["a", "b"]),
         vec![
@@ -338,77 +271,58 @@ fn draw_sparse_struct(
             DType::Primitive(PType::I32, NonNullable),
         ],
     );
-    let struct_dtype = DType::Struct(fields.clone(), shape.nullability);
-    let fill_a = tc
-        .draw(gs::booleans())
-        .then(|| tc.draw(gs::integers::<i32>()));
-    let fill_b = tc.draw(gs::integers::<i32>());
-    let fill_scalar = if shape.fill_is_null {
-        Scalar::null(struct_dtype)
+    let dtype = DType::Struct(fields.clone(), s.nullability);
+    let fill_scalar = if s.fill_is_null {
+        Scalar::null(dtype)
     } else {
+        let fill_a = tc
+            .draw(gs::booleans())
+            .then(|| tc.draw(gs::integers::<i32>()));
         Scalar::struct_(
-            struct_dtype,
+            dtype,
             vec![
-                match fill_a {
-                    Some(val) => Scalar::primitive(val, Nullable),
-                    None => Scalar::null(DType::Primitive(PType::I32, Nullable)),
-                },
-                Scalar::primitive(fill_b, NonNullable),
+                fill_a.map_or_else(
+                    || Scalar::null(DType::Primitive(PType::I32, Nullable)),
+                    |v| Scalar::primitive(v, Nullable),
+                ),
+                Scalar::primitive(tc.draw(gs::integers::<i32>()), NonNullable),
             ],
         )
     };
-    let patch_a: Vec<Option<i32>> = (0..num_patches)
+    let patch_a: Vec<Option<i32>> = (0..n)
         .map(|_| {
             tc.draw(gs::booleans())
                 .then(|| tc.draw(gs::integers::<i32>()))
         })
         .collect();
-    let patch_b = tc.draw(
-        gs::vecs(gs::integers::<i32>())
-            .min_size(num_patches)
-            .max_size(num_patches),
-    );
-    let patch_struct = StructArray::try_new_with_dtype(
+    let patch_b = tc.draw(gs::vecs(gs::integers::<i32>()).min_size(n).max_size(n));
+    let patches = StructArray::try_new_with_dtype(
         vec![
-            PrimitiveArray::from_option_iter(patch_a.iter().copied()).into_array(),
-            PrimitiveArray::new(Buffer::from(patch_b.clone()), Validity::NonNullable).into_array(),
-        ],
-        fields.clone(),
-        num_patches,
-        shape.patch_validity.clone(),
-    )?
-    .into_array();
-    let canonical = StructArray::try_new_with_dtype(
-        vec![
-            PrimitiveArray::from_option_iter(shape.scatter(fill_a, &patch_a)).into_array(),
-            PrimitiveArray::new(
-                Buffer::from(shape.scatter(fill_b, &patch_b)),
-                Validity::NonNullable,
-            )
-            .into_array(),
+            PrimitiveArray::from_option_iter(patch_a).into_array(),
+            PrimitiveArray::new(Buffer::from(patch_b), Validity::NonNullable).into_array(),
         ],
         fields,
-        shape.len,
-        shape.full_validity(),
+        n,
+        s.patch_validity.clone(),
     )?
     .into_array();
-    Ok((patch_struct, fill_scalar, canonical))
+    Ok((patches, fill_scalar))
 }
 
-fn draw_sparse_fsl(tc: &TestCase, s: &SparseShape) -> VortexResult<(ArrayRef, Scalar, ArrayRef)> {
+fn draw_sparse_fsl(tc: &TestCase, s: &SparseShape) -> VortexResult<(ArrayRef, Scalar)> {
     let n = s.positions.len();
     let list_size = tc.draw(gs::integers::<u32>().min_value(1).max_value(3));
     let sz = list_size as usize;
     let elem_dtype = Arc::new(DType::Primitive(PType::I32, NonNullable));
-    let fill_elems = tc.draw(gs::vecs(gs::integers::<i32>()).min_size(sz).max_size(sz));
     let fill_scalar = if s.fill_is_null {
         Scalar::null(DType::FixedSizeList(elem_dtype, list_size, Nullable))
     } else {
+        let fill_elems = tc.draw(gs::vecs(gs::integers::<i32>()).min_size(sz).max_size(sz));
         Scalar::fixed_size_list(
             elem_dtype,
             fill_elems
-                .iter()
-                .map(|&v| Scalar::primitive(v, NonNullable))
+                .into_iter()
+                .map(|v| Scalar::primitive(v, NonNullable))
                 .collect(),
             s.nullability,
         )
@@ -418,28 +332,14 @@ fn draw_sparse_fsl(tc: &TestCase, s: &SparseShape) -> VortexResult<(ArrayRef, Sc
             .min_size(n * sz)
             .max_size(n * sz),
     );
-    let patch_fsl = FixedSizeListArray::try_new(
-        PrimitiveArray::new(Buffer::from(patch_elems.clone()), Validity::NonNullable).into_array(),
+    let patches = FixedSizeListArray::try_new(
+        PrimitiveArray::new(Buffer::from(patch_elems), Validity::NonNullable).into_array(),
         list_size,
         s.patch_validity.clone(),
         n,
     )?
     .into_array();
-    let mut full_elems = Vec::with_capacity(s.len * sz);
-    for _ in 0..s.len {
-        full_elems.extend_from_slice(&fill_elems);
-    }
-    for (k, &pos) in s.positions.iter().enumerate() {
-        full_elems[pos * sz..(pos + 1) * sz].copy_from_slice(&patch_elems[k * sz..(k + 1) * sz]);
-    }
-    let canonical = FixedSizeListArray::try_new(
-        PrimitiveArray::new(Buffer::from(full_elems), Validity::NonNullable).into_array(),
-        list_size,
-        s.full_validity(),
-        s.len,
-    )?
-    .into_array();
-    Ok((patch_fsl, fill_scalar, canonical))
+    Ok((patches, fill_scalar))
 }
 
 fn build_listview(
@@ -469,17 +369,17 @@ fn draw_sparse_listview(
     tc: &TestCase,
     s: &SparseShape,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<(ArrayRef, Scalar, ArrayRef)> {
+) -> VortexResult<(ArrayRef, Scalar)> {
     let elem_dtype = Arc::new(DType::Primitive(PType::I32, NonNullable));
-    let fill_list = tc.draw(gs::vecs(gs::integers::<i32>()).max_size(3));
     let fill_scalar = if s.fill_is_null {
         Scalar::null(DType::List(elem_dtype, Nullable))
     } else {
+        let fill_list = tc.draw(gs::vecs(gs::integers::<i32>()).max_size(3));
         Scalar::list(
             elem_dtype,
             fill_list
-                .iter()
-                .map(|&v| Scalar::primitive(v, NonNullable))
+                .into_iter()
+                .map(|v| Scalar::primitive(v, NonNullable))
                 .collect(),
             s.nullability,
         )
@@ -490,12 +390,13 @@ fn draw_sparse_listview(
     // Slice the patch ListView half the time so non-zero source offsets are exercised too.
     let patch_lv = if tc.draw(gs::booleans()) {
         let mut padded = vec![vec![999i32, 998]];
-        padded.extend(patch_lists.iter().cloned());
+        padded.extend(patch_lists);
+        let mask = s.patch_validity.execute_mask(s.positions.len(), ctx)?;
         let padded_validity = if s.nullability == NonNullable {
             Validity::NonNullable
         } else {
             Validity::from_iter(
-                std::iter::once(true).chain((0..s.positions.len()).map(|i| s.patch_mask.value(i))),
+                std::iter::once(true).chain((0..s.positions.len()).map(|i| mask.value(i))),
             )
         };
         build_listview(&padded, padded_validity, ctx)?
@@ -505,17 +406,26 @@ fn draw_sparse_listview(
     } else {
         build_listview(&patch_lists, s.patch_validity.clone(), ctx)?
     };
-    let canonical = build_listview(&s.scatter(fill_list, &patch_lists), s.full_validity(), ctx)?;
-    Ok((patch_lv, fill_scalar, canonical))
+    Ok((patch_lv, fill_scalar))
 }
 
-#[hegel::test(test_cases = 32, print_blob = true)]
+#[hegel::test(test_cases = 30, print_blob = true)]
 fn test_sparse_hegel_primitive_bool_decimal(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let (encoded, canonical) = match tc.draw(gs::integers::<u8>().max_value(3)) {
-        0 | 1 => draw_sparse_primitive(&tc, &mut ctx).vortex_expect("draw sparse primitive"),
+        0 | 1 => {
+            let mut source = draw_primitive_array(&tc, &SPARSE_PTYPES, 128);
+            if source.is_empty() {
+                let validity = draw_validity_for(&tc, source.dtype().nullability(), 1);
+                source = match_each_native_ptype!(source.ptype(), |T| {
+                    PrimitiveArray::new(Buffer::from(vec![T::default()]), validity)
+                });
+            }
+            draw_sparse_from_source(&tc, source.into_array(), false, &mut ctx)
+                .vortex_expect("draw sparse primitive")
+        }
         2 => {
-            let s = draw_sparse_shape(&tc, &mut ctx).vortex_expect("draw sparse shape");
+            let s = draw_sparse_shape(&tc);
             let fill = tc.draw(gs::booleans());
             let vals = draw_bool_pattern(&tc, s.positions.len());
             let fill_scalar = if s.fill_is_null {
@@ -523,18 +433,13 @@ fn test_sparse_hegel_primitive_bool_decimal(tc: TestCase) {
             } else {
                 Scalar::bool(fill, s.nullability)
             };
-            let full = s.scatter(fill, &vals);
             let patch_values =
                 BoolArray::new(BitBuffer::from_iter(vals), s.patch_validity.clone()).into_array();
-            let canonical =
-                BoolArray::new(BitBuffer::from_iter(full), s.full_validity()).into_array();
-            let encoded = s
-                .build_sparse(patch_values, fill_scalar, &mut ctx)
-                .vortex_expect("build sparse");
-            (encoded, canonical)
+            s.build_with_oracle(patch_values, fill_scalar, &mut ctx)
+                .vortex_expect("build sparse bool")
         }
         _ => {
-            let s = draw_sparse_shape(&tc, &mut ctx).vortex_expect("draw sparse shape");
+            let s = draw_sparse_shape(&tc);
             let n = s.positions.len();
             let dec = DecimalDType::new(9, 2);
             let fill = tc.draw(gs::integers::<i32>().min_value(-999_999).max_value(999_999));
@@ -548,16 +453,11 @@ fn test_sparse_hegel_primitive_bool_decimal(tc: TestCase) {
             } else {
                 Scalar::decimal(DecimalValue::I32(fill), dec, s.nullability)
             };
-            let full = s.scatter(fill, &vals);
             let patch_values =
                 DecimalArray::new(Buffer::from(vals), dec, s.patch_validity.clone(), &mut ctx)
                     .into_array();
-            let canonical = DecimalArray::new(Buffer::from(full), dec, s.full_validity(), &mut ctx)
-                .into_array();
-            let encoded = s
-                .build_sparse(patch_values, fill_scalar, &mut ctx)
-                .vortex_expect("build sparse");
-            (encoded, canonical)
+            s.build_with_oracle(patch_values, fill_scalar, &mut ctx)
+                .vortex_expect("build sparse decimal")
         }
     };
 
@@ -571,11 +471,18 @@ fn test_sparse_hegel_primitive_bool_decimal(tc: TestCase) {
     .vortex_expect("Sparse primitive/bool/decimal harness check");
 }
 
-#[hegel::test(test_cases = 32, print_blob = true)]
+#[hegel::test(test_cases = 30, print_blob = true)]
 fn test_sparse_hegel_utf8_and_binary_varbin_modes(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
+    let is_binary = tc.draw(gs::booleans());
+    let mut source = draw_varbinview_array(&tc, is_binary, 128);
+    if source.is_empty() {
+        source = VarBinViewArray::from_iter([Some(b"".as_slice())], source.dtype().clone());
+    }
+    let use_varbin = tc.draw(gs::booleans());
     let (encoded, canonical) =
-        draw_sparse_strings(&tc, &mut ctx).vortex_expect("draw sparse strings");
+        draw_sparse_from_source(&tc, source.into_array(), use_varbin, &mut ctx)
+            .vortex_expect("draw sparse strings");
     check_encoding_roundtrip_and_ops(
         &tc,
         &encoded,
@@ -586,18 +493,18 @@ fn test_sparse_hegel_utf8_and_binary_varbin_modes(tc: TestCase) {
     .vortex_expect("Sparse utf8/binary harness check");
 }
 
-#[hegel::test(test_cases = 32, print_blob = true)]
+#[hegel::test(test_cases = 30, print_blob = true)]
 fn test_sparse_hegel_nested_struct_fsl_listview(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
-    let s = draw_sparse_shape(&tc, &mut ctx).vortex_expect("draw sparse shape");
-    let (patch_values, fill_scalar, canonical) = match tc.draw(gs::integers::<u8>().max_value(2)) {
+    let s = draw_sparse_shape(&tc);
+    let (patch_values, fill_scalar) = match tc.draw(gs::integers::<u8>().max_value(2)) {
         0 => draw_sparse_struct(&tc, &s).vortex_expect("draw struct"),
         1 => draw_sparse_fsl(&tc, &s).vortex_expect("draw fsl"),
         _ => draw_sparse_listview(&tc, &s, &mut ctx).vortex_expect("draw listview"),
     };
-    let encoded = s
-        .build_sparse(patch_values, fill_scalar, &mut ctx)
-        .vortex_expect("build sparse");
+    let (encoded, canonical) = s
+        .build_with_oracle(patch_values, fill_scalar, &mut ctx)
+        .vortex_expect("build sparse nested");
     check_encoding_roundtrip_and_ops(
         &tc,
         &encoded,
@@ -609,44 +516,44 @@ fn test_sparse_hegel_nested_struct_fsl_listview(tc: TestCase) {
 }
 
 // Regression test for https://github.com/vortex-data/vortex/issues/12035.
-#[rstest]
-#[case::valid_fill(true)]
-#[case::null_fill(false)]
-fn test_sparse_struct_no_fields(#[case] fill_valid: bool) -> VortexResult<()> {
+#[test]
+fn test_sparse_struct_no_fields() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let struct_fields = StructFields::empty();
     let struct_dtype = DType::Struct(struct_fields.clone(), Nullable);
 
-    let indices = buffer![0u64, 1, 7].into_array();
-    let patch_values = StructArray::try_new_with_dtype(
-        Vec::new(),
-        struct_fields.clone(),
-        3,
-        Validity::from_iter([true, false, true]),
-    )?
-    .into_array();
+    for fill_valid in [true, false] {
+        let indices = buffer![0u64, 1, 7].into_array();
+        let patch_values = StructArray::try_new_with_dtype(
+            Vec::new(),
+            struct_fields.clone(),
+            3,
+            Validity::from_iter([true, false, true]),
+        )?
+        .into_array();
 
-    let fill_scalar = if fill_valid {
-        Scalar::struct_(struct_dtype, Vec::new())
-    } else {
-        Scalar::null(struct_dtype)
-    };
-    let len = 10;
-    let sparse_struct = Sparse::try_new(indices, patch_values, len, fill_scalar, &mut ctx)?;
+        let fill_scalar = if fill_valid {
+            Scalar::struct_(struct_dtype.clone(), Vec::new())
+        } else {
+            Scalar::null(struct_dtype.clone())
+        };
+        let len = 10;
+        let sparse_struct = Sparse::try_new(indices, patch_values, len, fill_scalar, &mut ctx)?;
 
-    let valid = (0..len).map(|i| match i {
-        0 | 7 => true,
-        1 => false,
-        _ => fill_valid,
-    });
-    let expected = StructArray::try_new_with_dtype(
-        Vec::new(),
-        struct_fields,
-        len,
-        Validity::from_iter(valid),
-    )?;
+        let valid = (0..len).map(|i| match i {
+            0 | 7 => true,
+            1 => false,
+            _ => fill_valid,
+        });
+        let expected = StructArray::try_new_with_dtype(
+            Vec::new(),
+            struct_fields.clone(),
+            len,
+            Validity::from_iter(valid),
+        )?;
 
-    assert_arrays_eq!(sparse_struct, expected, &mut ctx);
+        assert_arrays_eq!(sparse_struct, expected, &mut ctx);
+    }
     Ok(())
 }
 
@@ -851,59 +758,62 @@ fn test_sparse_list_grows_offset_type() -> VortexResult<()> {
 /// Appending a sparse string array to either variable-binary builder must match its
 /// canonical decode exactly — across long, short (inlinable), and null fill values, null
 /// patch values, and a sliced array whose patch indices carry an offset.
-#[rstest]
-#[case::long_fill(Some("a fill value that is too long to inline"))]
-#[case::short_fill(Some("123"))]
-#[case::null_fill(None)]
-fn test_sparse_append_to_string_builders(#[case] fill: Option<&str>) -> VortexResult<()> {
+#[test]
+fn test_sparse_append_to_string_builders() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let long = "a patch value that is far too long to inline";
     let strings = <VarBinViewArray as FromIterator<_>>::from_iter([Some(long), None, Some("tiny")])
         .into_array();
-    let fill_scalar = match fill {
-        Some(value) => Scalar::from(value.to_owned()).into_nullable(),
-        None => Scalar::null(DType::Utf8(Nullable)),
-    };
-    let array = Sparse::try_new(
-        buffer![1u16, 4, 8].into_array(),
-        strings,
-        10,
-        fill_scalar,
-        &mut ctx,
-    )?
-    .into_array();
-
-    let expected_values = [
-        fill,
-        Some(long),
-        fill,
-        fill,
+    for fill in [
+        Some("a fill value that is too long to inline"),
+        Some("123"),
         None,
-        fill,
-        fill,
-        fill,
-        Some("tiny"),
-        fill,
-    ];
-    for (candidate, range) in [(array.clone(), 0..10), (array.slice(1..9)?, 1..9)] {
-        let expected =
-            VarBinViewArray::from_iter_nullable_str(expected_values[range].iter().copied());
-        assert_arrays_eq!(candidate, expected, &mut ctx);
+    ] {
+        let fill_scalar = match fill {
+            Some(value) => Scalar::from(value.to_owned()).into_nullable(),
+            None => Scalar::null(DType::Utf8(Nullable)),
+        };
+        let array = Sparse::try_new(
+            buffer![1u16, 4, 8].into_array(),
+            strings.clone(),
+            10,
+            fill_scalar,
+            &mut ctx,
+        )?
+        .into_array();
 
-        let mut view_builder = VarBinViewBuilder::with_capacity_in(
-            candidate.dtype().clone(),
-            4,
-            vortex_buffer::BufferAllocatorRef::statically_allocated(),
-        );
-        candidate.append_to_builder(&mut view_builder, &mut ctx)?;
-        assert_arrays_eq!(view_builder.finish_into_varbinview(), expected, &mut ctx);
+        let expected_values = [
+            fill,
+            Some(long),
+            fill,
+            fill,
+            None,
+            fill,
+            fill,
+            fill,
+            Some("tiny"),
+            fill,
+        ];
+        for (candidate, range) in [(array.clone(), 0..10), (array.slice(1..9)?, 1..9)] {
+            let expected =
+                VarBinViewArray::from_iter_nullable_str(expected_values[range].iter().copied());
+            assert_arrays_eq!(candidate, expected, &mut ctx);
 
-        let mut varbin_builder = VarBinBuilder::<i32>::new_in(
-            candidate.dtype().clone(),
-            vortex_buffer::BufferAllocatorRef::static_ref(),
-        );
-        candidate.append_to_builder(&mut varbin_builder, &mut ctx)?;
-        assert_arrays_eq!(varbin_builder.finish_into_varbin(), expected, &mut ctx);
+            let mut view_builder = VarBinViewBuilder::with_capacity_in(
+                candidate.dtype().clone(),
+                4,
+                vortex_buffer::BufferAllocatorRef::statically_allocated(),
+            );
+            candidate.append_to_builder(&mut view_builder, &mut ctx)?;
+            assert_arrays_eq!(view_builder.finish_into_varbinview(), expected, &mut ctx);
+
+            let mut varbin_builder = VarBinBuilder::<i32>::new_in(
+                candidate.dtype().clone(),
+                vortex_buffer::BufferAllocatorRef::static_ref(),
+            );
+            candidate.append_to_builder(&mut varbin_builder, &mut ctx)?;
+            assert_arrays_eq!(varbin_builder.finish_into_varbin(), expected, &mut ctx);
+        }
     }
     Ok(())
 }

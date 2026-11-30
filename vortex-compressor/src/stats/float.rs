@@ -277,16 +277,17 @@ mod tests {
     use std::iter;
     use std::sync::LazyLock;
 
-    use rstest::rstest;
-    use vortex_array::IntoArray;
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::primitive::NativeValue;
+    use vortex_array::dtype::NativePType;
     use vortex_array::validity::Validity;
     use vortex_buffer::BitBuffer;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
-    use vortex_error::VortexResult;
+    use vortex_error::VortexExpect;
     use vortex_session::VortexSession;
     use vortex_utils::aliases::hash_map::HashMap;
 
@@ -296,83 +297,33 @@ mod tests {
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
-    #[test]
-    fn test_float_stats() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let floats = buffer![0.0f32, 1.0f32, 2.0f32].into_array();
-        let floats = floats.execute::<PrimitiveArray>(&mut ctx)?;
-
-        let stats = FloatStats::generate_opts(
-            &floats,
-            GenerateStatsOptions {
-                count_distinct_values: true,
-            },
-            &mut ctx,
-        );
-
-        assert_eq!(stats.value_count, 3);
-        assert_eq!(stats.null_count, 0);
-        assert_eq!(stats.average_run_length, 1);
-        assert_eq!(stats.distinct_count().unwrap(), 3);
-        Ok(())
-    }
-
-    #[test]
-    fn test_float_stats_leading_nulls() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let floats = PrimitiveArray::new(
-            buffer![0.0f32, 1.0f32, 2.0f32],
-            Validity::from_iter([false, true, true]),
-        );
-
-        let stats = FloatStats::generate_opts(
-            &floats,
-            GenerateStatsOptions {
-                count_distinct_values: true,
-            },
-            &mut ctx,
-        );
-
-        assert_eq!(stats.value_count, 2);
-        assert_eq!(stats.null_count, 1);
-        assert_eq!(stats.average_run_length, 1);
-        assert_eq!(stats.distinct_count().unwrap(), 2);
-    }
-
-    /// Checks the chunked loop against a naive reference. The run lengths cover aligned constant
-    /// chunks (64), runs that cross chunk boundaries (3, 100), and chunks where every value
-    /// changes (1). With nulls, `null_chunks` also nulls two whole chunks.
-    #[rstest]
-    fn test_matches_naive_reference(
-        #[values(1, 63, 64, 65, 64 * 20 + 17)] len: u32,
-        #[values(1, 3, 64, 100)] run_len: u32,
-        #[values(None, Some(97), Some(3))] null_every: Option<u32>,
-        #[values(false, true)] null_chunks: bool,
-        #[values(0, 5)] mask_offset: usize,
+    fn check_float_stats_against_naive(
+        values: Vec<f64>,
+        valid: Option<Vec<bool>>,
+        mask_offset: usize,
+        count_distinct_values: bool,
     ) {
-        let values: Vec<f64> = (0..len).map(|i| f64::from((i / run_len) % 16)).collect();
-        let valid: Vec<bool> = (0..len)
-            .map(|i| {
-                null_every.is_none_or(|n| i % n != 0 && !(null_chunks && (64..192).contains(&i)))
-            })
-            .collect();
-
         let mut distinct: HashMap<NativeValue<f64>, u32> = HashMap::new();
-        let mut runs = 0;
-        let mut prev = None;
-        for (&value, _) in values.iter().zip(&valid).filter(|(_, ok)| **ok) {
+        let mut runs = 0u32;
+        let mut prev: Option<f64> = None;
+        let mut value_count = 0u32;
+        for (i, &value) in values.iter().enumerate() {
+            let is_valid = valid.as_ref().is_none_or(|v| v[i]);
+            if !is_valid {
+                continue;
+            }
+            value_count += 1;
             *distinct.entry(NativeValue(value)).or_insert(0) += 1;
-            if prev.replace(value) != Some(value) {
+            if prev.replace(value).is_none_or(|p| !p.is_eq(value)) {
                 runs += 1;
             }
         }
-        let value_count = u32::try_from(valid.iter().filter(|ok| **ok).count()).unwrap();
+        let null_count = u32::try_from(values.len()).vortex_expect("fits u32") - value_count;
 
-        let validity = match null_every {
+        let validity = match valid {
             None => Validity::NonNullable,
-            // A mask that starts mid-byte gives the chunk loop a short first word.
-            Some(_) => Validity::from(
-                BitBuffer::from_iter(iter::repeat_n(false, mask_offset).chain(valid))
+            Some(bits) => Validity::from(
+                BitBuffer::from_iter(iter::repeat_n(false, mask_offset).chain(bits))
                     .slice(mask_offset..),
             ),
         };
@@ -381,29 +332,111 @@ mod tests {
         let stats = FloatStats::generate_opts(
             &array,
             GenerateStatsOptions {
-                count_distinct_values: true,
+                count_distinct_values,
             },
             &mut ctx,
         );
 
         assert_eq!(stats.value_count, value_count);
+        assert_eq!(stats.null_count, null_count);
         if value_count > 0 {
             assert_eq!(stats.average_run_length, value_count / runs);
-            assert_eq!(
-                stats.distinct_count(),
-                Some(u32::try_from(distinct.len()).unwrap())
-            );
-            let ErasedStats::F64(typed) = stats.erased() else {
-                panic!("expected f64 stats");
-            };
-            let actual: HashMap<NativeValue<f64>, u32> = typed
-                .distinct()
-                .unwrap()
-                .distinct_values()
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect();
-            assert_eq!(actual, distinct);
+            if count_distinct_values {
+                assert_eq!(
+                    stats.distinct_count(),
+                    Some(u32::try_from(distinct.len()).vortex_expect("fits u32"))
+                );
+                let ErasedStats::F64(typed) = stats.erased() else {
+                    panic!("expected f64 stats");
+                };
+                let actual: HashMap<NativeValue<f64>, u32> = typed
+                    .distinct()
+                    .vortex_expect("distinct computed")
+                    .distinct_values()
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
+                assert_eq!(actual, distinct);
+            } else {
+                assert_eq!(stats.distinct_count(), None);
+            }
+        } else {
+            assert_eq!(stats.average_run_length, 0);
         }
+    }
+
+    #[hegel::test(test_cases = 30, print_blob = true)]
+    fn test_float_stats_matches_naive_reference(tc: TestCase) {
+        const POOL: [f64; 8] = [
+            0.0,
+            -0.0,
+            1.5,
+            -2.25,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(1),
+        ];
+        let len = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => tc.draw(gs::integers::<usize>().min_value(1).max_value(16)),
+            1 => tc.draw(gs::integers::<usize>().min_value(60).max_value(72)),
+            _ => tc.draw(gs::integers::<usize>().min_value(128).max_value(260)),
+        };
+        let run_len = tc.draw(gs::sampled_from(&[1usize, 3, 64, 100]));
+        let values: Vec<f64> = (0..len)
+            .map(|i| {
+                if tc.draw(gs::integers::<u8>().max_value(7)) == 0 {
+                    tc.draw(gs::sampled_from(&POOL))
+                } else {
+                    POOL[(i / run_len) % POOL.len()]
+                }
+            })
+            .collect();
+
+        let valid = tc.draw(gs::booleans()).then(|| {
+            let null_every = tc.draw(gs::sampled_from(&[2usize, 3, 7, 97]));
+            let null_chunks = tc.draw(gs::booleans());
+            (0..len)
+                .map(|i| i % null_every != 0 && !(null_chunks && (64..192).contains(&i)))
+                .collect()
+        });
+        let mask_offset = tc.draw(gs::integers::<usize>().max_value(7));
+        let count_distinct = tc.draw(gs::booleans());
+        check_float_stats_against_naive(values, valid, mask_offset, count_distinct);
+    }
+
+    #[test]
+    fn test_float_stats_edge_cases() {
+        let mut ctx = SESSION.create_execution_ctx();
+        let opts = GenerateStatsOptions {
+            count_distinct_values: true,
+        };
+
+        // Single NaN and consecutive NaNs must not inflate run count (V2-224).
+        let single_nan = PrimitiveArray::new(buffer![f64::NAN], Validity::NonNullable);
+        let stats = FloatStats::generate_opts(&single_nan, opts, &mut ctx);
+        assert_eq!(stats.value_count, 1);
+        assert_eq!(stats.average_run_length, 1);
+        assert_eq!(stats.distinct_count(), Some(1));
+
+        let two_nans = PrimitiveArray::new(buffer![f64::NAN, f64::NAN], Validity::NonNullable);
+        let stats = FloatStats::generate_opts(&two_nans, opts, &mut ctx);
+        assert_eq!(stats.average_run_length, 2);
+        assert_eq!(stats.distinct_count(), Some(1));
+
+        // -0.0 and +0.0 stay distinct runs and distinct values.
+        let zeros = PrimitiveArray::new(buffer![-0.0f64, 0.0, -0.0], Validity::NonNullable);
+        let stats = FloatStats::generate_opts(&zeros, opts, &mut ctx);
+        assert_eq!(stats.average_run_length, 1);
+        assert_eq!(stats.distinct_count(), Some(2));
+
+        // Leading null, all-null middle chunk, and mid-byte mask offset.
+        let values: Vec<f64> = (0..200)
+            .map(|i| if i == 1 { f64::NAN } else { 1.0 })
+            .collect();
+        let valid: Vec<bool> = (0..200)
+            .map(|i| i != 0 && !(64..128).contains(&i))
+            .collect();
+        check_float_stats_against_naive(values, Some(valid), 5, true);
     }
 }

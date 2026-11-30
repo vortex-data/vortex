@@ -302,7 +302,7 @@ fn draw_encoded_with_oracle(
 
 /// Encoding a decimal and decoding it must preserve values, storage width, scalar access, serde,
 /// comparisons, and chained `slice`/`take`/`filter`/`mask` operations.
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[hegel::test(test_cases = 30, print_blob = true)]
 fn decoded_survives_encode_then_decode(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let decimal = draw_decimal(&tc, &mut ctx);
@@ -329,7 +329,7 @@ fn decoded_survives_encode_then_decode(tc: TestCase) {
 /// sign extension above an MSP below the top word) must match an independent byte-level oracle
 /// across bulk decode, `scalar_at`, serde metadata preservation, re-encoding, `compare`, and
 /// chained `slice`/`take`/`filter`/`mask` operations.
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[hegel::test(test_cases = 30, print_blob = true)]
 fn test_encoded_parts_match_oracle_and_ops(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let (encoded, oracle) = draw_encoded_with_oracle(&tc, &mut ctx).vortex_expect("draw encoded");

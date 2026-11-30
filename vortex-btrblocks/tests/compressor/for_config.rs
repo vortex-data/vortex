@@ -3,11 +3,8 @@
 
 //! FoR scheme refinement by allowed serialized IDs, and per-chunk references.
 
-#![cfg(test)]
-
 use std::sync::LazyLock;
 
-use rstest::rstest;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
@@ -21,11 +18,6 @@ use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::schemes::integer::BitPackingScheme;
 use vortex_btrblocks::schemes::integer::FoRScheme;
 use vortex_buffer::ByteBufferMut;
-use vortex_edition::EDITION_DECLARATIONS;
-use vortex_edition::EDITION_FAMILIES;
-use vortex_edition::EditionSession;
-use vortex_edition::EditionSessionExt;
-use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_error::VortexResult;
 use vortex_fastlanes::bitpacked_v2_id;
 use vortex_fastlanes::for_v1_id;
@@ -46,21 +38,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 /// Like [`SESSION`], with the latest core edition enabled: it allows `fastlanes.for` but not
 /// `fastlanes.for.v2`.
 static CORE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = VortexSession::empty().with::<EditionSession>();
-    for family in EDITION_FAMILIES {
-        session
-            .editions()
-            .declare_family(family)
-            .expect("first-party edition family");
-    }
-    for declaration in EDITION_DECLARATIONS {
-        session
-            .register_edition(declaration)
-            .expect("first-party edition");
-    }
-    session
-        .enable_edition(CORE_2026_08_3)
-        .expect("core edition is registered");
+    let session = crate::core_2026_08_3_session();
     vortex_fastlanes::initialize(&session);
     session
 });
@@ -93,7 +71,7 @@ fn compress_roundtrip(
 ) -> VortexResult<Vec<ArrayId>> {
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = builder.build().compress(array, &mut ctx)?;
-    assert_arrays_eq!(array, compressed, &mut ctx);
+    assert_arrays_eq!(compressed, array, &mut ctx);
 
     let array_ctx = ArrayContext::empty();
     let mut bytes = ByteBufferMut::empty();
@@ -106,7 +84,7 @@ fn compress_roundtrip(
         &ReadContext::new(array_ctx.to_ids()),
         &SESSION,
     )?;
-    assert_arrays_eq!(array, read, &mut ctx);
+    assert_arrays_eq!(read, array, &mut ctx);
     Ok(array_ctx.to_ids())
 }
 
@@ -117,16 +95,13 @@ fn for_only() -> BtrBlocksCompressorBuilder {
         .with_new_scheme(&BITPACKING)
 }
 
-#[rstest]
-#[case::drifting(drifting(), true)]
-#[case::clustered(clustered(), false)]
-fn v2_serializes_varying_references_as_v2(
-    #[case] array: ArrayRef,
-    #[case] expect_v2: bool,
-) -> VortexResult<()> {
-    let ids = compress_roundtrip(for_only(), &array)?;
-    assert!(ids.contains(&for_v1_id()) != expect_v2);
-    assert_eq!(ids.contains(&for_v2_id()), expect_v2);
+#[test]
+fn v2_serializes_varying_references_as_v2() -> VortexResult<()> {
+    for (array, expect_v2) in [(drifting(), true), (clustered(), false)] {
+        let ids = compress_roundtrip(for_only(), &array)?;
+        assert!(ids.contains(&for_v1_id()) != expect_v2);
+        assert_eq!(ids.contains(&for_v2_id()), expect_v2);
+    }
     Ok(())
 }
 
@@ -176,15 +151,15 @@ fn cuda_preset_keeps_single_reference() -> VortexResult<()> {
 }
 
 /// FoR bit-packs its child with per-block widths exactly when `fastlanes.bitpacked.v2` is allowed.
-#[rstest]
-#[case::all_allowed(for_only(), true)]
-#[case::cuda(for_only().only_cuda_compatible(), false)]
-fn child_widths_follow_bitpacked_v2(
-    #[case] builder: BtrBlocksCompressorBuilder,
-    #[case] expect_v2: bool,
-) -> VortexResult<()> {
-    let ids = compress_roundtrip(builder, &widening())?;
-    assert!(ids.contains(&for_v1_id()));
-    assert_eq!(ids.contains(&bitpacked_v2_id()), expect_v2);
+#[test]
+fn child_widths_follow_bitpacked_v2() -> VortexResult<()> {
+    for (builder, expect_v2) in [
+        (for_only(), true),
+        (for_only().only_cuda_compatible(), false),
+    ] {
+        let ids = compress_roundtrip(builder, &widening())?;
+        assert!(ids.contains(&for_v1_id()));
+        assert_eq!(ids.contains(&bitpacked_v2_id()), expect_v2);
+    }
     Ok(())
 }

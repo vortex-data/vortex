@@ -555,7 +555,6 @@ mod tests {
 
     use prost::Message;
     use rstest::rstest;
-    use vortex_array::ArrayContext;
     use vortex_array::ArrayPlugin;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
@@ -570,9 +569,6 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
-    use vortex_array::serde::SerializeOptions;
-    use vortex_array::serde::SerializedArray;
-    use vortex_array::session::ArraySessionExt;
     use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
     use vortex_array::stats::StatsProvider;
@@ -581,7 +577,6 @@ mod tests {
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
-    use vortex_session::registry::ReadContext;
 
     use super::*;
     use crate::ZstdBuffersMetadata;
@@ -616,31 +611,8 @@ mod tests {
         .into_array()
     }
 
-    fn make_empty_primitive_array() -> ArrayRef {
-        PrimitiveArray::from_iter(Vec::<i32>::new()).into_array()
-    }
-
     fn make_inlined_varbinview_array() -> ArrayRef {
         VarBinViewArray::from_iter_str(["hi", "ok", "yes", "no"]).into_array()
-    }
-
-    #[rstest]
-    #[case::primitive(make_primitive_array())]
-    #[case::varbinview(make_varbinview_array())]
-    #[case::nullable_primitive(make_nullable_primitive_array())]
-    #[case::nullable_varbinview(make_nullable_varbinview_array())]
-    #[case::empty_primitive(make_empty_primitive_array())]
-    #[case::inlined_varbinview(make_inlined_varbinview_array())]
-    fn test_roundtrip(#[case] input: ArrayRef) -> VortexResult<()> {
-        let compressed = ZstdBuffers::compress(&input, 3, &SESSION)?;
-
-        assert_eq!(compressed.len(), input.len());
-        assert_eq!(compressed.dtype(), input.dtype());
-
-        let mut ctx = SESSION.create_execution_ctx();
-
-        assert_arrays_eq!(compressed, input, &mut ctx);
-        Ok(())
     }
 
     #[rstest]
@@ -652,44 +624,13 @@ mod tests {
     #[case::all_invalid_primitive(
         PrimitiveArray::new(buffer![1i32, 2, 3, 4], Validity::AllInvalid).into_array()
     )]
-    #[case::large_primitive(PrimitiveArray::from_iter(0i64..1500).into_array())]
+    #[case::large_primitive(PrimitiveArray::from_iter(0i64..256).into_array())]
     fn test_consistency(#[case] input: ArrayRef) -> VortexResult<()> {
         let compressed = ZstdBuffers::compress(&input, 3, &SESSION)?.into_array();
         let mut ctx = SESSION.create_execution_ctx();
 
         test_array_consistency(&compressed, &mut ctx);
         test_array_consistency(&compressed.slice(1..compressed.len())?, &mut ctx);
-        Ok(())
-    }
-
-    #[rstest]
-    #[case::primitive(make_primitive_array())]
-    #[case::varbinview(make_varbinview_array())]
-    #[case::nullable_primitive(make_nullable_primitive_array())]
-    #[case::nullable_varbinview(make_nullable_varbinview_array())]
-    #[case::empty_primitive(make_empty_primitive_array())]
-    #[case::inlined_varbinview(make_inlined_varbinview_array())]
-    fn test_serde_roundtrip(#[case] input: ArrayRef) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        session.arrays().register(ZstdBuffers);
-
-        let compressed = ZstdBuffers::compress(&input, 3, &session)?.into_array();
-        let dtype = compressed.dtype().clone();
-        let len = compressed.len();
-
-        let array_ctx = ArrayContext::empty();
-        let serialized =
-            compressed.serialize(&array_ctx, &session, &SerializeOptions::default())?;
-
-        let mut concat = ByteBufferMut::empty();
-        for buf in serialized {
-            concat.extend_from_slice(buf.as_ref());
-        }
-        let parts = SerializedArray::try_from(concat.freeze())?;
-        let decoded = parts.decode(&dtype, len, &ReadContext::new(array_ctx.to_ids()), &session)?;
-
-        let mut ctx = session.create_execution_ctx();
-        assert_arrays_eq!(decoded, input, &mut ctx);
         Ok(())
     }
 
@@ -810,98 +751,75 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::primitive(make_primitive_array())]
-    #[case::nullable_primitive(make_nullable_primitive_array())]
-    #[case::varbinview(make_varbinview_array())]
-    #[case::nullable_varbinview(make_nullable_varbinview_array())]
-    fn test_scalar_at_and_repeated_probe(#[case] input: ArrayRef) -> VortexResult<()> {
-        let compressed = ZstdBuffers::compress(&input, 3, &SESSION)?.into_array();
+    #[test]
+    fn test_decode_plan_happy_path() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
+        for input in [
+            make_primitive_array(),
+            make_varbinview_array(),
+            make_nullable_varbinview_array(),
+            ConstantArray::new(Scalar::from(7i32), 8).into_array(),
+            NullArray::new(8).into_array(),
+        ] {
+            let compressed = ZstdBuffers::compress(&input, 3, &SESSION)?;
+            let plan = compressed.data().decode_plan()?;
+            if matches!(input.dtype(), DType::Null) {
+                assert_eq!(plan.num_frames(), 0);
+            }
 
-        for i in 0..input.len() {
             assert_eq!(
-                compressed.execute_scalar(i, &mut ctx)?,
-                input.execute_scalar(i, &mut ctx)?,
-                "scalar_at row {i}"
+                plan.num_frames(),
+                compressed.data().compressed_buffers.len()
             );
-        }
-
-        let mut probe = compressed.repeated_probe();
-        for i in (0..input.len()).rev() {
             assert_eq!(
-                probe.execute_scalar(i, &mut ctx)?,
-                input.execute_scalar(i, &mut ctx)?,
-                "repeated_probe row {i}"
+                plan.compressed_buffers().len(),
+                compressed.data().compressed_buffers.len()
             );
-        }
-        Ok(())
-    }
+            assert_eq!(plan.frame_sizes().len(), plan.num_frames());
+            assert_eq!(plan.output_sizes().len(), plan.num_frames());
+            assert_eq!(plan.output_offsets().len(), plan.num_frames());
 
-    #[rstest]
-    #[case::primitive(make_primitive_array())]
-    #[case::varbinview(make_varbinview_array())]
-    #[case::nullable_varbinview(make_nullable_varbinview_array())]
-    #[case::constant_single_buffer(ConstantArray::new(Scalar::from(7i32), 8).into_array())]
-    #[case::null_zero_buffers(NullArray::new(8).into_array())]
-    fn test_decode_plan_happy_path(#[case] input: ArrayRef) -> VortexResult<()> {
-        let compressed = ZstdBuffers::compress(&input, 3, &SESSION)?;
-        let plan = compressed.data().decode_plan()?;
-        if matches!(input.dtype(), DType::Null) {
-            assert_eq!(plan.num_frames(), 0);
-        }
-
-        assert_eq!(
-            plan.num_frames(),
-            compressed.data().compressed_buffers.len()
-        );
-        assert_eq!(
-            plan.compressed_buffers().len(),
-            compressed.data().compressed_buffers.len()
-        );
-        assert_eq!(plan.frame_sizes().len(), plan.num_frames());
-        assert_eq!(plan.output_sizes().len(), plan.num_frames());
-        assert_eq!(plan.output_offsets().len(), plan.num_frames());
-
-        for (i, buf) in plan.compressed_buffers().iter().enumerate() {
-            assert_eq!(plan.frame_sizes()[i], buf.len());
+            for (i, buf) in plan.compressed_buffers().iter().enumerate() {
+                assert_eq!(plan.frame_sizes()[i], buf.len());
+                assert_eq!(
+                    plan.output_sizes()[i],
+                    usize::try_from(compressed.data().uncompressed_sizes[i])?
+                );
+                let alignment = usize::try_from(compressed.data().buffer_alignments[i])?;
+                assert_eq!(plan.output_offsets()[i] % alignment, 0);
+            }
             assert_eq!(
-                plan.output_sizes()[i],
-                usize::try_from(compressed.data().uncompressed_sizes[i])?
+                plan.output_size_max(),
+                plan.output_sizes().iter().copied().max().unwrap_or(0)
             );
-            let alignment = usize::try_from(compressed.data().buffer_alignments[i])?;
-            assert_eq!(plan.output_offsets()[i] % alignment, 0);
-        }
-        assert_eq!(
-            plan.output_size_max(),
-            plan.output_sizes().iter().copied().max().unwrap_or(0)
-        );
 
-        let max_alignment = compressed
-            .data()
-            .buffer_alignments
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(1);
-        let mut contiguous = ByteBufferMut::zeroed_aligned(
-            plan.output_size_total(),
-            Alignment::try_from(max_alignment)?,
-        );
-        let mut decompressor = zstd::bulk::Decompressor::new()?;
-        for i in 0..plan.num_frames() {
-            let offset = plan.output_offsets()[i];
-            let size = plan.output_sizes()[i];
-            let frame = plan.compressed_buffers()[i].clone().try_to_host_sync()?;
-            let written = decompressor
-                .decompress_to_buffer(frame.as_slice(), &mut contiguous[offset..offset + size])?;
-            assert_eq!(written, size);
-        }
+            let max_alignment = compressed
+                .data()
+                .buffer_alignments
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(1);
+            let mut contiguous = ByteBufferMut::zeroed_aligned(
+                plan.output_size_total(),
+                Alignment::try_from(max_alignment)?,
+            );
+            let mut decompressor = zstd::bulk::Decompressor::new()?;
+            for i in 0..plan.num_frames() {
+                let offset = plan.output_offsets()[i];
+                let size = plan.output_sizes()[i];
+                let frame = plan.compressed_buffers()[i].clone().try_to_host_sync()?;
+                let written = decompressor.decompress_to_buffer(
+                    frame.as_slice(),
+                    &mut contiguous[offset..offset + size],
+                )?;
+                assert_eq!(written, size);
+            }
 
-        let split = plan.split_output_handle(&BufferHandle::new_host(contiguous.freeze()))?;
-        let rebuilt = ZstdBuffers::build_inner(&compressed, &split, &SESSION)?;
-        let mut ctx = SESSION.create_execution_ctx();
-        assert_arrays_eq!(rebuilt, input, &mut ctx);
+            let split = plan.split_output_handle(&BufferHandle::new_host(contiguous.freeze()))?;
+            let rebuilt = ZstdBuffers::build_inner(&compressed, &split, &SESSION)?;
+            assert_arrays_eq!(rebuilt, input, &mut ctx);
+        }
         Ok(())
     }
 

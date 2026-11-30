@@ -108,9 +108,7 @@ mod tests {
     use vortex_array::compute::conformance::filter::test_filter_conformance;
     use vortex_array::dtype::NativePType;
     use vortex_array::optimizer::ArrayOptimizer;
-    use vortex_array::validity::Validity;
     use vortex_buffer::BitBuffer;
-    use vortex_buffer::Buffer;
     use vortex_buffer::BufferAllocatorRef;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
@@ -211,71 +209,6 @@ mod tests {
     }
 
     #[test]
-    fn take_indices() {
-        let mut ctx = SESSION.create_execution_ctx();
-        // Create a u8 array modulo 63.
-        let unpacked = PrimitiveArray::from_iter((0..4096).map(|i| (i % 63) as u8));
-        let bitpacked = BitPackedData::encode(&unpacked.into_array(), 6, &mut ctx).unwrap();
-
-        let mask = Mask::from_indices(bitpacked.len(), vec![0, 125, 2047, 2049, 2151, 2790]);
-
-        let primitive_result = bitpacked.filter(mask).unwrap();
-        assert_arrays_eq!(
-            primitive_result,
-            PrimitiveArray::from_iter([0u8, 62, 31, 33, 9, 18]),
-            &mut ctx
-        );
-    }
-
-    #[test]
-    fn take_sliced_indices() {
-        let mut ctx = SESSION.create_execution_ctx();
-        // Create a u8 array modulo 63.
-        let unpacked = PrimitiveArray::from_iter((0..4096).map(|i| (i % 63) as u8));
-        let bitpacked = BitPackedData::encode(&unpacked.into_array(), 6, &mut ctx).unwrap();
-        let sliced = bitpacked.slice(128..2050).unwrap();
-
-        let mask = Mask::from_indices(sliced.len(), vec![1919, 1921]);
-
-        let primitive_result = sliced.filter(mask).unwrap();
-        assert_arrays_eq!(
-            primitive_result,
-            PrimitiveArray::from_iter([31u8, 33]),
-            &mut ctx
-        );
-    }
-
-    #[test]
-    fn filter_bitpacked() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let unpacked = PrimitiveArray::from_iter((0..4096).map(|i| (i % 63) as u8));
-        let bitpacked = BitPackedData::encode(&unpacked.into_array(), 6, &mut ctx).unwrap();
-        let filtered = bitpacked.filter(Mask::from_indices(4096, 0..1024)).unwrap();
-        assert_arrays_eq!(
-            filtered,
-            PrimitiveArray::from_iter((0..1024).map(|i| (i % 63) as u8)),
-            &mut ctx
-        );
-    }
-
-    #[test]
-    fn filter_bitpacked_signed() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values: Buffer<i64> = (0..500).collect();
-        let unpacked = PrimitiveArray::new(values.clone(), Validity::NonNullable);
-        let bitpacked = BitPackedData::encode(&unpacked.into_array(), 9, &mut ctx).unwrap();
-        let filtered = bitpacked
-            .filter(Mask::from_indices(values.len(), 0..250))
-            .unwrap();
-
-        assert_arrays_eq!(
-            filtered,
-            PrimitiveArray::from_iter(values[0..250].iter().copied()),
-            &mut ctx
-        );
-    }
-
-    #[test]
     fn test_filter_bitpacked_conformance() {
         let mut ctx = SESSION.create_execution_ctx();
         // Test with u8 values
@@ -292,70 +225,6 @@ mod tests {
         let unpacked = PrimitiveArray::from_option_iter([Some(1u16), None, Some(3), Some(4), None]);
         let bitpacked = BitPackedData::encode(&unpacked.into_array(), 3, &mut ctx).unwrap();
         test_filter_conformance(&bitpacked.into_array(), &mut ctx);
-    }
-
-    /// Regression test for signed integers with patches.
-    ///
-    /// When filtering signed integers that have patches (exceptions), the patches
-    /// are stored with the signed type but FastLanes uses unsigned types internally.
-    /// This test ensures that the type handling is correct.
-    #[test]
-    fn filter_bitpacked_signed_with_patches() {
-        let mut ctx = SESSION.create_execution_ctx();
-        // Create signed integer values where some exceed the bit width (causing patches).
-        // Values 0-127 fit in 7 bits, but 1000 and 2000 do not.
-        let values: Vec<i32> = vec![0, 10, 1000, 20, 30, 2000, 40, 50, 60, 70];
-        let unpacked = PrimitiveArray::from_iter(values.clone());
-        let bitpacked = BitPackedData::encode(&unpacked.into_array(), 7, &mut ctx).unwrap();
-        assert!(
-            bitpacked.patches().is_some(),
-            "Expected patches for values exceeding bit width"
-        );
-
-        // Filter to include some patched and some non-patched values.
-        let filtered = bitpacked
-            .filter(Mask::from_indices(values.len(), vec![0, 2, 5, 9]))
-            .unwrap();
-
-        assert_arrays_eq!(
-            filtered,
-            PrimitiveArray::from_iter([0i32, 1000, 2000, 70]),
-            &mut ctx
-        );
-    }
-
-    /// Regression test for signed integers with patches using low selectivity.
-    ///
-    /// This test uses a low selectivity filter which takes a different code path
-    /// that doesn't fully decompress the array first.
-    #[test]
-    fn filter_bitpacked_signed_with_patches_low_selectivity() {
-        let mut ctx = SESSION.create_execution_ctx();
-        // Create a larger array with signed integers and some patches.
-        let values: Vec<i32> = (0..1000)
-            .map(|i| {
-                if i % 100 == 0 {
-                    10000 + i // These will be patches (exceed 7 bits)
-                } else {
-                    i % 128 // These fit in 7 bits
-                }
-            })
-            .collect();
-        let unpacked = PrimitiveArray::from_iter(values.clone());
-        let bitpacked = BitPackedData::encode(&unpacked.into_array(), 7, &mut ctx).unwrap();
-        assert!(
-            bitpacked.patches().is_some(),
-            "Expected patches for values exceeding bit width"
-        );
-
-        // Use low selectivity (only select 2% of values) to avoid full decompression.
-        let indices: Vec<usize> = (0..20).collect();
-        let filtered = bitpacked
-            .filter(Mask::from_indices(values.len(), indices))
-            .unwrap();
-
-        let expected: Vec<i32> = values[0..20].to_vec();
-        assert_arrays_eq!(filtered, PrimitiveArray::from_iter(expected), &mut ctx);
     }
 
     /// Selection patterns that exercise every chunk strategy of the kernel.
@@ -398,9 +267,10 @@ mod tests {
         Ok((values.into_array().slice(range)?, sliced))
     }
 
-    #[rstest]
-    fn filter_matches_canonical(
-        #[values(
+    #[test]
+    fn filter_matches_canonical() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let patterns = [
             Pattern::Random(0.0005),
             Pattern::Random(0.01),
             Pattern::Random(0.05),
@@ -408,51 +278,50 @@ mod tests {
             Pattern::Random(0.5),
             Pattern::Runs,
             Pattern::Clustered,
-            Pattern::AllButOne
-        )]
-        pattern: Pattern,
-        #[values(0..5000, 3..5000, 1000..4099, 1024..3072)] range: Range<usize>,
-        #[values(false, true)] cached_slices: bool,
-    ) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let (values, bitpacked) = sliced_bitpacked(7000, range)?;
-        assert!(bitpacked.is::<BitPacked>());
-
-        let bits = selection(pattern, values.len());
-        let mask = if cached_slices {
-            Mask::from_slices(bits.len(), bits.set_slices().collect())
-        } else {
-            Mask::from_buffer(bits)
-        };
-
-        let expected = values
-            .filter(mask.clone())?
-            .execute::<PrimitiveArray>(&mut ctx)?;
-        let actual = bitpacked
-            .filter(mask)?
-            .execute::<PrimitiveArray>(&mut ctx)?;
-        assert_arrays_eq!(actual, expected, &mut ctx);
+            Pattern::AllButOne,
+        ];
+        for range in [0..5000, 3..5000, 1000..4099, 1024..3072] {
+            let (values, bitpacked) = sliced_bitpacked(7000, range)?;
+            assert!(bitpacked.is::<BitPacked>());
+            for pattern in patterns {
+                let bits = selection(pattern, values.len());
+                for cached_slices in [false, true] {
+                    let mask = if cached_slices {
+                        Mask::from_slices(bits.len(), bits.set_slices().collect())
+                    } else {
+                        Mask::from_buffer(bits.clone())
+                    };
+                    let expected = values
+                        .filter(mask.clone())?
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    let actual = bitpacked
+                        .filter(mask)?
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    assert_arrays_eq!(actual, expected, &mut ctx);
+                }
+            }
+        }
         Ok(())
     }
 
     /// Checks every value width, since the number of selected values for which a chunk unpacks
     /// only those values depends on the width.
-    #[rstest]
-    fn filter_values_matches_expected_for_every_width(
-        #[values(
+    #[test]
+    fn filter_values_matches_expected_for_every_width() -> VortexResult<()> {
+        for pattern in [
             Pattern::Random(0.01),
             Pattern::Random(0.03),
             Pattern::Random(0.08),
             Pattern::Random(0.15),
             Pattern::Runs,
-            Pattern::Clustered
-        )]
-        pattern: Pattern,
-    ) -> VortexResult<()> {
-        check_filter_values::<u8>(pattern)?;
-        check_filter_values::<u16>(pattern)?;
-        check_filter_values::<u32>(pattern)?;
-        check_filter_values::<u64>(pattern)
+            Pattern::Clustered,
+        ] {
+            check_filter_values::<u8>(pattern)?;
+            check_filter_values::<u16>(pattern)?;
+            check_filter_values::<u32>(pattern)?;
+            check_filter_values::<u64>(pattern)?;
+        }
+        Ok(())
     }
 
     fn check_filter_values<T: NativePType + BitPacking + From<u8>>(

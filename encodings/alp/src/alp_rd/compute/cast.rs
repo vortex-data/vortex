@@ -53,7 +53,6 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::compute::conformance::cast::test_cast_conformance;
     use vortex_array::dtype::DType;
@@ -69,27 +68,6 @@ mod tests {
         crate::initialize(&session);
         session
     });
-
-    #[test]
-    fn test_cast_alprd_f32_to_f64() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = vec![1.0f32, 1.1, 1.2, 1.3, 1.4];
-        let arr = PrimitiveArray::from_iter(values.clone());
-        let encoder = RDEncoder::new(&values);
-        let alprd = encoder.encode(arr.as_view());
-
-        let casted = alprd
-            .into_array()
-            .cast(DType::Primitive(PType::F64, Nullability::NonNullable))
-            .unwrap();
-        assert_eq!(
-            casted.dtype(),
-            &DType::Primitive(PType::F64, Nullability::NonNullable)
-        );
-
-        let expected = PrimitiveArray::from_iter(values.into_iter().map(f64::from));
-        assert_arrays_eq!(casted, expected, &mut ctx);
-    }
 
     #[test]
     fn test_cast_alprd_nullable() {

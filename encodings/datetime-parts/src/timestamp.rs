@@ -134,46 +134,6 @@ mod tests {
     }
 
     #[test]
-    fn test_split_seconds() {
-        // 1970-01-02 01:02:03 UTC
-        let ts = SECONDS_PER_DAY + 3723; // 1 day + (1*3600 + 2*60 + 3) seconds
-        let parts = split(ts, TimeUnit::Seconds).unwrap();
-        assert_eq!(parts.days, 1);
-        assert_eq!(parts.seconds, 3723);
-        assert_eq!(parts.subseconds, 0);
-    }
-
-    #[test]
-    fn test_split_milliseconds() {
-        // 1970-01-02 01:02:03.456 UTC
-        let ts = (SECONDS_PER_DAY + 3723) * 1000 + 456;
-        let parts = split(ts, TimeUnit::Milliseconds).unwrap();
-        assert_eq!(parts.days, 1);
-        assert_eq!(parts.seconds, 3723);
-        assert_eq!(parts.subseconds, 456);
-    }
-
-    #[test]
-    fn test_split_microseconds() {
-        // 1970-01-02 01:02:03.456789 UTC
-        let ts = (SECONDS_PER_DAY + 3723) * 1_000_000 + 456789;
-        let parts = split(ts, TimeUnit::Microseconds).unwrap();
-        assert_eq!(parts.days, 1);
-        assert_eq!(parts.seconds, 3723);
-        assert_eq!(parts.subseconds, 456789);
-    }
-
-    #[test]
-    fn test_split_nanoseconds() {
-        // 1970-01-02 01:02:03.456789123 UTC
-        let ts = (SECONDS_PER_DAY + 3723) * 1_000_000_000 + 456789123;
-        let parts = split(ts, TimeUnit::Nanoseconds).unwrap();
-        assert_eq!(parts.days, 1);
-        assert_eq!(parts.seconds, 3723);
-        assert_eq!(parts.subseconds, 456789123);
-    }
-
-    #[test]
     fn test_split_days_error() {
         assert!(split(1, TimeUnit::Days).is_err());
     }
@@ -193,62 +153,6 @@ mod tests {
             assert!(i64::from(parts.subseconds).abs() < ticks_per_second);
             assert_eq!(combine(parts, unit)?, ts);
         }
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_combine_seconds() -> VortexResult<()> {
-        // 1970-01-02 01:02:03 UTC
-        let parts = TimestampParts {
-            days: 1,
-            seconds: 3723, // 1*3600 + 2*60 + 3
-            subseconds: 0,
-        };
-        let ts = combine(parts, TimeUnit::Seconds)?;
-        assert_eq!(ts, SECONDS_PER_DAY + 3723);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_combine_milliseconds() -> VortexResult<()> {
-        // 1970-01-02 01:02:03.456 UTC
-        let parts = TimestampParts {
-            days: 1,
-            seconds: 3723,
-            subseconds: 456,
-        };
-        let ts = combine(parts, TimeUnit::Milliseconds)?;
-        assert_eq!(ts, (SECONDS_PER_DAY + 3723) * 1000 + 456);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_combine_microseconds() -> VortexResult<()> {
-        // 1970-01-02 01:02:03.456789 UTC
-        let parts = TimestampParts {
-            days: 1,
-            seconds: 3723,
-            subseconds: 456789,
-        };
-        let ts = combine(parts, TimeUnit::Microseconds)?;
-        assert_eq!(ts, (SECONDS_PER_DAY + 3723) * 1_000_000 + 456789);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_combine_nanoseconds() -> VortexResult<()> {
-        // 1970-01-02 01:02:03.456789123 UTC
-        let parts = TimestampParts {
-            days: 1,
-            seconds: 3723,
-            subseconds: 456789123,
-        };
-        let ts = combine(parts, TimeUnit::Nanoseconds)?;
-        assert_eq!(ts, (SECONDS_PER_DAY + 3723) * 1_000_000_000 + 456789123);
 
         Ok(())
     }

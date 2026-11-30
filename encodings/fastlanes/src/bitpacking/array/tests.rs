@@ -130,89 +130,93 @@ fn unsigned_block_offsets_are_supported(
 }
 
 #[cfg(debug_assertions)]
-#[rstest]
-#[case::unaligned([0, 127])]
-#[case::decreasing([128, 0])]
-#[case::wrong_span([0, 0])]
-#[should_panic(expected = "invalid BitPacked block offsets")]
-fn invalid_unsigned_block_boundaries_panic_in_debug(
-    #[case] boundaries: [u8; 2],
-    #[values(PType::U8, PType::U16, PType::U32, PType::U64)] ptype: PType,
-) {
-    let offsets = match_each_unsigned_integer_ptype!(ptype, |T| {
-        PrimitiveArray::from_iter(boundaries.map(T::from)).into_array()
-    });
-    BitPacked::try_new_with_block_offsets(
-        BufferHandle::new_host(ByteBuffer::zeroed(128)),
-        PType::U32,
-        Validity::NonNullable,
-        None,
-        offsets,
-        1024,
-        0,
-    )
-    .unwrap();
-}
+#[test]
+fn invalid_block_offsets_panic_in_debug() {
+    for boundaries in [[0u8, 127], [128, 0], [0, 0]] {
+        for ptype in [PType::U8, PType::U16, PType::U32, PType::U64] {
+            let result = std::panic::catch_unwind(|| {
+                let offsets = match_each_unsigned_integer_ptype!(ptype, |T| {
+                    PrimitiveArray::from_iter(boundaries.map(T::from)).into_array()
+                });
+                BitPacked::try_new_with_block_offsets(
+                    BufferHandle::new_host(ByteBuffer::zeroed(128)),
+                    PType::U32,
+                    Validity::NonNullable,
+                    None,
+                    offsets,
+                    1024,
+                    0,
+                )
+                .unwrap();
+            });
+            assert!(result.is_err(), "expected panic for {boundaries:?} {ptype}");
+        }
+    }
 
-#[rstest]
-#[case::equal_steps(buffer![0u64, 896, 1792, 2688])]
-#[case::different_widths(buffer![0u64, 384, 1408, 2688])]
-fn block_offsets_have_no_constant_width(
-    #[case] offsets: vortex_buffer::Buffer<u64>,
-) -> VortexResult<()> {
-    let array = with_block_offsets(&uniform()?, offsets.into_array())?;
-    assert!(matches!(array.bit_widths(), BitWidthsView::Blocked(_)));
-    Ok(())
+    for offsets in [
+        buffer![0u64, 896, 1791, 2688],
+        buffer![0u64, 896, 768, 2688],
+        buffer![0u64, 768, 1536, 2304],
+    ] {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_block_offsets(&uniform().unwrap(), offsets.into_array()).unwrap();
+        }));
+        assert!(
+            result.is_err(),
+            "expected debug panic for invalid block boundaries"
+        );
+    }
+
+    for ptype in [
+        PType::U8,
+        PType::I8,
+        PType::U16,
+        PType::I16,
+        PType::U32,
+        PType::I32,
+        PType::U64,
+        PType::I64,
+    ] {
+        let result = std::panic::catch_unwind(|| {
+            let bit_width = u8::try_from(ptype.bit_width()).unwrap() + 1;
+            single_block(ptype, bit_width, true).unwrap();
+        });
+        assert!(result.is_err(), "expected panic for too-wide block {ptype}");
+    }
 }
 
 #[test]
-fn equal_block_offsets_decode() -> VortexResult<()> {
+fn block_offsets_validation_and_casts() -> VortexResult<()> {
+    let base = uniform()?;
     let mut ctx = SESSION.create_execution_ctx();
-    let original = uniform()?;
-    let blocked = with_block_offsets(&original, buffer![128u64, 1024, 1920, 2816].into_array())?;
-    assert_arrays_eq!(blocked, original, &mut ctx);
+    for offsets in [
+        buffer![0u64, 896, 1792, 2688],
+        buffer![0u64, 384, 1408, 2688],
+    ] {
+        let array = with_block_offsets(&base, offsets.into_array())?;
+        assert!(matches!(array.bit_widths(), BitWidthsView::Blocked(_)));
+        for dtype in [
+            DType::Primitive(PType::U32, Nullability::Nullable),
+            DType::Primitive(PType::U64, Nullability::NonNullable),
+        ] {
+            assert!(<BitPacked as CastReduce>::cast(array.as_view(), &dtype)?.is_none());
+            assert!(<BitPacked as CastKernel>::cast(array.as_view(), &dtype, &mut ctx)?.is_none());
+        }
+    }
+
+    let blocked = with_block_offsets(&base, buffer![128u64, 1024, 1920, 2816].into_array())?;
+    assert_arrays_eq!(blocked, &base, &mut ctx);
+
+    for invalid in [
+        buffer![0u64, 896, 1792].into_array(),
+        buffer![0i32, 896, 1792, 2688].into_array(),
+        buffer![0f32, 896.0, 1792.0, 2688.0].into_array(),
+        PrimitiveArray::from_option_iter([Some(0u32), Some(896), Some(1792), Some(2688)])
+            .into_array(),
+    ] {
+        assert!(with_block_offsets(&base, invalid).is_err());
+    }
     Ok(())
-}
-
-#[rstest]
-#[case::equal_steps(buffer![0u64, 896, 1792, 2688])]
-#[case::different_widths(buffer![0u64, 384, 1408, 2688])]
-fn casts_with_block_offsets_decline(
-    #[case] offsets: vortex_buffer::Buffer<u64>,
-    #[values(
-        DType::Primitive(PType::U32, Nullability::Nullable),
-        DType::Primitive(PType::U64, Nullability::NonNullable)
-    )]
-    dtype: DType,
-) -> VortexResult<()> {
-    let array = with_block_offsets(&uniform()?, offsets.into_array())?;
-    let mut ctx = SESSION.create_execution_ctx();
-
-    assert!(<BitPacked as CastReduce>::cast(array.as_view(), &dtype)?.is_none());
-    assert!(<BitPacked as CastKernel>::cast(array.as_view(), &dtype, &mut ctx)?.is_none());
-    Ok(())
-}
-
-#[rstest]
-#[case::too_few_boundaries(buffer![0u64, 896, 1792].into_array())]
-#[case::signed(buffer![0i32, 896, 1792, 2688].into_array())]
-#[case::float(buffer![0f32, 896.0, 1792.0, 2688.0].into_array())]
-#[case::nullable(
-    PrimitiveArray::from_option_iter([Some(0u32), Some(896), Some(1792), Some(2688)]).into_array()
-)]
-fn invalid_block_offsets_are_rejected(#[case] offsets: ArrayRef) -> VortexResult<()> {
-    assert!(with_block_offsets(&uniform()?, offsets).is_err());
-    Ok(())
-}
-
-#[cfg(debug_assertions)]
-#[rstest]
-#[case::unaligned_block(buffer![0u64, 896, 1791, 2688])]
-#[case::decreasing(buffer![0u64, 896, 768, 2688])]
-#[case::span_disagrees_with_packed_len(buffer![0u64, 768, 1536, 2304])]
-#[should_panic(expected = "invalid BitPacked block offsets")]
-fn invalid_block_boundaries_panic_in_debug(#[case] offsets: vortex_buffer::Buffer<u64>) {
-    with_block_offsets(&uniform().unwrap(), offsets.into_array()).unwrap();
 }
 
 /// One block of `ptype` values packed at `bit_width`, either globally or through block offsets.
@@ -242,83 +246,63 @@ fn single_block(ptype: PType, bit_width: u8, block_offsets: bool) -> VortexResul
     }
 }
 
-#[rstest]
-fn bit_width_must_fit_ptype(
-    #[values(
-        PType::U8, PType::I8, PType::U16, PType::I16, PType::U32, PType::I32, PType::U64,
-        PType::I64
-    )]
-    ptype: PType,
-    #[values(false, true)] too_wide: bool,
-) -> VortexResult<()> {
-    let bit_width = u8::try_from(ptype.bit_width())? + u8::from(too_wide);
-    assert_eq!(single_block(ptype, bit_width, false).is_err(), too_wide);
-    Ok(())
-}
-
-#[rstest]
-fn block_offsets_can_fill_ptype(
-    #[values(
-        PType::U8, PType::I8, PType::U16, PType::I16, PType::U32, PType::I32, PType::U64,
-        PType::I64
-    )]
-    ptype: PType,
-) -> VortexResult<()> {
-    single_block(ptype, u8::try_from(ptype.bit_width())?, true)?;
-    Ok(())
-}
-
-#[cfg(debug_assertions)]
-#[rstest]
-#[should_panic(expected = "invalid BitPacked block offsets")]
-fn too_wide_block_panics_in_debug(
-    #[values(
-        PType::U8, PType::I8, PType::U16, PType::I16, PType::U32, PType::I32, PType::U64,
-        PType::I64
-    )]
-    ptype: PType,
-) {
-    let bit_width = u8::try_from(ptype.bit_width()).unwrap() + 1;
-    single_block(ptype, bit_width, true).unwrap();
-}
-
-#[rstest]
-#[case::unaligned(buffer![0u64, 384, 1023], 1024, "supported bit width")]
-#[case::decreasing(buffer![0u64, 640, 128], 1024, "decreasing")]
-#[case::wrong_span(buffer![0u64, 512, 896], 1024, "span")]
-#[case::too_wide(buffer![0u64, 4224, 4352], 4352, "supported bit width")]
-fn invalid_encoded_offsets_leave_builder_unchanged(
-    #[case] offsets: vortex_buffer::Buffer<u64>,
-    #[case] packed_len: usize,
-    #[case] error: &str,
-) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let array = BitPacked::try_new_with_block_offsets(
-        BufferHandle::new_host(ByteBuffer::zeroed(packed_len)),
+#[test]
+fn bit_width_must_fit_ptype() -> VortexResult<()> {
+    for ptype in [
+        PType::U8,
+        PType::I8,
+        PType::U16,
+        PType::I16,
         PType::U32,
-        Validity::AllValid,
-        None,
-        FoR::try_new(offsets.into_array(), 0u64.into())?.into_array(),
-        2048,
-        0,
-    )?;
-    let mut builder = PrimitiveBuilder::<u32>::with_capacity_in(
-        Nullability::Nullable,
-        array.len() + 2,
-        ctx.allocator(),
-    );
-    builder.append_null();
-    let err = array
-        .append_to_builder(&mut builder, &mut ctx)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains(error), "{err}");
-    builder.append_value(7);
-    assert_arrays_eq!(
-        builder.finish_into_primitive(),
-        PrimitiveArray::from_option_iter([None, Some(7u32)]),
-        &mut ctx
-    );
+        PType::I32,
+        PType::U64,
+        PType::I64,
+    ] {
+        let native = u8::try_from(ptype.bit_width())?;
+        assert!(single_block(ptype, native, false).is_ok());
+        assert!(single_block(ptype, native + 1, false).is_err());
+        single_block(ptype, native, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_encoded_offsets_leave_builder_unchanged() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let cases = [
+        (buffer![0u64, 384, 1023], 1024usize, "supported bit width"),
+        (buffer![0u64, 640, 128], 1024, "decreasing"),
+        (buffer![0u64, 512, 896], 1024, "span"),
+        (buffer![0u64, 4224, 4352], 4352, "supported bit width"),
+    ];
+    for (offsets, packed_len, error) in cases {
+        let array = BitPacked::try_new_with_block_offsets(
+            BufferHandle::new_host(ByteBuffer::zeroed(packed_len)),
+            PType::U32,
+            Validity::AllValid,
+            None,
+            FoR::try_new(offsets.into_array(), 0u64.into())?.into_array(),
+            2048,
+            0,
+        )?;
+        let mut builder = PrimitiveBuilder::<u32>::with_capacity_in(
+            Nullability::Nullable,
+            array.len() + 2,
+            ctx.allocator(),
+        );
+        builder.append_null();
+        let err = array
+            .append_to_builder(&mut builder, &mut ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(error), "{err}");
+        builder.append_value(7);
+        assert_arrays_eq!(
+            builder.finish_into_primitive(),
+            PrimitiveArray::from_option_iter([None, Some(7u32)]),
+            &mut ctx
+        );
+    }
     Ok(())
 }
 
@@ -353,41 +337,40 @@ fn empty_and_zero_width_arrays() -> VortexResult<()> {
 }
 
 #[test]
-fn into_parts_preserves_global_bit_width() -> VortexResult<()> {
+fn into_parts_preserves_global_and_blocked_widths() -> VortexResult<()> {
     let parts = BitPacked::into_parts(uniform()?);
     assert!(matches!(parts.bit_widths, BitWidths::Global(7)));
-    Ok(())
-}
 
-#[rstest]
-#[case::equal_steps(buffer![128u64, 640, 1152].into_array())]
-#[case::different_widths(buffer![128u64, 512, 1152].into_array())]
-fn into_parts_preserves_block_offsets(#[case] offsets: ArrayRef) -> VortexResult<()> {
-    let array = BitPacked::try_new_with_block_offsets(
-        BufferHandle::new_host(ByteBuffer::zeroed(1024)),
-        PType::U32,
-        Validity::NonNullable,
-        None,
-        offsets.clone(),
-        1500,
-        17,
-    )?;
-    let parts = BitPacked::into_parts(array);
-    let BitWidths::Blocked(block_offsets) = parts.bit_widths else {
-        vortex_bail!("expected block offsets");
-    };
-    assert!(ArrayRef::ptr_eq(&offsets, &block_offsets));
-    let rebuilt = BitPacked::try_new_with_block_offsets(
-        parts.packed,
-        PType::U32,
-        parts.validity,
-        parts.patches,
-        block_offsets,
-        parts.len,
-        parts.offset,
-    )?;
-    assert_eq!(rebuilt.len(), 1500);
-    assert_eq!(rebuilt.offset(), 17);
+    for offsets in [
+        buffer![128u64, 640, 1152].into_array(),
+        buffer![128u64, 512, 1152].into_array(),
+    ] {
+        let array = BitPacked::try_new_with_block_offsets(
+            BufferHandle::new_host(ByteBuffer::zeroed(1024)),
+            PType::U32,
+            Validity::NonNullable,
+            None,
+            offsets.clone(),
+            1500,
+            17,
+        )?;
+        let parts = BitPacked::into_parts(array);
+        let BitWidths::Blocked(block_offsets) = parts.bit_widths else {
+            vortex_bail!("expected block offsets");
+        };
+        assert!(ArrayRef::ptr_eq(&offsets, &block_offsets));
+        let rebuilt = BitPacked::try_new_with_block_offsets(
+            parts.packed,
+            PType::U32,
+            parts.validity,
+            parts.patches,
+            block_offsets,
+            parts.len,
+            parts.offset,
+        )?;
+        assert_eq!(rebuilt.len(), 1500);
+        assert_eq!(rebuilt.offset(), 17);
+    }
     Ok(())
 }
 

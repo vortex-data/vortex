@@ -6,6 +6,8 @@ use std::hash::Hasher;
 use std::iter;
 use std::slice;
 
+use hegel::TestCase;
+use hegel::generators as gs;
 use prost::Message;
 use rand::RngExt;
 use rand::SeedableRng;
@@ -27,6 +29,8 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::compute::conformance::consistency::test_array_consistency;
+use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
+use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::dtype::PType;
@@ -39,6 +43,7 @@ use vortex_array::vtable::VTable;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
@@ -108,30 +113,42 @@ fn test_layout_example() -> VortexResult<()> {
     Ok(())
 }
 
-#[rstest]
-#[case::empty(PType::U64, vec![])]
-#[case::single(PType::U64, vec![42])]
-#[case::all_zeros(PType::U64, vec![0; 300])]
-#[case::all_equal(PType::U64, vec![7; 300])]
-#[case::unsorted(PType::U64, small(500, 3, 1))]
-#[case::decreasing(PType::U64, (0..60).rev().collect())]
-#[case::runs(PType::U64, (0..500).map(|i| i / 64 * 3).collect())]
-#[case::u8(PType::U8, small(300, 7, 2))]
-// The 1 takes the sum past 255, so `validate` checks each value, and 255 is the largest that fits.
-#[case::u8_max(PType::U8, (0..41).map(|i| match i { 20 => 255, 21 => 1, _ => 0 }).collect())]
-#[case::u16(PType::U16, small(500, 20, 3))]
-#[case::u32(PType::U32, small(500, 40, 4))]
-// A value of 1,000 that starts 4 bits into a byte, so reading it scans whole 512-bit chunks from an
-// offset.
-#[case::long_value(PType::U16, [vec![3, 1000], vec![0; 68]].concat())]
-fn test_roundtrip(#[case] ptype: PType, #[case] values: Vec<u64>) -> VortexResult<()> {
-    let expected = primitive(ptype, &values);
-    let encoded = encode_as(ptype, &values)?
-        .ok_or_else(|| vortex_err!("{} values did not encode", values.len()))?
-        .into_array();
-    assert_eq!(encoded.dtype(), &DType::Primitive(ptype, NonNullable));
-    assert_arrays_eq!(encoded, expected, &mut SESSION.create_execution_ctx());
-    check_access(&encoded, &expected, 0x5EED)
+#[test]
+fn test_roundtrip() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let cases = [
+        (PType::U64, vec![]),
+        (PType::U64, vec![42]),
+        (PType::U64, vec![0; 300]),
+        (PType::U64, vec![7; 300]),
+        (PType::U64, small(500, 3, 1)),
+        (PType::U64, (0..60).rev().collect()),
+        (PType::U64, (0..500).map(|i| i / 64 * 3).collect()),
+        (PType::U8, small(300, 7, 2)),
+        (
+            PType::U8,
+            (0..41)
+                .map(|i| match i {
+                    20 => 255,
+                    21 => 1,
+                    _ => 0,
+                })
+                .collect(),
+        ),
+        (PType::U16, small(500, 20, 3)),
+        (PType::U32, small(500, 40, 4)),
+        (PType::U16, [vec![3, 1000], vec![0; 68]].concat()),
+    ];
+    for (ptype, values) in cases {
+        let expected = primitive(ptype, &values);
+        let encoded = encode_as(ptype, &values)?
+            .ok_or_else(|| vortex_err!("{} values did not encode", values.len()))?
+            .into_array();
+        assert_eq!(encoded.dtype(), &DType::Primitive(ptype, NonNullable));
+        assert_arrays_eq!(&encoded, &expected, &mut ctx);
+        check_access(&encoded, &expected, 0x5EED)?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -421,4 +438,49 @@ fn test_lazy_slice() -> VortexResult<()> {
     let expected = primitive(PType::U64, &values[100..900]);
     assert_arrays_eq!(sliced, expected, &mut SESSION.create_execution_ctx());
     check_access(&sliced, &expected, 0x51CE)
+}
+
+#[hegel::test(test_cases = 30, print_blob = true)]
+fn test_unary_hegel_encoding_harness(tc: TestCase) {
+    const UNSIGNED_PTYPES: [PType; 4] = [PType::U8, PType::U16, PType::U32, PType::U64];
+
+    let mut ctx = SESSION.create_execution_ctx();
+    let ptype = tc.draw(gs::sampled_from(&UNSIGNED_PTYPES));
+    let len = tc.draw(gs::integers::<usize>().max_value(96));
+    let cap = u64::try_from((ptype.bit_width() - 1).min(24)).vortex_expect("fits u64");
+    let values: Vec<u64> = match tc.draw(gs::integers::<u8>().max_value(2)) {
+        0 => vec![0; len],
+        1 => (0..len)
+            .map(|_| tc.draw(gs::integers::<u64>().max_value(cap.min(3))))
+            .collect(),
+        _ => (0..len)
+            .map(|_| tc.draw(gs::integers::<u64>().max_value(cap)))
+            .collect(),
+    };
+    let canonical_prim = primitive(ptype, &values);
+    let unary = unary_encode(canonical_prim.as_ref().as_::<Primitive>(), &mut ctx)
+        .vortex_expect("unary_encode")
+        .vortex_expect("bounded values must unary-encode");
+
+    // Half the time shift the bit buffer by a non-zero bit offset so sliced-bit paths run too.
+    let encoded = if tc.draw(gs::booleans()) {
+        let bit_offset = tc.draw(gs::integers::<usize>().min_value(1).max_value(15));
+        let shifted: BitBuffer = iter::repeat_n(false, bit_offset)
+            .chain(unary.to_bit_buffer().iter())
+            .collect();
+        Unary::try_new(shifted.slice(bit_offset..), ptype, len)
+            .vortex_expect("shifted unary")
+            .into_array()
+    } else {
+        unary.into_array()
+    };
+
+    check_encoding_roundtrip_and_ops(
+        &tc,
+        &encoded,
+        &canonical_prim.into_array(),
+        &EncodingCheckOptions::default(),
+        &mut ctx,
+    )
+    .vortex_expect("Unary harness check");
 }

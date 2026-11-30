@@ -213,9 +213,11 @@ impl<T: Eq + Hash> Counter<T> for DistinctSet<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::sync::LazyLock;
 
-    use rstest::rstest;
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::dtype::BigCast;
@@ -225,6 +227,7 @@ mod tests {
     use vortex_array::dtype::i256;
     use vortex_array::match_each_decimal_value_type;
     use vortex_array::validity::Validity;
+    use vortex_buffer::BitBuffer;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -239,64 +242,40 @@ mod tests {
         count_distinct_values: true,
     };
 
-    #[rstest]
-    #[case::i64(DecimalArray::new(
-        buffer![5i64, 7, 5, 9, 7],
-        DecimalDType::new(18, 2),
-        Validity::NonNullable,
-        &mut SESSION.create_execution_ctx(),
-    ), 5, 0, 3)]
-    #[case::i128_with_nulls(DecimalArray::new(
-        buffer![1i128 << 100, 3, 1i128 << 100, 4, 3],
-        DecimalDType::new(38, 2),
-        Validity::from_iter([true, true, true, false, false]),
-        &mut SESSION.create_execution_ctx(),
-    ), 3, 2, 2)]
-    #[case::i256(DecimalArray::new(
-        Buffer::copy_from([i256::from_parts(1, 1), i256::from_parts(1, 2), i256::from_parts(1, 1)]),
-        DecimalDType::new(76, 0),
-        Validity::NonNullable,
-        &mut SESSION.create_execution_ctx(),
-    ), 3, 0, 2)]
-    #[case::all_null(DecimalArray::new(
-        buffer![1i32, 2],
-        DecimalDType::new(9, 2),
-        Validity::AllInvalid,
-        &mut SESSION.create_execution_ctx(),
-    ), 0, 2, 0)]
-    fn counts_distinct_valid_values(
-        #[case] array: DecimalArray,
-        #[case] value_count: u32,
-        #[case] null_count: u32,
-        #[case] distinct_count: u32,
-    ) {
-        let mut ctx = SESSION.create_execution_ctx();
-        let stats = DecimalStats::generate_opts(&array, COUNT_DISTINCT, &mut ctx);
-        assert_eq!(stats.value_count(), value_count);
-        assert_eq!(stats.null_count(), null_count);
-        assert_eq!(stats.distinct_count(), Some(distinct_count));
-    }
-
     /// The `i128` and `i256` passes agree with the integer pass on the same values, across chunk
-    /// boundaries, runs and nulls.
-    #[rstest]
-    fn wide_passes_match_integer_pass(
-        #[values(1, 63, 64, 65, 200, 1000)] len: usize,
-        #[values(1, 3, 70)] run_len: usize,
-        #[values(false, true)] nullable: bool,
-        #[values(DecimalType::I128, DecimalType::I256)] wide_type: DecimalType,
-    ) {
+    /// boundaries, runs, nulls, and mid-byte mask offsets.
+    #[hegel::test(test_cases = 30, print_blob = true)]
+    fn test_wide_passes_match_integer_pass(tc: TestCase) {
         let mut ctx = SESSION.create_execution_ctx();
+        let len = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => tc.draw(gs::integers::<usize>().min_value(1).max_value(16)),
+            1 => tc.draw(gs::integers::<usize>().min_value(60).max_value(72)),
+            _ => tc.draw(gs::integers::<usize>().min_value(128).max_value(260)),
+        };
+        let run_len = tc.draw(gs::sampled_from(&[1usize, 3, 70]));
+        let nullable = tc.draw(gs::booleans());
+        let mask_offset = tc.draw(gs::integers::<usize>().max_value(7));
+        let wide_type = if tc.draw(gs::booleans()) {
+            DecimalType::I128
+        } else {
+            DecimalType::I256
+        };
+        let count_distinct = tc.draw(gs::booleans());
+
         let validity = || {
             if nullable {
-                Validity::from_iter((0..len).map(|i| i % 5 != 0 && i % 67 != 3))
+                let bits = (0..len).map(|i| i % 5 != 0 && i % 67 != 3);
+                Validity::from(
+                    BitBuffer::from_iter(iter::repeat_n(false, mask_offset).chain(bits))
+                        .slice(mask_offset..),
+                )
             } else {
                 Validity::NonNullable
             }
         };
-        let values = (0..len)
-            .map(|i| ((i / run_len) % 7) as i64 - 3)
-            .collect::<Vec<_>>();
+        let values: Vec<i64> = (0..len)
+            .map(|i| i64::try_from((i / run_len) % 7).vortex_expect("fits i64") - 3)
+            .collect();
         let decimal = |values_type: DecimalType| {
             match_each_decimal_value_type!(values_type, |T| {
                 DecimalArray::new(
@@ -311,62 +290,83 @@ mod tests {
             })
         };
 
-        let narrow =
-            DecimalStats::generate_opts(&decimal(DecimalType::I64), COUNT_DISTINCT, &mut ctx);
-        let wide = DecimalStats::generate_opts(&decimal(wide_type), COUNT_DISTINCT, &mut ctx);
+        let opts = GenerateStatsOptions {
+            count_distinct_values: count_distinct,
+        };
+        let narrow = DecimalStats::generate_opts(&decimal(DecimalType::I64), opts, &mut ctx);
+        let wide = DecimalStats::generate_opts(&decimal(wide_type), opts, &mut ctx);
         assert_eq!(wide.null_count(), narrow.null_count());
         assert_eq!(wide.value_count(), narrow.value_count());
         assert_eq!(wide.average_run_length(), narrow.average_run_length());
         assert_eq!(wide.distinct_count(), narrow.distinct_count());
     }
 
-    #[rstest]
-    #[case::i64(DecimalArray::new(
-        buffer![1i64, 1, 1, 2, 2, 3, 3, 3],
-        DecimalDType::new(18, 2),
-        Validity::NonNullable,
-        &mut SESSION.create_execution_ctx(),
-    ))]
-    #[case::i256(DecimalArray::new(
-        Buffer::copy_from(
-            [1, 1, 1, 2, 2, 3, 3, 3].map(|v| i256::from_parts(v, 1)),
-        ),
-        DecimalDType::new(76, 2),
-        Validity::NonNullable,
-        &mut SESSION.create_execution_ctx(),
-    ))]
-    #[case::i128(DecimalArray::new(
-        buffer![1i128, 1, 1, 2, 2, 3, 3, 3],
-        DecimalDType::new(38, 2),
-        Validity::NonNullable,
-        &mut SESSION.create_execution_ctx(),
-    ))]
-    fn counts_runs(#[case] array: DecimalArray) {
+    #[test]
+    fn test_decimal_stats_edge_cases() {
         let mut ctx = SESSION.create_execution_ctx();
-        let stats = DecimalStats::generate_opts(&array, COUNT_DISTINCT, &mut ctx);
-        // 8 values in 3 runs.
-        assert_eq!(stats.average_run_length(), Some(2));
-        assert_eq!(stats.distinct_count(), Some(3));
-    }
 
-    #[rstest]
-    #[case::i128(DecimalArray::new(
-        buffer![5i128, 7, 5],
-        DecimalDType::new(38, 2),
-        Validity::NonNullable,
-        &mut SESSION.create_execution_ctx(),
-    ))]
-    #[case::i256(DecimalArray::new(
-        Buffer::copy_from([5, 7, 5].map(|v| i256::from_parts(v, 1))),
-        DecimalDType::new(76, 2),
-        Validity::NonNullable,
-        &mut SESSION.create_execution_ctx(),
-    ))]
-    fn skips_distinct_values_unless_requested(#[case] array: DecimalArray) {
-        let mut ctx = SESSION.create_execution_ctx();
-        let stats = DecimalStats::generate(&array, &mut ctx);
-        assert_eq!(stats.value_count(), 3);
-        assert_eq!(stats.distinct_count(), None);
-        assert_eq!(stats.average_run_length(), None);
+        // Wide i128 with nulls and distinct values above i64.
+        let i128_arr = DecimalArray::new(
+            buffer![1i128 << 100, 3, 1i128 << 100, 4, 3],
+            DecimalDType::new(38, 2),
+            Validity::from_iter([true, true, true, false, false]),
+            &mut ctx,
+        );
+        let stats = DecimalStats::generate_opts(&i128_arr, COUNT_DISTINCT, &mut ctx);
+        assert_eq!(
+            (
+                stats.value_count(),
+                stats.null_count(),
+                stats.distinct_count()
+            ),
+            (3, 2, Some(2))
+        );
+        let no_distinct = DecimalStats::generate(&i128_arr, &mut ctx);
+        assert_eq!(
+            (
+                no_distinct.value_count(),
+                no_distinct.distinct_count(),
+                no_distinct.average_run_length()
+            ),
+            (3, None, None)
+        );
+
+        // Wide i256 with high-limb differences and runs.
+        let i256_arr = DecimalArray::new(
+            Buffer::copy_from([1, 1, 1, 2, 2, 3, 3, 3].map(|v| i256::from_parts(v, 1))),
+            DecimalDType::new(76, 2),
+            Validity::NonNullable,
+            &mut ctx,
+        );
+        let stats = DecimalStats::generate_opts(&i256_arr, COUNT_DISTINCT, &mut ctx);
+        assert_eq!(
+            (stats.distinct_count(), stats.average_run_length()),
+            (Some(3), Some(2))
+        );
+        let no_distinct = DecimalStats::generate(&i256_arr, &mut ctx);
+        assert_eq!(
+            (
+                no_distinct.distinct_count(),
+                no_distinct.average_run_length()
+            ),
+            (None, None)
+        );
+
+        // All-null array.
+        let all_null = DecimalArray::new(
+            buffer![1i32, 2],
+            DecimalDType::new(9, 2),
+            Validity::AllInvalid,
+            &mut ctx,
+        );
+        let stats = DecimalStats::generate_opts(&all_null, COUNT_DISTINCT, &mut ctx);
+        assert_eq!(
+            (
+                stats.value_count(),
+                stats.null_count(),
+                stats.distinct_count()
+            ),
+            (0, 2, Some(0))
+        );
     }
 }

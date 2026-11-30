@@ -11292,6 +11292,7 @@ version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
  "enum-iterator",
+ "hegeltest",
  "insta",
  "itertools 0.14.0",
  "mimalloc",
@@ -11421,6 +11422,7 @@ name = "vortex-compressor"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "parking_lot 0.12.5",
@@ -11672,6 +11674,7 @@ name = "vortex-elias-fano"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "prost 0.14.6",
@@ -12120,6 +12123,7 @@ name = "vortex-onpair"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "onpair",
@@ -12533,7 +12537,7 @@ dependencies = [
 name = "vortex-zigzag"
 version = "0.1.0"
 dependencies = [
- "num-traits",
+ "hegeltest",
  "rstest",
  "vortex-array",
  "vortex-buffer",
