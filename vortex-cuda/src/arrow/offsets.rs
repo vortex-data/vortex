@@ -113,3 +113,48 @@ pub(super) async fn read_offset_summary(
     let summary = Buffer::<u32>::from_byte_buffer(summary.try_to_host()?.await?);
     Ok([summary[0], summary[1]])
 }
+
+/// Validate an Arrow `i32` list offsets buffer on the active CUDA stream.
+///
+/// Checks that every offset is non-negative, monotonically non-decreasing, and at most
+/// `elements_len`, reading back only a 4-byte validation status word to the host.
+pub(crate) async fn validate_i32_list_offsets(
+    offsets: &BufferHandle,
+    list_len: usize,
+    elements_len: usize,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<()> {
+    let offsets_len = list_len
+        .checked_add(1)
+        .ok_or_else(|| vortex_err!("Arrow list offset count overflow"))?;
+    let offsets_view = offsets.cuda_view::<i32>()?;
+    vortex_ensure_eq!(
+        offsets_view.len(),
+        offsets_len,
+        "ListArray must have one more offset than lists"
+    );
+
+    let mut status = ctx.device_alloc::<u32>(1)?;
+    ctx.stream()
+        .memset_zeros(&mut status)
+        .map_err(|err| vortex_err!("Failed to zero Arrow list offset status buffer: {err}"))?;
+    let offsets_len_u64 = u64::try_from(offsets_len)?;
+    let elements_len_u64 = u64::try_from(elements_len)?;
+    let kernel = ctx.load_function_with_suffixes("arrow_offsets", &["validate", "list"])?;
+    ctx.launch_kernel(&kernel, offsets_len, |args| {
+        args.arg(&offsets_view)
+            .arg(&mut status)
+            .arg(&offsets_len_u64)
+            .arg(&elements_len_u64);
+    })?;
+
+    let status_buf = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(status)?));
+    let status = Buffer::<u32>::from_byte_buffer(status_buf.try_to_host()?.await?)[0];
+    match status {
+        0 => Ok(()),
+        1 => vortex_bail!("List offsets must be non-negative"),
+        2 => vortex_bail!("List offsets must be monotonically non-decreasing"),
+        3 => vortex_bail!("List offset exceeds elements length {elements_len}"),
+        status => vortex_bail!("unexpected Arrow list offset validation status {status}"),
+    }
+}

@@ -1059,7 +1059,7 @@ async fn export_list(
     } = array.into_data_parts();
 
     let (validity_buffer, null_count) = export_arrow_validity_buffer(validity, len, 0, ctx).await?;
-    let offsets_buffer = export_arrow_list_offsets(offsets, ctx).await?;
+    let offsets_buffer = export_arrow_list_offsets(offsets, len, elements.len(), ctx).await?;
     export_list_layout(
         elements,
         len,
@@ -1204,11 +1204,21 @@ fn fixed_size_list_offsets(
     )?)))
 }
 
-/// Return Arrow Device `List` offsets as an `i32` device buffer.
+/// Return validated Arrow Device `List` offsets as an `i32` device buffer.
 async fn export_arrow_list_offsets(
     offsets: ArrayRef,
+    list_len: usize,
+    elements_len: usize,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<BufferHandle> {
+    let expected_len = list_len
+        .checked_add(1)
+        .ok_or_else(|| vortex_err!("Arrow list offset count overflow"))?;
+    vortex_ensure_eq!(
+        offsets.len(),
+        expected_len,
+        "ListArray must have one more offset than lists"
+    );
     let offsets = if offsets.dtype().as_ptype() == PType::I32 {
         offsets
     } else {
@@ -1226,7 +1236,9 @@ async fn export_arrow_list_offsets(
         "list offsets cast to i32 produced an unexpected ptype"
     );
 
-    ctx.ensure_on_device(buffer)
+    let offsets_buffer = ctx.ensure_on_device(buffer)?;
+    super::offsets::validate_i32_list_offsets(&offsets_buffer, list_len, elements_len, ctx).await?;
+    Ok(offsets_buffer)
 }
 
 async fn export_struct(
@@ -2575,6 +2587,35 @@ mod tests {
             err.to_string()
                 .contains("offsets exceed i32 range required by Arrow Binary")
         );
+
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_export_list_rejects_malformed_offsets() -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
+            .vortex_expect("failed to create execution context");
+
+        for bad_offsets in [
+            vec![-1i32, 1, 2, 5],
+            vec![0i32, 3, 1, 5],
+            vec![0i32, 2, 99, 100],
+            vec![-1i32],
+            vec![6i32],
+        ] {
+            let elements = PrimitiveArray::from_iter(0i32..5).into_array();
+            let offsets = PrimitiveArray::from_iter(bad_offsets).into_array();
+            // SAFETY: structural invariants hold; offset values are intentionally malformed.
+            let array =
+                unsafe { ListArray::new_unchecked(elements, offsets, Validity::NonNullable) }
+                    .into_array();
+            assert!(
+                array
+                    .export_device_array_with_schema(&mut ctx)
+                    .await
+                    .is_err()
+            );
+        }
 
         Ok(())
     }

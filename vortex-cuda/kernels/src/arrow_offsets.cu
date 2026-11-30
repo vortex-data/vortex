@@ -56,6 +56,34 @@ arrow_offsets_validate(const int32_t *__restrict offsets, uint32_t *offset_summa
     }
 }
 
+// Validate untrusted Arrow i32 list offsets on the device: non-negative, monotonically
+// non-decreasing, and bounded by elements_len.
+extern "C" __global__ void arrow_offsets_validate_list(const int32_t *__restrict offsets,
+                                                       uint32_t *status,
+                                                       uint64_t offsets_len,
+                                                       uint64_t elements_len) {
+    const uint64_t elements_per_block = (uint64_t)blockDim.x * ELEMENTS_PER_THREAD;
+    const uint64_t block_start = (uint64_t)blockIdx.x * elements_per_block;
+    const uint64_t block_stop = min(block_start + elements_per_block, offsets_len);
+    for (uint64_t idx = block_start + threadIdx.x; idx < block_stop; idx += blockDim.x) {
+        const int32_t curr = offsets[idx];
+        if (curr < 0) {
+            atomicMax(status, 1u);
+            continue;
+        }
+        if (static_cast<uint64_t>(curr) > elements_len) {
+            atomicMax(status, 3u);
+            continue;
+        }
+        if (idx + 1 < offsets_len) {
+            const int32_t next = offsets[idx + 1];
+            if (next >= 0 && next < curr) {
+                atomicMax(status, 2u);
+            }
+        }
+    }
+}
+
 GENERATE_FROM_LENGTHS_KERNEL(i8, int8_t, true)
 GENERATE_FROM_LENGTHS_KERNEL(i16, int16_t, true)
 GENERATE_FROM_LENGTHS_KERNEL(i32, int32_t, true)
