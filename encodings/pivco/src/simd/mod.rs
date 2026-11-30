@@ -3,25 +3,158 @@
 // SPDX-FileCopyrightText: 2026 Marcin Żukowski
 // SPDX-FileComment: Derived from pivco-huffman at commit 16b48fcf at https://github.com/MarcinZukowski/pivco-huffman
 
-//! Scalar bottom-up wavelet-tree merge, flat-subtree unpack/pack, popcount, and top-down encoder
-//! partition kernels.
-//!
-//! SIMD decode and encode specializations live in follow-up modules behind these same entrypoints.
+//! SIMD bottom-up wavelet-tree decode merge, flat-subtree unpack, and popcount kernels adapted
+//! from Marcin Żukowski's Apache-2.0 `pivco-huffman` (`src/prims/`):
+//! - `aarch64` NEON: 64B/iter `vcntq` popcount (`vaddlvq_u16` widened sum), 1-iter
+//!   software-pipelined `SABD` two-table `vqtbl2q` merges with 8B residue, table-free D=1
+//!   `vqtbl1q` `merge_cst_cst`, and pair-gather SIMD flat unpack (`D in 2..=6`).
+//! - `x86_64` runtime-dispatched (cached once via `LazyLock`):
+//!   * `AVX2` (`+ POPCNT`): 32B/step two-table `PSHUFB`-complement + OR merges, table-free
+//!     `vpblendvb` `merge_cst_cst`, and SIMD flat unpack (`D in 2..=6`).
+//! - Portable scalar fallbacks on all other targets and for encoder kernels.
 
 #![expect(clippy::cast_possible_truncation)]
 
-/// Trailing readable slack bytes reserved behind child merge buffers so vector loads in SIMD
-/// follow-ups never read out of bounds.
+/// Trailing readable slack bytes required behind child merge buffers so 16-byte NEON/AVX2
+/// vector loads never read out of bounds or drop out of the fast loop.
 pub(crate) const MERGE_OVERREAD: usize = 16;
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[repr(align(16))]
-struct AlignedU8Table8([[u8; 8]; 256]);
+pub(super) struct AlignedI8Table(pub(super) [[i8; 16]; 256]);
+
+#[cfg(target_arch = "x86_64")]
+#[repr(align(16))]
+pub(crate) struct AlignedU8Table16(pub(crate) [[u8; 16]; 256]);
+
+#[repr(align(16))]
+pub(crate) struct AlignedU8Table8(pub(crate) [[u8; 8]; 256]);
+
+/// Low-byte shuffle table for NEON 2-source 16-byte merge (`src = {R16, L16}`), folded with
+/// [`G_MERGE_SHUF1`] via `vabdq_s8(|shuf0 - shuf1|)`.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+pub(super) static G_MERGE_SHUF0: AlignedI8Table = build_merge_shuf0();
+
+/// High-byte shuffle table for NEON 2-source 16-byte merge (`src = {R16, L16}`).
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+pub(super) static G_MERGE_SHUF1: AlignedI8Table = build_merge_shuf1();
+
+/// Low-byte shuffle table for `x86_64` AVX2 PSHUFB-complement + OR merge (`x86.h:120`):
+/// bytes `0..8` hold `r_idx` (for bit=1) or `255 - l_idx` (for bit=0, MSB=1 zeroes in `pshufb`);
+/// bytes `8..16` replicate `popcnt(m_lo)`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) static X86_MERGE_SHUF0: AlignedU8Table16 = build_x86_merge_shuf0();
+
+/// High-byte shuffle table for `x86_64` AVX2 PSHUFB-complement + OR merge (`x86.h:121`):
+/// bytes `0..8` hold `r_idx` (for bit=1) or `247 - l_idx` (for bit=0); adding `popcnt(m_lo)` yields
+/// `pop + r_idx` for bit=1 and `255 - ((8 - pop) + l_idx)` for bit=0 so `^ 0xFF` indexes `L16`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) static X86_MERGE_SHUF1: AlignedU8Table8 = build_x86_merge_shuf1();
 
 /// Expands 1 byte (`8` bits) into `8` mask bytes (`0xFF` if bit is `1`, `0x00` if `0`).
 static MERGE_BITS_TAB: AlignedU8Table8 = build_merge_bits_tab();
 
-/// Precomputed byte popcount table (`0..=8`).
-static POPCNT8: [u8; 256] = build_popcnt8();
+/// Precomputed byte popcount table (`0..=8`), avoiding GPR->SIMD round-trips on `aarch64`.
+pub(super) static POPCNT8: [u8; 256] = build_popcnt8();
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const fn build_merge_shuf0() -> AlignedI8Table {
+    let mut tab = [[0i8; 16]; 256];
+    let mut mask = 0usize;
+    while mask < 256 {
+        let mut pop = 0i8;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if ((mask >> bit) & 1) != 0 {
+                tab[mask][bit] = pop;
+                pop += 1;
+            } else {
+                tab[mask][bit] = -16 - (bit as i8) + pop;
+            }
+            bit += 1;
+        }
+        let mut hi = 8usize;
+        while hi < 16 {
+            tab[mask][hi] = pop;
+            hi += 1;
+        }
+        mask += 1;
+    }
+    AlignedI8Table(tab)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const fn build_merge_shuf1() -> AlignedI8Table {
+    let mut tab = [[0i8; 16]; 256];
+    let mut mask = 0usize;
+    while mask < 256 {
+        let mut pop = 0i8;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if ((mask >> bit) & 1) != 0 {
+                tab[mask][bit + 8] = -pop;
+                pop += 1;
+            } else {
+                let val = -16 - (bit as i8) + pop;
+                tab[mask][bit + 8] = 8 - val;
+            }
+            bit += 1;
+        }
+        mask += 1;
+    }
+    AlignedI8Table(tab)
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn build_x86_merge_shuf0() -> AlignedU8Table16 {
+    let mut tab = [[0u8; 16]; 256];
+    let mut mask = 0usize;
+    while mask < 256 {
+        let mut rset = 0u8;
+        let mut rclr = 0u8;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if ((mask >> bit) & 1) != 0 {
+                tab[mask][bit] = rset;
+                rset += 1;
+            } else {
+                tab[mask][bit] = 255u8 - rclr;
+                rclr += 1;
+            }
+            bit += 1;
+        }
+        let mut hi = 8usize;
+        while hi < 16 {
+            tab[mask][hi] = rset;
+            hi += 1;
+        }
+        mask += 1;
+    }
+    AlignedU8Table16(tab)
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn build_x86_merge_shuf1() -> AlignedU8Table8 {
+    let mut tab = [[0u8; 8]; 256];
+    let mut mask = 0usize;
+    while mask < 256 {
+        let mut rset = 0u8;
+        let mut rclr = 0u8;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if ((mask >> bit) & 1) != 0 {
+                tab[mask][bit] = rset;
+                rset += 1;
+            } else {
+                tab[mask][bit] = 247u8 - rclr;
+                rclr += 1;
+            }
+            bit += 1;
+        }
+        mask += 1;
+    }
+    AlignedU8Table8(tab)
+}
 
 const fn build_merge_bits_tab() -> AlignedU8Table8 {
     let mut tab = [[0u8; 8]; 256];
@@ -50,6 +183,22 @@ const fn build_popcnt8() -> [u8; 256] {
 /// Counts set bits in the first `k` bits of `bm`.
 #[inline]
 pub(crate) fn popcount_bits(bm: &[u8], k: usize) -> usize {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // `popcount_bits_neon` accumulates into 8 `u16` lanes (each <= 65,535 -> safe up to
+        // 524,280 bits) and widens horizontally via `vaddlvq_u16` (`u32`).
+        if (128..=524_280).contains(&k) && bm.len() >= k.div_ceil(8) {
+            // SAFETY: `cfg` guarantees NEON; `bm` has at least `ceil(k/8)` bytes.
+            return unsafe { neon::popcount_bits_neon(bm, k) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if k >= 64 && bm.len() >= k.div_ceil(8) && x86::features().popcnt {
+            // SAFETY: Runtime CPUID verified `popcnt`.
+            return unsafe { x86::popcount_bits_x86(bm, k) };
+        }
+    }
     popcount_bits_scalar(bm, k)
 }
 
@@ -72,9 +221,52 @@ pub(crate) fn popcount_bits_scalar(bm: &[u8], k: usize) -> usize {
     sum
 }
 
+/// Raw-pointer inner dispatcher for 2-way merge (`left` and `right` may alias `out`'s tail
+/// strictly at or after the write cursor, i.e., `side_offset + consumed >= idx`).
+///
+/// # Safety
+/// - `out_ptr` must be valid for writes of `k` bytes.
+/// - `l_base` must be valid for reads of `l_len` bytes, and `l_len >= k - popcount(bm, k)`.
+/// - `r_base` must be valid for reads of `r_len` bytes, and `r_len >= popcount(bm, k)`.
+/// - `bm.len() * 8 >= k`.
+/// - If either `l_base` or `r_base` aliases `out_ptr`, it must be derived from `out_ptr` at an
+///   offset `>= k_other` so writes at `idx` never overwrite unread bytes.
+#[inline]
+unsafe fn merge_vec_vec_raw(
+    bm: &[u8],
+    k: usize,
+    l_base: *const u8,
+    l_len: usize,
+    r_base: *const u8,
+    r_len: usize,
+    out_ptr: *mut u8,
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if l_len >= 16 && r_len >= 16 {
+            // SAFETY: Preconditions guarantee valid ranges and `cfg` guarantees NEON.
+            unsafe { neon::merge_vec_vec_neon(bm, k, l_base, l_len, r_base, r_len, out_ptr) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if l_len >= 16 && r_len >= 16 {
+            let feats = x86::features();
+            if feats.avx2 && feats.popcnt {
+                // SAFETY: Runtime CPUID verified `avx2+popcnt`.
+                unsafe { x86::merge_vec_vec_avx2(bm, k, l_base, l_len, r_base, r_len, out_ptr) };
+                return;
+            }
+        }
+    }
+    // SAFETY: Preconditions guarantee all reads/writes stay in bounds.
+    unsafe { merge_vec_vec_tail_raw(bm, 0, k, l_base, 0, r_base, 0, out_ptr) };
+}
+
 #[inline]
 #[expect(clippy::too_many_arguments)]
-unsafe fn merge_vec_vec_tail_raw(
+pub(super) unsafe fn merge_vec_vec_tail_raw(
     bm: &[u8],
     mut idx: usize,
     k: usize,
@@ -99,6 +291,26 @@ unsafe fn merge_vec_vec_tail_raw(
     }
 }
 
+/// Bottom-up 2-way merge where both `left` and `right` are disjoint decoded symbol buffers.
+#[cfg(test)]
+#[inline]
+pub(crate) fn merge_vec_vec(bm: &[u8], k: usize, left: &[u8], right: &[u8], out: &mut [u8]) {
+    let out = &mut out[..k];
+    assert!(bm.len() * 8 >= k, "bitmap too short for k={k}");
+    // SAFETY: Disjoint slices; `out` has length `k`; callers guarantee `left`/`right` cover counts.
+    unsafe {
+        merge_vec_vec_raw(
+            bm,
+            k,
+            left.as_ptr(),
+            left.len(),
+            right.as_ptr(),
+            right.len(),
+            out.as_mut_ptr(),
+        );
+    }
+}
+
 /// In-place 2-way merge where `left` resides at `buf[k_right..]` (`k_right == popcount(bm, k)`)
 /// and `right` is a separate buffer, writing the merged `k` symbols to `buf[..k]`.
 ///
@@ -119,13 +331,14 @@ pub(crate) unsafe fn merge_vec_vec_in_place_left(
         "in-place left buffer too short"
     );
     debug_assert_eq!(k_right, popcount_bits(bm, k));
+    let l_len = buf.len() - k_right;
     let out_ptr = buf.as_mut_ptr();
     // SAFETY: Caller guarantees `k_right == popcount(bm, k)`; `right.len() >= k_right` and
     // `l_base` is derived from `out_ptr` at offset `k_right`, so at every step
     // `k_right + lc >= idx` and writes to `out_ptr[..idx]` never overtake reads from `l_base`.
     unsafe {
         let l_base = out_ptr.add(k_right).cast_const();
-        merge_vec_vec_tail_raw(bm, 0, k, l_base, 0, right.as_ptr(), 0, out_ptr);
+        merge_vec_vec_raw(bm, k, l_base, l_len, right.as_ptr(), right.len(), out_ptr);
     }
 }
 
@@ -149,18 +362,59 @@ pub(crate) unsafe fn merge_vec_vec_in_place_right(
         "in-place right buffer too short"
     );
     debug_assert_eq!(k_left, k - popcount_bits(bm, k));
+    let r_len = buf.len() - k_left;
     let out_ptr = buf.as_mut_ptr();
     // SAFETY: Caller guarantees `k_left == k - popcount(bm, k)`; `left.len() >= k_left` and
     // `r_base` is derived from `out_ptr` at offset `k_left`, so at every step
     // `k_left + rc >= idx` and writes to `out_ptr[..idx]` never overtake reads from `r_base`.
     unsafe {
         let r_base = out_ptr.add(k_left).cast_const();
-        merge_vec_vec_tail_raw(bm, 0, k, left.as_ptr(), 0, r_base, 0, out_ptr);
+        merge_vec_vec_raw(bm, k, left.as_ptr(), left.len(), r_base, r_len, out_ptr);
     }
 }
 
+/// Raw-pointer inner dispatcher for constant-plus-vector merge:
+/// - `INVERT == false`: `0 -> cst_sym`, `1 -> vec_buf` (`merge_cst_vec`)
+/// - `INVERT == true`:  `0 -> vec_buf`, `1 -> cst_sym` (`merge_vec_cst`)
+///
+/// # Safety
+/// Same bounds and in-place tail-aliasing invariants as [`merge_vec_vec_raw`].
 #[inline]
-unsafe fn merge_cst_side_tail_raw<const INVERT: bool>(
+unsafe fn merge_cst_side_raw<const INVERT: bool>(
+    bm: &[u8],
+    k: usize,
+    cst_sym: u8,
+    v_base: *const u8,
+    v_len: usize,
+    out_ptr: *mut u8,
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if v_len >= 16 {
+            // SAFETY: Preconditions guarantee valid ranges and `cfg` guarantees NEON.
+            unsafe { neon::merge_cst_side_neon::<INVERT>(bm, k, cst_sym, v_base, v_len, out_ptr) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if v_len >= 16 {
+            let feats = x86::features();
+            if feats.avx2 && feats.popcnt {
+                // SAFETY: Runtime CPUID verified `avx2+popcnt`.
+                unsafe {
+                    x86::merge_cst_side_avx2::<INVERT>(bm, k, cst_sym, v_base, v_len, out_ptr);
+                }
+                return;
+            }
+        }
+    }
+    // SAFETY: Preconditions guarantee all reads/writes stay in bounds.
+    unsafe { merge_cst_side_tail_raw::<INVERT>(bm, 0, k, cst_sym, v_base, 0, out_ptr) };
+}
+
+#[inline]
+pub(super) unsafe fn merge_cst_side_tail_raw<const INVERT: bool>(
     bm: &[u8],
     mut idx: usize,
     k: usize,
@@ -184,6 +438,25 @@ unsafe fn merge_cst_side_tail_raw<const INVERT: bool>(
     }
 }
 
+/// Bottom-up merge where `left` is a constant leaf symbol `left_sym` and `right` is a decoded buffer.
+#[cfg(test)]
+#[inline]
+pub(crate) fn merge_cst_vec(bm: &[u8], k: usize, left_sym: u8, right: &[u8], out: &mut [u8]) {
+    let out = &mut out[..k];
+    assert!(bm.len() * 8 >= k, "bitmap too short for k={k}");
+    // SAFETY: Disjoint slices and `out` has length `k`.
+    unsafe {
+        merge_cst_side_raw::<false>(
+            bm,
+            k,
+            left_sym,
+            right.as_ptr(),
+            right.len(),
+            out.as_mut_ptr(),
+        );
+    }
+}
+
 /// In-place `merge_cst_vec` where `right` resides at `buf[k_left..]` (`k_left == k - k_right`).
 ///
 /// # Safety
@@ -203,12 +476,32 @@ pub(crate) unsafe fn merge_cst_vec_in_place(
         "in-place cst_vec buffer too short"
     );
     debug_assert_eq!(k_left, k - popcount_bits(bm, k));
+    let v_len = buf.len() - k_left;
     let out_ptr = buf.as_mut_ptr();
     // SAFETY: Caller guarantees `k_left == k - popcount(bm, k)`; `v_base` is derived from
     // `out_ptr` at offset `k_left` so `k_left + rc >= idx`.
     unsafe {
         let v_base = out_ptr.add(k_left).cast_const();
-        merge_cst_side_tail_raw::<false>(bm, 0, k, left_sym, v_base, 0, out_ptr);
+        merge_cst_side_raw::<false>(bm, k, left_sym, v_base, v_len, out_ptr);
+    }
+}
+
+/// Bottom-up merge where `left` is a decoded buffer and `right` is a constant leaf symbol `right_sym`.
+#[cfg(test)]
+#[inline]
+pub(crate) fn merge_vec_cst(bm: &[u8], k: usize, left: &[u8], right_sym: u8, out: &mut [u8]) {
+    let out = &mut out[..k];
+    assert!(bm.len() * 8 >= k, "bitmap too short for k={k}");
+    // SAFETY: Disjoint slices and `out` has length `k`.
+    unsafe {
+        merge_cst_side_raw::<true>(
+            bm,
+            k,
+            right_sym,
+            left.as_ptr(),
+            left.len(),
+            out.as_mut_ptr(),
+        );
     }
 }
 
@@ -231,12 +524,13 @@ pub(crate) unsafe fn merge_vec_cst_in_place(
         "in-place vec_cst buffer too short"
     );
     debug_assert_eq!(k_right, popcount_bits(bm, k));
+    let v_len = buf.len() - k_right;
     let out_ptr = buf.as_mut_ptr();
     // SAFETY: Caller guarantees `k_right == popcount(bm, k)`; `v_base` is derived from
     // `out_ptr` at offset `k_right` so `k_right + lc >= idx`.
     unsafe {
         let v_base = out_ptr.add(k_right).cast_const();
-        merge_cst_side_tail_raw::<true>(bm, 0, k, right_sym, v_base, 0, out_ptr);
+        merge_cst_side_raw::<true>(bm, k, right_sym, v_base, v_len, out_ptr);
     }
 }
 
@@ -245,6 +539,21 @@ pub(crate) unsafe fn merge_vec_cst_in_place(
 pub(crate) fn merge_cst_cst(bm: &[u8], k: usize, left_sym: u8, right_sym: u8, out: &mut [u8]) {
     let out = &mut out[..k];
     assert!(bm.len() * 8 >= k, "bitmap too short for k={k}");
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `cfg` guarantees NEON; `bm` covers all `k` bits and `out.len() == k`.
+        unsafe { neon::merge_cst_cst_neon(bm, k, left_sym, right_sym, out) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86::features().avx2 {
+            // SAFETY: Runtime CPUID verified `avx2` and `out.len() == k`.
+            unsafe { x86::merge_cst_cst_avx2(bm, k, left_sym, right_sym, out) };
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
     merge_cst_cst_scalar(bm, k, left_sym, right_sym, out);
 }
 
@@ -272,16 +581,145 @@ pub(crate) fn merge_cst_cst_scalar(
     }
 }
 
+#[cfg(test)]
+#[inline]
+pub(crate) fn merge_vec_vec_scalar(bm: &[u8], k: usize, left: &[u8], right: &[u8], out: &mut [u8]) {
+    let out = &mut out[..k];
+    // SAFETY: Disjoint slices and `out.len() == k`.
+    unsafe {
+        merge_vec_vec_tail_raw(
+            bm,
+            0,
+            k,
+            left.as_ptr(),
+            0,
+            right.as_ptr(),
+            0,
+            out.as_mut_ptr(),
+        );
+    }
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn merge_cst_vec_scalar(
+    bm: &[u8],
+    k: usize,
+    left_sym: u8,
+    right: &[u8],
+    out: &mut [u8],
+) {
+    let out = &mut out[..k];
+    // SAFETY: Disjoint slices and `out.len() == k`.
+    unsafe {
+        merge_cst_side_tail_raw::<false>(bm, 0, k, left_sym, right.as_ptr(), 0, out.as_mut_ptr());
+    }
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn merge_vec_cst_scalar(
+    bm: &[u8],
+    k: usize,
+    left: &[u8],
+    right_sym: u8,
+    out: &mut [u8],
+) {
+    let out = &mut out[..k];
+    // SAFETY: Disjoint slices and `out.len() == k`.
+    unsafe {
+        merge_cst_side_tail_raw::<true>(bm, 0, k, right_sym, left.as_ptr(), 0, out.as_mut_ptr());
+    }
+}
+
 /// Unpacks `n` packed `d`-bit codes (`d in 2..=6`) from `packed` through `c2s[0..(1<<d)]` into `out[..n]`.
 #[inline]
 pub(crate) fn unpack_flat_codes(d: u8, n: usize, packed: &[u8], c2s: &[u8; 64], out: &mut [u8]) {
     let out = &mut out[..n];
     debug_assert!((2..=6).contains(&d));
-    unpack_flat_tail_scalar(usize::from(d), 0, n, packed, c2s, out);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if packed.len() >= (n * usize::from(d)).div_ceil(8) {
+            match d {
+                2 if n >= 16 => {
+                    // SAFETY: `aarch64` provides NEON, `out.len() == n`, `packed` covers `n` codes.
+                    unsafe { neon::unpack_flat_d2_neon(n, packed, c2s, out) };
+                    return;
+                }
+                3 if n >= 8 => {
+                    // SAFETY: `aarch64` provides NEON, `out.len() == n`, `packed` covers `n` codes.
+                    unsafe { neon::unpack_flat_d3_neon(n, packed, c2s, out) };
+                    return;
+                }
+                4 if n >= 16 => {
+                    // SAFETY: `aarch64` provides NEON, `out.len() == n`, `packed` covers `n` codes.
+                    unsafe { neon::unpack_flat_d4_neon(n, packed, c2s, out) };
+                    return;
+                }
+                5 if n >= 8 => {
+                    // SAFETY: `aarch64` provides NEON, `out.len() == n`, `packed` covers `n` codes.
+                    unsafe { neon::unpack_flat_d5_neon(n, packed, c2s, out) };
+                    return;
+                }
+                6 if n >= 8 => {
+                    // SAFETY: `aarch64` provides NEON, `out.len() == n`, `packed` covers `n` codes.
+                    unsafe { neon::unpack_flat_d6_neon(n, packed, c2s, out) };
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if packed.len() >= (n * usize::from(d)).div_ceil(8) && x86::features().avx2 {
+            match d {
+                2 if n >= 16 => {
+                    // SAFETY: Runtime CPUID verified `avx2` and `out.len() == n`.
+                    unsafe { x86::unpack_flat_d2_avx2(n, packed, c2s, out) };
+                    return;
+                }
+                3 if n >= 16 => {
+                    // SAFETY: Runtime CPUID verified `avx2` and `out.len() == n`.
+                    unsafe { x86::unpack_flat_d3_avx2(n, packed, c2s, out) };
+                    return;
+                }
+                4 if n >= 64 => {
+                    // SAFETY: Runtime CPUID verified `avx2` and `out.len() == n`.
+                    unsafe { x86::unpack_flat_d4_avx2(n, packed, c2s, out) };
+                    return;
+                }
+                5 if n >= 16 => {
+                    // SAFETY: Runtime CPUID verified `avx2` and `out.len() == n`.
+                    unsafe { x86::unpack_flat_d5_avx2(n, packed, c2s, out) };
+                    return;
+                }
+                6 if n >= 16 => {
+                    // SAFETY: Runtime CPUID verified `avx2` and `out.len() == n`.
+                    unsafe { x86::unpack_flat_d6_avx2(n, packed, c2s, out) };
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    unpack_flat_codes_scalar(d, n, packed, c2s, out);
 }
 
 #[inline]
-fn unpack_flat_tail_scalar(
+pub(crate) fn unpack_flat_codes_scalar(
+    depth: u8,
+    len: usize,
+    packed: &[u8],
+    c2s: &[u8; 64],
+    out: &mut [u8],
+) {
+    unpack_flat_tail_scalar(usize::from(depth), 0, len, packed, c2s, out);
+}
+
+#[inline]
+pub(super) fn unpack_flat_tail_scalar(
     depth: usize,
     mut idx: usize,
     len: usize,
@@ -449,3 +887,8 @@ fn pack_flat_codes_tail_scalar(
         out[byte_idx] = acc as u8;
     }
 }
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
+#[cfg(target_arch = "x86_64")]
+mod x86;
