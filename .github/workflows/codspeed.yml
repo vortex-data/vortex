@@ -402,13 +402,13 @@ jobs:
             ${{ steps.select.outputs.packages }} ${{ steps.select.outputs.benches }}
       - name: Package benchmark executables
         if: needs.changes.outputs.run-codspeed-walltime == 'true'
-        run: tar -C target -I 'zstd -T0 -3' -cf codspeed-cpu-benchmarks.tar.zst codspeed
+        run: tar -C target -I 'zstd -T0 -3' -cf codspeed-cpu-benchmarks-${{ matrix.features }}.tar.zst codspeed
       - name: Upload benchmark executables
         if: needs.changes.outputs.run-codspeed-walltime == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: codspeed-cpu-benchmarks-${{ matrix.features }}
-          path: codspeed-cpu-benchmarks.tar.zst
+          path: codspeed-cpu-benchmarks-${{ matrix.features }}.tar.zst
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
@@ -443,12 +443,14 @@ jobs:
       - parallel:
           - uses: ./.github/actions/setup-prebuild
           - uses: ./.github/actions/system-info
-          # A pattern download puts each artifact in a directory named after it.
+          # Each tarball is named after its features, so the downloads can share one directory.
+          # Without merging, one match lands directly in `path` and several in subdirectories.
           - name: Download benchmark executables
             uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
             with:
               pattern: ${{ matrix.artifacts }}
               path: codspeed-artifacts
+              merge-multiple: true
       - parallel:
           - name: Install Codspeed
             uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
@@ -462,7 +464,7 @@ jobs:
               for features in $FEATURES; do
                 mkdir -p "target-$features"
                 tar -C "target-$features" --zstd \
-                  -xf "codspeed-artifacts/codspeed-cpu-benchmarks-$features/codspeed-cpu-benchmarks.tar.zst"
+                  -xf "codspeed-artifacts/codspeed-cpu-benchmarks-$features.tar.zst"
               done
       # Pinning clocks and reserving CPUs only pays off for walltime measurements, so this
       # runs here but not in the simulation job. It must come after setup, which itself
