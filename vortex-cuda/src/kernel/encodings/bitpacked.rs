@@ -204,7 +204,7 @@ where
     let device_patches = if let Some(patches) = patches {
         let mut device_patches = load_device_patches(&patches, ctx).await?;
         if let Some(range) = patch_range {
-            slice_device_patches(range, &mut device_patches).await?;
+            slice_device_patches(range, &mut device_patches);
         }
         Some(device_patches)
     } else {
