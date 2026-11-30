@@ -12,8 +12,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.apache.spark.sql.catalyst.expressions.SpecializedGetters;
-import org.apache.spark.sql.catalyst.expressions.variant.VariantGet$;
-import org.apache.spark.sql.execution.datasources.VariantMetadata$;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.VariantType$;
 import org.apache.spark.sql.types.VariantType;
