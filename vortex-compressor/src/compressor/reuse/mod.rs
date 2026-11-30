@@ -145,7 +145,11 @@ enum Step {
 }
 
 impl PlanReuse {
-    /// Creates an empty plan cache, rejecting ratio deviations outside `[0, 1)`.
+    /// Creates an empty plan cache with the given options.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`PlanReuseOptions::max_ratio_deviation`] is outside `[0, 1)`.
     pub fn try_new(options: PlanReuseOptions) -> VortexResult<Self> {
         vortex_ensure!(
             (0.0..1.0).contains(&options.max_ratio_deviation),
