@@ -264,8 +264,8 @@ fn alternating_completeness_writes_separate_runs() -> VortexResult<()> {
     drop(ids);
     let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
     let columns = Arc::new(StructStrategy::new(
-        flat.clone(),
-        Arc::new(ChunkedLayoutStrategy::new(flat.clone())),
+        Arc::clone(&flat),
+        Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat))),
     ));
     let strategy = VariantStrategy::new(columns, flat);
     let ctx = LayoutWriterContext::new(ArrayContext::empty());
