@@ -3558,29 +3558,25 @@ async fn dict_probe_honours_configured_compressor() -> VortexResult<()> {
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
-async fn probe_compressor_override_is_independent() -> VortexResult<()> {
-    // Low-cardinality strings the default cascade would dict-encode.
+async fn dict_layout_can_be_disabled() -> VortexResult<()> {
+    // Low-cardinality strings the default strategy would dict-encode.
     let n = 32_768;
     let values: Vec<&str> = (0..n).map(|i| ["alpha", "beta", "gamma"][i % 3]).collect();
     let strings = VarBinArray::from(values).into_array();
-
-    let probe_without_dict = BtrBlocksCompressorBuilder::from_session(&SESSION)
-        .exclude_schemes([StringDictScheme.id()])
-        .build();
 
     let mut buf = ByteBufferMut::empty();
     let summary = SESSION
         .write_options()
         .with_strategy(
             crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-                .with_probe_compressor(probe_without_dict)
+                .with_dict_layout(false)
                 .build(),
         )
         .write(&mut buf, strings.to_array_stream())
         .await?;
     assert!(
         !layout_has_dict(summary.footer().layout().as_ref()),
-        "probe override should disable the dict layout independently of the data/stats compressor"
+        "with_dict_layout(false) should disable the outer dict layout"
     );
 
     Ok(())

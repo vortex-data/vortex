@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
-use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
@@ -33,36 +32,11 @@ use crate::sequence::SequentialStreamExt;
 /// API consumers are free to implement this trait to provide new plugin compressors.
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
-
-    /// Returns the compressed byte count and the encoded sample when materialized. A plugin may
-    /// return a size estimate alone if the chosen scheme cannot produce any requested wire ID.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if evaluating or compressing the sample fails.
-    fn probe_chunk(
-        &self,
-        chunk: &ArrayRef,
-        _encodings: &[ArrayId],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<(u64, Option<ArrayRef>)> {
-        let compressed = self.compress_chunk(chunk, ctx)?;
-        Ok((compressed.nbytes(), Some(compressed)))
-    }
 }
 
 impl CompressorPlugin for Arc<dyn CompressorPlugin> {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.as_ref().compress_chunk(chunk, ctx)
-    }
-
-    fn probe_chunk(
-        &self,
-        chunk: &ArrayRef,
-        encodings: &[ArrayId],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<(u64, Option<ArrayRef>)> {
-        self.as_ref().probe_chunk(chunk, encodings, ctx)
     }
 }
 
@@ -78,15 +52,6 @@ where
 impl CompressorPlugin for BtrBlocksCompressor {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.compress(chunk, ctx)
-    }
-
-    fn probe_chunk(
-        &self,
-        chunk: &ArrayRef,
-        encodings: &[ArrayId],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<(u64, Option<ArrayRef>)> {
-        self.probe_leaf(chunk, encodings, ctx)
     }
 }
 

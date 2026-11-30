@@ -14,7 +14,6 @@ use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::arrays::BoolArray;
@@ -477,7 +476,7 @@ impl Scheme for TrialStoringScheme {
     }
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
-        vec![Dict.id()]
+        Vec::new()
     }
 
     fn expected_compression_ratio(
@@ -885,19 +884,6 @@ fn callbacks_observe_samples_registered_after_them() -> VortexResult<()> {
 }
 
 #[test]
-fn probe_skips_encoding_an_unrelated_winner() -> VortexResult<()> {
-    // The dictionary scheme rejects distinct integers. HugeRatioScheme wins the estimate and
-    // has no encoder, so the probe would fail if it tried to materialize that winner.
-    let compressor = CascadingCompressor::new(vec![&IntDictScheme, &HugeRatioScheme]);
-    let array = PrimitiveArray::from_iter(0..8192i64).into_array();
-    let (bytes, compressed) =
-        compressor.probe_leaf(&array, &[Dict.id()], &mut SESSION.create_execution_ctx())?;
-    assert_eq!(bytes, array.nbytes().div_ceil(100));
-    assert!(compressed.is_none());
-    Ok(())
-}
-
-#[test]
 fn smaller_trial_output_replaces_an_overpromising_winner() -> VortexResult<()> {
     let compressor = CascadingCompressor::new(vec![&OverpromisingScheme, &TrialStoringScheme]);
     let array = PrimitiveArray::from_iter((0..1024i64).map(|value| value % 4)).into_array();
@@ -905,12 +891,6 @@ fn smaller_trial_output_replaces_an_overpromising_winner() -> VortexResult<()> {
 
     let compressed = compressor.compress(&array, &mut exec_ctx)?;
 
-    let (bytes, Some(probe)) = compressor.probe_leaf(&array, &[Dict.id()], &mut exec_ctx)? else {
-        return Err(vortex_err!("dictionary trial was skipped"));
-    };
-    assert_eq!(bytes, probe.nbytes());
-    assert!(probe.is::<Dict>());
-    assert_arrays_eq!(probe, compressed, &mut exec_ctx);
     assert!(compressed.is::<Dict>());
     assert_arrays_eq!(compressed, array, &mut exec_ctx);
     Ok(())

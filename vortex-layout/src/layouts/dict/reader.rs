@@ -451,7 +451,6 @@ mod tests {
     use vortex_array::scalar::NumericOperator;
     use vortex_array::session::ArraySession;
     use vortex_array::validity::Validity;
-    use vortex_btrblocks::BtrBlocksCompressorBuilder;
     use vortex_buffer::BitBuffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
@@ -520,11 +519,6 @@ mod tests {
             FlatLayoutStrategy::default(),
             FlatLayoutStrategy::default(),
             DictLayoutOptions::default(),
-            Arc::new(
-                BtrBlocksCompressorBuilder::from_session(session)
-                    .unrestricted()
-                    .build(),
-            ),
         );
         let segments = Arc::new(TestSegments::default());
         let (ptr, eof) = SequenceId::root().split();
@@ -554,11 +548,6 @@ mod tests {
                 FlatLayoutStrategy::default(),
                 FlatLayoutStrategy::default(),
                 DictLayoutOptions::default(),
-                Arc::new(
-                    BtrBlocksCompressorBuilder::from_session(&session)
-                        .unrestricted()
-                        .build(),
-                ),
             );
 
             let array = VarBinArray::from_iter(
@@ -661,11 +650,6 @@ mod tests {
                 FlatLayoutStrategy::default(),
                 FlatLayoutStrategy::default(),
                 DictLayoutOptions::default(),
-                Arc::new(
-                    BtrBlocksCompressorBuilder::from_session(&session)
-                        .unrestricted()
-                        .build(),
-                ),
             );
 
             let array =
@@ -720,11 +704,6 @@ mod tests {
                 FlatLayoutStrategy::default(),
                 FlatLayoutStrategy::default(),
                 DictLayoutOptions::default(),
-                Arc::new(
-                    BtrBlocksCompressorBuilder::from_session(&session)
-                        .unrestricted()
-                        .build(),
-                ),
             );
 
             let array = VarBinArray::from_iter(

@@ -26,25 +26,18 @@ use futures::try_join;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::arrays::ChunkedArray;
-use vortex_array::arrays::Dict;
-use vortex_array::arrays::WidenArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::builders::dict::DictConstraints;
 use vortex_array::builders::dict::DictEncoder;
-use vortex_array::builders::dict::dict_encode_by_frequency_with_constraints;
 use vortex_array::builders::dict::dict_encoder_in;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
-use vortex_decimal_byte_parts::DecimalByteParts;
-use vortex_decimal_byte_parts::DecimalBytePartsArraySlotsExt;
-use vortex_decimal_byte_parts::decimal_byte_parts_v1_id;
-use vortex_decimal_byte_parts::decimal_byte_parts_v2_id;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -52,12 +45,12 @@ use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
+use super::probe::probe_dictionary;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
-use crate::layouts::compressed::CompressorPlugin;
 use crate::layouts::dict::DictLayout;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
@@ -110,11 +103,70 @@ impl Default for DictLayoutConstraints {
     }
 }
 
+/// Which supported column data types [`DictStrategy`] may encode as a dictionary layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DictLayoutTypes {
+    /// Enable dictionary layout probing for integer columns.
+    pub integers: bool,
+    /// Enable dictionary layout probing for floating-point columns.
+    pub floats: bool,
+    /// Enable dictionary layout probing for decimal columns.
+    pub decimals: bool,
+    /// Enable dictionary layout probing for UTF-8 string columns.
+    pub utf8: bool,
+    /// Enable dictionary layout probing for binary columns.
+    pub binary: bool,
+}
+
+impl DictLayoutTypes {
+    /// Enables dictionary layout probing for all supported data types.
+    pub const fn all() -> Self {
+        Self {
+            integers: true,
+            floats: true,
+            decimals: true,
+            utf8: true,
+            binary: true,
+        }
+    }
+
+    /// Disables dictionary layout probing for all data types.
+    pub const fn none() -> Self {
+        Self {
+            integers: false,
+            floats: false,
+            decimals: false,
+            utf8: false,
+            binary: false,
+        }
+    }
+
+    /// Returns whether `dtype` is enabled for dictionary layout probing.
+    pub fn supports(&self, dtype: &DType) -> bool {
+        match dtype {
+            DType::Primitive(ptype, _) if ptype.is_int() => self.integers,
+            DType::Primitive(ptype, _) if ptype.is_float() => self.floats,
+            DType::Decimal(..) => self.decimals,
+            DType::Utf8(_) => self.utf8,
+            DType::Binary(_) => self.binary,
+            _ => false,
+        }
+    }
+}
+
+impl Default for DictLayoutTypes {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
 #[derive(Clone)]
 pub struct DictLayoutOptions {
     pub constraints: DictLayoutConstraints,
-    /// Number of leading rows the probe compressor sees when deciding whether to use a dictionary.
+    /// Number of leading rows probed when deciding whether to use a dictionary layout.
     pub probe_len: usize,
+    /// Which column data types may use a dictionary layout.
+    pub types: DictLayoutTypes,
 }
 
 impl Default for DictLayoutOptions {
@@ -122,40 +174,34 @@ impl Default for DictLayoutOptions {
         Self {
             constraints: DictLayoutConstraints::default(),
             probe_len: 8192,
+            types: DictLayoutTypes::default(),
         }
     }
 }
 
-/// A layout strategy that encodes chunk into values and codes, if found
-/// appropriate by the btrblocks compressor. Current implementation only
-/// checks the first [`probe_len`](DictLayoutOptions::probe_len) rows to decide whether to apply
-/// dict layout and encodes chunks into dictionaries. When the dict constraints are hit, a new
-/// dictionary is created.
+/// A layout strategy that encodes chunks into shared values and codes when a cheap probe on the
+/// first [`probe_len`](DictLayoutOptions::probe_len) rows shows dictionary encoding is worthwhile.
+/// When the dict constraints are hit, a new dictionary is created.
 #[derive(Clone)]
 pub struct DictStrategy {
     codes: Arc<dyn LayoutStrategy>,
     values: Arc<dyn LayoutStrategy>,
     fallback: Arc<dyn LayoutStrategy>,
     options: DictLayoutOptions,
-    probe_compressor: Arc<dyn CompressorPlugin>,
 }
 
 impl DictStrategy {
-    /// Use the configured compressor's choice on the leading sample to decide whether to share a
-    /// dictionary across chunks. The cascading compressor can skip encoding an unrelated winner.
     pub fn new<Codes: LayoutStrategy, Values: LayoutStrategy, Fallback: LayoutStrategy>(
         codes: Codes,
         values: Values,
         fallback: Fallback,
         options: DictLayoutOptions,
-        probe_compressor: Arc<dyn CompressorPlugin>,
     ) -> Self {
         Self {
             codes: Arc::new(codes),
             values: Arc::new(values),
             fallback: Arc::new(fallback),
             options,
-            probe_compressor,
         }
     }
 }
@@ -170,8 +216,8 @@ impl LayoutStrategy for DictStrategy {
         mut eof: SequencePointer,
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
-        // Fallback if dtype is not supported
-        if !dict_layout_supported(stream.dtype()) {
+        // Fallback if dtype is not supported or disabled.
+        if !self.options.types.supports(stream.dtype()) {
             return self
                 .fallback
                 .write_stream(ctx, segment_sink, stream, eof, session)
@@ -181,56 +227,93 @@ impl LayoutStrategy for DictStrategy {
         let options = self.options.clone();
         let dtype = stream.dtype().clone();
 
-        // 0. decide if chunks are eligible for dict encoding
-        let (stream, sample) = peek_probe_sample(stream, options.probe_len).await?;
-        let stream = SequentialStreamAdapter::new(dtype.clone(), stream).sendable();
+        // 0. Cheaply decide whether the leading rows are eligible for a shared dictionary layout.
+        let Some(peeked) = peek_probe_sample(stream, options.probe_len).await? else {
+            let empty = SequentialStreamAdapter::new(dtype, futures::stream::empty()).sendable();
+            return self
+                .fallback
+                .write_stream(ctx, segment_sink, empty, eof, session)
+                .await;
+        };
 
         let constraints: DictConstraints = options.constraints.into();
 
-        // The probe is the first compression of the column, long before the first full chunk.
-        // Record it, so that the size estimate of the write has a ratio early. The codes have
-        // a different form and ratio than the values, so keep the codes part of the probe for
-        // the codes scopes.
-        let (codes_probe, initial_encoder) = {
+        // Probe the sample and record its estimated ratio on backpressure before the first full
+        // block is compressed. When accepted, reuse the frequency-ordered dictionary to seed the
+        // encoder (and reuse its codes directly when the sample is the entire first chunk).
+        let (codes_probe, initial_encoder, initial_chunk, stream) = {
             let mut exec_ctx = session.create_execution_ctx();
-            // A single-part decimal may hold the dictionary under byte parts.
-            let encodings = [
-                Dict.id(),
-                decimal_byte_parts_v1_id(),
-                decimal_byte_parts_v2_id(),
-            ];
-            if let Some(sample) = sample {
-                let (compressed_size, compressed) =
-                    self.probe_compressor
-                        .probe_chunk(&sample, &encodings, &mut exec_ctx)?;
-                let sample_size =
-                    u64::try_from(uncompressed_size_in_bytes(&sample, &mut exec_ctx)?)
-                        .map_err(|e| vortex_err!("probe size does not fit in u64: {e}"))?;
-                ctx.backpressure()
-                    .record_probe(sample_size, compressed_size);
-                let codes = compressed.as_ref().and_then(probe_dict_codes);
-                let codes_probe = codes.map(|codes| {
-                    let element_size = codes.dtype().element_size().unwrap_or(1) as u64;
-                    (codes.len() as u64 * element_size, codes.nbytes())
-                });
-                let initial_encoder = if codes_probe.is_some() {
-                    seed_encoder_from_sample(&sample, &constraints, &mut exec_ctx)?
+            let probe = probe_dictionary(&peeked.sample, &constraints, &mut exec_ctx)?;
+            ctx.backpressure()
+                .record_probe(probe.uncompressed_bytes, probe.estimated_bytes);
+
+            if let Some(accepted) = probe.accepted {
+                let mut encoder =
+                    dict_encoder_in(&peeked.sample, &constraints, exec_ctx.allocator().clone());
+                let codes_ptype = encoder.codes_ptype();
+                let codes_uncompressed =
+                    peeked.sample.len() as u64 * codes_ptype.byte_width() as u64;
+                let codes_probe = (codes_uncompressed, accepted.codes_estimated_bytes);
+
+                let seeded = encoder.encode(accepted.dict.values(), &mut exec_ctx)?;
+                if seeded.len() == accepted.dict.values().len() {
+                    if peeked.sample_is_single_chunk {
+                        let (seq_id, _) = peeked
+                            .peeked
+                            .into_iter()
+                            .next()
+                            .vortex_expect("single peeked chunk must exist");
+                        let codes_dtype = DType::Primitive(codes_ptype, Nullability::NonNullable);
+                        let codes = if accepted.dict.codes().dtype() == &codes_dtype {
+                            accepted.dict.codes().clone()
+                        } else {
+                            accepted
+                                .dict
+                                .codes()
+                                .cast(codes_dtype)?
+                                .execute::<PrimitiveArray>(&mut exec_ctx)?
+                                .into_array()
+                        };
+                        let stream =
+                            SequentialStreamAdapter::new(dtype.clone(), peeked.rest).sendable();
+                        (
+                            Some(codes_probe),
+                            Some(encoder),
+                            Some((seq_id, codes, codes_ptype)),
+                            stream,
+                        )
+                    } else {
+                        let stream = SequentialStreamAdapter::new(
+                            dtype.clone(),
+                            iter(peeked.peeked.into_iter().map(Ok)).chain(peeked.rest),
+                        )
+                        .sendable();
+                        (Some(codes_probe), Some(encoder), None, stream)
+                    }
                 } else {
-                    None
-                };
-                (codes_probe, initial_encoder)
+                    let stream = SequentialStreamAdapter::new(
+                        dtype.clone(),
+                        iter(peeked.peeked.into_iter().map(Ok)).chain(peeked.rest),
+                    )
+                    .sendable();
+                    (Some(codes_probe), None, None, stream)
+                }
             } else {
-                (None, None)
+                let stream = SequentialStreamAdapter::new(
+                    dtype.clone(),
+                    iter(peeked.peeked.into_iter().map(Ok)).chain(peeked.rest),
+                )
+                .sendable();
+                (None, None, None, stream)
             }
         };
-        let should_fallback = codes_probe.is_none();
-        if should_fallback {
-            // first chunk did not compress to dict, or did not exist. Skip dict layout
+
+        let Some(codes_probe) = codes_probe else {
             return self
                 .fallback
                 .write_stream(ctx, segment_sink, stream, eof, session)
                 .await;
-        }
+        };
 
         // 1. from a chunk stream, create a stream that yields codes
         // followed by a single value chunk when dict constraints are hit.
@@ -239,6 +322,7 @@ impl LayoutStrategy for DictStrategy {
             stream,
             constraints,
             initial_encoder,
+            initial_chunk,
             session.create_execution_ctx(),
         );
 
@@ -262,9 +346,8 @@ impl LayoutStrategy for DictStrategy {
                 let codes = Arc::clone(&self.codes);
                 let codes_eof = eof.split_off();
                 let ctx2 = ctx.clone().with_child_scope();
-                if let Some((uncompressed, compressed)) = codes_probe {
-                    ctx2.backpressure().record_probe(uncompressed, compressed);
-                }
+                let (uncompressed, compressed) = codes_probe;
+                ctx2.backpressure().record_probe(uncompressed, compressed);
                 let segment_sink2 = Arc::clone(&segment_sink);
                 let session2 = session.clone();
                 let codes_fut = handle.spawn_nested(move |_| async move {
@@ -338,6 +421,7 @@ fn dict_encode_stream(
     input: SendableSequentialStream,
     constraints: DictConstraints,
     initial_encoder: Option<Box<dyn DictEncoder>>,
+    initial_chunk: Option<(SequenceId, ArrayRef, PType)>,
     mut exec_ctx: ExecutionCtx,
 ) -> DictionaryStream {
     Box::pin(try_stream! {
@@ -348,6 +432,22 @@ fn dict_encode_stream(
 
         let input = input.peekable();
         pin_mut!(input);
+
+        if let Some((sequence_id, codes, codes_ptype)) = initial_chunk {
+            let has_more = input.as_mut().peek().await.is_some();
+            let mut labeler = DictChunkLabeler::new(sequence_id);
+            let first_codes = labeler.codes(codes, codes_ptype);
+            let drained = if has_more {
+                Vec::new()
+            } else {
+                state.drain_values(&mut labeler)
+            };
+            drop(labeler);
+            yield first_codes;
+            for dict_chunk in drained {
+                yield dict_chunk;
+            }
+        }
 
         while let Some(item) = input.next().await {
             let (sequence_id, chunk) = item?;
@@ -580,12 +680,20 @@ impl Stream for DictionaryTransformer {
     }
 }
 
-/// Peeks chunks until they hold `probe_len` rows, returning the stream with those chunks back in
-/// front and its first `probe_len` rows, or `None` if the stream is empty.
+struct PeekedProbe {
+    sample: ArrayRef,
+    peeked: Vec<(SequenceId, ArrayRef)>,
+    rest: BoxStream<'static, SequencedChunk>,
+    /// True when `peeked` holds a single chunk whose entire length is `sample`.
+    sample_is_single_chunk: bool,
+}
+
+/// Peeks chunks until they hold `probe_len` rows, returning the leading `probe_len` rows along
+/// with the peeked chunks and the remainder of the stream, or `None` if the stream is empty.
 async fn peek_probe_sample(
     mut stream: BoxStream<'static, SequencedChunk>,
     probe_len: usize,
-) -> VortexResult<(BoxStream<'static, SequencedChunk>, Option<ArrayRef>)> {
+) -> VortexResult<Option<PeekedProbe>> {
     let mut peeked = Vec::new();
     let mut peeked_len = 0;
     while peeked_len < probe_len {
@@ -597,72 +705,30 @@ async fn peek_probe_sample(
         peeked.push((sequence_id, chunk));
     }
     let sample_len = peeked_len.min(probe_len);
-    let sample = match peeked.as_slice() {
-        [] => return Ok((stream, None)),
-        [(_, chunk)] => chunk.slice(0..sample_len)?,
-        [(_, first), ..] => ChunkedArray::try_new(
-            peeked.iter().map(|(_, chunk)| chunk.clone()),
-            first.dtype().clone(),
-        )?
-        .into_array()
-        .slice(0..sample_len)?,
+    let (sample, sample_is_single_chunk) = match peeked.as_slice() {
+        [] => return Ok(None),
+        [(_, chunk)] if chunk.len() <= probe_len => (chunk.clone(), true),
+        [(_, chunk)] => (chunk.slice(0..sample_len)?, false),
+        [(_, first), ..] => (
+            ChunkedArray::try_new(
+                peeked.iter().map(|(_, chunk)| chunk.clone()),
+                first.dtype().clone(),
+            )?
+            .into_array()
+            .slice(0..sample_len)?,
+            false,
+        ),
     };
-    let stream = iter(peeked.into_iter().map(Ok)).chain(stream).boxed();
-    Ok((stream, Some(sample)))
-}
-
-/// Returns the probe dictionary's codes array when the probe compressor chose a dictionary.
-///
-/// Byte parts with only a most significant part can also hold the dictionary, under an integer
-/// `Widen` when compression narrowed that part. The dictionary then holds the unscaled decimals
-/// with the same codes, so the column gets a dict layout either way. Byte parts with lower parts
-/// do not count, because a dictionary of one part says little about the distinct count of the
-/// whole decimals.
-fn probe_dict_codes(compressed: &ArrayRef) -> Option<ArrayRef> {
-    if let Some(dict) = compressed.as_opt::<Dict>() {
-        return Some(dict.codes().clone());
-    }
-
-    let parts = compressed.as_opt::<DecimalByteParts>()?;
-    if !parts.lower_parts().is_empty() {
-        return None;
-    }
-
-    let stored = WidenArray::to_stored_integer(parts.msp());
-    stored.as_opt::<Dict>().map(|dict| dict.codes().clone())
-}
-
-/// Pre-seeds a [`DictEncoder`] with the probe sample's distinct entries ordered by descending
-/// frequency (ties broken by first-seen order).
-///
-/// Returns `Ok(None)` when the sample is empty or its distinct entries exceed `constraints`.
-/// Every seeded entry comes from the leading rows that `peek_probe_sample` placed back in front
-/// of the stream, so the first dictionary run is guaranteed to reference every seeded entry.
-fn seed_encoder_from_sample(
-    sample: &ArrayRef,
-    constraints: &DictConstraints,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<Box<dyn DictEncoder>>> {
-    let Some(sorted) = dict_encode_by_frequency_with_constraints(sample, constraints, ctx)? else {
-        return Ok(None);
-    };
-    if sorted.values().is_empty() {
-        return Ok(None);
-    }
-
-    let mut encoder = dict_encoder_in(sample, constraints, ctx.allocator().clone());
-    let seeded = encoder.encode(sorted.values(), ctx)?;
-    if seeded.len() < sorted.values().len() {
-        return Ok(None);
-    }
-    Ok(Some(encoder))
+    Ok(Some(PeekedProbe {
+        sample,
+        peeked,
+        rest: stream,
+        sample_is_single_chunk,
+    }))
 }
 
 pub fn dict_layout_supported(dtype: &DType) -> bool {
-    matches!(
-        dtype,
-        DType::Primitive(..) | DType::Decimal(..) | DType::Utf8(_) | DType::Binary(_)
-    )
+    DictLayoutTypes::all().supports(dtype)
 }
 
 enum EncodingState {
@@ -713,27 +779,19 @@ mod tests {
     use std::iter;
     use std::sync::Arc;
     use std::sync::LazyLock;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
 
     use futures::StreamExt;
     use rstest::rstest;
     use vortex_array::ArrayContext;
-    use vortex_array::ArrayRef;
-    use vortex_array::Canonical;
-    use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::DecimalArray;
-    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinArray;
-    use vortex_array::arrays::WidenArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builders::dict::DictConstraints;
-    use vortex_array::builders::dict::dict_encode;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
@@ -741,10 +799,6 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::session::ArraySession;
-    use vortex_btrblocks::BtrBlocksCompressorBuilder;
-    use vortex_btrblocks::schemes::string::StringDictScheme;
-    use vortex_buffer::buffer;
-    use vortex_decimal_byte_parts::DecimalByteParts;
     use vortex_error::VortexResult;
     use vortex_expr::root;
     use vortex_io::runtime::single::block_on;
@@ -753,12 +807,12 @@ mod tests {
 
     use super::DictChunkLabeler;
     use super::DictLayoutOptions;
+    use super::DictLayoutTypes;
     use super::DictStrategy;
     use super::DictStreamState;
     use super::DictionaryChunk;
     use super::DictionaryTransformer;
     use super::dict_encode_stream;
-    use super::probe_dict_codes;
     use crate::LayoutStrategy;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::dict::Dict;
@@ -800,6 +854,7 @@ mod tests {
         let dict_stream = dict_encode_stream(
             input_stream,
             constraints,
+            None,
             None,
             SESSION.create_execution_ctx(),
         );
@@ -848,6 +903,7 @@ mod tests {
         let dict_stream = dict_encode_stream(
             input_stream,
             constraints,
+            None,
             None,
             SESSION.create_execution_ctx(),
         );
@@ -934,29 +990,18 @@ mod tests {
         Ok(())
     }
 
-    /// The probe sees the first `probe_len` rows however the stream is chunked, and every chunk
-    /// it peeked at is still written.
+    /// The probe handles streams chunked smaller than, equal to, or larger than `probe_len`,
+    /// preserving every row (including when the first chunk's codes are reused directly).
     #[rstest]
-    #[case::small_chunks(10, 10, true)]
-    #[case::shorter_than_probe(5, 10, false)]
-    #[case::one_large_chunk(1, 200, true)]
+    #[case::small_chunks(10, 10)]
+    #[case::shorter_than_probe(5, 10)]
+    #[case::exact_probe_then_more(3, 100)]
+    #[case::one_large_chunk(1, 200)]
     fn probe_samples_leading_rows(
         #[case] nchunks: usize,
         #[case] chunk_len: usize,
-        #[case] dict: bool,
     ) -> VortexResult<()> {
         const PROBE_LEN: usize = 100;
-        let probed_len = Arc::new(AtomicUsize::new(0));
-        let probed_len2 = Arc::clone(&probed_len);
-        // Dictionary-encodes only a full-size sample, so the decision shows how many rows it saw.
-        let probe = move |chunk: &ArrayRef, ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
-            probed_len2.store(chunk.len(), Ordering::Relaxed);
-            if chunk.len() < PROBE_LEN {
-                return Ok(chunk.clone());
-            }
-            let chunk = chunk.clone().execute::<Canonical>(ctx)?.into_array();
-            Ok(dict_encode(&chunk, ctx)?.into_array())
-        };
         let strategy = DictStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
@@ -965,11 +1010,14 @@ mod tests {
                 probe_len: PROBE_LEN,
                 ..Default::default()
             },
-            Arc::new(probe),
         );
 
-        let values =
-            PrimitiveArray::from_iter((0i32..3).cycle().take(nchunks * chunk_len)).into_array();
+        let values = VarBinArray::from(
+            (0..nchunks * chunk_len)
+                .map(|i| ["books", "toys", "garden"][i % 3])
+                .collect::<Vec<_>>(),
+        )
+        .into_array();
         let dtype = values.dtype().clone();
         let (mut sequence_id, eof) = SequenceId::root().split();
         let chunks = (0..nchunks)
@@ -993,7 +1041,7 @@ mod tests {
                     &session,
                 )
                 .await?;
-            assert_eq!(layout.is::<Dict>(), dict);
+            assert!(layout.is::<Dict>());
 
             let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
             let row_count = layout.row_count();
@@ -1006,72 +1054,36 @@ mod tests {
                 .await
         })?;
 
-        assert_eq!(
-            probed_len.load(Ordering::Relaxed),
-            PROBE_LEN.min(nchunks * chunk_len)
-        );
         assert_arrays_eq!(actual, values, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
-    /// The probe counts a dictionary under byte parts with only a most significant part, also
-    /// under an integer `Widen` there, and does not count one next to lower parts.
     #[rstest]
-    #[case::msp(false, false, true)]
-    #[case::widen_msp(true, false, true)]
-    #[case::lower_parts(false, true, false)]
-    fn probe_finds_dictionary_in_byte_parts(
-        #[case] widen: bool,
-        #[case] lower_part: bool,
-        #[case] expected: bool,
-    ) -> VortexResult<()> {
-        let codes = buffer![0u8, 1, 0, 1].into_array();
-        let msp = if widen {
-            let dict = DictArray::try_new(codes, buffer![100i16, -5].into_array())?.into_array();
-            WidenArray::try_new(dict, DType::Primitive(PType::I64, NonNullable))?.into_array()
-        } else {
-            DictArray::try_new(codes, buffer![100i64, -5].into_array())?.into_array()
-        };
-
-        let parts = if lower_part {
-            DecimalByteParts::try_new_with_lower_parts(
-                msp,
-                vec![buffer![0u64; 4].into_array()],
-                DecimalDType::new(38, 2),
-            )?
-        } else {
-            DecimalByteParts::try_new(msp, DecimalDType::new(18, 2))?
-        };
-
-        assert_eq!(probe_dict_codes(&parts.into_array()).is_some(), expected);
-
-        Ok(())
-    }
-
-    #[rstest]
-    #[case::dict_scheme(true)]
-    #[case::no_dict_scheme(false)]
-    fn probe_uses_only_configured_dict_schemes(#[case] dict_scheme: bool) -> VortexResult<()> {
-        let mut compressor = BtrBlocksCompressorBuilder::empty();
-        if dict_scheme {
-            compressor = compressor.with_new_scheme(&StringDictScheme);
-        }
+    #[case::enabled(true)]
+    #[case::disabled(false)]
+    fn dict_strategy_respects_enabled_types(#[case] utf8_enabled: bool) -> VortexResult<()> {
         let strategy = DictStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-            DictLayoutOptions::default(),
-            Arc::new(compressor.build()),
+            DictLayoutOptions {
+                types: DictLayoutTypes {
+                    utf8: utf8_enabled,
+                    ..DictLayoutTypes::all()
+                },
+                ..Default::default()
+            },
         );
 
         let values = VarBinArray::from(
             (0..4096)
                 .map(|i| ["books", "toys", "garden"][i % 3])
                 .collect::<Vec<_>>(),
-        );
+        )
+        .into_array();
         let dtype = values.dtype().clone();
         let (mut sequence_id, eof) = SequenceId::root().split();
-        let input: Vec<VortexResult<_>> = vec![Ok((sequence_id.advance(), values.into_array()))];
+        let input: Vec<VortexResult<_>> = vec![Ok((sequence_id.advance(), values))];
         drop(sequence_id);
 
         let layout = block_on(|handle| async move {
@@ -1087,7 +1099,7 @@ mod tests {
                 .await
         })?;
 
-        assert_eq!(layout.is::<Dict>(), dict_scheme);
+        assert_eq!(layout.is::<Dict>(), utf8_enabled);
         Ok(())
     }
 
@@ -1095,7 +1107,9 @@ mod tests {
     fn dict_strategy_propagates_first_encode_error() -> VortexResult<()> {
         let mut ctx = new_session().create_execution_ctx();
         let dtype = DType::Decimal(DecimalDType::new(38, 20), NonNullable);
-        let good = PrimitiveArray::from_iter([1u64, 1, 1, 1])
+        // Low-cardinality wide decimals so the leading probe selects a dict layout, followed by
+        // an out-of-precision cast in the same chunk that fails when encoding the full chunk.
+        let good = PrimitiveArray::from_iter((0..16usize).map(|i| [1u64, 1_000_000_000][i % 2]))
             .into_array()
             .cast(dtype.clone())?
             .execute::<DecimalArray>(&mut ctx)?
@@ -1105,19 +1119,14 @@ mod tests {
             .cast(dtype.clone())?;
         let chunk = ChunkedArray::try_new([good, bad], dtype.clone())?.into_array();
 
-        let probe = |sample: &ArrayRef, ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
-            let canonical = sample.clone().execute::<Canonical>(ctx)?.into_array();
-            Ok(dict_encode(&canonical, ctx)?.into_array())
-        };
         let strategy = DictStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             DictLayoutOptions {
-                probe_len: 2,
+                probe_len: 16,
                 ..Default::default()
             },
-            Arc::new(probe),
         );
         let (mut seq, eof) = SequenceId::root().split();
         let input: Vec<VortexResult<_>> = vec![Ok((seq.advance(), chunk))];
@@ -1146,10 +1155,6 @@ mod tests {
 
     #[test]
     fn probe_seeds_dictionary_values_in_frequency_order() -> VortexResult<()> {
-        let probe = |chunk: &ArrayRef, ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
-            let chunk = chunk.clone().execute::<Canonical>(ctx)?.into_array();
-            Ok(dict_encode(&chunk, ctx)?.into_array())
-        };
         let strategy = DictStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
@@ -1158,7 +1163,6 @@ mod tests {
                 probe_len: 32,
                 ..Default::default()
             },
-            Arc::new(probe),
         );
 
         // Rare value appears first, hot value appears most often in the probe sample.
