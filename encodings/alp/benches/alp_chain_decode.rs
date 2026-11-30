@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Executing ALP over FoR over BitPacked, the layout the compressor writes for decimal floats, which
-//! decodes level by level: FoR writes a full-length buffer of integers, then ALP decodes it.
+//! Executing ALP over compressed integers: FoR over BitPacked, the layout the compressor writes for
+//! decimal floats, and Delta and dictionary integers.
 //!
 //! Run with `cargo bench -p vortex-alp --bench alp_chain_decode`.
 
@@ -17,13 +17,19 @@ use mimalloc::MiMalloc;
 use vortex_alp::ALP;
 use vortex_alp::ALPArrayExt;
 use vortex_alp::ALPArraySlotsExt;
+use vortex_alp::Exponents;
 use vortex_alp::alp_encode;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DictArray;
+use vortex_array::arrays::PiecewiseSequenceArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::scalar::Scalar;
 use vortex_array::session::ArraySession;
+use vortex_fastlanes::Delta;
+use vortex_fastlanes::DeltaArraySlotsExt;
 use vortex_fastlanes::FoR;
 use vortex_fastlanes::bitpack_compress::bitpack_encode;
 use vortex_session::VortexSession;
@@ -80,4 +86,85 @@ fn alp_for_bp_execute(bencher: Bencher) {
     bencher
         .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
         .bench_values(|(array, mut ctx)| array.execute::<PrimitiveArray>(&mut ctx).unwrap());
+}
+
+fn run(bencher: Bencher, array: ArrayRef) {
+    bencher
+        .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
+        .bench_values(|(array, mut ctx)| array.execute::<PrimitiveArray>(&mut ctx).unwrap());
+}
+
+#[divan::bench]
+fn alp_packed_delta_counter(bencher: Bencher) {
+    let mut ctx = SESSION.create_execution_ctx();
+    // A meter reading in eighths of a unit with occasional two-step increases.
+    let values =
+        PrimitiveArray::from_iter((0..LEN).map(|i| 100_000.0 + (i + i / 11) as f64 * 0.125));
+    let alp = alp_encode(values.as_view(), None, &mut ctx).unwrap();
+    let counts = alp
+        .encoded()
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)
+        .unwrap();
+    let delta = Delta::try_from_primitive_array(&counts, &mut ctx).unwrap();
+    let residuals = delta
+        .deltas()
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)
+        .unwrap();
+    let bits = (64
+        - residuals
+            .as_slice::<i64>()
+            .iter()
+            .max()
+            .unwrap()
+            .leading_zeros()) as u8;
+    let packed = bitpack_encode(&residuals, bits, None, &mut ctx).unwrap();
+    let delta = Delta::try_new(
+        delta.bases().clone(),
+        packed.into_array(),
+        delta.validity().unwrap(),
+        0,
+        LEN,
+    )
+    .unwrap();
+    let array = ALP::try_new(delta.into_array(), alp.exponents(), alp.patches())
+        .unwrap()
+        .into_array();
+    run(bencher, array);
+}
+
+/// Repeated invoice amounts share a dictionary of integer cents under the ALP decoder.
+#[divan::bench]
+fn alp_dictionary_prices(bencher: Bencher) {
+    let amount = |index: u16| 100_i64 + i64::from(index) * 73;
+    let code = |row: u32| (row.wrapping_mul(2_654_435_761) >> 23) as u16;
+    let codes = PrimitiveArray::from_iter((0..LEN as u32).map(code));
+    let table = PrimitiveArray::from_iter((0..512u16).map(amount));
+    let dict = DictArray::try_new(codes.into_array(), table.into_array()).unwrap();
+    let array = ALP::try_new(dict.into_array(), Exponents { e: 2, f: 0 }, None)
+        .unwrap()
+        .into_array();
+    run(bencher, array);
+}
+
+/// Dictionary prices sorted into runs of variable length, using the codes from RunEnd::to_dict.
+#[divan::bench]
+fn alp_dictionary_runs(bencher: Bencher) {
+    let runs = 4096u64;
+    let lengths = (0..runs).map(|run| 1 + (run * 7) % 31);
+    let rows = lengths.clone().sum::<u64>() as usize;
+    let codes = PiecewiseSequenceArray::try_new(
+        PrimitiveArray::from_iter(0..runs).into_array(),
+        PrimitiveArray::from_iter(lengths).into_array(),
+        ConstantArray::new(0u64, runs as usize).into_array(),
+        rows,
+    )
+    .unwrap();
+    let table = PrimitiveArray::from_iter((0..runs).map(|run| (100 + run * 73) as i64));
+    let dict = DictArray::try_new(codes.into_array(), table.into_array()).unwrap();
+    let array = ALP::try_new(dict.into_array(), Exponents { e: 2, f: 0 }, None)
+        .unwrap()
+        .into_array();
+    run(bencher, array);
 }
