@@ -18,6 +18,7 @@ mod pruning;
 mod reader;
 mod schema;
 pub mod writer;
+mod zone_cut;
 pub mod zone_map;
 
 use std::num::NonZeroUsize;

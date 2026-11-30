@@ -35,15 +35,15 @@ use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::VTable;
-use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::LegacyStatsAccumulator;
 use crate::layouts::zoned::LegacyStatsLayout;
 use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
-use crate::layouts::zoned::aggregate_partials;
 use crate::layouts::zoned::legacy_stat_values;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
+use crate::layouts::zoned::zone_cut::ZoneMapAccumulator;
+use crate::layouts::zoned::zone_cut::piece_partials;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -53,13 +53,17 @@ use crate::sequence::SequentialStreamExt;
 
 /// Configuration for building zoned layouts.
 ///
-/// When writing a zone map, the input stream must be partitioned into non-empty chunks of
-/// `block_size` rows, with at most one final partial chunk of fewer than `block_size` rows.
-/// Writing fails if a chunk violates these bounds.
+/// The input chunks need not line up with the zones: the writer cuts each chunk at the zone
+/// boundaries and merges the partials of zones that span chunks.
+///
+/// The legacy `vortex.stats` writer is the exception. It writes one zone per input chunk, so
+/// its input must be partitioned into non-empty chunks of `block_size` rows, with at most one
+/// final partial chunk of fewer than `block_size` rows, and writing fails if a chunk violates
+/// these bounds.
 pub struct ZonedLayoutOptions {
-    /// The number of rows per zone.
+    /// The number of rows in each zone. Only the final zone may be shorter.
     pub block_size: NonZeroUsize,
-    /// The aggregate partials to collect for each block.
+    /// The aggregate partials to collect for each zone.
     ///
     /// If set, this list replaces the defaults. Otherwise, the writer uses min, max, NaN
     /// count, and null count where the input dtype supports them.
@@ -147,50 +151,61 @@ impl LayoutStrategy for ZonedStrategy {
                 .await;
         }
 
-        let compute_session = session.clone();
-
-        let stats_accumulator = Arc::new(Mutex::new(AggregateStatsAccumulator::new(
-            stream.dtype(),
-            &aggregate_fns,
-        )));
+        let block_size = self.options.block_size;
+        let dtype = stream.dtype().clone();
+        let zone_map = ZoneMapAccumulator::try_new(&dtype, block_size, &aggregate_fns)?;
         // The accumulator has dropped the aggregates this dtype cannot hold, leaving the ones
         // this write would record. An aggregate the context forbids fails the write, like a
         // forbidden array or layout: dropping it silently would leave a file that prunes worse
         // than the caller asked for, with nothing in the output saying so.
-        let aggregate_fns = stats_accumulator.lock().aggregate_fns();
+        let aggregate_fns = zone_map.aggregate_fns();
         for aggregate_fn in aggregate_fns.iter() {
             if !ctx.allows_aggregate(&aggregate_fn.id()) {
                 vortex_bail!("Aggregate {} not permitted by ctx", aggregate_fn.id());
             }
         }
+        let zone_map = Arc::new(Mutex::new(zone_map));
 
-        let block_size = self.options.block_size;
-        let stream_dtype = stream.dtype().clone();
-        let concurrency = self.options.concurrency.get();
-        let stream = validate_zone_chunks(stream, block_size)
+        // The chunks need not line up with the zones: each chunk is aggregated in pieces that
+        // end at the zone boundaries inside it, and the pieces of a zone are merged. A chunk is
+        // passed on only once its partials are done, so the statistics that the aggregates cache
+        // on a chunk are there before the data child reads it.
+        let compute_session = session.clone();
+        let mut chunk_start = 0;
+        let stream = stream
             .map(move |item| {
+                // This runs in stream order, so each chunk knows the row it starts at.
+                let start = chunk_start;
+                if let Ok((_, chunk)) = &item {
+                    chunk_start += chunk.len();
+                }
                 let aggregate_fns = Arc::clone(&aggregate_fns);
                 let session = compute_session.clone();
                 session.handle().spawn_cpu(move || {
                     let (sequence_id, chunk) = item?;
-                    let partials = aggregate_partials(
+                    let pieces = piece_partials(
                         &chunk,
+                        start,
+                        block_size,
                         &aggregate_fns,
                         &mut session.create_execution_ctx(),
                     )?;
-                    Ok::<_, VortexError>((sequence_id, chunk, partials))
+                    Ok::<_, VortexError>((sequence_id, chunk, pieces))
                 })
             })
-            .buffered(concurrency);
+            .buffered(self.options.concurrency.get());
 
         // Accumulate zone stats in stream order so the auxiliary table stays aligned with the
         // data child.
-        let stats_accumulator2 = Arc::clone(&stats_accumulator);
+        let zone_map2 = Arc::clone(&zone_map);
         let stream = SequentialStreamAdapter::new(
-            stream_dtype,
+            dtype,
             stream.map(move |item| {
-                let (sequence_id, chunk, partials) = item?;
-                stats_accumulator2.lock().push_partials(partials)?;
+                let (sequence_id, chunk, pieces) = item?;
+                let mut zone_map = zone_map2.lock();
+                for (len, partials) in pieces {
+                    zone_map.push_piece(len, partials)?;
+                }
                 Ok((sequence_id, chunk))
             }),
         )
@@ -210,9 +225,7 @@ impl LayoutStrategy for ZonedStrategy {
             .await?;
 
         let mut exec_ctx = session.create_execution_ctx();
-        let Some((stats_array, aggregate_fns)) =
-            stats_accumulator.lock().as_array(&mut exec_ctx)?
-        else {
+        let Some(zone_map) = zone_map.lock().finish(&mut exec_ctx)? else {
             // If we have no stats (e.g. the DType doesn't support them), then we just return the
             // child layout.
             return Ok(data_layout);
@@ -220,7 +233,8 @@ impl LayoutStrategy for ZonedStrategy {
 
         // We must defer creating the stats table LayoutWriter until now, because the DType of
         // the table depends on which stats were successfully computed.
-        let stats_stream = stats_array
+        let stats_stream = zone_map
+            .table
             .into_array()
             .to_array_stream()
             .sequenced(eof.split_off());
@@ -229,10 +243,13 @@ impl LayoutStrategy for ZonedStrategy {
             .write_stream(ctx, Arc::clone(&segment_sink), stats_stream, eof, session)
             .await?;
 
-        Ok(
-            ZonedLayout::try_new(data_layout, zones_layout, block_size, aggregate_fns)?
-                .into_layout(),
-        )
+        Ok(ZonedLayout::try_new(
+            data_layout,
+            zones_layout,
+            block_size,
+            zone_map.aggregate_fns,
+        )?
+        .into_layout())
     }
 }
 
@@ -411,20 +428,26 @@ mod tests {
     use futures::stream;
     use rstest::rstest;
     use vortex_array::ArrayContext;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
+    use vortex_array::MaskFuture;
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
     use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
     use vortex_array::aggregate_fn::fns::max::Max;
     use vortex_array::aggregate_fn::fns::min::Min;
     use vortex_array::aggregate_fn::fns::sum::Sum;
+    use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
     use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::extension::datetime::Timestamp;
+    use vortex_buffer::Buffer;
     use vortex_error::VortexExpect;
+    use vortex_expr::root;
     use vortex_io::runtime::Handle;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSession;
@@ -435,11 +458,14 @@ mod tests {
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::file_stats::contains_variant;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::layouts::zoned::AggregateStatsAccumulator;
     use crate::layouts::zoned::LegacyStats;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::schema::aggregate_state_dtype;
+    use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
+    use crate::sequence::SequentialArrayStreamExt;
     use crate::session::LayoutSession;
 
     #[rstest]
@@ -597,8 +623,10 @@ mod tests {
         );
     }
 
+    /// The legacy stats writer writes one zone per chunk, so it rejects chunks that are not
+    /// zones.
     #[test]
-    fn test_write_stream_rejects_invalid_chunk_bounds() {
+    fn legacy_write_stream_rejects_invalid_chunk_bounds() {
         let cases: &[(&[usize], &str)] = &[
             (&[0], "empty chunk 0"),
             (&[3, 0, 3], "empty chunk 1"),
@@ -606,21 +634,105 @@ mod tests {
             (&[3, 1, 3], "chunk 2 (3 rows) after partial chunk 1 (1 rows"),
             (&[2, 0], "chunk 1 (0 rows) after partial chunk 0 (2 rows"),
         ];
-        for legacy in [false, true] {
-            for &(chunk_lens, expected_msg) in cases {
-                let ctx = if legacy {
-                    LayoutWriterContext::new(ArrayContext::empty())
-                        .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]))
-                } else {
-                    LayoutWriterContext::new(ArrayContext::empty())
-                };
-                let err = write_chunks(ctx, chunk_lens)
-                    .expect_err("misaligned chunk bounds must fail the write");
-                assert!(
-                    err.to_string().contains(expected_msg),
-                    "legacy={legacy}, chunk_lens={chunk_lens:?}: expected {expected_msg:?}, got: {err}"
-                );
-            }
+        for &(chunk_lens, expected_msg) in cases {
+            let ctx = LayoutWriterContext::new(ArrayContext::empty())
+                .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]));
+            let err = write_chunks(ctx, chunk_lens)
+                .expect_err("misaligned chunk bounds must fail the write");
+            assert!(
+                err.to_string().contains(expected_msg),
+                "chunk_lens={chunk_lens:?}: expected {expected_msg:?}, got: {err}"
+            );
         }
+    }
+
+    /// Options that write one zone map of `zone_len`-row zones.
+    fn zoned(zone_len: usize) -> ZonedLayoutOptions {
+        ZonedLayoutOptions {
+            block_size: NonZeroUsize::new(zone_len).vortex_expect("non zero"),
+            ..Default::default()
+        }
+    }
+
+    /// `values` as a chunked array of `chunk_len`-row chunks.
+    fn chunked(values: &[i32], chunk_len: usize) -> ArrayRef {
+        ChunkedArray::from_iter(
+            values
+                .chunks(chunk_len)
+                .map(|chunk| chunk.iter().copied().collect::<Buffer<i32>>().into_array()),
+        )
+        .into_array()
+    }
+
+    fn write(
+        strategy: impl LayoutStrategy,
+        array: ArrayRef,
+    ) -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let stream = array.to_array_stream().sequenced(ptr);
+        let sink = Arc::clone(&segments);
+        let layout = block_on(|handle: Handle| async move {
+            let session = VortexSession::empty()
+                .with::<LayoutSession>()
+                .with::<RuntimeSession>()
+                .with_handle(handle);
+            strategy
+                .write_stream(ArrayContext::empty().into(), sink, stream, eof, &session)
+                .await
+        })?;
+        Ok((segments, layout))
+    }
+
+    /// Reads the zone table of the zoned `layout`.
+    fn zone_table(layout: &LayoutRef, segments: &Arc<dyn SegmentSource>) -> VortexResult<ArrayRef> {
+        let zones = &layout.children()?[1];
+        block_on(|handle: Handle| async move {
+            let session = VortexSession::empty()
+                .with::<LayoutSession>()
+                .with::<RuntimeSession>()
+                .with_handle(handle);
+            let reader = zones.new_reader(
+                "".into(),
+                Arc::clone(segments),
+                &session,
+                &Default::default(),
+            )?;
+            let row_count = zones.row_count();
+            reader
+                .projection_evaluation(
+                    &(0..row_count),
+                    &root().bind(reader.dtype())?,
+                    MaskFuture::new_true(usize::try_from(row_count)?),
+                )?
+                .await
+        })
+    }
+
+    /// The zone table is the same however the input is chunked.
+    #[rstest]
+    #[case::chunks_smaller_than_zones(3)]
+    #[case::chunks_larger_than_zones(16)]
+    #[case::chunks_unaligned(7)]
+    fn zones_need_not_line_up_with_chunks(#[case] chunk_len: usize) -> VortexResult<()> {
+        let values: Vec<i32> = (0..50).map(|i| (i * 37) % 23).collect();
+        let strategy = || {
+            ZonedStrategy::new(
+                ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+                FlatLayoutStrategy::default(),
+                zoned(5),
+            )
+        };
+        let (segments, layout) = write(strategy(), chunked(&values, chunk_len))?;
+        // Chunks of exactly one zone each never combine partials.
+        let (aligned_segments, aligned) = write(strategy(), chunked(&values, 5))?;
+
+        assert_eq!(layout.as_::<Zoned>().zone_len(), 5);
+        assert_arrays_eq!(
+            zone_table(&layout, &segments)?,
+            zone_table(&aligned, &aligned_segments)?,
+            &mut SESSION.create_execution_ctx()
+        );
+        Ok(())
     }
 }
