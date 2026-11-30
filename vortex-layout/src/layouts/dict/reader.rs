@@ -1243,6 +1243,14 @@ mod tests {
         .bind(&nullable_i32)?;
         assert!(!can_eval_filter_on_values(&drop_nulls, false));
 
+        // A widening cast to a nullable dtype keeps a null code null, so nullable codes allow it.
+        let nullable_widening = gt(
+            cast(root(), DType::Primitive(PType::I64, Nullability::Nullable)),
+            lit(10i64),
+        )
+        .bind(&nullable_i32)?;
+        assert!(can_eval_filter_on_values(&nullable_widening, true));
+
         Ok(())
     }
 
