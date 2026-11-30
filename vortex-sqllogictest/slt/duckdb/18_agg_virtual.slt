@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 COPY (SELECT range % 3 AS i, range AS j FROM range(4))
 TO '${WORK_DIR}/agg-virtual' (FORMAT vortex, PARTITION_BY (i));
@@ -42,11 +40,10 @@ WHERE file_row_number < 2;
 ----
 1
 
-query I
+query I rowsort
 SELECT i
 FROM '${WORK_DIR}/agg-virtual/**/*.vortex'
-WHERE file_row_number < 2
-ORDER BY i;
+WHERE file_row_number < 2;
 ----
 0
 0

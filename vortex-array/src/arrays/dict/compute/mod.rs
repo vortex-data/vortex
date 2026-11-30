@@ -13,6 +13,7 @@ pub(crate) mod rules;
 pub(crate) mod select;
 mod slice;
 
+pub(super) use select::contains_fallible_scalar_fn;
 use select::select_codes;
 use vortex_error::VortexResult;
 

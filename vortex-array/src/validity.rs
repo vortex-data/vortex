@@ -18,6 +18,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
+use vortex_error::vortex_panic;
 use vortex_mask::Mask;
 use vortex_mask::MaskValues;
 
@@ -635,16 +636,22 @@ impl Validity {
         }
     }
 
+    /// Creates a [`Validity`] from a [`Mask`] and target [`Nullability`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nullability` is [`Nullability::NonNullable`] and `mask` contains any `false`
+    /// entries.
     pub fn from_mask(mask: Mask, nullability: Nullability) -> Self {
+        if mask.all_true() {
+            return nullability.into();
+        }
         assert!(
-            nullability == Nullability::Nullable || matches!(mask, Mask::AllTrue(_)),
+            nullability == Nullability::Nullable,
             "NonNullable validity must be AllValid",
         );
         match mask {
-            Mask::AllTrue(_) => match nullability {
-                Nullability::NonNullable => Validity::NonNullable,
-                Nullability::Nullable => Validity::AllValid,
-            },
+            Mask::AllTrue(_) => vortex_panic!("all_true mask handled above"),
             Mask::AllFalse(_) => Validity::AllInvalid,
             Mask::Values(values) => Validity::Array(values.into_array()),
         }
@@ -674,6 +681,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_buffer::BitBuffer;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
@@ -820,6 +828,35 @@ mod tests {
     #[should_panic(expected = "NonNullable validity must be AllValid")]
     fn into_validity_nullable_array() {
         Validity::from_mask(Mask::from_iter(vec![true, false]), Nullability::NonNullable);
+    }
+
+    #[rstest]
+    #[case(Nullability::NonNullable)]
+    #[case(Nullability::Nullable)]
+    fn test_from_mask_empty_all_false(#[case] nullability: Nullability) {
+        let validity = Validity::from_mask(Mask::AllFalse(0), nullability);
+        match nullability {
+            Nullability::NonNullable => assert!(matches!(validity, Validity::NonNullable)),
+            Nullability::Nullable => assert!(matches!(validity, Validity::AllValid)),
+        }
+    }
+
+    #[test]
+    fn test_from_mask_empty_bool_array() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let empty_bool = BoolArray::new(BitBuffer::empty(), Validity::NonNullable).into_array();
+        let mask = empty_bool.execute::<Mask>(&mut ctx)?;
+        assert!(matches!(mask, Mask::AllFalse(0)));
+
+        assert!(matches!(
+            Validity::from_mask(mask.clone(), Nullability::NonNullable),
+            Validity::NonNullable
+        ));
+        assert!(matches!(
+            Validity::from_mask(mask, Nullability::Nullable),
+            Validity::AllValid
+        ));
+        Ok(())
     }
 
     #[rstest]

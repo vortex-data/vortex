@@ -21,6 +21,9 @@ lifetime_wrapper!(
     cpp::duckdb_close
 );
 
+#[cfg(feature = "_test-harness")]
+lifetime_wrapper!(Config, cpp::duckdb_config, cpp::duckdb_destroy_config);
+
 /// Static duckdb lib for Windows doesn't register builtin extensions. This
 /// means you can't use INSTALL which we require in vortex-sqllogictest.
 #[cfg(all(windows, feature = "static-extensions"))]
@@ -60,6 +63,40 @@ impl Database {
         let mut ptr: duckdb_database = ptr::null_mut();
         duckdb_try!(
             unsafe { cpp::duckdb_open(ptr::null(), &raw mut ptr) },
+            "Failed to open in-memory DuckDB database"
+        );
+        Ok(unsafe { Self::own(ptr) })
+    }
+
+    #[cfg(feature = "_test-harness")]
+    pub fn open_in_memory_with_config(options: &[(&str, &str)]) -> VortexResult<Self> {
+        #[cfg(all(windows, feature = "static-extensions"))]
+        register_windows_builtin_extensions();
+        let mut config: cpp::duckdb_config = ptr::null_mut();
+        duckdb_try!(
+            unsafe { cpp::duckdb_create_config(&raw mut config) },
+            "Failed to create DuckDB config"
+        );
+        let config = unsafe { Config::own(config) };
+        for (name, value) in options {
+            let name_cstr =
+                CString::new(*name).map_err(|_| vortex_err!("Invalid option name: {name}"))?;
+            let value_cstr =
+                CString::new(*value).map_err(|_| vortex_err!("Invalid option value: {value}"))?;
+            duckdb_try!(
+                unsafe {
+                    cpp::duckdb_set_config(config.as_ptr(), name_cstr.as_ptr(), value_cstr.as_ptr())
+                },
+                "Failed to set DuckDB option {} to {}",
+                name,
+                value
+            );
+        }
+        let mut ptr: duckdb_database = ptr::null_mut();
+        duckdb_try!(
+            unsafe {
+                cpp::duckdb_open_ext(ptr::null(), &raw mut ptr, config.as_ptr(), ptr::null_mut())
+            },
             "Failed to open in-memory DuckDB database"
         );
         Ok(unsafe { Self::own(ptr) })
