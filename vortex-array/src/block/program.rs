@@ -139,7 +139,7 @@ impl BlockProgram {
         let offset = self.source.block_offset() % BLOCK_LEN;
         let direct = match self.ops.as_slice() {
             [] => true,
-            [op] => op.prefers_output() && op.supports_in_place(),
+            [op] => edits_output(op.as_ref()),
             _ => false,
         };
         if direct
@@ -376,6 +376,12 @@ impl BlockProgram {
         scratch.into_iter().flatten().for_each(BlockBuf::give_back);
         Ok(())
     }
+}
+
+/// Whether `op`, as a program's only op over a source that writes into the output, edits each
+/// block there in place when it keeps the source's type.
+pub(crate) fn edits_output(op: &dyn BlockOp) -> bool {
+    op.prefers_output() && op.supports_in_place()
 }
 
 /// The bytes of a scratch block the program allocated.
