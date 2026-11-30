@@ -37,7 +37,7 @@ use vortex_arrow::ArrowSessionExt;
 use self::convertible::ConversionRule;
 use self::convertible::ConvertibleCtx;
 use self::convertible::Scoped;
-use self::convertible::default_convert_recursive_with_fallback;
+use self::convertible::default_convert_recursive;
 use crate::row_index::RowIndex;
 
 pub mod convertible;
@@ -271,10 +271,11 @@ impl DefaultExpressionConverter {
         }
     }
 
-    /// Add a fallback rule that runs after the built-ins, in registration order.
+    /// Add a fallback rule for nodes the built-ins cannot convert.
     ///
-    /// The rule can select inputs at any node, including inside lambda bodies. The first
-    /// rule to select a step determines its conversion, and its children use the same rules.
+    /// Fallback rules run in registration order at any node, including inside lambda bodies.
+    /// The first fallback rule that returns a step selects the children. Those children use
+    /// the same converter in their scoped contexts.
     ///
     /// ```
     /// use datafusion_functions::core::coalesce::CoalesceFunc;
@@ -303,14 +304,15 @@ impl DefaultExpressionConverter {
     ) -> DFResult<Option<Expression>> {
         let recur =
             |child: Scoped<'_>| child.with_context(ctx, |expr, ctx| self.convert_tree(expr, ctx));
-        default_convert_recursive_with_fallback(expr, ctx, recur, || {
-            for rule in &self.rules {
-                if let Some(step) = rule.recognize(expr, ctx)? {
-                    return step.convert_recursive(ctx, recur);
-                }
+        if let Some(converted) = default_convert_recursive(expr, ctx, recur)? {
+            return Ok(Some(converted));
+        }
+        for rule in &self.rules {
+            if let Some(step) = rule.recognize(expr, ctx)? {
+                return step.convert_recursive(ctx, recur);
             }
-            Ok(None)
-        })
+        }
+        Ok(None)
     }
 
     /// Convert `expr` and check that it returns the dtype DataFusion expects.

@@ -169,16 +169,7 @@ pub fn default_convert<'a>(
 pub fn default_convert_recursive<'a>(
     expr: &'a PhysicalExprRef,
     ctx: &Ctx<'_>,
-    recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
-) -> DFResult<Option<Expression>> {
-    default_convert_recursive_with_fallback(expr, ctx, recur, || Ok(None))
-}
-
-pub(in crate::convert::exprs) fn default_convert_recursive_with_fallback<'a>(
-    expr: &'a PhysicalExprRef,
-    ctx: &Ctx<'_>,
     mut recur: impl FnMut(Scoped<'a>) -> DFResult<Option<Expression>>,
-    fallback: impl FnOnce() -> DFResult<Option<Expression>>,
 ) -> DFResult<Option<Expression>> {
     macro_rules! dispatch {
         ($($rule:ident,)*) => {
@@ -193,7 +184,7 @@ pub(in crate::convert::exprs) fn default_convert_recursive_with_fallback<'a>(
     }
 
     built_in_rules!(dispatch);
-    fallback()
+    Ok(None)
 }
 
 struct ConvertRowIndex;

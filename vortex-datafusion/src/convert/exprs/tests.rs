@@ -4127,25 +4127,41 @@ fn test_one_step_custom_child_under_native_parents() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn test_registered_rule_follows_builtin() -> DFResult<()> {
+#[rstest]
+fn test_registered_rule_follows_builtin(
+    #[values(true, false)] supported_child: bool,
+) -> DFResult<()> {
     let schema = Schema::empty();
+    let options = Arc::new(ConfigOptions::new());
+    let literal: Arc<dyn PhysicalExpr> =
+        Arc::new(df_expr::Literal::new(ScalarValue::Utf8(Some("ABC".into()))));
+    let child = if supported_child {
+        literal
+    } else {
+        Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(ScalarUDF::from(CoalesceFunc::new())),
+            vec![literal],
+            &schema,
+            Arc::clone(&options),
+        )?)
+    };
     let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
         Arc::new(ScalarUDF::from(LowerFunc::new())),
-        vec![Arc::new(df_expr::Literal::new(ScalarValue::Utf8(Some(
-            "ABC".into(),
-        ))))],
+        vec![child],
         &schema,
-        Arc::new(ConfigOptions::new()),
+        options,
     )?);
-    let converter =
-        DefaultExpressionConverter::default().with_rule(scalar_udf::<LowerFunc>(|_, _| {
-            Err(exec_datafusion_err!(
-                "Built-in rule should select this node"
-            ))
-        }));
+    let default = DefaultExpressionConverter::default();
+    let built_in = default.try_convert(&expr, &schema)?;
+    assert_eq!(built_in.is_some(), supported_child);
+    let converter = default.with_rule(scalar_udf::<LowerFunc>(|_, _| {
+        Ok(Some(ConversionStep::new(Vec::new(), |_, _| {
+            Ok(Some(lit("abc")))
+        })))
+    }));
 
-    assert!(converter.try_convert(&expr, &schema)?.is_some());
+    let expected = built_in.unwrap_or_else(|| lit("abc"));
+    assert_eq!(converter.try_convert(&expr, &schema)?, Some(expected));
     Ok(())
 }
 

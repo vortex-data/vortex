@@ -56,7 +56,6 @@ pub use impls::ConvertStrpos;
 pub use impls::ConvertTryVariantGet;
 pub use impls::default_convert;
 pub use impls::default_convert_recursive;
-pub(super) use impls::default_convert_recursive_with_fallback;
 #[cfg(test)]
 pub(super) use impls::supported_data_types;
 #[cfg(test)]
