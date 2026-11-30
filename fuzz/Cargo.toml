@@ -176,6 +176,14 @@ required-features = ["native"]
 [[bin]]
 bench = false
 doc = false
+name = "expr_typecheck"
+path = "fuzz_targets/expr_typecheck.rs"
+test = false
+required-features = ["native"]
+
+[[bin]]
+bench = false
+doc = false
 name = "variant_file"
 path = "fuzz_targets/variant_file.rs"
 test = false
