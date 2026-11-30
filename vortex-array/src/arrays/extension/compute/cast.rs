@@ -4,6 +4,7 @@
 use vortex_error::VortexResult;
 
 use crate::ArrayRef;
+use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::Extension;
@@ -11,7 +12,10 @@ use crate::arrays::ExtensionArray;
 use crate::arrays::extension::ExtensionArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::optimizer::kernels::ArrayKernels;
+use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
+use crate::scalar_fn::builtin::cast::cast_supported;
 
 impl CastReduce for Extension {
     fn cast(array: ArrayView<'_, Extension>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
@@ -30,6 +34,30 @@ impl CastReduce for Extension {
         Ok(Some(
             ExtensionArray::new(ext_dtype.clone(), new_storage).into_array(),
         ))
+    }
+}
+
+/// Executes the same cast as [`CastReduce`], so that the cast has an execute-parent kernel on
+/// `Extension` to declare which targets it supports.
+impl CastKernel for Extension {
+    fn cast(
+        array: ArrayView<'_, Extension>,
+        dtype: &DType,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        <Extension as CastReduce>::cast(array, dtype)
+    }
+
+    fn supports(kernels: &ArrayKernels, source: &DType, target: &DType) -> bool {
+        match (source, target) {
+            // The same extension type, whose storage casts. Casts between extension types, such
+            // as the temporal ones, are other kernels on `Extension`.
+            (DType::Extension(source), DType::Extension(target)) => {
+                source.eq_ignore_nullability(target)
+                    && cast_supported(kernels, source.storage_dtype(), target.storage_dtype())
+            }
+            _ => false,
+        }
     }
 }
 

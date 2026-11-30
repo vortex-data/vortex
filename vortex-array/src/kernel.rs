@@ -24,6 +24,7 @@ use crate::array::ArrayView;
 use crate::array::VTable;
 use crate::dtype::DType;
 use crate::matcher::Matcher;
+use crate::optimizer::kernels::ArrayKernels;
 
 /// A kernel that allows a child encoding `V` to execute its parent array in a fused manner.
 ///
@@ -52,11 +53,12 @@ pub trait ExecuteParentKernel<V: VTable>: Debug + Send + Sync + 'static {
     /// dtypes, one per slot. `metadata` is the parent's `TypedArrayData`, or for a scalar function
     /// its options.
     ///
-    /// [`ArrayKernels::supports`](crate::optimizer::kernels::ArrayKernels::supports) asks this
-    /// only when `V` is the canonical encoding of `children[0]`, and a parent is supported if
-    /// any rule or kernel registered there says so. A kernel on any other encoding is a fast
-    /// path: it never changes what a parent supports, and keeps the default.
-    fn supports(&self, _metadata: &dyn Any, _children: &[DType]) -> bool {
+    /// This is the one place support is declared. [`ArrayKernels::supports`] asks it only when
+    /// `V` is the canonical encoding of `children[0]`, and a parent is supported if any kernel
+    /// registered there says so. A kernel on any other encoding is a fast path, and reduce rules
+    /// are optional rewrites: neither changes what a parent supports. `kernels` answers for
+    /// nested dtypes, such as the elements of a list.
+    fn supports(&self, _kernels: &ArrayKernels, _metadata: &dyn Any, _children: &[DType]) -> bool {
         false
     }
 }

@@ -10,7 +10,7 @@ use std::fmt::Formatter;
 pub use kernel::*;
 use prost::Message;
 pub(crate) use temporal::TemporalCast;
-pub(crate) use temporal::TemporalCastSupport;
+pub(crate) use temporal::TemporalCastKernel;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -197,16 +197,6 @@ impl ScalarFnVTable for Cast {
             check_extension_cast(source, dtype)?;
         }
         Ok(dtype.clone())
-    }
-
-    fn supports(&self, target: &DType, args: &[DType]) -> bool {
-        // What `execute` handles itself: the identity cast and the temporal casts. Every other
-        // cast is handled, and declared, by the cast rules and kernels of the source's canonical
-        // encoding.
-        match args {
-            [source] => source == target || TemporalCast::classify(source, target).is_some(),
-            _ => false,
-        }
     }
 
     fn execute(

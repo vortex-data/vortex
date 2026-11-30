@@ -23,8 +23,11 @@ use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::optimizer::rules::ArrayReduceRule;
 use crate::optimizer::rules::ReduceRuleSet;
 use crate::scalar::Scalar;
+use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::CastExecuteAdaptor;
 use crate::scalar_fn::builtin::cast::CastReduceAdaptor;
+use crate::scalar_fn::builtin::cast::TemporalCastKernel;
 use crate::scalar_fn::builtin::mask::Mask as MaskFn;
 use crate::scalar_fn::builtin::mask::MaskReduceAdaptor;
 
@@ -57,6 +60,8 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_reduce_parent_rule(Filter, Extension, const { &ExtensionFilterPushDownRule });
     kernels.register_reduce_parent_rule(Cast, Extension, const { &CastReduceAdaptor(Extension) });
+    kernels.register_execute_parent_kernel(Cast.id(), Extension, CastExecuteAdaptor(Extension));
+    kernels.register_execute_parent_kernel(Cast.id(), Extension, TemporalCastKernel);
     kernels.register_reduce_parent_rule(
         Filter,
         Extension,

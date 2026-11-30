@@ -156,17 +156,6 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     /// violated.
     fn return_dtype(&self, options: &Self::Options, args: &[DType]) -> VortexResult<DType>;
 
-    /// Returns whether [`execute`](Self::execute) handles arguments of these dtypes itself,
-    /// without a rule or kernel registered for this function.
-    ///
-    /// The full answer is
-    /// [`ArrayKernels::supports_scalar_fn`](crate::optimizer::kernels::ArrayKernels::supports_scalar_fn):
-    /// this, or any rule or kernel registered for this function on the canonical encoding of
-    /// `args[0]`. Failures that depend on values do not make dtypes unsupported.
-    fn supports(&self, _options: &Self::Options, _args: &[DType]) -> bool {
-        false
-    }
-
     /// Bind whatever in the options depends on the argument dtypes, such as the body of a
     /// `Lambda`, returning the bound options.
     ///

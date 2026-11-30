@@ -13,8 +13,10 @@ use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
 use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::optimizer::kernels::ArrayKernels;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
+use crate::scalar_fn::builtin::cast::cast_supported;
 use crate::validity::Validity;
 
 fn build_with_validity(
@@ -51,6 +53,16 @@ impl CastReduce for FixedSizeList {
 }
 
 impl CastKernel for FixedSizeList {
+    fn supports(kernels: &ArrayKernels, source: &DType, target: &DType) -> bool {
+        match (source, target) {
+            (
+                DType::FixedSizeList(source, source_size, _),
+                DType::FixedSizeList(target, target_size, _),
+            ) => source_size == target_size && cast_supported(kernels, source, target),
+            _ => false,
+        }
+    }
+
     fn cast(
         array: ArrayView<'_, FixedSizeList>,
         dtype: &DType,
