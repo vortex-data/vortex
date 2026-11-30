@@ -42,6 +42,7 @@ use core::arch::x86_64::_mm256_castsi128_si256;
 use core::arch::x86_64::_mm256_cmpeq_epi8;
 use core::arch::x86_64::_mm256_inserti128_si256;
 use core::arch::x86_64::_mm256_loadu_si256;
+use core::arch::x86_64::_mm256_movemask_epi8;
 use core::arch::x86_64::_mm256_or_si256;
 use core::arch::x86_64::_mm256_permute2x128_si256;
 use core::arch::x86_64::_mm256_set1_epi8;
@@ -556,4 +557,15 @@ pub(super) unsafe fn unpack_flat_d6_avx2(
         byte_pos += 12;
     }
     unpack_flat_tail_scalar(6, idx, len, packed, c2s, out);
+}
+
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn pack_64_bytes01_avx2(chunk64: &[u8]) -> u64 {
+    let one = _mm256_set1_epi8(1);
+    let ptr = chunk64.as_ptr();
+    let v0 = unsafe { _mm256_loadu_si256(ptr.cast()) };
+    let v1 = unsafe { _mm256_loadu_si256(ptr.add(32).cast()) };
+    let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(v0, one), one)) as u32;
+    let m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(v1, one), one)) as u32;
+    u64::from(m0) | (u64::from(m1) << 32)
 }

@@ -8,10 +8,12 @@
 
 mod decode;
 mod encode;
+mod spine;
 
 use std::mem::MaybeUninit;
 
 pub(crate) use encode::encode_primitive_slice;
+pub(crate) use spine::RankPredicate;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
