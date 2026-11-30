@@ -57,19 +57,29 @@ fn ctx() -> ExecutionCtx {
 /// The row ranges a source was asked to fill.
 type Fills = Arc<Mutex<Vec<Range<usize>>>>;
 
-/// Emits row `r` as `r as i32` into its scratch or straight into the output, and records the rows
-/// it was asked for.
+/// Emits row `r` as `r as i32` into its scratch, or straight into the output when `direct`, and
+/// records the rows it was asked for.
 struct Counter {
     block_offset: usize,
     validity: Mask,
+    direct: bool,
     fills: Fills,
 }
 
 fn counter(validity: Mask, block_offset: usize) -> (Box<dyn BlockSource>, Fills) {
+    counter_with_output(validity, block_offset, true)
+}
+
+fn counter_with_output(
+    validity: Mask,
+    block_offset: usize,
+    direct: bool,
+) -> (Box<dyn BlockSource>, Fills) {
     let fills = Fills::default();
     let source = Counter {
         block_offset,
         validity,
+        direct,
         fills: Arc::clone(&fills),
     };
     (Box::new(source), fills)
@@ -101,7 +111,7 @@ impl BlockSource for Counter {
     }
 
     fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
-        Some(self)
+        self.direct.then_some(self as &mut dyn OutputBlockSource)
     }
 
     fn block_offset(&self) -> usize {
@@ -269,9 +279,9 @@ fn draw_mask(tc: &TestCase, len: usize) -> Mask {
 }
 
 /// Any chain of adds, in place or not, then optionally a widening or a same-width type change,
-/// over any length, block grid and validity, gives the values and validity of applying it row by
-/// row, and the source is asked for the program's blocks: consecutive, at most `BLOCK_LEN` rows,
-/// and cut on the source's grid.
+/// over any length, block grid and validity, and with or without a source that decodes into the
+/// output, gives the values and validity of applying it row by row, and the source is asked for
+/// the program's blocks: consecutive, at most `BLOCK_LEN` rows, and cut on the source's grid.
 #[hegel::test]
 fn programs_match_row_by_row(tc: TestCase) {
     let len = tc.draw(gs::integers::<usize>().max_value(3 * BLOCK_LEN + 100));
@@ -279,8 +289,9 @@ fn programs_match_row_by_row(tc: TestCase) {
     let mask = draw_mask(&tc, len);
     let adds: Vec<bool> = tc.draw(gs::vecs(gs::booleans()).max_size(4));
     let last = tc.draw(gs::integers::<u8>().max_value(2));
+    let direct = tc.draw(gs::booleans());
 
-    let (source, fills) = counter(mask.clone(), block_offset);
+    let (source, fills) = counter_with_output(mask.clone(), block_offset, direct);
     let mut ops: Vec<(Box<dyn BlockOp>, PType)> = adds
         .iter()
         .map(|&in_place| (add::<i32>(in_place), PType::I32))
