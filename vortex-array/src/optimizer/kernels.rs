@@ -46,12 +46,12 @@ use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::canonical_encoding_id;
 use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
-use crate::kernel::SupportMetadata;
+use crate::kernel::ParentMetadata;
+use crate::kernel::SupportParent;
 use crate::kernel::SupportsFn;
 use crate::matcher::Matcher;
 use crate::optimizer::reduce_parent_with_kernels;
 use crate::optimizer::rules::ArrayParentReduceRule;
-use crate::scalar_fn::ScalarFnRef;
 use crate::scalar_fn::ScalarFnVTable;
 
 /// Shared hasher used to combine `(outer, child)` tuples into registry keys.
@@ -200,9 +200,14 @@ pub trait DynExecuteParentKernel: Debug + Send + Sync + 'static {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>>;
 
-    /// Returns whether this kernel executes the scalar function `parent` for arguments of these
-    /// dtypes. See [`ExecuteParentKernel::supports`].
-    fn supports(&self, _supports: SupportsFn<'_>, _parent: &ScalarFnRef, _args: &[DType]) -> bool {
+    /// Returns whether this kernel executes `parent` for children of these dtypes. See
+    /// [`ExecuteParentKernel::supports`].
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _parent: &dyn SupportParent,
+        _children: &[DType],
+    ) -> bool {
         false
     }
 }
@@ -254,9 +259,15 @@ where
         self.kernel.execute_parent(child, parent, child_idx, ctx)
     }
 
-    fn supports(&self, supports: SupportsFn<'_>, parent: &ScalarFnRef, args: &[DType]) -> bool {
-        K::Parent::from_scalar_fn(parent)
-            .is_some_and(|metadata| self.kernel.supports(supports, metadata, args))
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        parent: &dyn SupportParent,
+        children: &[DType],
+    ) -> bool {
+        parent
+            .metadata::<<K::Parent as ParentMetadata>::Metadata>()
+            .is_some_and(|metadata| self.kernel.supports(supports, metadata, children))
     }
 }
 
@@ -465,16 +476,16 @@ impl ArrayKernels {
             .contains_key(&hash_fn_id(parent, child))
     }
 
-    /// Returns whether a `ScalarFnArray` bound to `scalar_fn` can execute arguments of these
-    /// dtypes.
+    /// Returns whether `parent` can execute children of these dtypes, one per slot.
     ///
-    /// The arguments are supported if any execute-parent kernel registered for the function on
-    /// the canonical encoding of `args[0]` supports them; see
-    /// [`ExecuteParentKernel::supports`]. For example,
+    /// `parent` is a bound scalar function, such as `Cast.bind(target)`, or an
+    /// [`EncodingParent`](crate::kernel::EncodingParent). The children are supported if any
+    /// execute-parent kernel registered for the parent on the canonical encoding of one of them
+    /// supports them; see [`ExecuteParentKernel::supports`]. For example,
     /// `kernels.supports(&Cast.bind(target), &[source])` asks whether `source` casts to `target`.
     /// The question and every nested one it asks read one snapshot of the registry.
-    pub fn supports(&self, scalar_fn: &ScalarFnRef, args: &[DType]) -> bool {
-        supports_in(&self.execute_parent.load_full(), scalar_fn, args)
+    pub fn supports(&self, parent: &dyn SupportParent, children: &[DType]) -> bool {
+        supports_in(&self.execute_parent.load_full(), parent, children)
     }
 
     /// Return the currently published parent-reduce kernel snapshot.
@@ -497,18 +508,33 @@ impl ArrayKernels {
 }
 
 /// [`ArrayKernels::supports`] over one snapshot of the execute-parent kernels.
-fn supports_in(kernels: &ParentExecutionKernels, scalar_fn: &ScalarFnRef, args: &[DType]) -> bool {
-    let Some(child) = args.first().and_then(canonical_encoding_id) else {
-        return false;
-    };
-    let nested = |scalar_fn: &ScalarFnRef, args: &[DType]| supports_in(kernels, scalar_fn, args);
-    kernels
-        .get(&hash_fn_id(scalar_fn.id(), child))
-        .is_some_and(|registered| {
-            registered
-                .iter()
-                .any(|kernel| kernel.supports(&nested, scalar_fn, args))
-        })
+fn supports_in(
+    kernels: &ParentExecutionKernels,
+    parent: &dyn SupportParent,
+    children: &[DType],
+) -> bool {
+    let nested =
+        |parent: &dyn SupportParent, children: &[DType]| supports_in(kernels, parent, children);
+    // The dtype that decides need not be the first child: Interleave's selectors come before its
+    // values. So the kernels registered on the canonical encoding of every child are asked.
+    let mut asked: Vec<Id> = Vec::with_capacity(children.len());
+    for child in children.iter().filter_map(canonical_encoding_id) {
+        if asked.contains(&child) {
+            continue;
+        }
+        asked.push(child);
+        let supported = kernels
+            .get(&hash_fn_id(parent.id(), child))
+            .is_some_and(|registered| {
+                registered
+                    .iter()
+                    .any(|kernel| kernel.supports(&nested, parent, children))
+            });
+        if supported {
+            return true;
+        }
+    }
+    false
 }
 
 fn hash_fn_id(parent: Id, child: Id) -> u64 {
