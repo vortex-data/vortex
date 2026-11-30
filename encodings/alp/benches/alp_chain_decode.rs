@@ -80,10 +80,7 @@ fn alp_for_bp() -> ArrayRef {
 
 #[divan::bench]
 fn alp_for_bp_execute(bencher: Bencher) {
-    let array = alp_for_bp();
-    bencher
-        .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
-        .bench_values(|(array, mut ctx)| array.execute::<PrimitiveArray>(&mut ctx).unwrap());
+    run(bencher, alp_for_bp());
 }
 
 fn run(bencher: Bencher, array: ArrayRef) {
