@@ -761,7 +761,7 @@ impl<W> Writer<W> {
             let ready_fut = backpressure.ready();
             let closed_fut = arrays.closed();
             pin_mut!(ready_fut, closed_fut);
-            drop(select(ready_fut, closed_fut).await);
+            let _ = select(ready_fut, closed_fut).await;
         }
     }
 
@@ -822,8 +822,10 @@ impl<W> Writer<W> {
             return Err(err);
         }
 
-        // Drop the input channel to signal EOF.
-        drop(self.arrays.take());
+        // Close the input channel to signal EOF even if a `ready` future still holds a sender.
+        if let Some(arrays) = self.arrays.take() {
+            arrays.close();
+        }
 
         join_write(&mut self.task).await
     }
@@ -847,20 +849,21 @@ impl<W> Writer<W> {
         }
 
         let reservation = self.backpressure.reserve_pending(bytes);
-        let arrays = self.arrays.as_ref().vortex_expect("missing arrays sender");
-
-        {
+        let send_failed = {
+            let arrays = self.arrays.as_ref().vortex_expect("missing arrays sender");
             let ready_fut = self.backpressure.ready();
             let closed_fut = arrays.closed();
             pin_mut!(ready_fut, closed_fut);
             if matches!(select(ready_fut, closed_fut).await, Either::Right(_)) {
                 drop(reservation);
-                return Err(self.record_task_error().await);
+                true
+            } else {
+                // The write task closes the channel only when it stops before `finish`.
+                arrays.send((chunk, reservation)).await.is_err()
             }
-        }
+        };
 
-        // The write task closes the channel only when it stops before `finish`.
-        if arrays.send((chunk, reservation)).await.is_err() {
+        if send_failed {
             return Err(self.record_task_error().await);
         }
 

@@ -35,9 +35,7 @@ pub(crate) struct QueuedSegment {
 
 impl QueuedSegment {
     /// Returns the buffers to write in order and the reservation to drop once they are written.
-    pub(crate) fn into_parts(
-        self,
-    ) -> (impl Iterator<Item = ByteBuffer>, BackpressureReservation) {
+    pub(crate) fn into_parts(self) -> (impl Iterator<Item = ByteBuffer>, BackpressureReservation) {
         (
             self.padding.into_iter().chain(self.buffers),
             self.reservation,

@@ -4178,16 +4178,13 @@ mod writer_terminal_error_tests {
         let budget = Backpressure::with_limit(1);
         let _held = budget.reserve_buffered(1).in_progress();
 
-        let mut writer = SESSION
-            .write_options()
-            .with_backpressure(budget)
-            .writer(
-                FailingWrite {
-                    write_calls: Arc::clone(&write_calls),
-                    message: msg,
-                },
-                dtype.clone(),
-            );
+        let mut writer = SESSION.write_options().with_backpressure(budget).writer(
+            FailingWrite {
+                write_calls: Arc::clone(&write_calls),
+                message: msg,
+            },
+            dtype.clone(),
+        );
 
         // `ready` and `push` must unblock once the write task fails, even under a held limit.
         tokio::time::timeout(Duration::from_secs(2), writer.ready())

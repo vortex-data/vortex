@@ -269,25 +269,32 @@ async fn slow_sink_backpressures_pushes_and_limit_one_completes() -> VortexResul
     {
         let mut second = pin!(writer.push(chunk));
         assert!(poll!(second.as_mut()).is_pending());
-        permits.add_permits(16);
+        permits.add_permits(Semaphore::MAX_PERMITS / 2);
         second.await?;
     }
-    let (summary, _) = writer.finish().await?;
+    let (summary, _) = tokio::time::timeout(Duration::from_secs(5), writer.finish())
+        .await
+        .map_err(|_| vortex_err!("finish hung while a ready future was live"))??;
+    assert!(poll!(ready.as_mut()).is_ready());
     assert_eq!(summary.row_count(), 8);
     assert_eq!(budget.in_progress_bytes(), 0);
 
     // Buffered dictionary segments waiting for EOF must not deadlock under a 1-byte limit.
     let dict = ChunkedArray::from_iter([dictionary_batch(0)?, dictionary_batch(1)?]).into_array();
     let mut buf = ByteBufferMut::empty();
-    SESSION
-        .write_options()
-        .with_strategy(
-            WriteStrategyBuilder::from_session(&SESSION)
-                .with_data_block_target_bytes(Some(1))
-                .build(),
-        )
-        .with_backpressure(Backpressure::with_limit(1))
-        .write(&mut buf, dict.to_array_stream())
-        .await?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        SESSION
+            .write_options()
+            .with_strategy(
+                WriteStrategyBuilder::from_session(&SESSION)
+                    .with_data_block_target_bytes(Some(1))
+                    .build(),
+            )
+            .with_backpressure(Backpressure::with_limit(1))
+            .write(&mut buf, dict.to_array_stream()),
+    )
+    .await
+    .map_err(|_| vortex_err!("dictionary write deadlocked under 1-byte limit"))??;
     Ok(())
 }
