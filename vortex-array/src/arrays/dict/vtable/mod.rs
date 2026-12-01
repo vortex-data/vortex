@@ -4,6 +4,7 @@
 use std::hash::Hasher;
 
 use num_traits::AsPrimitive;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -42,6 +43,7 @@ use crate::arrays::dict::compute::rules::RULES;
 use crate::arrays::dict::compute::select::has_fallible_scalar_fn;
 use crate::arrays::dict::compute::select::select_codes;
 use crate::arrays::dict::execute::take_canonical;
+use crate::arrays::dict::take::TakeExecute;
 use crate::arrays::varbinview::BinaryView;
 use crate::block::BlockProgram;
 use crate::block::BlockSource;
@@ -156,12 +158,24 @@ impl VTable for Dict {
             return Ok(ExecutionResult::done(Canonical::empty(&result_dtype)));
         }
 
-        if !array.codes().is::<Primitive>()
-            && let Some(source) = super::block::source(array.as_view())
-        {
-            let result = BlockProgram::new(source, array.dtype().as_ptype(), array.len())
-                .run(array.dtype().nullability(), ctx)?
-                .into_array();
+        // The take kernel of primitive values declines these lookups, so a waiting spine parent
+        // can fuse them. At the root, gather directly: the codes are non-nullable, so none of the
+        // validity handling below applies.
+        if super::block::can_source(array.codes(), array.values()) {
+            let result = if array.codes().is::<Primitive>() {
+                <Primitive as TakeExecute>::take(
+                    array.values().as_::<Primitive>(),
+                    array.codes(),
+                    ctx,
+                )?
+                .vortex_expect("take primitive should not return None")
+            } else {
+                let source = super::block::source(array.as_view())
+                    .vortex_expect("can_source admits these codes");
+                BlockProgram::new(source, array.dtype().as_ptype(), array.len())
+                    .run(array.dtype().nullability(), ctx)?
+                    .into_array()
+            };
             super::take::propagate_take_stats(array.values(), &result, array.codes())?;
             return Ok(ExecutionResult::done(result));
         }
@@ -227,12 +241,11 @@ impl VTable for Dict {
 
         let DictParts { values, codes, .. } = array.into_parts();
 
-        let result = take_canonical(values.as_::<AnyCanonical>(), codes.as_::<Primitive>(), ctx)?
-            .into_array();
-        if super::block::can_source(&codes, &values) {
-            super::take::propagate_take_stats(&values, &result, &codes)?;
-        }
-        Ok(ExecutionResult::done(result))
+        Ok(ExecutionResult::done(take_canonical(
+            values.as_::<AnyCanonical>(),
+            codes.as_::<Primitive>(),
+            ctx,
+        )?))
     }
 
     fn append_to_builder(
