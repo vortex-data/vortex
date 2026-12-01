@@ -172,6 +172,9 @@ impl WriteStrategyBuilder {
     /// By default every column gets one zone map of [`Self::with_row_block_size`] rows holding the
     /// default pruning aggregates. Field paths are matched after the root struct is split into
     /// columns, as for [`Self::with_field_writer`].
+    ///
+    /// These options replace that default as a whole, zone length included: a zone map left at
+    /// [`ZonedLayoutOptions::default`] has 8,192-row zones whatever the row block size is.
     pub fn with_zoned(mut self, zoned: ZonedLayoutOptions) -> Self {
         self.zoned = Some(zoned);
         self

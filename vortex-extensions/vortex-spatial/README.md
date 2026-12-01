@@ -105,7 +105,7 @@ let options = ZonedLayoutOptions {
 };
 ```
 
-Pass these options to `ZonedStrategy::new`. Its input must have one chunk per zone, matching the zone length except for the final chunk; use `RepartitionStrategy` to establish these boundaries. For a geometry field in a table, attach that strategy with `WriteStrategyBuilder::with_field_writer` and pass the built strategy to `with_strategy`. This aggregate list also replaces the zone defaults. The [containment tests](src/prune/contains.rs) show how to write a file with zone bounds and use them to prune zones.
+Pass these options to `ZonedStrategy::new`. Its input chunks need not line up with the zones. For a geometry field in a table, attach that strategy with `WriteStrategyBuilder::with_field_writer` and pass the built strategy to `with_strategy`. This aggregate list also replaces the zone defaults. The [containment tests](src/prune/contains.rs) show how to write a file with zone bounds and use them to prune zones.
 
 On reads, initialize the spatial extension on the reader's session as well. Filters passed to `VortexFile::scan` automatically use the registered pruning rules and available file or zone statistics. Registering a compute function does not give it a pruning rule. The current spatial rules support:
 

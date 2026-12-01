@@ -135,7 +135,9 @@ impl Default for ZoneMapOptions {
 
 /// The aggregates that a zone map stores for each zone.
 ///
-/// An aggregate that has no state for a column's dtype is left out for that column.
+/// An aggregate that has no state for a column's dtype is left out for that column. The legacy
+/// `vortex.stats` layout stores a fixed set of statistics, so a write that falls back to it
+/// ignores this choice.
 #[derive(Clone, Debug, Default)]
 pub enum ZoneMapAggregates {
     /// The pruning aggregates that the writer infers from the column's dtype.
