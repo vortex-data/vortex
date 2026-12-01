@@ -212,6 +212,10 @@ impl ScalarFnVTable for GetItem {
         Ok(field_dtype)
     }
 
+    fn supports(&self, field_name: &FieldName, args: &[DType]) -> bool {
+        matches!(args, [DType::Struct(fields, _)] if fields.find(field_name).is_some())
+    }
+
     fn execute(
         &self,
         field_name: &FieldName,

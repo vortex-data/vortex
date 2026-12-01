@@ -143,6 +143,14 @@ impl ScalarFnVTable for Numeric {
         );
     }
 
+    fn supports(&self, operator: &NumericOperator, args: &[DType]) -> bool {
+        // `execute` handles exactly the operand dtypes `return_dtype` accepts.
+        match args {
+            [_, _] => self.return_dtype(operator, args).is_ok(),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         operator: &NumericOperator,
