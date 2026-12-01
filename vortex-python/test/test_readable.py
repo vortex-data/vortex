@@ -190,7 +190,7 @@ def test_eof_is_an_error(path: Path) -> None:
 
     reader = Truncated(path)
     try:
-        with pytest.raises(Exception, match="0 bytes"):
+        with pytest.raises(EOFError, match="0 bytes"):
             read_all(reader)
     finally:
         reader.close()
@@ -203,8 +203,28 @@ def test_reader_exception_propagates(path: Path) -> None:
 
     reader = Failing(path)
     try:
-        with pytest.raises(Exception, match="storage unavailable"):
+        with pytest.raises(OSError, match="storage unavailable"):
             read_all(reader)
+    finally:
+        reader.close()
+
+
+def test_reader_stop_iteration_during_scan_does_not_truncate(path: Path) -> None:
+    class FailingAfterOpen(PReadFile):
+        fail = False
+
+        def read_into(self, offset: int, buffer: memoryview) -> int:
+            if self.fail:
+                raise StopIteration("unexpected exhaustion")
+            return super().read_into(offset, buffer)
+
+    reader = FailingAfterOpen(path)
+    try:
+        vxf = vx.open_readable(reader, without_segment_cache=True)
+        reader.fail = True
+        with pytest.raises(RuntimeError, match="StopIteration") as exc_info:
+            list(vxf.scan())
+        assert isinstance(exc_info.value.__cause__, StopIteration)
     finally:
         reader.close()
 
@@ -220,7 +240,7 @@ def test_retained_buffer_is_an_error(path: Path) -> None:
 
     reader = Retaining(path)
     try:
-        with pytest.raises(Exception, match="retained a view"):
+        with pytest.raises(BufferError, match="retained a view"):
             read_all(reader)
         # The retained view stays valid: the allocation it points at was left to Python.
         assert all(len(bytes(view)) == 1 for view in kept)
@@ -354,7 +374,7 @@ def test_read_bytes_at_eof_is_an_error(path: Path) -> None:
         def read_at(self, offset: int, length: int) -> bytes:
             return self._data[offset : offset + length]
 
-    with pytest.raises(Exception, match="0 bytes"):
+    with pytest.raises(EOFError, match="0 bytes"):
         read_all(Truncated(path))
 
 
@@ -363,7 +383,7 @@ def test_read_bytes_at_overlong_result_is_an_error(path: Path) -> None:
         def read_at(self, offset: int, length: int) -> bytes:
             return bytes(length + 1)
 
-    with pytest.raises(Exception, match="returned"):
+    with pytest.raises(BufferError, match="returned"):
         read_all(Overlong(path))
 
 
