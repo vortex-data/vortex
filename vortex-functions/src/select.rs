@@ -16,6 +16,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldNames;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr::FieldNames as ProtoFieldNames;
 use vortex_array::proto::expr::SelectOpts;
 use vortex_array::proto::expr::select_opts::Opts;
@@ -147,6 +148,20 @@ impl ScalarFnVTable for Select {
         };
 
         Ok(DType::Struct(projected, child_dtype.nullability()))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        selection: &FieldSelection,
+        args: &[DType],
+    ) -> bool {
+        match args {
+            [DType::Struct(fields, _)] => selection
+                .normalize_to_included_fields(fields.names())
+                .is_ok(),
+            _ => false,
+        }
     }
 
     fn execute(
