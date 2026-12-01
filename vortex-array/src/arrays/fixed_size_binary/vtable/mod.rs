@@ -5,6 +5,7 @@
 
 mod kernel;
 mod operations;
+mod plugin;
 mod validity;
 
 use std::hash::Hasher;
@@ -31,6 +32,7 @@ use crate::arrays::fixed_size_binary::FixedSizeBinarySlots;
 use crate::arrays::fixed_width::vtable as fixed_width;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
+use crate::builders::FixedSizeBinaryBuilder;
 use crate::dtype::DType;
 use crate::hash::ArrayEq;
 use crate::hash::ArrayHash;
@@ -104,14 +106,9 @@ impl VTable for FixedSizeBinary {
         let DType::FixedSizeBinary(byte_width, nullability) = dtype else {
             vortex_bail!("Expected fixed-size binary dtype, got {dtype}");
         };
-        let values_len = len.checked_mul(*byte_width as usize).ok_or_else(|| {
-            vortex_err!(
-                "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
-            )
-        })?;
         vortex_ensure_eq!(
             data.values.len(),
-            values_len,
+            values_len(len, *byte_width)?,
             "FixedSizeBinary values must contain {byte_width} bytes per row",
         );
 
@@ -150,17 +147,27 @@ impl VTable for FixedSizeBinary {
     }
 
     fn append_to_builder(
-        _array: ArrayView<'_, Self>,
+        array: ArrayView<'_, Self>,
         builder: &mut dyn ArrayBuilder,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        // NB: The default implementation executes the array to canonical form and appends the
-        // result, which calls this method again for a canonical array.
-        vortex_bail!(
-            "FixedSizeBinary arrays have no array builder yet, got a builder for {}",
-            builder.dtype()
-        )
+        let Some(builder) = builder
+            .as_any_mut()
+            .downcast_mut::<FixedSizeBinaryBuilder>()
+        else {
+            vortex_bail!("append_to_builder for FixedSizeBinary requires a FixedSizeBinaryBuilder");
+        };
+        builder.append_fixed_size_binary_array(array, ctx)
     }
+}
+
+/// Returns the number of bytes that `len` rows of `byte_width` bytes occupy.
+fn values_len(len: usize, byte_width: u32) -> VortexResult<usize> {
+    len.checked_mul(byte_width as usize).ok_or_else(|| {
+        vortex_err!(
+            "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
+        )
+    })
 }
 
 /// The vtable of [`FixedSizeBinaryArray`].

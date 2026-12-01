@@ -363,24 +363,7 @@ jobs:
           - name: Select tagged benchmark targets
             if: needs.changes.outputs.run-codspeed-walltime == 'true'
             id: select
-            run: |
-              python3 - <<'EOF' >> "$GITHUB_OUTPUT"
-              import json, pathlib, subprocess
-
-              meta = json.loads(subprocess.check_output(
-                  ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
-              tagged = sorted(
-                  (package["name"], target["name"])
-                  for package in meta["packages"]
-                  for target in package["targets"]
-                  if "bench" in target["kind"]
-                  and "#[vortex_bench_support::cpu_features" in pathlib.Path(target["src_path"]).read_text()
-              )
-              if not tagged:
-                  raise SystemExit("no benchmark carries `#[cpu_features]`; this job has nothing to measure")
-              print("packages=" + " ".join(f"-p {name}" for name in sorted({package for package, _ in tagged})))
-              print("benches=" + " ".join(f"--bench {name}" for name in sorted({bench for _, bench in tagged})))
-              EOF
+            run: python3 scripts/codspeed_shards.py cpu-features >> "$GITHUB_OUTPUT"
       - name: Build benchmarks
         if: needs.changes.outputs.run-codspeed-walltime == 'true'
         env:

@@ -12,6 +12,7 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListView;
@@ -23,6 +24,7 @@ use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
@@ -350,10 +352,43 @@ pub(super) fn execute_sparse(parts: SparseParts, ctx: &mut ExecutionCtx) -> Vort
         DType::Variant(_) => {
             vortex_bail!("Sparse canonicalization does not support Variant")
         }
-        DType::Extension(..) => {
-            vortex_bail!("Sparse canonicalization does not support Extension arrays yet")
-        }
+        DType::Extension(..) => execute_sparse_extension(patches, &fill_value, len, ctx)?,
     })
+}
+
+/// Executes a sparse extension array into an extension array over flat, canonical storage.
+///
+/// The patch values and fill scalar are unwrapped to their storage, the storage is executed as a
+/// sparse array of the storage dtype, and the extension dtype is restored around the result.
+fn execute_sparse_extension(
+    patches: Patches,
+    fill_value: &Scalar,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let fill = fill_value.as_extension();
+    let ext_dtype = fill.ext_dtype().clone();
+    let storage_fill = fill.to_storage_scalar();
+    // The storage sparse decoders expect canonical patch values, but a canonical extension array
+    // may still hold non-canonical storage.
+    let patches = patches.map_values(|values| {
+        Ok(values
+            .execute::<ExtensionArray>(ctx)?
+            .storage_array()
+            .clone()
+            .execute::<Canonical>(ctx)?
+            .into_array())
+    })?;
+    let storage = execute_sparse(
+        SparseParts {
+            patches,
+            dtype: storage_fill.dtype().clone(),
+            fill_value: storage_fill,
+            len,
+        },
+        ctx,
+    )?;
+    Ok(ExtensionArray::try_new(ext_dtype, storage)?.into_array())
 }
 
 fn execute_sparse_lists(

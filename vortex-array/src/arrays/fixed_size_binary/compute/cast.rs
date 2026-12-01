@@ -77,32 +77,19 @@ impl CastKernel for FixedSizeBinary {
 mod tests {
     use std::sync::LazyLock;
 
-    use vortex_error::VortexResult;
+    use rstest::rstest;
     use vortex_session::VortexSession;
 
+    use crate::ArrayRef;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::FixedSizeBinaryArray;
-    use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
+    use crate::compute::conformance::cast::test_cast_conformance;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
-
-    #[test]
-    fn cast_nullability() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let array = FixedSizeBinaryArray::from_iter([b"ab", b"cd"], 2).into_array();
-        let nullable = array.cast(DType::FixedSizeBinary(2, Nullability::Nullable))?;
-        assert_eq!(
-            nullable.dtype(),
-            &DType::FixedSizeBinary(2, Nullability::Nullable)
-        );
-        let back = nullable.cast(DType::FixedSizeBinary(2, Nullability::NonNullable))?;
-        assert_arrays_eq!(back, array, &mut ctx);
-        Ok(())
-    }
 
     #[test]
     fn cast_nulls_to_non_nullable_fails() {
@@ -135,5 +122,15 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[rstest]
+    #[case::non_nullable(FixedSizeBinaryArray::from_iter([b"aa", b"bb", b"cc"], 2).into_array())]
+    #[case::nullable(FixedSizeBinaryArray::from_option_iter(
+        [Some(b"aaa"), None, Some(b"ccc")],
+        3,
+    ).into_array())]
+    fn conformance(#[case] array: ArrayRef) {
+        test_cast_conformance(&array, &mut SESSION.create_execution_ctx());
     }
 }
