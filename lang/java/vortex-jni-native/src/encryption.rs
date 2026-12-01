@@ -11,11 +11,16 @@ use jni::JValue;
 use jni::JavaVM;
 use jni::objects::JByteArray;
 use jni::objects::JObject;
+use jni::objects::JObjectArray;
+use jni::objects::JString;
 use jni::refs::Global;
 use jni::strings::JNIStr;
+use vortex::dtype::Field;
+use vortex::dtype::FieldPath;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::file::encryption::EncryptionKey;
+use vortex::file::encryption::EncryptionKeyName;
 use vortex::file::encryption::FileDecryption;
 use vortex::file::encryption::FileEncryption;
 use vortex::file::encryption::KeyConfig;
@@ -24,6 +29,13 @@ use vortex::io::runtime::Handle;
 
 use crate::errors::JNIError;
 use crate::io::with_jvm;
+
+/// Extracted [`FileEncryption`] plus field-key bindings for custom strategies (such as `compact`).
+pub(crate) struct ExtractedFileEncryption {
+    pub(crate) encryption: FileEncryption,
+    pub(crate) compact_field_keys: Vec<(FieldPath, EncryptionKeyName)>,
+    pub(crate) validation_encryption: Option<FileEncryption>,
+}
 
 /// Read a nullable `byte[]` returned by a no-arg method on `obj`.
 pub(crate) fn extract_optional_bytes(
@@ -58,11 +70,25 @@ pub(crate) fn extract_key_config(env: &mut Env, obj: &JObject) -> Result<KeyConf
     Ok(KeyConfig::new(key, metadata))
 }
 
-/// Extract an optional `dev.vortex.api.FileEncryption` into a Rust [`FileEncryption`].
+fn extract_string_array(env: &mut Env, arr: &JObjectArray) -> Result<Vec<String>, JNIError> {
+    let len = arr.len(env)?;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let elem = arr.get_element(env, i)?;
+        let jstr = env.cast_local::<JString>(elem)?;
+        let s = jstr.try_to_string(env)?;
+        env.delete_local_ref(jstr);
+        out.push(s);
+    }
+    Ok(out)
+}
+
+/// Extract an optional `dev.vortex.api.FileEncryption` into a Rust [`ExtractedFileEncryption`].
 pub(crate) fn extract_file_encryption(
     env: &mut Env,
     obj: &JObject,
-) -> Result<Option<FileEncryption>, JNIError> {
+    compact: bool,
+) -> Result<Option<ExtractedFileEncryption>, JNIError> {
     if obj.is_null() {
         return Ok(None);
     }
@@ -77,11 +103,118 @@ pub(crate) fn extract_file_encryption(
     let footer_key = extract_key_config(env, &footer_key_obj)?;
     env.delete_local_ref(footer_key_obj);
 
-    let mut encryption = FileEncryption::new(footer_key);
-    if let Some(aad_prefix) = extract_optional_bytes(env, obj, jni::jni_str!("rawAadPrefix"))? {
-        encryption = encryption.with_aad_prefix(aad_prefix);
+    let aad_prefix = extract_optional_bytes(env, obj, jni::jni_str!("rawAadPrefix"))?;
+
+    let named_names_obj = env
+        .call_method(
+            obj,
+            jni::jni_str!("namedKeyNames"),
+            jni::jni_sig!("()[Ljava/lang/String;"),
+            &[],
+        )?
+        .l()?;
+    let named_names_arr = env.cast_local::<JObjectArray>(named_names_obj)?;
+    let named_names = extract_string_array(env, &named_names_arr)?;
+    env.delete_local_ref(named_names_arr);
+
+    let named_configs_obj = env
+        .call_method(
+            obj,
+            jni::jni_str!("namedKeyConfigs"),
+            jni::jni_sig!("()[Ldev/vortex/api/KeyConfig;"),
+            &[],
+        )?
+        .l()?;
+    let named_configs_arr = env.cast_local::<JObjectArray>(named_configs_obj)?;
+    let mut named_keys = Vec::with_capacity(named_names.len());
+    for (i, name) in named_names.into_iter().enumerate() {
+        let cfg_obj = named_configs_arr.get_element(env, i)?;
+        let cfg = extract_key_config(env, &cfg_obj)?;
+        env.delete_local_ref(cfg_obj);
+        named_keys.push((EncryptionKeyName::from(name), cfg));
     }
-    Ok(Some(encryption))
+    env.delete_local_ref(named_configs_arr);
+
+    let field_paths_obj = env
+        .call_method(
+            obj,
+            jni::jni_str!("fieldKeyPaths"),
+            jni::jni_sig!("()[[Ljava/lang/String;"),
+            &[],
+        )?
+        .l()?;
+    let field_paths_arr = env.cast_local::<JObjectArray>(field_paths_obj)?;
+    let field_count = field_paths_arr.len(env)?;
+
+    let field_names_obj = env
+        .call_method(
+            obj,
+            jni::jni_str!("fieldKeyNames"),
+            jni::jni_sig!("()[Ljava/lang/String;"),
+            &[],
+        )?
+        .l()?;
+    let field_names_arr = env.cast_local::<JObjectArray>(field_names_obj)?;
+    let field_names = extract_string_array(env, &field_names_arr)?;
+    env.delete_local_ref(field_names_arr);
+
+    let field_configs_obj = env
+        .call_method(
+            obj,
+            jni::jni_str!("fieldKeyConfigs"),
+            jni::jni_sig!("()[Ldev/vortex/api/KeyConfig;"),
+            &[],
+        )?
+        .l()?;
+    let field_configs_arr = env.cast_local::<JObjectArray>(field_configs_obj)?;
+
+    let mut field_keys = Vec::with_capacity(field_count);
+    for (i, key_name) in field_names.into_iter().enumerate() {
+        let path_obj = field_paths_arr.get_element(env, i)?;
+        let path_arr = env.cast_local::<JObjectArray>(path_obj)?;
+        let parts = extract_string_array(env, &path_arr)?;
+        env.delete_local_ref(path_arr);
+
+        let cfg_obj = field_configs_arr.get_element(env, i)?;
+        let cfg = extract_key_config(env, &cfg_obj)?;
+        env.delete_local_ref(cfg_obj);
+
+        let field_path = FieldPath::from_iter(parts.iter().map(|s| Field::from(s.as_str())));
+        field_keys.push((field_path, EncryptionKeyName::from(key_name), cfg));
+    }
+    env.delete_local_ref(field_paths_arr);
+    env.delete_local_ref(field_configs_arr);
+
+    let mut base = FileEncryption::new(footer_key);
+    if let Some(aad_prefix) = aad_prefix {
+        base = base.with_aad_prefix(aad_prefix);
+    }
+    for (name, cfg) in named_keys {
+        base = base.with_named_key(name, cfg);
+    }
+
+    if compact && !field_keys.is_empty() {
+        let mut validation = base.clone();
+        let mut compact_field_keys = Vec::with_capacity(field_keys.len());
+        for (path, name, cfg) in field_keys {
+            validation = validation.with_field_key(path.clone(), name.clone(), cfg);
+            compact_field_keys.push((path, name));
+        }
+        Ok(Some(ExtractedFileEncryption {
+            encryption: base,
+            compact_field_keys,
+            validation_encryption: Some(validation),
+        }))
+    } else {
+        for (path, name, cfg) in field_keys {
+            base = base.with_field_key(path, name, cfg);
+        }
+        Ok(Some(ExtractedFileEncryption {
+            encryption: base,
+            compact_field_keys: Vec::new(),
+            validation_encryption: None,
+        }))
+    }
 }
 
 /// Extract an optional `dev.vortex.api.FileDecryption` into a Rust [`FileDecryption`].
@@ -145,6 +278,17 @@ pub(crate) fn extract_file_decryption(
         .z()?
     {
         decryption = decryption.with_plaintext_cache();
+    }
+    if !env
+        .call_method(
+            obj,
+            jni::jni_str!("fieldKeyStatistics"),
+            jni::jni_sig!("()Z"),
+            &[],
+        )?
+        .z()?
+    {
+        decryption = decryption.without_field_key_statistics();
     }
     Ok(Some(decryption))
 }

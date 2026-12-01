@@ -20,6 +20,7 @@ public final class FileDecryption {
     private final byte[] aadPrefix;
     private final boolean allowPlaintextFiles;
     private final boolean plaintextCache;
+    private final boolean fieldKeyStatistics;
 
     private FileDecryption(Builder builder) {
         this.key = builder.key;
@@ -27,6 +28,7 @@ public final class FileDecryption {
         this.aadPrefix = builder.aadPrefix;
         this.allowPlaintextFiles = builder.allowPlaintextFiles;
         this.plaintextCache = builder.plaintextCache;
+        this.fieldKeyStatistics = builder.fieldKeyStatistics;
     }
 
     /** Decrypt every segment of the file with the given 16-, 24-, or 32-byte AES {@code key}. */
@@ -66,6 +68,11 @@ public final class FileDecryption {
         return plaintextCache;
     }
 
+    /** Whether encrypted per-field file statistics are resolved and decrypted when opening the file. */
+    public boolean fieldKeyStatistics() {
+        return fieldKeyStatistics;
+    }
+
     byte[] rawKey() {
         return key;
     }
@@ -85,6 +92,7 @@ public final class FileDecryption {
         private byte[] aadPrefix;
         private boolean allowPlaintextFiles;
         private boolean plaintextCache;
+        private boolean fieldKeyStatistics = true;
 
         private Builder(byte[] key, KeyRetriever keyRetriever) {
             this.key = key;
@@ -107,6 +115,15 @@ public final class FileDecryption {
         /** Cache decrypted plaintext segments instead of ciphertext. */
         public Builder plaintextCache(boolean plaintextCache) {
             this.plaintextCache = plaintextCache;
+            return this;
+        }
+
+        /**
+         * Whether opening the file attempts to resolve and decrypt per-field file statistics ({@code true} by default).
+         * Set {@code false} to avoid invoking {@link KeyRetriever} for field keys during footer open.
+         */
+        public Builder fieldKeyStatistics(boolean fieldKeyStatistics) {
+            this.fieldKeyStatistics = fieldKeyStatistics;
             return this;
         }
 
