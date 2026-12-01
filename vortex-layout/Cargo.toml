@@ -79,7 +79,9 @@ vortex-array = { path = "../vortex-array", features = ["_test-harness"] }
 vortex-buffer = { workspace = true }
 vortex-edition = { workspace = true }
 vortex-file = { path = "../vortex-file" }
+vortex-fsst = { workspace = true }
 vortex-io = { path = "../vortex-io", features = ["tokio", "object_store"] }
+vortex-zstd = { workspace = true }
 
 [features]
 default = ["wasm-bindgen"]
@@ -111,6 +113,11 @@ harness = false
 
 [[bench]]
 name = "list_read"
+harness = false
+required-features = ["_test-harness"]
+
+[[bench]]
+name = "flat_filter"
 harness = false
 required-features = ["_test-harness"]
 
