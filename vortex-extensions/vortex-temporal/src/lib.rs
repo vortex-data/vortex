@@ -21,6 +21,7 @@ pub mod timestamp_to_time;
 
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::dtype::session::DTypeSessionExt;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::session::ScalarFnSessionExt;
 use vortex_session::VortexSession;
 
@@ -50,6 +51,25 @@ pub fn initialize(session: &VortexSession) {
     scalar_fns.register(replace_time_zone::ReplaceTimeZone);
     scalar_fns.register(timestamp_to_date::TimestampToDate);
     scalar_fns.register(timestamp_to_time::TimestampToTime);
+
+    session
+        .kernels()
+        .register_scalar_fn_supports(change_time_unit::ChangeTimeUnit);
+    session
+        .kernels()
+        .register_scalar_fn_supports(date_to_timestamp::DateToTimestamp);
+    session
+        .kernels()
+        .register_scalar_fn_supports(timestamp_to_time::TimestampToTime);
+    session
+        .kernels()
+        .register_scalar_fn_supports(replace_time_zone::ReplaceTimeZone);
+    session
+        .kernels()
+        .register_scalar_fn_supports(timestamp_to_date::TimestampToDate);
+    session
+        .kernels()
+        .register_scalar_fn_supports(convert_time_zone::ConvertTimeZone);
 }
 
 #[cfg(test)]

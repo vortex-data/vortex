@@ -842,3 +842,30 @@ jobs:
       - name: Test Release
         run: |
           cargo publish --dry-run --allow-dirty --workspace
+
+  rust-msrv:
+    name: "Rust (MSRV)"
+    # Runs in the merge queue only. Building publishable crates on the MSRV toolchain is too slow
+    # for each pull request push, but MSRV regressions must not reach `develop`.
+    if: github.event_name == 'merge_group'
+    timeout-minutes: 30
+    runs-on: >-
+      ${{ github.repository == 'vortex-data/vortex'
+          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-msrv', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          || 'ubuntu-latest' }}
+    env:
+      RUSTFLAGS: "-A warnings"
+    steps:
+      - parallel:
+          - uses: runs-on/action@v2
+            if: github.repository == 'vortex-data/vortex'
+            with:
+              sccache: s3
+          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: ./.github/actions/setup-prebuild
+        with:
+          enable-sccache: "true"
+      - name: Check workspace manifests load with the MSRV
+        run: cargo hack --rust-version -p vortex metadata --no-deps --locked --format-version 1 > /dev/null
+      - name: Check publishable crates against the MSRV
+        run: cargo hack --rust-version --no-dev-deps --ignore-private check --profile ci --all-features

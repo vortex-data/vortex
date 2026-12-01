@@ -121,6 +121,14 @@ required-features = ["native"]
 [[bin]]
 bench = false
 doc = false
+name = "file_corruption_v2"
+path = "fuzz_targets/file_corruption_v2.rs"
+test = false
+required-features = ["native"]
+
+[[bin]]
+bench = false
+doc = false
 name = "file_session"
 path = "fuzz_targets/file_session.rs"
 test = false

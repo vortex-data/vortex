@@ -11,8 +11,11 @@ use crate::arrays::Extension;
 use crate::arrays::ExtensionArray;
 use crate::arrays::extension::ExtensionArrayExt;
 use crate::builtins::ArrayBuiltins;
+use crate::dtype::DType;
+use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::fill_null::FillNullKernel;
+use crate::scalar_fn::builtin::fill_null::fill_null_supported;
 
 /// Fills the nulls of the storage array with the storage value of the fill scalar, then wraps the
 /// result in the extension type.
@@ -34,6 +37,15 @@ impl FillNullKernel for Extension {
         Ok(Some(
             ExtensionArray::try_new(ext_dtype, storage)?.into_array(),
         ))
+    }
+
+    fn supports(supports: SupportsFn<'_>, input: &DType, fill: &DType) -> bool {
+        match (input, fill) {
+            (DType::Extension(input), DType::Extension(fill)) => {
+                fill_null_supported(supports, input.storage_dtype(), fill.storage_dtype())
+            }
+            _ => false,
+        }
     }
 }
 

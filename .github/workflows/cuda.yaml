@@ -46,6 +46,7 @@ jobs:
               - "vortex-array/**"
               - "vortex-btrblocks/**"
               - "encodings/**"
+              - "vortex-extensions/vortex-uuid/**"
               - "vortex-layout/**"
               - "vortex-file/**"
               - "vortex-python/Cargo.toml"

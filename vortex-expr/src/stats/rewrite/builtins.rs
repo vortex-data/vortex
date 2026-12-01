@@ -10,11 +10,15 @@ use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -128,6 +132,17 @@ impl StatDerivation for LiteralStatDerivation {
     }
 }
 
+/// Returns whether casting from `from` to `to` cannot fail on any input value (including nulls)
+/// and preserves order, so stats of `cast(x)` can be derived from stats of `x`.
+fn is_infallible_stat_cast(from: &DType, to: &DType) -> bool {
+    // Casting a nullable column to non-nullable can fail on null inputs.
+    if from.is_nullable() && !to.is_nullable() {
+        return false;
+    }
+    // Every value conversion accepted by `cast_is_infallible_for_values` is also order-preserving.
+    cast_is_infallible_for_values(from, to)
+}
+
 /// Derives the statistics of `cast(input)` from the statistics of `input`.
 #[derive(Debug)]
 struct CastStatDerivation;
@@ -143,15 +158,28 @@ impl StatDerivation for CastStatDerivation {
         aggregate_fn: &AggregateFnRef,
         session: &VortexSession,
     ) -> Option<BoundExpression> {
+        let scalar_fn = expr.as_scalar()?;
         let input = expr.child(0);
+        let target = expr.as_::<Cast>();
+        if !is_infallible_stat_cast(input.dtype(), target) {
+            return None;
+        }
+        let kernels = session.kernels();
+        if !kernels.supports(scalar_fn, std::slice::from_ref(input.dtype())) {
+            return None;
+        }
         if aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>() {
             // Preserve nullability so missing or empty-zone stats stay null rather than failing a
             // cast to a non-nullable target dtype.
-            return stat_expr(input, aggregate_fn, session)
-                .map(|stat| cast(stat, expr.as_::<Cast>().as_nullable()));
+            let stat = stat_expr(input, aggregate_fn, session)?;
+            let target_nullable = target.as_nullable();
+            let stat_cast = Cast.bind(target_nullable.clone());
+            if !kernels.supports(&stat_cast, std::slice::from_ref(stat.dtype())) {
+                return None;
+            }
+            return Some(cast(stat, target_nullable));
         }
-        // A cast keeps NaNs as NaNs and nulls as nulls. A cast to a non-nullable dtype fails on a
-        // null input, so it does not change the null count either. A cast changes the sum's dtype
+        // An infallible cast keeps NaNs as NaNs and nulls as nulls. It changes the sum's dtype
         // and the size of each value, so neither carries over from the input.
         if aggregate_fn.is::<NanCount>() || aggregate_fn.is::<NullCount>() {
             return stat_expr(input, aggregate_fn, session);
@@ -491,10 +519,13 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions as AggregateEmptyOptions;
     use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
+    use vortex_array::aggregate_fn::fns::nan_count::NanCount;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::UnionVariants;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::EmptyOptions;
     use vortex_array::scalar_fn::ScalarFnId;
@@ -525,6 +556,7 @@ mod tests {
     use crate::lt_eq;
     use crate::not_eq;
     use crate::or;
+    use crate::stats::derive::stat_expr;
     use crate::stats::expr::StatFn;
     use crate::stats::expr::StatOptions;
     use crate::stats::rewrite::BoundExpressionPruneExt;
@@ -548,6 +580,10 @@ mod tests {
                 ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
                 ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
                 ("f", DType::Primitive(PType::F32, Nullability::NonNullable)),
+                (
+                    "d",
+                    DType::Decimal(DecimalDType::new(10, 2), Nullability::NonNullable),
+                ),
                 ("s", DType::Utf8(Nullability::NonNullable)),
                 ("t", DType::Utf8(Nullability::NonNullable)),
                 ("n", nested_struct_dtype()),
@@ -841,17 +877,26 @@ mod tests {
 
     #[test]
     fn nan_guard_tracks_cast_source_dtype() -> VortexResult<()> {
-        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let expr = gt(cast(col("f"), dtype.clone()), lit(5i32));
-
+        let f64_dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+        // Widening a float keeps the NaN guard on the float source column.
+        let float_expr = gt(cast(col("f"), f64_dtype.clone()), lit(5.0f64));
         assert_rewrite_eq!(
-            falsify(&expr)?,
+            falsify(&float_expr)?,
             Some(nan_guarded(
                 col("f"),
                 lt_eq(
-                    cast(stat(col("f"), Stat::Max), dtype.as_nullable()),
-                    lit(5i32)
+                    cast(stat(col("f"), Stat::Max), f64_dtype.as_nullable()),
+                    lit(5.0f64),
                 ),
+            ))
+        );
+        // Casting an integer to float has a float target dtype, but its source cannot contain NaN.
+        let int_expr = gt(cast(col("a"), f64_dtype.clone()), lit(5.0f64));
+        assert_rewrite_eq!(
+            falsify(&int_expr)?,
+            Some(lt_eq(
+                cast(stat(col("a"), Stat::Max), f64_dtype.as_nullable()),
+                lit(5.0f64),
             ))
         );
         Ok(())
@@ -907,6 +952,113 @@ mod tests {
                 ),
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn forwards_min_max_through_decimal_to_f64_cast() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let expr = gt(cast(col("d"), dtype.clone()), lit(5.0f64));
+
+        assert_rewrite_eq!(
+            falsify(&expr)?,
+            Some(lt_eq(
+                cast(stat(col("d"), Stat::Max), dtype.as_nullable()),
+                lit(5.0f64),
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn skips_stats_through_fallible_cast() -> VortexResult<()> {
+        // Narrowing integer, signed-to-unsigned, float-to-int, and nullable-to-non-nullable casts
+        // can fail on unread zones or selected rows.
+        let i16_dtype = DType::Primitive(PType::I16, Nullability::NonNullable);
+        assert_rewrite_eq!(
+            falsify(&eq(cast(col("a"), i16_dtype.clone()), lit(5i16)))?,
+            None
+        );
+        assert_rewrite_eq!(
+            falsify(&is_not_null(cast(col("a"), i16_dtype.clone())))?,
+            None
+        );
+        assert_rewrite_eq!(satisfy(&is_not_null(cast(col("a"), i16_dtype)))?, None);
+
+        let u32_dtype = DType::Primitive(PType::U32, Nullability::NonNullable);
+        assert_rewrite_eq!(falsify(&eq(cast(col("a"), u32_dtype), lit(5u32)))?, None);
+
+        let i32_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        assert_rewrite_eq!(
+            falsify(&gt(cast(col("f"), i32_dtype.clone()), lit(5i32)))?,
+            None
+        );
+
+        let f64_dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let roundtrip_cast =
+            cast(cast(col("f"), i32_dtype.clone()), f64_dtype).bind(&test_scope())?;
+        assert_eq!(
+            stat_expr(
+                &roundtrip_cast,
+                &NanCount.bind(AggregateEmptyOptions),
+                &SESSION,
+            ),
+            None
+        );
+
+        let nullable_i32 = DType::Primitive(PType::I32, Nullability::Nullable);
+        assert_rewrite_eq!(
+            falsify(&eq(
+                cast(cast(col("a"), nullable_i32.clone()), i32_dtype.clone()),
+                lit(5i32)
+            ))?,
+            None
+        );
+        assert_rewrite_eq!(
+            falsify(&is_not_null(cast(
+                cast(col("a"), nullable_i32.clone()),
+                i32_dtype.clone()
+            )))?,
+            None
+        );
+        assert_rewrite_eq!(
+            satisfy(&is_not_null(cast(cast(col("a"), nullable_i32), i32_dtype)))?,
+            None
+        );
+
+        // Types without a canonical cast kernel reject outer-nullability casts.
+        let union_variants = UnionVariants::new(
+            ["i"].into(),
+            vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
+        )?;
+        let union_scope = DType::Struct(
+            StructFields::from_iter([
+                (
+                    "u",
+                    DType::Union(union_variants.clone(), Nullability::NonNullable),
+                ),
+                ("v", DType::Variant(Nullability::NonNullable)),
+                ("b", DType::FixedSizeBinary(16, Nullability::NonNullable)),
+            ]),
+            Nullability::NonNullable,
+        );
+        let union_cast = is_not_null(cast(
+            col("u"),
+            DType::Union(union_variants, Nullability::Nullable),
+        ))
+        .bind(&union_scope)?;
+        assert_eq!(union_cast.falsify(&SESSION)?, None);
+        assert_eq!(union_cast.satisfy(&SESSION)?, None);
+
+        let variant_cast = is_not_null(cast(col("v"), DType::Variant(Nullability::Nullable)))
+            .bind(&union_scope)?;
+        assert_eq!(variant_cast.falsify(&SESSION)?, None);
+        assert_eq!(variant_cast.satisfy(&SESSION)?, None);
+
+        let fsb_dtype = DType::FixedSizeBinary(16, Nullability::Nullable);
+        let fsb_cast = is_not_null(cast(col("b"), fsb_dtype)).bind(&union_scope)?;
+        assert_eq!(fsb_cast.falsify(&SESSION)?, None);
+        assert_eq!(fsb_cast.satisfy(&SESSION)?, None);
         Ok(())
     }
 }

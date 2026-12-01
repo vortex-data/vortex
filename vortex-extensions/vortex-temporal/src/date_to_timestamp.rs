@@ -8,6 +8,7 @@ use std::fmt;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -91,6 +92,13 @@ impl ScalarFnVTable for DateToTimestamp {
         ))
     }
 
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        match args {
+            [_] => self.return_dtype(options, args).is_ok(),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
@@ -138,11 +146,16 @@ impl ScalarFnVTable for DateToTimestamp {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_buffer::buffer;
@@ -153,10 +166,54 @@ mod tests {
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
+    use super::DateToTimestamp;
+    use super::DateToTimestampOptions;
     use crate::datetime::Date;
     use crate::datetime::TimeUnit;
     use crate::datetime::Timestamp;
     use crate::expr::date_to_timestamp;
+
+    #[rstest]
+    #[case::date(
+        vec![DType::Extension(Date::new(TimeUnit::Days, Nullability::NonNullable).erased())],
+        TimeUnit::Milliseconds,
+        true
+    )]
+    #[case::timestamp(
+        vec![DType::Extension(
+            Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()
+        )],
+        TimeUnit::Milliseconds,
+        false
+    )]
+    #[case::non_temporal(
+        vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
+        TimeUnit::Milliseconds,
+        false
+    )]
+    #[case::timestamp_days(
+        vec![DType::Extension(Date::new(TimeUnit::Days, Nullability::NonNullable).erased())],
+        TimeUnit::Days,
+        false
+    )]
+    #[case::wrong_arity(vec![], TimeUnit::Milliseconds, false)]
+    fn date_to_timestamp_supports(
+        #[case] args: Vec<DType>,
+        #[case] unit: TimeUnit,
+        #[case] supported: bool,
+    ) {
+        let session = VortexSession::empty();
+        vortex_array::initialize(&session);
+        crate::initialize(&session);
+
+        assert_eq!(
+            session.kernels().supports(
+                &DateToTimestamp.bind(DateToTimestampOptions { unit }),
+                &args,
+            ),
+            supported
+        );
+    }
 
     #[test]
     fn date_to_timestamp_serializes_target_unit_and_preserves_nulls() -> VortexResult<()> {

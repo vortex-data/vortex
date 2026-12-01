@@ -14,6 +14,7 @@
 
 use vortex_array::arrays::scalar_fn::plugin::ScalarFnArrayPlugin;
 use vortex_array::dtype::session::DTypeSessionExt;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::session::ScalarFnSessionExt;
 use vortex_array::session::ArraySessionExt;
 use vortex_arrow::ArrowSessionExt;
@@ -60,9 +61,15 @@ pub fn initialize(session: &VortexSession) {
     let session_fns = session.scalar_fns();
 
     session_fns.register(CosineSimilarity);
+    session
+        .kernels()
+        .register_scalar_fn_supports(CosineSimilarity);
     session_fns.register(InnerProduct);
+    session.kernels().register_scalar_fn_supports(InnerProduct);
     session_fns.register(L2Norm);
+    session.kernels().register_scalar_fn_supports(L2Norm);
     session_fns.register(L2Normalize);
+    session.kernels().register_scalar_fn_supports(L2Normalize);
 
     // Registering the scalar-fn array plugins lets the tensor scalar fns be serialized as array
     // encodings inside Vortex files. Gate this on an env var so applications that do not intend

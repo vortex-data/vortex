@@ -18,6 +18,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
@@ -106,6 +107,13 @@ impl ScalarFnVTable for ConvertTimeZone {
         Ok(DType::Extension(target.erased()))
     }
 
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        match args {
+            [_] => self.return_dtype(options, args).is_ok(),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
@@ -142,6 +150,9 @@ impl ScalarFnVTable for ConvertTimeZone {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::Dict;
@@ -149,8 +160,11 @@ mod tests {
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::extension::ExtDTypeRef;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_buffer::buffer;
@@ -161,12 +175,62 @@ mod tests {
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
+    use super::ConvertTimeZone;
+    use super::ConvertTimeZoneOptions;
+    use crate::datetime::Date;
     use crate::datetime::TimeUnit;
     use crate::datetime::Timestamp;
     use crate::expr::convert_time_zone;
 
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_array::initialize(&session);
+        crate::initialize(&session);
+        session
+    });
+
     fn zoned(zone: &str, nullability: Nullability) -> ExtDTypeRef {
         Timestamp::new_with_tz(TimeUnit::Seconds, Some(zone.into()), nullability).erased()
+    }
+
+    #[rstest]
+    #[case::zoned(
+        vec![DType::Extension(zoned("America/New_York", Nullability::NonNullable))],
+        "UTC",
+        true
+    )]
+    #[case::naive(
+        vec![DType::Extension(
+            Timestamp::new(TimeUnit::Seconds, Nullability::NonNullable).erased()
+        )],
+        "UTC",
+        false
+    )]
+    #[case::invalid_zone(
+        vec![DType::Extension(zoned("America/New_York", Nullability::NonNullable))],
+        "Not/A/Timezone",
+        false
+    )]
+    #[case::date(
+        vec![DType::Extension(Date::new(TimeUnit::Days, Nullability::NonNullable).erased())],
+        "UTC",
+        false
+    )]
+    #[case::no_args(vec![], "UTC", false)]
+    fn supports_zoned_timestamps(
+        #[case] args: Vec<DType>,
+        #[case] time_zone: &str,
+        #[case] supported: bool,
+    ) {
+        let options = ConvertTimeZoneOptions {
+            time_zone: time_zone.into(),
+        };
+        assert_eq!(
+            SESSION
+                .kernels()
+                .supports(&ConvertTimeZone.bind(options), &args),
+            supported
+        );
     }
 
     #[test]

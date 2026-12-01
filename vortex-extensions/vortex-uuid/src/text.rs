@@ -20,6 +20,7 @@ use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtVTable;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -100,6 +101,10 @@ impl ScalarFnVTable for ParseUuid {
         Ok(DType::Extension(
             ExtDType::try_with_vtable(Uuid, metadata.clone(), input.nullability())?.erased(),
         ))
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, _: &Self::Options, args: &[DType]) -> bool {
+        matches!(args, [DType::Utf8(_)])
     }
 
     fn execute(
@@ -198,6 +203,13 @@ impl ScalarFnVTable for FormatUuid {
         Ok(DType::Utf8(input.nullability()))
     }
 
+    fn supports(&self, _supports: SupportsFn<'_>, _: &Self::Options, args: &[DType]) -> bool {
+        match args {
+            [input] => input.as_extension_opt().is_some_and(|ext| ext.is::<Uuid>()),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
@@ -254,11 +266,18 @@ impl ScalarFnVTable for FormatUuid {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use rstest::rstest;
     use uuid::Version;
     use vortex_array::VortexSessionExecute;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::extension::datetime::TimeUnit;
+    use vortex_array::extension::datetime::Timestamp;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
+    use vortex_array::scalar_fn::ScalarFnRef;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_buffer::Buffer;
@@ -275,6 +294,8 @@ mod tests {
     ];
     const NIL_UUID_STR: &str = "00000000-0000-0000-0000-000000000000";
     const NIL_UUID_BYTES: [u8; UUID_BYTE_LEN] = [0; UUID_BYTE_LEN];
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(uuid_session);
 
     fn uuid_session() -> VortexSession {
         let session = VortexSession::empty();
@@ -546,6 +567,56 @@ mod tests {
             err.to_string().contains("Expected UUID"),
             "unexpected error: {err}"
         );
+    }
+
+    fn uuid_dtype() -> VortexResult<DType> {
+        Ok(DType::Extension(
+            ExtDType::try_with_vtable(Uuid, UuidMetadata::default(), Nullability::Nullable)?
+                .erased(),
+        ))
+    }
+
+    fn timestamp_dtype() -> VortexResult<DType> {
+        Ok(DType::Extension(
+            Timestamp::new(TimeUnit::Seconds, Nullability::NonNullable).erased(),
+        ))
+    }
+
+    /// `parse_uuid` executes any UTF-8 input, and `format_uuid` any `Uuid` extension.
+    #[rstest]
+    #[case::parse_utf8(
+        ParseUuid.bind(UuidMetadata::default()),
+        vec![Ok(DType::Utf8(Nullability::Nullable))],
+        true
+    )]
+    #[case::parse_binary(
+        ParseUuid.bind(UuidMetadata::default()),
+        vec![Ok(DType::Binary(Nullability::NonNullable))],
+        false
+    )]
+    #[case::parse_uuid(ParseUuid.bind(UuidMetadata::default()), vec![uuid_dtype()], false)]
+    #[case::parse_arity(ParseUuid.bind(UuidMetadata::default()), vec![], false)]
+    #[case::format_uuid(FormatUuid.bind(EmptyOptions), vec![uuid_dtype()], true)]
+    #[case::format_storage(
+        FormatUuid.bind(EmptyOptions),
+        vec![Ok(Uuid::storage_dtype(&UuidMetadata::default()))],
+        false
+    )]
+    #[case::format_utf8(
+        FormatUuid.bind(EmptyOptions),
+        vec![Ok(DType::Utf8(Nullability::NonNullable))],
+        false
+    )]
+    #[case::format_timestamp(FormatUuid.bind(EmptyOptions), vec![timestamp_dtype()], false)]
+    #[case::format_arity(FormatUuid.bind(EmptyOptions), vec![uuid_dtype(), uuid_dtype()], false)]
+    fn uuid_text_supports(
+        #[case] scalar_fn: ScalarFnRef,
+        #[case] args: Vec<VortexResult<DType>>,
+        #[case] supported: bool,
+    ) -> VortexResult<()> {
+        let args = args.into_iter().collect::<VortexResult<Vec<_>>>()?;
+        assert_eq!(SESSION.kernels().supports(&scalar_fn, &args), supported);
+        Ok(())
     }
 
     #[test]
