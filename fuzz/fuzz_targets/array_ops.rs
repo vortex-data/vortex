@@ -10,8 +10,8 @@ use libfuzzer_sys::Corpus;
 use libfuzzer_sys::fuzz_target;
 use tracing::level_filters::LevelFilter;
 use vortex_error::vortex_panic;
-use vortex_fuzz::FuzzArrayAction;
-use vortex_fuzz::run_fuzz_action;
+use vortex_fuzz::array::FuzzArrayAction;
+use vortex_fuzz::array::run_fuzz_action;
 
 fuzz_target!(
     init: {

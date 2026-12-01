@@ -19,6 +19,7 @@ use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::PiecewiseSequenceArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::builders::builder_with_capacity_in;
@@ -33,6 +34,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_buffer::buffer;
+use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::BitPackedArrayExt;
 use vortex_fastlanes::BitPackedData;
 use vortex_fastlanes::bitpack_compress::bitpack_to_best_bit_width;
@@ -682,4 +684,41 @@ fn bench_piecewise_take(bencher: Bencher, packed: ArrayRef, indices: ArrayRef) {
                 .execute::<RecursiveCanonical>(ctx)
                 .unwrap()
         });
+}
+
+/// Sliced integer telemetry with an outlier every 211 rows, patched by a Patched wrapper over
+/// BitPacked: a million rows, enough that a standalone patch is worth fusing.
+#[divan::bench]
+fn patched_packed_decode(bencher: Bencher) {
+    let rows = 1u32 << 20;
+    let mut ctx = SESSION.create_execution_ctx();
+    let reading = |row: u32| {
+        if (row as usize).is_multiple_of(211) {
+            rows + row
+        } else {
+            row.wrapping_mul(2_654_435_761) >> 23
+        }
+    };
+    let values = PrimitiveArray::from_iter((0..rows).map(reading));
+    let native = BitPackedData::encode(&values.into_array(), 9, &mut ctx).unwrap();
+    let patches = native.patches().unwrap();
+    let inner = BitPacked::try_new(
+        native.packed().clone(),
+        PType::U32,
+        Validity::NonNullable,
+        None,
+        9,
+        native.len(),
+        native.offset(),
+    )
+    .unwrap();
+    let patched = Patched::from_array_and_patches(inner.into_array(), &patches, &mut ctx)
+        .unwrap()
+        .into_array()
+        .slice(31..rows as usize - 49)
+        .unwrap();
+    bencher
+        .counter(ItemsCount::new(patched.len()))
+        .with_inputs(|| (patched.clone(), SESSION.create_execution_ctx()))
+        .bench_values(|(array, mut ctx)| array.execute::<PrimitiveArray>(&mut ctx).unwrap());
 }

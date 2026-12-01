@@ -20,8 +20,6 @@ use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
 use vortex::dtype::PType;
 use vortex::dtype::half::f16;
-use vortex::error::VortexExpect;
-use vortex::error::vortex_err;
 use vortex::scalar::DecimalValue;
 use vortex::scalar::ListScalar;
 use vortex::scalar::Scalar;
@@ -40,7 +38,7 @@ impl<'py> IntoPyObject<'py> for PyVortex<&'_ Scalar> {
             DType::FixedSizeBinary(..) => Err(PyValueError::new_err(
                 "FixedSizeBinary scalars are not supported in Python yet",
             )),
-            DType::Null => Ok(py.None().into_pyobject(py)?),
+            DType::Null => Ok(py.None().into_bound(py)),
             DType::Bool(_) => Ok(self.0.as_bool().value().as_ref().into_pyobject(py)?),
             DType::Primitive(ptype, ..) => {
                 let p = self.0.as_primitive();
@@ -63,7 +61,7 @@ impl<'py> IntoPyObject<'py> for PyVortex<&'_ Scalar> {
             DType::Decimal(decimal_type, ..) => {
                 let decimal = self.0.as_decimal();
                 match decimal.decimal_value() {
-                    None => Ok(py.None().into_pyobject(py)?),
+                    None => Ok(py.None().into_bound(py)),
                     Some(value) => decimal_value_to_py(py, decimal_type.scale(), value),
                 }
             }
@@ -131,14 +129,12 @@ impl<'py> IntoPyObject<'py> for PyVortex<StructScalar<'_>> {
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         let Some(fields) = self.0.fields_iter() else {
-            return Ok(py.None().into_pyobject(py)?);
+            return Ok(py.None().into_bound(py));
         };
 
         let dict = PyDict::new(py);
         for (child, name) in fields.zip(self.0.names().iter()) {
-            dict.set_item(name.to_string(), PyVortex(&child).into_pyobject(py)?)
-                .map_err(|e| vortex_err!("Failed to set item in dictionary {}", e))
-                .vortex_expect("Failed to set item in dictionary");
+            dict.set_item(name.to_string(), PyVortex(&child).into_pyobject(py)?)?;
         }
         Ok(dict.into_pyobject(py)?.into_any())
     }
@@ -151,7 +147,7 @@ impl<'py> IntoPyObject<'py> for PyVortex<ListScalar<'_>> {
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         let Some(elements) = self.0.elements() else {
-            return Ok(py.None().into_pyobject(py)?);
+            return Ok(py.None().into_bound(py));
         };
 
         PyList::new(py, elements.iter().map(PyVortex)).map(|l| l.into_any())

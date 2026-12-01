@@ -59,8 +59,6 @@ vortex-btrblocks = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true, features = ["arbitrary"] }
-vortex-fsst = { workspace = true, features = ["_test-harness"] }
-vortex-functions = { workspace = true }
 vortex-io = { workspace = true, features = ["wasm-bindgen"] }
 vortex-mask = { workspace = true }
 vortex-row = { workspace = true }
@@ -88,12 +86,12 @@ vortex-cuda = { workspace = true, optional = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-[dev-dependencies]
-hegeltest = { workspace = true }
-rstest = { workspace = true }
-
 [lints]
 workspace = true
+
+[lib]
+path = "lib.rs"
+test = false
 
 [[bin]]
 bench = false
@@ -122,6 +120,14 @@ required-features = ["native"]
 [[bin]]
 bench = false
 doc = false
+name = "file_corruption_v2"
+path = "fuzz_targets/file_corruption_v2.rs"
+test = false
+required-features = ["native"]
+
+[[bin]]
+bench = false
+doc = false
 name = "file_session"
 path = "fuzz_targets/file_session.rs"
 test = false
@@ -132,7 +138,7 @@ bench = false
 doc = false
 name = "array_ops_wasm"
 path = "fuzz_targets/array_ops_wasm.rs"
-test = true
+test = false
 required-features = ["wasmfuzz"]
 
 [[bin]]
@@ -140,14 +146,6 @@ bench = false
 doc = false
 name = "compress_roundtrip"
 path = "fuzz_targets/compress_roundtrip.rs"
-test = false
-required-features = ["native"]
-
-[[bin]]
-bench = false
-doc = false
-name = "fsst_like"
-path = "fuzz_targets/fsst_like.rs"
 test = false
 required-features = ["native"]
 

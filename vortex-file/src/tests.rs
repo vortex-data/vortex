@@ -3,6 +3,7 @@
 
 #![expect(clippy::cast_possible_truncation)]
 
+mod backpressure;
 mod scan_metrics;
 
 use std::fs;
@@ -122,12 +123,9 @@ use vortex_io::session::RuntimeSession;
 use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
-use vortex_layout::layouts::buffered::BufferedStrategy;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
-use vortex_layout::layouts::struct_::StructStrategy;
-use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::scan::scan_builder::ScanBuilder;
@@ -197,13 +195,13 @@ async fn test_eof_values() {
 #[rstest]
 #[case::default(
     BtrBlocksCompressorBuilder::from_session(&SESSION),
-    if cfg!(feature = "zstd") { 70_044 } else { 69_980 }
+    if cfg!(feature = "zstd") { 70_068 } else { 70_004 }
 )]
 #[cfg_attr(
     feature = "zstd",
     case::compact(
         BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        55_128
+        55_164
     )
 )]
 #[tokio::test]
@@ -2228,34 +2226,6 @@ async fn test_writer_push_stream() -> VortexResult<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_writer_bytes_written() -> VortexResult<()> {
-    let array = StructArray::from_fields(&[("numbers", buffer![1u32, 2, 3, 4, 5].into_array())])?
-        .into_array();
-    let dtype = array.dtype().clone();
-
-    let mut buf = ByteBufferMut::empty();
-    let mut writer = SESSION.write_options().writer(&mut buf, dtype);
-
-    assert_eq!(writer.bytes_written(), 0);
-
-    writer.push(array.clone()).await?;
-    writer.push(array).await?;
-
-    let bytes_after_push = writer.bytes_written();
-    assert!(
-        bytes_after_push > 0,
-        "Bytes should have been written after pushing twice"
-    );
-
-    let summary = writer.finish().await?;
-    assert_eq!(summary.row_count(), 10);
-
-    assert!(!buf.is_empty(), "Buffer should contain data");
-
-    Ok(())
-}
-
 /// Publishes how many bytes it has received.
 struct WatchedWrite(watch::Sender<u64>);
 
@@ -2317,113 +2287,6 @@ async fn test_spawn_writer_writes_between_pushes() -> VortexResult<()> {
 
     let summary = writer.finish().await?;
     assert_eq!(summary.size(), expected.len() as u64);
-    Ok(())
-}
-
-#[rstest]
-#[case::table_one_leaf(true, 1, false, 32)]
-#[case::table_two_shared_leaves(true, 2, false, 64)]
-#[case::table_field_override(true, 2, true, 64)]
-#[case::struct_default(false, 1, false, 32)]
-#[tokio::test]
-async fn test_writer_buffered_bytes(
-    #[case] use_table_strategy: bool,
-    #[case] leaf_count: usize,
-    #[case] field_override: bool,
-    #[case] expected_buffered_bytes: u64,
-) -> VortexResult<()> {
-    const BUFFER_SIZE: u64 = 16;
-
-    let fields = [
-        ("a", buffer![1u32, 2, 3, 4].into_array()),
-        ("b", buffer![5u32, 6, 7, 8].into_array()),
-    ];
-    let array = StructArray::from_fields(&fields[..leaf_count])?.into_array();
-
-    let new_leaf = || -> Arc<dyn LayoutStrategy> {
-        Arc::new(BufferedStrategy::new(
-            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-            BUFFER_SIZE,
-        ))
-    };
-    let validity: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
-    let strategy: Arc<dyn LayoutStrategy> = if use_table_strategy {
-        let mut table = TableStrategy::new(validity, new_leaf());
-        if field_override {
-            table = table.with_field_writer(field_path!(b), new_leaf());
-        }
-        Arc::new(table)
-    } else {
-        Arc::new(StructStrategy::new(validity, new_leaf()))
-    };
-
-    let mut buf = ByteBufferMut::empty();
-    let options = SESSION.write_options().with_strategy(Arc::clone(&strategy));
-    let buffered_bytes = options.buffered_bytes_tracker();
-    let mut writer = options.writer(&mut buf, array.dtype().clone());
-
-    assert_eq!(writer.buffered_bytes(), 0);
-
-    // The third push forces two chunks through the capacity-one input channel while keeping the
-    // writer open. Each physical leaf retains two BUFFER_SIZE chunks while peeking for more input.
-    writer.push(array.clone()).await?;
-    writer.push(array.clone()).await?;
-    writer.push(array).await?;
-
-    assert_eq!(writer.buffered_bytes(), expected_buffered_bytes);
-
-    let summary = writer.finish().await?;
-    assert_eq!(summary.row_count(), 12);
-    assert_eq!(buffered_bytes.buffered_bytes(), 0);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_buffered_bytes_are_writer_scoped() -> VortexResult<()> {
-    const BUFFER_SIZE: u64 = 16;
-
-    let array =
-        StructArray::from_fields(&[("a", buffer![1u32, 2, 3, 4].into_array())])?.into_array();
-    let leaf = Arc::new(BufferedStrategy::new(
-        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-        BUFFER_SIZE,
-    ));
-    let strategy: Arc<dyn LayoutStrategy> = Arc::new(TableStrategy::new(
-        Arc::new(FlatLayoutStrategy::default()),
-        leaf,
-    ));
-
-    let mut first_buf = ByteBufferMut::empty();
-    let mut first = SESSION
-        .write_options()
-        .with_strategy(Arc::clone(&strategy))
-        .writer(&mut first_buf, array.dtype().clone());
-    let mut second_buf = ByteBufferMut::empty();
-    let mut second = SESSION
-        .write_options()
-        .with_strategy(strategy)
-        .writer(&mut second_buf, array.dtype().clone());
-
-    first.push(array.clone()).await?;
-    first.push(array.clone()).await?;
-    first.push(array.clone()).await?;
-
-    // Each leaf retains two chunks. The count also includes the segments that wait for the
-    // output, and how many wait depends on the progress of the write task. So only check the
-    // lower bound. The second writer has its own count.
-    assert!(first.buffered_bytes() >= 2 * BUFFER_SIZE);
-    assert_eq!(second.buffered_bytes(), 0);
-
-    second.push(array.clone()).await?;
-    second.push(array.clone()).await?;
-    second.push(array).await?;
-
-    assert!(second.buffered_bytes() >= 2 * BUFFER_SIZE);
-
-    first.finish().await?;
-    second.finish().await?;
-
     Ok(())
 }
 

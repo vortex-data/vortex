@@ -189,14 +189,15 @@ pub(crate) fn filtered_rows_per_chunk(
 ) -> VortexResult<usize> {
     let mut fields = referenced_field_paths(projection)?;
     fields.extend(referenced_field_paths(filter)?);
-    let mut fields = fields.into_iter();
-    let first = fields.next();
-    // A scan of one fixed-width field is cheap enough that smaller chunks mainly add setup.
-    // Wider and variable-width scans need more chunks to avoid long tails on a few workers.
-    let narrow = fields.next().is_none()
-        && first
-            .and_then(|field| field.resolve(dtype.clone()))
-            .is_some_and(|dtype| matches!(dtype, DType::Primitive(..) | DType::Bool(..)));
+    // At a million rows per chunk, a budget of 32 bytes per row targets 32 MiB of values.
+    // Keep smaller chunks for constant-only scans and scans with wide or variable-width fields.
+    let mut fields = fields.into_iter().peekable();
+    let narrow = fields.peek().is_some()
+        && fields
+            .try_fold(32usize, |remaining, field| {
+                remaining.checked_sub(field.resolve(dtype.clone())?.element_size()?)
+            })
+            .is_some();
     Ok(if narrow {
         128 * ROW_BLOCK_SIZE
     } else {

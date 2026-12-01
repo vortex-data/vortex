@@ -17,6 +17,7 @@
 //!
 //! Call [`initialize`] to register them with a session.
 
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
@@ -86,6 +87,21 @@ pub fn initialize(session: &VortexSession) {
     scalar_fns.register(timestamp_to_date::TimestampToDate);
     scalar_fns.register(timestamp_to_time::TimestampToTime);
     scalar_fns.register(variant_pack::VariantPack);
+    session
+        .kernels()
+        .register_scalar_fn_supports(change_time_unit::ChangeTimeUnit);
+    session
+        .kernels()
+        .register_scalar_fn_supports(timestamp_to_time::TimestampToTime);
+    session
+        .kernels()
+        .register_scalar_fn_supports(replace_time_zone::ReplaceTimeZone);
+    session
+        .kernels()
+        .register_scalar_fn_supports(timestamp_to_date::TimestampToDate);
+    session
+        .kernels()
+        .register_scalar_fn_supports(convert_time_zone::ConvertTimeZone);
 }
 
 /// A scalar function has a negative cost if applying it to an array and
