@@ -96,7 +96,7 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
 }
 
 fn leaves(scope: &DType) -> Vec<BoundExpression> {
-    let mut leaves = vec![vx::bound_root(scope.clone())];
+    let mut leaves = vec![BoundExpression::new_root(scope.clone())];
     let mut index = 0;
     while index < leaves.len() && leaves.len() < 64 {
         let parent = leaves[index].clone();
