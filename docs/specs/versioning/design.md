@@ -87,11 +87,9 @@ That plugin must read the same serialized data correctly, but it can construct a
 in memory. This gives the application control over how the data is represented without changing the
 file or the rules for interpreting it.
 
-For example, the ALP wire format stores exceptional values, called patches, inside the ALP array.
-With experimental `Patched` support enabled, the registered plugin constructs a `Patched` parent
-that holds those patches and an ALP child that has none. In contrast, the standard ALP plugin keeps
-the patches inside the ALP array in memory. Registering the standard plugin opts out of that change
-to the array structure, while still reading the same stored data under the same wire ID.
+ALP files with inline exceptions retain them when read. A writer can instead emit a separate
+patch array around an ALP child when the target edition permits the patch wire ID. Readers then
+consume the patch positions in their stored representation.
 
 ## Example: decimal children
 

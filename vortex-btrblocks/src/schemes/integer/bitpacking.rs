@@ -61,6 +61,7 @@ pub(crate) static BITPACKING_V2: BitPackingScheme = BitPackingScheme::v2();
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct BitPackingScheme {
     mode: BitPackingSchemeMode,
+    external_patches: bool,
 }
 
 impl BitPackingScheme {
@@ -68,6 +69,7 @@ impl BitPackingScheme {
     pub const fn v1() -> Self {
         Self {
             mode: BitPackingSchemeMode::V1,
+            external_patches: false,
         }
     }
 
@@ -75,6 +77,7 @@ impl BitPackingScheme {
     pub const fn v2() -> Self {
         Self {
             mode: BitPackingSchemeMode::V2,
+            external_patches: false,
         }
     }
 }
@@ -86,6 +89,13 @@ impl Default for BitPackingScheme {
 }
 
 impl BitPackingScheme {
+    pub(super) const fn with_external_patches(self) -> Self {
+        Self {
+            external_patches: true,
+            ..self
+        }
+    }
+
     /// Bit-packs `primitive_array`, or returns `None` when it is empty or its best bit width does
     /// not save at least [`MIN_BITS_SAVED`] bits.
     pub(super) fn compress_array(
@@ -126,7 +136,14 @@ impl BitPackingScheme {
             BitWidths::Global(bw) => (Vec::new(), Some(bw)),
             BitWidths::Blocked(block_offsets) => (vec![Child::new(self, 0, block_offsets)], None),
         };
-        let (patches, keep) = KeptPatches::new(self, 1, data.array(), patches, exec_ctx)?;
+        let (patches, keep) = KeptPatches::new(
+            self,
+            1,
+            self.external_patches,
+            data.array(),
+            patches,
+            exec_ctx,
+        )?;
 
         Ok(Some(
             Encoded::new(compress, keep, move |children, _| {
@@ -179,17 +196,21 @@ impl Scheme for BitPackingScheme {
             BitPackingSchemeMode::V1 => vec![bitpacked_v1_id(), Constant.id()],
             BitPackingSchemeMode::V2 => vec![bitpacked_v1_id(), bitpacked_v2_id(), Constant.id()],
         };
-        if use_experimental_patches() {
+        if self.external_patches {
             encodings.push(integer_patches_id());
         }
         encodings
     }
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        if allowed(&bitpacked_v2_id()) {
-            &BITPACKING_V2
-        } else {
-            &BITPACKING_V1
+        match (
+            allowed(&bitpacked_v2_id()),
+            use_experimental_patches() && allowed(&integer_patches_id()),
+        ) {
+            (false, false) => &BITPACKING_V1,
+            (true, false) => &BITPACKING_V2,
+            (false, true) => &const { Self::v1().with_external_patches() },
+            (true, true) => &const { Self::v2().with_external_patches() },
         }
     }
 

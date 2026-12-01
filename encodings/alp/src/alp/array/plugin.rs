@@ -2,10 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! [`ArrayPlugin`] implementations for [`ALP`].
-//!
-//! [`ALP`] itself reads and writes the current `vortex.alp` form. [`ALPPatchedPlugin`] reads an
-//! ALP node with interior patches as a `PatchedArray` wrapping a patchless ALP array, which keeps
-//! previously written datasets readable at no cost.
 
 use prost::Message;
 use vortex_array::Array;
@@ -18,19 +14,16 @@ use vortex_array::ArraySerialization;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
-use vortex_array::arrays::Patched;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::patches::Patches;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
 use super::ALP;
 use super::ALPArrayExt;
-use super::ALPArrayOwnedExt;
 use super::ALPData;
 use super::ALPMetadata;
 use crate::alp::Exponents;
@@ -133,67 +126,6 @@ impl ArrayPlugin for ALP {
     }
 }
 
-/// Custom deserialization plugin that converts an ALP array with interior
-/// patches into a PatchedArray holding an ALP array.
-#[derive(Debug, Clone)]
-pub(crate) struct ALPPatchedPlugin;
-
-impl ArrayPlugin for ALPPatchedPlugin {
-    fn id(&self) -> ArrayId {
-        // We reuse the existing `ALP` ID so that we can take over its
-        // deserialization pathway.
-        // TODO(joe): dedup method name
-        VTable::id(&ALP)
-    }
-
-    fn serialize(
-        &self,
-        array: &ArrayRef,
-        session: &VortexSession,
-    ) -> VortexResult<Option<ArraySerialization>> {
-        // Delegate to ALP's metadata serde
-        ArrayPlugin::serialize(&ALP, array, session)
-    }
-
-    fn deserialize(
-        &self,
-        parts: ArrayDeserialization<'_>,
-        session: &VortexSession,
-    ) -> VortexResult<ArrayRef> {
-        vortex_ensure_eq!(
-            parts.serialized_id,
-            self.id(),
-            "ALP plugin does not recognize serialized ID"
-        );
-        let alp_array = ArrayPlugin::deserialize(&ALP, parts, session)?
-            .try_downcast::<ALP>()
-            .map_err(|_| vortex_err!("ALP plugin returned an array that is not vortex.alp"))?;
-
-        // Check if there are interior patches to externalize.
-        let Some(patches) = alp_array.patches() else {
-            return Ok(alp_array.into_array());
-        };
-
-        // Extract components and create a new ALP array without patches.
-        let (encoded, exponents, _) = alp_array.into_parts();
-
-        let alp_without_patches = ALP::try_new(encoded, exponents, None)?.into_array();
-
-        let patched = Patched::from_array_and_patches(
-            alp_without_patches,
-            &patches,
-            &mut session.create_execution_ctx(),
-        )?;
-
-        Ok(patched.into_array())
-    }
-
-    fn is_supported_encoding(&self, id: &ArrayId) -> bool {
-        // TODO(joe): dedup method name
-        id == VTable::id(&Patched) || id == VTable::id(&ALP)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::f64::consts::PI;
@@ -203,9 +135,7 @@ mod tests {
     use vortex_array::ArrayPlugin;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::arrays::PatchedArray;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::arrays::patched::PatchedArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::buffer::BufferHandle;
     use vortex_array::session::ArraySessionExt;
@@ -213,15 +143,13 @@ mod tests {
     use vortex_error::vortex_err;
     use vortex_session::VortexSession;
 
-    use super::ALPPatchedPlugin;
     use crate::ALP;
-    use crate::ALPArray;
     use crate::ALPArrayExt;
     use crate::alp_encode;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
-        session.arrays().register(ALPPatchedPlugin);
+        session.arrays().register(ALP);
         session
     });
 
@@ -251,9 +179,9 @@ mod tests {
             .map(BufferHandle::new_host)
             .collect::<Vec<_>>();
 
-        let deserialized = ALPPatchedPlugin.deserialize(
+        let deserialized = ALP.deserialize(
             ArrayDeserialization::new(
-                ALPPatchedPlugin.id(),
+                ALP.id(),
                 array.dtype(),
                 array.len(),
                 &serialization.metadata,
@@ -265,20 +193,7 @@ mod tests {
 
         assert_arrays_eq!(deserialized, parray, &mut SESSION.create_execution_ctx());
 
-        let patched: PatchedArray = deserialized
-            .try_downcast()
-            .map_err(|a| vortex_err!("Expected Patched, got {}", a.encoding_id()))?;
-
-        let inner_alp: ALPArray = patched
-            .inner()
-            .clone()
-            .try_downcast()
-            .map_err(|a| vortex_err!("Expected inner ALP, got {}", a.encoding_id()))?;
-
-        assert!(
-            inner_alp.patches().is_none(),
-            "Inner ALP should NOT have patches"
-        );
+        assert!(deserialized.as_::<ALP>().patches().is_some());
 
         Ok(())
     }
@@ -305,9 +220,9 @@ mod tests {
             .map(BufferHandle::new_host)
             .collect::<Vec<_>>();
 
-        let deserialized = ALPPatchedPlugin.deserialize(
+        let deserialized = ALP.deserialize(
             ArrayDeserialization::new(
-                ALPPatchedPlugin.id(),
+                ALP.id(),
                 array.dtype(),
                 array.len(),
                 &serialization.metadata,
@@ -342,9 +257,9 @@ mod tests {
             .collect::<Vec<_>>();
 
         // This panics because PrimitiveArray has no children and ALP requires encoded child.
-        let _result = ALPPatchedPlugin.deserialize(
+        let _result = ALP.deserialize(
             ArrayDeserialization::new(
-                ALPPatchedPlugin.id(),
+                ALP.id(),
                 array.dtype(),
                 array.len(),
                 &serialization.metadata,

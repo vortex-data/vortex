@@ -53,14 +53,11 @@ jobs:
           - uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
             with:
               sync: false
-          - name: Install missing formatting tools
+          - name: Install clang-format if missing
             run: |
-              packages=()
-              command -v yamllint >/dev/null || packages+=(yamllint)
-              command -v clang-format >/dev/null || packages+=(clang-format)
-              if [ ${#packages[@]} -gt 0 ]; then
+              if ! command -v clang-format >/dev/null; then
                 sudo apt-get update
-                sudo apt-get install -y "${packages[@]}"
+                sudo apt-get install -y clang-format
               fi
       - name: TOML Lint
         if: "!cancelled()"
@@ -69,7 +66,7 @@ jobs:
         if: "!cancelled()"
         run: |
           # Lint the workflows and yamllint's configuration file.
-          yamllint \
+          uvx yamllint==1.38.0 \
             --strict \
             -c .yamllint.yaml \
             .github/
@@ -589,12 +586,15 @@ jobs:
             run: |
               rustup toolchain install $NIGHTLY_TOOLCHAIN \
                 --component rust-src,rustfmt,clippy,llvm-tools-preview
-          - name: Install Ninja for CMake integration tests
-            run: |
-              if ! command -v ninja >/dev/null; then
-                sudo apt-get update
-                sudo apt-get install -y ninja-build
-              fi
+          - uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
+            with:
+              sync: false
+      - name: Install Ninja for CMake integration tests
+        run: |
+          if ! command -v ninja >/dev/null; then
+            uv tool install ninja==1.13.0
+            uv tool dir --bin >> "$GITHUB_PATH"
+          fi
 
       - parallel:
           - name: "regenerate the FlatBuffers and Protocol Buffers bindings"

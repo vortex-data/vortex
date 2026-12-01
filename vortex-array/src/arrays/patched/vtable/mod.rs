@@ -234,6 +234,7 @@ impl<T: NativePType> PatchReplace<T> {
     pub fn apply(&mut self, start: usize, values: &mut [T], validity: &mut BlockValidity<'_>) {
         let begin = self.offset + start;
         let end = begin + values.len();
+        let skip_validity = self.valid.all_true() && validity.known_all_valid();
         while self.position < self.indices.len() {
             while self
                 .offsets
@@ -249,7 +250,9 @@ impl<T: NativePType> PatchReplace<T> {
             }
             if row >= begin {
                 values[row - begin] = self.values[self.position];
-                validity.set(row - begin, self.valid.value(self.position));
+                if !skip_validity {
+                    validity.set(row - begin, self.valid.value(self.position));
+                }
             }
             self.position += 1;
         }

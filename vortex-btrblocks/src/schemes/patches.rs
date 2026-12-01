@@ -9,7 +9,6 @@ use vortex_array::arrays::Patched;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::patched::PatchedArraySlotsExt;
 use vortex_array::arrays::patched::PatchedSlots;
-use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::patches::Patches;
 use vortex_array::patches::PatchesParts;
@@ -81,16 +80,16 @@ pub(crate) enum KeptPatches {
         /// The offset of the patches into their first chunk.
         offset_within_chunk: Option<usize>,
     },
-    /// Patches in a [`Patched`] array that wraps the encoding, which `use_experimental_patches`
-    /// selects. The array holds a placeholder for the encoding until it is built.
+    /// Patches in a [`Patched`] array that wraps the encoding, selected by the scheme.
+    /// The array holds a placeholder for the encoding until it is built.
     Patched(ArrayRef),
 }
 
 impl KeptPatches {
     /// Returns the arrays of `patches` as kept children of `scheme`, numbered from `index`.
     ///
-    /// The patches go in a [`Patched`] array around the encoding when `use_experimental_patches`
-    /// is set, and inside the encoding otherwise. `array` is the input that `patches` patch.
+    /// For external patches, `array` supplies the base dtype and length until the encoded
+    /// child is available.
     ///
     /// # Errors
     ///
@@ -98,6 +97,7 @@ impl KeptPatches {
     pub(crate) fn new(
         scheme: &dyn Scheme,
         index: usize,
+        external: bool,
         array: &ArrayRef,
         patches: Option<Patches>,
         ctx: &mut ExecutionCtx,
@@ -106,7 +106,7 @@ impl KeptPatches {
             return Ok((Self::None, Vec::new()));
         };
 
-        if use_experimental_patches() {
+        if external {
             let patched = Patched::from_array_and_patches(array.clone(), &patches, ctx)?;
             let keep = vec![
                 Child::new(scheme, index, patched.lane_offsets().clone()),
@@ -120,7 +120,7 @@ impl KeptPatches {
     }
 
     /// Returns the arrays of `patches` as kept children of `scheme`, numbered from `index`, to be
-    /// stored inside the encoding whether or not `use_experimental_patches` is set.
+    /// stored inside the encoding regardless of the selected patch mode.
     ///
     /// This is for patches of one of the encoding's children, such as ALP-RD's left parts, which a
     /// [`Patched`] array around the encoding cannot hold.

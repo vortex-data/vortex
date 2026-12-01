@@ -35,6 +35,11 @@ impl<'a> BlockValidity<'a> {
         }
     }
 
+    /// Whether the unchanged source guarantees every row of this block is valid.
+    pub(crate) fn known_all_valid(&self) -> bool {
+        self.window.is_none() && self.source.all_true()
+    }
+
     /// Whether `row`, counted from the block's first row, is valid.
     #[inline]
     pub fn is_valid(&self, row: usize) -> bool {

@@ -137,6 +137,7 @@ jobs:
     name: "Benchmark with Codspeed (Shard ${{ matrix.shard }})"
     timeout-minutes: 60
     env:
+      VORTEX_EXPERIMENTAL_PATCHED_ARRAY: "1"
       SHARD_ACTIVE: ${{ contains(fromJSON(needs.plan-codspeed.outputs.active), matrix.shard) }}
     # Each CodSpeed runner is pinned to one instance type, because results depend on the CPU. An
     # unused slot takes a GitHub-hosted runner instead.
@@ -245,6 +246,7 @@ jobs:
           && format('runs-on={0}/region=us-east-1/runner=amd64-codspeed-simulation/tag=bench-codspeed-python', github.run_id)
           || 'ubuntu-latest' }}
     env:
+      VORTEX_EXPERIMENTAL_PATCHED_ARRAY: "1"
       # Same settings as the bench profile, which keeps the debug info that CodSpeed uses to
       # attribute native frames. See `profile.bench_python` in Cargo.toml.
       MATURIN_PEP517_ARGS: "--profile bench_python"
@@ -417,6 +419,8 @@ jobs:
   # other: they are built for the same silicon and differ only in build flags, so a second
   # host buys nothing but cost. Each leg's executables stay in their own target directory.
   bench-codspeed-cpu-features:
+    env:
+      VORTEX_EXPERIMENTAL_PATCHED_ARRAY: "1"
     if: github.repository == 'vortex-data/vortex' && needs.changes.outputs.run-codspeed-walltime == 'true'
     needs: [changes, bench-codspeed-cpu-features-build]
     strategy:

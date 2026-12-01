@@ -625,7 +625,10 @@ fn test_integer_scheme_compresses_its_validity(
     let compressed = assert_roundtrip(&compressor, &input)?;
 
     assert!(!compressed.is_canonical(), "{}", compressed.encoding_id());
-    assert!(compressed.validity()?.to_array(input.len()).nbytes() < 100);
+    let base = compressed
+        .as_opt::<Patched>()
+        .map_or(&compressed, |p| p.inner());
+    assert!(base.validity()?.to_array(input.len()).nbytes() < 100);
     Ok(())
 }
 
