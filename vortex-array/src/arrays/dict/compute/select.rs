@@ -14,11 +14,14 @@ use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
 use crate::arrays::DictArray;
+use crate::arrays::Extension;
+use crate::arrays::ExtensionArray;
 use crate::arrays::MaskedArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::dict::DictArraySlotsExt;
+use crate::arrays::extension::ExtensionArrayExt;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::scalar::Scalar;
@@ -94,6 +97,10 @@ pub(crate) fn select_codes(
 
 /// Returns whether the scalar function tree of `array` contains a fallible function.
 pub(crate) fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
+    if let Some(ext) = array.as_opt::<Extension>() {
+        return has_fallible_scalar_fn(ext.storage_array());
+    }
+
     let Some(scalar_fn) = array.as_opt::<ScalarFn>() else {
         return false;
     };
@@ -135,6 +142,16 @@ fn is_infallible(array: &ArrayView<'_, ScalarFn>) -> bool {
 
 /// Applies the scalar functions of `array` to the rows of their inputs that `codes` select.
 fn take_through_scalar_fns(array: &ArrayRef, codes: &ArrayRef) -> VortexResult<ArrayRef> {
+    if let Some(ext) = array.as_opt::<Extension>() {
+        let taken_storage = take_through_scalar_fns(ext.storage_array(), codes)?;
+        return Ok(ExtensionArray::new(
+            ext.ext_dtype()
+                .with_nullability(taken_storage.dtype().nullability()),
+            taken_storage,
+        )
+        .into_array());
+    }
+
     let Some(scalar_fn) = array.as_opt::<ScalarFn>() else {
         return array.take(codes.clone());
     };
