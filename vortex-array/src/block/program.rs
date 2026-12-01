@@ -57,7 +57,8 @@ impl BlockProgram {
         }
     }
 
-    /// Let the source perform its nearest op in its own decoding loop.
+    /// Let the source perform `op` in its own decoding loop. Offered while the program has no op of
+    /// its own, so the source sees each op above it in turn until it declines one.
     pub(crate) fn try_absorb(&mut self, op: &dyn BlockOp, ty: BlockType) -> bool {
         self.ops.is_empty() && ty == self.types[0] && self.source.try_absorb(op)
     }
