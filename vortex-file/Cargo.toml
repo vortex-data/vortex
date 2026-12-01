@@ -56,7 +56,6 @@ vortex-scan = { workspace = true }
 vortex-sequence = { workspace = true }
 vortex-session = { workspace = true }
 vortex-sparse = { workspace = true }
-vortex-temporal = { workspace = true }
 vortex-tensor = { workspace = true, optional = true }
 vortex-utils = { workspace = true, features = ["dashmap"] }
 vortex-zigzag = { workspace = true }
@@ -74,6 +73,7 @@ vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-io = { workspace = true, features = ["tokio"] }
 vortex-layout = { workspace = true, features = ["_test-harness"] }
 vortex-scan = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [lints]
 workspace = true

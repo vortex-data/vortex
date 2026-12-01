@@ -55,7 +55,6 @@ vortex-metrics = { workspace = true }
 vortex-scan = { workspace = true }
 vortex-sequence = { workspace = true }
 vortex-session = { workspace = true }
-vortex-temporal = { workspace = true }
 vortex-utils = { workspace = true, features = ["dashmap"] }
 
 [dev-dependencies]
@@ -81,6 +80,7 @@ vortex-buffer = { workspace = true }
 vortex-edition = { workspace = true }
 vortex-file = { path = "../vortex-file" }
 vortex-io = { path = "../vortex-io", features = ["tokio", "object_store"] }
+vortex-temporal = { workspace = true }
 
 [features]
 default = ["wasm-bindgen"]

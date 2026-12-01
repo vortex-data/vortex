@@ -12426,12 +12426,14 @@ name = "vortex-temporal"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "jiff 1.0.3",
  "mimalloc",
  "num_enum",
  "prost 0.14.6",
  "rstest",
  "serde",
+ "serde_json",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
