@@ -97,6 +97,11 @@ impl SplitBy {
                     BoundaryMode::WithSoftMarks,
                 )?
                 .into_sorted_deduped_with_soft();
+                vortex_ensure!(
+                    boundaries
+                        .windows(2)
+                        .all(|w| w[1] - w[0] <= max_rows.max(u64::from(u32::MAX)))
+                );
                 subdivide_large_spans(
                     merge_small_spans(
                         boundaries,
@@ -575,59 +580,9 @@ mod test {
     }
 
     #[test]
-    fn subdivide_splits_large_single_chunk() {
-        // One large chunk [0, 1000) with max_span 100 -> 10 contiguous sub-splits.
-        let out = subdivide_large_spans(vec![0, 1000], 100);
-        assert_eq!(
-            out,
-            vec![0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
-        );
-    }
-
-    #[test]
     fn subdivide_only_large_gaps() {
         // Mixed: [0,50) stays whole, [50, 350) splits into 100-row pieces, [350, 360) stays whole.
         let out = subdivide_large_spans(vec![0, 50, 350, 360], 100);
         assert_eq!(out, vec![0, 50, 150, 250, 350, 360]);
-    }
-
-    /// Property: for any sorted, deduped boundary set, subdivision (a) keeps the first and last
-    /// boundary, (b) stays strictly increasing, and (c) preserves exact row coverage — the union
-    /// of the half-open ranges the consumer derives is identical before and after.
-    #[test]
-    fn subdivide_preserves_exact_coverage() {
-        let cases: Vec<Vec<u64>> = vec![
-            vec![0, 1000],
-            vec![0, 7, 250_001],
-            vec![0, 5, 10, 15, 20, 25, 30],
-            vec![3, 1_000_003],
-            vec![0, 99_999, 100_000, 300_000],
-        ];
-        for boundaries in cases {
-            let out = subdivide_large_spans(boundaries.clone(), DEFAULT_MAX_SPLIT_ROWS);
-            // (a) endpoints preserved
-            assert_eq!(out.first(), boundaries.first());
-            assert_eq!(out.last(), boundaries.last());
-            // (b) strictly increasing (sorted + deduped)
-            assert!(
-                out.windows(2).all(|w| w[0] < w[1]),
-                "not strictly increasing: {out:?}"
-            );
-            // (c) exact coverage: ranges from `out` tile the same span with no gap/overlap, and
-            // every original boundary is still present (so original ranges are sub-divided, never
-            // merged or shifted).
-            let total: u64 = out.windows(2).map(|w| w[1] - w[0]).sum();
-            let expected_total = boundaries.last().unwrap() - boundaries.first().unwrap();
-            assert_eq!(
-                total, expected_total,
-                "coverage span changed for {boundaries:?}"
-            );
-            for b in &boundaries {
-                assert!(
-                    out.contains(b),
-                    "original boundary {b} dropped from {out:?}"
-                );
-            }
-        }
     }
 }

@@ -21,6 +21,8 @@ use vortex_session::VortexSession;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
+use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+use crate::layouts::chunked::writer::MAX_CHUNK_ROWS;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequenceId;
@@ -145,11 +147,14 @@ impl LayoutStrategy for ConstantStrategy {
                     .await;
             };
 
+            let mut constant = Arc::clone(&self.constant);
+            if run.len > MAX_CHUNK_ROWS {
+                constant = Arc::new(ChunkedLayoutStrategy::new(constant));
+            }
             let constant_stream =
                 SequentialStreamAdapter::new(dtype, stream::iter([Ok(run.into_item())])).sendable();
 
-            return self
-                .constant
+            return constant
                 .write_stream(ctx, segment_sink, constant_stream, eof, session)
                 .await;
         };

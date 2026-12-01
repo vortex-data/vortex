@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream;
+use vortex_array::ArrayRef;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_io::session::RuntimeSessionExt;
@@ -20,9 +21,30 @@ use crate::children::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
+use crate::sequence::SequenceId;
 use crate::sequence::SequencePointer;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt as _;
+
+pub(crate) const MAX_CHUNK_ROWS: usize = u32::MAX as usize;
+
+fn split_chunk(
+    chunk: VortexResult<(SequenceId, ArrayRef)>,
+) -> Vec<VortexResult<(SequenceId, ArrayRef)>> {
+    match chunk {
+        Ok((sequence_id, chunk)) if chunk.len() > MAX_CHUNK_ROWS => {
+            let mut pointer = sequence_id.descend();
+            (0..chunk.len())
+                .step_by(MAX_CHUNK_ROWS)
+                .map(|start| {
+                    let end = start.saturating_add(MAX_CHUNK_ROWS).min(chunk.len());
+                    Ok((pointer.advance(), chunk.slice(start..end)?))
+                })
+                .collect()
+        }
+        chunk => vec![chunk],
+    }
+}
 
 #[derive(Clone)]
 pub struct ChunkedLayoutStrategy {
@@ -55,7 +77,7 @@ impl LayoutStrategy for ChunkedLayoutStrategy {
 
         // We spawn each child to allow parallelism when processing chunks.
         let stream = stream! {
-            let mut stream = stream;
+            let mut stream = stream.flat_map(|chunk| stream::iter(split_chunk(chunk)));
             while let Some(chunk) = stream.next().await {
                 let chunk_eof = eof.split_off();
 

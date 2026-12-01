@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use async_stream::try_stream;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::pin_mut;
+use futures::stream;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_error::VortexResult;
@@ -15,6 +15,8 @@ use vortex_session::VortexSession;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
+use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+use crate::layouts::chunked::writer::MAX_CHUNK_ROWS;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -49,7 +51,7 @@ impl LayoutStrategy for CollectStrategy {
         let dtype = stream.dtype().clone();
 
         let _dtype = dtype.clone();
-        let collected_stream = try_stream! {
+        let collected = async {
             pin_mut!(stream);
 
             let mut chunks = Vec::new();
@@ -62,16 +64,25 @@ impl LayoutStrategy for CollectStrategy {
 
             // an empty input yields no chunk; the child layout handles it.
             let Some(sequence_id) = latest_sequence_id else {
-                return;
+                return VortexResult::Ok(None);
             };
 
             let collected = ChunkedArray::try_new(chunks, _dtype)?.into_array();
-            yield (sequence_id, collected);
-        };
+            Ok(Some((sequence_id, collected)))
+        }
+        .await?;
 
+        let mut child = Arc::clone(&self.child);
+        if collected
+            .as_ref()
+            .is_some_and(|(_, chunk)| chunk.len() > MAX_CHUNK_ROWS)
+        {
+            child = Arc::new(ChunkedLayoutStrategy::new(child));
+        }
+        let collected_stream = stream::iter(collected.map(Ok));
         let adapted = Box::pin(SequentialStreamAdapter::new(dtype, collected_stream));
 
-        self.child
+        child
             .write_stream(ctx, segment_sink, adapted, eof, session)
             .await
     }
