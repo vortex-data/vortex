@@ -11,15 +11,17 @@ use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
-use crate::aggregate_fn::stat_aggregates;
-use crate::aggregate_fn::stat_aggregates::IsSortedOptions;
 use crate::dtype::DType;
+use crate::dtype::DecimalDType;
+use crate::dtype::MAX_PRECISION;
 use crate::dtype::Nullability::NonNullable;
+use crate::dtype::Nullability::Nullable;
 use crate::dtype::PType;
 use crate::stats::LowerBound;
 use crate::stats::Precision;
@@ -172,39 +174,50 @@ impl Stat {
             Self::Min => data_type.clone(),
             Self::NullCount => DType::Primitive(PType::U64, NonNullable),
             Self::UncompressedSizeInBytes => {
-                return stat_aggregates::supports_uncompressed_size_in_bytes(data_type)
+                return supports_uncompressed_size_in_bytes(data_type)
                     .then_some(DType::Primitive(PType::U64, NonNullable));
             }
             Self::NaNCount => {
                 return matches!(data_type, DType::Primitive(ptype, _) if ptype.is_float())
                     .then_some(DType::Primitive(PType::U64, NonNullable));
             }
-            Self::Sum => return stat_aggregates::sum_return_dtype(data_type),
+            Self::Sum => return sum_return_dtype(data_type),
         })
     }
 
     /// The ID of the aggregate function that computes this statistic.
     pub fn aggregate_fn_id(&self) -> AggregateFnId {
+        static IS_CONSTANT_ID: CachedId = CachedId::new("vortex.is_constant");
+        static IS_SORTED_ID: CachedId = CachedId::new("vortex.is_sorted");
+        static MAX_ID: CachedId = CachedId::new("vortex.max");
+        static MIN_ID: CachedId = CachedId::new("vortex.min");
+        static NULL_COUNT_ID: CachedId = CachedId::new("vortex.null_count");
+        static UNCOMPRESSED_SIZE_IN_BYTES_ID: CachedId =
+            CachedId::new("vortex.uncompressed_size_in_bytes");
+        static SUM_ID: CachedId = CachedId::new("vortex.sum");
+        static NAN_COUNT_ID: CachedId = CachedId::new("vortex.nan_count");
+
         **match self {
-            Self::IsConstant => &stat_aggregates::IS_CONSTANT_ID,
-            Self::IsSorted | Self::IsStrictSorted => &stat_aggregates::IS_SORTED_ID,
-            Self::Max => &stat_aggregates::MAX_ID,
-            Self::Min => &stat_aggregates::MIN_ID,
-            Self::NullCount => &stat_aggregates::NULL_COUNT_ID,
-            Self::UncompressedSizeInBytes => &stat_aggregates::UNCOMPRESSED_SIZE_IN_BYTES_ID,
-            Self::Sum => &stat_aggregates::SUM_ID,
-            Self::NaNCount => &stat_aggregates::NAN_COUNT_ID,
+            Self::IsConstant => &IS_CONSTANT_ID,
+            Self::IsSorted | Self::IsStrictSorted => &IS_SORTED_ID,
+            Self::Max => &MAX_ID,
+            Self::Min => &MIN_ID,
+            Self::NullCount => &NULL_COUNT_ID,
+            Self::UncompressedSizeInBytes => &UNCOMPRESSED_SIZE_IN_BYTES_ID,
+            Self::Sum => &SUM_ID,
+            Self::NaNCount => &NAN_COUNT_ID,
         }
     }
 
     /// The serialized options the aggregate function computing this statistic is bound to.
     ///
-    /// Min/max/sum statistics skip NaN values.
+    /// Min/max/sum statistics skip NaN values, and `vortex.is_sorted` encodes `strict` as a single
+    /// `0`/`1` byte.
     pub fn aggregate_fn_options(&self) -> Vec<u8> {
         match self {
             Self::Max | Self::Min | Self::Sum => NumericalAggregateOpts::skip_nans().serialize(),
-            Self::IsSorted => IsSortedOptions { strict: false }.serialize(),
-            Self::IsStrictSorted => IsSortedOptions { strict: true }.serialize(),
+            Self::IsSorted => vec![0],
+            Self::IsStrictSorted => vec![1],
             Self::IsConstant | Self::NullCount | Self::NaNCount | Self::UncompressedSizeInBytes => {
                 vec![]
             }
@@ -269,6 +282,59 @@ impl Stat {
 impl Display for Stat {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.name())
+    }
+}
+
+fn sum_return_dtype(input_dtype: &DType) -> Option<DType> {
+    Some(match input_dtype {
+        DType::Bool(_) => DType::Primitive(PType::U64, Nullable),
+        DType::Primitive(ptype, _) => match ptype {
+            PType::U8 | PType::U16 | PType::U32 | PType::U64 => {
+                DType::Primitive(PType::U64, Nullable)
+            }
+            PType::I8 | PType::I16 | PType::I32 | PType::I64 => {
+                DType::Primitive(PType::I64, Nullable)
+            }
+            // Float sums cannot overflow, but all-null floats still sum to null.
+            PType::F16 | PType::F32 | PType::F64 => DType::Primitive(PType::F64, Nullable),
+        },
+        DType::Decimal(decimal_dtype, _) => DType::Decimal(
+            DecimalDType::new(
+                u8::min(MAX_PRECISION, decimal_dtype.precision() + 10),
+                decimal_dtype.scale(),
+            ),
+            Nullable,
+        ),
+        _ => return None,
+    })
+}
+
+fn supports_uncompressed_size_in_bytes(dtype: &DType) -> bool {
+    match dtype {
+        DType::FixedSizeBinary(..) => false,
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_) => true,
+        DType::List(element_dtype, _) | DType::FixedSizeList(element_dtype, ..) => {
+            supports_uncompressed_size_in_bytes(element_dtype)
+        }
+        DType::Map(map_dtype, _) => {
+            supports_uncompressed_size_in_bytes(&map_dtype.key_dtype())
+                && supports_uncompressed_size_in_bytes(&map_dtype.value_dtype())
+        }
+        DType::Struct(fields, _) => fields
+            .fields()
+            .all(|field| supports_uncompressed_size_in_bytes(&field)),
+        DType::Union(variants, _) => variants
+            .variants()
+            .all(|variant| supports_uncompressed_size_in_bytes(&variant)),
+        DType::Variant(_) => false,
+        DType::Extension(ext_dtype) => {
+            supports_uncompressed_size_in_bytes(ext_dtype.storage_dtype())
+        }
     }
 }
 

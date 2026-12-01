@@ -6,11 +6,14 @@
 use std::fmt::Display;
 use std::fmt::Formatter;
 
+use vortex_aggregates::all_nan::AllNan;
+use vortex_aggregates::all_non_nan::AllNonNan;
+use vortex_aggregates::all_non_null::AllNonNull;
+use vortex_aggregates::all_null::AllNull;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::stat_aggregates;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
@@ -150,7 +153,7 @@ fn stat_array(
     dtype: DType,
     len: usize,
 ) -> VortexResult<ArrayRef> {
-    let value = if aggregate_fn.id() == *stat_aggregates::ALL_NULL_ID {
+    let value = if aggregate_fn.is::<AllNull>() {
         let len = u64::try_from(len)?;
         match array.statistics().get_as::<u64>(Stat::NullCount) {
             Precision::Exact(count) => Some(count == len),
@@ -158,14 +161,14 @@ fn stat_array(
             Precision::Absent => None,
         }
         .map(ScalarValue::Bool)
-    } else if aggregate_fn.id() == *stat_aggregates::ALL_NON_NULL_ID {
+    } else if aggregate_fn.is::<AllNonNull>() {
         match array.statistics().get_as::<u64>(Stat::NullCount) {
             Precision::Exact(count) => Some(count == 0),
             Precision::Inexact(0) => Some(true),
             Precision::Inexact(_) | Precision::Absent => None,
         }
         .map(ScalarValue::Bool)
-    } else if aggregate_fn.id() == *stat_aggregates::ALL_NAN_ID {
+    } else if aggregate_fn.is::<AllNan>() {
         let len = u64::try_from(len)?;
         match array.statistics().get_as::<u64>(Stat::NaNCount) {
             Precision::Exact(count) => Some(count == len),
@@ -173,7 +176,7 @@ fn stat_array(
             Precision::Absent => None,
         }
         .map(ScalarValue::Bool)
-    } else if aggregate_fn.id() == *stat_aggregates::ALL_NON_NAN_ID {
+    } else if aggregate_fn.is::<AllNonNan>() {
         match array.statistics().get_as::<u64>(Stat::NaNCount) {
             Precision::Exact(count) => Some(count == 0),
             Precision::Inexact(0) => Some(true),

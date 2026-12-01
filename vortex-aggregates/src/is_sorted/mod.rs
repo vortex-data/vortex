@@ -7,6 +7,9 @@ mod fixed_size_list;
 mod primitive;
 mod varbin;
 
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::mem;
 
 use vortex_array::ArrayRef;
@@ -19,8 +22,6 @@ use vortex_array::aggregate_fn::AggregateArgs;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
-use vortex_array::aggregate_fn::stat_aggregates;
-pub use vortex_array::aggregate_fn::stat_aggregates::IsSortedOptions;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
@@ -32,7 +33,9 @@ use vortex_array::stats::Stat;
 use vortex_array::stats::StatsProviderExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use self::bool::check_bool_sorted;
 use self::decimal::check_decimal_sorted;
@@ -232,12 +235,42 @@ pub fn make_is_sorted_partial_dtype(element_dtype: &DType) -> DType {
     )
 }
 
+/// Options for the `is_sorted` aggregate function.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IsSortedOptions {
+    /// If true, check for strictly ascending order (no duplicates).
+    pub strict: bool,
+}
+
+impl IsSortedOptions {
+    /// Serialize these options to metadata bytes: one byte, `1` for strict and `0` otherwise.
+    pub fn serialize(&self) -> Vec<u8> {
+        vec![u8::from(self.strict)]
+    }
+
+    /// Deserialize these options from metadata bytes written by [`IsSortedOptions::serialize`].
+    pub fn deserialize(metadata: &[u8]) -> VortexResult<Self> {
+        match metadata {
+            [0] => Ok(Self { strict: false }),
+            [1] => Ok(Self { strict: true }),
+            _ => vortex_bail!("invalid is_sorted options metadata {metadata:?}"),
+        }
+    }
+}
+
+impl Display for IsSortedOptions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "strict={}", self.strict)
+    }
+}
+
 impl AggregateFnVTable for IsSorted {
     type Options = IsSortedOptions;
     type Partial = IsSortedPartial;
 
     fn id(&self) -> AggregateFnId {
-        *stat_aggregates::IS_SORTED_ID
+        static ID: CachedId = CachedId::new("vortex.is_sorted");
+        *ID
     }
 
     fn serialize(&self, options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {

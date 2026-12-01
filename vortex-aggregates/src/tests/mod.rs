@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Tests of the `vortex_array::aggregate_fn` framework that need concrete aggregate functions.
+//! Aggregate framework and cross-encoding tests.
 
 mod accumulator;
 mod chunked_kernel;
+mod combined;
 mod core_consistency;
 mod extension_validation;
+mod grouped;
 mod listview_is_constant;
 mod proto;
 mod stats;

@@ -64,8 +64,50 @@ use crate::scalar::Scalar;
 ///
 /// # Example
 ///
-/// `vortex_aggregates::register_storage_ordered` registers the `is_sorted` and `min_max` aggregates
-/// this way for the temporal extension types.
+/// Timestamps compare like their `i64` storage, so `is_sorted` can be pushed down. Register the
+/// pair once on the session, then bind it like any other aggregate:
+///
+/// ```
+/// # use vortex_aggregates::is_sorted::IsSorted;
+/// # use vortex_aggregates::is_sorted::IsSortedOptions;
+/// # use vortex_array::IntoArray;
+/// # use vortex_session::VortexSession;
+/// # use vortex_array::VortexSessionExecute;
+/// # use vortex_array::aggregate_fn::Accumulator;
+/// # use vortex_array::aggregate_fn::DynAccumulator;
+/// # use vortex_array::aggregate_fn::ExtensionStoragePushdown;
+/// # use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
+/// # use vortex_array::arrays::ExtensionArray;
+/// # use vortex_array::arrays::PrimitiveArray;
+/// # use vortex_array::dtype::DType;
+/// # use vortex_array::dtype::Nullability;
+/// # use vortex_array::extension::datetime::TimeUnit;
+/// # use vortex_array::extension::datetime::Timestamp;
+/// # fn main() -> vortex_error::VortexResult<()> {
+/// let session = VortexSession::empty();
+///
+/// // Register `vortex.is_sorted[vortex.timestamp]`.
+/// let is_sorted = ExtensionStoragePushdown::new(IsSorted, Timestamp);
+/// session.aggregate_fns().register(is_sorted.clone());
+///
+/// // Aggregate a timestamp column through its storage.
+/// let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
+/// let column = ExtensionArray::new(
+///     ext_dtype.clone(),
+///     PrimitiveArray::from_iter([1_000i64, 2_000, 3_000]).into_array(),
+/// )
+/// .into_array();
+///
+/// let mut acc = Accumulator::try_new(
+///     is_sorted,
+///     IsSortedOptions { strict: true },
+///     DType::Extension(ext_dtype),
+/// )?;
+/// acc.accumulate(&column, &mut session.create_execution_ctx())?;
+/// assert!(bool::try_from(&acc.finish()?)?);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct ExtensionStoragePushdown<A: AggregateFnVTable, E: ExtVTable> {
     aggregate: A,

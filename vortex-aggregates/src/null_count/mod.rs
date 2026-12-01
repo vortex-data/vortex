@@ -11,7 +11,6 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
-use vortex_array::aggregate_fn::stat_aggregates;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::dtype::PType;
@@ -22,6 +21,7 @@ use vortex_array::stats::StatsProvider;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 /// Return the number of null values in an array.
 pub fn null_count(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<usize> {
@@ -53,7 +53,8 @@ impl AggregateFnVTable for NullCount {
     type Partial = u64;
 
     fn id(&self) -> AggregateFnId {
-        *stat_aggregates::NULL_COUNT_ID
+        static ID: CachedId = CachedId::new("vortex.null_count");
+        *ID
     }
 
     fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {

@@ -36,8 +36,6 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
-use vortex_array::aggregate_fn::stat_aggregates;
-use vortex_array::aggregate_fn::stat_aggregates::supports_uncompressed_size_in_bytes;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ListView;
@@ -45,7 +43,6 @@ use vortex_array::arrays::map::MapArraySlotsExt;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability::NonNullable;
-use vortex_array::dtype::PType;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
@@ -56,6 +53,7 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 /// Return the uncompressed size of an array in bytes.
 ///
@@ -103,7 +101,7 @@ pub struct UncompressedSizeInBytes;
 impl UncompressedSizeInBytes {
     /// Whether arrays of `dtype` can be measured. Variant arrays cannot.
     pub fn supports_dtype(dtype: &DType) -> bool {
-        supports_uncompressed_size_in_bytes(dtype)
+        Stat::UncompressedSizeInBytes.dtype(dtype).is_some()
     }
 }
 
@@ -112,7 +110,8 @@ impl AggregateFnVTable for UncompressedSizeInBytes {
     type Partial = u64;
 
     fn id(&self) -> AggregateFnId {
-        *stat_aggregates::UNCOMPRESSED_SIZE_IN_BYTES_ID
+        static ID: CachedId = CachedId::new("vortex.uncompressed_size_in_bytes");
+        *ID
     }
 
     fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
@@ -128,8 +127,7 @@ impl AggregateFnVTable for UncompressedSizeInBytes {
     }
 
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        supports_uncompressed_size_in_bytes(input_dtype)
-            .then_some(DType::Primitive(PType::U64, NonNullable))
+        Stat::UncompressedSizeInBytes.dtype(input_dtype)
     }
 
     fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {

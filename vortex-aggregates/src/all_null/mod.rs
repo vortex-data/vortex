@@ -9,12 +9,12 @@ use vortex_array::aggregate_fn::AggregateArgs;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::EmptyOptions;
-use vortex_array::aggregate_fn::stat_aggregates;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 /// Compute whether every value in an array is null.
 ///
@@ -27,7 +27,8 @@ impl AggregateFnVTable for AllNull {
     type Partial = bool;
 
     fn id(&self) -> AggregateFnId {
-        *stat_aggregates::ALL_NULL_ID
+        static ID: CachedId = CachedId::new("vortex.all_null");
+        *ID
     }
 
     fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {

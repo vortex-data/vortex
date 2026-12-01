@@ -59,11 +59,7 @@ pub mod uncompressed_size_in_bytes;
 mod widen;
 
 #[cfg(test)]
-mod combined_tests;
-#[cfg(test)]
-mod framework_tests;
-#[cfg(test)]
-mod grouped_tests;
+mod tests;
 
 /// Register this crate's aggregate functions and kernels with the given session.
 pub fn initialize(session: &VortexSession) {

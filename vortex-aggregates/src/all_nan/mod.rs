@@ -8,12 +8,12 @@ use vortex_array::aggregate_fn::AggregateArgs;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::EmptyOptions;
-use vortex_array::aggregate_fn::stat_aggregates;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use crate::nan_count::columnar_nan_count;
 use crate::nan_count::nan_count;
@@ -36,7 +36,8 @@ impl AggregateFnVTable for AllNan {
     type Partial = bool;
 
     fn id(&self) -> AggregateFnId {
-        *stat_aggregates::ALL_NAN_ID
+        static ID: CachedId = CachedId::new("vortex.all_nan");
+        *ID
     }
 
     fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {

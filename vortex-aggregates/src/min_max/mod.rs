@@ -22,8 +22,6 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::stat_aggregates;
-use vortex_array::aggregate_fn::stat_aggregates::has_nan_values;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
@@ -42,6 +40,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use self::bool::accumulate_bool;
 use self::decimal::accumulate_decimal;
@@ -337,12 +336,20 @@ fn minmax_compute_supported_dtype(input_dtype: &DType) -> bool {
     ) || is_fixed_size_bytes(input_dtype)
 }
 
+pub(crate) fn has_nan_values(dtype: &DType) -> bool {
+    match dtype {
+        DType::Extension(ext_dtype) => has_nan_values(ext_dtype.storage_dtype()),
+        _ => dtype.is_float(),
+    }
+}
+
 impl AggregateFnVTable for MinMax {
     type Options = NumericalAggregateOpts;
     type Partial = MinMaxPartial;
 
     fn id(&self) -> AggregateFnId {
-        *stat_aggregates::MIN_MAX_ID
+        static ID: CachedId = CachedId::new("vortex.min_max");
+        *ID
     }
 
     fn serialize(&self, options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {

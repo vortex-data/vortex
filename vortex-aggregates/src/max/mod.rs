@@ -10,7 +10,6 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnSatisfaction;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::stat_aggregates;
 use vortex_array::dtype::DType;
 use vortex_array::partial_ord::partial_max;
 use vortex_array::scalar::Scalar;
@@ -21,6 +20,7 @@ use vortex_array::stats::StatsProviderExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use crate::min_max::MinMax;
 use crate::min_max::columnar_min_max;
@@ -83,7 +83,8 @@ impl AggregateFnVTable for Max {
     type Partial = MaxPartial;
 
     fn id(&self) -> AggregateFnId {
-        *stat_aggregates::MAX_ID
+        static ID: CachedId = CachedId::new("vortex.max");
+        *ID
     }
 
     fn serialize(&self, options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {

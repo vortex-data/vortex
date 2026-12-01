@@ -4,13 +4,13 @@
 use std::mem::size_of;
 
 use num_traits::ToPrimitive;
+use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
-use vortex_array::aggregate_fn::stat_aggregates::UNCOMPRESSED_SIZE_IN_BYTES_ID;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::varbinview::BinaryView;
@@ -36,7 +36,7 @@ impl DynAggregateKernel for FsstUncompressedSizeKernel {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Scalar>> {
-        if aggregate_fn.id() != *UNCOMPRESSED_SIZE_IN_BYTES_ID {
+        if !aggregate_fn.is::<UncompressedSizeInBytes>() {
             return Ok(None);
         }
 

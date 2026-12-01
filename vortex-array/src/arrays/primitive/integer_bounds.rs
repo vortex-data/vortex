@@ -14,13 +14,13 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_mask::Mask;
+use vortex_session::registry::CachedId;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
-use crate::aggregate_fn::stat_aggregates;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::match_each_integer_ptype;
@@ -143,11 +143,9 @@ fn ensure_int(array: &ArrayRef) -> VortexResult<()> {
 /// Resolves the `min_max` aggregate, skipping NaNs like the `Min` and `Max` statistics, if the
 /// session registers one.
 fn resolve_min_max(ctx: &ExecutionCtx) -> VortexResult<Option<AggregateFnRef>> {
+    static MIN_MAX_ID: CachedId = CachedId::new("vortex.min_max");
     let session = ctx.session();
-    let Some(plugin) = session
-        .aggregate_fns()
-        .find_plugin(&stat_aggregates::MIN_MAX_ID)
-    else {
+    let Some(plugin) = session.aggregate_fns().find_plugin(&MIN_MAX_ID) else {
         return Ok(None);
     };
     plugin
