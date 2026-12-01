@@ -455,6 +455,9 @@ impl ArrayKernels {
     ///
     /// If functions have already been registered for the same pair, these functions are appended
     /// after them.
+    ///
+    /// Use [`Self::register_execute_parent_kernel`] to register a kernel that declares dtype
+    /// support. This method registers only the execution functions.
     pub fn register_execute_parent(&self, parent: Id, child: Id, fns: &[ExecuteParentFn]) {
         let kernels: Vec<ExecuteParentKernelRef> = fns
             .iter()
@@ -489,9 +492,8 @@ impl ArrayKernels {
 
     /// Registers the dtype support declared by [`ScalarFnVTable::supports`].
     ///
-    /// A scalar function can handle arguments in its own execution code without a parent
-    /// kernel. This registration makes that path visible to [`Self::supports`] alongside
-    /// the declarations collected when execute-parent kernels are registered.
+    /// A scalar function can handle arguments in its own execution code without a parent kernel.
+    /// Register its declaration so [`Self::supports`] can include that path.
     pub fn register_scalar_fn_supports<F: ScalarFnVTable>(&self, scalar_fn: F) {
         let id = ScalarFnVTable::id(&scalar_fn);
         self.push_supports(id, Arc::new(ScalarFnSupports(scalar_fn)));
@@ -533,7 +535,7 @@ impl ArrayKernels {
     /// Returns whether a registered declaration supports `parent` with one dtype per child slot.
     ///
     /// Use this during planning when only the child dtypes are known. The session considers
-    /// kernels for the first child's canonical encoding and declarations registered through
+    /// typed kernels for the first child's canonical encoding and declarations registered through
     /// [`Self::register_scalar_fn_supports`]. If no declaration covers the dtypes, this returns
     /// `false` even if an execution path exists. A path that declares support can still fail
     /// on specific values, such as when a cast overflows.
