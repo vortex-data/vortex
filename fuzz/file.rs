@@ -51,7 +51,10 @@ impl<'a> Arbitrary<'a> for WriteSettings {
         let second = u64::arbitrary(u)?;
         Ok(Self {
             scheme_mask: first as u32,
-            row_block_size: ((first >> 32) as u16 & 0x1fff) + 1,
+            // When entropy is exhausted, first and second return 0.
+            // We don't want row_block_size to be 1 in this case since this
+            // produces very slow inputs.
+            row_block_size: 8192 - ((first >> 32) as u16 & 0x1fff),
             dict_max_bytes: (first >> 45) as u16,
             file_statistics: first & 1 << 61 != 0,
             include_padding: first & 1 << 62 != 0,
