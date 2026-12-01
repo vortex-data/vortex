@@ -1,8 +1,30 @@
 //! Write-time accumulation and builders for zoned layout stats tables.
 //!
-//! A _zone_ is a fixed-size logical row range with one row of aggregate state in the zone table.
-//! The final zone may be shorter. A _piece_ is the part of a chunk that lies within one zone.
-//! Zone boundaries affect only aggregation, not the physical chunks passed to the data writer.
+//! A _zone_ is a logical row range with one row of aggregate state in the zone table. Zones have a
+//! fixed row count, except when the stream ends before the final zone fills. That zone records only
+//! the remaining rows, without padding. Zone boundaries do not change the input chunks passed to the
+//! data writer.
+//!
+//! A _piece_ is the nonempty intersection of a chunk and a zone. Its boundaries are the combined
+//! chunk and zone boundaries. For 11 rows, a zone size of 5, and chunk sizes of 3, 6, and 2:
+//!
+//! ```text
+//! Row      0   1   2   3   4   5   6   7   8   9  10
+//!        ┌───────────┬───────────────────────┬───────┐
+//! Chunks │     A     │           B           │   C   │
+//!        ├───────────┴───────┬───────────────┴───┬───┤
+//! Zones  │      Zone 0       │      Zone 1       │ 2 │ ← End of stream.
+//!        ├───────────┬───────┼───────────────┬───┼───┤
+//! Pieces │    A0     │  B0   │      B1       │C1 │C2 │
+//!        └───────────┴───────┴───────────────┴───┴───┘
+//!
+//! Zone 0 ← merge(A0, B0)     5 rows
+//! Zone 1 ← merge(B1, C1)     5 rows
+//! Zone 2 ← C2               1 row, closed at end of stream
+//! ```
+//!
+//! Here, `B0` is the part of chunk B in zone 0. Each piece contributes its row count and aggregate
+//! state, not an array to concatenate.
 //!
 //! Pieces are aggregated independently so chunks can be processed in parallel. Their accumulator
 //! states are merged in stream order, allowing zones to span chunks without assembling zone-sized
