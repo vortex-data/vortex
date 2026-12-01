@@ -131,6 +131,11 @@ impl ScalarFnVTable for Pack {
         ))
     }
 
+    fn supports(&self, options: &Self::Options, args: &[DType]) -> bool {
+        // `execute` wraps the fields in a struct without executing them, whatever their dtypes.
+        args.len() == options.names.len()
+    }
+
     fn validity<T: ReduceNode>(
         &self,
         _options: &Self::Options,
@@ -162,5 +167,71 @@ impl ScalarFnVTable for Pack {
 
     fn is_infallible(&self, _instance: &Self::Options) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
+    use vortex_session::VortexSession;
+
+    use crate::dtype::DType;
+    use crate::dtype::FieldNames;
+    use crate::dtype::Nullability;
+    use crate::dtype::Nullability::NonNullable;
+    use crate::dtype::Nullability::Nullable;
+    use crate::dtype::PType;
+    use crate::optimizer::kernels::ArrayKernelsExt;
+    use crate::optimizer::kernels::KernelSession;
+    use crate::scalar_fn::ScalarFnVTableExt;
+    use crate::scalar_fn::builtin::pack::Pack;
+    use crate::scalar_fn::builtin::pack::PackOptions;
+
+    static SESSION: LazyLock<VortexSession> =
+        LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
+
+    #[rstest]
+    #[case::mixed(
+        vec!["a", "b", "c"],
+        NonNullable,
+        vec![
+            DType::Primitive(PType::I32, NonNullable),
+            DType::Utf8(Nullable),
+            DType::List(Arc::new(DType::Primitive(PType::F64, NonNullable)), NonNullable),
+        ],
+        true
+    )]
+    #[case::nullable(vec!["a"], Nullable, vec![DType::Bool(NonNullable)], true)]
+    #[case::zero_fields(vec![], NonNullable, vec![], true)]
+    #[case::fixed_size_binary(
+        vec!["a"],
+        NonNullable,
+        vec![DType::FixedSizeBinary(16, Nullable)],
+        true
+    )]
+    #[case::too_few_args(vec!["a", "b"], NonNullable, vec![DType::Utf8(NonNullable)], false)]
+    #[case::too_many_args(
+        vec!["a"],
+        NonNullable,
+        vec![DType::Utf8(NonNullable), DType::Utf8(NonNullable)],
+        false
+    )]
+    fn pack_supports(
+        #[case] names: Vec<&str>,
+        #[case] nullability: Nullability,
+        #[case] args: Vec<DType>,
+        #[case] supported: bool,
+    ) {
+        let options = PackOptions {
+            names: FieldNames::from(names),
+            nullability,
+        };
+        assert_eq!(
+            SESSION.kernels().supports(&Pack.bind(options), &args),
+            supported
+        );
     }
 }
