@@ -12,6 +12,10 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
+use super::ChunkGather;
+use super::MIN_AVERAGE_EXECUTED_RUN;
+use super::SPARSE_CHUNK_RATIO;
+use super::sparse_long_runs;
 use crate::ArrayRef;
 use crate::Canonical;
 use crate::IntoArray;
@@ -453,7 +457,7 @@ fn hegel_take_piecewise_long_runs(tc: TestCase) {
 
     let (nruns, min_run, max_run) = if sparse_mode {
         (
-            tc.draw(gs::integers::<usize>().min_value(1).max_value(2)),
+            tc.draw(gs::integers::<usize>().min_value(2).max_value(3)),
             256usize,
             280usize,
         )
@@ -481,6 +485,67 @@ fn hegel_take_piecewise_long_runs(tc: TestCase) {
     let actual = chunked.take(indices.clone()).vortex_expect("chunked take");
     let expected = flat.take(indices).vortex_expect("flat take");
     assert_arrays_eq!(actual, expected, &mut ctx);
+}
+
+#[test]
+fn test_sparse_long_runs_thresholds() -> VortexResult<()> {
+    let chunk_len = MIN_AVERAGE_EXECUTED_RUN * SPARSE_CHUNK_RATIO;
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let chunked = ChunkedArray::try_new(
+        vec![
+            PrimitiveArray::from_iter(0..i32::try_from(chunk_len).vortex_expect("chunk_len"))
+                .into_array(),
+            PrimitiveArray::from_iter(0..i32::try_from(chunk_len).vortex_expect("chunk_len"))
+                .into_array(),
+        ],
+        dtype,
+    )?;
+    let view = chunked.as_view();
+
+    let plan = |total: usize| ChunkGather {
+        starts: Vec::new(),
+        lengths: Vec::new(),
+        total,
+    };
+
+    // Exactly at both thresholds: average run == MIN_AVERAGE_EXECUTED_RUN and each chunk reads
+    // exactly 1 / SPARSE_CHUNK_RATIO of its rows.
+    let at_threshold = [
+        (0, plan(MIN_AVERAGE_EXECUTED_RUN)),
+        (1, plan(MIN_AVERAGE_EXECUTED_RUN)),
+    ];
+    assert!(sparse_long_runs(
+        view,
+        &at_threshold,
+        2,
+        2 * MIN_AVERAGE_EXECUTED_RUN
+    ));
+
+    // One row below MIN_AVERAGE_EXECUTED_RUN on average -> false.
+    let short_avg = [
+        (0, plan(MIN_AVERAGE_EXECUTED_RUN)),
+        (1, plan(MIN_AVERAGE_EXECUTED_RUN - 1)),
+    ];
+    assert!(!sparse_long_runs(
+        view,
+        &short_avg,
+        2,
+        2 * MIN_AVERAGE_EXECUTED_RUN - 1
+    ));
+
+    // One chunk reads one row above 1 / SPARSE_CHUNK_RATIO -> false even though average run passes.
+    let too_dense = [
+        (0, plan(MIN_AVERAGE_EXECUTED_RUN + 1)),
+        (1, plan(MIN_AVERAGE_EXECUTED_RUN)),
+    ];
+    assert!(!sparse_long_runs(
+        view,
+        &too_dense,
+        2,
+        2 * MIN_AVERAGE_EXECUTED_RUN + 1
+    ));
+
+    Ok(())
 }
 
 // --- Conformance entry points, internal-invariant tests, and OOB guards ---
