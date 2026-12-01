@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Executing DateTimeParts whose days are FoR over BitPacked, which decodes level by level: FoR
-//! writes a full-length buffer of days, then DateTimeParts combines it with the time parts.
+//! Executing DateTimeParts over compressed days, seconds and subseconds, such as FoR over
+//! BitPacked days.
 //!
 //! Run with `cargo bench -p vortex-datetime-parts --bench date_time_parts_decode`.
 
@@ -16,6 +16,7 @@ use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::TemporalArray;
 use vortex_array::builtins::ArrayBuiltins;
@@ -23,6 +24,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::extension::datetime::TimeUnit;
+use vortex_array::extension::datetime::Timestamp;
 use vortex_array::scalar::Scalar;
 use vortex_array::session::ArraySession;
 use vortex_datetime_parts::DateTimeParts;
@@ -91,6 +93,26 @@ fn date_time_parts() -> ArrayRef {
 #[divan::bench]
 fn date_time_parts_execute(bencher: Bencher) {
     let array = date_time_parts();
+    bencher
+        .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
+        .bench_values(|(array, mut ctx)| array.execute::<Canonical>(&mut ctx).unwrap());
+}
+
+/// A single day's events with packed seconds and constant days and subseconds.
+#[divan::bench]
+fn intraday_packed_seconds(bencher: Bencher) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype =
+        DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased());
+    let days = ConstantArray::new(Scalar::from(20_000i32), LEN).into_array();
+    let seconds = PrimitiveArray::from_iter((0..LEN).map(|i| i32::try_from(i / 4).unwrap()));
+    let seconds = bitpack_encode(&seconds, 14, None, &mut ctx)
+        .unwrap()
+        .into_array();
+    let subseconds = ConstantArray::new(Scalar::from(0i32), LEN).into_array();
+    let array = DateTimeParts::try_new(dtype, days, seconds, subseconds)
+        .unwrap()
+        .into_array();
     bencher
         .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
         .bench_values(|(array, mut ctx)| array.execute::<Canonical>(&mut ctx).unwrap());
