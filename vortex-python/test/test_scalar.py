@@ -163,6 +163,60 @@ def test_date_scalar_defaults_to_days() -> None:
     assert scalar.as_py() == datetime.date(1969, 12, 31)
 
 
+def test_date_scalar_as_unzoned_timestamp() -> None:
+    scalar = vx.scalar(datetime.date(1970, 1, 2), dtype=vx.timestamp("ms"))
+    assert isinstance(scalar, vx.ExtensionScalar)
+    assert scalar.storage() == 86_400_000
+
+    with pytest.raises(ValueError):
+        vx.scalar(datetime.date(9999, 12, 31), dtype=vx.timestamp("ns"))
+
+
+def test_temporal_scalar_dtype_hint_changes_unit_exactly() -> None:
+    source = vx.scalar(
+        datetime.datetime(1970, 1, 1, 0, 0, 1),
+        dtype=vx.timestamp("us"),
+    )
+    converted = vx.scalar(source, dtype=vx.timestamp("ns"))
+    assert isinstance(converted, vx.ExtensionScalar)
+    assert converted.storage() == 1_000_000_000
+
+    exact_coarsening = vx.scalar(
+        datetime.datetime(1970, 1, 1, 0, 0, 0, 1000),
+        dtype=vx.timestamp("us"),
+    )
+    with pytest.raises(ValueError):
+        vx.scalar(exact_coarsening, dtype=vx.timestamp("ms"))
+
+    inexact = vx.scalar(
+        datetime.datetime(1970, 1, 1, 0, 0, 0, 1),
+        dtype=vx.timestamp("us"),
+    )
+    with pytest.raises(ValueError):
+        vx.scalar(inexact, dtype=vx.timestamp("ms"))
+
+
+def test_temporal_scalar_dtype_hint_preserves_nullability() -> None:
+    source = vx.scalar(None, dtype=vx.timestamp("us", nullable=True))
+    target_dtype = vx.timestamp("ns", nullable=True)
+
+    converted = vx.scalar(source, dtype=target_dtype)
+    assert converted.dtype == target_dtype
+    assert converted.as_py() is None
+
+
+def test_temporal_scalar_dtype_hint_requires_equal_timestamp_zones() -> None:
+    source = vx.scalar(
+        datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC),
+        dtype=vx.timestamp("us", tz="UTC"),
+    )
+    converted = vx.scalar(source, dtype=vx.timestamp("ns", tz="UTC"))
+    assert converted.dtype == vx.timestamp("ns", tz="UTC")
+
+    with pytest.raises(ValueError):
+        vx.scalar(source, dtype=vx.timestamp("ns", tz="America/New_York"))
+
+
 _EPOCH_ORDINAL = datetime.date(1970, 1, 1).toordinal()
 
 
