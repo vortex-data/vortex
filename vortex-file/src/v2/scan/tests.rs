@@ -359,7 +359,7 @@ async fn streams_of_one_file_share_its_work() -> VortexResult<()> {
 
     // Polled in turn on this task, so no stream runs ahead of the others for lack of a thread.
     let mut rows = vec![Vec::new(); STREAMS];
-    let mut live = vec![true; STREAMS];
+    let mut live = [true; STREAMS];
     while live.iter().any(|live| *live) {
         for (index, stream) in streams.iter_mut().enumerate() {
             if !live[index] {

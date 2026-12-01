@@ -367,7 +367,8 @@ impl Worker {
         item.deliver(request, result)
     }
 
-    fn retire(&mut self, item: Box<Item>) {
+    /// Releases the session's state for `item`, which the caller then drops.
+    fn retire(&mut self, item: &Item) {
         self.io.release(item.id);
     }
 
@@ -384,7 +385,7 @@ impl Worker {
 
     fn settle(&mut self, item: Box<Item>) -> VortexResult<()> {
         match item.state() {
-            State::Done => self.retire(item),
+            State::Done => self.retire(&item),
             State::NeedsCompute => self.queue.insert(item),
             State::Waiting => self.park(item)?,
         }
@@ -405,7 +406,7 @@ impl Worker {
         };
         match output {
             Output::Step(StepOutput::Done) | Output::Morsel(MorselOutput::Done) => {
-                self.retire(item);
+                self.retire(&item);
             }
             Output::Step(StepOutput::Continue) | Output::Morsel(MorselOutput::Continue) => {
                 self.queue.insert(item);
@@ -432,7 +433,7 @@ impl Worker {
                 // exhaust with the range unseen.
                 let prefix = item.child_path();
                 self.work.push_front(self.id, range, prefix);
-                self.retire(item);
+                self.retire(&item);
             }
             Output::Morsel(MorselOutput::Batch(array)) => {
                 if array.is_empty() {
@@ -476,7 +477,7 @@ impl Worker {
             let queued = std::mem::take(&mut self.queue).items.into_values();
             let parked = std::mem::take(&mut self.parked).into_values();
             for item in queued.chain(parked) {
-                self.retire(item);
+                self.retire(&item);
             }
             self.work.abandon(self.id);
         }
