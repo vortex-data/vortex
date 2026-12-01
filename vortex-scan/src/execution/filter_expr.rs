@@ -33,13 +33,15 @@ const UNSELECTIVE_DYNAMIC_SELECTIVITY: f64 = 0.99;
 pub(crate) const UNSELECTIVE_DYNAMIC_SPLITS: u32 = 4;
 
 /// A [`FilterExpr`] splits boolean expressions into individual conjunctions, groups the
-/// conjunctions that read a common top-level field into one unit, tracks statistics about the
+/// conjunctions that read overlapping fields into one unit, tracks statistics about the
 /// selectivity of each unit, and uses this information to reorder their evaluation in an attempt
 /// to minimize the work done.
 ///
-/// A unit is a connected component of the graph linking conjuncts that share a field, so the
-/// conjuncts over one field are evaluated together on each batch. A conjunct with dynamic
-/// expressions stays a unit of its own, so that switching it off never skips a static conjunct.
+/// A unit is a connected component of the graph linking conjuncts where a field path of one is a
+/// prefix of a field path of the other, so the conjuncts over one field are evaluated together on
+/// each batch, while conjuncts on sibling fields of a struct stay in separate units. A conjunct
+/// with dynamic expressions stays a unit of its own, so that switching it off never skips a static
+/// conjunct.
 pub struct FilterExpr {
     /// The units of the filter expression: each is the conjunction of its members.
     conjuncts: Vec<BoundExpression>,
