@@ -10,9 +10,12 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
 
+use arrow_array::ArrayRef as ArrowArrayRef;
+use arrow_array::NullArray;
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchOptions;
 use arrow_schema::DataType;
+use arrow_schema::Field;
 use arrow_schema::FieldRef;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
@@ -21,11 +24,15 @@ use datafusion_common::HashMap;
 use datafusion_common::Result as DFResult;
 use datafusion_common::plan_err;
 use datafusion_physical_expr::DynamicFilterTracking;
+use datafusion_physical_expr::HigherOrderFunctionExpr;
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::async_scalar_function::AsyncFuncExpr;
+use datafusion_physical_expr::expressions as df_expr;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
-use itertools::Itertools;
+use datafusion_physical_plan::joins::HashExpr;
+use datafusion_physical_plan::joins::HashTableLookupExpr;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
@@ -52,14 +59,15 @@ use vortex_arrow::ExecuteArrowExt;
 
 /// Wrap a synchronous, non-volatile DataFusion expression for Vortex execution.
 ///
-/// The expression and its input schema retain their original column bindings.
-/// Every schema field is exported before evaluation, including unreferenced fields;
-/// their export errors propagate in both exact and advisory execution.
-/// The result preserves DataFusion's
-/// type, effective nullability, field metadata and evaluation errors. Runtime state
-/// is retained in-process; the expression cannot be serialized.
-/// Returns `None` for live/volatile/async expressions, ambiguous source-column
-/// names, or unsupported result types.
+/// The schema describes the Vortex source fields. When the expression's column
+/// dependencies are known, only those fields are exported. Null placeholders
+/// preserve their original Arrow batch positions. Opaque expression nodes may
+/// inspect the batch directly and receive the full input schema.
+/// The result preserves DataFusion's type, effective nullability, field metadata
+/// and evaluation errors. Runtime state is retained in-process; the expression
+/// cannot be serialized.
+/// Returns `None` for live/volatile/async expressions, ambiguous referenced column
+/// names, or unsupported referenced input or result types.
 /// Decimal outputs remain in DataFusion because Arrow permits coefficients outside
 /// their declared precision; decimal intermediates in other result types are allowed.
 ///
@@ -85,6 +93,9 @@ pub(crate) fn raw_expression(
     for field in schema.fields() {
         *name_counts.entry(field.name().as_str()).or_insert(0_usize) += 1;
     }
+    let reads_full_batch = !has_explicit_column_dependencies(&expression);
+    let mut referenced = vec![reads_full_batch; schema.fields().len()];
+    let mut ambiguous = reads_full_batch && name_counts.values().any(|&count| count != 1);
     for column in collect_columns(&expression) {
         if schema
             .fields()
@@ -93,41 +104,19 @@ pub(crate) fn raw_expression(
         {
             return plan_err!("Invalid DF expression column: {column}");
         }
+        ambiguous |= name_counts.get(column.name()).copied() != Some(1);
+        referenced[column.index()] = true;
     }
-    if name_counts.values().any(|count| *count != 1) {
+    if ambiguous || !eligible(&expression) {
         return Ok(None);
     }
-    let schema = Arc::new(schema.clone());
-    let inputs = schema
-        .fields()
-        .iter()
-        .map(|field| get_item(field.name().as_str(), root()))
-        .collect_vec();
-    from_inputs(expression, schema, inputs, session, advisory)
-}
 
-pub(crate) fn eligible(expression: &Arc<dyn PhysicalExpr>) -> bool {
-    !is_volatile(expression)
-        && !contains_async(expression)
-        && !DynamicFilterTracking::classify(expression).contains_dynamic_filter()
-}
-
-fn from_inputs(
-    expression: Arc<dyn PhysicalExpr>,
-    schema: SchemaRef,
-    inputs: Vec<Expression>,
-    session: &VortexSession,
-    advisory: bool,
-) -> DFResult<Option<Expression>> {
-    if !eligible(&expression) {
-        return Ok(None);
-    }
-    let field = expression.return_field(&schema)?;
+    let field = expression.return_field(schema)?;
     let output = field
         .as_ref()
         .clone()
-        .with_nullable(field.is_nullable() || expression.nullable(&schema)?);
-    if contains_decimal(output.data_type()) || advisory && output.data_type() != &DataType::Boolean
+        .with_nullable(field.is_nullable() || expression.nullable(schema)?);
+    if contains_decimal(output.data_type()) || (advisory && output.data_type() != &DataType::Boolean)
     {
         return Ok(None);
     }
@@ -138,27 +127,72 @@ fn from_inputs(
     if advisory && !matches!(dtype, DType::Bool(_)) {
         return Ok(None);
     }
-    let Ok(input_dtypes) = schema
-        .fields()
-        .iter()
-        .map(|field| session.arrow().from_arrow_field(field))
-        .collect::<VortexResult<Vec<_>>>()
-    else {
-        return Ok(None);
-    };
+    let mut batch_fields = Vec::with_capacity(schema.fields().len());
+    let mut inputs = Vec::new();
+    let mut children = Vec::new();
+    for (slot, (field, referenced)) in schema.fields().iter().zip(referenced).enumerate() {
+        if referenced {
+            let Ok(dtype) = session.arrow().from_arrow_field(field) else {
+                return Ok(None);
+            };
+            inputs.push(InputBinding { slot, dtype });
+            children.push(get_item(field.name().as_str(), root()));
+            batch_fields.push(Arc::clone(field));
+        } else {
+            batch_fields.push(Arc::new(Field::new(field.name(), DataType::Null, true)));
+        }
+    }
+    let batch_schema = Arc::new(Schema::new_with_metadata(
+        batch_fields,
+        schema.metadata().clone(),
+    ));
     Expression::try_new(
         DataFusionExpression.bind(Options {
             expression,
-            schema,
-            input_dtypes,
+            batch_schema,
+            inputs,
             output,
             dtype,
             advisory,
         }),
-        inputs,
+        children,
     )
     .map(Some)
     .map_err(|error| DataFusionError::External(Box::new(error)))
+}
+
+pub(crate) fn eligible(expression: &Arc<dyn PhysicalExpr>) -> bool {
+    !is_volatile(expression)
+        && !contains_async(expression)
+        && !DynamicFilterTracking::classify(expression).contains_dynamic_filter()
+}
+
+fn has_explicit_column_dependencies(expression: &Arc<dyn PhysicalExpr>) -> bool {
+    // These nodes read column data through their declared children. Arbitrary
+    // PhysicalExpr implementations can also access the batch directly.
+    (expression.is::<df_expr::Column>()
+        || expression.is::<df_expr::Literal>()
+        || expression.is::<df_expr::BinaryExpr>()
+        || expression.is::<df_expr::CaseExpr>()
+        || expression.is::<df_expr::CastExpr>()
+        || expression.is::<df_expr::TryCastExpr>()
+        || expression.is::<df_expr::InListExpr>()
+        || expression.is::<df_expr::IsNullExpr>()
+        || expression.is::<df_expr::IsNotNullExpr>()
+        || expression.is::<df_expr::NegativeExpr>()
+        || expression.is::<df_expr::NotExpr>()
+        || expression.is::<df_expr::LikeExpr>()
+        || expression.is::<df_expr::SqlSimilarToPattern>()
+        || expression.is::<df_expr::LambdaExpr>()
+        || expression.is::<df_expr::LambdaVariable>()
+        || expression.is::<ScalarFunctionExpr>()
+        || expression.is::<HigherOrderFunctionExpr>()
+        || expression.is::<HashExpr>()
+        || expression.is::<HashTableLookupExpr>())
+        && expression
+            .children()
+            .iter()
+            .all(|child| has_explicit_column_dependencies(child))
 }
 
 fn contains_decimal(dtype: &DataType) -> bool {
@@ -190,21 +224,28 @@ fn contains_async(expression: &Arc<dyn PhysicalExpr>) -> bool {
             .any(|child| contains_async(child))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct InputBinding {
+    slot: usize,
+    dtype: DType,
+}
+
 #[derive(Clone, Debug)]
 struct Options {
     expression: Arc<dyn PhysicalExpr>,
-    schema: SchemaRef,
-    input_dtypes: Vec<DType>,
+    batch_schema: SchemaRef,
+    inputs: Vec<InputBinding>,
     output: FieldRef,
     dtype: DType,
     advisory: bool,
 }
+
 impl PartialEq for Options {
     fn eq(&self, other: &Self) -> bool {
         // Pointer identity preserves distinctions in captured process-local runtime state.
         Arc::ptr_eq(&self.expression, &other.expression)
-            && self.schema == other.schema
-            && self.input_dtypes == other.input_dtypes
+            && self.batch_schema == other.batch_schema
+            && self.inputs == other.inputs
             && self.output == other.output
             && self.dtype == other.dtype
             && self.advisory == other.advisory
@@ -214,8 +255,8 @@ impl Eq for Options {}
 impl Hash for Options {
     fn hash<H: Hasher>(&self, state: &mut H) {
         (Arc::as_ptr(&self.expression) as *const ()).hash(state);
-        self.schema.hash(state);
-        self.input_dtypes.hash(state);
+        self.batch_schema.hash(state);
+        self.inputs.hash(state);
         self.output.hash(state);
         self.dtype.hash(state);
         self.advisory.hash(state);
@@ -237,14 +278,16 @@ impl ScalarFnVTable for DataFusionExpression {
         *ID
     }
     fn arity(&self, options: &Options) -> Arity {
-        Arity::Exact(options.schema.fields().len())
+        Arity::Exact(options.inputs.len())
     }
     fn child_name(&self, options: &Options, index: usize) -> ChildName {
-        ChildName::new_arc(options.schema.field(index).name().clone().into())
+        let field = options.batch_schema.field(options.inputs[index].slot);
+        ChildName::new_arc(field.name().clone().into())
     }
     fn return_dtype(&self, options: &Options, args: &[DType]) -> VortexResult<DType> {
-        vortex_ensure_eq!(args.len(), options.input_dtypes.len());
-        for (actual, expected) in args.iter().zip(&options.input_dtypes) {
+        vortex_ensure_eq!(args.len(), options.inputs.len());
+        for (actual, input) in args.iter().zip(&options.inputs) {
+            let expected = &input.dtype;
             vortex_ensure!(
                 actual.with_nullability(expected.nullability()) == *expected
                     && (!actual.is_nullable() || expected.is_nullable()),
@@ -259,16 +302,14 @@ impl ScalarFnVTable for DataFusionExpression {
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let inputs = (0..options.schema.fields().len())
-            .map(|index| args.get(index))
-            .collect::<VortexResult<Vec<_>>>()?;
-        let columns = inputs
-            .into_iter()
-            .zip(options.schema.fields())
-            .map(|(array, field)| array.execute_arrow(Some(field), ctx))
-            .collect::<VortexResult<Vec<_>>>()?;
+        let placeholder: ArrowArrayRef = Arc::new(NullArray::new(args.row_count()));
+        let mut columns = vec![placeholder; options.batch_schema.fields().len()];
+        for (index, input) in options.inputs.iter().enumerate() {
+            let field = options.batch_schema.field(input.slot);
+            columns[input.slot] = args.get(index)?.execute_arrow(Some(field), ctx)?;
+        }
         let batch = RecordBatch::try_new_with_options(
-            Arc::clone(&options.schema),
+            Arc::clone(&options.batch_schema),
             columns,
             &RecordBatchOptions::new().with_row_count(Some(args.row_count())),
         )?;
@@ -299,11 +340,12 @@ impl ScalarFnVTable for DataFusionExpression {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
-    use arrow_array::ArrayRef as ArrowArrayRef;
     use arrow_array::BooleanArray;
     use arrow_array::Int64Array;
+    use arrow_array::ListArray;
     use arrow_array::StringArray;
-    use arrow_schema::Field;
+    use arrow_array::types::Int64Type;
+    use arrow_schema::IntervalUnit;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::prelude::SessionConfig;
     use datafusion::prelude::SessionContext;
@@ -314,14 +356,17 @@ mod tests {
     use datafusion_common::hash_utils::create_hashes;
     use datafusion_datasource::memory::MemorySourceConfig;
     use datafusion_expr::ColumnarValue;
+    use datafusion_expr::HigherOrderUDF;
     use datafusion_expr::Operator;
     use datafusion_expr::Volatility;
     use datafusion_expr::create_udf;
-    use datafusion_physical_expr::ScalarFunctionExpr;
+    use datafusion_functions_nested::array_transform::ArrayTransform;
     use datafusion_physical_expr::expressions::BinaryExpr;
     use datafusion_physical_expr::expressions::Column;
     use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
     use datafusion_physical_expr::expressions::IsNullExpr;
+    use datafusion_physical_expr::expressions::LambdaExpr;
+    use datafusion_physical_expr::expressions::LambdaVariable;
     use datafusion_physical_expr::expressions::Literal;
     use datafusion_physical_expr::expressions::lit;
     use datafusion_physical_expr::split_conjunction;
@@ -330,7 +375,6 @@ mod tests {
     use datafusion_physical_plan::collect;
     use datafusion_physical_plan::filter::FilterExec;
     use datafusion_physical_plan::joins::HashJoinExec;
-    use datafusion_physical_plan::joins::HashTableLookupExpr;
     use datafusion_physical_plan::joins::Map;
     use datafusion_physical_plan::joins::PartitionMode;
     use datafusion_physical_plan::joins::SeededRandomState;
@@ -413,9 +457,12 @@ mod tests {
                 .serialize()?
                 .is_none()
         );
+        let input_slots: &[usize] = if composite { &[1, 2] } else { &[1] };
+        let input_batch = batch.project(input_slots)?;
+        let input_schema = input_batch.schema();
         let input = session
             .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())?;
+            .from_arrow_record_batch(input_batch, &input_schema)?;
         let result = input.apply(&expression)?;
         assert_eq!(result.dtype(), &DType::Bool(Nullability::NonNullable));
         let actual = result.execute_arrow(
@@ -489,6 +536,31 @@ mod tests {
     }
 
     #[test]
+    fn ignores_duplicate_and_unsupported_unreferenced_fields() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("unused", DataType::Int64, false),
+            Field::new("unused", DataType::Interval(IntervalUnit::DayTime), false),
+            Field::new("id", DataType::Int64, false),
+        ]);
+        let session = VortexSession::default();
+        assert!(session.arrow().from_arrow_field(schema.field(1)).is_err());
+        let expression = df_expression(Arc::new(Column::new("id", 2)), &schema, &session)?
+            .expect("the referenced field is supported and unambiguous");
+        assert_eq!(expression.children(), &[get_item("id", root())]);
+
+        let id: ArrowArrayRef = Arc::new(Int64Array::from(vec![3, 7]));
+        let input_schema = Arc::new(schema.project(&[2])?);
+        let batch = RecordBatch::try_new(Arc::clone(&input_schema), vec![Arc::clone(&id)])?;
+        let input = session.arrow().from_arrow_record_batch(batch, &input_schema)?;
+        let actual = input.apply(&expression)?.execute_arrow(
+            Some(schema.field(2)),
+            &mut session.create_execution_ctx(),
+        )?;
+        assert_eq!(&actual, &id);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_original_column_bindings() -> Result<()> {
         let schema = Schema::new(vec![
             Field::new("a", DataType::Int64, false),
@@ -505,6 +577,62 @@ mod tests {
             None,
         )?);
         assert!(df_expression(crossed, &schema, &VortexSession::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_lambda_slots_and_reads_captured_columns() -> Result<()> {
+        let items: ArrowArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>([
+            Some(vec![Some(1), Some(2)]),
+            Some(vec![Some(3)]),
+        ]));
+        let batch = RecordBatch::try_from_iter([
+            ("items", items),
+            (
+                "unused",
+                Arc::new(Int64Array::from(vec![99, 99])) as ArrowArrayRef,
+            ),
+            (
+                "offset",
+                Arc::new(Int64Array::from(vec![10, 20])) as ArrowArrayRef,
+            ),
+        ])?;
+        let schema = batch.schema();
+        let variable = Arc::new(LambdaVariable::new(
+            schema.fields().len(),
+            Arc::new(Field::new("item", DataType::Int64, true)),
+        ));
+        let body = Arc::new(BinaryExpr::new(
+            variable,
+            Operator::Plus,
+            Arc::new(Column::new("offset", 2)),
+        ));
+        let lambda = LambdaExpr::try_new(vec!["item".to_string()], body)?;
+        let transform: Arc<dyn PhysicalExpr> =
+            Arc::new(HigherOrderFunctionExpr::try_new_with_schema(
+                Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
+                vec![Arc::new(Column::new("items", 0)), Arc::new(lambda)],
+                &schema,
+                Arc::new(ConfigOptions::new()),
+            )?);
+        let output = transform.return_field(&schema)?;
+        let expected = transform
+            .evaluate(&batch)?
+            .into_array_of_size(batch.num_rows())?;
+        let session = VortexSession::default();
+        let expression = df_expression(transform, &schema, &session)?.unwrap();
+        assert_eq!(
+            expression.children(),
+            &[get_item("items", root()), get_item("offset", root())],
+        );
+
+        let batch = batch.project(&[0, 2])?;
+        let input_schema = batch.schema();
+        let input = session.arrow().from_arrow_record_batch(batch, &input_schema)?;
+        let actual = input
+            .apply(&expression)?
+            .execute_arrow(Some(&output), &mut session.create_execution_ctx())?;
+        assert_eq!(&actual, &expected);
         Ok(())
     }
 
@@ -778,8 +906,9 @@ mod tests {
             Ok(Arc::new(Field::new("result", DataType::Boolean, false)))
         }
 
-        fn evaluate(&self, _batch: &RecordBatch) -> DFResult<ColumnarValue> {
-            Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(1))))
+        fn evaluate(&self, batch: &RecordBatch) -> DFResult<ColumnarValue> {
+            // Opaque expressions can read a column without a Column child.
+            Ok(ColumnarValue::Array(Arc::clone(batch.column(0))))
         }
 
         fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
@@ -813,6 +942,7 @@ mod tests {
             true,
         )?
         .unwrap();
+        assert_eq!(wrapped.children(), &[get_item("id", root())]);
         let input = session
             .arrow()
             .from_arrow_record_batch(batch.clone(), &batch.schema())?;
