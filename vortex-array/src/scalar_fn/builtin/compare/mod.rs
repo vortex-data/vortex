@@ -50,6 +50,7 @@ use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
@@ -215,7 +216,12 @@ impl ScalarFnVTable for Compare {
         Ok(DType::Bool((lhs.is_nullable() || rhs.is_nullable()).into()))
     }
 
-    fn supports(&self, _options: &CompareOptions, args: &[DType]) -> bool {
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &CompareOptions,
+        args: &[DType],
+    ) -> bool {
         match args {
             [lhs, rhs] => lhs.eq_ignore_nullability(rhs) && comparable(lhs),
             _ => false,

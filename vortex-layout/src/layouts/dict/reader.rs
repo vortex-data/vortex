@@ -20,7 +20,7 @@ use vortex_array::dtype::FieldMask;
 use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar_fn::builtin::cast::Cast;
-use vortex_array::scalar_fn::builtin::cast::casts_non_null_values_losslessly;
+use vortex_array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -191,7 +191,7 @@ fn is_safe_on_values(node: &BoundExpression, nullable_codes: bool) -> bool {
     let from = node.children()[0].dtype();
     let to = node.dtype();
     let null_safe = to.is_nullable() || !from.is_nullable();
-    null_safe && casts_non_null_values_losslessly(from, to)
+    null_safe && cast_is_infallible_for_values(from, to)
 }
 
 fn can_eval_filter_on_values(expr: &BoundExpression, nullable_codes: bool) -> bool {
