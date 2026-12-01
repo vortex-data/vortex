@@ -93,11 +93,18 @@ impl<I: UnsignedPType, T: NativePType> BlockSource for Gather<I, T> {
     }
 }
 
-pub(crate) trait GatherSink<T: BlockValue> {
+/// Where [`gather_checked`] writes each code's value.
+///
+/// # Safety
+///
+/// `write_checked` must call `f` only on elements of `codes`: [`gather_checked`] bounds-checks
+/// those codes and nothing else before `f` reads the table unchecked.
+pub(crate) unsafe trait GatherSink<T: BlockValue> {
     fn write_checked<I: UnsignedPType>(self, codes: &[I], f: impl Fn(I) -> T);
 }
 
-impl<T: BlockValue> GatherSink<T> for &mut [T] {
+// SAFETY: `f` is called once on each element of `codes`, zipped with the output slots.
+unsafe impl<T: BlockValue> GatherSink<T> for &mut [T] {
     #[inline]
     fn write_checked<I: UnsignedPType>(self, codes: &[I], f: impl Fn(I) -> T) {
         for (out, &code) in self.iter_mut().zip(codes) {
@@ -106,7 +113,8 @@ impl<T: BlockValue> GatherSink<T> for &mut [T] {
     }
 }
 
-impl<T: BlockValue> GatherSink<T> for &mut BlockOut<'_> {
+// SAFETY: `push_map` calls `f` once on each element of `codes`.
+unsafe impl<T: BlockValue> GatherSink<T> for &mut BlockOut<'_> {
     #[inline]
     fn write_checked<I: UnsignedPType>(self, codes: &[I], f: impl Fn(I) -> T) {
         self.push_map(codes, f);
@@ -130,9 +138,8 @@ pub(crate) fn gather_checked<I: UnsignedPType, T: NativePType>(
         "dictionary code out of bounds for {} values",
         table.len()
     );
-    // SAFETY: `GatherSink` is crate-private and implemented only for `&mut [T]` and
-    // `&mut BlockOut`, both of which invoke the closure exclusively on elements of `codes`,
-    // every one of which is `< table.len()` as checked above.
+    // SAFETY: a `GatherSink` calls the closure only on elements of `codes`, every one of which is
+    // `< table.len()` as checked above.
     sink.write_checked(codes, |code| unsafe { *table.get_unchecked(code.as_()) });
     Ok(())
 }
