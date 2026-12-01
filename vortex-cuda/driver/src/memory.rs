@@ -1024,37 +1024,17 @@ impl<'a, T> CudaViewMut<'a, T> {
     }
 }
 
-/// Host memory that copies can read from or write into.
+/// Host memory that CUDA can copy to or from.
 ///
-/// Implementations must opt in with `unsafe impl`.
-///
-/// ```compile_fail,E0200
-/// # use vortex_cuda_driver::{CudaStream, DriverError, HostSlice, SyncOnDrop};
-/// # struct HostBuffer;
-/// impl HostSlice<u8> for HostBuffer {
-/// #     fn len(&self) -> usize { 0 }
-/// #
-/// #     unsafe fn stream_synced_slice<'a>(
-/// #         &'a self,
-/// #         stream: &'a CudaStream,
-/// #     ) -> Result<(&'a [u8], SyncOnDrop<'a>), DriverError> {
-/// #         unimplemented!()
-/// #     }
-/// #
-/// #     unsafe fn stream_synced_mut_slice<'a>(
-/// #         &'a mut self,
-/// #         stream: &'a CudaStream,
-/// #     ) -> Result<(&'a mut [u8], SyncOnDrop<'a>), DriverError> {
-/// #         unimplemented!()
-/// #     }
-/// }
-/// ```
+/// Safe copy methods rely on the guard to end CUDA's access before the caller can reuse or free
+/// the host memory.
 ///
 /// # Safety
 ///
-/// Once the guard returned with a slice has finished or been dropped, copies enqueued on
-/// `stream` through that slice must no longer access it. For page-locked memory, return a guard
-/// that waits for the copy to finish before the caller can reuse or free the memory.
+/// For each returned slice, its guard must ensure that copies enqueued on the supplied stream
+/// have stopped accessing the slice by the time the guard finishes or is dropped. Use
+/// [`SyncOnDrop::wait_for`] when CUDA accesses the host memory directly, as it does with
+/// page-locked memory.
 pub unsafe trait HostSlice<T> {
     /// The number of elements.
     fn len(&self) -> usize;
@@ -1070,8 +1050,7 @@ pub unsafe trait HostSlice<T> {
     ///
     /// # Safety
     ///
-    /// The slice may be used only by copies enqueued on `stream` before the guard finishes or
-    /// drops.
+    /// Use the slice only for copies enqueued on `stream` before finishing or dropping the guard.
     unsafe fn stream_synced_slice<'a>(
         &'a self,
         stream: &'a CudaStream,

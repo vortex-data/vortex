@@ -36,6 +36,8 @@ const BUFFER_SIZE: usize = 1024 * 1024 * 1024;
 const BUFFER_SIZE_NAME: &str = "1GiB";
 const DEVICE_MEM_POOL_RELEASE_THRESHOLD_PERCENT: usize = 50;
 const CPU_WORK_DURATION: Duration = Duration::from_millis(4);
+// The benchmarks measure transfer time, so use the same arbitrary byte for every source.
+const COPY_FILL_BYTE: u8 = 0xA5;
 
 const HOST_MEMORY_KINDS: &[(&str, Option<u32>)] = &[
     // Pageable host memory allocated through the Rust global allocator. CUDA may need to stage or
@@ -59,53 +61,65 @@ fn synthetic_cpu_work(duration: Duration) {
     std::hint::black_box(work);
 }
 
-struct CudaHostBuffer {
-    ctx: Arc<CudaContext>,
-    ptr: *mut u8,
+struct PinnedHostBuffer {
+    context: Arc<CudaContext>,
+    pointer: *mut u8,
     len: usize,
 }
 
-// TODO(0ax1): Move CudaHostBuffer out of the test logic and make
+// TODO(0ax1): Move PinnedHostBuffer out of the test logic and make
 // explicit allocation with flags part of the vortex-cuda API.
-impl CudaHostBuffer {
-    fn alloc(ctx: &Arc<CudaContext>, len: usize, flags: u32) -> Self {
-        ctx.bind_to_thread().expect("bind cuda context");
-        // SAFETY: The owning context is bound, and `Drop` frees the allocation.
-        let ptr = unsafe { memory::malloc_host(len, flags) }.expect("allocate cuda host buffer");
-        let ptr = ptr.cast::<u8>();
+impl PinnedHostBuffer {
+    fn allocate_filled(context: &Arc<CudaContext>, len: usize, flags: u32) -> Self {
+        context.bind_to_thread().expect("bind CUDA context");
+        // SAFETY: The context is current on this thread.
+        let pointer = unsafe { memory::malloc_host(len, flags) }
+            .expect("allocate pinned host buffer")
+            .cast::<u8>();
+
+        // CUDA leaves the memory uninitialized. Fill it before borrowing it as a byte slice.
         // SAFETY: The allocation is writable for `len` bytes.
-        unsafe { ptr.write_bytes(0xA5, len) };
+        unsafe { pointer.write_bytes(COPY_FILL_BYTE, len) };
+
         Self {
-            ctx: Arc::clone(ctx),
-            ptr,
+            context: Arc::clone(context),
+            pointer,
             len,
         }
     }
 
-    /// Runs CPU work between enqueueing the copy and waiting for it.
-    fn copy_to(
+    /// Enqueues the copy, runs any requested CPU work, then waits for the transfer.
+    fn copy_to_and_wait(
         &self,
         stream: &Arc<CudaStream>,
-        target: &mut CudaSlice<u8>,
-        while_copying: impl FnOnce(),
+        destination: &mut CudaSlice<u8>,
+        cpu_work_duration: Option<Duration>,
     ) {
-        // SAFETY: `alloc` initializes all bytes, and `self` owns the allocation.
-        let source = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
-        let wait = SyncOnDrop::wait_for(stream);
-        // SAFETY: The guard waits on this stream before the borrow ends, including on unwind.
-        unsafe { stream.memcpy_htod_async(source, target) }.expect("memcpy_htod_async");
-        while_copying();
-        wait.finish().expect("synchronize stream");
+        // SAFETY: `allocate_filled` initializes all bytes, and `self` owns the allocation.
+        let source = unsafe { std::slice::from_raw_parts(self.pointer, self.len) };
+        let wait_for_copy = SyncOnDrop::wait_for(stream);
+        // SAFETY: The borrow keeps the source alive and immutable while the guard waits for the
+        // copy, including if this function unwinds.
+        unsafe { stream.memcpy_htod_async(source, destination) }.expect("enqueue pinned host copy");
+
+        if let Some(duration) = cpu_work_duration {
+            synthetic_cpu_work(duration);
+        }
+
+        wait_for_copy.finish().expect("wait for pinned host copy");
     }
 }
 
-impl Drop for CudaHostBuffer {
+impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
-        if let Err(error) = self.ctx.bind_to_thread() {
+        if let Err(error) = self.context.bind_to_thread() {
             tracing::error!(%error, "Failed to bind CUDA context; leaking host buffer");
             return;
         }
-        if let Err(error) = unsafe { memory::free_host(self.ptr.cast()) } {
+
+        // SAFETY: This buffer owns the allocation, and `copy_to_and_wait` waits for its copies
+        // before the borrow of this buffer ends.
+        if let Err(error) = unsafe { memory::free_host(self.pointer.cast()) } {
             tracing::error!(%error, "Failed to free CUDA host buffer");
         }
     }
@@ -295,20 +309,20 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                 match flags {
                     Some(flags) => b.iter_batched(
                         || {
-                            let source = CudaHostBuffer::alloc(&cuda_ctx, size, flags);
+                            let source = PinnedHostBuffer::allocate_filled(&cuda_ctx, size, flags);
                             let dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            source.copy_to(&stream, &mut dest, || {});
+                            source.copy_to_and_wait(&stream, &mut dest, None);
                         },
                         BatchSize::PerIteration,
                     ),
                     None => b.iter_batched(
                         || {
                             let mut source = vec![0u8; size];
-                            source.fill(0xA5);
+                            source.fill(COPY_FILL_BYTE);
                             let dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             (source, dest)
@@ -346,22 +360,20 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                 match flags {
                     Some(flags) => b.iter_batched(
                         || {
-                            let source = CudaHostBuffer::alloc(&cuda_ctx, size, flags);
+                            let source = PinnedHostBuffer::allocate_filled(&cuda_ctx, size, flags);
                             let dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            source.copy_to(&stream, &mut dest, || {
-                                synthetic_cpu_work(CPU_WORK_DURATION);
-                            });
+                            source.copy_to_and_wait(&stream, &mut dest, Some(CPU_WORK_DURATION));
                         },
                         BatchSize::PerIteration,
                     ),
                     None => b.iter_batched(
                         || {
                             let mut source = vec![0u8; size];
-                            source.fill(0xA5);
+                            source.fill(COPY_FILL_BYTE);
                             let dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             (source, dest)
@@ -398,18 +410,18 @@ fn benchmark_core_primitives(c: &mut Criterion) {
 
                 match flags {
                     Some(flags) => b.iter_batched(
-                        || CudaHostBuffer::alloc(&cuda_ctx, size, flags),
+                        || PinnedHostBuffer::allocate_filled(&cuda_ctx, size, flags),
                         |source| {
                             let mut dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
-                            source.copy_to(&stream, &mut dest, || {});
+                            source.copy_to_and_wait(&stream, &mut dest, None);
                         },
                         BatchSize::PerIteration,
                     ),
                     None => b.iter_batched(
                         || {
                             let mut source = vec![0u8; size];
-                            source.fill(0xA5);
+                            source.fill(COPY_FILL_BYTE);
                             source
                         },
                         |source| {

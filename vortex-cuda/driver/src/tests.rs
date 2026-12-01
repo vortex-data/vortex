@@ -245,7 +245,7 @@ unsafe impl HostSlice<u32> for ShortHostSlice {
         &'a self,
         stream: &'a CudaStream,
     ) -> Result<(&'a [u32], SyncOnDrop<'a>), DriverError> {
-        // SAFETY: The caller may use the slice only for work enqueued before the guard drops.
+        // SAFETY: The caller enqueues copies on this stream before finishing or dropping the guard.
         unsafe { self.0.stream_synced_slice(stream) }
     }
 
@@ -253,7 +253,7 @@ unsafe impl HostSlice<u32> for ShortHostSlice {
         &'a mut self,
         stream: &'a CudaStream,
     ) -> Result<(&'a mut [u32], SyncOnDrop<'a>), DriverError> {
-        // SAFETY: The caller may use the slice only for work enqueued before the guard drops.
+        // SAFETY: The caller enqueues copies on this stream before finishing or dropping the guard.
         unsafe { self.0.stream_synced_mut_slice(stream) }
     }
 }
