@@ -74,6 +74,10 @@ impl ScalarFnVTable for Strpos {
         ))
     }
 
+    fn supports(&self, _options: &Self::Options, args: &[DType]) -> bool {
+        matches!(args, [DType::Utf8(_), DType::Utf8(_)])
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,
@@ -166,6 +170,12 @@ mod tests {
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability::NonNullable;
+    use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
+    use vortex_array::scalar_fn::EmptyOptions;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
@@ -176,6 +186,7 @@ mod tests {
     use vortex_session::VortexSession;
 
     use crate::expr::strpos;
+    use crate::strpos::Strpos;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -264,5 +275,28 @@ mod tests {
             &mut ctx
         );
         Ok(())
+    }
+
+    #[rstest]
+    #[case::utf8(vec![DType::Utf8(NonNullable), DType::Utf8(NonNullable)], true)]
+    #[case::nullable(vec![DType::Utf8(Nullable), DType::Utf8(NonNullable)], true)]
+    #[case::binary_input(vec![DType::Binary(NonNullable), DType::Utf8(NonNullable)], false)]
+    #[case::binary_search(vec![DType::Utf8(NonNullable), DType::Binary(NonNullable)], false)]
+    #[case::one_arg(vec![DType::Utf8(NonNullable)], false)]
+    #[case::three_args(
+        vec![
+            DType::Utf8(NonNullable),
+            DType::Utf8(NonNullable),
+            DType::Utf8(NonNullable),
+        ],
+        false
+    )]
+    fn strpos_supports(#[case] args: Vec<DType>, #[case] supported: bool) {
+        assert_eq!(
+            SESSION
+                .kernels()
+                .supports(&Strpos.bind(EmptyOptions), &args),
+            supported
+        );
     }
 }
