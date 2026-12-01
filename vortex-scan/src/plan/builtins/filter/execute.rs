@@ -12,7 +12,7 @@ use vortex_mask::Mask;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
-use crate::execution::operator::Step;
+use crate::execution::operator::OperatorOutput;
 
 /// The selected fraction of a predicate's batch at or above which it is executed whole and then
 /// filtered, as the default scan's flat reader does.
@@ -39,9 +39,9 @@ impl MaskStage {
 }
 
 impl Operator for MaskStage {
-    fn compute(&mut self, input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         let Input::Batch(batch) = input else {
-            return Ok(Step::End);
+            return Ok(OperatorOutput::End);
         };
         let end = self.cursor + batch.len();
         vortex_ensure!(
@@ -51,16 +51,16 @@ impl Operator for MaskStage {
         let mask = self.mask.slice(self.cursor..end);
         self.cursor = end;
         if mask.all_true() {
-            return Ok(Step::Final(batch));
+            return Ok(OperatorOutput::Final(batch));
         }
         if self.predicate && mask.density() >= EXPR_EVAL_THRESHOLD {
-            return Ok(Step::Final(
+            return Ok(OperatorOutput::Final(
                 batch
                     .execute::<Canonical>(cx.exec())?
                     .into_array()
                     .filter(mask)?,
             ));
         }
-        Ok(Step::Final(batch.filter(mask)?))
+        Ok(OperatorOutput::Final(batch.filter(mask)?))
     }
 }

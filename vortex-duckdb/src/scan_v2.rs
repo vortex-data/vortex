@@ -3,7 +3,7 @@
 
 //! Drives a V2 scan for DuckDB.
 //!
-//! A planner says what it needs: compute, or reads. This driver decides where each runs, and
+//! A step says what it needs: compute, or reads. This driver decides where each runs, and
 //! DuckDB's own threads run all of it. Each file is prepared once, and the thread that initializes
 //! it cuts the scanned rows into parts on the file's layout splits, the units a V1 scan hands its
 //! threads, after pruning the scan as a whole when its filter is dynamic. A thread takes the next
@@ -33,13 +33,13 @@ use vortex::layout::scan::v2::ScanBuilder;
 use vortex::mask::Mask;
 use vortex::scan::planning::driver::Progress;
 use vortex::scan::planning::driver::Run;
-use vortex::scan::planning::planner::Planner;
-use vortex::scan::planning::planner::PlannerOutput;
-use vortex::scan::planning::planner::State;
-use vortex::scan::planning::planner::WorkScope;
-use vortex::scan::prepare::ChunkPlanner;
+use vortex::scan::planning::step::State;
+use vortex::scan::planning::step::Step;
+use vortex::scan::planning::step::StepOutput;
+use vortex::scan::planning::step::WorkScope;
+use vortex::scan::prepare::ChunkStep;
 use vortex::scan::prepare::PreparedScan;
-use vortex::scan::prepare::PrunePlanner;
+use vortex::scan::prepare::PruneStep;
 use vortex::scan::selection::Selection;
 
 use crate::RUNTIME;
@@ -63,14 +63,14 @@ pub(crate) struct FileScan {
 /// What a thread takes from the file next.
 enum Work {
     /// A chunk to run on the thread's run.
-    Chunk(WorkScope, Box<dyn Planner>),
+    Chunk(WorkScope, Box<dyn Step>),
     /// A batch the root produced itself.
     Batch(ArrayRef),
 }
 
 impl FileScan {
-    /// Prepares `builder`, composes its planners, and runs the root until it has spawned the
-    /// planner of every part. The root only prunes the scan, for a dynamic filter, and cuts parts,
+    /// Prepares `builder`, composes its steps, and runs the root until it has spawned the
+    /// step of every part. The root only prunes the scan, for a dynamic filter, and cuts parts,
     /// so this reads zone maps at most.
     ///
     /// Running the root up front leaves the file with a known list of parts, like the splits of a
@@ -175,26 +175,26 @@ impl FileScan {
     }
 }
 
-/// The planners of a scan, composed: with a dynamic filter, its pruning plans first over the scan's
+/// The steps of a scan, composed: with a dynamic filter, its pruning plans first over the scan's
 /// rows, continuing into the parts of the rows they keep; otherwise, the parts directly.
-fn compose(scan: &Arc<PreparedScan>, splits: &[u64], dynamic: bool) -> Box<dyn Planner> {
+fn compose(scan: &Arc<PreparedScan>, splits: &[u64], dynamic: bool) -> Box<dyn Step> {
     let rows = scan.rows().clone();
     let parts = {
         let scan = Arc::clone(scan);
         let parts = part_ranges(rows.clone(), splits);
         let first_row = rows.start;
-        move |kept: Option<Mask>| -> Box<dyn Planner> {
-            Box::new(PartPlanner::new(scan, parts, first_row, kept))
+        move |kept: Option<Mask>| -> Box<dyn Step> {
+            Box::new(PartStep::new(scan, parts, first_row, kept))
         }
     };
     if dynamic && scan.filter().is_some() {
-        Box::new(PrunePlanner::new(Arc::clone(scan), rows, Box::new(parts)))
+        Box::new(PruneStep::new(Arc::clone(scan), rows, Box::new(parts)))
     } else {
         parts(None)
     }
 }
 
-/// Spawns a planner per part of a scan's rows that zone pruning left something of, in row order.
+/// Spawns a step per part of a scan's rows that zone pruning left something of, in row order.
 /// Parts are the file's layout splits, so a layout chunk, and the dictionary it carries, is
 /// exported by one thread, which lets DuckDB evaluate an expression over that dictionary once.
 ///
@@ -204,7 +204,7 @@ fn compose(scan: &Arc<PreparedScan>, splits: &[u64], dynamic: bool) -> Box<dyn P
 /// any part is taken, so a file whose zones it rules out takes no thread. It has tightened by the
 /// time a later part is taken, so pruning that part again skips more, from the zone maps the
 /// scan-wide pruning read.
-struct PartPlanner {
+struct PartStep {
     scan: Arc<PreparedScan>,
     selection: Selection,
     parts: std::vec::IntoIter<Range<u64>>,
@@ -214,7 +214,7 @@ struct PartPlanner {
     kept: Option<Mask>,
 }
 
-impl PartPlanner {
+impl PartStep {
     fn new(
         scan: Arc<PreparedScan>,
         parts: Vec<Range<u64>>,
@@ -239,11 +239,11 @@ impl PartPlanner {
     }
 }
 
-impl IoConsumer for PartPlanner {
+impl IoConsumer for PartStep {
     fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
 }
 
-impl Planner for PartPlanner {
+impl Step for PartStep {
     fn state(&self) -> State {
         if self.parts.as_slice().is_empty() {
             State::Done
@@ -252,7 +252,7 @@ impl Planner for PartPlanner {
         }
     }
 
-    fn compute(&mut self) -> VortexResult<PlannerOutput> {
+    fn compute(&mut self) -> VortexResult<StepOutput> {
         while let Some(part) = self.parts.next() {
             let kept = self.kept_in(&part);
             if kept.as_ref().is_some_and(Mask::all_false) {
@@ -262,16 +262,16 @@ impl Planner for PartPlanner {
                 let scan = Arc::clone(&self.scan);
                 let selection = self.selection.clone();
                 let part = part.clone();
-                move |again: Option<Mask>| -> Box<dyn Planner> {
+                move |again: Option<Mask>| -> Box<dyn Step> {
                     let kept = match (kept, again) {
                         (Some(kept), Some(again)) => Some(kept & &again),
                         (kept, again) => kept.or(again),
                     };
-                    Box::new(ChunkPlanner::new(scan, part, selection, kept))
+                    Box::new(ChunkStep::new(scan, part, selection, kept))
                 }
             };
-            let planner: Box<dyn Planner> = if self.scan.filter().is_some() {
-                Box::new(PrunePlanner::new(
+            let step: Box<dyn Step> = if self.scan.filter().is_some() {
+                Box::new(PruneStep::new(
                     Arc::clone(&self.scan),
                     part.clone(),
                     Box::new(chunks),
@@ -283,9 +283,9 @@ impl Planner for PartPlanner {
                 file_ordinal: 0,
                 rows: part,
             };
-            return Ok(PlannerOutput::Spawn(scope, planner));
+            return Ok(StepOutput::Spawn(scope, step));
         }
-        Ok(PlannerOutput::Done)
+        Ok(StepOutput::Done)
     }
 }
 

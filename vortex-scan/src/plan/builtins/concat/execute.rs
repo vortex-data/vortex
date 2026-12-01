@@ -9,10 +9,10 @@ use vortex_error::vortex_err;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
+use crate::execution::operator::OperatorOutput;
 use crate::execution::operator::Source;
 use crate::execution::operator::SourceBlocked;
 use crate::execution::operator::SourceReady;
-use crate::execution::operator::Step;
 
 /// Emits its inlets one after another, each to its end.
 pub(crate) struct ConcatSource {
@@ -44,11 +44,11 @@ impl Source for ConcatSource {
 }
 
 impl Operator for ConcatSource {
-    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         Ok(if self.current == self.inlets {
-            Step::End
+            OperatorOutput::End
         } else {
-            Step::Final(
+            OperatorOutput::Final(
                 cx.inlet(self.current)
                     .take()
                     .ok_or_else(|| vortex_err!("Concat computed before its inlet was ready"))?,

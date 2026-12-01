@@ -27,10 +27,10 @@ use super::*;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
+use crate::execution::operator::OperatorOutput;
 use crate::execution::operator::Source;
 use crate::execution::operator::SourceBlocked;
 use crate::execution::operator::SourceReady;
-use crate::execution::operator::Step;
 use crate::execution::pipeline::Chain;
 use crate::execution::pipeline::Split;
 use crate::execution::pipeline::synthetic::RowSource;
@@ -239,9 +239,9 @@ fn set_io_result_aligns_delivered_buffer_to_segment_alignment() -> VortexResult<
     }
 
     impl Operator for AlignmentCheckSource {
-        fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+        fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
             if self.done {
-                return Ok(Step::End);
+                return Ok(OperatorOutput::End);
             }
             let (_, bytes) = cx
                 .take_segment()
@@ -252,7 +252,7 @@ fn set_io_result_aligns_delivered_buffer_to_segment_alignment() -> VortexResult<
                 Ordering::SeqCst,
             );
             self.done = true;
-            Ok(Step::Final(Buffer::from(vec![0u64]).into_array()))
+            Ok(OperatorOutput::Final(Buffer::from(vec![0u64]).into_array()))
         }
     }
 

@@ -10,7 +10,7 @@ use vortex_expr::BoundExpression;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
-use crate::execution::operator::Step;
+use crate::execution::operator::OperatorOutput;
 
 /// Applies an expression to each batch.
 pub(crate) struct EvalStage {
@@ -24,10 +24,10 @@ impl EvalStage {
 }
 
 impl Operator for EvalStage {
-    fn compute(&mut self, input: Input, _cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, input: Input, _cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         let Input::Batch(batch) = input else {
-            return Ok(Step::End);
+            return Ok(OperatorOutput::End);
         };
-        Ok(Step::Final(batch.apply_bound(&self.expression)?))
+        Ok(OperatorOutput::Final(batch.apply_bound(&self.expression)?))
     }
 }

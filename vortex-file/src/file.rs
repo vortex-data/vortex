@@ -271,7 +271,7 @@ impl VortexFile {
         )
     }
 
-    /// The parts of this file the planner-driven scan executor reads through: its root layout,
+    /// The parts of this file the V2 scan executor reads through: its root layout,
     /// where each of its segments lives, and its segment source.
     ///
     /// Pass this to [`vortex_layout::scan::v2::ScanBuilder::new`] to build a V2 scan explicitly.

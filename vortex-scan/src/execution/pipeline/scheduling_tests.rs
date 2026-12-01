@@ -29,10 +29,10 @@ use super::*;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
+use crate::execution::operator::OperatorOutput;
 use crate::execution::operator::Source;
 use crate::execution::operator::SourceBlocked;
 use crate::execution::operator::SourceReady;
-use crate::execution::operator::Step;
 use crate::plan::PlanRef;
 use crate::source::SegmentId;
 use crate::test::SESSION;
@@ -287,13 +287,13 @@ impl Source for ManyReads {
 }
 
 impl Operator for ManyReads {
-    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         if let Some((segment, _bytes)) = cx.take_segment() {
             self.left -= 1;
-            return Ok(Step::Final(indices([u64::from(*segment)])));
+            return Ok(OperatorOutput::Final(indices([u64::from(*segment)])));
         }
         assert_eq!(self.left, 0, "computed while waiting for a read");
-        Ok(Step::End)
+        Ok(OperatorOutput::End)
     }
 }
 
@@ -372,20 +372,20 @@ impl Source for ReadAfterInlet {
 }
 
 impl Operator for ReadAfterInlet {
-    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         let Some(batch) = self.batch.take() else {
             let inlet = cx.inlet(0);
             assert!(
                 inlet.closed() && inlet.is_empty(),
                 "computed before the inlet was ready"
             );
-            return Ok(Step::End);
+            return Ok(OperatorOutput::End);
         };
         let (segment, _) = cx
             .take_segment()
             .ok_or_else(|| vortex_err!("computed before the read arrived"))?;
         assert_eq!(*segment, u32::try_from(batch.len())?);
-        Ok(Step::Final(batch))
+        Ok(OperatorOutput::Final(batch))
     }
 }
 
@@ -443,15 +443,15 @@ impl Source for FirstOf {
 }
 
 impl Operator for FirstOf {
-    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         if self.done {
-            return Ok(Step::End);
+            return Ok(OperatorOutput::End);
         }
         let (segment, _) = cx
             .take_segment()
             .ok_or_else(|| vortex_err!("FirstOf computed before a read arrived"))?;
         self.done = true;
-        Ok(Step::Final(indices([u64::from(*segment)])))
+        Ok(OperatorOutput::Final(indices([u64::from(*segment)])))
     }
 }
 
@@ -513,19 +513,19 @@ impl Source for Pairs {
 }
 
 impl Operator for Pairs {
-    fn compute(&mut self, input: Input, _cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, input: Input, _cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         assert!(matches!(input, Input::None));
         assert!(self.ready, "Final must check readiness again");
         if self.next == 6 {
-            return Ok(Step::End);
+            return Ok(OperatorOutput::End);
         }
         let batch = indices([self.next]);
         self.next += 1;
         if self.next % 2 == 1 {
-            Ok(Step::More(batch))
+            Ok(OperatorOutput::More(batch))
         } else {
             self.ready = false;
-            Ok(Step::Final(batch))
+            Ok(OperatorOutput::Final(batch))
         }
     }
 }
@@ -549,7 +549,7 @@ impl Copies {
 }
 
 impl Operator for Copies {
-    fn compute(&mut self, input: Input, _cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, input: Input, _cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         assert!(!self.ended, "a finished stage cannot run again");
         match input {
             Input::Batch(batch) => {
@@ -564,14 +564,16 @@ impl Operator for Copies {
             Input::End => {
                 assert!(self.batch.is_none(), "End arrived before draining More");
                 self.ended = true;
-                return Ok(Step::End);
+                return Ok(OperatorOutput::End);
             }
         }
         self.left -= 1;
         if self.left == 0 {
-            Ok(Step::Final(self.batch.take().expect("batch is present")))
+            Ok(OperatorOutput::Final(
+                self.batch.take().expect("batch is present"),
+            ))
         } else {
-            Ok(Step::More(
+            Ok(OperatorOutput::More(
                 self.batch.as_ref().expect("batch is present").clone(),
             ))
         }
@@ -586,12 +588,12 @@ struct Buffered {
 }
 
 impl Operator for Buffered {
-    fn compute(&mut self, input: Input, _cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, input: Input, _cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         match input {
             Input::Batch(batch) => {
                 assert!(!self.flushing);
                 self.batches.push_back(batch);
-                return Ok(Step::End);
+                return Ok(OperatorOutput::End);
             }
             Input::End => {
                 assert!(!self.flushing, "End must be supplied exactly once");
@@ -600,9 +602,11 @@ impl Operator for Buffered {
             Input::None => assert!(self.flushing),
         }
         Ok(match self.batches.pop_front() {
-            Some(batch) if self.final_batch && self.batches.is_empty() => Step::Final(batch),
-            Some(batch) => Step::More(batch),
-            None => Step::End,
+            Some(batch) if self.final_batch && self.batches.is_empty() => {
+                OperatorOutput::Final(batch)
+            }
+            Some(batch) => OperatorOutput::More(batch),
+            None => OperatorOutput::End,
         })
     }
 }
@@ -663,13 +667,13 @@ mod contract {
     impl Source for Repeat {}
 
     impl Operator for Repeat {
-        fn compute(&mut self, _input: Input, _cx: &mut Cx<'_>) -> VortexResult<Step> {
+        fn compute(&mut self, _input: Input, _cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
             Ok(match self.left.checked_sub(1) {
                 Some(left) => {
                     self.left = left;
-                    Step::Final(indices([0]))
+                    OperatorOutput::Final(indices([0]))
                 }
-                None => Step::End,
+                None => OperatorOutput::End,
             })
         }
     }
@@ -684,7 +688,7 @@ mod contract {
     }
 
     impl Operator for WaitsWhenFull {
-        fn compute(&mut self, _input: Input, _cx: &mut Cx<'_>) -> VortexResult<Step> {
+        fn compute(&mut self, _input: Input, _cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
             Err(vortex_err!("a blocked source must not compute"))
         }
     }

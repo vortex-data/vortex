@@ -19,7 +19,7 @@ use crate::source::SegmentId;
 
 /// The output of one non-blocking compute call.
 #[derive(Debug)]
-pub enum Step {
+pub enum OperatorOutput {
     /// No output remains for this input. A source has finished entirely.
     End,
     /// A batch with more computation available without another input or readiness check.
@@ -67,24 +67,24 @@ pub trait Source: Operator {
 /// What an operator is handed by the stage below it.
 #[derive(Debug)]
 pub enum Input {
-    /// No new input: a source is ready, or an operator is continuing after [`Step::More`].
+    /// No new input: a source is ready, or an operator is continuing after [`OperatorOutput::More`].
     None,
     /// The next batch.
     Batch(ArrayRef),
     /// The stage below has finished: no more batches come. Handed over once; [`Input::None`]
-    /// may follow to drain any [`Step::More`] outputs.
+    /// may follow to drain any [`OperatorOutput::More`] outputs.
     End,
 }
 
 /// Computes batches without blocking, either as a source or as a stage transforming input.
 pub trait Operator: Send {
-    /// Computes one output. [`Step::More`] requests another call with [`Input::None`] before
-    /// any new input is supplied. [`Step::End`] and [`Step::Final`] finish the current input;
+    /// Computes one output. [`OperatorOutput::More`] requests another call with [`Input::None`] before
+    /// any new input is supplied. [`OperatorOutput::End`] and [`OperatorOutput::Final`] finish the current input;
     /// after [`Input::End`], they finish the stage as well.
     ///
     /// Sources receive only [`Input::None`]. Their first call and each call after
-    /// [`Step::Final`] follow [`Source::ready`]; [`Step::End`] finishes the source.
-    fn compute(&mut self, input: Input, cx: &mut Cx<'_>) -> VortexResult<Step>;
+    /// [`OperatorOutput::Final`] follow [`Source::ready`]; [`OperatorOutput::End`] finishes the source.
+    fn compute(&mut self, input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput>;
 }
 
 /// Distinct inlet indices, with constant-time insertion and removal.

@@ -77,7 +77,7 @@ fn pack_readiness_tracks_changes_and_consumption(
     cx.changed.insert(1);
     assert_eq!(pack.ready(&mut cx)?, SourceReady::Ready);
     assert_eq!(cx.touched.indices(), &[1]);
-    let Step::Final(array) = pack.compute(Input::None, &mut cx)? else {
+    let OperatorOutput::Final(array) = pack.compute(Input::None, &mut cx)? else {
         return Err(vortex_err!(
             "expected Pack's last currently available batch"
         ));
@@ -97,7 +97,10 @@ fn pack_readiness_tracks_changes_and_consumption(
     );
     if second_len == 2 {
         assert_eq!(ready?, SourceReady::Ready);
-        assert!(matches!(pack.compute(Input::None, &mut cx)?, Step::End));
+        assert!(matches!(
+            pack.compute(Input::None, &mut cx)?,
+            OperatorOutput::End
+        ));
     } else {
         let error = ready.expect_err("a remaining row must fail Pack readiness");
         assert!(
@@ -137,7 +140,7 @@ fn pack_fieldless_nullable_struct_preserves_length() -> VortexResult<()> {
     cx.changed.insert(0);
 
     assert_eq!(pack.ready(&mut cx)?, SourceReady::Ready);
-    let Step::Final(array) = pack.compute(Input::None, &mut cx)? else {
+    let OperatorOutput::Final(array) = pack.compute(Input::None, &mut cx)? else {
         return Err(vortex_err!("expected Pack batch for fieldless struct"));
     };
     let expected = StructArray::try_new_with_dtype(
@@ -150,6 +153,9 @@ fn pack_fieldless_nullable_struct_preserves_length() -> VortexResult<()> {
     assert_arrays_eq!(array, expected.into_array(), cx.exec());
 
     assert_eq!(pack.ready(&mut cx)?, SourceReady::Ready);
-    assert!(matches!(pack.compute(Input::None, &mut cx)?, Step::End));
+    assert!(matches!(
+        pack.compute(Input::None, &mut cx)?,
+        OperatorOutput::End
+    ));
     Ok(())
 }

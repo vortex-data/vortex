@@ -16,10 +16,10 @@ use crate::execution::operator::Cx;
 use crate::execution::operator::InletSet;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
+use crate::execution::operator::OperatorOutput;
 use crate::execution::operator::Source;
 use crate::execution::operator::SourceBlocked;
 use crate::execution::operator::SourceReady;
-use crate::execution::operator::Step;
 use crate::execution::operators::take_rows;
 use crate::execution::pipeline::Inlet;
 
@@ -125,9 +125,9 @@ impl Source for PackSource {
 }
 
 impl Operator for PackSource {
-    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         if self.ended == self.states.len() {
-            return Ok(Step::End);
+            return Ok(OperatorOutput::End);
         }
         vortex_ensure!(
             self.waiting.indices().is_empty() && self.ended == 0,
@@ -156,7 +156,7 @@ impl Operator for PackSource {
             .map(&mut take)
             .collect::<VortexResult<Vec<_>>>()?;
         let array = assemble(&self.fields, len, arrays, validity).into_array();
-        Ok(Step::Final(array))
+        Ok(OperatorOutput::Final(array))
     }
 }
 
@@ -172,12 +172,12 @@ impl WrapStage {
 }
 
 impl Operator for WrapStage {
-    fn compute(&mut self, input: Input, _cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, input: Input, _cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         let Input::Batch(batch) = input else {
-            return Ok(Step::End);
+            return Ok(OperatorOutput::End);
         };
         let len = batch.len();
-        Ok(Step::Final(
+        Ok(OperatorOutput::Final(
             assemble(&self.fields, len, vec![batch], Validity::NonNullable).into_array(),
         ))
     }

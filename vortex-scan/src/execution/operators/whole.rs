@@ -11,10 +11,10 @@ use super::join_inlet;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
+use crate::execution::operator::OperatorOutput;
 use crate::execution::operator::Source;
 use crate::execution::operator::SourceBlocked;
 use crate::execution::operator::SourceReady;
-use crate::execution::operator::Step;
 
 type Finish = Box<dyn FnOnce(ArrayRef, &mut Cx<'_>) -> VortexResult<ArrayRef> + Send>;
 
@@ -48,11 +48,11 @@ impl Source for WholeSource {
 }
 
 impl Operator for WholeSource {
-    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         let Some(finish) = self.finish.take() else {
-            return Ok(Step::End);
+            return Ok(OperatorOutput::End);
         };
         let whole = join_inlet(cx, 0, &self.dtype)?;
-        Ok(Step::Final(finish(whole, cx)?))
+        Ok(OperatorOutput::Final(finish(whole, cx)?))
     }
 }

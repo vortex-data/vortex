@@ -55,15 +55,15 @@ use vortex_scan::execution::SegmentLocation;
 use vortex_scan::planning::driver::Batch;
 use vortex_scan::planning::driver::Progress;
 use vortex_scan::planning::driver::Run;
-use vortex_scan::planning::planner::Planner;
-use vortex_scan::planning::planner::WorkScope;
+use vortex_scan::planning::step::Step;
+use vortex_scan::planning::step::WorkScope;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
-use super::ChunkPlanner;
+use super::ChunkStep;
 use super::PreparedScan;
-use super::PrunePlanner;
+use super::PruneStep;
 use super::ROW_BLOCK_SIZE;
 use super::ScanBuilder;
 use super::ScanFile;
@@ -215,19 +215,19 @@ fn builder(
     ))
 }
 
-/// Composes a scan's planners the way an engine does: the pruning plans first when there is a filter,
+/// Composes a scan's steps the way an engine does: the pruning plans first when there is a filter,
 /// continuing into the chunks of the rows they keep.
-fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Planner> {
+fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Step> {
     let chunks = {
         let scan = Arc::clone(scan);
         let rows = rows.clone();
-        move |kept: Option<Mask>| -> Box<dyn Planner> {
+        move |kept: Option<Mask>| -> Box<dyn Step> {
             let selection = scan.selection().clone();
-            Box::new(ChunkPlanner::new(scan, rows, selection, kept))
+            Box::new(ChunkStep::new(scan, rows, selection, kept))
         }
     };
     if scan.filter().is_some() {
-        Box::new(PrunePlanner::new(Arc::clone(scan), rows, Box::new(chunks)))
+        Box::new(PruneStep::new(Arc::clone(scan), rows, Box::new(chunks)))
     } else {
         chunks(None)
     }
@@ -291,7 +291,7 @@ async fn collect_scan(dtype: DType, builder: ScanBuilder) -> VortexResult<ArrayR
     Ok(ChunkedArray::try_new(run_scan(builder).await?, dtype)?.into_array())
 }
 
-/// Runs `builder` on both executors and checks the planner-driven one returns the same rows.
+/// Runs `builder` on both executors and checks the V2 one returns the same rows.
 async fn assert_same_as_v1(
     session: &VortexSession,
     make: impl Fn() -> VortexResult<ScanBuilder>,

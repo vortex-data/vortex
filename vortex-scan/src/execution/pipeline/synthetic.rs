@@ -29,10 +29,10 @@ use super::Compiler;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
+use crate::execution::operator::OperatorOutput;
 use crate::execution::operator::Source;
 use crate::execution::operator::SourceBlocked;
 use crate::execution::operator::SourceReady;
-use crate::execution::operator::Step;
 use crate::plan::Plan;
 use crate::plan::PlanId;
 use crate::plan::PlanParts;
@@ -190,14 +190,14 @@ impl Source for RowSource {
 }
 
 impl Operator for RowSource {
-    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         if self.waiting {
             self.waiting = false;
             cx.take_segment()
                 .ok_or_else(|| vortex_err!("RowSource ran without its bytes"))?;
         }
         if self.remaining.is_empty() {
-            return Ok(Step::End);
+            return Ok(OperatorOutput::End);
         }
         let len = self
             .pieces
@@ -205,7 +205,7 @@ impl Operator for RowSource {
             .unwrap_or(self.remaining.len())
             .min(self.remaining.len());
         let piece: Vec<u64> = self.remaining.drain(..len).collect();
-        Ok(Step::Final(Buffer::from(piece).into_array()))
+        Ok(OperatorOutput::Final(Buffer::from(piece).into_array()))
     }
 }
 
@@ -281,10 +281,10 @@ impl Source for Probe {
 }
 
 impl Operator for Probe {
-    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         Ok(match cx.inlet(0).take() {
-            Some(batch) => Step::Final(batch),
-            None => Step::End,
+            Some(batch) => OperatorOutput::Final(batch),
+            None => OperatorOutput::End,
         })
     }
 }

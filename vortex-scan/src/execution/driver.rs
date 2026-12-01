@@ -3,8 +3,8 @@
 
 //! Drives a prepared scan on the session's runtime.
 //!
-//! A planner says what it needs: compute, or reads. This driver decides where each runs. It
-//! composes the planners over a [`PreparedScan`], the pruning plans first when the scan has a
+//! A step says what it needs: compute, or reads. This driver decides where each runs. It
+//! composes the steps over a [`PreparedScan`], the pruning plans first when the scan has a
 //! filter and the chunks of the rows they keep after, and runs them on planning runs it owns:
 //! the root run stepped on `spawn_cpu` tasks as the stream is polled, each spawned chunk on a
 //! task of its own, up to the concurrency, or on the root run when driving chunks inline. Each
@@ -33,11 +33,11 @@ use vortex_mask::Mask;
 
 use crate::planning::driver::Progress;
 use crate::planning::driver::Run;
-use crate::planning::planner::Planner;
-use crate::planning::planner::WorkScope;
-use crate::prepare::ChunkPlanner;
+use crate::planning::step::Step;
+use crate::planning::step::WorkScope;
+use crate::prepare::ChunkStep;
 use crate::prepare::PreparedScan;
-use crate::prepare::PrunePlanner;
+use crate::prepare::PruneStep;
 use crate::prepare::ScanBuilder;
 
 /// Runs a scan on the session's runtime.
@@ -92,7 +92,7 @@ impl ScanDriver {
         }
     }
 
-    /// Prepares `builder` where compute runs, composes its planners, and streams their batches.
+    /// Prepares `builder` where compute runs, composes its steps, and streams their batches.
     /// Preparation errors are the stream's first item.
     pub fn run(
         self,
@@ -205,20 +205,20 @@ async fn acquire_slot(own: Arc<Semaphore>, shared: Arc<Semaphore>) -> SemaphoreG
     }
 }
 
-/// The planners of a scan, composed: with a filter, its pruning plans first over the whole scan,
+/// The steps of a scan, composed: with a filter, its pruning plans first over the whole scan,
 /// continuing into the chunks of the rows they keep; without, the chunks directly.
-fn compose(scan: &Arc<PreparedScan>) -> Box<dyn Planner> {
+fn compose(scan: &Arc<PreparedScan>) -> Box<dyn Step> {
     let rows = scan.rows().clone();
     let chunks = {
         let scan = Arc::clone(scan);
         let rows = rows.clone();
-        move |kept: Option<Mask>| -> Box<dyn Planner> {
+        move |kept: Option<Mask>| -> Box<dyn Step> {
             let selection = scan.selection().clone();
-            Box::new(ChunkPlanner::new(scan, rows, selection, kept))
+            Box::new(ChunkStep::new(scan, rows, selection, kept))
         }
     };
     if scan.filter().is_some() {
-        Box::new(PrunePlanner::new(Arc::clone(scan), rows, Box::new(chunks)))
+        Box::new(PruneStep::new(Arc::clone(scan), rows, Box::new(chunks)))
     } else {
         chunks(None)
     }
@@ -228,16 +228,16 @@ fn compose(scan: &Arc<PreparedScan>) -> Box<dyn Planner> {
 type MapFn<A> = Arc<dyn Fn(ArrayRef) -> VortexResult<A> + Send + Sync>;
 
 /// What the root run's stream yields: a mapped batch with the row it starts at, or a chunk a
-/// planner of the run spawned.
+/// step of the run spawned.
 enum Yielded<A> {
     Batch(u64, A),
-    Spawn(WorkScope, Box<dyn Planner>),
+    Spawn(WorkScope, Box<dyn Step>),
 }
 
-/// One CPU step of a run, taken on a `spawn_cpu` task with the run.
-enum Step<A> {
+/// The result of advancing a run on a `spawn_cpu` task.
+enum DriverProgress<A> {
     Batch(u64, A),
-    Spawn(WorkScope, Box<dyn Planner>),
+    Spawn(WorkScope, Box<dyn Step>),
     RootDone,
     Idle,
     Waiting,
@@ -260,7 +260,7 @@ struct RunState<A> {
 /// spawns.
 fn run_stream<A: Send + 'static>(
     handle: Handle,
-    root: Box<dyn Planner>,
+    root: Box<dyn Step>,
     scope: WorkScope,
     io: Arc<dyn IoService>,
     map_fn: MapFn<A>,
@@ -289,12 +289,12 @@ fn run_stream<A: Send + 'static>(
                     let step = run.advance().and_then(|progress| {
                         Ok(match progress {
                             Progress::Batch(batch) => {
-                                Step::Batch(batch.scope.rows.start, map_fn(batch.array)?)
+                                DriverProgress::Batch(batch.scope.rows.start, map_fn(batch.array)?)
                             }
-                            Progress::Spawn(scope, child) => Step::Spawn(scope, child),
-                            Progress::RootDone(_) => Step::RootDone,
-                            Progress::Idle => Step::Idle,
-                            Progress::Waiting => Step::Waiting,
+                            Progress::Spawn(scope, child) => DriverProgress::Spawn(scope, child),
+                            Progress::RootDone(_) => DriverProgress::RootDone,
+                            Progress::Idle => DriverProgress::Idle,
+                            Progress::Waiting => DriverProgress::Waiting,
                         })
                     });
                     (run, step)
@@ -302,18 +302,18 @@ fn run_stream<A: Send + 'static>(
                 .await;
             let run = state.run.insert(run);
             match step? {
-                Step::Batch(start, batch) => {
+                DriverProgress::Batch(start, batch) => {
                     return Ok(Some((Yielded::Batch(start, batch), state)));
                 }
-                Step::Spawn(scope, child) if state.inline => {
+                DriverProgress::Spawn(scope, child) if state.inline => {
                     run.admit(child, scope, state.io.session());
                 }
-                Step::Spawn(scope, child) => {
+                DriverProgress::Spawn(scope, child) => {
                     return Ok(Some((Yielded::Spawn(scope, child), state)));
                 }
-                Step::RootDone if run.live_roots() > 0 => {}
-                Step::RootDone | Step::Idle => return Ok(None),
-                Step::Waiting => future::poll_fn(|cx| run.poll_completion(cx)).await?,
+                DriverProgress::RootDone if run.live_roots() > 0 => {}
+                DriverProgress::RootDone | DriverProgress::Idle => return Ok(None),
+                DriverProgress::Waiting => future::poll_fn(|cx| run.poll_completion(cx)).await?,
             }
         }
     })
@@ -322,10 +322,10 @@ fn run_stream<A: Send + 'static>(
 
 /// Runs a spawned chunk's `root` over `scope` on a planning run of its own, on one task that
 /// drives the run to its end and awaits only its reads, and yields its mapped batches with the
-/// row each starts at. A planner the chunk spawns in turn runs as another root of the same run.
+/// row each starts at. A step the chunk spawns in turn runs as another root of the same run.
 fn chunk_stream<A: Send + 'static>(
     handle: &Handle,
-    root: Box<dyn Planner>,
+    root: Box<dyn Step>,
     scope: WorkScope,
     io: Arc<dyn IoService>,
     map_fn: MapFn<A>,

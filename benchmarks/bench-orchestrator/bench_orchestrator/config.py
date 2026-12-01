@@ -64,7 +64,7 @@ class ScanEngine(Enum):
 
     # `LayoutReader`s.
     V1 = "v1"
-    # Planner-driven scan plans.
+    # V2 scan plans.
     V2 = "v2"
 
 

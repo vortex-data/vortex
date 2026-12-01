@@ -7,22 +7,22 @@ use std::sync::Arc;
 
 use vortex_error::VortexResult;
 
-use crate::planning::planner::Planner;
+use crate::planning::step::Step;
 
 /// A reusable constructor for a stage's successor.
 ///
-/// A stage calls it from its own `compute()` and emits the planner it returns, so a constructor
+/// A stage calls it from its own `compute()` and emits the step it returns, so a constructor
 /// failure fails that compute. Constructors only store their input: substantial planning belongs
 /// in the successor's `compute()`.
-pub type Next<Input> = Arc<dyn Fn(Input) -> VortexResult<Box<dyn Planner>> + Send + Sync>;
+pub type Next<Input> = Arc<dyn Fn(Input) -> VortexResult<Box<dyn Step>> + Send + Sync>;
 
-/// Builds a `Next` from a closure that returns a concrete planner.
+/// Builds a `Next` from a closure that returns a concrete step.
 pub fn next_fn<Input, F, P>(f: F) -> Next<Input>
 where
     F: Fn(Input) -> VortexResult<P> + Send + Sync + 'static,
-    P: Planner + 'static,
+    P: Step + 'static,
 {
-    Arc::new(move |input: Input| f(input).map(|planner| Box::new(planner) as Box<dyn Planner>))
+    Arc::new(move |input: Input| f(input).map(|step| Box::new(step) as Box<dyn Step>))
 }
 
 #[cfg(test)]
@@ -33,8 +33,8 @@ mod tests {
     use vortex_io::request::IoRequestId;
 
     use super::*;
-    use crate::planning::planner::PlannerOutput;
-    use crate::planning::planner::State;
+    use crate::planning::step::State;
+    use crate::planning::step::StepOutput;
 
     struct Finished;
 
@@ -42,18 +42,18 @@ mod tests {
         fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
     }
 
-    impl Planner for Finished {
+    impl Step for Finished {
         fn state(&self) -> State {
             State::Done
         }
 
-        fn compute(&mut self) -> VortexResult<PlannerOutput> {
-            Ok(PlannerOutput::Done)
+        fn compute(&mut self) -> VortexResult<StepOutput> {
+            Ok(StepOutput::Done)
         }
     }
 
     #[test]
-    fn next_fn_boxes_the_planner() -> VortexResult<()> {
+    fn next_fn_boxes_the_step() -> VortexResult<()> {
         let next: Next<u32> = next_fn(|_input: u32| Ok(Finished));
         assert_eq!(next(7)?.state(), State::Done);
         Ok(())

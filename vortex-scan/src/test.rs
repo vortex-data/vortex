@@ -48,10 +48,10 @@ use crate::execution::SegmentLocation;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
+use crate::execution::operator::OperatorOutput;
 use crate::execution::operator::Source;
 use crate::execution::operator::SourceBlocked;
 use crate::execution::operator::SourceReady;
-use crate::execution::operator::Step;
 use crate::execution::pipeline::Chain;
 use crate::execution::pipeline::Compiler;
 use crate::plan::ConcatPlan;
@@ -238,9 +238,9 @@ impl Source for TestRead {
 }
 
 impl Operator for TestRead {
-    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         if self.done {
-            return Ok(Step::End);
+            return Ok(OperatorOutput::End);
         }
         let (_, bytes) = cx
             .take_segment()
@@ -266,7 +266,7 @@ impl Operator for TestRead {
         } else {
             array.filter(self.mask.clone())?
         };
-        Ok(Step::Final(array))
+        Ok(OperatorOutput::Final(array))
     }
 }
 

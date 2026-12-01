@@ -14,10 +14,10 @@ use crate::arrays::shared::SharedArrayExt;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
+use crate::execution::operator::OperatorOutput;
 use crate::execution::operator::Source;
 use crate::execution::operator::SourceBlocked;
 use crate::execution::operator::SourceReady;
-use crate::execution::operator::Step;
 use crate::execution::operators::UNBOUNDED;
 use crate::execution::operators::join_inlet;
 use crate::execution::pipeline::DEFAULT_CAPACITY;
@@ -72,7 +72,7 @@ impl Source for TakeSource {
 }
 
 impl Operator for TakeSource {
-    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         let values = match &self.values {
             Some(values) => values.clone(),
             None => {
@@ -101,9 +101,9 @@ impl Operator for TakeSource {
                 } else {
                     values
                 };
-                Step::Final(DictArray::try_new(codes, values)?.into_array())
+                OperatorOutput::Final(DictArray::try_new(codes, values)?.into_array())
             }
-            None => Step::End,
+            None => OperatorOutput::End,
         })
     }
 }

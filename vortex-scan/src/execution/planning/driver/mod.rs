@@ -3,7 +3,7 @@
 
 //! A single-worker driver for the protocol.
 //!
-//! A [`Run`] drives any number of root planners, each with its own IO session, and hands their
+//! A [`Run`] drives any number of root steps, each with its own IO session, and hands their
 //! batches to its caller as they are produced. Runnable items are prioritised in DFS preorder,
 //! with roots ordered by admission and children by emission. Each visit takes at most one CPU
 //! step. A parent's continuation follows its emitted child's entire subtree. Waiting work is
@@ -40,10 +40,10 @@ use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::planning::morsel::Morsel;
 use crate::planning::morsel::MorselOutput;
-use crate::planning::planner::Planner;
-use crate::planning::planner::PlannerOutput;
-use crate::planning::planner::State;
-use crate::planning::planner::WorkScope;
+use crate::planning::step::State;
+use crate::planning::step::Step;
+use crate::planning::step::StepOutput;
+use crate::planning::step::WorkScope;
 
 /// Identifies one root admitted to a [`Run`]. Unique within the run, in admission order.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -65,9 +65,9 @@ pub enum Progress {
     Batch(Batch),
     /// Every item descended from the root has retired, and its IO session was cleared.
     RootDone(RootId),
-    /// A planner declared this child independent. The run has not queued it: the owner runs it,
+    /// A step declared this child independent. The run has not queued it: the owner runs it,
     /// on this run as another root through [`Run::admit`] or on a run of its own elsewhere.
-    Spawn(WorkScope, Box<dyn Planner>),
+    Spawn(WorkScope, Box<dyn Step>),
     /// Every live item waits for IO. Await [`Run::poll_completion`], or pass the next completion
     /// to [`Run::complete`].
     Waiting,
@@ -76,17 +76,17 @@ pub enum Progress {
 }
 
 enum Item {
-    Planner(Box<dyn Planner>),
+    Step(Box<dyn Step>),
     Morsel(Box<dyn Morsel>),
 }
 
 /// What one item's `compute()` produced.
 enum Output {
-    Planner(PlannerOutput),
+    Step(StepOutput),
     Morsel(MorselOutput),
 }
 
-/// One live planner or morsel. Boxed in the run queue and the parked map, so scheduling moves a
+/// One live step or morsel. Boxed in the run queue and the parked map, so scheduling moves a
 /// pointer.
 struct Work {
     id: IoOwnerId,
@@ -118,14 +118,14 @@ impl Work {
 
     fn state(&self) -> State {
         match &self.item {
-            Item::Planner(planner) => planner.state(),
+            Item::Step(step) => step.state(),
             Item::Morsel(morsel) => morsel.state(),
         }
     }
 
     fn consumer(&mut self) -> &mut dyn IoConsumer {
         match &mut self.item {
-            Item::Planner(planner) => &mut **planner,
+            Item::Step(step) => &mut **step,
             Item::Morsel(morsel) => &mut **morsel,
         }
     }
@@ -181,7 +181,7 @@ struct Root {
     live: usize,
 }
 
-/// A set of root planners advanced by its caller on one thread at a time.
+/// A set of root steps advanced by its caller on one thread at a time.
 ///
 /// Dropping a run clears the IO session of every root still live, even when it ends in an error.
 #[derive(Default)]
@@ -226,14 +226,14 @@ impl Run {
     /// and clears it once they have all retired or the root is cancelled.
     pub fn admit(
         &mut self,
-        root: Box<dyn Planner>,
+        root: Box<dyn Step>,
         scope: WorkScope,
         io: Arc<dyn IoSource>,
     ) -> RootId {
         let id = RootId(self.next_root);
         self.next_root += 1;
         self.roots.insert(id, Root { io, live: 0 });
-        self.spawn(id, scope, Item::Planner(root), vec![id.0]);
+        self.spawn(id, scope, Item::Step(root), vec![id.0]);
         id
     }
 
@@ -431,8 +431,8 @@ impl Run {
     /// Visits one item: computes once if it is ready, and settles it otherwise.
     fn visit(&mut self, mut work: Box<Work>) -> VortexResult<()> {
         let output = match &mut work.item {
-            Item::Planner(planner) => match planner.state() {
-                State::NeedsCompute => Output::Planner(planner.compute()?),
+            Item::Step(step) => match step.state() {
+                State::NeedsCompute => Output::Step(step.compute()?),
                 _ => return self.settle(work),
             },
             Item::Morsel(morsel) => match morsel.state() {
@@ -441,28 +441,28 @@ impl Run {
             },
         };
         match output {
-            Output::Planner(PlannerOutput::Done) | Output::Morsel(MorselOutput::Done) => {
+            Output::Step(StepOutput::Done) | Output::Morsel(MorselOutput::Done) => {
                 self.retire(&work);
             }
-            Output::Planner(PlannerOutput::Continue) | Output::Morsel(MorselOutput::Continue) => {
+            Output::Step(StepOutput::Continue) | Output::Morsel(MorselOutput::Continue) => {
                 self.queue.insert(work);
             }
-            Output::Planner(PlannerOutput::NeedsIO(batch))
+            Output::Step(StepOutput::NeedsIO(batch))
             | Output::Morsel(MorselOutput::NeedsIO(batch)) => {
                 self.submit(&mut work, batch)?;
                 self.settle(work)?;
             }
-            Output::Planner(PlannerOutput::Planner(scope, child)) => {
+            Output::Step(StepOutput::Step(scope, child)) => {
                 let path = work.child_path();
-                self.spawn(work.root, scope, Item::Planner(child), path);
+                self.spawn(work.root, scope, Item::Step(child), path);
                 self.queue.insert(work);
             }
-            Output::Planner(PlannerOutput::Morsel(scope, morsel)) => {
+            Output::Step(StepOutput::Morsel(scope, morsel)) => {
                 let path = work.child_path();
                 self.spawn(work.root, scope, Item::Morsel(morsel), path);
                 self.queue.insert(work);
             }
-            Output::Planner(PlannerOutput::Spawn(scope, child)) => {
+            Output::Step(StepOutput::Spawn(scope, child)) => {
                 self.events.push_back(Progress::Spawn(scope, child));
                 self.queue.insert(work);
             }
@@ -531,7 +531,7 @@ impl Driver {
     /// Returns an error if `root` spawns an independent root; use
     /// [`ScanDriver`](crate::execution::driver::ScanDriver) or drive [`Run`] directly with a
     /// separate [`IoSource`] per root instead.
-    pub fn run(&self, root: Box<dyn Planner>) -> VortexResult<Vec<Batch>> {
+    pub fn run(&self, root: Box<dyn Step>) -> VortexResult<Vec<Batch>> {
         let mut run = Run::new();
         run.step_limit = self.step_limit;
         let scope = WorkScope {

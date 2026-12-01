@@ -14,10 +14,10 @@ use vortex_mask::Mask;
 use vortex_scan::execution::operator::Cx;
 use vortex_scan::execution::operator::Input;
 use vortex_scan::execution::operator::Operator;
+use vortex_scan::execution::operator::OperatorOutput;
 use vortex_scan::execution::operator::Source;
 use vortex_scan::execution::operator::SourceBlocked;
 use vortex_scan::execution::operator::SourceReady;
-use vortex_scan::execution::operator::Step;
 use vortex_session::VortexSession;
 
 use super::SegmentScanPlan;
@@ -99,16 +99,16 @@ impl Source for ScanSource {
 }
 
 impl Operator for ScanSource {
-    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+    fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorOutput> {
         if self.done {
-            return Ok(Step::End);
+            return Ok(OperatorOutput::End);
         }
         let (_, bytes) = cx
             .take_segment()
             .ok_or_else(|| vortex_err!("Segment scan ran without its bytes"))?;
         self.done = true;
         let array = decode(&self.plan, bytes, cx.session())?;
-        Ok(Step::Final(select(
+        Ok(OperatorOutput::Final(select(
             array,
             self.slice.as_ref(),
             self.filter.as_ref(),

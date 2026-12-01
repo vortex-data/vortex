@@ -34,10 +34,10 @@ use crate::execution::operator::Cx;
 use crate::execution::operator::InletSet;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
+use crate::execution::operator::OperatorOutput;
 use crate::execution::operator::Source;
 use crate::execution::operator::SourceBlocked;
 use crate::execution::operator::SourceReady;
-use crate::execution::operator::Step;
 use crate::plan::PlanRef;
 use crate::source::SegmentId;
 
@@ -200,12 +200,12 @@ fn drive(
             }
         }
         let step = source.compute(Input::None, &mut cx)?;
-        *source_more = matches!(&step, Step::More(_));
+        *source_more = matches!(&step, OperatorOutput::More(_));
         match step {
-            Step::More(batch) | Step::Final(batch) => {
+            OperatorOutput::More(batch) | OperatorOutput::Final(batch) => {
                 push_batch(stages, 0, batch, continuing, outlets, &mut cx)?;
             }
-            Step::End => *finishing = Some(0),
+            OperatorOutput::End => *finishing = Some(0),
         }
     }
 }
@@ -214,18 +214,18 @@ fn drive(
 fn push(
     stages: &mut [Box<dyn Operator>],
     stage: usize,
-    step: Step,
+    step: OperatorOutput,
     continuing: &mut Vec<usize>,
     outlets: &[PortId],
     cx: &mut Cx<'_>,
 ) -> VortexResult<()> {
     let batch = match step {
-        Step::End => return Ok(()),
-        Step::More(batch) => {
+        OperatorOutput::End => return Ok(()),
+        OperatorOutput::More(batch) => {
             continuing.push(stage);
             batch
         }
-        Step::Final(batch) => batch,
+        OperatorOutput::Final(batch) => batch,
     };
     push_batch(stages, stage + 1, batch, continuing, outlets, cx)
 }
@@ -241,12 +241,12 @@ fn push_batch(
 ) -> VortexResult<()> {
     for (index, stage) in stages.iter_mut().enumerate().skip(start) {
         batch = match stage.compute(Input::Batch(batch), cx)? {
-            Step::More(batch) => {
+            OperatorOutput::More(batch) => {
                 continuing.push(index);
                 batch
             }
-            Step::Final(batch) => batch,
-            Step::End => return Ok(()),
+            OperatorOutput::Final(batch) => batch,
+            OperatorOutput::End => return Ok(()),
         };
     }
     push_out(batch, outlets, cx.arena);
