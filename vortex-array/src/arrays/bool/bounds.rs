@@ -9,19 +9,16 @@
 //! the session registers no `min_max` aggregate, the array is executed to a [`BoolArray`] and
 //! scanned directly, and computed answers are written back to the cache.
 
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_mask::Mask;
-use vortex_session::registry::CachedId;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::aggregate_fn::AggregateFnRef;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::arrays::BoolArray;
 use crate::arrays::bool::BoolArrayExt;
+use crate::arrays::primitive::SessionMinMax;
+use crate::arrays::primitive::session_min_max;
 use crate::stats::Precision;
 use crate::stats::Stat;
 use crate::stats::StatsProviderExt;
@@ -57,26 +54,17 @@ pub fn bool_bounds(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Opt
 
     // Try the session's `min_max` aggregate first so encoding kernels (e.g. Sparse, RunEnd) can
     // compute bounds without decoding the bitmap.
-    if let Some(min_max) = resolve_min_max(ctx)?
-        && min_max.return_dtype(array.dtype()).is_some()
-    {
-        let result = min_max.aggregate(array, ctx)?;
-        if result.is_null() {
-            return Ok(None);
+    match session_min_max(array, ctx)? {
+        SessionMinMax::Empty => return Ok(None),
+        SessionMinMax::Bounds(min, max) => {
+            if let (Some(all_true), Some(any_true)) = (min.as_bool().value(), max.as_bool().value())
+            {
+                stats.set(Stat::Min, Precision::exact(all_true));
+                stats.set(Stat::Max, Precision::exact(any_true));
+                return Ok(Some(BoolBounds { all_true, any_true }));
+            }
         }
-        let min = result
-            .as_struct()
-            .field_by_idx(0)
-            .vortex_expect("min_max has a min field");
-        let max = result
-            .as_struct()
-            .field_by_idx(1)
-            .vortex_expect("min_max has a max field");
-        if let (Some(all_true), Some(any_true)) = (min.as_bool().value(), max.as_bool().value()) {
-            stats.set(Stat::Min, Precision::exact(all_true));
-            stats.set(Stat::Max, Precision::exact(any_true));
-            return Ok(Some(BoolBounds { all_true, any_true }));
-        }
+        SessionMinMax::Unsupported => {}
     }
 
     let bools = array.clone().execute::<BoolArray>(ctx)?;
@@ -100,16 +88,6 @@ pub fn bool_bounds(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Opt
     stats.set(Stat::Min, Precision::exact(bounds.all_true));
     stats.set(Stat::Max, Precision::exact(bounds.any_true));
     Ok(Some(bounds))
-}
-
-fn resolve_min_max(ctx: &ExecutionCtx) -> VortexResult<Option<AggregateFnRef>> {
-    static MIN_MAX_ID: CachedId = CachedId::new("vortex.min_max");
-    let session = ctx.session();
-    session.aggregate_fns().resolve_bound(
-        *MIN_MAX_ID,
-        NumericalAggregateOpts::skip_nans_bytes(),
-        session,
-    )
 }
 
 #[cfg(test)]

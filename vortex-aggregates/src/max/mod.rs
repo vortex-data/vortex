@@ -22,6 +22,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use crate::bounded_max::BoundedMax;
 use crate::min_max::MinMax;
 use crate::min_max::columnar_min_max;
 use crate::min_max::min_max;
@@ -115,7 +116,7 @@ impl AggregateFnVTable for Max {
             .is_some_and(|other| other == options)
         {
             AggregateFnSatisfaction::Exact
-        } else if requested.id().as_str() == "vortex.bounded_max" && options.skip_nans {
+        } else if requested.is::<BoundedMax>() && options.skip_nans {
             // A NaN-including maximum may be NaN, which is not a usable upper bound.
             AggregateFnSatisfaction::Approximate
         } else {

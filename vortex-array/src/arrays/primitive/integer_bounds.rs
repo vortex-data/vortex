@@ -18,7 +18,6 @@ use vortex_session::registry::CachedId;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::arrays::PrimitiveArray;
@@ -59,32 +58,22 @@ pub fn integer_bounds(
     }
 
     // Compute both extrema in one pass with the session's `min_max` aggregate.
-    if let Some(min_max) = resolve_min_max(ctx)?
-        && min_max.return_dtype(array.dtype()).is_some()
-    {
-        let result = min_max.aggregate(array, ctx)?;
-        if result.is_null() {
-            return Ok(None);
-        }
-        let min = result
-            .as_struct()
-            .field_by_idx(0)
-            .vortex_expect("min_max has a min field");
-        let max = result
-            .as_struct()
-            .field_by_idx(1)
-            .vortex_expect("min_max has a max field");
-        if let Some(bounds) = bounds_from(array, &min, &max) {
-            if let (Some(min), Some(max)) = (min.value(), max.value()) {
-                stats.set(Stat::Min, Precision::Exact(min.clone()));
-                stats.set(Stat::Max, Precision::Exact(max.clone()));
+    match session_min_max(array, ctx)? {
+        SessionMinMax::Empty => return Ok(None),
+        SessionMinMax::Bounds(min, max) => {
+            if let Some(bounds) = bounds_from(array, &min, &max) {
+                if let (Some(min), Some(max)) = (min.value(), max.value()) {
+                    stats.set(Stat::Min, Precision::Exact(min.clone()));
+                    stats.set(Stat::Max, Precision::Exact(max.clone()));
+                }
+                // Cache the null count too, as computing the `Min` and `Max` statistics does.
+                if stats.get(Stat::NullCount).as_exact().is_none() {
+                    stats.set(Stat::NullCount, Precision::exact(array.invalid_count(ctx)?));
+                }
+                return Ok(Some(bounds));
             }
-            // Cache the null count too, as computing the `Min` and `Max` statistics does.
-            if stats.get(Stat::NullCount).as_exact().is_none() {
-                stats.set(Stat::NullCount, Precision::exact(array.invalid_count(ctx)?));
-            }
-            return Ok(Some(bounds));
         }
+        SessionMinMax::Unsupported => {}
     }
 
     Ok(scan_array(array, ctx)?.map(|scanned| IntegerBounds {
@@ -138,16 +127,48 @@ fn ensure_int(array: &ArrayRef) -> VortexResult<()> {
     Ok(())
 }
 
-/// Resolves the `min_max` aggregate, skipping NaNs like the `Min` and `Max` statistics, if the
-/// session registers one.
-fn resolve_min_max(ctx: &ExecutionCtx) -> VortexResult<Option<AggregateFnRef>> {
+/// Outcome of running the session's `vortex.min_max` aggregate on an array.
+pub(crate) enum SessionMinMax {
+    /// The session has no `vortex.min_max` aggregate registered, or it does not support the dtype.
+    Unsupported,
+    /// The aggregate ran and reported no valid values.
+    Empty,
+    /// The aggregate ran and returned `(min, max)` scalars.
+    Bounds(Scalar, Scalar),
+}
+
+/// Evaluates the session's `vortex.min_max` aggregate (skipping NaNs) if registered and supported
+/// for `array`'s dtype.
+pub(crate) fn session_min_max(
+    array: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<SessionMinMax> {
     static MIN_MAX_ID: CachedId = CachedId::new("vortex.min_max");
     let session = ctx.session();
-    session.aggregate_fns().resolve_bound(
+    let Some(min_max) = session.aggregate_fns().resolve_bound(
         *MIN_MAX_ID,
         NumericalAggregateOpts::skip_nans_bytes(),
         session,
-    )
+    )?
+    else {
+        return Ok(SessionMinMax::Unsupported);
+    };
+    if min_max.return_dtype(array.dtype()).is_none() {
+        return Ok(SessionMinMax::Unsupported);
+    }
+    let result = min_max.aggregate(array, ctx)?;
+    if result.is_null() {
+        return Ok(SessionMinMax::Empty);
+    }
+    let min = result
+        .as_struct()
+        .field_by_idx(0)
+        .vortex_expect("min_max has a min field");
+    let max = result
+        .as_struct()
+        .field_by_idx(1)
+        .vortex_expect("min_max has a max field");
+    Ok(SessionMinMax::Bounds(min, max))
 }
 
 fn bounds_from(array: &ArrayRef, min: &Scalar, max: &Scalar) -> Option<IntegerBounds> {
