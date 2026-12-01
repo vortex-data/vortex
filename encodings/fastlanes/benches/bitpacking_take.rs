@@ -687,10 +687,10 @@ fn bench_piecewise_take(bencher: Bencher, packed: ArrayRef, indices: ArrayRef) {
 }
 
 /// Sliced integer telemetry with an outlier every 211 rows, patched by a Patched wrapper over
-/// BitPacked: a million rows, enough that a standalone patch is worth fusing.
+/// BitPacked: 32K rows, with partial chunks at both ends of the slice.
 #[divan::bench]
 fn patched_packed_decode(bencher: Bencher) {
-    let rows = 1u32 << 20;
+    let rows = 1u32 << 15;
     let mut ctx = SESSION.create_execution_ctx();
     let reading = |row: u32| {
         if (row as usize).is_multiple_of(211) {
