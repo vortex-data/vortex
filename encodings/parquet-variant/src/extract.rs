@@ -46,6 +46,7 @@ use vortex_buffer::BitBufferMut;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBufferMut;
+use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 /// Extracts `path`, a path of object fields, from each row of unshredded storage as `dtype`.
@@ -540,6 +541,7 @@ struct Names<'c, 'm> {
     /// The dictionary id of each name. [`ABSENT`] is the id of a name that the dictionary does
     /// not hold.
     ids: &'c [usize],
+    has_any: bool,
     metadata: Metadata<'m>,
 }
 
@@ -551,9 +553,9 @@ struct Names<'c, 'm> {
 /// before it compares names.
 struct FieldCache<'a, 'm> {
     names: &'a [FieldName],
-    /// The view of each metadata the cache holds, with its dictionary and the start of its ids in
-    /// `ids`.
-    views: Vec<(u128, Metadata<'m>, usize)>,
+    /// The view of each metadata the cache holds, with its dictionary, the start of its ids in
+    /// `ids`, and whether any id was present.
+    views: Vec<(u128, Metadata<'m>, usize, bool)>,
     /// The ids of the names, one run of `names.len()` ids for each entry of `views`. [`ABSENT`]
     /// is the id of a name that the dictionary does not hold.
     ids: Vec<usize>,
@@ -579,29 +581,113 @@ impl<'a, 'm> FieldCache<'a, 'm> {
         let view = metadata.views()[idx].as_u128();
         let len = self.names.len();
 
-        let (dictionary, start) = match self.views.iter().find(|(cached, ..)| *cached == view) {
-            Some(&(_, dictionary, start)) => (dictionary, start),
-            None => {
-                if self.views.len() == Self::CAPACITY {
-                    self.views.clear();
-                    self.ids.clear();
-                }
+        let (dictionary, start, has_any) =
+            match self.views.iter().find(|(cached, ..)| *cached == view) {
+                Some(&(_, dictionary, start, has_any)) => (dictionary, start, has_any),
+                None => {
+                    if self.views.len() == Self::CAPACITY {
+                        self.views.clear();
+                        self.ids.clear();
+                    }
 
-                let dictionary = Metadata::new(metadata.bytes(idx))?;
-                let start = self.ids.len();
-                self.ids.resize(start + len, ABSENT);
-                fill(self.names, &mut self.ids[start..], &dictionary)?;
-                self.views.push((view, dictionary, start));
-                (dictionary, start)
-            }
-        };
+                    let dictionary = Metadata::new(metadata.bytes(idx))?;
+                    let start = self.ids.len();
+                    self.ids.resize(start + len, ABSENT);
+                    fill(self.names, &mut self.ids[start..], &dictionary)?;
+                    let has_any = self.ids[start..].iter().any(|&id| id != ABSENT);
+                    self.views.push((view, dictionary, start, has_any));
+                    (dictionary, start, has_any)
+                }
+            };
 
         Some(Names {
             names: self.names,
             ids: &self.ids[start..start + len],
+            has_any,
             metadata: dictionary,
         })
     }
+}
+
+/// Returns whether `value` encodes an object with at least one field, or `None` if its header is
+/// truncated.
+pub(crate) fn is_non_empty_object(value: &[u8]) -> Option<bool> {
+    Object::new(value).map(|object| object.is_some_and(|obj| obj.len > 0))
+}
+
+/// Returns whether the Variant dictionary `metadata` holds any field name in `names`, or `None` if
+/// `metadata` does not decode.
+pub(crate) fn metadata_contains_any(metadata: &[u8], names: &[FieldName]) -> Option<bool> {
+    let dictionary = Metadata::new(metadata)?;
+    let mut offsets = dictionary.offsets.chunks_exact(dictionary.offset_size);
+    let mut start = read_uint(offsets.next()?, dictionary.offset_size)?;
+    for end in offsets.take(dictionary.len) {
+        let end = read_uint(end, dictionary.offset_size)?;
+        let len = end.checked_sub(start)?;
+        let entry = dictionary.names.get(start..end)?;
+        if names
+            .iter()
+            .any(|field| field.as_ref().len() == len && field.as_ref().as_bytes() == entry)
+        {
+            return Some(true);
+        }
+        start = end;
+    }
+    Some(false)
+}
+
+/// Returns the indices in `active` whose `value` is an object holding a field in `names`, calling
+/// `fallback` only when a row's bytes cannot be probed in place.
+pub(crate) fn find_object_field_conflicts(
+    metadata: &ResolvedViews<'_>,
+    value: &ResolvedViews<'_>,
+    active: &Mask,
+    names: &[FieldName],
+    mut fallback: impl FnMut(usize) -> VortexResult<bool>,
+) -> VortexResult<Vec<usize>> {
+    let mut cache = FieldCache::new(names);
+    let mut conflicts = Vec::new();
+    let mut check_row = |row: usize| -> VortexResult<()> {
+        let has_conflict = match probe_object_conflict(&mut cache, metadata, value.bytes(row), row)
+        {
+            Some(conflict) => conflict,
+            None => fallback(row)?,
+        };
+        if has_conflict {
+            conflicts.push(row);
+        }
+        Ok(())
+    };
+    match active {
+        Mask::AllTrue(len) => (0..*len).try_for_each(&mut check_row)?,
+        Mask::AllFalse(_) => {}
+        Mask::Values(values) => values.bit_buffer().set_indices().try_for_each(check_row)?,
+    }
+    Ok(conflicts)
+}
+
+fn probe_object_conflict<'m>(
+    cache: &mut FieldCache<'_, 'm>,
+    metadata: &ResolvedViews<'m>,
+    value: &[u8],
+    row: usize,
+) -> Option<bool> {
+    let Some(object) = Object::new(value)? else {
+        return Some(false);
+    };
+    if object.len == 0 {
+        return Some(false);
+    }
+    let names = cache.resolve(metadata, row)?;
+    if !names.has_any {
+        return Some(false);
+    }
+    for idx in 0..names.names.len() {
+        if names.ids[idx] != ABSENT && object.field(&names, idx)?.is_some() {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Writes the dictionary id of each name in `names` to `ids`.
