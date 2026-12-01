@@ -59,6 +59,7 @@ vortex-btrblocks = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true, features = ["arbitrary"] }
+vortex-functions = { workspace = true, features = ["arbitrary"] }
 vortex-io = { workspace = true, features = ["wasm-bindgen"] }
 vortex-mask = { workspace = true }
 vortex-row = { workspace = true }
@@ -170,6 +171,14 @@ bench = false
 doc = false
 name = "wire_safety"
 path = "fuzz_targets/wire_safety.rs"
+test = false
+required-features = ["native"]
+
+[[bin]]
+bench = false
+doc = false
+name = "expr_compressed"
+path = "fuzz_targets/expr_compressed.rs"
 test = false
 required-features = ["native"]
 

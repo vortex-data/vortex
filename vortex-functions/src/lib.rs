@@ -24,6 +24,8 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::session::ScalarFnSessionExt;
 use vortex_session::VortexSession;
 
+#[cfg(feature = "arbitrary")]
+pub mod arbitrary;
 pub mod between;
 pub mod builtins;
 pub mod byte_length;
