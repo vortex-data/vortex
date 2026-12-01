@@ -912,6 +912,20 @@ fn test_rewrites_list_contains_and_between_shapes() -> VortexResult<()> {
         vortex_expr::lt(stat_expr_for(col("s"), Stat::Max), lit("prefix")),
     ))
 )]
+#[case::mid_percent(
+    fn_expr::like(col("s"), lit("pref%ix%")),
+    Some(vortex_expr::or(
+        vortex_expr::gt_eq(stat_expr_for(col("s"), Stat::Min), lit("preg")),
+        vortex_expr::lt(stat_expr_for(col("s"), Stat::Max), lit("pref")),
+    ))
+)]
+#[case::mid_underscore(
+    fn_expr::like(col("s"), lit("pref_ix_")),
+    Some(vortex_expr::or(
+        vortex_expr::gt_eq(stat_expr_for(col("s"), Stat::Min), lit("preg")),
+        vortex_expr::lt(stat_expr_for(col("s"), Stat::Max), lit("pref")),
+    ))
+)]
 #[case::escaped_prefix(
     fn_expr::like(col("s"), lit(r"\%%")),
     Some(vortex_expr::or(
