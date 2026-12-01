@@ -116,6 +116,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::Nullability;
     use vortex_array::scalar::Scalar;
     use vortex_array::session::ArraySession;
@@ -161,32 +162,40 @@ mod tests {
         positions.dedup();
 
         let patch_count = i64::try_from(positions.len())?;
-        let (values, fill_scalar) = match patch_validity {
-            PatchValidity::NonNullable => (
-                PrimitiveArray::from_iter((0..patch_count).map(|i| i * 13 - 500)).into_array(),
+        let patch_values: Vec<Option<i64>> = (0..patch_count)
+            .map(|i| match patch_validity {
+                PatchValidity::AllNull => None,
+                PatchValidity::Mixed if i % 3 == 0 => None,
+                _ => Some(i * 13 - 500),
+            })
+            .collect();
+        let nullable = !matches!(patch_validity, PatchValidity::NonNullable);
+        let (values, fill_scalar) = if nullable {
+            (
+                PrimitiveArray::from_option_iter(patch_values.iter().copied()).into_array(),
+                Scalar::from(fill),
+            )
+        } else {
+            (
+                PrimitiveArray::from_iter(patch_values.iter().flatten().copied()).into_array(),
                 Scalar::primitive(fill.unwrap_or(0), Nullability::NonNullable),
-            ),
-            PatchValidity::AllValid => (
-                PrimitiveArray::from_option_iter((0..patch_count).map(|i| Some(i * 13 - 500)))
-                    .into_array(),
-                Scalar::from(fill),
-            ),
-            PatchValidity::AllNull => (
-                PrimitiveArray::from_option_iter((0..patch_count).map(|_| None::<i64>))
-                    .into_array(),
-                Scalar::from(fill),
-            ),
-            PatchValidity::Mixed => (
-                PrimitiveArray::from_option_iter(
-                    (0..patch_count).map(|i| (i % 3 != 0).then_some(i * 13 - 500)),
-                )
-                .into_array(),
-                Scalar::from(fill),
-            ),
+            )
+        };
+
+        // The fill with each patch written at its position, then the parent's +1 step.
+        let mut logical = vec![fill; len as usize];
+        for (&position, &value) in positions.iter().zip(&patch_values) {
+            logical[position as usize] = value;
+        }
+        let stepped = logical.iter().map(|value| value.map(|v| v + 1));
+        let expected = if nullable {
+            PrimitiveArray::from_option_iter(stepped).into_array()
+        } else {
+            PrimitiveArray::from_iter(stepped.flatten()).into_array()
         };
 
         let sparse = Sparse::try_new(
-            PrimitiveArray::from_iter(positions).into_array(),
+            PrimitiveArray::from_iter(positions.iter().copied()).into_array(),
             values,
             len as usize,
             fill_scalar,
@@ -194,9 +203,13 @@ mod tests {
         )?
         .into_array();
 
-        for candidate in [sparse.clone(), sparse.slice(17..3205)?] {
-            let trace = fusion_trace(fuse_parent(candidate), &SESSION)?;
+        for (candidate, rows) in [
+            (sparse.clone(), 0..len as usize),
+            (sparse.slice(17..3205)?, 17..3205),
+        ] {
+            let trace = fusion_trace(fuse_parent(candidate.clone()), &SESSION)?;
             assert!(trace.contains("fuse start array=vortex.sparse"), "{trace}");
+            assert_arrays_eq!(fuse_parent(candidate), expected.slice(rows)?, &mut ctx);
         }
         Ok(())
     }
