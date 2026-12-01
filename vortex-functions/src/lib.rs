@@ -90,6 +90,9 @@ pub fn initialize(session: &VortexSession) {
     session
         .kernels()
         .register_scalar_fn_supports(change_time_unit::ChangeTimeUnit);
+    session
+        .kernels()
+        .register_scalar_fn_supports(timestamp_to_time::TimestampToTime);
 }
 
 /// A scalar function has a negative cost if applying it to an array and
