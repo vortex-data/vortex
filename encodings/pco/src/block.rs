@@ -167,6 +167,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::session::ArraySession;
     use vortex_array::test_harness::fusion::fuse_parent;
     use vortex_array::test_harness::fusion::fusion_trace;
@@ -181,6 +182,25 @@ mod tests {
         crate::initialize(&session);
         session
     });
+
+    /// Execute `pco` under a fusable parent, check whether Pco's page source started the chain,
+    /// and compare the values and validity with the same parent over Pco's own decode, which
+    /// does not stream pages.
+    fn assert_fuses_like_decode(pco: ArrayRef, expect_pco_source: bool) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let trace = fusion_trace(fuse_parent(pco.clone()), &SESSION)?;
+        assert_eq!(
+            trace.contains("fuse start array=vortex.pco"),
+            expect_pco_source,
+            "{trace}"
+        );
+        let decoded = pco
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .into_array();
+        assert_arrays_eq!(fuse_parent(pco), fuse_parent(decoded), &mut ctx);
+        Ok(())
+    }
 
     /// Multi-chunk, multi-page nullable fixture:
     /// - `0..2500`: mixed nulls across small pages (90 values) and chunks (350 values)
@@ -218,14 +238,7 @@ mod tests {
         #[case] slice: Range<usize>,
         #[case] expect_pco_source: bool,
     ) -> VortexResult<()> {
-        let pco = multi_chunk_fixture()?.slice(slice)?;
-        let trace = fusion_trace(fuse_parent(pco), &SESSION)?;
-        assert_eq!(
-            trace.contains("fuse start array=vortex.pco"),
-            expect_pco_source,
-            "{trace}"
-        );
-        Ok(())
+        assert_fuses_like_decode(multi_chunk_fixture()?.slice(slice)?, expect_pco_source)
     }
 
     #[test]
@@ -233,9 +246,7 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let plain = PrimitiveArray::from_option_iter((0..2500).map(|_| None::<i64>));
         let pco = Pco::from_primitive(plain.as_view(), 3, 64, &mut ctx)?.into_array();
-        let trace = fusion_trace(fuse_parent(pco), &SESSION)?;
-        assert!(trace.contains("fuse start array=vortex.pco"), "{trace}");
-        Ok(())
+        assert_fuses_like_decode(pco, true)
     }
 
     #[test]
@@ -272,8 +283,7 @@ mod tests {
             let max_start = len - 2100;
             let start = (next_u32() as usize) % max_start;
             let span = 2060 + (next_u32() as usize) % (len - start - 2059);
-            let sliced = pco.slice(start..start + span)?;
-            let _trace = fusion_trace(fuse_parent(sliced), &SESSION)?;
+            assert_fuses_like_decode(pco.slice(start..start + span)?, true)?;
         }
         Ok(())
     }
