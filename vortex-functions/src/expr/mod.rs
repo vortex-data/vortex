@@ -40,6 +40,8 @@ use crate::change_time_unit::ChangeTimeUnit;
 use crate::change_time_unit::ChangeTimeUnitOptions;
 use crate::convert_time_zone::ConvertTimeZone;
 use crate::convert_time_zone::ConvertTimeZoneOptions;
+use crate::date_to_timestamp::DateToTimestamp;
+use crate::date_to_timestamp::DateToTimestampOptions;
 use crate::dynamic::DynamicComparison;
 use crate::dynamic::DynamicComparisonExpr;
 use crate::dynamic::Rhs;
@@ -74,14 +76,13 @@ use crate::variant_pack::VariantPack;
 use crate::variant_pack::VariantPackOptions;
 use crate::zip::Zip;
 
-/// Convert a [`Date`], [`Time`], or [`Timestamp`] to a coarser `unit` with an explicit
-/// [`TemporalRounding`].
+/// Rescale a temporal value to a different unit while keeping its temporal type.
 ///
-/// `unit` **must** be coarser than the input unit and valid for the input type (a [`Date`]
-/// supports only days and milliseconds), or binding fails. At execution,
-/// [`TemporalRounding::Exact`] fails on a count with a remainder, and a [`Time`] fails when it
-/// rounds up to midnight, because the result must stay within the same day. A [`Timestamp`] keeps
-/// its time zone, and nulls stay null.
+/// A finer unit scales counts with checked multiplication. A coarser unit applies the requested
+/// [`TemporalRounding`]. For example, `change_time_unit(ts, TimeUnit::Milliseconds,
+/// TemporalRounding::Floor)` converts a `Timestamp(Nanoseconds)` into a
+/// `Timestamp(Milliseconds)` in the same time zone. A [`Time`] fails if rounding reaches midnight;
+/// use [`date_to_timestamp`] to change a [`Date`] into a [`Timestamp`].
 ///
 /// [`Date`]: vortex_array::extension::datetime::Date
 /// [`Time`]: vortex_array::extension::datetime::Time
@@ -92,6 +93,19 @@ pub fn change_time_unit(
     rounding: TemporalRounding,
 ) -> Expression {
     ChangeTimeUnit.new_expr(ChangeTimeUnitOptions { unit, rounding }, [input])
+}
+
+/// Convert a [`Date`] to an unzoned [`Timestamp`] at midnight in the requested unit.
+///
+/// Unlike [`change_time_unit`], this changes the logical type from [`Date`] to [`Timestamp`]. For
+/// example, `date_to_timestamp(date, TimeUnit::Milliseconds)` maps `Date(Days)` value `1` to
+/// `Timestamp(Milliseconds)` value `86_400_000`. Date values in milliseconds **must** represent
+/// whole days, and counts that overflow `i64` fail at execution.
+///
+/// [`Date`]: vortex_array::extension::datetime::Date
+/// [`Timestamp`]: vortex_array::extension::datetime::Timestamp
+pub fn date_to_timestamp(input: Expression, unit: TimeUnit) -> Expression {
+    DateToTimestamp.new_expr(DateToTimestampOptions { unit }, [input])
 }
 
 /// Change the time zone of a [`Timestamp`] and keep its instant, so the stored count does not
