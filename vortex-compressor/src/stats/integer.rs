@@ -1039,6 +1039,7 @@ mod tests {
     );
 
     fn check_typed_int_against_naive<T>(
+        case: &str,
         values: Vec<T>,
         valid: Option<Vec<bool>>,
         mask_offset: usize,
@@ -1088,30 +1089,39 @@ mod tests {
             typed_int_stats::<T>(&array, false, &mut ctx)?;
         }
         let stats = typed_int_stats::<T>(&array, count_distinct, &mut ctx)?;
-        assert_eq!(stats.value_count, valid_values.len() as u32);
+        assert_eq!(stats.value_count, valid_values.len() as u32, "{case}");
         if !valid_values.is_empty() {
             let typed = T::from_erased(stats.erased());
-            assert_eq!(typed.min, *valid_values.iter().min().unwrap());
-            assert_eq!(typed.max, *valid_values.iter().max().unwrap());
-            assert_eq!(stats.run_count(), runs);
-            assert_eq!(stats.average_run_length, valid_values.len() as u32 / runs);
+            assert_eq!(typed.min, *valid_values.iter().min().unwrap(), "{case}");
+            assert_eq!(typed.max, *valid_values.iter().max().unwrap(), "{case}");
+            assert_eq!(stats.run_count(), runs, "{case}");
+            assert_eq!(
+                stats.average_run_length,
+                valid_values.len() as u32 / runs,
+                "{case}"
+            );
             let actual_distinct: Option<HashMap<T, u32>> = typed
                 .distinct()
                 .map(|d| d.distinct_values().iter().map(|(k, &c)| (k.0, c)).collect());
             assert_eq!(
                 actual_distinct.as_ref(),
-                count_distinct.then_some(&expected)
+                count_distinct.then_some(&expected),
+                "{case}"
             );
             if count_distinct {
-                assert_eq!(stats.distinct_count(), Some(expected.len() as u32));
+                assert_eq!(
+                    stats.distinct_count(),
+                    Some(expected.len() as u32),
+                    "{case}"
+                );
                 if let Some((top_val, top_count)) = stats.most_frequent_value_and_count() {
                     let max_count = expected.values().copied().max().unwrap();
-                    assert_eq!(top_count, max_count);
+                    assert_eq!(top_count, max_count, "{case}");
                     let top_typed = T::try_from(top_val)?;
-                    assert_eq!(expected.get(&top_typed).copied(), Some(max_count));
+                    assert_eq!(expected.get(&top_typed).copied(), Some(max_count), "{case}");
                 }
             } else {
-                assert_eq!(stats.distinct_count(), None);
+                assert_eq!(stats.distinct_count(), None, "{case}");
             }
         }
         Ok(())
@@ -1140,20 +1150,27 @@ mod tests {
         let raw: Vec<i64> = (0..len)
             .map(|i| ((i / run_len) as i64).wrapping_mul(7919) % range - range / 3)
             .collect();
-        let valid = tc.draw(gs::booleans()).then(|| {
+        let (null_every, null_chunks, valid) = if tc.draw(gs::booleans()) {
             let null_every = tc.draw(gs::sampled_from(&[2usize, 3, 9, 97]));
             let null_chunks = tc.draw(gs::booleans());
-            (0..len)
+            let bits = (0..len)
                 .map(|i| i % null_every != 0 && !(null_chunks && (64..192).contains(&i)))
-                .collect()
-        });
+                .collect();
+            (Some(null_every), null_chunks, Some(bits))
+        } else {
+            (None, false, None)
+        };
         let mask_offset = tc.draw(gs::integers::<usize>().max_value(7));
         let count_distinct = tc.draw(gs::booleans());
         let cached_bounds = tc.draw(gs::booleans());
+        let case = format!(
+            "ptype={ptype:?}, len={len}, run_len={run_len}, range={range}, null_every={null_every:?}, null_chunks={null_chunks}, mask_offset={mask_offset}, count_distinct={count_distinct}, cached_bounds={cached_bounds}"
+        );
 
         match_each_integer_ptype!(ptype, |T| {
             let values: Vec<T> = raw.iter().map(|&x| x as T).collect();
             check_typed_int_against_naive(
+                &case,
                 values,
                 valid,
                 mask_offset,
@@ -1191,9 +1208,13 @@ mod tests {
                         for (count_distinct, cached_bounds) in
                             [(false, false), (false, true), (true, false), (true, true)]
                         {
+                            let case = format!(
+                                "ptype={ptype:?}, len={len}, run_len={run_len}, range={range}, null_every={null_every:?}, count_distinct={count_distinct}, cached_bounds={cached_bounds}"
+                            );
                             match_each_integer_ptype!(ptype, |T| {
                                 let values: Vec<T> = raw.iter().map(|&x| x as T).collect();
                                 check_typed_int_against_naive(
+                                    &case,
                                     values,
                                     valid.clone(),
                                     0,
