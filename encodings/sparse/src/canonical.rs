@@ -367,8 +367,12 @@ fn execute_sparse_extension(
     let fill = fill_value.as_extension();
     let ext_dtype = fill.ext_dtype().clone();
     let storage_fill = fill.to_storage_scalar();
-    let patches = patches
-        .map_values(|values| Ok(values.execute::<ExtensionArray>(ctx)?.storage_array().clone()))?;
+    let patches = patches.map_values(|values| {
+        Ok(values
+            .execute::<ExtensionArray>(ctx)?
+            .storage_array()
+            .clone())
+    })?;
     let storage = execute_sparse(
         SparseParts {
             patches,
