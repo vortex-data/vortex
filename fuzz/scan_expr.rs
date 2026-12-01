@@ -24,9 +24,12 @@ use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 use vortex_file::OpenOptionsSessionExt;
@@ -80,10 +83,9 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
         let Ok((projection, filter)) = get_projection_filter(root) else {
             continue;
         };
-        let bind = |expr: &Expression| expr.bind(dtype).and_then(|expr| expr.optimize_recursive());
         let mut once = || -> VortexResult<()> {
-            let filter = filter.as_ref().map(bind).transpose()?;
-            for batch in scan(&file, bind(&projection)?, filter)? {
+            let filter = filter.as_ref().map(BoundExpression::optimize_recursive);
+            for batch in scan(&file, projection.optimize_recursive()?, filter.transpose()?)? {
                 batch?.execute::<RecursiveCanonical>(&mut ctx)?;
             }
             Ok(())
@@ -93,45 +95,74 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
     Ok(true)
 }
 
-fn leaves(scope: &DType) -> Vec<Leaf> {
-    let mut leaves = vec![(vx::root(), scope.clone())];
+fn leaves(scope: &DType) -> Vec<BoundExpression> {
+    let mut leaves = vec![vx::bound_root(scope.clone())];
     let mut index = 0;
     while index < leaves.len() && leaves.len() < 64 {
-        let (parent, dtype) = leaves[index].clone();
-        let Some(fields) = dtype.as_struct_fields_opt() else {
-            index += 1;
+        let parent = leaves[index].clone();
+        index += 1;
+        let Some(fields) = parent.dtype().as_struct_fields_opt() else {
             continue;
         };
-        leaves.extend(fields.names().iter().unique().filter_map(|name| {
-            let item = vx::get_item(name.clone(), parent.clone());
-            Some((item, fields.field(name)?))
-        }));
-        index += 1;
+        leaves.extend(
+            fields
+                .names()
+                .iter()
+                .unique()
+                .filter_map(|name| call(&vx::get_item(name.clone(), hole()), vec![parent.clone()])),
+        );
     }
     leaves
 }
 
-fn get_projection_filter(mut root: Node<'_>) -> AResult<(Expression, Option<Expression>)> {
-    let goal = root.any()?;
+fn get_projection_filter(
+    mut root: Node<'_>,
+) -> AResult<(BoundExpression, Option<BoundExpression>)> {
+    let goal = root.any();
     let projection = build(root.child(), &goal)?;
     let filter = (root.below(4) != 0).then(|| build(root.child(), &BOOL));
     Ok((projection, filter.transpose()?))
 }
 
-fn build(mut node: Node<'_>, goal: &DType) -> AResult<Expression> {
+fn build(mut node: Node<'_>, goal: &DType) -> AResult<BoundExpression> {
     if node.depth > 0 && node.below(4) != 0 {
         let rules = [rules(goal), COMMON_RULES].concat();
-        return node.pick(&rules)(&mut node, goal);
+        let (shape, args) = node.pick(&rules)(&mut node, goal);
+        if supports(&shape, &args) {
+            let children = args.iter().map(|arg| node.arg(arg));
+            if let Some(expr) = call(&shape, children.collect::<AResult<_>>()?) {
+                return Ok(expr);
+            }
+        }
     }
     let matching = node
         .leaves
         .iter()
-        .filter(|(_, dtype)| dtype.eq_ignore_nullability(goal))
+        .filter(|leaf| leaf.dtype().eq_ignore_nullability(goal))
         .collect_vec();
     if !matching.is_empty() && node.below(4) != 0 {
-        return Ok(node.pick(&matching).0.clone());
+        return Ok(node.pick(&matching).clone());
     }
-    Ok(vx::lit(node.draw(|u| random_scalar(u, goal))?))
+    let literal = vx::lit(node.draw(|u| random_scalar(u, goal))?);
+    call(&literal, vec![]).ok_or(IncorrectFormat)
+}
+
+fn supports(shape: &Expression, args: &[DType]) -> bool {
+    let function = shape.as_scalar();
+    function.is_some_and(|function| SESSION.kernels().supports(function, args))
+}
+
+fn call(shape: &Expression, children: Vec<BoundExpression>) -> Option<BoundExpression> {
+    let args = children.iter().map(|child| child.dtype().clone());
+    if !supports(shape, &args.collect_vec()) {
+        return None;
+    }
+    let bound = BoundExpression::try_new(shape.as_scalar()?.clone(), children);
+    Some(bound.vortex_expect("supported arguments must bind"))
+}
+
+fn hole() -> Expression {
+    vx::root()
 }
 
 const MAX_DEPTH: usize = 6;
@@ -139,45 +170,41 @@ const SCANS: usize = 16;
 const SLOT_BYTES: usize = 4;
 const BRANCHING: u64 = 4;
 const BOOL: DType = DType::Bool(Nullability::Nullable);
+const MASK: DType = DType::Bool(Nullability::NonNullable);
 const UTF8: DType = DType::Utf8(Nullability::Nullable);
 const SIZES: [Option<u32>; 4] = [None, Some(0), Some(1), Some(2)];
 const FLOATS: [PType; 3] = [PType::F16, PType::F32, PType::F64];
 
-// We don't want BoundExpression here because a typecheck error panics and
-// we don't want to fail the fuzzer in this case
-type Leaf = (Expression, DType);
-type Rule = fn(&mut Node<'_>, &DType) -> AResult<Expression>;
+type Call = (Expression, Vec<DType>);
+type Rule = fn(&mut Node<'_>, &DType) -> Call;
 
 const BOOL_RULES: &[Rule] = &[
-    |node, goal| Ok(vx::not(node.arg(goal)?)),
-    |node, _| node.null_test(),
+    |_, goal| (vx::not(hole()), vec![goal.clone()]),
+    null_test,
     logic,
     compare,
     between,
-    |node, _| Ok(vx::like(node.arg(&UTF8)?, node.arg(&UTF8)?)),
-    |node, _| Ok(vx::ilike(node.arg(&UTF8)?, node.arg(&UTF8)?)),
-    |node, _| Ok(vx::not_like(node.arg(&UTF8)?, node.arg(&UTF8)?)),
-    |node, _| Ok(vx::not_ilike(node.arg(&UTF8)?, node.arg(&UTF8)?)),
+    |_, _| (vx::like(hole(), hole()), vec![UTF8, UTF8]),
+    |_, _| (vx::ilike(hole(), hole()), vec![UTF8, UTF8]),
+    |_, _| (vx::not_like(hole(), hole()), vec![UTF8, UTF8]),
+    |_, _| (vx::not_ilike(hole(), hole()), vec![UTF8, UTF8]),
     is_nan,
     list_contains,
 ];
 const COMMON_RULES: &[Rule] = &[
-    |node, goal| Ok(vx::fill_null(node.arg(goal)?, node.arg(goal)?)),
-    |node, goal| Ok(vx::mask(node.arg(goal)?, node.null_test()?)),
-    |node, goal| Ok(vx::case_when_no_else(node.arg(&BOOL)?, node.arg(goal)?)),
-    |node, goal| {
-        Ok(vx::zip_expr(
-            node.arg(&BOOL)?,
-            node.arg(goal)?,
-            node.arg(goal)?,
-        ))
+    |_, goal| (vx::fill_null(hole(), hole()), vec![goal.clone(); 2]),
+    |_, goal| (vx::mask(hole(), hole()), vec![goal.clone(), MASK]),
+    |_, goal| {
+        let shape = vx::case_when_no_else(hole(), hole());
+        (shape, vec![BOOL, goal.clone()])
     },
-    |node, goal| {
-        Ok(vx::case_when(
-            node.arg(&BOOL)?,
-            node.arg(goal)?,
-            node.arg(goal)?,
-        ))
+    |_, goal| {
+        let shape = vx::zip_expr(hole(), hole(), hole());
+        (shape, vec![goal.clone(), goal.clone(), BOOL])
+    },
+    |_, goal| {
+        let shape = vx::case_when(hole(), hole(), hole());
+        (shape, vec![BOOL, goal.clone(), goal.clone()])
     },
     cast,
 ];
@@ -186,20 +213,20 @@ fn rules(goal: &DType) -> &'static [Rule] {
     match goal {
         DType::Bool(_) => BOOL_RULES,
         DType::Primitive(PType::U64, _) => &[numeric, list_sum, list_length, byte_length],
-        DType::Primitive(PType::I64, _) => &[numeric, list_sum, |node, _| {
-            Ok(vx::strpos(node.arg(&UTF8)?, node.arg(&UTF8)?))
+        DType::Primitive(PType::I64, _) => &[numeric, list_sum, |_, _| {
+            (vx::strpos(hole(), hole()), vec![UTF8, UTF8])
         }],
         DType::Primitive(PType::F64, _) => &[numeric, list_sum],
         DType::Primitive(..) => &[numeric],
-        DType::Decimal(..) if narrow(goal).is_ok() => &[decimal_add],
-        DType::Utf8(_) => &[|node, goal| Ok(vx::lower(node.arg(goal)?))],
+        DType::Decimal(..) if narrow(goal).is_some() => &[decimal_add],
+        DType::Utf8(_) => &[|_, goal| (vx::lower(hole()), vec![goal.clone()])],
         DType::Struct(..) => &[pack, select],
         _ => &[],
     }
 }
 
 struct Node<'a> {
-    leaves: &'a [Leaf],
+    leaves: &'a [BoundExpression],
     depth: usize,
     slots: &'a [u8],
     index: u64,
@@ -208,7 +235,13 @@ struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
-    fn new(leaves: &'a [Leaf], depth: usize, slots: &'a [u8], index: u64, seed: u64) -> Self {
+    fn new(
+        leaves: &'a [BoundExpression],
+        depth: usize,
+        slots: &'a [u8],
+        index: u64,
+        seed: u64,
+    ) -> Self {
         let seed = usize::try_from(index)
             .ok()
             .and_then(|index| slots.get(index.checked_mul(SLOT_BYTES)?..))
@@ -262,29 +295,21 @@ impl<'a> Node<'a> {
         make(&mut Unstructured::new(&bytes))
     }
 
-    fn any(&mut self) -> AResult<DType> {
-        if self.below(8) < 3 {
-            return self.draw(|u| u.arbitrary());
+    fn any(&mut self) -> DType {
+        if self.below(8) < 3
+            && let Ok(dtype) = self.draw(|u| u.arbitrary())
+        {
+            return dtype;
         }
-        let dtype = self.pick(self.leaves).1;
-        Ok(match dtype.as_list_element_opt() {
+        let dtype = self.pick(self.leaves).dtype().clone();
+        match dtype.as_list_element_opt() {
             Some(element) if self.coin() => element.as_ref().clone(),
             _ => dtype,
-        })
+        }
     }
 
-    fn arg(&mut self, goal: &DType) -> AResult<Expression> {
+    fn arg(&mut self, goal: &DType) -> AResult<BoundExpression> {
         build(self.child(), goal)
-    }
-
-    fn null_test(&mut self) -> AResult<Expression> {
-        let any = self.any()?;
-        let child = self.arg(&any)?;
-        Ok(if self.coin() {
-            vx::is_null(child)
-        } else {
-            vx::is_not_null(child)
-        })
     }
 }
 
@@ -296,45 +321,63 @@ fn list(element: &DType, size: Option<u32>) -> DType {
     )
 }
 
-fn narrow(goal: &DType) -> AResult<DecimalDType> {
-    let decimal = goal.as_decimal_opt().ok_or(IncorrectFormat)?;
-    let precision = decimal.precision().checked_sub(1).ok_or(IncorrectFormat)?;
-    DecimalDType::try_new(precision, decimal.scale()).map_err(|_| IncorrectFormat)
+fn narrow(goal: &DType) -> Option<DecimalDType> {
+    let decimal = goal.as_decimal_opt()?;
+    let precision = decimal.precision().checked_sub(1)?;
+    DecimalDType::try_new(precision, decimal.scale()).ok()
 }
 
-fn logic(node: &mut Node<'_>, goal: &DType) -> AResult<Expression> {
+fn null_test(node: &mut Node<'_>, _: &DType) -> Call {
+    let test = if node.coin() {
+        vx::is_null
+    } else {
+        vx::is_not_null
+    };
+    (test(hole()), vec![node.any()])
+}
+
+fn logic(node: &mut Node<'_>, goal: &DType) -> Call {
     let operator = node.pick(&[BooleanOperator::And, BooleanOperator::Or]);
-    Ok(vx::boolean(operator, node.arg(goal)?, node.arg(goal)?))
+    (vx::boolean(operator, hole(), hole()), vec![goal.clone(); 2])
 }
 
-fn compare(node: &mut Node<'_>, _: &DType) -> AResult<Expression> {
-    let (any, operator) = (node.any()?, node.draw(|u| u.arbitrary())?);
-    Ok(vx::compare(operator, node.arg(&any)?, node.arg(&any)?))
+fn compare(node: &mut Node<'_>, _: &DType) -> Call {
+    let operator = node.pick(&[
+        CompareOperator::Eq,
+        CompareOperator::NotEq,
+        CompareOperator::Gt,
+        CompareOperator::Gte,
+        CompareOperator::Lt,
+        CompareOperator::Lte,
+    ]);
+    let any = node.any();
+    (vx::compare(operator, hole(), hole()), vec![any; 2])
 }
 
-fn between(node: &mut Node<'_>, _: &DType) -> AResult<Expression> {
-    let any = node.any()?;
+fn between(node: &mut Node<'_>, _: &DType) -> Call {
+    let any = node.any();
     let strict = [StrictComparison::Strict, StrictComparison::NonStrict];
     let options = BetweenOptions {
         lower_strict: node.pick(&strict),
         upper_strict: node.pick(&strict),
     };
-    let (value, lower, upper) = (node.arg(&any)?, node.arg(&any)?, node.arg(&any)?);
-    Ok(vx::between(value, lower, upper, options))
+    (vx::between(hole(), hole(), hole(), options), vec![any; 3])
 }
 
-fn is_nan(node: &mut Node<'_>, _: &DType) -> AResult<Expression> {
+fn is_nan(node: &mut Node<'_>, _: &DType) -> Call {
     let float = DType::Primitive(node.pick(&FLOATS), node.nullable());
-    Ok(vx::is_nan(node.arg(&float)?))
+    (vx::is_nan(hole()), vec![float])
 }
 
-fn list_contains(node: &mut Node<'_>, _: &DType) -> AResult<Expression> {
-    let any = node.any()?;
-    let items = node.arg(&list(&any, None))?;
-    Ok(vx::list_contains(items, node.arg(&any)?))
+fn list_contains(node: &mut Node<'_>, _: &DType) -> Call {
+    let any = node.any();
+    (
+        vx::list_contains(hole(), hole()),
+        vec![list(&any, None), any],
+    )
 }
 
-fn list_sum(node: &mut Node<'_>, goal: &DType) -> AResult<Expression> {
+fn list_sum(node: &mut Node<'_>, goal: &DType) -> Call {
     let ptypes = match goal {
         DType::Primitive(PType::U64, _) => &[PType::U8, PType::U16, PType::U32, PType::U64][..],
         DType::Primitive(PType::I64, _) => &[PType::I8, PType::I16, PType::I32, PType::I64][..],
@@ -342,67 +385,62 @@ fn list_sum(node: &mut Node<'_>, goal: &DType) -> AResult<Expression> {
     };
     let element = DType::Primitive(node.pick(ptypes), node.nullable());
     let size = node.pick(&SIZES);
-    Ok(vx::list_sum(node.arg(&list(&element, size))?))
+    (vx::list_sum(hole()), vec![list(&element, size)])
 }
 
-fn list_length(node: &mut Node<'_>, _: &DType) -> AResult<Expression> {
-    let (any, size) = (node.any()?, node.pick(&SIZES));
-    Ok(vx::list_length(node.arg(&list(&any, size))?))
+fn list_length(node: &mut Node<'_>, _: &DType) -> Call {
+    let (any, size) = (node.any(), node.pick(&SIZES));
+    (vx::list_length(hole()), vec![list(&any, size)])
 }
 
-fn byte_length(node: &mut Node<'_>, _: &DType) -> AResult<Expression> {
+fn byte_length(node: &mut Node<'_>, _: &DType) -> Call {
     let binary = DType::Binary(node.nullable());
     let child = if node.coin() { UTF8 } else { binary };
-    Ok(vx::byte_length(node.arg(&child)?))
+    (vx::byte_length(hole()), vec![child])
 }
 
-fn numeric(node: &mut Node<'_>, goal: &DType) -> AResult<Expression> {
+fn numeric(node: &mut Node<'_>, goal: &DType) -> Call {
     let operator = node.pick(&[
         NumericOperator::Add,
         NumericOperator::Sub,
         NumericOperator::Mul,
         NumericOperator::Div,
     ]);
-    Ok(vx::numeric(operator, node.arg(goal)?, node.arg(goal)?))
+    (vx::numeric(operator, hole(), hole()), vec![goal.clone(); 2])
 }
 
-fn decimal_add(node: &mut Node<'_>, goal: &DType) -> AResult<Expression> {
-    let operand = DType::Decimal(narrow(goal)?, node.nullable());
+fn decimal_add(node: &mut Node<'_>, goal: &DType) -> Call {
+    let narrow = narrow(goal).vortex_expect("rules checks narrow");
+    let operand = DType::Decimal(narrow, node.nullable());
     let operator = node.pick(&[NumericOperator::Add, NumericOperator::Sub]);
-    let (left, right) = (node.arg(&operand)?, node.arg(&operand)?);
-    Ok(vx::numeric(operator, left, right))
+    (vx::numeric(operator, hole(), hole()), vec![operand; 2])
 }
 
-fn pack(node: &mut Node<'_>, goal: &DType) -> AResult<Expression> {
-    let fields = goal.as_struct_fields_opt().ok_or(IncorrectFormat)?;
-    let names = fields.names().iter().cloned();
-    let values = names
-        .zip(fields.fields())
-        .map(|(name, dtype)| Ok((name, node.arg(&dtype)?)))
-        .collect::<AResult<Vec<_>>>()?;
-    Ok(vx::pack(values, node.nullable()))
+fn pack(node: &mut Node<'_>, goal: &DType) -> Call {
+    let fields = goal.as_struct_fields();
+    let holes = fields.names().iter().cloned().map(|name| (name, hole()));
+    (vx::pack(holes, node.nullable()), fields.fields().collect())
 }
 
-fn select(node: &mut Node<'_>, goal: &DType) -> AResult<Expression> {
-    let fields = goal.as_struct_fields_opt().ok_or(IncorrectFormat)?;
+fn select(node: &mut Node<'_>, goal: &DType) -> Call {
+    let fields = goal.as_struct_fields();
     let names = fields.names().iter().cloned().collect_vec();
     let extra = FieldName::from(format!("{}_", names.iter().join("")));
-    let added = [(extra.clone(), node.any()?)];
+    let added = [(extra.clone(), node.any())];
     let wide = names.iter().cloned().zip(fields.fields()).chain(added);
     let wide = DType::Struct(wide.collect(), node.nullable());
-    let child = node.arg(&wide)?;
-    Ok(if node.coin() && names.iter().all_unique() {
-        vx::select(names, child)
+    let shape = if node.coin() && names.iter().all_unique() {
+        vx::select(names, hole())
     } else {
-        vx::select_exclude(vec![extra], child)
-    })
+        vx::select_exclude(vec![extra], hole())
+    };
+    (shape, vec![wide])
 }
 
-fn cast(node: &mut Node<'_>, goal: &DType) -> AResult<Expression> {
+fn cast(node: &mut Node<'_>, goal: &DType) -> Call {
     if goal.is_nested() {
         let to = goal.with_nullability(node.nullable());
-        return Ok(vx::cast(node.arg(goal)?, to));
+        return (vx::cast(hole(), to), vec![goal.clone()]);
     }
-    let from = node.any()?;
-    Ok(vx::cast(node.arg(&from)?, goal.clone()))
+    (vx::cast(hole(), goal.clone()), vec![node.any()])
 }
