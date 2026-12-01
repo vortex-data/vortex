@@ -763,26 +763,56 @@ mod tests {
         Ok(())
     }
 
+    // DataFusion checks UDF return types during evaluation in debug builds.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct MismatchedResultExpr;
+
+    impl Display for MismatchedResultExpr {
+        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+            f.write_str("mismatched_result")
+        }
+    }
+
+    impl PhysicalExpr for MismatchedResultExpr {
+        fn return_field(&self, _schema: &Schema) -> DFResult<FieldRef> {
+            Ok(Arc::new(Field::new("result", DataType::Boolean, false)))
+        }
+
+        fn evaluate(&self, _batch: &RecordBatch) -> DFResult<ColumnarValue> {
+            Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(1))))
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            Vec::new()
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> DFResult<Arc<dyn PhysicalExpr>> {
+            assert!(children.is_empty());
+            Ok(self)
+        }
+
+        fn fmt_sql(&self, f: &mut Formatter<'_>) -> FmtResult {
+            Display::fmt(self, f)
+        }
+    }
+
     #[test]
     fn advisory_preserves_result_type_errors() -> Result<()> {
         let batch = RecordBatch::try_from_iter(vec![(
             "id",
             Arc::new(Int64Array::from(vec![1])) as ArrowArrayRef,
         )])?;
-        let predicate: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
-            Arc::new(create_udf(
-                "invalid_boolean_result",
-                vec![],
-                DataType::Boolean,
-                Volatility::Immutable,
-                Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(1))))),
-            )),
-            vec![],
-            &batch.schema(),
-            Arc::new(ConfigOptions::new()),
-        )?);
         let session = VortexSession::default();
-        let wrapped = raw_expression(predicate, &batch.schema(), &session, true)?.unwrap();
+        let wrapped = raw_expression(
+            Arc::new(MismatchedResultExpr),
+            &batch.schema(),
+            &session,
+            true,
+        )?
+        .unwrap();
         let input = session
             .arrow()
             .from_arrow_record_batch(batch.clone(), &batch.schema())?;
