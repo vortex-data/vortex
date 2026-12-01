@@ -87,6 +87,10 @@ impl ScalarFnVTable for Not {
         Ok(child_dtype.clone())
     }
 
+    fn supports(&self, _options: &Self::Options, args: &[DType]) -> bool {
+        matches!(args, [DType::Bool(_)])
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,
@@ -134,4 +138,39 @@ fn not_columnar(child: &ArrayRef, row_count: usize) -> VortexResult<Option<Array
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
+    use vortex_session::VortexSession;
+
+    use crate::dtype::DType;
+    use crate::dtype::Nullability::NonNullable;
+    use crate::dtype::Nullability::Nullable;
+    use crate::dtype::PType;
+    use crate::optimizer::kernels::ArrayKernelsExt;
+    use crate::optimizer::kernels::KernelSession;
+    use crate::scalar_fn::EmptyOptions;
+    use crate::scalar_fn::ScalarFnVTableExt;
+    use crate::scalar_fn::builtin::not::Not;
+
+    static SESSION: LazyLock<VortexSession> =
+        LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
+
+    #[rstest]
+    #[case::bool(vec![DType::Bool(NonNullable)], true)]
+    #[case::nullable_bool(vec![DType::Bool(Nullable)], true)]
+    #[case::int(vec![DType::Primitive(PType::I32, NonNullable)], false)]
+    #[case::null(vec![DType::Null], false)]
+    #[case::no_args(vec![], false)]
+    #[case::two_args(vec![DType::Bool(NonNullable), DType::Bool(NonNullable)], false)]
+    fn not_supports(#[case] args: Vec<DType>, #[case] supported: bool) {
+        assert_eq!(
+            SESSION.kernels().supports(&Not.bind(EmptyOptions), &args),
+            supported
+        );
+    }
 }
