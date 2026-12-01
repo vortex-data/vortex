@@ -87,12 +87,16 @@ fn run(bencher: Bencher, array: ArrayRef) {
         .bench_values(|(array, mut ctx)| array.execute::<PrimitiveArray>(&mut ctx).unwrap());
 }
 
+/// Rows of the Delta benchmark: a quarter of [`LEN`], so that it stays within CodSpeed's time
+/// budget.
+const DELTA_LEN: usize = 16 * 1024;
+
 #[divan::bench]
 fn alp_packed_delta_counter(bencher: Bencher) {
     let mut ctx = SESSION.create_execution_ctx();
     // A meter reading in eighths of a unit with occasional two-step increases.
     let values =
-        PrimitiveArray::from_iter((0..LEN).map(|i| 100_000.0 + (i + i / 11) as f64 * 0.125));
+        PrimitiveArray::from_iter((0..DELTA_LEN).map(|i| 100_000.0 + (i + i / 11) as f64 * 0.125));
     let alp = alp_encode(values.as_view(), None, &mut ctx).unwrap();
     let counts = alp
         .encoded()
@@ -118,7 +122,7 @@ fn alp_packed_delta_counter(bencher: Bencher) {
         packed.into_array(),
         delta.validity().unwrap(),
         0,
-        LEN,
+        DELTA_LEN,
     )
     .unwrap();
     let array = ALP::try_new(delta.into_array(), alp.exponents(), alp.patches())
