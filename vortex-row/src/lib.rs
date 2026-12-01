@@ -50,6 +50,7 @@ pub use encoder::convert_columns_with_options;
 pub use options::RowEncodingOptions;
 pub use options::RowSortField;
 pub use size::RowSize;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::session::ScalarFnSessionExt;
 use vortex_session::VortexSession;
 
@@ -61,5 +62,7 @@ use vortex_session::VortexSession;
 /// itself and does not require global registration.
 pub fn initialize(session: &VortexSession) {
     session.scalar_fns().register(RowSize);
+    session.kernels().register_scalar_fn_supports(RowSize);
     session.scalar_fns().register(RowEncode);
+    session.kernels().register_scalar_fn_supports(RowEncode);
 }
