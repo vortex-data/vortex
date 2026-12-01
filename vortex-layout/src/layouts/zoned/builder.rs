@@ -1,7 +1,7 @@
 //! Write-time accumulation and builders for zoned layout stats tables.
 //!
 //! A _zone_ is a fixed-size logical row range with one row of aggregate state in the zone table.
-//! The final zone may be shorter. A _piece_ is the part of an input chunk that lies within one zone.
+//! The final zone may be shorter. A _piece_ is the part of a chunk that lies within one zone.
 //! Zone boundaries affect only aggregation, not the physical chunks passed to the data writer.
 //!
 //! Pieces are aggregated independently so chunks can be processed in parallel. Their accumulator
@@ -67,7 +67,7 @@ struct ZoneTable {
     builders: Vec<AggregateStatsArrayBuilder>,
     /// The zone that is still receiving rows, with one accumulator for each aggregate.
     open: Vec<AccumulatorRef>,
-    /// The number of rows merged so far. The open zone holds the last `rows_merged % zone_len` rows.
+    /// Total rows merged. The open zone holds the last `rows_merged % zone_len` rows.
     rows_merged: usize,
 }
 
@@ -235,8 +235,8 @@ impl AggregateStatsAccumulator {
 impl ZoneTable {
     /// Merges `piece` into the open zone, and closes the zone if `piece` fills it.
     fn merge_piece(&mut self, mut piece: ZonePiece, zone_len: NonZeroUsize) -> VortexResult<()> {
-        // Merging into an empty accumulator takes the piece's state unchanged, so a zone that arrives
-        // as one piece records exactly the partials computed over it.
+        // Merging into an empty accumulator takes the piece's state unchanged, so a zone arriving as
+        // one piece records exactly the partials computed over it.
         for (open, accumulator) in self.open.iter_mut().zip_eq(&mut piece.accumulators) {
             open.merge_from(accumulator.as_mut())?;
         }
