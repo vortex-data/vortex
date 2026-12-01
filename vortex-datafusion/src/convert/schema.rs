@@ -27,7 +27,7 @@ use vortex_arrow::ArrowSession;
 /// Other fields use [`ArrowSession::to_arrow_field`].
 ///
 /// Reference fields **must** preserve the extension identity of the data, including nested fields
-/// and encoded values. [`ensure_extension_type_matches`] defines the accepted matches. Run-end
+/// and encoded values. `ensure_extension_type_matches` defines the accepted matches. Run-end
 /// wrapper fields and map entries fields must name no extension, since their values carry the
 /// identity. Dtypes that the session cannot export also fail.
 ///
