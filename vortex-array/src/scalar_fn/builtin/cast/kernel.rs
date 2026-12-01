@@ -229,6 +229,11 @@ mod tests {
         false
     )]
     #[case::temporal(timestamp(TimeUnit::Seconds), timestamp(TimeUnit::Milliseconds), true)]
+    #[case::extension_nullability(
+        timestamp(TimeUnit::Seconds),
+        DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullable).erased()),
+        true
+    )]
     fn cast_supports(#[case] source: DType, #[case] target: DType, #[case] supported: bool) {
         assert_eq!(
             SESSION.kernels().supports(&Cast.bind(target), &[source]),
