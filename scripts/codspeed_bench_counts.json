@@ -8,7 +8,7 @@
     "write_compression": 3
   },
   "vortex-aggregates": {
-    "accumulator_construction": 1,
+    "accumulator_construction": 2,
     "aggregate_definedness": 6,
     "aggregate_grouped": 18,
     "aggregate_max": 15,
@@ -60,7 +60,7 @@
     "run_end_sum": 1,
     "run_end_take": 5,
     "scalar_at_struct": 2,
-    "scalar_construction": 10,
+    "scalar_construction": 8,
     "scalar_fn_probe": 8,
     "scalar_subtract": 0,
     "search_sorted": 1,

@@ -11,6 +11,7 @@ use divan::Bencher;
 use divan::counter::ItemsCount;
 use mimalloc::MiMalloc;
 use vortex_aggregates::count::Count;
+use vortex_aggregates::sum_v2::SumV2;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::dtype::DType;
@@ -36,6 +37,17 @@ fn struct8_dtype() -> DType {
         ),
         Nullability::NonNullable,
     )
+}
+
+#[divan::bench]
+fn accumulator_sum_v2(bencher: Bencher) {
+    let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+    let aggregate_fn = SumV2.bind(NumericalAggregateOpts::default());
+    bencher.counter(ItemsCount::new(N)).bench_local(|| {
+        for _ in 0..N {
+            black_box(aggregate_fn.accumulator(black_box(&dtype)).unwrap());
+        }
+    });
 }
 
 #[divan::bench]
