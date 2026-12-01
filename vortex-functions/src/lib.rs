@@ -69,6 +69,9 @@ pub fn initialize(session: &VortexSession) {
     variant_get::initialize(session);
     zip::initialize(session);
     pruning::initialize(session);
+    session
+        .kernels()
+        .register_scalar_fn_supports(strpos::Strpos);
     let scalar_fns = session.scalar_fns();
     scalar_fns.register(byte_length::ByteLength);
     scalar_fns.register(case_when::CaseWhen);
