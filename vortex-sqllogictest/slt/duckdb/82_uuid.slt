@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 CREATE TABLE u(id UUID, name VARCHAR);
 
@@ -16,13 +14,13 @@ INSERT INTO u VALUES
 statement ok
 COPY u TO '${WORK_DIR}/uuid.vortex';
 
-query ?T
-SELECT id, name FROM '${WORK_DIR}/uuid.vortex' ORDER BY name;
+query ?T rowsort
+SELECT id, name FROM '${WORK_DIR}/uuid.vortex';
 ----
-550e8400-e29b-41d4-a716-446655440000 a
-ffffffff-ffff-ffff-ffff-ffffffffffff max
-NULL null
 00000000-0000-0000-0000-000000000000 zero
+550e8400-e29b-41d4-a716-446655440000 a
+NULL null
+ffffffff-ffff-ffff-ffff-ffffffffffff max
 
 query T
 SELECT name FROM '${WORK_DIR}/uuid.vortex'
@@ -42,13 +40,12 @@ WHERE id < UUID '550e8400-e29b-41d4-a716-446655440000';
 ----
 zero
 
-query T
+query T rowsort
 SELECT name FROM '${WORK_DIR}/uuid.vortex'
 WHERE id IN (
   UUID '00000000-0000-0000-0000-000000000000',
   UUID 'ffffffff-ffff-ffff-ffff-ffffffffffff'
-)
-ORDER BY name;
+);
 ----
 max
 zero

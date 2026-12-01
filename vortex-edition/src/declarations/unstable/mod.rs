@@ -31,5 +31,10 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         immutable: false,
         min_library_version: None,
     },
-    added: &[EditionMember::dtype(&"vortex.duration")],
+    added: &[
+        EditionMember::array(&"vortex.patched.bool"),
+        EditionMember::array(&"vortex.patched.float"),
+        EditionMember::array(&"vortex.patched.integer"),
+        EditionMember::dtype(&"vortex.duration"),
+    ],
 };

@@ -19,6 +19,8 @@ use crate::scalar_fn::builtin::compare::Compare;
 use crate::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 use crate::scalar_fn::builtin::fill_null::FillNull;
 use crate::scalar_fn::builtin::fill_null::FillNullExecuteAdaptor;
+use crate::scalar_fn::builtin::mask::Mask;
+use crate::scalar_fn::builtin::mask::MaskExecuteAdaptor;
 
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
@@ -29,4 +31,5 @@ pub(crate) fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Filter.id(), Dict, FilterExecuteAdaptor(Dict));
     kernels.register_execute_parent_kernel(Slice.id(), Dict, SliceExecuteAdaptor(Dict));
     kernels.register_execute_parent_kernel(FillNull.id(), Dict, FillNullExecuteAdaptor(Dict));
+    kernels.register_execute_parent_kernel(Mask.id(), Dict, MaskExecuteAdaptor(Dict));
 }

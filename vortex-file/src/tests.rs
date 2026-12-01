@@ -114,6 +114,7 @@ use vortex_expr::lt;
 use vortex_expr::lt_eq;
 use vortex_expr::or;
 use vortex_expr::root;
+use vortex_functions::expr::is_nan;
 use vortex_functions::expr::lower;
 use vortex_functions::expr::select;
 use vortex_io::IoBuf;
@@ -202,13 +203,13 @@ async fn test_eof_values() {
 #[rstest]
 #[case::default(
     BtrBlocksCompressorBuilder::from_session(&SESSION),
-    if cfg!(feature = "zstd") { 69_948 } else { 69_884 }
+    if cfg!(feature = "zstd") { 70_068 } else { 70_004 }
 )]
 #[cfg_attr(
     feature = "zstd",
     case::compact(
         BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        55_044
+        55_164
     )
 )]
 #[tokio::test]
@@ -4316,5 +4317,112 @@ async fn test_write_plan_reuse_deterministic_concurrent() -> VortexResult<()> {
         .await?;
     assert_arrays_eq!(dict_actual, dict_expected, &mut ctx);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_narrowing_cast_filter_over_row_subset() -> VortexResult<()> {
+    let n = 64u64;
+    let ints: Vec<i64> = (0..n as i64)
+        .map(|i| if i < 32 { i } else { 5_000_000_000 + i })
+        .collect();
+    let table = StructArray::from_fields(&[("a", PrimitiveArray::from_iter(ints).into_array())])?
+        .into_array();
+
+    let filter = eq(
+        cast(col("a"), DType::Primitive(I32, Nullability::NonNullable)),
+        lit(5i32),
+    );
+
+    for with_file_stats in [true, false] {
+        let mut buf = ByteBufferMut::empty();
+        let mut options = SESSION.write_options();
+        if !with_file_stats {
+            options = options.with_file_statistics(Vec::new());
+        }
+        options
+            .with_strategy(
+                crate::WriteStrategyBuilder::from_session(&SESSION)
+                    .with_row_block_size(16)
+                    .with_data_block_target_bytes(None)
+                    .build(),
+            )
+            .write(&mut buf, table.to_array_stream())
+            .await?;
+        let file = SESSION.open_options().open_buffer(buf)?;
+        let bound = filter.bind(file.dtype())?.optimize_recursive()?;
+        let projection = col("a").bind(file.dtype())?.optimize_recursive()?;
+
+        let in_range = file
+            .scan()?
+            .with_filter(bound.clone())
+            .with_projection(projection.clone())
+            .with_row_range(0..32)
+            .into_array_stream()?
+            .read_all()
+            .await?
+            .execute::<PrimitiveArray>(&mut SESSION.create_execution_ctx())?;
+        assert_eq!(in_range.as_slice::<i64>(), &[5]);
+
+        let indices = StrictSortedBuffer::try_new(Buffer::from_iter([3u64, 5, 9]))?;
+        let by_indices = file
+            .scan()?
+            .with_filter(bound.clone())
+            .with_projection(projection.clone())
+            .with_row_indices(indices)
+            .into_array_stream()?
+            .read_all()
+            .await?
+            .execute::<PrimitiveArray>(&mut SESSION.create_execution_ctx())?;
+        assert_eq!(by_indices.as_slice::<i64>(), &[5]);
+
+        let overflow_err = file
+            .scan()?
+            .with_filter(bound)
+            .with_projection(projection)
+            .with_row_range(32..64)
+            .into_array_stream()?
+            .read_all()
+            .await
+            .expect_err("selecting overflowing rows must still fail the narrowing cast");
+        assert!(
+            overflow_err
+                .to_string()
+                .contains("Cannot cast 5000000032i64 to i32"),
+            "unexpected error: {overflow_err}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexResult<()> {
+    let table =
+        StructArray::from_fields(&[("f", PrimitiveArray::from_iter([f64::NAN; 16]).into_array())])?
+            .into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, table.to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let filter = is_nan(cast(
+        cast(col("f"), DType::Primitive(I32, Nullability::NonNullable)),
+        DType::Primitive(PType::F64, Nullability::NonNullable),
+    ));
+    let bound = filter.bind(file.dtype())?.optimize_recursive()?;
+    let err = file
+        .scan()?
+        .with_filter(bound)
+        .into_array_stream()?
+        .read_all()
+        .await
+        .expect_err("is_nan over fallible float-to-int cast must not shortcut via NaNCount");
+    assert!(
+        err.to_string().contains("Cannot cast f64 to i32"),
+        "unexpected error: {err}"
+    );
     Ok(())
 }

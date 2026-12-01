@@ -25,6 +25,7 @@ use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::ResolvedViews;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::require_input;
@@ -53,6 +54,7 @@ pub(crate) fn initialize(session: &VortexSession) {
     session
         .kernels()
         .register_reduce_parent_rule(Like, Dict, const { &LikeReduceAdaptor(Dict) });
+    session.kernels().register_scalar_fn_supports(Like);
 }
 
 /// Options for SQL LIKE function
@@ -171,6 +173,15 @@ impl ScalarFnVTable for Like {
         Ok(DType::Bool(
             (input.is_nullable() || pattern.is_nullable()).into(),
         ))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Utf8(_), DType::Utf8(_)])
     }
 
     fn execute(
