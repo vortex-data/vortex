@@ -629,6 +629,7 @@ mod tests {
             values,
             chunk_rows: 1,
             partition_block_rows: 1,
+            reads_lists: false,
         });
 
         struct ParentPlanner(VecDeque<(WorkScope, Box<dyn Planner>)>);

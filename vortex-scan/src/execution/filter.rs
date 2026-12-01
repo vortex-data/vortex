@@ -40,6 +40,7 @@ use crate::execution::pipeline::Scan;
 use crate::execution::pipeline::Split;
 use crate::plan::Eval;
 use crate::plan::FilterPlan;
+use crate::plan::PlanByPtr;
 use crate::plan::PlanRef;
 use crate::plan::RowIdx;
 use crate::plan::Zoned;
@@ -49,6 +50,8 @@ use crate::plan::plan_row_idx_expression;
 use crate::planning::planner::Planner;
 use crate::planning::planner::PlannerOutput;
 use crate::planning::planner::State;
+use crate::prepare::ListElements;
+use crate::prepare::collect_list_elements;
 use crate::source::SegmentId;
 
 /// Plans and adaptive conjunct ordering shared by every chunk of a scan.
@@ -57,6 +60,8 @@ pub struct FilterPlans {
     predicates: Vec<PlanRef>,
     /// A metadata-only pruning plan per conjunct, where the conjunct has one.
     pruning: Vec<Option<PlanRef>>,
+    /// Distinct [`ListPack`](crate::plan::ListPack) element counts read by `predicates`.
+    list_elements: ListElements,
 }
 
 impl FilterPlans {
@@ -80,7 +85,7 @@ impl FilterPlans {
         };
         let expression =
             FilterExpr::new(expression).with_skip_unselective_dynamic(skip_unselective_dynamic);
-        let predicates = expression
+        let predicates: Vec<PlanRef> = expression
             .conjuncts()
             .iter()
             .map(|expr| {
@@ -91,6 +96,7 @@ impl FilterPlans {
                 )
             })
             .collect::<VortexResult<_>>()?;
+        let list_elements = collect_list_elements(&predicates)?;
         let pruning = expression
             .conjuncts()
             .iter()
@@ -116,12 +122,13 @@ impl FilterPlans {
             expression,
             predicates,
             pruning,
+            list_elements,
         })
     }
 
-    /// The plan of every conjunct, in conjunct order.
-    pub(crate) fn predicates(&self) -> &[PlanRef] {
-        &self.predicates
+    /// Distinct [`ListPack`](crate::plan::ListPack) element counts read by the conjunct plans.
+    pub(crate) fn list_elements(&self) -> &[(PlanByPtr, u64)] {
+        &self.list_elements
     }
 
     /// Whether dynamic conjuncts that keep almost every row are switched off.

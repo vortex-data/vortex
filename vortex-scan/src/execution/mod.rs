@@ -105,6 +105,8 @@ pub struct PreparedScan {
     pub(crate) chunk_rows: usize,
     /// The grid an engine's partitions of the file are cut on.
     pub(crate) partition_block_rows: usize,
+    /// Whether the projection or filter reads any [`ListPack`](crate::plan::ListPack).
+    pub(crate) reads_lists: bool,
 }
 
 impl PreparedScan {
@@ -145,6 +147,11 @@ impl PreparedScan {
     /// The filter's plans, when the scan has a filter.
     pub fn filter(&self) -> Option<&FilterPlans> {
         self.filter.as_deref()
+    }
+
+    /// Whether the scan's projection or filter reads any [`ListPack`](crate::plan::ListPack).
+    pub fn reads_lists(&self) -> bool {
+        self.reads_lists
     }
 
     /// The service a driver takes IO sessions from: every read a planner of the scan requests is

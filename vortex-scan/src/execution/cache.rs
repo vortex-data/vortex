@@ -21,6 +21,7 @@ use super::retain::RetainingSegmentSource;
 use crate::execution::FilterPlans;
 use crate::execution::pipeline::ValueCache;
 use crate::plan::PlanRef;
+use crate::prepare::ListElements;
 use crate::source::SegmentSource;
 
 /// Reusable state for repeated scans of one source.
@@ -46,9 +47,10 @@ pub struct ScanCache(Arc<Inner>);
 #[derive(Default)]
 struct Inner {
     root: OnceCell<PlanRef>,
-    /// Optimized plans of non-identity projections. Values are cached by the plan that produced
-    /// them, so a projection must reuse its plan for its values to be found again.
-    projections: PlanCache<PlanRef>,
+    /// Optimized plans of non-identity projections and the distinct list element counts they read.
+    /// Values are cached by the plan that produced them, so a projection must reuse its plan for
+    /// its values to be found again.
+    projections: PlanCache<(PlanRef, ListElements)>,
     ranges: OnceCell<SegmentRanges>,
     /// Pruning decisions and learned dynamic-filter state are shared only within the same policy.
     strict_filters: PlanCache<Arc<FilterPlans>>,
@@ -76,12 +78,13 @@ impl ScanCache {
         self.0.root.get_or_try_init(init).cloned()
     }
 
-    /// Reuses the optimized projection, initializing it once across concurrent scans.
+    /// Reuses the optimized projection and its distinct list element counts, initializing them once
+    /// across concurrent scans.
     pub(crate) fn projection(
         &self,
         projection: &BoundExpression,
-        init: impl FnOnce() -> VortexResult<PlanRef>,
-    ) -> VortexResult<PlanRef> {
+        init: impl FnOnce() -> VortexResult<(PlanRef, ListElements)>,
+    ) -> VortexResult<(PlanRef, ListElements)> {
         self.0.projections.get_or_try_init(projection, init)
     }
 
