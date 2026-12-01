@@ -109,6 +109,7 @@
     "dbp_split": 0
   },
   "vortex-elias-fano": {
+    "elias_fano_decode": 1,
     "unary": 20
   },
   "vortex-expr": {
