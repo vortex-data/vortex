@@ -1,27 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Cuts a scan's rows into chunks and plans each one.
+//! Cuts a part's rows into chunks.
 
 use std::iter::StepBy;
 use std::ops::Range;
 use std::ops::RangeInclusive;
-use std::sync::Arc;
 
-use vortex_array::buffer::BufferHandle;
-use vortex_error::VortexResult;
-use vortex_io::request::IoConsumer;
-use vortex_io::request::IoRequestId;
-use vortex_mask::Mask;
-
-use super::PreparedScan;
 use super::SegmentLocation;
-use super::selection::plan_selection;
-use crate::planning::step::State;
-use crate::planning::step::Step;
-use crate::planning::step::StepOutput;
-use crate::planning::step::WorkScope;
-use crate::selection::Selection;
 
 /// The row grid every chunk boundary lies on.
 pub(crate) const ROW_BLOCK_SIZE: usize = 8192;
@@ -107,65 +93,5 @@ impl Iterator for ScanChunks {
         let chunk = self.next..end;
         self.next = end;
         Some(chunk)
-    }
-}
-
-/// Emits one step per chunk of a scan's rows, in row order, each spawned as independent so
-/// the driver may run it beside the others. A chunk none of whose rows is selected and kept is
-/// never planned.
-pub struct ChunkStep {
-    scan: Arc<PreparedScan>,
-    rows: Range<u64>,
-    chunks: ScanChunks,
-    selection: Selection,
-    /// The rows zone pruning kept, over `rows`, or `None` when nothing was pruned.
-    kept: Option<Mask>,
-}
-
-impl ChunkStep {
-    /// The step of the chunks of `rows`, planning only what `selection` and `kept`, the rows
-    /// zone pruning left over `rows`, leave something of.
-    pub fn new(
-        scan: Arc<PreparedScan>,
-        rows: Range<u64>,
-        selection: Selection,
-        kept: Option<Mask>,
-    ) -> Self {
-        let chunks = scan_chunks(rows.clone(), scan.chunk_rows);
-        Self {
-            scan,
-            rows,
-            chunks,
-            selection,
-            kept,
-        }
-    }
-}
-
-impl IoConsumer for ChunkStep {
-    fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
-}
-
-impl Step for ChunkStep {
-    fn state(&self) -> State {
-        if self.chunks.is_empty() {
-            State::Done
-        } else {
-            State::NeedsCompute
-        }
-    }
-
-    fn compute(&mut self) -> VortexResult<StepOutput> {
-        let kept = self.kept.as_ref().map(|kept| (kept, self.rows.start));
-        for chunk in self.chunks.by_ref() {
-            let scope = WorkScope {
-                file_ordinal: 0,
-                rows: chunk,
-            };
-            if let Some((scope, step)) = plan_selection(&self.scan, scope, &self.selection, kept) {
-                return Ok(StepOutput::Spawn(scope, step));
-            }
-        }
-        Ok(StepOutput::Done)
     }
 }

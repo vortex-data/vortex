@@ -11,7 +11,6 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
 use vortex_scan::plan::LazyPlanRef;
-pub use vortex_scan::prepare::ChunkStep;
 pub use vortex_scan::prepare::FilterPlans;
 pub use vortex_scan::prepare::PreparedScan;
 pub use vortex_scan::prepare::PruneNext;

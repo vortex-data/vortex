@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::ops::Range;
+use std::sync::Arc;
 use std::task::Waker;
 
 use rstest::rstest;
@@ -34,18 +34,18 @@ fn read_at(offset: u32) -> ByteRead {
     ByteRead::range(u64::from(offset), 4, Alignment::none())
 }
 
-fn source() -> RecordingIo {
-    let source = RecordingIo::default();
+fn canned(source: RecordingIo) -> RecordingIo {
     source.canned_bytes(0, buffer![0u8, 1, 2, 3].into_byte_buffer());
     source.canned_bytes(4, buffer![4u8, 5, 6, 7].into_byte_buffer());
     source
 }
 
+fn source() -> RecordingIo {
+    canned(RecordingIo::default())
+}
+
 fn lifo_source() -> RecordingIo {
-    let source = RecordingIo::lifo();
-    source.canned_bytes(0, buffer![0u8, 1, 2, 3].into_byte_buffer());
-    source.canned_bytes(4, buffer![4u8, 5, 6, 7].into_byte_buffer());
-    source
+    canned(RecordingIo::lifo())
 }
 
 fn one_batch_morsel(scope: WorkScope, rows: u64) -> StepAction {
@@ -58,11 +58,35 @@ fn one_batch_morsel(scope: WorkScope, rows: u64) -> StepAction {
     )
 }
 
+fn lengths(batches: &[ArrayRef]) -> Vec<usize> {
+    batches.iter().map(|batch| batch.len()).collect()
+}
+
+fn ready_unit(name: &'static str, log: &Log, rows: u64) -> Box<dyn Step> {
+    ScriptedStep::boxed(
+        name,
+        vec![one_batch_morsel(scope(0..rows), rows), StepAction::Done],
+        log,
+    )
+}
+
+fn reading_unit(name: &'static str, log: &Log, rows: u64) -> Box<dyn Step> {
+    ScriptedStep::boxed(
+        name,
+        vec![
+            StepAction::Io(vec![request(0, 0)]),
+            one_batch_morsel(scope(0..rows), rows),
+            StepAction::Done,
+        ],
+        log,
+    )
+}
+
 #[test]
 fn root_done_produces_nothing() -> VortexResult<()> {
     let log = Log::default();
     let root = ScriptedStep::boxed("root", vec![StepAction::Done], &log);
-    let batches = source().run(root, 1_000)?;
+    let batches = source().run(root)?;
     assert!(batches.is_empty());
     assert_eq!(log.events(), vec!["compute root"]);
     Ok(())
@@ -76,10 +100,9 @@ fn one_morsel_one_batch() -> VortexResult<()> {
         vec![one_batch_morsel(scope(10..20), 3), StepAction::Done],
         &log,
     );
-    let batches = source().run(root, 1_000)?;
+    let batches = source().run(root)?;
     assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].scope, scope(10..20));
-    assert_arrays_eq!(batches[0].array, array_of(3), &mut ctx());
+    assert_arrays_eq!(batches[0], array_of(3), &mut ctx());
     Ok(())
 }
 
@@ -95,11 +118,8 @@ fn two_morsels_emit_in_order() -> VortexResult<()> {
         ],
         &log,
     );
-    let batches = source().run(root, 1_000)?;
-    let scopes: Vec<_> = batches.iter().map(|batch| batch.scope.clone()).collect();
-    assert_eq!(scopes, vec![scope(0..1), scope(1..3)]);
-    assert_arrays_eq!(batches[0].array, array_of(1), &mut ctx());
-    assert_arrays_eq!(batches[1].array, array_of(2), &mut ctx());
+    let batches = source().run(root)?;
+    assert_eq!(lengths(&batches), vec![1, 2]);
     Ok(())
 }
 
@@ -120,9 +140,8 @@ fn dfs_finishes_child_subtree_before_parent_continues() -> VortexResult<()> {
         ],
         &log,
     );
-    let batches = source().run(root, 1_000)?;
-    let scopes: Vec<_> = batches.iter().map(|batch| batch.scope.clone()).collect();
-    assert_eq!(scopes, vec![scope(0..5), scope(5..10)]);
+    let batches = source().run(root)?;
+    assert_eq!(lengths(&batches), vec![1, 2]);
     assert_eq!(
         log.events(),
         vec![
@@ -153,7 +172,7 @@ fn needs_io_delivers_every_request_in_order() -> VortexResult<()> {
         ],
         &log,
     );
-    let batches = source.run(root, 1_000)?;
+    let batches = source.run(root)?;
     assert!(batches.is_empty());
     assert_eq!(source.performed(), vec![read_at(4), read_at(0)]);
     assert_eq!(
@@ -184,7 +203,7 @@ fn fetch_published_ahead_is_delivered_when_awaited() -> VortexResult<()> {
         ],
         &log,
     );
-    source.run(root, 1_000)?;
+    source.run(root)?;
     assert_eq!(source.performed(), vec![read_at(0)]);
     assert_eq!(
         log.events(),
@@ -206,7 +225,7 @@ fn continue_requeues() -> VortexResult<()> {
         vec![StepAction::Continue, StepAction::Continue, StepAction::Done],
         &log,
     );
-    source().run(root, 1_000)?;
+    source().run(root)?;
     assert_eq!(
         log.events()
             .iter()
@@ -230,7 +249,7 @@ fn io_failure_propagates_after_two_performs() -> VortexResult<()> {
         ],
         &log,
     );
-    let err = source.run(root, 1_000).err().map(|e| e.to_string());
+    let err = source.run(root).err().map(|e| e.to_string());
     assert!(
         err.as_deref().is_some_and(|m| m.contains("disk on fire")),
         "{err:?}"
@@ -251,7 +270,7 @@ fn completions_out_of_order_within_one_batch() -> VortexResult<()> {
         ],
         &log,
     );
-    source.run(root, 1_000)?;
+    source.run(root)?;
     assert_eq!(
         source.performed(),
         vec![read_at(0), read_at(4)],
@@ -284,7 +303,7 @@ fn completions_out_of_order_across_parked_items() -> VortexResult<()> {
         vec![child(5, 0), child(6, 4), StepAction::Done],
         &log,
     );
-    source.run(root, 1_000)?;
+    source.run(root)?;
     let deliveries: Vec<_> = log
         .events()
         .into_iter()
@@ -317,10 +336,10 @@ fn morsel_needs_io_midway() -> VortexResult<()> {
         ],
         &log,
     );
-    let batches = source().run(root, 1_000)?;
+    let batches = source().run(root)?;
     assert_eq!(batches.len(), 2);
-    assert_arrays_eq!(batches[0].array, array_of(1), &mut ctx());
-    assert_arrays_eq!(batches[1].array, array_of(2), &mut ctx());
+    assert_arrays_eq!(batches[0], array_of(1), &mut ctx());
+    assert_arrays_eq!(batches[1], array_of(2), &mut ctx());
     Ok(())
 }
 
@@ -346,24 +365,9 @@ fn protocol_errors(#[case] mut steps: Vec<StepAction>, #[case] message: &str) ->
     let log = Log::default();
     steps.push(StepAction::Done);
     let root = ScriptedStep::boxed("root", steps, &log);
-    let err = source().run(root, 1_000).err().map(|e| e.to_string());
+    let err = source().run(root).err().map(|e| e.to_string());
     assert!(
         err.as_deref().is_some_and(|m| m.contains(message)),
-        "{err:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn step_limit_is_enforced() -> VortexResult<()> {
-    let log = Log::default();
-    let mut steps: Vec<_> = (0..100).map(|_| StepAction::Continue).collect();
-    steps.push(StepAction::Done);
-    let root = ScriptedStep::boxed("root", steps, &log);
-    let err = source().run(root, 10).err().map(|e| e.to_string());
-    assert!(
-        err.as_deref()
-            .is_some_and(|m| m.contains("step limit of 10")),
         "{err:?}"
     );
     Ok(())
@@ -388,7 +392,7 @@ fn optional_publication_does_not_park_or_receive_bytes(
         ],
         &log,
     );
-    let batches = source.run(root, 1_000)?;
+    let batches = source.run(root)?;
     assert_eq!(batches.len(), 1);
     assert!(source.performed().is_empty());
     assert!(
@@ -409,7 +413,7 @@ fn optional_requests_cannot_be_wait_dependencies() -> VortexResult<()> {
         vec![StepAction::Io(vec![optional])],
         &Log::default(),
     );
-    let error = source.run(root, 1_000).err().map(|error| error.to_string());
+    let error = source.run(root).err().map(|error| error.to_string());
     assert!(error.is_some_and(|error| error.contains("waits with no outstanding fetch")));
     assert!(source.performed().is_empty());
     Ok(())
@@ -429,161 +433,82 @@ fn optional_registration_can_be_promoted_to_fetch() -> VortexResult<()> {
         ],
         &Log::default(),
     );
-    source.run(root, 1_000)?;
+    source.run(root)?;
     assert_eq!(source.performed().len(), 1);
     Ok(())
 }
 
 const _: () = {
     const fn assert_send<T: Send>() {}
-    assert_send::<Run>();
+    assert_send::<Worker>();
 };
 
-fn ready_root(name: &'static str, log: &Log, rows: Range<u64>) -> Box<dyn Step> {
-    ScriptedStep::boxed(
-        name,
-        vec![one_batch_morsel(scope(rows), 1), StepAction::Done],
-        log,
-    )
-}
-
-fn reading_root(name: &'static str, log: &Log, rows: Range<u64>) -> Box<dyn Step> {
-    ScriptedStep::boxed(
-        name,
-        vec![
-            StepAction::Io(vec![request(0, 0)]),
-            one_batch_morsel(scope(rows), 2),
-            StepAction::Done,
-        ],
-        log,
-    )
-}
-
-/// Drains `run` until it waits or idles, describing what it handed back.
-fn drain(run: &mut Run) -> VortexResult<Vec<String>> {
-    let mut events = Vec::new();
-    loop {
-        events.push(match run.advance()? {
-            Progress::Batch(batch) => format!("batch {:?} {:?}", batch.root, batch.scope.rows),
-            Progress::RootDone(root) => format!("done {root:?}"),
-            Progress::Spawn(scope, _) => format!("spawn {:?}", scope.rows),
-            Progress::Waiting => {
-                events.push("waiting".to_string());
-                return Ok(events);
-            }
-            Progress::Idle => {
-                events.push("idle".to_string());
-                return Ok(events);
-            }
-        });
-    }
-}
-
-/// Roots run side by side: a root with ready work finishes while another waits for its read, and
-/// each root's demand lives under a scope of its own, dropped when the root finishes.
+/// A unit waiting for its read does not hold up a later unit with ready work: the worker claims
+/// the later one.
 #[test]
-fn roots_finish_independently() -> VortexResult<()> {
+fn a_ready_unit_runs_while_an_earlier_one_reads() -> VortexResult<()> {
     let log = Log::default();
     let io = source();
-    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
-    let reading = run.admit(
-        reading_root("reading", &log, 0..2),
-        scope(0..2),
-        io.object(),
+    let mut worker = io.worker(
+        vec![reading_unit("reading", &log, 2), ready_unit("ready", &log, 1)],
+        false,
     );
-    let ready = run.admit(ready_root("ready", &log, 2..3), scope(2..3), io.object());
-    assert_eq!((reading, ready), (RootId(0), RootId(1)));
-    assert_eq!(run.live_roots(), 2);
+    let first = io.next(&mut worker).transpose()?;
+    assert_eq!(first.map(|batch| batch.len()), Some(1));
+    assert!(log.events().contains(&"publish reading".to_string()));
+    assert!(!log.events().contains(&"deliver reading 0".to_string()));
 
-    assert_eq!(
-        drain(&mut run)?,
-        vec!["batch RootId(1) 2..3", "done RootId(1)", "waiting"]
-    );
-    assert_eq!(run.live_roots(), 1);
-    assert_eq!(io.scheduler().live_scopes(), 1);
+    assert_eq!(lengths(&io.drain(&mut worker)?), vec![2]);
+    Ok(())
+}
 
-    io.wait(&mut run)?;
-    assert_eq!(
-        drain(&mut run)?,
-        vec!["batch RootId(0) 0..2", "done RootId(0)", "idle"]
+/// An ordered worker holds a later unit's batch until an earlier unit, still reading, returns.
+#[test]
+fn an_ordered_worker_returns_units_in_order() -> VortexResult<()> {
+    let log = Log::default();
+    let io = source();
+    let mut worker = io.worker(
+        vec![reading_unit("reading", &log, 2), ready_unit("ready", &log, 1)],
+        true,
     );
-    assert_eq!(run.live_roots(), 0);
-    assert_eq!(io.scheduler().live_scopes(), 0);
+    assert_eq!(lengths(&io.drain(&mut worker)?), vec![2, 1]);
     Ok(())
 }
 
 #[test]
-fn poll_completion_delivers_from_every_waiting_root() -> VortexResult<()> {
+fn units_are_claimed_in_order() -> VortexResult<()> {
     let log = Log::default();
     let io = source();
-    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
-    for index in 0..2u64 {
-        let rows = index..index + 1;
-        run.admit(
-            reading_root("root", &log, rows.clone()),
-            scope(rows),
-            io.object(),
-        );
-    }
-    assert_eq!(drain(&mut run)?, vec!["waiting"]);
-    // Both roots fetch the same bytes, so one read answers both.
-    assert_eq!(io.pump(), 1);
+    let unit = |rows: u64| {
+        ScriptedStep::boxed(
+            "unit",
+            vec![
+                StepAction::Continue,
+                one_batch_morsel(scope(0..rows), rows),
+                StepAction::Done,
+            ],
+            &log,
+        )
+    };
+    let mut worker = io.worker(vec![unit(1), unit(2)], false);
+    assert_eq!(lengths(&io.drain(&mut worker)?), vec![1, 2]);
+    Ok(())
+}
+
+#[test]
+fn dropping_a_worker_drops_its_demand() -> VortexResult<()> {
+    let log = Log::default();
+    let io = source();
+    let mut worker = io.worker(vec![reading_unit("unit", &log, 1)], false);
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(matches!(run.poll_completion(&mut cx), Poll::Ready(Ok(()))));
-    let mut events = drain(&mut run)?;
-    events.sort();
-    assert_eq!(
-        events,
-        vec![
-            "batch RootId(0) 0..1",
-            "batch RootId(1) 1..2",
-            "done RootId(0)",
-            "done RootId(1)",
-            "idle",
-        ]
-    );
-    Ok(())
-}
-
-#[test]
-fn cancel_drops_a_roots_work_and_its_demand() -> VortexResult<()> {
-    let log = Log::default();
-    let io = source();
-    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
-    let cancelled = run.admit(
-        reading_root("cancelled", &log, 0..2),
-        scope(0..2),
-        io.object(),
-    );
-    run.admit(reading_root("kept", &log, 2..4), scope(2..4), io.object());
-    assert_eq!(drain(&mut run)?, vec!["waiting"]);
-
-    run.cancel(cancelled);
-    assert_eq!(run.live_roots(), 1);
-    assert_eq!(io.scheduler().live_scopes(), 1);
-    io.wait(&mut run)?;
-    assert_eq!(
-        drain(&mut run)?,
-        vec!["batch RootId(1) 2..4", "done RootId(1)", "idle"]
-    );
-    assert!(!log.events().contains(&"deliver cancelled 0".to_string()));
-    Ok(())
-}
-
-#[test]
-fn dropping_a_run_drops_its_demand() -> VortexResult<()> {
-    let log = Log::default();
-    let io = source();
-    let mut run = Run::new(io.scheduler());
-    run.admit(reading_root("root", &log, 0..2), scope(0..2), io.object());
-    assert_eq!(drain(&mut run)?, vec!["waiting"]);
-    drop(run);
+    assert!(Pin::new(&mut worker).poll_next(&mut cx).is_pending());
+    drop(worker);
     assert_eq!(io.scheduler().live_scopes(), 0);
     assert_eq!(io.pump(), 0, "demand dropped before forming is never read");
     Ok(())
 }
 
-/// Waiting for M fetches costs the driver one delivery each, not a visit that re-lists the rest.
+/// Waiting for M fetches costs the worker one delivery each, not a visit that re-lists the rest.
 #[test]
 fn a_waiting_item_is_not_revisited_per_delivery() -> VortexResult<()> {
     const FETCHES: u32 = 64;
@@ -596,14 +521,21 @@ fn a_waiting_item_is_not_revisited_per_delivery() -> VortexResult<()> {
         })
         .collect();
     let root = ScriptedStep::boxed("root", vec![StepAction::Io(batch), StepAction::Done], &log);
-    // Publish and the final compute: the deliveries in between cost no visit.
-    io.run(root, 2)?;
+    io.run(root)?;
     assert_eq!(io.performed().len(), FETCHES as usize);
+    let visits = log
+        .events()
+        .iter()
+        .filter(|event| !event.starts_with("deliver"))
+        .count();
+    assert_eq!(visits, 2, "publish and the final compute");
     Ok(())
 }
 
+/// An ordered worker returns a waking child's subtree before an already discovered sibling's
+/// batches, including the sibling's batches computed while the child waited.
 #[test]
-fn waking_subtree_precedes_an_already_discovered_sibling() -> VortexResult<()> {
+fn ordered_output_puts_a_waking_subtree_before_its_sibling() -> VortexResult<()> {
     let log = Log::default();
     let io = source();
     let root = ScriptedStep::boxed(
@@ -620,8 +552,8 @@ fn waking_subtree_precedes_an_already_discovered_sibling() -> VortexResult<()> {
             StepAction::Morsel(
                 scope(1..2),
                 vec![
-                    MorselStep::Compute(MorselOutput::Batch(array_of(1))),
-                    MorselStep::Compute(MorselOutput::Batch(array_of(1))),
+                    MorselStep::Compute(MorselOutput::Batch(array_of(2))),
+                    MorselStep::Compute(MorselOutput::Batch(array_of(3))),
                     MorselStep::Compute(MorselOutput::Done),
                 ],
             ),
@@ -629,89 +561,45 @@ fn waking_subtree_precedes_an_already_discovered_sibling() -> VortexResult<()> {
         ],
         &log,
     );
-    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
-    run.admit(root, scope(0..2), io.object());
-    let Progress::Batch(batch) = run.advance()? else {
-        panic!("the later sibling should run while the first child waits");
-    };
-    assert_eq!(batch.scope, scope(1..2));
-
-    io.wait(&mut run)?;
-    // The waking child creates a grandchild after the sibling already exists. Its subtree
-    // must still win, including over the sibling's continuation after its first batch.
-    let Progress::Batch(batch) = run.advance()? else {
-        panic!("the waking subtree should produce a batch first");
-    };
-    assert_eq!(batch.scope, scope(0..1));
-    assert_eq!(
-        drain(&mut run)?,
-        vec!["batch RootId(0) 1..2", "done RootId(0)", "idle"]
-    );
+    let mut worker = io.worker(vec![root], true);
+    assert_eq!(lengths(&io.drain(&mut worker)?), vec![1, 2, 3]);
     Ok(())
 }
 
+/// A read that completes while a later unit keeps computing wakes the earlier unit within
+/// [`IO_POLL_INTERVAL`] visits.
 #[test]
-fn runnable_roots_follow_admission_order() -> VortexResult<()> {
+fn polls_io_while_a_later_unit_keeps_computing() -> VortexResult<()> {
     let log = Log::default();
-    let io = source();
-    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
-    for rows in [0..1, 1..2] {
-        let root = ScriptedStep::boxed(
-            "root",
-            vec![
-                StepAction::Continue,
-                one_batch_morsel(scope(rows.clone()), 1),
-                StepAction::Done,
-            ],
-            &log,
-        );
-        run.admit(root, scope(rows), io.object());
-    }
-    assert_eq!(
-        drain(&mut run)?,
-        vec![
-            "batch RootId(0) 0..1",
-            "done RootId(0)",
-            "batch RootId(1) 1..2",
-            "done RootId(1)",
-            "idle",
-        ]
-    );
-    Ok(())
-}
-
-#[test]
-fn polls_io_while_a_later_branch_keeps_computing() -> VortexResult<()> {
-    let log = Log::default();
-    let io = source();
-    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
-    run.admit(
-        reading_root("earlier", &log, 0..1),
-        scope(0..1),
-        io.object(),
-    );
-    assert_eq!(drain(&mut run)?, vec!["waiting"]);
-    // The earlier root's read completes while the later root computes.
-    io.pump();
-    let mut script: Vec<_> = (0..IO_POLL_INTERVAL * 2)
-        .map(|_| StepAction::Continue)
-        .collect();
-    script.push(one_batch_morsel(scope(1..2), 1));
+    let io = Arc::new(source());
+    let pump = {
+        let io = Arc::clone(&io);
+        StepAction::Call(Box::new(move || {
+            io.pump();
+        }))
+    };
+    let mut script = vec![pump];
+    script.extend((0..IO_POLL_INTERVAL * 2).map(|_| StepAction::Continue));
+    script.push(one_batch_morsel(scope(0..1), 1));
     script.push(StepAction::Done);
-    run.admit(
-        ScriptedStep::boxed("later", script, &log),
-        scope(1..2),
-        io.object(),
+    let mut worker = io.worker(
+        vec![
+            reading_unit("earlier", &log, 2),
+            ScriptedStep::boxed("later", script, &log),
+        ],
+        false,
     );
-    let Progress::Batch(batch) = run.advance()? else {
-        panic!("ready IO should wake the earlier root before the later root finishes");
-    };
-    assert_eq!(batch.root, RootId(0));
+    let first = io.next(&mut worker).transpose()?;
+    assert_eq!(
+        first.map(|batch| batch.len()),
+        Some(2),
+        "ready IO should wake the earlier unit before the later unit finishes"
+    );
     let later_visits = log
         .events()
         .iter()
         .filter(|event| event.as_str() == "compute later")
         .count();
-    assert!(later_visits > 0 && later_visits <= IO_POLL_INTERVAL);
+    assert!(later_visits > 0 && later_visits <= IO_POLL_INTERVAL + 1, "{later_visits}");
     Ok(())
 }

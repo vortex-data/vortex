@@ -11,6 +11,7 @@ use vortex_io::request::IoBatch;
 use vortex_io::request::IoConsumer;
 
 use crate::planning::morsel::Morsel;
+use crate::planning::unit::WorkRange;
 
 /// Logical position carried with work and output for future driver ordering policies.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,13 +50,11 @@ pub enum StepOutput {
     Continue,
     /// Requests the step publishes: fetches it needs, and optional hints.
     NeedsIO(IoBatch),
-    /// A child step, with the scope it is responsible for.
+    /// A child step, with the scope it is responsible for, reading the same object.
     Step(WorkScope, Box<dyn Step>),
-    /// A child step independent of this one, with the scope it is responsible for. The run
-    /// hands it to its owner as [`Progress::Spawn`](super::driver::Progress::Spawn) instead of
-    /// running it: the owner may run it anywhere, including on another thread, and this step
-    /// continues at once.
-    Spawn(WorkScope, Box<dyn Step>),
+    /// Finishes the step. The range is every unit it found: the worker queues them in place of
+    /// the step, where other workers may take them.
+    Expand(WorkRange),
     /// A morsel authorised to produce arrays for the scope.
     Morsel(WorkScope, Box<dyn Morsel>),
 }
@@ -64,7 +63,7 @@ pub enum StepOutput {
 ///
 /// It privately owns cursors, selections, and pending inputs. `compute()` advances CPU work
 /// when `state()` reports `NeedsCompute` and may produce one child, one IO batch, a checkpoint,
-/// or finish. A step moves between threads with the run that owns it.
+/// or finish. A step moves between threads with the worker that owns it, and is never shared.
 pub trait Step: IoConsumer + Send {
     /// Reports what the step needs next without doing work.
     fn state(&self) -> State;
@@ -80,7 +79,7 @@ impl fmt::Debug for StepOutput {
             Self::Continue => f.write_str("Continue"),
             Self::NeedsIO(batch) => f.debug_tuple("NeedsIO").field(batch).finish(),
             Self::Step(scope, _) => f.debug_tuple("Step").field(scope).finish(),
-            Self::Spawn(scope, _) => f.debug_tuple("Spawn").field(scope).finish(),
+            Self::Expand(range) => f.debug_tuple("Expand").field(range).finish(),
             Self::Morsel(scope, _) => f.debug_tuple("Morsel").field(scope).finish(),
         }
     }

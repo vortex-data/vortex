@@ -13,7 +13,6 @@ use vortex_io::session::IoSchedulerSessionExt;
 use vortex_session::VortexSession;
 
 use crate::analysis::referenced_field_paths;
-pub use crate::execution::ChunkStep;
 use crate::execution::FILTERED_ROWS_PER_CHUNK;
 pub use crate::execution::FilterPlans;
 use crate::execution::MAX_ROWS_PER_CHUNK;
@@ -22,6 +21,7 @@ pub use crate::execution::PruneNext;
 pub use crate::execution::PruneStep;
 use crate::execution::ROW_BLOCK_SIZE;
 pub use crate::execution::SegmentLocation;
+pub use crate::execution::parts_range;
 pub use crate::execution::cache::ScanCache;
 pub use crate::execution::cache::WeakScanCache;
 use crate::execution::io::ScanObject;
@@ -124,7 +124,7 @@ impl ScanBuilder {
 
     /// Initializes the source plan and plans the filter and the projection, from the file's cache
     /// where an earlier scan planned them already. Touches no segment. Lowering and optimizing a
-    /// wide file is real CPU, so a driver runs this where it runs compute.
+    /// wide file is real CPU, so a host runs this where it runs compute.
     pub fn prepare(self) -> VortexResult<PreparedScan> {
         let file = self.file;
         let cache = file.cache.unwrap_or_default();

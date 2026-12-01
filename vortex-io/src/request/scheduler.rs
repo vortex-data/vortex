@@ -344,9 +344,9 @@ impl IoScheduler {
             }
             match request.intent {
                 IoIntent::Fetch => {
-                    if !matches!(entry.state, EntryState::Wanted) {
-                        mailbox.hold(owner, u64::from(key.len()));
-                    }
+                    // A fetch's bytes count against its session from submission, so a worker
+                    // stops claiming before demand it has not dispatched grows without bound.
+                    mailbox.hold(owner, u64::from(key.len()));
                     if let EntryState::Held(result) = &entry.state {
                         mailbox.push(Completion {
                             owner,
@@ -495,11 +495,6 @@ impl State {
                 .get_mut(key)
                 .vortex_expect("a member is a demand entry");
             entry.state = EntryState::InFlight;
-            for fetch in &entry.fetches {
-                if let Some(mailbox) = self.sessions.get(&fetch.session) {
-                    mailbox.hold(fetch.owner, u64::from(key.len()));
-                }
-            }
             object.reindex(*key);
         }
         object.reads_in_flight += 1;
@@ -737,7 +732,8 @@ impl IoSession {
         }
     }
 
-    /// Bytes in flight for this session plus bytes delivered and not released.
+    /// Bytes this session fetches, from submission until their owners are released: wanted,
+    /// in flight, or delivered.
     pub fn bytes_held(&self) -> u64 {
         self.mailbox.inner.lock().held_total
     }

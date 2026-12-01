@@ -24,8 +24,10 @@
 
 pub mod analysis;
 pub mod arrays;
+pub mod exec;
 pub mod execution;
 pub mod plan;
+mod plan_scan;
 pub mod planning;
 pub mod prepare;
 pub mod row_mask;
@@ -57,6 +59,13 @@ use vortex_error::vortex_bail;
 use vortex_expr::Expression;
 use vortex_expr::root;
 use vortex_session::VortexSession;
+
+pub use crate::exec::ExhaustedFlag;
+pub use crate::exec::Progress;
+pub use crate::exec::RowLimit;
+pub use crate::exec::ScanExec;
+pub use crate::exec::ScanStream;
+pub use crate::plan_scan::PlanScan;
 
 /// A sendable stream of partitions.
 pub type PartitionStream = BoxStream<'static, VortexResult<PartitionRef>>;
@@ -209,7 +218,9 @@ impl Default for ScanRequest {
 /// A boxed data source scan.
 pub type DataSourceScanRef = Box<dyn DataSourceScan>;
 
-/// A data source scan produces partitions that can be executed to read data from the source.
+/// A data source scan, read either as partitions or as an opened [`ScanExec`].
+///
+/// An engine supports one of the two forms; the other returns an error.
 pub trait DataSourceScan: 'static + Send {
     /// The returned dtype of the scan.
     fn dtype(&self) -> &DType;
@@ -219,6 +230,22 @@ pub trait DataSourceScan: 'static + Send {
 
     /// Returns a stream of partitions to be processed.
     fn partitions(self: Box<Self>) -> PartitionStream;
+
+    /// One executor whose streams share the scan's work.
+    fn open(self: Box<Self>) -> VortexResult<ScanExec> {
+        vortex_bail!("this scan is read through its partitions, not opened")
+    }
+
+    /// At most `n` contiguous pieces that together return every row once. Reads nothing.
+    fn split(self: Box<Self>, n: NonZeroUsize) -> VortexResult<Vec<DataSourceScanRef>> {
+        let _ = n;
+        vortex_bail!("this scan is read through its partitions, not split")
+    }
+
+    /// An estimate of the rows the scan returns.
+    fn row_count(&self) -> Precision<u64> {
+        Precision::Absent
+    }
 }
 
 impl dyn DataSourceScan {

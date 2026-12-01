@@ -33,7 +33,7 @@ pub enum MorselOutput {
 ///
 /// `state()` is called before every `compute()`, and `compute()` only when `state()` is
 /// `NeedsCompute`. Batches preserve selected input-row order within and across calls. A morsel
-/// moves between threads with the run that owns it.
+/// moves between threads with the worker that owns it.
 pub trait Morsel: IoConsumer + Send {
     /// Reports what the morsel needs next without doing work.
     fn state(&self) -> State;

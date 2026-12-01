@@ -3,16 +3,14 @@
 
 //! The steps of a V2 scan, and the prepared plans they run.
 //!
-//! A [`PreparedScan`] holds a scan's plans over one file. An engine composes the steps over it
-//! and drives them: a [`PruneStep`] evaluates the filter's pruning plans over the scan's rows and
-//! emits the step it was built to continue into, with the rows they keep; a [`ChunkStep`]
-//! cuts those rows into chunks and spawns a `FilterStep` or a `ProjectionStep` per
-//! chunk; a filter step runs its chunk's conjuncts and emits a projection step for the rows
-//! that survive; a projection step emits one morsel per piece of its rows. A step only
-//! says what it needs, compute or reads; where either runs is the engine's driver's decision.
+//! A [`PreparedScan`] holds a scan's plans over one file. Its work is the range of its parts plan,
+//! from [`parts_range`]: a part's step is a [`PruneStep`] that evaluates the filter's pruning plans
+//! over the part's rows and expands into the part's chunks, over the rows they keep; a chunk's
+//! step is a `FilterStep` or a `ProjectionStep`; a filter step runs its chunk's conjuncts and
+//! emits a projection step for the rows that survive; a projection step emits one morsel per piece
+//! of its rows. A step only says what it needs, compute or reads; a worker decides when each runs.
 
 pub mod cache;
-pub mod driver;
 pub mod filter_expr;
 pub(crate) mod io;
 pub mod operator;
@@ -25,9 +23,11 @@ pub(crate) mod zone_map;
 mod adaptor;
 mod chunk;
 mod filter;
+mod parts;
 mod projection;
 mod prune;
 mod selection;
+mod units;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -38,7 +38,6 @@ pub use vortex_io::segments::SegmentLocation;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-pub use self::chunk::ChunkStep;
 pub(crate) use self::chunk::FILTERED_ROWS_PER_CHUNK;
 pub(crate) use self::chunk::MAX_ROWS_PER_CHUNK;
 pub(crate) use self::chunk::ROW_BLOCK_SIZE;
@@ -49,6 +48,7 @@ pub(crate) use self::chunk::rows_per_chunk;
 pub(crate) use self::chunk::scan_chunks;
 pub use self::filter::FilterPlans;
 use self::filter::FilterStep;
+pub use self::parts::parts_range;
 use self::projection::ProjectionStep;
 pub use self::prune::PruneNext;
 pub use self::prune::PruneStep;
@@ -86,7 +86,7 @@ pub struct PreparedScan {
     /// Whole values, such as dictionary values, shared by the chunks of this scan. Their plans
     /// always read the same complete row domain, independently of a chunk's selection.
     pub(crate) values: ValueCache,
-    /// The rows of one chunk, the unit of work a chunk step emits.
+    /// The rows of one chunk, the unit of a part's chunks plan.
     pub(crate) chunk_rows: usize,
 }
 
@@ -106,7 +106,7 @@ impl PreparedScan {
         self.filter.as_deref()
     }
 
-    /// The scheduler a driver submits the scan's reads to, through a session of its own.
+    /// The scheduler a worker submits the scan's reads to, through a session of its own.
     pub fn scheduler(&self) -> &Arc<IoScheduler> {
         self.object.scheduler()
     }

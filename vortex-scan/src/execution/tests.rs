@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
 
+use futures::TryStreamExt;
 use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
@@ -44,7 +45,7 @@ use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_functions::expr::dynamic;
 use vortex_io::request::IoIntent;
-use vortex_io::runtime::ReadDispatcher;
+use vortex_io::runtime::IoStream;
 use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
@@ -57,13 +58,17 @@ use crate::execution::*;
 use crate::plan::ConcatPlan;
 use crate::plan::PlanRef;
 use crate::plan::ZonedPlan;
-use crate::planning::driver::Batch;
-use crate::planning::driver::Progress;
-use crate::planning::driver::Run;
+use crate::exec::ExhaustedFlag;
+use crate::exec::RowLimit;
+use crate::execution::parts::ChunksPlan;
+use crate::execution::parts::parts_over;
+use crate::planning::tests::scripted::ScriptedUnits;
+use crate::planning::unit::WorkRange;
+use crate::planning::work::Work;
+use crate::planning::worker::Worker;
 use crate::planning::step::State;
 use crate::planning::step::Step;
 use crate::planning::step::StepOutput;
-use crate::planning::step::WorkScope;
 use crate::prepare::ScanBuilder;
 use crate::prepare::filtered_rows_per_chunk;
 use crate::row_idx::row_idx;
@@ -200,66 +205,27 @@ fn table_chunk(start: usize) -> VortexResult<ArrayRef> {
     .into_array())
 }
 
-/// Composes a scan's steps the way an engine does: the pruning plans first when there is a filter,
-/// continuing into the chunks of the rows they keep.
-fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Step> {
-    let chunks = {
-        let scan = Arc::clone(scan);
-        let rows = rows.clone();
-        move |kept: Option<Mask>| -> Box<dyn Step> {
-            let selection = scan.selection().clone();
-            Box::new(ChunkStep::new(scan, rows, selection, kept))
-        }
-    };
-    if scan.filter().is_some() {
-        Box::new(PruneStep::new(Arc::clone(scan), rows, Box::new(chunks)))
-    } else {
-        chunks(None)
-    }
+/// Runs `range` on one worker, returning its batches in row order.
+async fn drive(scan: &Arc<PreparedScan>, range: WorkRange) -> VortexResult<Vec<ArrayRef>> {
+    let work = Work::new(range, ExhaustedFlag::new());
+    let worker = Worker::new(work, scan.scheduler(), RowLimit::new(None), true);
+    IoStream::new(worker, Arc::clone(scan.scheduler()), TokioRuntime::current())
+        .try_collect()
+        .await
 }
 
-/// Performs the reads `run` waits for on the current runtime, then waits for one to complete.
-async fn wait(run: &mut Run, reads: &ReadDispatcher) -> VortexResult<()> {
-    reads.dispatch();
-    std::future::poll_fn(|cx| run.poll_completion(cx)).await
+/// A range of one unit whose step is `step`, reading `scan`'s object.
+fn one_step(scan: &Arc<PreparedScan>, step: Box<dyn Step>) -> WorkRange {
+    WorkRange::new(
+        Some(scan.object()),
+        Arc::new(ScriptedUnits::new(vec![step])),
+        0..1,
+    )
 }
 
-/// Runs `rows` of a prepared scan on one planning run, every spawned chunk admitted to it, and
-/// returns its batches in row order, each with the rows it stands for.
-async fn run_batches(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Vec<Batch>> {
-    let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), TokioRuntime::current());
-    let mut run = Run::new(scan.scheduler());
-    run.admit(
-        compose(scan, rows.clone()),
-        WorkScope {
-            file_ordinal: 0,
-            rows,
-        },
-        scan.object(),
-    );
-    let mut batches = Vec::new();
-    loop {
-        match run.advance()? {
-            Progress::Batch(batch) => batches.push(batch),
-            Progress::Spawn(scope, chunk) => {
-                run.admit(chunk, scope, scan.object());
-            }
-            Progress::RootDone(_) if run.live_roots() > 0 => {}
-            Progress::RootDone(_) | Progress::Idle => break,
-            Progress::Waiting => wait(&mut run, &reads).await?,
-        }
-    }
-    batches.sort_by_key(|batch| batch.scope.rows.start);
-    Ok(batches)
-}
-
-/// Runs `rows` of a prepared scan and returns its arrays.
+/// Runs `rows` of a prepared scan, part by part, and returns its arrays in row order.
 async fn run_rows(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Vec<ArrayRef>> {
-    Ok(run_batches(scan, rows)
-        .await?
-        .into_iter()
-        .map(|batch| batch.array)
-        .collect())
+    drive(scan, parts_over(Arc::clone(scan), rows)?).await
 }
 
 /// Prepares and runs a whole scan, returning its arrays.
@@ -614,17 +580,12 @@ async fn selected_split_scope_is_bounded_before_projection() -> VortexResult<()>
             .with_row_indices(StrictSortedBuffer::try_new(Buffer::from(vec![7, 2001]))?)
             .prepare()?,
     );
-    let mut chunks = ChunkStep::new(
-        Arc::clone(&scan),
-        scan.rows().clone(),
-        scan.selection().clone(),
-        None,
-    );
-    let StepOutput::Spawn(scope, _) = chunks.compute()? else {
+    let chunks = ChunksPlan::range(Arc::clone(&scan), scan.rows().clone(), None);
+    assert_eq!(chunks.len(), 1);
+    let Some((scope, _)) = chunks.plan.step(0) else {
         vortex_bail!("the selected rows were not planned");
     };
     assert_eq!(scope.rows, 7..2002);
-    assert!(matches!(chunks.compute()?, StepOutput::Done));
     Ok(())
 }
 
@@ -681,54 +642,32 @@ async fn pruned_rows_get_no_chunk(
             ))
             .prepare()?,
     );
-    let batches = run_batches(&scan, scan.rows().clone()).await?;
+    let batches = run_rows(&scan, scan.rows().clone()).await?;
     assert_eq!(
-        batches
-            .iter()
-            .map(|batch| batch.scope.rows.clone())
-            .collect::<Vec<_>>(),
-        expected.into_iter().collect::<Vec<_>>()
+        batches.iter().map(|batch| batch.len()).collect::<Vec<_>>(),
+        expected
+            .into_iter()
+            .map(|rows| usize::try_from(rows.end - rows.start))
+            .collect::<Result<Vec<_>, _>>()?
     );
     Ok(())
 }
 
 /// Runs only the pruning plans of `scan` over `rows`, returning the rows they kept.
 async fn prune(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Option<Mask>> {
-    let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), TokioRuntime::current());
     let kept = Arc::new(parking_lot::Mutex::new(None));
     let next = {
-        let scan = Arc::clone(scan);
         let kept = Arc::clone(&kept);
-        move |rows_kept: Option<Mask>| -> Box<dyn Step> {
+        move |rows_kept: Option<Mask>| {
             *kept.lock() = rows_kept;
-            let selection = scan.selection().clone();
-            Box::new(ChunkStep::new(scan, 0..0, selection, None))
+            Ok(StepOutput::Done)
         }
     };
-    let mut run = Run::new(scan.scheduler());
-    run.admit(
-        Box::new(PruneStep::new(
-            Arc::clone(scan),
-            rows.clone(),
-            Box::new(next),
-        )),
-        WorkScope {
-            file_ordinal: 0,
-            rows,
-        },
-        scan.object(),
-    );
-    loop {
-        match run.advance()? {
-            Progress::Batch(_) => vortex_bail!("pruning alone produced a batch"),
-            Progress::Spawn(scope, step) => {
-                run.admit(step, scope, scan.object());
-            }
-            Progress::RootDone(_) if run.live_roots() > 0 => {}
-            Progress::RootDone(_) | Progress::Idle => return Ok(kept.lock().take()),
-            Progress::Waiting => wait(&mut run, &reads).await?,
-        }
+    let step = Box::new(PruneStep::new(Arc::clone(scan), rows, Box::new(next)));
+    if !drive(scan, one_step(scan, step)).await?.is_empty() {
+        vortex_bail!("pruning alone produced a batch");
     }
+    Ok(kept.lock().take())
 }
 
 /// A scan whose filter is `ints > bound`, a dynamic comparison, over `chunks` table chunks whose
@@ -894,14 +833,12 @@ async fn unselective_dynamic_conjuncts_switch_off_until_their_value_changes(
         assert!(reads > unfiltered_reads);
     }
 
-    // A tightened bound is a new dynamic value, so the conjunct is evaluated again. It now
-    // rejects half the rows, so it stays switched on.
+    // A tightened bound is a new dynamic value, so the conjunct is evaluated again and rejects
+    // half the rows. A part claimed once it keeps every row of enough later chunks may skip it.
     bound.store(299_999, Ordering::Relaxed);
-    let (scan, rows, _) =
+    let (_, rows, _) =
         strings_scan(&session, &counted, &layout, shared, Some(&filter), skip).await?;
     assert_eq!(rows, all - 300_000);
-    let plans = scan.filter().expect("the scan has a filter");
-    assert!(!plans.is_switched_off(0));
     Ok(())
 }
 
@@ -1218,34 +1155,15 @@ async fn all_pruned_first_conjunct_short_circuits_second_conjunct_and_continuati
 
     let called = Arc::new(AtomicBool::new(false));
     let next = {
-        let scan = Arc::clone(&scan);
         let called = Arc::clone(&called);
-        move |_mask: Option<Mask>| -> Box<dyn Step> {
+        move |_mask: Option<Mask>| {
             called.store(true, Ordering::SeqCst);
-            let selection = scan.selection().clone();
-            Box::new(ChunkStep::new(scan, 0..0, selection, None))
+            Ok(StepOutput::Done)
         }
     };
-    let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), TokioRuntime::current());
-    let mut run = Run::new(scan.scheduler());
-    run.admit(
-        Box::new(PruneStep::new(Arc::clone(&scan), 0..16, Box::new(next))),
-        WorkScope {
-            file_ordinal: 0,
-            rows: 0..16,
-        },
-        scan.object(),
-    );
-    loop {
-        match run.advance()? {
-            Progress::Batch(_) => vortex_bail!("pruning alone produced a batch"),
-            Progress::Spawn(scope, step) => {
-                run.admit(step, scope, scan.object());
-            }
-            Progress::RootDone(_) if run.live_roots() > 0 => {}
-            Progress::RootDone(_) | Progress::Idle => break,
-            Progress::Waiting => wait(&mut run, &reads).await?,
-        }
+    let step = Box::new(PruneStep::new(Arc::clone(&scan), 0..16, Box::new(next)));
+    if !drive(&scan, one_step(&scan, step)).await?.is_empty() {
+        vortex_bail!("pruning alone produced a batch");
     }
     assert!(
         !called.load(Ordering::SeqCst),
@@ -1261,20 +1179,17 @@ fn prune_step_handles_unprunable_scans_and_prefetches_all_zone_maps() -> VortexR
         zoned_two_column_scan(Some(gt(get_item("a", root()), lit(5i32))), false, None)?;
     let kept = Arc::new(parking_lot::Mutex::new(Some(Mask::new_true(0))));
     let next = {
-        let scan = Arc::clone(&unprunable);
         let kept = Arc::clone(&kept);
         Box::new(move |mask| {
             *kept.lock() = mask;
-            let selection = scan.selection().clone();
-            Box::new(ChunkStep::new(scan, 0..0, selection, None)) as Box<dyn Step>
+            Ok(StepOutput::Continue)
         })
     };
     let mut step = PruneStep::new(Arc::clone(&unprunable), 0..16, next);
     assert_eq!(step.state(), State::NeedsCompute);
-    let StepOutput::Step(scope, _) = step.compute()? else {
+    let StepOutput::Continue = step.compute()? else {
         vortex_bail!("unprunable filter must continue immediately to next step");
     };
-    assert_eq!(scope.rows, 0..16);
     assert!(kept.lock().is_none());
     assert_eq!(store.requests(), 0);
 

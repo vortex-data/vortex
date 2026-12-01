@@ -24,10 +24,12 @@ use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::lit;
 use vortex_expr::root;
+use vortex_io::runtime::IoStream;
 use vortex_io::session::RuntimeSessionExt;
 
 use super::*;
-use crate::execution::driver::ScanDriver;
+use crate::DataSourceScan;
+use crate::PlanScan;
 use crate::plan::LazyPlanRef;
 use crate::row_idx::row_idx;
 use crate::source::ScanSource;
@@ -68,8 +70,12 @@ async fn builder_dtype_tracks_projection_and_row_range_clamps_inverted_bounds() 
         .with_row_offset(42)
         .with_row_indices(StrictSortedBuffer::try_new(Buffer::from(vec![1u64, 4]))?);
     assert_eq!(nonempty.dtype(), row_idx_proj.dtype());
-    let batches: Vec<_> = ScanDriver::new(session.handle(), 1, true)
-        .run(nonempty)
+    let prepared = nonempty.prepare()?;
+    let scheduler = Arc::clone(prepared.scheduler());
+    let stream = Box::new(PlanScan::prepared(prepared)?.with_ordered(true))
+        .open()?
+        .stream();
+    let batches: Vec<_> = IoStream::new(stream, scheduler, session.handle())
         .try_collect()
         .await?;
     let actual = ChunkedArray::try_new(batches, row_idx_proj.dtype().clone())?.into_array();

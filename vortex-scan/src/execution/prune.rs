@@ -29,16 +29,15 @@ use crate::plan::PlanRef;
 use crate::planning::step::State;
 use crate::planning::step::Step;
 use crate::planning::step::StepOutput;
-use crate::planning::step::WorkScope;
 
-/// The step a prune step continues into, given the rows pruning kept, or `None` when
-/// no pruning plan ran.
-pub type PruneNext = Box<dyn FnOnce(Option<Mask>) -> Box<dyn Step> + Send>;
+/// What a prune step finishes with, given the rows pruning kept, or `None` when no pruning plan
+/// ran.
+pub type PruneNext = Box<dyn FnOnce(Option<Mask>) -> VortexResult<StepOutput> + Send>;
 
-/// Evaluates the filter's pruning plans over the scan's rows and emits the step it was
-/// built to continue into, with the rows no plan pruned. The zone maps are the only reads,
-/// started together. Rows every plan prunes end the scan here: nothing is emitted. A filter
-/// without pruning plans emits the next step at once.
+/// Evaluates the filter's pruning plans over its rows and finishes with what it was built to
+/// continue into, given the rows no plan pruned. The zone maps are the only reads, started
+/// together. Rows every plan prunes end the step here with `Done`. A filter without pruning
+/// plans continues at once.
 pub struct PruneStep {
     scan: Arc<PreparedScan>,
     rows: Range<u64>,
@@ -59,11 +58,15 @@ pub struct PruneStep {
 
 impl PruneStep {
     /// The step of `scan`'s filter's pruning plans over `rows`, continuing into `next`.
+    ///
+    /// Which plans prune depends on the size of the whole scan, not of `rows`, so every part of a
+    /// scan prunes with the same plans.
     pub fn new(scan: Arc<PreparedScan>, rows: Range<u64>, next: PruneNext) -> Self {
+        let scan_rows = scan.rows().end - scan.rows().start;
         let pruning: Vec<_> = scan
             .filter
             .iter()
-            .flat_map(|filter| filter.pruning_over(rows.end - rows.start).cloned())
+            .flat_map(|filter| filter.pruning_over(scan_rows).cloned())
             .collect();
         let len = usize::try_from(rows.end - rows.start).unwrap_or(usize::MAX);
         Self {
@@ -173,7 +176,7 @@ impl Step for PruneStep {
             self.active = Some(ScanAdaptor::new(scan, Arc::clone(&self.scan.segments)));
             return Ok(StepOutput::Continue);
         }
-        // Every pruning plan has run: the step this one continues into gets the kept rows.
+        // Every pruning plan has run: what this step continues into gets the kept rows.
         self.done = true;
         tracing::debug!(
             row_start = self.rows.start,
@@ -188,12 +191,6 @@ impl Step for PruneStep {
         let kept = self
             .pruned
             .then(|| std::mem::replace(&mut self.mask, Mask::new_true(0)));
-        Ok(StepOutput::Step(
-            WorkScope {
-                file_ordinal: 0,
-                rows: self.rows.clone(),
-            },
-            next(kept),
-        ))
+        next(kept)
     }
 }
