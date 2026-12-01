@@ -487,8 +487,11 @@ impl ArrayKernels {
         self.push_execute_parent(parent, child_id, &[kernel]);
     }
 
-    /// Register [`ScalarFnVTable::supports`] of `scalar_fn`: the arguments its own `execute`
-    /// handles, beside those its execute-parent kernels declare.
+    /// Registers the dtype support declared by [`ScalarFnVTable::supports`].
+    ///
+    /// A scalar function can handle arguments in its own execution code without a parent
+    /// kernel. This registration makes that path visible to [`Self::supports`] alongside
+    /// the declarations collected when execute-parent kernels are registered.
     pub fn register_scalar_fn_supports<F: ScalarFnVTable>(&self, scalar_fn: F) {
         let id = ScalarFnVTable::id(&scalar_fn);
         self.push_supports(id, Arc::new(ScalarFnSupports(scalar_fn)));
@@ -527,16 +530,16 @@ impl ArrayKernels {
             .contains_key(&hash_fn_id(parent, child))
     }
 
-    /// Returns whether `parent` can execute children of these dtypes, one per slot.
+    /// Returns whether a registered declaration supports `parent` with one dtype per child slot.
     ///
-    /// Every support declaration lives in one map on the session, keyed by parent id: those of
-    /// the execute-parent kernels, registered with them, and those of scalar functions,
-    /// registered with [`Self::register_scalar_fn_supports`]. The children are supported if any
-    /// declaration for the parent says so.
+    /// Use this during planning when only the child dtypes are known. The session considers
+    /// kernels for the first child's canonical encoding and declarations registered through
+    /// [`Self::register_scalar_fn_supports`]. If no declaration covers the dtypes, this returns
+    /// `false` even if an execution path exists. A path that declares support can still fail
+    /// on specific values, such as when a cast overflows.
     ///
-    /// `parent` is anything that converts into its vtable and data, without children: a bound
-    /// scalar function, which is the `ScalarFn` encoding bound to it, or an existing array. So
-    /// both of these ask the declarations for `Cast`:
+    /// `parent` can be an existing array or a bound scalar function. Both forms query the
+    /// same declarations for `Cast`.
     ///
     /// ```ignore
     /// kernels.supports(&Cast.bind(target), &[source]);

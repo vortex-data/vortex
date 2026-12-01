@@ -148,6 +148,8 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
 
     /// Compute the return [`DType`] of the expression if evaluated over the given input types.
     ///
+    /// See [`ScalarFnRef::return_dtype`] for how type inference relates to execution support.
+    ///
     /// # Preconditions
     ///
     /// The length of `args` must match the [`Arity`] of this function. Callers are responsible
@@ -156,12 +158,12 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     /// violated.
     fn return_dtype(&self, options: &Self::Options, args: &[DType]) -> VortexResult<DType>;
 
-    /// Returns whether this function's own [`execute`](Self::execute) handles arguments of these
-    /// dtypes, beside what its execute-parent kernels declare.
+    /// Declares which argument dtypes this function handles through its own execution code.
     ///
-    /// Register it with
-    /// [`ArrayKernels::register_scalar_fn_supports`](crate::optimizer::kernels::ArrayKernels::register_scalar_fn_supports),
-    /// which puts it in the session's one map of support declarations.
+    /// When installing a function that overrides this method, call
+    /// [`ArrayKernels::register_scalar_fn_supports`] to expose the declaration to the session.
+    ///
+    /// [`ArrayKernels::register_scalar_fn_supports`]: crate::optimizer::kernels::ArrayKernels::register_scalar_fn_supports
     fn supports(&self, _options: &Self::Options, _args: &[DType]) -> bool {
         false
     }
