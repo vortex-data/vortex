@@ -464,6 +464,8 @@ mod tests {
     use crate::sequence::SequentialArrayStreamExt;
     use crate::session::LayoutSession;
 
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
     #[rstest]
     #[case::variant(DType::Variant(Nullability::Nullable))]
     #[case::variant_in_struct(DType::Struct(
@@ -471,11 +473,10 @@ mod tests {
         Nullability::NonNullable,
     ))]
     fn zone_maps_hold_no_variant_state(#[case] dtype: DType) -> VortexResult<()> {
-        let session = VortexSession::empty().with::<LayoutSession>();
         let accumulator = AggregateStatsAccumulator::try_new(
             &dtype,
             NonZeroUsize::MIN,
-            &default_zoned_aggregate_fns(&dtype, &session),
+            &default_zoned_aggregate_fns(&dtype),
         )?;
         for aggregate_fn in accumulator.aggregate_fns().iter() {
             let state = aggregate_state_dtype(&dtype, aggregate_fn).vortex_expect("kept state");
