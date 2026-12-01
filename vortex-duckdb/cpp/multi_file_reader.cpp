@@ -5,6 +5,7 @@
 #include "error.hpp"
 #include "table_function.h"
 #include "vortex_duckdb.h"
+#include "file_system.h"
 #include "vortex.h"
 
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
@@ -412,14 +413,32 @@ AsyncResult VortexBaseReader::Scan(ClientContext &context,
     const void *const ffi_global = global.ffi_global_state->DataPtr();
     void *const ffi_local = local.ffi_local_state->DataPtr();
     const void *const ffi_file_ptr = ffi_file->DataPtr();
-    const bool has_more_data = duckdb_reader_scan(ffi_file_ptr, ffi_global, ffi_local, ffi_chunk, &error);
+    vector<unique_ptr<AsyncTask>> tasks;
+    const duckdb_vx_scan_status status =
+        duckdb_reader_scan(ffi_file_ptr,
+                           ffi_global,
+                           ffi_local,
+                           ffi_chunk,
+                           reinterpret_cast<duckdb_vx_async_tasks>(&tasks),
+                           &error);
     if (error) {
         throw InvalidInputException(IntoErrString(error));
     }
-    if (!local.join_filters.empty() && has_more_data) {
-        ApplyJoinFilters(local.join_filters, chunk);
+    switch (status) {
+    case DUCKDB_VX_SCAN_FINISHED:
+        return SourceResultType::FINISHED;
+    case DUCKDB_VX_SCAN_HAVE_MORE_OUTPUT:
+        if (!local.join_filters.empty()) {
+            ApplyJoinFilters(local.join_filters, chunk);
+        }
+        return SourceResultType::HAVE_MORE_OUTPUT;
+    case DUCKDB_VX_SCAN_BLOCKED_ON_READS:
+        // The reads run on the async pool, so a wait on the regular pool never holds them up.
+        return AsyncResult(std::move(tasks), TaskSchedulerType::ASYNC);
+    case DUCKDB_VX_SCAN_BLOCKED_ON_WAIT:
+        return AsyncResult(std::move(tasks), TaskSchedulerType::REGULAR);
     }
-    return has_more_data ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
+    throw InternalException("unknown Vortex scan status");
 }
 
 void VortexReaderInterface::GetVirtualColumns(ClientContext &,

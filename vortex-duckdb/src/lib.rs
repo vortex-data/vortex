@@ -30,6 +30,7 @@ pub mod duckdb;
 mod exporter;
 mod ffi;
 mod file_reader;
+mod native_io;
 mod projection;
 mod table_function;
 
@@ -76,6 +77,24 @@ pub fn set_scan_v2(enabled: bool) {
 /// Whether scans initialized now use the V2 scan executor.
 pub fn scan_v2() -> bool {
     SCAN_V2.load(Ordering::Relaxed)
+}
+
+/// Whether V2 scans perform their reads as DuckDB async tasks through DuckDB's file system, rather
+/// than on Vortex's runtime through `IoStream`. On by default; set `VORTEX_DUCKDB_IO=stream` to
+/// read through `IoStream` instead.
+static NATIVE_IO: LazyLock<AtomicBool> = LazyLock::new(|| {
+    AtomicBool::new(std::env::var("VORTEX_DUCKDB_IO").map_or(true, |io| io != "stream"))
+});
+
+/// Selects how V2 scans initialized from now on read: as DuckDB async tasks when `enabled`, else
+/// through `IoStream`.
+pub fn set_native_io(enabled: bool) {
+    NATIVE_IO.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether V2 scans initialized now read as DuckDB async tasks.
+pub fn native_io() -> bool {
+    NATIVE_IO.load(Ordering::Relaxed)
 }
 
 // Duckdb's logger requires a *Context as first argument which

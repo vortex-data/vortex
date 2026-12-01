@@ -16,6 +16,7 @@ header = """
 // clang-format off
 
 #include "duckdb.h"
+#include "file_system.h"
 """
 
 trailer = """

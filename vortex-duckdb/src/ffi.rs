@@ -39,6 +39,7 @@ use crate::duckdb::Value;
 use crate::duckdb::try_or;
 use crate::duckdb::try_or_null;
 use crate::file_reader::OpenFileReader;
+use crate::file_reader::ReaderScan;
 use crate::file_reader::can_get_partition_stats;
 use crate::file_reader::footer_get_cached;
 use crate::file_reader::footer_get_statistics;
@@ -49,6 +50,9 @@ use crate::file_reader::reader_initialize;
 use crate::file_reader::reader_open;
 use crate::file_reader::reader_scan;
 use crate::file_reader::reader_try_initialize_scan;
+use crate::native_io::DuckDbReadTask;
+use crate::native_io::IoWait;
+use crate::native_io::LatchTask;
 use crate::table_function::BindState;
 use crate::table_function::Cardinality;
 use crate::table_function::GlobalState;
@@ -371,20 +375,75 @@ pub unsafe extern "C-unwind" fn duckdb_reader_try_initialize_scan(
     reader_try_initialize_scan(file, local)
 }
 
+/// Scans the next chunk. When the scan is blocked, the chunk is untouched and the tasks it waits
+/// on are pushed to `tasks`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_reader_scan(
     file: *const c_void,
     global: *const c_void,
     local: *mut c_void,
     chunk: cpp::duckdb_data_chunk,
+    tasks: cpp::duckdb_vx_async_tasks,
     error: *mut cpp::duckdb_vx_error,
-) -> bool {
+) -> cpp::duckdb_vx_scan_status {
     // The local state holds the scan state of its current file, so the file is not needed.
     let _ = file;
     let global = unsafe { global.cast::<GlobalState>().as_ref() }.vortex_expect("null pointer");
     let local = unsafe { local.cast::<LocalState>().as_mut() }.vortex_expect("null pointer");
     let chunk = unsafe { DataChunk::borrow_mut(chunk) };
-    try_or(error, || reader_scan(global, local, chunk))
+    let scan = match reader_scan(global, local, chunk) {
+        Ok(scan) => {
+            unsafe { error.write(ptr::null_mut()) };
+            scan
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            unsafe { error.write(cpp::duckdb_vx_error_create(msg.as_ptr().cast(), msg.len())) };
+            return cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED;
+        }
+    };
+    match scan {
+        ReaderScan::Finished => cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED,
+        ReaderScan::HaveMoreOutput => cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_HAVE_MORE_OUTPUT,
+        ReaderScan::Blocked(IoWait::Reads(reads)) => {
+            for read in reads {
+                let io_size = read.io_size();
+                push_io_task(tasks, IoTask::Read(read), io_size);
+            }
+            cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_BLOCKED_ON_READS
+        }
+        ReaderScan::Blocked(IoWait::Latch(latch)) => {
+            push_io_task(tasks, IoTask::Latch(latch), 0);
+            cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_BLOCKED_ON_WAIT
+        }
+    }
+}
+
+/// A task of a blocked scan, owned by DuckDB until it frees it.
+enum IoTask {
+    Read(DuckDbReadTask),
+    Latch(LatchTask),
+}
+
+fn push_io_task(tasks: cpp::duckdb_vx_async_tasks, task: IoTask, io_size: u64) {
+    let task = Box::into_raw(Box::new(task));
+    unsafe { cpp::duckdb_vx_async_tasks_push(tasks, task.cast(), io_size) };
+}
+
+/// Runs a task that [`duckdb_reader_scan`] pushed. A failed read fails the scans waiting on it,
+/// not the task.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_io_task_execute(task: *mut c_void) {
+    match unsafe { task.cast::<IoTask>().as_mut() }.vortex_expect("null pointer") {
+        IoTask::Read(read) => read.execute(),
+        IoTask::Latch(latch) => latch.execute(),
+    }
+}
+
+/// Frees a task that [`duckdb_reader_scan`] pushed. A read that never ran fails.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_io_task_free(task: *mut c_void) {
+    drop(unsafe { Box::from_raw(task.cast::<IoTask>()) });
 }
 
 #[unsafe(no_mangle)]

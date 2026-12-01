@@ -64,6 +64,8 @@ mod spatial_loader {
 pub(crate) use spatial_loader::load_spatial;
 
 #[cfg(test)]
+mod native_io_test;
+#[cfg(test)]
 mod s3_test;
 #[cfg(all(test, duckdb_release))]
 mod spatial_pushdown_test;
