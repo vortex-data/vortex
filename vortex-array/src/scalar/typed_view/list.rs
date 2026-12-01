@@ -185,7 +185,13 @@ impl<'a> ListScalar<'a> {
         })
     }
 
-    /// Casts the list to the target [`DType`].
+    /// Test helper that casts using positional struct matching.
+    #[cfg(test)]
+    pub(crate) fn cast(&self, dtype: &DType) -> VortexResult<Scalar> {
+        self.cast_with_mode(dtype, StructCastMode::ByPosition)
+    }
+
+    /// Casts the list to the target [`DType`] using `mode` for nested struct fields.
     ///
     /// # Panics
     ///
@@ -194,12 +200,6 @@ impl<'a> ListScalar<'a> {
     ///
     /// [`List`]: DType::List
     /// [`FixedSizeList`]: DType::FixedSizeList
-    /// Casts this list scalar to another list dtype using positional struct matching.
-    #[cfg(test)]
-    pub(crate) fn cast(&self, dtype: &DType) -> VortexResult<Scalar> {
-        self.cast_with_mode(dtype, StructCastMode::ByPosition)
-    }
-
     pub(crate) fn cast_with_mode(
         &self,
         dtype: &DType,

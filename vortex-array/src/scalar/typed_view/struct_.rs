@@ -26,6 +26,7 @@ use crate::dtype::StructFields;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
 use crate::scalar::StructCastMode;
+use crate::scalar_fn::builtin::cast::check_extension_cast_with_mode;
 
 /// A scalar value representing a struct with named fields.
 ///
@@ -233,6 +234,7 @@ impl<'a> StructScalar<'a> {
         let own_st = self.struct_fields();
 
         let Some(fs) = self.fields else {
+            check_extension_cast_with_mode(self.dtype(), dtype, mode)?;
             check_struct_cast_dtypes(self.dtype(), dtype, mode)?;
             return Scalar::try_new(dtype.clone(), None);
         };
@@ -246,43 +248,11 @@ impl<'a> StructScalar<'a> {
                         st.fields().len()
                     );
                 }
-
-                fs.iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        Scalar::try_new(
-                            own_st
-                                .field_by_index(i)
-                                .vortex_expect("Iterating over scalar fields"),
-                            f.clone(),
-                        )?
-                        .cast_with_mode(
-                            &st.field_by_index(i)
-                                .vortex_expect("Iterating over scalar fields"),
-                            mode,
-                        )
-                        .map(|s| s.into_value())
-                    })
-                    .collect::<VortexResult<Vec<_>>>()?
+                Self::cast_fields_by_position(own_st, st, fs, mode)?
             }
-            StructCastMode::ByName if own_st.names() == st.names() => fs
-                .iter()
-                .enumerate()
-                .map(|(i, f)| {
-                    Scalar::try_new(
-                        own_st
-                            .field_by_index(i)
-                            .vortex_expect("Iterating over scalar fields"),
-                        f.clone(),
-                    )?
-                    .cast_with_mode(
-                        &st.field_by_index(i)
-                            .vortex_expect("Iterating over scalar fields"),
-                        mode,
-                    )
-                    .map(|s| s.into_value())
-                })
-                .collect::<VortexResult<Vec<_>>>()?,
+            StructCastMode::ByName if own_st.names() == st.names() => {
+                Self::cast_fields_by_position(own_st, st, fs, mode)?
+            }
             StructCastMode::ByName => map_struct_cast_fields(own_st, st)
                 .into_iter()
                 .zip(st.fields())
@@ -306,6 +276,31 @@ impl<'a> StructScalar<'a> {
                 .collect::<VortexResult<Vec<_>>>()?,
         };
         Scalar::try_new(dtype.clone(), Some(ScalarValue::Tuple(fields)))
+    }
+
+    fn cast_fields_by_position(
+        own_st: &StructFields,
+        st: &StructFields,
+        fs: &[Option<ScalarValue>],
+        mode: StructCastMode,
+    ) -> VortexResult<Vec<Option<ScalarValue>>> {
+        fs.iter()
+            .enumerate()
+            .map(|(i, f)| {
+                Scalar::try_new(
+                    own_st
+                        .field_by_index(i)
+                        .vortex_expect("Iterating over scalar fields"),
+                    f.clone(),
+                )?
+                .cast_with_mode(
+                    &st.field_by_index(i)
+                        .vortex_expect("Iterating over scalar fields"),
+                    mode,
+                )
+                .map(|s| s.into_value())
+            })
+            .collect()
     }
 
     /// Projects this struct scalar to include only the specified fields.
@@ -490,6 +485,7 @@ mod tests {
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::ConstantArray;
+    use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
@@ -927,18 +923,17 @@ mod tests {
         assert_eq!(named_fields, vec![Scalar::from(2_i64), Scalar::from(1_i64)]);
 
         // ConstantArray and StructArray casts agree with ByName.
+        let expected_arr = ConstantArray::new(named_swapped, 1).into_array();
         let const_cast = ConstantArray::new(src.clone(), 1)
             .into_array()
-            .cast(swapped_dtype.clone())?
-            .execute_scalar(0, &mut ctx)?;
-        assert_eq!(const_cast, named_swapped);
+            .cast(swapped_dtype.clone())?;
+        assert_arrays_eq!(const_cast, expected_arr, &mut ctx);
         let struct_cast = ConstantArray::new(src.clone(), 1)
             .into_array()
             .execute::<Canonical>(&mut ctx)?
             .into_array()
-            .cast(swapped_dtype)?
-            .execute_scalar(0, &mut ctx)?;
-        assert_eq!(struct_cast, named_swapped);
+            .cast(swapped_dtype)?;
+        assert_arrays_eq!(struct_cast, expected_arr, &mut ctx);
 
         // Same-width rename: ByPosition renames in place, ByName drops old and fills new nulls.
         let renamed_dtype = DType::struct_(
@@ -1068,9 +1063,12 @@ mod tests {
             .into_array()
             .execute::<Canonical>(&mut ctx)?
             .into_array()
-            .cast(dup_dst_dtype)?
-            .execute_scalar(0, &mut ctx)?;
-        assert_eq!(dup_arr, dup_scalar);
+            .cast(dup_dst_dtype)?;
+        assert_arrays_eq!(
+            dup_arr,
+            ConstantArray::new(dup_scalar, 1).into_array(),
+            &mut ctx
+        );
 
         // An extra non-nullable occurrence of an existing name is an added field in ByName,
         // while ByPosition matches all 3 fields by index.
@@ -1257,6 +1255,12 @@ mod tests {
 
         // ByPosition pairs field 0 (Timestamp -> i64), which violates extension cast rules.
         assert!(src_null.cast(&target).is_err());
+        assert!(
+            src_null
+                .as_struct()
+                .cast_with_mode(&target, StructCastMode::ByPosition)
+                .is_err()
+        );
 
         // ByName drops "a" and adds nullable "x", so no extension value is reinterpreted.
         let cast_named = src_null.cast_with_mode(&target, StructCastMode::ByName)?;

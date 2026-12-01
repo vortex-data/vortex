@@ -138,7 +138,13 @@ impl<'a> MapScalar<'a> {
         self.entries().map(|(_, value)| value)
     }
 
-    /// Casts this map scalar to another map dtype.
+    /// Test helper that casts using positional struct matching.
+    #[cfg(test)]
+    pub(crate) fn cast(&self, dtype: &DType) -> VortexResult<Scalar> {
+        self.cast_with_mode(dtype, StructCastMode::ByPosition)
+    }
+
+    /// Casts this map scalar to another map dtype using `mode` for nested struct fields.
     ///
     /// # Errors
     ///
@@ -146,11 +152,6 @@ impl<'a> MapScalar<'a> {
     /// target claims sorted keys when this scalar's dtype does not make that assertion. Also
     /// returns an error for direct null-map casts; callers should use [`Scalar::cast`] so null
     /// handling and sortedness checks stay centralized.
-    #[cfg(test)]
-    pub(crate) fn cast(&self, dtype: &DType) -> VortexResult<Scalar> {
-        self.cast_with_mode(dtype, StructCastMode::ByPosition)
-    }
-
     pub(crate) fn cast_with_mode(
         &self,
         dtype: &DType,
