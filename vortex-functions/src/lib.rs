@@ -123,6 +123,9 @@ pub fn initialize(session: &VortexSession) {
     session
         .kernels()
         .register_scalar_fn_supports(list_sum::ListSum);
+    session
+        .kernels()
+        .register_scalar_fn_supports(ext_storage::ExtStorage);
 }
 
 /// A scalar function has a negative cost if applying it to an array and
