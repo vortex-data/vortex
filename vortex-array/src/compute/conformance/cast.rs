@@ -6,6 +6,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 
 use crate::ArrayRef;
+use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::RecursiveCanonical;
@@ -223,9 +224,14 @@ fn test_cast_to_primitive(
     test_round_trip: bool,
     ctx: &mut ExecutionCtx,
 ) {
-    let out_of_range = (0..array.len())
+    let canonical = array
+        .clone()
+        .execute::<Canonical>(ctx)
+        .vortex_expect("canonical execution should succeed in conformance test")
+        .into_array();
+    let out_of_range = (0..canonical.len())
         .map(|idx| {
-            array
+            canonical
                 .execute_scalar(idx, ctx)
                 .vortex_expect("scalar_at should succeed in conformance test")
         })
