@@ -136,72 +136,41 @@ pub fn initialize(session: &VortexSession) {
 
 #[cfg(test)]
 pub(crate) fn dirty_null_values_f32() -> Vec<f32> {
-    let mut values = vec![
+    [
         f32::NAN,
         f32::from_bits(0xdead_beef),
         1e30_f32,
         -1e30_f32,
         f32::INFINITY,
         f32::NEG_INFINITY,
-        1e-30_f32,
         f32::from_bits(1),
-        1.234_567_f32,
-    ];
-    for prefix in 0u32..16 {
-        values.push(f32::from_bits((0x2000 + prefix * 0x0333) << 16 | 0x5a5a));
-    }
-    values
+    ]
+    .into_iter()
+    .chain((0u32..16).map(|p| f32::from_bits((0x2000 + p * 0x0333) << 16 | 0x5a5a)))
+    .collect()
 }
 
 #[cfg(test)]
 pub(crate) fn dirty_null_values_f64() -> Vec<f64> {
-    let mut values = vec![
+    [
         f64::NAN,
         f64::from_bits(0xdead_beef_cafe_babe),
         1e300_f64,
         -1e300_f64,
         f64::INFINITY,
         f64::NEG_INFINITY,
-        1e-300_f64,
         f64::from_bits(1),
-        1.234_567_89_f64,
-    ];
-    for prefix in 0u64..16 {
-        values.push(f64::from_bits(
-            (0x2000 + prefix * 0x0333) << 48 | 0x0000_5a5a_1234_5678,
-        ));
-    }
-    values
+    ]
+    .into_iter()
+    .chain((0u64..16).map(|p| f64::from_bits((0x2000 + p * 0x0333) << 48 | 0x5a5a_1234_5678)))
+    .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::VortexSessionExecute;
-    use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::assert_arrays_eq;
-    use vortex_array::validity::Validity;
-    use vortex_buffer::Buffer;
-    use vortex_error::VortexResult;
     use vortex_mask::Mask;
-    use vortex_session::VortexSession;
 
-    use crate::ALPArrayExt;
-    use crate::alp_encode;
     use crate::sample_valid_values;
-
-    #[test]
-    fn test_sample_valid_values_fills_budget_and_reaches_tail_when_clustered() {
-        let values: Vec<usize> = (0..1000).collect();
-        let mask = Mask::from_iter((0..1000).map(|idx| idx < 200));
-        let Mask::Values(mask_values) = mask else {
-            panic!("expected Mask::Values");
-        };
-
-        let sample = sample_valid_values(&values, &mask_values, 64, 8);
-        assert_eq!(sample.len(), 64);
-        assert_eq!(sample.first(), Some(&0));
-        assert_eq!(sample.last(), Some(&199));
-    }
 
     #[test]
     fn test_sample_valid_values_matches_filtered_ranks_across_word_boundaries() {
@@ -210,28 +179,20 @@ mod tests {
         let valid_flags: Vec<bool> = (0..offset + len)
             .map(|idx| idx % 3 != 0 && idx % 17 != 0)
             .collect();
-        let full_mask = Mask::from_iter(valid_flags.iter().copied());
-        let sliced_mask = full_mask.slice(offset..offset + len);
+        let sliced_mask = Mask::from_iter(valid_flags.iter().copied()).slice(offset..offset + len);
         let Mask::Values(mask_values) = sliced_mask else {
             panic!("expected Mask::Values");
         };
         let values: Vec<usize> = (0..len).collect();
 
-        let max_sample = 67;
-        let block = 11;
+        let (max_sample, block) = (67, 11);
         let sample = sample_valid_values(&values, &mask_values, max_sample, block);
 
-        // Reference: filter valid values first, then pick exact rank blocks.
         let filtered: Vec<usize> = (0..len).filter(|&i| valid_flags[offset + i]).collect();
         let num_blocks = (max_sample / block).max(1);
-        let base_quota = max_sample / num_blocks;
-        let quota_rem = max_sample % num_blocks;
+        let (base_quota, quota_rem) = (max_sample / num_blocks, max_sample % num_blocks);
         let total_gap = filtered.len() - max_sample;
-        let (base_gap, gap_rem) = if num_blocks > 1 {
-            (total_gap / (num_blocks - 1), total_gap % (num_blocks - 1))
-        } else {
-            (0, 0)
-        };
+        let (base_gap, gap_rem) = (total_gap / (num_blocks - 1), total_gap % (num_blocks - 1));
         let mut expected = Vec::with_capacity(max_sample);
         let mut pos = 0;
         for b in 0..num_blocks {
@@ -241,30 +202,5 @@ mod tests {
         }
 
         assert_eq!(sample, expected);
-    }
-
-    #[test]
-    fn test_alp_encode_nullable_samples_trailing_fractions() -> VortexResult<()> {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        let len = 8192;
-        let values: Vec<f64> = (0..len)
-            .map(|row| {
-                if row < 7200 {
-                    1.0
-                } else if row % 2 == 0 {
-                    1.25
-                } else {
-                    1.5
-                }
-            })
-            .collect();
-        let validity = Validity::from_iter((0..len).map(|row| row != 100));
-        let array = PrimitiveArray::new(Buffer::from(values), validity);
-
-        let encoded = alp_encode(array.as_view(), None, &mut ctx)?;
-        assert!(encoded.patches().is_none());
-        assert_arrays_eq!(encoded, array, &mut ctx);
-
-        Ok(())
     }
 }

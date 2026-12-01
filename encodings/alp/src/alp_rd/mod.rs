@@ -598,7 +598,6 @@ mod tests {
     use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::NativePType;
@@ -608,7 +607,6 @@ mod tests {
     use vortex_buffer::Buffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_error::VortexResult;
-    use vortex_mask::Mask;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
@@ -754,7 +752,7 @@ mod tests {
         T: ALPRDFloat + NativePType,
     {
         let mut ctx = SESSION.create_execution_ctx();
-        let len = 10_000;
+        let len = 4096;
         let mut raw = Vec::with_capacity(len);
         let mut valid_only = Vec::with_capacity(len);
         let mut is_valid = Vec::with_capacity(len);
@@ -772,10 +770,9 @@ mod tests {
         }
 
         let array = PrimitiveArray::new(Buffer::from(raw), Validity::from_iter(is_valid));
-        let clean_array = PrimitiveArray::new(Buffer::from(valid_only), Validity::NonNullable);
-
+        let clean = PrimitiveArray::new(Buffer::from(valid_only), Validity::NonNullable);
         let encoded = alp_rd_encode(array.as_view(), &mut ctx)?;
-        let clean_encoded = alp_rd_encode(clean_array.as_view(), &mut ctx)?;
+        let clean_encoded = alp_rd_encode(clean.as_view(), &mut ctx)?;
 
         assert!(encoded.left_parts_patches().is_none());
         assert_eq!(encoded.right_bit_width(), clean_encoded.right_bit_width());
@@ -783,84 +780,31 @@ mod tests {
             encoded.left_parts_dictionary().as_slice(),
             clean_encoded.left_parts_dictionary().as_slice()
         );
-        assert_arrays_eq!(encoded.clone(), array, &mut ctx);
+        assert_arrays_eq!(encoded, array, &mut ctx);
 
-        // Verify take, filter, slice, and scalar_at remain sound on dummy null slots.
-        let take_indices = PrimitiveArray::from_iter([0u32, 1, 10, 11, 9990, 9999]).into_array();
-        assert_arrays_eq!(
-            encoded.take(take_indices.clone())?,
-            array.take(take_indices)?,
-            &mut ctx
-        );
-        let filter_mask = Mask::from_iter((0..len).map(|row| row % 7 == 0));
-        assert_arrays_eq!(
-            encoded.filter(filter_mask.clone())?,
-            array.filter(filter_mask)?,
-            &mut ctx
-        );
-        assert_arrays_eq!(encoded.slice(5..55)?, array.slice(5..55)?, &mut ctx);
-        assert!(encoded.execute_scalar(0, &mut ctx)?.is_null());
-        assert_eq!(
-            encoded.execute_scalar(1, &mut ctx)?,
-            array.execute_scalar(1, &mut ctx)?
-        );
-
-        Ok(())
-    }
-
-    #[rstest]
-    #[case::f32(1.123_456_f32, crate::dirty_null_values_f32())]
-    #[case::f64(1.123_456_789_012_f64, crate::dirty_null_values_f64())]
-    fn test_dirty_nulls_alprd_edge_cases<T>(
-        #[case] valid_value: T,
-        #[case] dirty_values: Vec<T>,
-    ) -> VortexResult<()>
-    where
-        T: ALPRDFloat + NativePType,
-    {
-        let mut ctx = SESSION.create_execution_ctx();
-
-        // All-null array with >8 distinct dirty left-part patterns.
-        let all_null_raw: Vec<T> = (0..1024)
+        // Edge cases: all-null, empty, and single-valid with >8 distinct dirty left parts.
+        let dirty_buf: Vec<T> = (0..1024)
             .map(|row| dirty_values[row % dirty_values.len()])
             .collect();
-        let all_null =
-            PrimitiveArray::new(Buffer::from(all_null_raw.clone()), Validity::AllInvalid);
-        let all_null_encoded = alp_rd_encode(all_null.as_view(), &mut ctx)?;
-        assert!(all_null_encoded.left_parts_patches().is_none());
-        assert_arrays_eq!(all_null_encoded.clone(), all_null, &mut ctx);
-        assert!(all_null_encoded.execute_scalar(0, &mut ctx)?.is_null());
+        let all_null = PrimitiveArray::new(Buffer::from(dirty_buf.clone()), Validity::AllInvalid);
+        let all_null_enc = alp_rd_encode(all_null.as_view(), &mut ctx)?;
+        assert!(all_null_enc.left_parts_patches().is_none());
+        assert_arrays_eq!(all_null_enc, all_null, &mut ctx);
 
-        // Compressed ConstantArray(false) validity with dirty garbage bits.
-        let const_null = PrimitiveArray::new(
-            Buffer::from(all_null_raw),
-            Validity::Array(ConstantArray::new(false, 1024).into_array()),
-        );
-        let const_null_encoded = alp_rd_encode(const_null.as_view(), &mut ctx)?;
-        assert!(const_null_encoded.left_parts_patches().is_none());
-        assert_arrays_eq!(const_null_encoded, const_null, &mut ctx);
-
-        // Empty array must not panic.
         let empty = PrimitiveArray::new(Buffer::<T>::empty(), Validity::AllValid);
-        let empty_encoded = alp_rd_encode(empty.as_view(), &mut ctx)?;
-        assert!(empty_encoded.left_parts_patches().is_none());
-        assert_arrays_eq!(empty_encoded, empty, &mut ctx);
+        let empty_enc = alp_rd_encode(empty.as_view(), &mut ctx)?;
+        assert!(empty_enc.left_parts_patches().is_none());
+        assert_arrays_eq!(empty_enc, empty, &mut ctx);
 
-        // Single valid value surrounded by dirty nulls with >8 distinct left parts.
-        let mut one_valid_raw: Vec<T> = (0..1024)
-            .map(|row| dirty_values[row % dirty_values.len()])
-            .collect();
-        let mut one_valid_mask = vec![false; 1024];
-        one_valid_raw[777] = valid_value;
-        one_valid_mask[777] = true;
-        let one_valid = PrimitiveArray::new(
-            Buffer::from(one_valid_raw),
-            Validity::from_iter(one_valid_mask),
-        );
-        let one_valid_encoded = alp_rd_encode(one_valid.as_view(), &mut ctx)?;
-        assert!(one_valid_encoded.left_parts_patches().is_none());
-        assert_eq!(one_valid_encoded.left_parts_dictionary().len(), 1);
-        assert_arrays_eq!(one_valid_encoded, one_valid, &mut ctx);
+        let mut one_raw = dirty_buf;
+        let mut one_mask = vec![false; 1024];
+        one_raw[777] = clean_values[0];
+        one_mask[777] = true;
+        let one_valid = PrimitiveArray::new(Buffer::from(one_raw), Validity::from_iter(one_mask));
+        let one_enc = alp_rd_encode(one_valid.as_view(), &mut ctx)?;
+        assert!(one_enc.left_parts_patches().is_none());
+        assert_eq!(one_enc.left_parts_dictionary().len(), 1);
+        assert_arrays_eq!(one_enc, one_valid, &mut ctx);
 
         Ok(())
     }

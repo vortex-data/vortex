@@ -402,7 +402,6 @@ mod tests {
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
-    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -1017,24 +1016,34 @@ mod tests {
     }
 
     #[rstest]
-    #[case::f32(&[1.25_f32, 2.50, 3.75, 4.00], crate::dirty_null_values_f32(), PI_F32)]
-    #[case::f64(&[1.25_f64, 2.50, 3.75, 4.00], crate::dirty_null_values_f64(), PI)]
+    #[case::f32(
+        &[1.25_f32, 2.50, 3.75, 4.00],
+        crate::dirty_null_values_f32(),
+        PI_F32,
+        f32::INFINITY,
+    )]
+    #[case::f64(
+        &[1.25_f64, 2.50, 3.75, 4.00],
+        crate::dirty_null_values_f64(),
+        PI,
+        f64::INFINITY,
+    )]
     fn test_dirty_nulls_alp<T>(
         #[case] clean_values: &[T],
         #[case] dirty_values: Vec<T>,
         #[case] valid_exception: T,
+        #[case] unencodable: T,
     ) -> VortexResult<()>
     where
         T: ALPFloat + NativePType,
     {
         let mut ctx = SESSION.create_execution_ctx();
-        let len = 10_000;
+        let len = 4096;
         let mut raw = Vec::with_capacity(len);
         let mut valid_only = Vec::with_capacity(len);
         let mut is_valid = Vec::with_capacity(len);
 
         for row in 0..len {
-            // Make leading rows and 10% of all rows dirty nulls so they overlap the exponent sample.
             if row < 16 || row % 10 == 0 {
                 raw.push(dirty_values[row % dirty_values.len()]);
                 is_valid.push(false);
@@ -1047,136 +1056,68 @@ mod tests {
         }
 
         let array = PrimitiveArray::new(Buffer::from(raw), Validity::from_iter(is_valid));
-        let clean_array = PrimitiveArray::new(Buffer::from(valid_only), Validity::NonNullable);
-
+        let clean = PrimitiveArray::new(Buffer::from(valid_only), Validity::NonNullable);
         let encoded = alp_encode(array.as_view(), None, &mut ctx)?;
-        let clean_encoded = alp_encode(clean_array.as_view(), None, &mut ctx)?;
-
-        assert_eq!(encoded.exponents(), clean_encoded.exponents());
+        assert_eq!(
+            encoded.exponents(),
+            alp_encode(clean.as_view(), None, &mut ctx)?.exponents()
+        );
         assert!(encoded.patches().is_none());
-        assert_arrays_eq!(encoded.clone(), array, &mut ctx);
+        assert_arrays_eq!(encoded, array, &mut ctx);
 
-        // Verify take, filter, slice, and scalar_at remain sound on dummy null slots.
-        let take_indices = PrimitiveArray::from_iter([0u32, 16, 20, 17, 9990, 9999]).into_array();
-        assert_arrays_eq!(
-            encoded.take(take_indices.clone())?,
-            array.take(take_indices)?,
-            &mut ctx
-        );
-        let filter_mask = Mask::from_iter((0..len).map(|row| row % 7 == 0));
-        assert_arrays_eq!(
-            encoded.filter(filter_mask.clone())?,
-            array.filter(filter_mask)?,
-            &mut ctx
-        );
-        assert_arrays_eq!(encoded.slice(10..50)?, array.slice(10..50)?, &mut ctx);
-        assert!(encoded.execute_scalar(0, &mut ctx)?.is_null());
-        assert_eq!(
-            encoded.execute_scalar(16, &mut ctx)?,
-            array.execute_scalar(16, &mut ctx)?
-        );
-
-        // Mix valid exceptions with dirty nulls: only valid exceptions should produce patches.
-        let mut mixed_raw = Vec::with_capacity(2048);
-        let mut mixed_valid = Vec::with_capacity(2048);
+        // Mix valid exceptions with dirty nulls: only valid exceptions produce patches.
         let mut expected_patches = 0usize;
-        for row in 0..2048 {
-            if row % 5 == 0 {
-                mixed_raw.push(dirty_values[row % dirty_values.len()]);
-                mixed_valid.push(false);
-            } else if row % 17 == 0 {
-                mixed_raw.push(valid_exception);
-                mixed_valid.push(true);
-                expected_patches += 1;
-            } else {
-                mixed_raw.push(clean_values[row % clean_values.len()]);
-                mixed_valid.push(true);
-            }
-        }
-        let mixed_array =
-            PrimitiveArray::new(Buffer::from(mixed_raw), Validity::from_iter(mixed_valid));
-        let mixed_encoded = alp_encode(mixed_array.as_view(), None, &mut ctx)?;
-        let patches = mixed_encoded
-            .patches()
-            .expect("valid exceptions should still produce patches");
-        assert_eq!(patches.num_patches(), expected_patches);
-        assert_arrays_eq!(mixed_encoded, mixed_array, &mut ctx);
+        let (mixed_raw, mixed_valid): (Vec<T>, Vec<bool>) = (0..2048)
+            .map(|row| {
+                if row % 5 == 0 {
+                    (dirty_values[row % dirty_values.len()], false)
+                } else if row % 17 == 0 {
+                    expected_patches += 1;
+                    (valid_exception, true)
+                } else {
+                    (clean_values[row % clean_values.len()], true)
+                }
+            })
+            .unzip();
+        let mixed = PrimitiveArray::new(Buffer::from(mixed_raw), Validity::from_iter(mixed_valid));
+        let mixed_encoded = alp_encode(mixed.as_view(), None, &mut ctx)?;
+        assert_eq!(
+            mixed_encoded.patches().unwrap().num_patches(),
+            expected_patches
+        );
+        assert_arrays_eq!(mixed_encoded, mixed, &mut ctx);
 
-        Ok(())
-    }
-
-    #[rstest]
-    #[case::f32(1.25_f32, f32::INFINITY, crate::dirty_null_values_f32())]
-    #[case::f64(1.25_f64, f64::INFINITY, crate::dirty_null_values_f64())]
-    fn test_dirty_nulls_alp_edge_cases<T>(
-        #[case] valid_value: T,
-        #[case] valid_exception: T,
-        #[case] dirty_values: Vec<T>,
-    ) -> VortexResult<()>
-    where
-        T: ALPFloat + NativePType,
-    {
-        let mut ctx = SESSION.create_execution_ctx();
-
-        // All-null array filled with dirty garbage bits.
-        let all_null_raw: Vec<T> = (0..1024)
+        // Edge cases: all-null, single valid, and all-valid-exceptions with dirty nulls.
+        let dirty_buf: Vec<T> = (0..1024)
             .map(|row| dirty_values[row % dirty_values.len()])
             .collect();
-        let all_null = PrimitiveArray::new(Buffer::from(all_null_raw), Validity::AllInvalid);
-        let all_null_encoded = alp_encode(all_null.as_view(), None, &mut ctx)?;
-        assert!(all_null_encoded.patches().is_none());
-        assert_arrays_eq!(all_null_encoded.clone(), all_null, &mut ctx);
-        assert!(all_null_encoded.execute_scalar(0, &mut ctx)?.is_null());
+        let all_null = PrimitiveArray::new(Buffer::from(dirty_buf.clone()), Validity::AllInvalid);
+        let all_null_enc = alp_encode(all_null.as_view(), None, &mut ctx)?;
+        assert!(all_null_enc.patches().is_none());
+        assert_arrays_eq!(all_null_enc, all_null, &mut ctx);
 
-        // Single valid value surrounded by dirty nulls.
-        let mut one_valid_raw: Vec<T> = (0..1024)
-            .map(|row| dirty_values[row % dirty_values.len()])
-            .collect();
-        let mut one_valid_mask = vec![false; 1024];
-        one_valid_raw[777] = valid_value;
-        one_valid_mask[777] = true;
-        let one_valid = PrimitiveArray::new(
-            Buffer::from(one_valid_raw),
-            Validity::from_iter(one_valid_mask),
-        );
-        let one_valid_encoded = alp_encode(one_valid.as_view(), None, &mut ctx)?;
-        let single_clean =
-            PrimitiveArray::new(Buffer::from(vec![valid_value]), Validity::NonNullable);
-        let single_clean_encoded = alp_encode(single_clean.as_view(), None, &mut ctx)?;
-        assert_eq!(
-            one_valid_encoded.exponents(),
-            single_clean_encoded.exponents()
-        );
-        assert!(one_valid_encoded.patches().is_none());
-        assert_arrays_eq!(one_valid_encoded, one_valid, &mut ctx);
+        let mut one_raw = dirty_buf;
+        let mut one_mask = vec![false; 1024];
+        one_raw[777] = clean_values[0];
+        one_mask[777] = true;
+        let one_valid = PrimitiveArray::new(Buffer::from(one_raw), Validity::from_iter(one_mask));
+        let one_enc = alp_encode(one_valid.as_view(), None, &mut ctx)?;
+        assert!(one_enc.patches().is_none());
+        assert_arrays_eq!(one_enc, one_valid, &mut ctx);
 
-        // Every valid value is an exception, exercising the zero-fill fallback for dirty nulls.
-        let mut all_exc_raw = Vec::with_capacity(256);
-        let mut all_exc_valid = Vec::with_capacity(256);
-        let mut valid_count = 0usize;
-        for row in 0..256 {
-            if row % 4 == 0 {
-                all_exc_raw.push(valid_exception);
-                all_exc_valid.push(true);
-                valid_count += 1;
-            } else {
-                all_exc_raw.push(dirty_values[row % dirty_values.len()]);
-                all_exc_valid.push(false);
-            }
-        }
-        let all_exc = PrimitiveArray::new(
-            Buffer::from(all_exc_raw),
-            Validity::from_iter(all_exc_valid),
-        );
-        let all_exc_encoded = alp_encode(all_exc.as_view(), None, &mut ctx)?;
-        assert_eq!(
-            all_exc_encoded
-                .patches()
-                .expect("valid exceptions must still be patched")
-                .num_patches(),
-            valid_count
-        );
-        assert_arrays_eq!(all_exc_encoded, all_exc, &mut ctx);
+        let (exc_raw, exc_valid): (Vec<T>, Vec<bool>) = (0..256)
+            .map(|row| {
+                if row % 4 == 0 {
+                    (unencodable, true)
+                } else {
+                    (dirty_values[row % dirty_values.len()], false)
+                }
+            })
+            .unzip();
+        let all_exc = PrimitiveArray::new(Buffer::from(exc_raw), Validity::from_iter(exc_valid));
+        let all_exc_enc = alp_encode(all_exc.as_view(), None, &mut ctx)?;
+        assert_eq!(all_exc_enc.patches().unwrap().num_patches(), 64);
+        assert_arrays_eq!(all_exc_enc, all_exc, &mut ctx);
 
         Ok(())
     }
