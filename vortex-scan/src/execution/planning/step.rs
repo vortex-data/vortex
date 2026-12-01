@@ -6,9 +6,9 @@
 use std::fmt;
 use std::ops::Range;
 
+use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
-use vortex_array::buffer::BufferHandle;
 use vortex_io::request::IoBatch;
 use vortex_io::request::IoConsumer;
 use vortex_io::request::IoRequestId;

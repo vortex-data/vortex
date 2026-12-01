@@ -555,24 +555,22 @@ impl State {
             return woken;
         };
         object.reads_in_flight -= 1;
-        let result = result.map_err(Arc::new);
+        // A suffix issued as a range learns the object's length from the scheduler.
+        let result = result
+            .map(|read| ReadResult {
+                object_len: read.object_len.or(flight.object_len),
+                ..read
+            })
+            .map_err(Arc::new);
         for key in flight.members {
             let Some(entry) = object.entries.get_mut(&key) else {
                 continue;
             };
             let delivered = match &result {
-                Ok(read) => member_result(
-                    &key,
-                    entry.alignment,
-                    flight.base,
-                    &ReadResult {
-                        bytes: read.bytes.clone(),
-                        object_len: read.object_len.or(flight.object_len),
-                    },
-                )
+                Ok(read) => member_result(&key, entry.alignment, flight.base, read)
                     .map(|bytes| ReadResult {
                         bytes,
-                        object_len: read.object_len.or(flight.object_len),
+                        object_len: read.object_len,
                     })
                     .map_err(Arc::new),
                 Err(error) => Err(Arc::clone(error)),

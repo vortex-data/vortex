@@ -137,7 +137,10 @@ impl UnitPlan for OneFile {
             file_ordinal: 0,
             rows: 0..0,
         };
-        Some((scope, Box::new(OpenStep::new(open.object(), Box::new(open)))))
+        Some((
+            scope,
+            Box::new(OpenStep::new(open.object(), Box::new(open))),
+        ))
     }
 
     fn weight(&self, units: Range<u32>) -> u64 {
@@ -166,10 +169,9 @@ async fn scan(
     spec.len = known_len.then_some(len);
     let root = WorkRange::new(None, Arc::new(OneFile { spec, tail }), 0..1);
     let scheduler = SESSION.io_scheduler();
-    let exec = Box::new(
-        PlanScan::new(dtype.clone(), root, Arc::clone(&scheduler)).with_ordered(true),
-    )
-    .open()?;
+    let exec =
+        Box::new(PlanScan::new(dtype.clone(), root, Arc::clone(&scheduler)).with_ordered(true))
+            .open()?;
     let chunks: Vec<ArrayRef> = IoStream::new(exec.stream(), scheduler, TokioRuntime::current())
         .try_collect()
         .await?;
@@ -224,7 +226,10 @@ async fn a_short_tail_reads_the_rest_of_the_footer_once() -> VortexResult<()> {
         .collect();
     assert_eq!(
         footer_reads,
-        vec![len - u64::from(tail)..len, footer_start..len - u64::from(tail)]
+        vec![
+            len - u64::from(tail)..len,
+            footer_start..len - u64::from(tail)
+        ]
     );
     Ok(())
 }

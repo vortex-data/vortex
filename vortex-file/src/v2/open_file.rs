@@ -131,7 +131,10 @@ impl OpenFileStep {
                 return Ok(output);
             }
             DeserializeStep::NeedFileSize => {
-                vortex_bail!("the footer read of {} did not report its size", self.location())
+                vortex_bail!(
+                    "the footer read of {} did not report its size",
+                    self.location()
+                )
             }
             DeserializeStep::Done(footer) => footer,
         };
@@ -165,7 +168,11 @@ impl IoConsumer for OpenFileStep {
     }
 
     fn set_io_read(&mut self, request: IoRequestId, result: ReadResult) {
-        if self.waiting.take_if(|waiting| *waiting == request).is_none() {
+        if self
+            .waiting
+            .take_if(|waiting| *waiting == request)
+            .is_none()
+        {
             vortex_panic!("OpenFileStep: delivery of {request:?}, which is not outstanding");
         }
         self.result = Some(result);
@@ -190,7 +197,10 @@ impl Step for OpenFileStep {
             Phase::Tail => {
                 let result = self.take_result()?;
                 let file_size = result.object_len.or(self.spec.len).ok_or_else(|| {
-                    vortex_err!("the tail read of {} did not report its size", self.location())
+                    vortex_err!(
+                        "the tail read of {} did not report its size",
+                        self.location()
+                    )
                 })?;
                 let deserializer =
                     Footer::deserializer(result.bytes.try_into_host_sync()?, self.session.clone())

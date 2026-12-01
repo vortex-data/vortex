@@ -15,16 +15,16 @@ use vortex_io::request::ObjectIdentity;
 use vortex_io::request::ObjectSpec;
 
 use super::*;
+use crate::exec::ExhaustedFlag;
 use crate::execution::planning::tests::scripted::Log;
 use crate::execution::planning::tests::scripted::MorselStep;
 use crate::execution::planning::tests::scripted::RecordingIo;
-use crate::execution::planning::tests::scripted::ScriptedUnits;
 use crate::execution::planning::tests::scripted::ScriptedStep;
+use crate::execution::planning::tests::scripted::ScriptedUnits;
 use crate::execution::planning::tests::scripted::StepAction;
 use crate::execution::planning::tests::scripted::array_of;
 use crate::execution::planning::tests::scripted::ctx;
 use crate::execution::planning::tests::scripted::scope;
-use crate::exec::ExhaustedFlag;
 use crate::planning::step::OpenStep;
 use crate::planning::unit::WorkRange;
 
@@ -657,7 +657,12 @@ fn live_claims_bound_a_worker_whose_units_read_little() -> VortexResult<()> {
         .map(|_| reading_unit("unit", &log, 1))
         .collect::<Vec<_>>();
     let work = Work::new(io.range(steps), ExhaustedFlag::new());
-    let mut worker = Worker::new(Arc::clone(&work), io.scheduler(), RowLimit::new(None), false);
+    let mut worker = Worker::new(
+        Arc::clone(&work),
+        io.scheduler(),
+        RowLimit::new(None),
+        false,
+    );
     let mut cx = Context::from_waker(Waker::noop());
     assert!(Pin::new(&mut worker).poll_next(&mut cx).is_pending());
     assert_eq!(work.progress().claimed, MAX_LIVE_CLAIMS);
