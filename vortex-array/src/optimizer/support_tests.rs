@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Checks how [`ArrayKernels::supports`] combines a scalar function's own declaration with the
-//! declarations of its execute-parent kernels, using a fake function that, like `Cast`, executes
-//! some dtypes itself and leaves others to kernels on canonical encodings.
+//! Checks how [`ArrayKernels::supports`](crate::optimizer::kernels::ArrayKernels::supports)
+//! combines a scalar function's own declaration with those of its execute-parent kernels, using a
+//! fake function that, like `Cast`, executes some dtypes itself and leaves others to kernels on
+//! canonical encodings.
 
 use std::sync::Arc;
+use std::sync::LazyLock;
 
+use rstest::rstest;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
@@ -17,11 +20,11 @@ use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayDataRef;
 use crate::array::ArrayView;
+use crate::array::VTable;
 use crate::arrays::BoolArray;
 use crate::arrays::Dict;
 use crate::arrays::ListView;
 use crate::arrays::Primitive;
-use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::dtype::DType;
@@ -40,8 +43,7 @@ use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 
-/// A unary function whose own `execute` handles booleans. Integers and lists are left to its
-/// execute-parent kernels.
+/// A unary function whose own `execute` handles booleans.
 #[derive(Clone, Debug)]
 struct FakeFn;
 
@@ -79,51 +81,19 @@ impl ScalarFnVTable for FakeFn {
     }
 }
 
-/// Whether `parent` is the fake function, as a kernel registered under its id should find.
-fn is_fake_fn(parent: &ArrayDataRef) -> bool {
-    parent
-        .as_opt::<ScalarFn>()
-        .is_some_and(|data| data.scalar_fn().is::<FakeFn>())
-}
+/// A kernel's support rule.
+type Rule = for<'a> fn(SupportsFn<'a>, &ArrayDataRef, &[DType]) -> bool;
 
-/// Executes `FakeFn` over a canonical primitive child: integers only.
+/// An execute-parent kernel for `FakeFn` that never executes and declares support by `Rule`.
 #[derive(Debug)]
-struct IntKernel;
+struct Declares(Rule);
 
-impl ExecuteParentKernel<Primitive> for IntKernel {
+impl<V: VTable> ExecuteParentKernel<V> for Declares {
     type Parent = ExactScalarFn<FakeFn>;
 
     fn execute_parent(
         &self,
-        _array: ArrayView<'_, Primitive>,
-        _parent: <Self::Parent as Matcher>::Match<'_>,
-        _child_idx: usize,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        Ok(None)
-    }
-
-    fn supports(
-        &self,
-        _supports: SupportsFn<'_>,
-        parent: &ArrayDataRef,
-        children: &[DType],
-    ) -> bool {
-        is_fake_fn(parent) && matches!(children, [child] if child.is_int())
-    }
-}
-
-/// Executes `FakeFn` over a canonical list child, element by element: supported when the
-/// elements are, which it asks the session about.
-#[derive(Debug)]
-struct ListKernel;
-
-impl ExecuteParentKernel<ListView> for ListKernel {
-    type Parent = ExactScalarFn<FakeFn>;
-
-    fn execute_parent(
-        &self,
-        _array: ArrayView<'_, ListView>,
+        _array: ArrayView<'_, V>,
         _parent: <Self::Parent as Matcher>::Match<'_>,
         _child_idx: usize,
         _ctx: &mut ExecutionCtx,
@@ -137,104 +107,73 @@ impl ExecuteParentKernel<ListView> for ListKernel {
         parent: &ArrayDataRef,
         children: &[DType],
     ) -> bool {
-        match children {
-            [DType::List(element, _)] => {
-                is_fake_fn(parent) && supports(parent, std::slice::from_ref(&**element))
-            }
-            _ => false,
-        }
+        (self.0)(supports, parent, children)
     }
 }
 
-/// A fast path on an encoded child. `Dict` is no dtype's canonical encoding, so its claim to
-/// support everything must never count.
-#[derive(Debug)]
-struct DictFastPath;
-
-impl ExecuteParentKernel<Dict> for DictFastPath {
-    type Parent = ExactScalarFn<FakeFn>;
-
-    fn execute_parent(
-        &self,
-        _array: ArrayView<'_, Dict>,
-        _parent: <Self::Parent as Matcher>::Match<'_>,
-        _child_idx: usize,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        Ok(None)
-    }
-
-    fn supports(
-        &self,
-        _supports: SupportsFn<'_>,
-        _parent: &ArrayDataRef,
-        _children: &[DType],
-    ) -> bool {
-        true
-    }
-}
-
-/// A session that knows only `FakeFn`'s own declaration and its kernels.
-fn session() -> VortexSession {
+/// A session that knows only `FakeFn`'s own declaration and three kernels for it:
+/// - on `Primitive`, integers only;
+/// - on `ListView`, a list whose elements are supported, asked through `supports`;
+/// - on `Dict`, everything. `Dict` is no dtype's canonical encoding, so this must never count.
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty().with_some(KernelSession::empty());
     let kernels = session.kernels();
     kernels.register_scalar_fn_supports(FakeFn);
-    kernels.register_execute_parent_kernel(FakeFn.id(), Primitive, IntKernel);
-    kernels.register_execute_parent_kernel(FakeFn.id(), ListView, ListKernel);
-    kernels.register_execute_parent_kernel(FakeFn.id(), Dict, DictFastPath);
+    kernels.register_execute_parent_kernel(
+        FakeFn.id(),
+        Primitive,
+        Declares(|_, _, children| matches!(children, [child] if child.is_int())),
+    );
+    kernels.register_execute_parent_kernel(
+        FakeFn.id(),
+        ListView,
+        Declares(|supports, parent, children| match children {
+            [DType::List(element, _)] => supports(parent, std::slice::from_ref(&**element)),
+            _ => false,
+        }),
+    );
+    kernels.register_execute_parent_kernel(FakeFn.id(), Dict, Declares(|_, _, _| true));
     drop(kernels);
     session
-}
-
-fn int() -> DType {
-    DType::Primitive(PType::I32, NonNullable)
-}
+});
 
 fn list(element: DType) -> DType {
     DType::List(Arc::new(element), NonNullable)
 }
 
-#[test]
-fn own_execute_and_execute_parent_both_declare_support() {
-    let session = session();
-    let kernels = session.kernels();
-    let fake = FakeFn.bind(EmptyOptions);
-    let supports = |child: DType| kernels.supports(&fake, &[child]);
+const BOOL: DType = DType::Bool(NonNullable);
+const INT: DType = DType::Primitive(PType::I32, NonNullable);
+const FLOAT: DType = DType::Primitive(PType::F64, NonNullable);
+const UTF8: DType = DType::Utf8(NonNullable);
 
-    // Only the function's own execute handles booleans.
-    assert!(supports(DType::Bool(NonNullable)));
-    // Only the execute-parent kernel on `Primitive` handles integers.
-    assert!(supports(int()));
-    // `Primitive`'s kernel is asked about floats too, and declines them.
-    assert!(!supports(DType::Primitive(PType::F64, NonNullable)));
-    // Neither declares strings, and the always-yes fast path on `Dict` is never asked.
-    assert!(!supports(DType::Utf8(NonNullable)));
+#[rstest]
+#[case::own_execute_only(BOOL, true)]
+#[case::execute_parent_only(INT, true)]
+#[case::kernel_declines(FLOAT, false)]
+#[case::nobody_and_non_canonical_ignored(UTF8, false)]
+#[case::nested_through_kernel(list(INT), true)]
+#[case::nested_through_own(list(BOOL), true)]
+#[case::nested_twice(list(list(INT)), true)]
+#[case::nested_nobody(list(UTF8), false)]
+fn supports(#[case] child: DType, #[case] expected: bool) {
+    let kernels = SESSION.kernels();
+    assert_eq!(
+        kernels.supports(&FakeFn.bind(EmptyOptions), &[child]),
+        expected
+    );
 }
 
-#[test]
-fn nested_dtypes_are_asked_of_the_same_declarations() {
-    let session = session();
-    let kernels = session.kernels();
-    let fake = FakeFn.bind(EmptyOptions);
-    let supports = |child: DType| kernels.supports(&fake, &[child]);
-
-    // The list kernel asks about the elements: integers through the `Primitive` kernel,
-    // booleans through the function's own declaration, strings through neither.
-    assert!(supports(list(int())));
-    assert!(supports(list(DType::Bool(NonNullable))));
-    assert!(supports(list(list(int()))));
-    assert!(!supports(list(DType::Utf8(NonNullable))));
-}
-
+/// An existing `ScalarFnArray` is the same parent as the bound function.
 #[test]
 fn an_existing_array_asks_the_same_declarations() -> VortexResult<()> {
-    let session = session();
-    let kernels = session.kernels();
     let input = BoolArray::from_iter([true, false]).into_array();
     let array = ScalarFnArray::try_new(FakeFn.bind(EmptyOptions), [input])?.into_array();
-
-    assert!(kernels.supports(&array, &[DType::Bool(NonNullable)]));
-    assert!(kernels.supports(&array, &[int()]));
-    assert!(!kernels.supports(&array, &[DType::Utf8(NonNullable)]));
+    let kernels = SESSION.kernels();
+    for child in [BOOL, INT, FLOAT, UTF8] {
+        assert_eq!(
+            kernels.supports(&array, std::slice::from_ref(&child)),
+            kernels.supports(&FakeFn.bind(EmptyOptions), &[child]),
+        );
+    }
     Ok(())
 }
