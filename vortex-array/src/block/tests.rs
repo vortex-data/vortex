@@ -25,10 +25,12 @@ use super::BLOCK_LEN;
 use super::Block;
 use super::BlockBuf;
 use super::BlockOp;
+use super::BlockOut;
 use super::BlockPatches;
 use super::BlockProgram;
 use super::BlockSource;
 use super::BlockValidity;
+use super::OutputBlockSource;
 use super::PrimitiveSource;
 use super::SourceBlock;
 use super::Written;
@@ -55,21 +57,36 @@ fn ctx() -> ExecutionCtx {
 /// The row ranges a source was asked to fill.
 type Fills = Arc<Mutex<Vec<Range<usize>>>>;
 
-/// Emits row `r` as `r as i32` into its scratch, and records the rows it was asked for.
+/// Emits row `r` as `r as i32` into its scratch, or straight into the output when `direct`, and
+/// records the rows it was asked for, and separately those it wrote into the output.
 struct Counter {
     block_offset: usize,
     validity: Mask,
+    direct: bool,
     fills: Fills,
+    outputs: Fills,
 }
 
 fn counter(validity: Mask, block_offset: usize) -> (Box<dyn BlockSource>, Fills) {
-    let fills = Fills::default();
+    let (source, fills, _) = counter_with_output(validity, block_offset, true);
+    (source, fills)
+}
+
+/// A counter, its fills, and the fills it wrote straight into the output.
+fn counter_with_output(
+    validity: Mask,
+    block_offset: usize,
+    direct: bool,
+) -> (Box<dyn BlockSource>, Fills, Fills) {
+    let (fills, outputs) = (Fills::default(), Fills::default());
     let source = Counter {
         block_offset,
         validity,
+        direct,
         fills: Arc::clone(&fills),
+        outputs: Arc::clone(&outputs),
     };
-    (Box::new(source), fills)
+    (Box::new(source), fills, outputs)
 }
 
 impl BlockSource for Counter {
@@ -97,8 +114,27 @@ impl BlockSource for Counter {
         })
     }
 
+    fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
+        self.direct.then_some(self as &mut dyn OutputBlockSource)
+    }
+
     fn block_offset(&self) -> usize {
         self.block_offset
+    }
+}
+
+impl OutputBlockSource for Counter {
+    fn fill_output<'a>(
+        &mut self,
+        rows: Range<usize>,
+        mut output: BlockOut<'a>,
+        _validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<Written<'a>> {
+        self.fills.lock().push(rows.clone());
+        self.outputs.lock().push(rows.clone());
+        let values = rows.map(i32::try_from).collect::<Result<Vec<_>, _>>()?;
+        output.push_map(&values, |v: i32| v);
+        output.finish()
     }
 }
 
@@ -248,9 +284,9 @@ fn draw_mask(tc: &TestCase, len: usize) -> Mask {
 }
 
 /// Any chain of adds, in place or not, then optionally a widening or a same-width type change,
-/// over any length, block grid and validity, gives the values and validity of applying it row by
-/// row, and the source is asked for the program's blocks: consecutive, at most `BLOCK_LEN` rows,
-/// and cut on the source's grid.
+/// over any length, block grid and validity, and with or without a source that decodes into the
+/// output, gives the values and validity of applying it row by row, and the source is asked for
+/// the program's blocks: consecutive, at most `BLOCK_LEN` rows, and cut on the source's grid.
 #[hegel::test]
 fn programs_match_row_by_row(tc: TestCase) {
     let len = tc.draw(gs::integers::<usize>().max_value(3 * BLOCK_LEN + 100));
@@ -258,8 +294,9 @@ fn programs_match_row_by_row(tc: TestCase) {
     let mask = draw_mask(&tc, len);
     let adds: Vec<bool> = tc.draw(gs::vecs(gs::booleans()).max_size(4));
     let last = tc.draw(gs::integers::<u8>().max_value(2));
+    let direct = tc.draw(gs::booleans());
 
-    let (source, fills) = counter(mask.clone(), block_offset);
+    let (source, fills, outputs) = counter_with_output(mask.clone(), block_offset, direct);
     let mut ops: Vec<(Box<dyn BlockOp>, PType)> = adds
         .iter()
         .map(|&in_place| (add::<i32>(in_place), PType::I32))
@@ -285,6 +322,11 @@ fn programs_match_row_by_row(tc: TestCase) {
 
     let fills = fills.lock();
     assert_eq!(fills.iter().map(Range::len).sum::<usize>(), len);
+    // With no op, a source that decodes into the output writes every block there, and any other
+    // copies each block out of its scratch.
+    if adds.is_empty() && last == 2 {
+        assert_eq!(*outputs.lock(), if direct { fills.clone() } else { vec![] });
+    }
     for (i, rows) in fills.iter().enumerate() {
         assert!(rows.len() <= BLOCK_LEN && !rows.is_empty(), "{rows:?}");
         if i > 0 {
@@ -347,6 +389,10 @@ block_op 2 copy i64->i64 scratch1 -> output"
     "block_op 0 in_place i32->i32 scratch0 -> scratch0
 block_op 1 in_place i32->f32 scratch0 -> scratch0
 block_op 2 copy f32->f32 scratch0 -> output"
+)]
+#[case::lone_op_overwrites_output_with_a_type_of_its_width(
+    vec![(Box::new(ToFloat) as Box<dyn BlockOp>, PType::F32)],
+    "block_op 0 in_place i32->f32 output -> output"
 )]
 #[case::no_in_place_support(
     vec![(add::<i32>(false), PType::I32),

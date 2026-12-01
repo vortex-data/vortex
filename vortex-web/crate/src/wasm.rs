@@ -8,20 +8,13 @@ use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
-use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
 use arrow_ipc::writer::StreamWriter;
-use arrow_schema::DataType;
-use arrow_schema::Field;
-use arrow_schema::Schema;
 use futures::FutureExt;
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use serde::Serialize;
 use vortex::array::ArrayRef;
-use vortex::array::VortexSessionExecute;
 use vortex::array::buffer::BufferHandle;
-use vortex::array::dtype::DType;
 use vortex::array::serde::SerializedArray;
 use vortex::array::session::ArraySessionExt;
 use vortex::array::stream::ArrayStream;
@@ -40,12 +33,12 @@ use vortex::layout::layouts::flat::Flat;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::session::VortexSession;
 use vortex::session::registry::ReadContext;
-use vortex_arrow::ArrowSessionExt;
-use vortex_arrow::ExecuteArrowExt;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::SESSION;
+use crate::arrow_preview::array_to_record_batch;
+use crate::arrow_preview::dtype_to_schema;
 
 /// Initialize the WASM module (sets up panic hook for better error messages).
 #[wasm_bindgen(start)]
@@ -743,86 +736,6 @@ fn find_layout_by_id(root: &LayoutRef, node_id: &str) -> Option<LayoutRef> {
         }
     }
     Some(current)
-}
-
-/// Downgrade Arrow `*View` types to their non-view equivalents so the JS
-/// `apache-arrow` library can decode them.
-fn downgrade_arrow_type(dt: DataType) -> DataType {
-    match dt {
-        DataType::Utf8View => DataType::LargeUtf8,
-        DataType::BinaryView => DataType::LargeBinary,
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| {
-                    Arc::new(Field::new(
-                        f.name(),
-                        downgrade_arrow_type(f.data_type().clone()),
-                        f.is_nullable(),
-                    ))
-                })
-                .collect(),
-        ),
-        DataType::List(f) => DataType::List(Arc::new(Field::new(
-            f.name(),
-            downgrade_arrow_type(f.data_type().clone()),
-            f.is_nullable(),
-        ))),
-        DataType::LargeList(f) => DataType::LargeList(Arc::new(Field::new(
-            f.name(),
-            downgrade_arrow_type(f.data_type().clone()),
-            f.is_nullable(),
-        ))),
-        other => other,
-    }
-}
-
-/// Create an Arrow Schema from a Vortex DType, with view types downgraded.
-fn dtype_to_schema(
-    session: &VortexSession,
-    dtype: &DType,
-    default_name: &str,
-) -> VortexResult<Schema> {
-    let schema = match dtype {
-        DType::Struct(..) => session.arrow().to_arrow_schema(dtype)?,
-        other => Schema::new(vec![session.arrow().to_arrow_field(default_name, other)?]),
-    };
-    // Downgrade view types in all fields.
-    Ok(Schema::new(
-        schema
-            .fields()
-            .iter()
-            .map(|f| {
-                Field::new(
-                    f.name(),
-                    downgrade_arrow_type(f.data_type().clone()),
-                    f.is_nullable(),
-                )
-            })
-            .collect::<Vec<_>>(),
-    ))
-}
-
-/// Convert a Vortex ArrayRef into an Arrow RecordBatch using the given schema.
-///
-/// Always executes against an explicit target type to ensure view types are avoided.
-fn array_to_record_batch(
-    session: &VortexSession,
-    array: ArrayRef,
-    dtype: &DType,
-    schema: &Arc<Schema>,
-) -> VortexResult<RecordBatch> {
-    let data_type = match dtype {
-        DType::Struct(..) => DataType::Struct(schema.fields().clone()),
-        _ => schema.field(0).data_type().clone(),
-    };
-    let target = Field::new("", data_type, array.dtype().is_nullable());
-    let mut ctx = session.create_execution_ctx();
-    let arrow = array.execute_arrow(Some(&target), &mut ctx)?;
-    match dtype {
-        DType::Struct(..) => Ok(RecordBatch::from(arrow.as_struct().clone())),
-        _ => Ok(RecordBatch::try_new(schema.clone(), vec![arrow])?),
-    }
 }
 
 // --- JSON serialization types ---

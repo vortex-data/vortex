@@ -5,6 +5,7 @@ use vortex_error::VortexResult;
 
 use super::Dict;
 use super::DictArray;
+use super::select::has_fallible_scalar_fn;
 use crate::ArrayRef;
 use crate::Canonical;
 use crate::ExecutionCtx;
@@ -30,6 +31,10 @@ impl FillNullKernel for Dict {
         fill_value: &Scalar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        if !array.has_all_values_referenced() && has_fallible_scalar_fn(array.values()) {
+            return Ok(None);
+        }
+
         // If the fill value already exists in the dictionary, we can simply rewrite the null codes
         // to point to the value.
         let found_fill_values = array
