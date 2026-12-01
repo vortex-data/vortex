@@ -862,7 +862,8 @@ mod tests {
         type Options = EmptyOptions;
 
         fn id(&self) -> ScalarFnId {
-            ScalarFnId::new("vortex.test.toggle_supports")
+            static ID: CachedId = CachedId::new("vortex.test.toggle_supports");
+            *ID
         }
 
         fn arity(&self, _options: &EmptyOptions) -> Arity {
