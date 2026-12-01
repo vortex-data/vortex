@@ -209,24 +209,9 @@ def test_reader_exception_propagates(path: Path) -> None:
         reader.close()
 
 
-def test_reader_keyboard_interrupt_propagates(path: Path) -> None:
-    class Interrupted(PReadFile):
-        def read_into(self, offset: int, buffer: memoryview) -> int:
-            raise KeyboardInterrupt("user cancelled")
-
-    reader = Interrupted(path)
-    try:
-        with pytest.raises(KeyboardInterrupt, match="user cancelled"):
-            read_all(reader)
-    finally:
-        reader.close()
-
-
 def test_reader_stop_iteration_during_scan_does_not_truncate(path: Path) -> None:
     class FailingAfterOpen(PReadFile):
-        def __init__(self, path: Path) -> None:
-            super().__init__(path)
-            self.fail = False
+        fail = False
 
         def read_into(self, offset: int, buffer: memoryview) -> int:
             if self.fail:

@@ -504,11 +504,14 @@ def test_write_failure_after_first_poll_keeps_consumed_stream_semantics(tmp_path
     assert vx.open(dest2).to_arrow().read_all().to_pydict() == {"value": []}
 
 
-def test_nullable_struct_file_to_arrow_raises_value_error(tmp_path) -> None:
+def test_nullable_struct_to_arrow_raises_value_error(tmp_path) -> None:
     arr = vx.array(pa.array([{"x": 1}, None]))
     path = str(tmp_path / "nullable_struct.vortex")
     vx.io.write(arr, path)
-    with pytest.raises(ValueError, match="Cannot convert nullable StructArray to RecordBatch"):
-        vx.open(path).to_arrow().read_all()
-    with pytest.raises(ValueError, match="Cannot convert nullable StructArray to RecordBatch"):
-        vx.open(path).to_dataset().to_record_batch_reader().read_all()
+    for reader in (
+        vx.open(path).to_arrow(),
+        vx.open(path).to_dataset().to_record_batch_reader(),
+        vx.ArrayIterator.from_iter(arr.dtype, iter([arr])).to_arrow(),
+    ):
+        with pytest.raises(ValueError, match="Cannot convert nullable StructArray to RecordBatch"):
+            reader.read_all()
