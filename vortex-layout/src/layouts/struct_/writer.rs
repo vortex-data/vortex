@@ -152,11 +152,11 @@ impl LayoutStrategy for StructStrategy {
             if is_nullable {
                 columns.push(fully_defined(
                     sequence_pointer.advance(),
-                    visible.into_array(),
+                    visible.clone().into_array(),
                 ));
             }
             for field in struct_chunk.iter_unmasked_fields() {
-                let field = normalize_field(field.clone(), &field_definedness, &mut ctx)?;
+                let field = normalize_field(field.clone(), &visible, &mut ctx)?;
                 columns.push((sequence_pointer.advance(), field, field_definedness.clone()));
             }
 
