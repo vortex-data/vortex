@@ -3,9 +3,11 @@
 
 //! Demand, sessions and scopes, and the forming of physical reads.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::fmt;
+use std::marker::PhantomData;
 use std::mem;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -263,6 +265,7 @@ impl IoScheduler {
             id,
             mailbox,
             scheduler: Arc::downgrade(self),
+            _not_sync: PhantomData,
         }
     }
 
@@ -683,11 +686,19 @@ impl fmt::Debug for IoScope {
 
 /// One worker's handle on a scheduler: a completion mailbox and a byte count. Dropping it
 /// removes every fetch it submitted.
+///
+/// `Send` but not `Sync`: a session moves with its worker and is used by one thread at a time.
 pub struct IoSession {
     id: SessionId,
     mailbox: Arc<Mailbox>,
     scheduler: Weak<IoScheduler>,
+    _not_sync: PhantomData<Cell<()>>,
 }
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<IoSession>();
+};
 
 impl IoSession {
     /// Registers a batch of requests for `owner` on `object`, draining `batch`. Reads nothing.

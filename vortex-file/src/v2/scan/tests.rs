@@ -174,6 +174,7 @@ mod parity {
     use rand::RngExt;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::arrays::ChunkedArray;
@@ -193,10 +194,11 @@ mod parity {
     use vortex_expr::root;
     use vortex_io::CoalesceConfig;
     use vortex_io::VortexReadAt;
+    use vortex_io::runtime::tokio::TokioRuntime;
     use vortex_layout::scan::v2::ScanBuilder;
 
     use super::SESSION;
-    use super::driver;
+    use super::ScanRunner;
     use crate::OpenOptionsSessionExt;
     use crate::WriteOptionsSessionExt;
 
@@ -265,6 +267,7 @@ mod parity {
         bytes: &ByteBuffer,
         projection: Expression,
         filter: Option<Expression>,
+        ordered: bool,
     ) -> VortexResult<(u64, u64, usize)> {
         let reader = CountingReadAt {
             bytes: bytes.clone(),
@@ -280,7 +283,10 @@ mod parity {
         let scan = ScanBuilder::new(SESSION.clone(), scan_file)
             .with_projection(projection.bind(file.dtype())?)
             .with_some_filter(filter.map(|f| f.bind(file.dtype())).transpose()?);
-        let arrays: Vec<ArrayRef> = driver().run(scan).try_collect().await?;
+        let arrays: Vec<ArrayRef> = ScanRunner::new(TokioRuntime::current(), 2, ordered)
+            .run(scan)
+            .try_collect()
+            .await?;
         let rows = arrays.iter().map(|a| a.len()).sum();
         Ok((
             reader.reads.load(Ordering::Relaxed),
@@ -297,9 +303,13 @@ mod parity {
     }
 
     /// A scan through the session's I/O scheduler issues at most the given reads for exactly the
-    /// given bytes, for this file, reader and coalescing.
+    /// given bytes, for this file, reader and coalescing, whether two workers each read one piece
+    /// of the file in order or share it by stealing.
+    #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn reads_coalesce_within_bounds() -> VortexResult<()> {
+    async fn reads_coalesce_within_bounds(
+        #[values(true, false)] ordered: bool,
+    ) -> VortexResult<()> {
         let bytes = file_bytes().await?;
         let cases: Vec<(Expression, Option<Expression>, u64, u64)> = vec![
             (root(), None, 8, 8_389_984),
@@ -315,7 +325,7 @@ mod parity {
         ];
         for (projection, filter, max_reads, expected_bytes) in cases {
             let (reads, read_bytes, rows) =
-                scan_reads(&bytes, projection.clone(), filter.clone()).await?;
+                scan_reads(&bytes, projection.clone(), filter.clone(), ordered).await?;
             assert!(rows > 0);
             assert_eq!(read_bytes, expected_bytes, "{projection} where {filter:?}");
             assert!(
