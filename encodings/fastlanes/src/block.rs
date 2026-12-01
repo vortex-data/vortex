@@ -489,23 +489,43 @@ mod tests {
         );
         let packed = bitpack_encode(&values, 7, None, &mut ctx)?;
         assert!(packed.patches().is_some());
+        // Row 46 is null and patched valid; row 1023 is valid and patched null.
+        let wrapper = [
+            (31u32, Some(211u32)),
+            (46, Some(216)),
+            (1023, None),
+            (1024, Some(213)),
+            (2048, Some(214)),
+            (3078, Some(215)),
+        ];
         let patches = Patches::new(
             rows as usize,
             0,
-            buffer![31u32, 46, 1023, 1024, 2048, 3078].into_array(),
-            buffer![211u32, 216, 212, 213, 214, 215].into_array(),
+            PrimitiveArray::from_iter(wrapper.map(|(row, _)| row)).into_array(),
+            PrimitiveArray::from_option_iter(wrapper.map(|(_, value)| value)).into_array(),
             None,
             &mut ctx,
         )?;
         let array = Patched::from_array_and_patches(packed.into_array(), &patches, &mut ctx)?
             .into_array()
             .slice(start..end)?;
-        let trace = fusion::fusion_trace(array, &SESSION)?;
+        let trace = fusion::fusion_trace(array.clone(), &SESSION)?;
         assert_eq!(
             trace.contains("fuse absorb parent=vortex.patches"),
             expect_direct,
             "{trace}"
         );
+        // The wrapper patches win over the native exceptions at rows 1024 and 2048.
+        let expected = PrimitiveArray::from_option_iter((start as u32..end as u32).map(|row| {
+            wrapper
+                .iter()
+                .find(|(patched, _)| *patched == row)
+                .map_or_else(
+                    || (!row.is_multiple_of(23)).then_some(reading(row)),
+                    |(_, value)| *value,
+                )
+        }));
+        assert_arrays_eq!(array, expected, &mut ctx);
         Ok(())
     }
 
