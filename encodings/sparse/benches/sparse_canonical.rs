@@ -21,7 +21,6 @@ use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType::I32;
 use vortex_array::memory::MemorySession;
-use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::scalar::Scalar;
 use vortex_array::session::ArraySession;
@@ -189,7 +188,7 @@ fn canonicalize_sparse_fixed_size_list(
 /// Sparse counters with 10% observations and the rows between them missing.
 #[divan::bench]
 fn primitive_patches(bencher: Bencher) {
-    let len = 65_536u32;
+    let len = 16_384u32;
     let mut ctx = SESSION.create_execution_ctx();
     let indices = PrimitiveArray::from_iter((0..len).step_by(10));
     let values =
@@ -202,9 +201,8 @@ fn primitive_patches(bencher: Bencher) {
         &mut ctx,
     )
     .vortex_expect("valid sparse counters")
-    .into_array()
-    .optimize_ctx(&SESSION)
-    .vortex_expect("optimize sparse counters");
+    .into_array();
+    mark_optimized(&array, &SESSION).vortex_expect("mark the sparse counters as optimized");
     bencher
         .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
         .bench_values(|(array, mut ctx)| {

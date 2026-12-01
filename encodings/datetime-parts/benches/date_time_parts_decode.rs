@@ -53,6 +53,10 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 /// A scan split's rows, whose intermediates fit in L2.
 const LEN: usize = 64 * 1024;
 
+/// Rows of the intraday benchmark: several blocks, so its decode still fuses, while staying
+/// within CodSpeed's per-iteration budget.
+const INTRADAY_LEN: usize = 8 * 1024;
+
 /// Microsecond timestamps over about two years, with their days as FoR over BitPacked.
 fn date_time_parts() -> ArrayRef {
     let mut ctx = SESSION.create_execution_ctx();
@@ -126,12 +130,13 @@ fn intraday_packed_seconds(bencher: Bencher) {
     let mut ctx = SESSION.create_execution_ctx();
     let dtype =
         DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased());
-    let days = ConstantArray::new(Scalar::from(20_000i32), LEN).into_array();
-    let seconds = PrimitiveArray::from_iter((0..LEN).map(|i| i32::try_from(i / 4).unwrap()));
-    let seconds = bitpack_encode(&seconds, 14, None, &mut ctx)
+    let days = ConstantArray::new(Scalar::from(20_000i32), INTRADAY_LEN).into_array();
+    let seconds =
+        PrimitiveArray::from_iter((0..INTRADAY_LEN).map(|i| i32::try_from(i / 4).unwrap()));
+    let seconds = bitpack_encode(&seconds, 11, None, &mut ctx)
         .unwrap()
         .into_array();
-    let subseconds = ConstantArray::new(Scalar::from(0i32), LEN).into_array();
+    let subseconds = ConstantArray::new(Scalar::from(0i32), INTRADAY_LEN).into_array();
     let array = DateTimeParts::try_new(dtype, days, seconds, subseconds)
         .unwrap()
         .into_array();
@@ -140,15 +145,19 @@ fn intraday_packed_seconds(bencher: Bencher) {
         .bench_values(|(array, mut ctx)| array.execute::<Canonical>(&mut ctx).unwrap());
 }
 
+/// Rows in a batch of event timestamps, enough for fusion to apply while staying within the
+/// CodSpeed budget.
+const EVENTS_LEN: usize = 8 * 1024;
+
 /// A daily ingestion batch including one late event from the preceding day per hundred rows.
 #[divan::bench]
 fn timestamps_late_events(bencher: Bencher) {
-    let indices = PrimitiveArray::from_iter((0..u32::try_from(LEN).unwrap()).step_by(100));
+    let indices = PrimitiveArray::from_iter((0..u32::try_from(EVENTS_LEN).unwrap()).step_by(100));
     let values = PrimitiveArray::from_iter(std::iter::repeat_n(19_999i32, indices.len()));
     let days = Sparse::try_new(
         indices.into_array(),
         values.into_array(),
-        LEN,
+        EVENTS_LEN,
         Scalar::from(20_000i32),
         &mut SESSION.create_execution_ctx(),
     )
