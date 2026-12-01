@@ -94,8 +94,6 @@ use std::sync::Arc;
 
 use prost::Message;
 use roaring::RoaringBitmap;
-use vortex_array::DeserializeMetadata;
-use vortex_array::SerializeMetadata;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::proto::dtype as pb;
 use vortex_error::VortexResult;
@@ -411,8 +409,9 @@ struct IndexSpecProto {
     declined_partitions: Vec<u32>,
 }
 
-impl SerializeMetadata for IndexedMetadata {
-    fn serialize(self) -> Vec<u8> {
+impl IndexedMetadata {
+    /// Encodes the metadata of a layout node.
+    pub(super) fn serialize(self) -> Vec<u8> {
         let proto = IndexedMetadataProto {
             indexes: self.indexes.to_vec(),
         };
@@ -422,10 +421,9 @@ impl SerializeMetadata for IndexedMetadata {
     }
 }
 
-impl DeserializeMetadata for IndexedMetadata {
-    type Output = Self;
-
-    fn deserialize(metadata: &[u8]) -> VortexResult<Self::Output> {
+impl IndexedMetadata {
+    /// Decodes the metadata of a layout node.
+    pub(super) fn deserialize(metadata: &[u8]) -> VortexResult<Self> {
         let Some((&version, proto_bytes)) = metadata.split_first() else {
             vortex_bail!("Indexed metadata missing protobuf version");
         };

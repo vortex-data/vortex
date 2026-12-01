@@ -6,8 +6,6 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use vortex_array::DeserializeMetadata;
-use vortex_array::SerializeMetadata;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -54,7 +52,7 @@ impl LayoutPlugin for Zoned {
                 LayoutPlugin::id(self)
             );
         };
-        let metadata: ZonedMetadata = ZonedMetadata {
+        let metadata = ZonedMetadata {
             zone_len: u32::try_from(layout.zone_len).vortex_expect("Invalid zone length"),
             aggregate_specs: match &layout.zone_map_schema {
                 ZoneMapSchema::AggregateFns(aggregate_fns) => {
@@ -84,35 +82,35 @@ impl LayoutPlugin for Zoned {
             "{} plugin does not recognize the serialized ID",
             LayoutPlugin::id(self)
         );
-        let metadata = &<ZonedMetadata as DeserializeMetadata>::deserialize(parts.metadata)?;
-        let layout = parts.build(self, ctx, |args| {
-            vortex_ensure_eq!(
-                args.children.nchildren(),
-                2,
-                "ZonedLayout expects exactly 2 children (data, zones)"
-            );
-            vortex_ensure_eq!(args.children.child_row_count(0), args.row_count);
-            let Some(aggregate_fns) =
-                try_aggregate_fns_from_specs(&metadata.aggregate_specs, args.session)?
-            else {
-                args.children.child(0, args.dtype)?;
-                return Ok(ZonedData {
-                    zone_len: 0,
-                    zone_map_schema: ZoneMapSchema::AggregateFns(Arc::new([])),
-                    stats_table_dtype: aggregate_stats_table_dtype(args.dtype, &[]),
-                });
+        let metadata = ZonedMetadata::deserialize(parts.metadata)?;
+        vortex_ensure_eq!(
+            parts.children.nchildren(),
+            2,
+            "ZonedLayout expects exactly 2 children (data, zones)"
+        );
+        vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
+        let Some(aggregate_fns) =
+            try_aggregate_fns_from_specs(&metadata.aggregate_specs, ctx.session)?
+        else {
+            // The session does not know one of the aggregates, so the zone map cannot be read.
+            parts.children.child(0, parts.dtype)?;
+            let data = ZonedData {
+                zone_len: 0,
+                zone_map_schema: ZoneMapSchema::AggregateFns(Arc::new([])),
+                stats_table_dtype: aggregate_stats_table_dtype(parts.dtype, &[]),
             };
-            aggregate_specs_from_fns(&aggregate_fns)?;
-            let stats_table_dtype = aggregate_stats_table_dtype(args.dtype, &aggregate_fns);
-            args.children.child(0, args.dtype)?;
-            args.children.child(1, &stats_table_dtype)?;
-            Ok(ZonedData {
-                zone_len: metadata.zone_len as usize,
-                zone_map_schema: ZoneMapSchema::AggregateFns(aggregate_fns),
-                stats_table_dtype,
-            })
-        })?;
-        Ok(layout.into_layout())
+            return Ok(parts.into_layout(self, data));
+        };
+        aggregate_specs_from_fns(&aggregate_fns)?;
+        let stats_table_dtype = aggregate_stats_table_dtype(parts.dtype, &aggregate_fns);
+        parts.children.child(0, parts.dtype)?;
+        parts.children.child(1, &stats_table_dtype)?;
+        let data = ZonedData {
+            zone_len: metadata.zone_len as usize,
+            zone_map_schema: ZoneMapSchema::AggregateFns(aggregate_fns),
+            stats_table_dtype,
+        };
+        Ok(parts.into_layout(self, data))
     }
 }
 
@@ -136,7 +134,7 @@ impl LayoutPlugin for LegacyStats {
                 LayoutPlugin::id(self)
             );
         };
-        let metadata: LegacyStatsMetadata = LegacyStatsMetadata {
+        let metadata = LegacyStatsMetadata {
             zone_len: u32::try_from(layout.zone_len).vortex_expect("Invalid zone length"),
             zone_map_schema: layout.zone_map_schema.clone(),
         };
@@ -149,7 +147,7 @@ impl LayoutPlugin for LegacyStats {
     fn deserialize(
         &self,
         parts: LayoutDeserialization<'_>,
-        ctx: &LayoutBuildContext<'_>,
+        _ctx: &LayoutBuildContext<'_>,
     ) -> VortexResult<LayoutRef> {
         vortex_ensure_eq!(
             parts.serialized_id,
@@ -157,27 +155,25 @@ impl LayoutPlugin for LegacyStats {
             "{} plugin does not recognize the serialized ID",
             LayoutPlugin::id(self)
         );
-        let metadata = &<LegacyStatsMetadata as DeserializeMetadata>::deserialize(parts.metadata)?;
-        let layout = parts.build(self, ctx, |args| {
-            vortex_ensure_eq!(
-                args.children.nchildren(),
-                2,
-                "LegacyStatsLayout expects exactly 2 children (data, zones)"
-            );
-            let stats_table_dtype = match &metadata.zone_map_schema {
-                ZoneMapSchema::LegacyStats(stats) => legacy_stats_table_dtype(args.dtype, stats),
-                ZoneMapSchema::AggregateFns(aggregate_fns) => {
-                    aggregate_stats_table_dtype(args.dtype, aggregate_fns)
-                }
-            };
-            args.children.child(0, args.dtype)?;
-            args.children.child(1, &stats_table_dtype)?;
-            Ok(ZonedData {
-                zone_len: metadata.zone_len as usize,
-                zone_map_schema: metadata.zone_map_schema.clone(),
-                stats_table_dtype,
-            })
-        })?;
-        Ok(layout.into_layout())
+        let metadata = LegacyStatsMetadata::deserialize(parts.metadata)?;
+        vortex_ensure_eq!(
+            parts.children.nchildren(),
+            2,
+            "LegacyStatsLayout expects exactly 2 children (data, zones)"
+        );
+        let stats_table_dtype = match &metadata.zone_map_schema {
+            ZoneMapSchema::LegacyStats(stats) => legacy_stats_table_dtype(parts.dtype, stats),
+            ZoneMapSchema::AggregateFns(aggregate_fns) => {
+                aggregate_stats_table_dtype(parts.dtype, aggregate_fns)
+            }
+        };
+        parts.children.child(0, parts.dtype)?;
+        parts.children.child(1, &stats_table_dtype)?;
+        let data = ZonedData {
+            zone_len: metadata.zone_len as usize,
+            zone_map_schema: metadata.zone_map_schema,
+            stats_table_dtype,
+        };
+        Ok(parts.into_layout(self, data))
     }
 }

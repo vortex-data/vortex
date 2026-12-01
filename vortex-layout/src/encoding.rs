@@ -14,7 +14,6 @@ use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use crate::DynLayout;
-use crate::Layout;
 use crate::LayoutId;
 use crate::LayoutParts;
 use crate::LayoutRef;
@@ -24,22 +23,6 @@ use crate::segments::SegmentId;
 
 /// Shared reference to a registered layout plugin.
 pub type LayoutPluginRef = ArcRef<dyn LayoutPlugin>;
-
-/// Common fields available while deserializing layout-specific data.
-pub struct LayoutDeserializeArgs<'a> {
-    /// Session used to resolve plugin-owned metadata.
-    pub session: &'a VortexSession,
-    /// Array read context referenced by serialized array metadata.
-    pub array_read_ctx: &'a ReadContext,
-    /// Logical dtype of this layout.
-    pub dtype: &'a DType,
-    /// Number of rows in this layout.
-    pub row_count: u64,
-    /// Directly referenced segments.
-    pub segment_ids: Vec<SegmentId>,
-    /// Lazy child access.
-    pub children: &'a dyn LayoutChildren,
-}
 
 /// Context shared while recursively deserializing layouts.
 pub struct LayoutBuildContext<'a> {
@@ -74,62 +57,41 @@ pub struct LayoutDeserialization<'a> {
     pub children: &'a dyn LayoutChildren,
 }
 
-impl<'a> LayoutDeserialization<'a> {
-    /// Builds the typed layout of `vtable` from these wire components.
-    ///
-    /// `layout_data` validates the components and returns the layout-specific data. It runs
-    /// before the layout is assembled, so a layout is only built from components that it accepts.
-    pub fn build<V: VTable>(
-        self,
-        vtable: &V,
-        ctx: &LayoutBuildContext<'_>,
-        layout_data: impl FnOnce(&LayoutDeserializeArgs<'_>) -> VortexResult<V::LayoutData>,
-    ) -> VortexResult<Layout<V>> {
-        let args = LayoutDeserializeArgs {
-            session: ctx.session,
-            array_read_ctx: ctx.array_read_ctx,
-            dtype: self.dtype,
-            row_count: self.row_count,
-            segment_ids: self.segment_ids,
-            children: self.children,
-        };
-        let data = layout_data(&args)?;
-        Ok(LayoutParts::new(
+impl LayoutDeserialization<'_> {
+    /// Assembles the layout of `vtable` from these wire components and its layout-specific
+    /// `data`, which the plugin has validated the components for.
+    pub fn into_layout<V: VTable>(self, vtable: &V, data: V::LayoutData) -> LayoutRef {
+        LayoutParts::new(
             vtable.clone(),
-            args.dtype.clone(),
-            args.row_count,
-            args.segment_ids,
-            args.children.to_arc(),
+            self.dtype.clone(),
+            self.row_count,
+            self.segment_ids,
+            self.children.to_arc(),
             data,
         )
-        .into_typed())
+        .into_layout()
     }
 }
 
 /// Builds the typed layout of `vtable` from `metadata` and the other wire components, through the
 /// plugin of `vtable`, as reading a file does.
 #[cfg(test)]
-pub(crate) fn build_from_metadata<V, M>(
+pub(crate) fn build_from_metadata<V: VTable + LayoutPlugin>(
     vtable: &V,
     dtype: &DType,
     row_count: u64,
-    metadata: &M,
+    metadata: &[u8],
     segment_ids: Vec<SegmentId>,
     children: &dyn LayoutChildren,
     ctx: &LayoutBuildContext<'_>,
-) -> VortexResult<Layout<V>>
-where
-    V: VTable + LayoutPlugin,
-    M: vortex_array::SerializeMetadata + Clone,
-{
-    let metadata = metadata.clone().serialize();
+) -> VortexResult<crate::Layout<V>> {
     let layout = LayoutPlugin::deserialize(
         vtable,
         LayoutDeserialization {
             serialized_id: VTable::id(vtable),
             dtype,
             row_count,
-            metadata: &metadata,
+            metadata,
             segment_ids,
             children,
         },

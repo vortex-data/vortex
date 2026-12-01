@@ -5,11 +5,9 @@
 
 use std::any::Any;
 
-use vortex_array::DeserializeMetadata;
-use vortex_array::EmptyMetadata;
-use vortex_array::SerializeMetadata;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 
@@ -45,17 +43,16 @@ impl LayoutPlugin for Chunked {
                 LayoutPlugin::id(self)
             );
         };
-        let metadata: EmptyMetadata = { EmptyMetadata };
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
-            metadata: metadata.serialize(),
+            metadata: Vec::new(),
         })
     }
 
     fn deserialize(
         &self,
         parts: LayoutDeserialization<'_>,
-        ctx: &LayoutBuildContext<'_>,
+        _ctx: &LayoutBuildContext<'_>,
     ) -> VortexResult<LayoutRef> {
         vortex_ensure_eq!(
             parts.serialized_id,
@@ -63,14 +60,16 @@ impl LayoutPlugin for Chunked {
             "{} plugin does not recognize the serialized ID",
             LayoutPlugin::id(self)
         );
-        let _metadata = &<EmptyMetadata as DeserializeMetadata>::deserialize(parts.metadata)?;
-        let layout = parts.build(self, ctx, |args| {
-            let chunk_offsets = chunk_offsets(args.children)?;
-            if chunk_offsets.last().copied() != Some(args.row_count) {
-                vortex_bail!("Chunked child row counts do not add up to parent row count");
-            }
-            Ok(ChunkedData { chunk_offsets })
-        })?;
-        Ok(layout.into_layout())
+        vortex_ensure!(
+            parts.metadata.is_empty(),
+            "{} layout has no metadata, got {} bytes",
+            LayoutPlugin::id(self),
+            parts.metadata.len()
+        );
+        let chunk_offsets = chunk_offsets(parts.children)?;
+        if chunk_offsets.last().copied() != Some(parts.row_count) {
+            vortex_bail!("Chunked child row counts do not add up to parent row count");
+        }
+        Ok(parts.into_layout(self, ChunkedData { chunk_offsets }))
     }
 }

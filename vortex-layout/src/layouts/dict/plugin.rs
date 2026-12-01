@@ -5,9 +5,7 @@
 
 use std::any::Any;
 
-use vortex_array::DeserializeMetadata;
-use vortex_array::ProstMetadata;
-use vortex_array::SerializeMetadata;
+use prost::Message;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -50,24 +48,21 @@ impl LayoutPlugin for Dict {
                 LayoutPlugin::id(self)
             );
         };
-        let metadata: ProstMetadata<DictLayoutMetadata> = {
-            let mut metadata = DictLayoutMetadata::new(
-                PType::try_from(&layout.codes_dtype).vortex_expect("codes ptype"),
-            );
-            metadata.is_nullable_codes = Some(layout.codes_dtype.is_nullable());
-            metadata.all_values_referenced = Some(layout.all_values_referenced);
-            ProstMetadata(metadata)
-        };
+        let mut metadata = DictLayoutMetadata::new(
+            PType::try_from(&layout.codes_dtype).vortex_expect("codes ptype"),
+        );
+        metadata.is_nullable_codes = Some(layout.codes_dtype.is_nullable());
+        metadata.all_values_referenced = Some(layout.all_values_referenced);
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
-            metadata: metadata.serialize(),
+            metadata: metadata.encode_to_vec(),
         })
     }
 
     fn deserialize(
         &self,
         parts: LayoutDeserialization<'_>,
-        ctx: &LayoutBuildContext<'_>,
+        _ctx: &LayoutBuildContext<'_>,
     ) -> VortexResult<LayoutRef> {
         vortex_ensure_eq!(
             parts.serialized_id,
@@ -75,46 +70,42 @@ impl LayoutPlugin for Dict {
             "{} plugin does not recognize the serialized ID",
             LayoutPlugin::id(self)
         );
-        let metadata = &<ProstMetadata<DictLayoutMetadata> as DeserializeMetadata>::deserialize(
-            parts.metadata,
-        )?;
-        let layout = parts.build(self, ctx, |args| {
-            let codes_ptype = metadata.get_codes_ptype()?;
-            vortex_ensure!(
-                codes_ptype.is_int(),
-                "DictLayout codes must be integers, got {codes_ptype}"
-            );
-            vortex_ensure_eq!(
-                args.children.nchildren(),
-                2,
-                "DictLayout expects exactly 2 children"
-            );
-            let codes_nullable = metadata
-                .is_nullable_codes
-                .map(Nullability::from)
-                .unwrap_or_else(|| args.dtype.nullability());
-            vortex_ensure!(
-                !codes_nullable.is_nullable() || args.dtype.is_nullable(),
-                "DictLayout cannot have nullable codes when dtype is non-nullable"
-            );
-            let codes_dtype = DType::Primitive(codes_ptype, codes_nullable);
-            args.children.child(0, args.dtype)?;
-            let values_row_count = args.children.child_row_count(0);
-            vortex_ensure!(
-                values_row_count <= codes_ptype.max_value_as_u64().saturating_add(1),
-                "DictLayout has {values_row_count} values, more than {codes_ptype} codes can address"
-            );
-            let codes = args.children.child(1, &codes_dtype)?;
-            vortex_ensure_eq!(
-                codes.row_count(),
-                args.row_count,
-                "Dictionary codes row count does not match parent"
-            );
-            Ok(DictData {
-                codes_dtype,
-                all_values_referenced: metadata.all_values_referenced.unwrap_or(false),
-            })
-        })?;
-        Ok(layout.into_layout())
+        let metadata = DictLayoutMetadata::decode(parts.metadata)?;
+        let codes_ptype = metadata.get_codes_ptype()?;
+        vortex_ensure!(
+            codes_ptype.is_int(),
+            "DictLayout codes must be integers, got {codes_ptype}"
+        );
+        vortex_ensure_eq!(
+            parts.children.nchildren(),
+            2,
+            "DictLayout expects exactly 2 children"
+        );
+        let codes_nullable = metadata
+            .is_nullable_codes
+            .map(Nullability::from)
+            .unwrap_or_else(|| parts.dtype.nullability());
+        vortex_ensure!(
+            !codes_nullable.is_nullable() || parts.dtype.is_nullable(),
+            "DictLayout cannot have nullable codes when dtype is non-nullable"
+        );
+        let codes_dtype = DType::Primitive(codes_ptype, codes_nullable);
+        parts.children.child(0, parts.dtype)?;
+        let values_row_count = parts.children.child_row_count(0);
+        vortex_ensure!(
+            values_row_count <= codes_ptype.max_value_as_u64().saturating_add(1),
+            "DictLayout has {values_row_count} values, more than {codes_ptype} codes can address"
+        );
+        let codes = parts.children.child(1, &codes_dtype)?;
+        vortex_ensure_eq!(
+            codes.row_count(),
+            parts.row_count,
+            "Dictionary codes row count does not match parent"
+        );
+        let data = DictData {
+            codes_dtype,
+            all_values_referenced: metadata.all_values_referenced.unwrap_or(false),
+        };
+        Ok(parts.into_layout(self, data))
     }
 }

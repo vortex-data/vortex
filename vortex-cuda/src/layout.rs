@@ -14,12 +14,10 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
+use prost::Message;
 use vortex::array::ArrayRef;
 use vortex::array::ArrayVTable;
-use vortex::array::DeserializeMetadata;
 use vortex::array::MaskFuture;
-use vortex::array::ProstMetadata;
-use vortex::array::SerializeMetadata;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::Constant;
 use vortex::array::builtins::ArrayBuiltins;
@@ -203,22 +201,20 @@ impl LayoutPlugin for CudaFlat {
                 LayoutPlugin::id(self)
             );
         };
-        let metadata: ProstMetadata<CudaFlatLayoutMetadata> = {
-            ProstMetadata(CudaFlatLayoutMetadata {
-                array_encoding_tree: layout.array_tree.to_vec(),
-                host_buffers: layout
-                    .host_buffers
-                    .iter()
-                    .map(|(&idx, buf)| InlinedBuffer {
-                        buffer_index: idx,
-                        data: buf.to_vec(),
-                    })
-                    .collect(),
-            })
+        let metadata = CudaFlatLayoutMetadata {
+            array_encoding_tree: layout.array_tree.to_vec(),
+            host_buffers: layout
+                .host_buffers
+                .iter()
+                .map(|(&idx, buf)| InlinedBuffer {
+                    buffer_index: idx,
+                    data: buf.to_vec(),
+                })
+                .collect(),
         };
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
-            metadata: metadata.serialize(),
+            metadata: metadata.encode_to_vec(),
         })
     }
 
@@ -233,30 +229,25 @@ impl LayoutPlugin for CudaFlat {
             "{} plugin does not recognize the serialized ID",
             LayoutPlugin::id(self)
         );
-        let metadata =
-            &<ProstMetadata<CudaFlatLayoutMetadata> as DeserializeMetadata>::deserialize(
-                parts.metadata,
-            )?;
-        let layout = parts.build(self, ctx, |args| {
-            if args.segment_ids.len() != 1 {
-                vortex_bail!("CudaFlatLayout must have exactly one segment ID");
-            }
-            if args.children.nchildren() != 0 {
-                vortex_bail!("CudaFlatLayout must not have children");
-            }
-            let host_buffers = metadata
-                .host_buffers
-                .iter()
-                .map(|hb| (hb.buffer_index, ByteBuffer::from(hb.data.clone())))
-                .collect();
-            Ok(CudaFlatData {
-                segment_id: args.segment_ids[0],
-                ctx: args.array_read_ctx.clone(),
-                array_tree: ByteBuffer::from(metadata.array_encoding_tree.clone()),
-                host_buffers: Arc::new(host_buffers),
-            })
-        })?;
-        Ok(layout.into_layout())
+        let metadata = CudaFlatLayoutMetadata::decode(parts.metadata)?;
+        if parts.segment_ids.len() != 1 {
+            vortex_bail!("CudaFlatLayout must have exactly one segment ID");
+        }
+        if parts.children.nchildren() != 0 {
+            vortex_bail!("CudaFlatLayout must not have children");
+        }
+        let host_buffers = metadata
+            .host_buffers
+            .into_iter()
+            .map(|hb| (hb.buffer_index, ByteBuffer::from(hb.data)))
+            .collect();
+        let data = CudaFlatData {
+            segment_id: parts.segment_ids[0],
+            ctx: ctx.array_read_ctx.clone(),
+            array_tree: ByteBuffer::from(metadata.array_encoding_tree),
+            host_buffers: Arc::new(host_buffers),
+        };
+        Ok(parts.into_layout(self, data))
     }
 }
 

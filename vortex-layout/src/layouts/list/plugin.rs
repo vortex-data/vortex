@@ -5,9 +5,7 @@
 
 use std::any::Any;
 
-use vortex_array::DeserializeMetadata;
-use vortex_array::ProstMetadata;
-use vortex_array::SerializeMetadata;
+use prost::Message;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_error::VortexResult;
@@ -53,18 +51,17 @@ impl LayoutPlugin for List {
                 LayoutPlugin::id(self)
             );
         };
-        let metadata: ProstMetadata<ListLayoutMetadata> =
-            { ProstMetadata(ListLayoutMetadata::new(layout.offsets_ptype)) };
+        let metadata = ListLayoutMetadata::new(layout.offsets_ptype);
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
-            metadata: metadata.serialize(),
+            metadata: metadata.encode_to_vec(),
         })
     }
 
     fn deserialize(
         &self,
         parts: LayoutDeserialization<'_>,
-        ctx: &LayoutBuildContext<'_>,
+        _ctx: &LayoutBuildContext<'_>,
     ) -> VortexResult<LayoutRef> {
         vortex_ensure_eq!(
             parts.serialized_id,
@@ -72,48 +69,44 @@ impl LayoutPlugin for List {
             "{} plugin does not recognize the serialized ID",
             LayoutPlugin::id(self)
         );
-        let metadata = &<ProstMetadata<ListLayoutMetadata> as DeserializeMetadata>::deserialize(
-            parts.metadata,
-        )?;
-        let layout = parts.build(self, ctx, |args| {
-            let offsets_ptype = metadata.get_offsets_ptype()?;
-            let elements_dtype = args.dtype.as_list_element_opt().ok_or_else(|| {
-                vortex_err!("ListLayout requires a List dtype, got {}", args.dtype)
-            })?;
-            // Trailing children are reserved for ones that readers may ignore; see `ListLayoutMetadata`.
-            let required_children = ListLayout::required_children(args.dtype);
-            vortex_ensure!(
-                args.children.nchildren() >= required_children,
-                "ListLayout of dtype {} expects at least {required_children} children, got {}",
-                args.dtype,
-                args.children.nchildren()
-            );
-            args.children.child(ELEMENTS_CHILD_INDEX, elements_dtype)?;
-            let offsets_dtype = DType::Primitive(offsets_ptype, Nullability::NonNullable);
-            let offsets = args.children.child(OFFSETS_CHILD_INDEX, &offsets_dtype)?;
-            let offsets_row_count = args.row_count.checked_add(1).ok_or_else(|| {
-                vortex_err!(
-                    "ListLayout row count {} overflows its offsets row count",
-                    args.row_count
-                )
-            })?;
-            vortex_ensure_eq!(
-                offsets.row_count(),
-                offsets_row_count,
-                "List offsets must have one more row than the list"
-            );
-            if args.dtype.is_nullable() {
-                let validity = args
-                    .children
-                    .child(VALIDITY_CHILD_INDEX, &DType::Bool(Nullability::NonNullable))?;
-                vortex_ensure_eq!(
-                    validity.row_count(),
-                    args.row_count,
-                    "List validity row count does not match parent"
-                );
-            }
-            Ok(ListData { offsets_ptype })
+        let metadata = ListLayoutMetadata::decode(parts.metadata)?;
+        let offsets_ptype = metadata.get_offsets_ptype()?;
+        let elements_dtype = parts
+            .dtype
+            .as_list_element_opt()
+            .ok_or_else(|| vortex_err!("ListLayout requires a List dtype, got {}", parts.dtype))?;
+        // Trailing children are reserved for ones that readers may ignore; see `ListLayoutMetadata`.
+        let required_children = ListLayout::required_children(parts.dtype);
+        vortex_ensure!(
+            parts.children.nchildren() >= required_children,
+            "ListLayout of dtype {} expects at least {required_children} children, got {}",
+            parts.dtype,
+            parts.children.nchildren()
+        );
+        parts.children.child(ELEMENTS_CHILD_INDEX, elements_dtype)?;
+        let offsets_dtype = DType::Primitive(offsets_ptype, Nullability::NonNullable);
+        let offsets = parts.children.child(OFFSETS_CHILD_INDEX, &offsets_dtype)?;
+        let offsets_row_count = parts.row_count.checked_add(1).ok_or_else(|| {
+            vortex_err!(
+                "ListLayout row count {} overflows its offsets row count",
+                parts.row_count
+            )
         })?;
-        Ok(layout.into_layout())
+        vortex_ensure_eq!(
+            offsets.row_count(),
+            offsets_row_count,
+            "List offsets must have one more row than the list"
+        );
+        if parts.dtype.is_nullable() {
+            let validity = parts
+                .children
+                .child(VALIDITY_CHILD_INDEX, &DType::Bool(Nullability::NonNullable))?;
+            vortex_ensure_eq!(
+                validity.row_count(),
+                parts.row_count,
+                "List validity row count does not match parent"
+            );
+        }
+        Ok(parts.into_layout(self, ListData { offsets_ptype }))
     }
 }

@@ -5,8 +5,6 @@
 
 use std::any::Any;
 
-use vortex_array::DeserializeMetadata;
-use vortex_array::SerializeMetadata;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::proto::dtype as pb;
 use vortex_error::VortexExpect;
@@ -54,7 +52,7 @@ impl LayoutPlugin for Indexed {
                 LayoutPlugin::id(self)
             );
         };
-        let metadata: IndexedMetadata = IndexedMetadata {
+        let metadata = IndexedMetadata {
             indexes: layout
                 .indexes
                 .iter()
@@ -97,71 +95,67 @@ impl LayoutPlugin for Indexed {
             "{} plugin does not recognize the serialized ID",
             LayoutPlugin::id(self)
         );
-        let metadata = &<IndexedMetadata as DeserializeMetadata>::deserialize(parts.metadata)?;
-        let layout = parts.build(self, ctx, |args| {
-            vortex_ensure!(
-                args.children.nchildren() == 1 + metadata.indexes.len(),
-                "IndexedLayout expects {} children (data + {} indexes), got {}",
-                1 + metadata.indexes.len(),
-                metadata.indexes.len(),
-                args.children.nchildren()
-            );
+        let metadata = IndexedMetadata::deserialize(parts.metadata)?;
+        vortex_ensure!(
+            parts.children.nchildren() == 1 + metadata.indexes.len(),
+            "IndexedLayout expects {} children (data + {} indexes), got {}",
+            1 + metadata.indexes.len(),
+            metadata.indexes.len(),
+            parts.children.nchildren()
+        );
 
-            let registry = args.session.indexes();
-            let indexes = metadata
-                .indexes
-                .iter()
-                .enumerate()
-                .map(|(idx, spec)| {
-                    let index_dtype = spec
-                        .index_dtype
-                        .as_ref()
-                        .map(|dtype| DType::from_proto(dtype, args.session))
-                        .transpose()?
-                        .ok_or_else(|| {
-                            vortex_err!("Index spec {} is missing its dtype", spec.id)
-                        })?;
-                    let id = IndexId::from(spec.id.as_str());
+        let registry = ctx.session.indexes();
+        let indexes = metadata
+            .indexes
+            .iter()
+            .enumerate()
+            .map(|(idx, spec)| {
+                let index_dtype = spec
+                    .index_dtype
+                    .as_ref()
+                    .map(|dtype| DType::from_proto(dtype, ctx.session))
+                    .transpose()?
+                    .ok_or_else(|| vortex_err!("Index spec {} is missing its dtype", spec.id))?;
+                let id = IndexId::from(spec.id.as_str());
 
-                    let partitioning = spec
-                        .partition_len
-                        .map(|partition_len| {
-                            let partitioning = IndexPartitioning::new(
-                                partition_len,
-                                spec.partition_index_ends.clone(),
-                                spec.declined_partitions.iter().copied().collect(),
-                            );
-                            partitioning.validate(
-                                id,
-                                args.row_count,
-                                args.children.child_row_count(idx + 1),
-                            )?;
-                            Ok::<_, vortex_error::VortexError>(partitioning)
-                        })
-                        .transpose()?;
-
-                    // An unknown kind degrades to an inert spec rather than failing the read: the
-                    // child stays addressable so child counts and dtypes still line up, but nothing
-                    // ever probes it.
-                    Ok(IndexSpec {
-                        id,
-                        options: spec.options.as_slice().into(),
-                        index_dtype,
-                        partitioning,
-                        vtable: registry.find(&id),
+                let partitioning = spec
+                    .partition_len
+                    .map(|partition_len| {
+                        let partitioning = IndexPartitioning::new(
+                            partition_len,
+                            spec.partition_index_ends.clone(),
+                            spec.declined_partitions.iter().copied().collect(),
+                        );
+                        partitioning.validate(
+                            id,
+                            parts.row_count,
+                            parts.children.child_row_count(idx + 1),
+                        )?;
+                        Ok::<_, vortex_error::VortexError>(partitioning)
                     })
+                    .transpose()?;
+
+                // An unknown kind degrades to an inert spec rather than failing the read: the
+                // child stays addressable so child counts and dtypes still line up, but nothing
+                // ever probes it.
+                Ok(IndexSpec {
+                    id,
+                    options: spec.options.as_slice().into(),
+                    index_dtype,
+                    partitioning,
+                    vtable: registry.find(&id),
                 })
-                .collect::<VortexResult<Vec<_>>>()?;
-
-            args.children.child(0, args.dtype)?;
-            for (idx, spec) in indexes.iter().enumerate() {
-                args.children.child(idx + 1, &spec.index_dtype)?;
-            }
-
-            Ok(IndexedData {
-                indexes: indexes.into(),
             })
-        })?;
-        Ok(layout.into_layout())
+            .collect::<VortexResult<Vec<_>>>()?;
+
+        parts.children.child(0, parts.dtype)?;
+        for (idx, spec) in indexes.iter().enumerate() {
+            parts.children.child(idx + 1, &spec.index_dtype)?;
+        }
+
+        let data = IndexedData {
+            indexes: indexes.into(),
+        };
+        Ok(parts.into_layout(self, data))
     }
 }

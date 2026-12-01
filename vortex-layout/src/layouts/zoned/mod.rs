@@ -32,8 +32,6 @@ pub use schema::MAX_IS_TRUNCATED;
 pub use schema::MIN_IS_TRUNCATED;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 pub(crate) use schema::legacy_stats_to_aggregates;
-use vortex_array::DeserializeMetadata;
-use vortex_array::SerializeMetadata;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::TryFromBytes;
@@ -442,10 +440,9 @@ struct ZonedMetadataProto {
     aggregate_specs: Vec<pb::AggregateFn>,
 }
 
-impl DeserializeMetadata for ZonedMetadata {
-    type Output = Self;
-
-    fn deserialize(metadata: &[u8]) -> VortexResult<Self::Output> {
+impl ZonedMetadata {
+    /// Decodes the metadata of a layout node.
+    pub(super) fn deserialize(metadata: &[u8]) -> VortexResult<Self> {
         let Some((&version, proto_bytes)) = metadata.split_first() else {
             vortex_bail!("Zoned metadata missing protobuf version");
         };
@@ -465,8 +462,9 @@ impl DeserializeMetadata for ZonedMetadata {
     }
 }
 
-impl SerializeMetadata for ZonedMetadata {
-    fn serialize(self) -> Vec<u8> {
+impl ZonedMetadata {
+    /// Encodes the metadata of a layout node.
+    pub(super) fn serialize(self) -> Vec<u8> {
         let proto = ZonedMetadataProto {
             zone_len: self.zone_len,
             aggregate_specs: self.aggregate_specs.to_vec(),
@@ -477,10 +475,9 @@ impl SerializeMetadata for ZonedMetadata {
     }
 }
 
-impl DeserializeMetadata for LegacyStatsMetadata {
-    type Output = Self;
-
-    fn deserialize(metadata: &[u8]) -> VortexResult<Self::Output> {
+impl LegacyStatsMetadata {
+    /// Decodes the metadata of a layout node.
+    pub(super) fn deserialize(metadata: &[u8]) -> VortexResult<Self> {
         vortex_ensure!(
             metadata.len() >= 4,
             "Legacy zoned metadata must contain at least 4 bytes for zone length, got {}",
@@ -500,8 +497,9 @@ impl DeserializeMetadata for LegacyStatsMetadata {
     }
 }
 
-impl SerializeMetadata for LegacyStatsMetadata {
-    fn serialize(self) -> Vec<u8> {
+impl LegacyStatsMetadata {
+    /// Encodes the metadata of a layout node.
+    pub(super) fn serialize(self) -> Vec<u8> {
         match self.zone_map_schema {
             ZoneMapSchema::LegacyStats(stats) => {
                 let mut metadata = self.zone_len.to_le_bytes().to_vec();
@@ -683,7 +681,8 @@ mod tests {
             &LegacyStatsMetadata {
                 zone_len: 0,
                 zone_map_schema: ZoneMapSchema::LegacyStats(Arc::new([])),
-            },
+            }
+            .serialize(),
             vec![],
             children.as_ref(),
             &build_ctx,
@@ -710,7 +709,7 @@ mod tests {
             &ZonedLayoutEncoding,
             &DType::Primitive(PType::I32, Nullability::NonNullable),
             0,
-            &metadata,
+            &metadata.serialize(),
             vec![],
             children.as_ref(),
             &build_ctx,
@@ -744,7 +743,7 @@ mod tests {
             &ZonedLayoutEncoding,
             &dtype,
             0,
-            &metadata,
+            &metadata.serialize(),
             vec![],
             children.as_ref(),
             &build_ctx,
@@ -779,7 +778,7 @@ mod tests {
             &ZonedLayoutEncoding,
             &dtype,
             0,
-            &metadata,
+            &metadata.serialize(),
             vec![],
             children.as_ref(),
             &build_ctx,

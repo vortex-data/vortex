@@ -5,9 +5,7 @@
 
 use std::any::Any;
 
-use vortex_array::DeserializeMetadata;
-use vortex_array::ProstMetadata;
-use vortex_array::SerializeMetadata;
+use prost::Message;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -46,12 +44,12 @@ impl LayoutPlugin for Flat {
                 LayoutPlugin::id(self)
             );
         };
-        let metadata: ProstMetadata<FlatLayoutMetadata> = ProstMetadata(FlatLayoutMetadata {
+        let metadata = FlatLayoutMetadata {
             array_encoding_tree: layout.array_tree.as_ref().map(|bytes| bytes.to_vec()),
-        });
+        };
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
-            metadata: metadata.serialize(),
+            metadata: metadata.encode_to_vec(),
         })
     }
 
@@ -66,26 +64,19 @@ impl LayoutPlugin for Flat {
             "{} plugin does not recognize the serialized ID",
             LayoutPlugin::id(self)
         );
-        let metadata = &<ProstMetadata<FlatLayoutMetadata> as DeserializeMetadata>::deserialize(
-            parts.metadata,
-        )?;
-        let layout = parts.build(self, ctx, |args| {
-            if args.segment_ids.len() != 1 {
-                vortex_bail!("Flat layout must have exactly one segment ID");
-            }
-            if args.children.nchildren() != 0 {
-                vortex_bail!("Flat layout must not have children");
-            }
-            Ok(FlatData {
-                segment_id: args.segment_ids[0],
-                ctx: args.array_read_ctx.clone(),
-                array_tree: metadata
-                    .array_encoding_tree
-                    .as_ref()
-                    .map(|bytes| ByteBuffer::from(bytes.clone())),
-            })
-        })?;
-        Ok(layout.into_layout())
+        let metadata = FlatLayoutMetadata::decode(parts.metadata)?;
+        if parts.segment_ids.len() != 1 {
+            vortex_bail!("Flat layout must have exactly one segment ID");
+        }
+        if parts.children.nchildren() != 0 {
+            vortex_bail!("Flat layout must not have children");
+        }
+        let data = FlatData {
+            segment_id: parts.segment_ids[0],
+            ctx: ctx.array_read_ctx.clone(),
+            array_tree: metadata.array_encoding_tree.map(ByteBuffer::from),
+        };
+        Ok(parts.into_layout(self, data))
     }
 
     fn is_indivisible(&self) -> bool {

@@ -5,11 +5,9 @@
 
 use std::any::Any;
 
-use vortex_array::DeserializeMetadata;
-use vortex_array::EmptyMetadata;
-use vortex_array::SerializeMetadata;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 
@@ -44,17 +42,16 @@ impl LayoutPlugin for Struct {
                 LayoutPlugin::id(self)
             );
         };
-        let metadata: EmptyMetadata = { EmptyMetadata };
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
-            metadata: metadata.serialize(),
+            metadata: Vec::new(),
         })
     }
 
     fn deserialize(
         &self,
         parts: LayoutDeserialization<'_>,
-        ctx: &LayoutBuildContext<'_>,
+        _ctx: &LayoutBuildContext<'_>,
     ) -> VortexResult<LayoutRef> {
         vortex_ensure_eq!(
             parts.serialized_id,
@@ -62,20 +59,22 @@ impl LayoutPlugin for Struct {
             "{} plugin does not recognize the serialized ID",
             LayoutPlugin::id(self)
         );
-        let _metadata = &<EmptyMetadata as DeserializeMetadata>::deserialize(parts.metadata)?;
-        let layout = parts.build(self, ctx, |args| {
-            Layout::<Struct>::validate_children(args.dtype, args.children.nchildren())?;
+        vortex_ensure!(
+            parts.metadata.is_empty(),
+            "{} layout has no metadata, got {} bytes",
+            LayoutPlugin::id(self),
+            parts.metadata.len()
+        );
+        Layout::<Struct>::validate_children(parts.dtype, parts.children.nchildren())?;
 
-            for idx in 0..args.children.nchildren() {
-                let child_row_count = args.children.child_row_count(idx);
-                vortex_ensure_eq!(
-                    child_row_count,
-                    args.row_count,
-                    "Struct child {idx} row count does not match parent"
-                );
-            }
-            Ok(())
-        })?;
-        Ok(layout.into_layout())
+        for idx in 0..parts.children.nchildren() {
+            let child_row_count = parts.children.child_row_count(idx);
+            vortex_ensure_eq!(
+                child_row_count,
+                parts.row_count,
+                "Struct child {idx} row count does not match parent"
+            );
+        }
+        Ok(parts.into_layout(self, ()))
     }
 }
