@@ -54,7 +54,7 @@ impl ZonedReader {
         V: VTable<LayoutData = ZonedData>,
     {
         let aggregate_fns = layout.aggregate_fns();
-        let dtypes = vec![layout.dtype().clone(), layout.stats_table_dtype.clone()];
+        let dtypes = vec![layout.dtype().clone(), layout.stats_table_dtype().clone()];
         let names = vec![Arc::clone(&name), format!("{}.zones", name).into()];
         let lazy_children = Arc::new(LazyReaderChildren::new(
             Arc::clone(layout.children()),
@@ -66,7 +66,7 @@ impl ZonedReader {
         ));
         let dtype = layout.dtype().clone();
         let row_count = layout.row_count();
-        let zone_len = layout.zone_len;
+        let zone_len = layout.data().zone_len();
 
         // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
         vortex_ensure!(
@@ -510,7 +510,7 @@ mod test {
             layout.row_count(),
             &LegacyStatsMetadata {
                 zone_len,
-                zone_map_schema: zoned_layout.zone_map_schema.clone(),
+                zone_map_schema: zoned_layout.first_zone_map().schema.clone(),
             },
             vec![],
             children.as_ref(),
@@ -564,7 +564,7 @@ mod test {
         #[case] zone_len: usize,
     ) {
         let zoned = layout.as_::<Zoned>();
-        let ZoneMapSchema::AggregateFns(aggregate_fns) = &zoned.zone_map_schema else {
+        let ZoneMapSchema::AggregateFns(aggregate_fns) = &zoned.first_zone_map().schema else {
             unreachable!("ZonedStrategy writes aggregate functions")
         };
         let invalid_layout = ZonedLayout::try_new(

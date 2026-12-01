@@ -23,7 +23,7 @@ use crate::layouts::indexed::Indexed;
 use crate::layouts::list::List;
 use crate::layouts::struct_::Struct;
 use crate::layouts::zoned::LegacyStats;
-use crate::layouts::zoned::Zoned;
+use crate::layouts::zoned::ZonedPlugin;
 
 /// Registry of layout encodings.
 pub type LayoutRegistry = ArcSwapMap<Id, LayoutPluginRef>;
@@ -78,7 +78,8 @@ impl Default for LayoutSession {
         this.register(&Chunked as &dyn LayoutPlugin);
         this.register(&Flat as &dyn LayoutPlugin);
         this.register(&Struct as &dyn LayoutPlugin);
-        this.register(&Zoned as &dyn LayoutPlugin);
+        // Zoned layouts have two wire IDs, which their plugin reads and chooses between.
+        this.register(&ZonedPlugin as &dyn LayoutPlugin);
         this.register(&LegacyStats as &dyn LayoutPlugin);
         this.register(&Dict as &dyn LayoutPlugin);
         this.register(&List as &dyn LayoutPlugin);

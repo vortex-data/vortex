@@ -69,7 +69,7 @@ impl PruningState {
         Self {
             zone_count,
             row_count: layout.row_count(),
-            zone_len: layout.zone_len as u64,
+            zone_len: layout.data().zone_len() as u64,
             dtype: layout.dtype().clone(),
             aggregate_fns,
             lazy_children,
