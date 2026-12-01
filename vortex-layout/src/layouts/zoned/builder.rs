@@ -1,4 +1,34 @@
 //! Write-time accumulation and builders for zoned layout stats tables.
+//!
+//! A _zone_ is a logical row range with one row of aggregate state in the zone table. Zones have a
+//! fixed row count, except when the stream ends before the final zone fills. That zone records only
+//! the remaining rows, without padding. Zone boundaries do not change the input chunks passed to the
+//! data writer.
+//!
+//! A _piece_ is the nonempty intersection of a chunk and a zone. Its boundaries are the combined
+//! chunk and zone boundaries. For 11 rows, a zone size of 5, and chunk sizes of 3, 6, and 2:
+//!
+//! ```text
+//! Row      0   1   2   3   4   5   6   7   8   9  10
+//!        ┌───────────┬───────────────────────┬───────┐
+//! Chunks │     A     │           B           │   C   │
+//!        ├───────────┴───────┬───────────────┴───┬───┤
+//! Zones  │      Zone 0       │      Zone 1       │ 2 │ ← End of stream.
+//!        ├───────────┬───────┼───────────────┬───┼───┤
+//! Pieces │    A0     │  B0   │      B1       │C1 │C2 │
+//!        └───────────┴───────┴───────────────┴───┴───┘
+//!
+//! Zone 0 ← merge(A0, B0)     5 rows
+//! Zone 1 ← merge(B1, C1)     5 rows
+//! Zone 2 ← C2               1 row, closed at end of stream
+//! ```
+//!
+//! Here, `B0` is the part of chunk B in zone 0. Each piece contributes its row count and aggregate
+//! state, not an array to concatenate.
+//!
+//! Pieces are aggregated independently so chunks can be processed in parallel. Their accumulator
+//! states are merged in stream order, allowing zones to span chunks without assembling zone-sized
+//! arrays. Empty chunks contribute no pieces or zones.
 
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
@@ -21,18 +51,14 @@ use vortex_array::dtype::FieldName;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 
 use crate::layouts::file_stats::contains_variant;
 use crate::layouts::zoned::schema::aggregate_state_dtype;
 
-/// Builds the zone table of a zone map from a stream whose chunks need not line up with the
-/// zones.
+/// Builds a zone table from chunks that need not align with zone boundaries.
 ///
-/// [`Self::aggregate_chunk`] aggregates one chunk and can run on any thread. [`Self::merge`] then
-/// merges the result into the table in stream order. A zone that spans chunks is merged from its
-/// _pieces_, the rows of each chunk that lie in it, so no zone is held as an array. Clones share
-/// the table, so the aggregating tasks and the merging stream can each hold one.
+/// Clones share the table, so aggregating tasks and the merging stream can each hold a handle.
 #[derive(Clone)]
 pub(crate) struct AggregateStatsAccumulator {
     dtype: DType,
@@ -46,12 +72,14 @@ pub(crate) struct AggregateStatsAccumulator {
 pub(crate) struct ChunkAggregates {
     /// The row of the stream that the chunk starts at.
     start: usize,
+    /// Non-overlapping pieces that cover the chunk in row order. Empty for an empty chunk.
     pieces: Vec<ZonePiece>,
 }
 
 /// The rows of a chunk that lie in one zone, with one accumulator for each aggregate.
 struct ZonePiece {
-    len: usize,
+    /// Nonzero and no greater than the rows remaining in the zone.
+    row_count: usize,
     accumulators: Vec<AccumulatorRef>,
 }
 
@@ -61,11 +89,12 @@ struct ZoneTable {
     builders: Vec<AggregateStatsArrayBuilder>,
     /// The zone that is still receiving rows, with one accumulator for each aggregate.
     open: Vec<AccumulatorRef>,
-    /// The number of rows merged so far. The open zone holds the last `rows % zone_len` of them.
-    rows: usize,
+    /// Total rows merged. The open zone holds the last `rows_merged % zone_len` rows.
+    rows_merged: usize,
 }
 
 impl AggregateStatsAccumulator {
+    /// Creates an empty table, omitting aggregates whose state cannot be stored for `dtype`.
     pub(crate) fn try_new(
         dtype: &DType,
         zone_len: NonZeroUsize,
@@ -74,22 +103,26 @@ impl AggregateStatsAccumulator {
         let builders = aggregate_fns
             .iter()
             .filter_map(|aggregate_fn| {
-                aggregate_state_dtype(dtype, aggregate_fn)
-                    // A variant state has no builder, so a zone map cannot hold it.
-                    .filter(|partial_dtype| !contains_variant(partial_dtype))
-                    .map(|partial_dtype| {
-                        AggregateStatsArrayBuilder::new(
-                            aggregate_fn.clone(),
-                            &partial_dtype.as_nullable(),
-                            1024,
-                        )
-                    })
+                let partial_dtype = aggregate_state_dtype(dtype, aggregate_fn)?;
+
+                // A variant state has no builder, so a zone map cannot hold it.
+                if contains_variant(&partial_dtype) {
+                    return None;
+                }
+
+                Some(AggregateStatsArrayBuilder::new(
+                    aggregate_fn.clone(),
+                    &partial_dtype.as_nullable(),
+                    1024,
+                ))
             })
             .collect::<Vec<_>>();
+
         let aggregate_fns: Arc<[AggregateFnRef]> = builders
             .iter()
             .map(|builder| builder.aggregate_fn.clone())
             .collect();
+
         let open = empty_accumulators(&aggregate_fns, dtype)?;
 
         Ok(Self {
@@ -99,12 +132,12 @@ impl AggregateStatsAccumulator {
             table: Arc::new(Mutex::new(ZoneTable {
                 builders,
                 open,
-                rows: 0,
+                rows_merged: 0,
             })),
         })
     }
 
-    /// The aggregates that the table keeps.
+    /// Returns the retained aggregates in accumulator order.
     pub(crate) fn aggregate_fns(&self) -> Arc<[AggregateFnRef]> {
         Arc::clone(&self.aggregate_fns)
     }
@@ -116,65 +149,80 @@ impl AggregateStatsAccumulator {
         start: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ChunkAggregates> {
-        let pieces = piece_ranges(self.zone_len.get(), start, chunk.len())
-            .into_iter()
-            .map(|range| {
-                let len = range.len();
-                // A chunk that lies in one zone is aggregated as itself and not as a slice, so the
-                // statistics that the aggregates cache on it are there for the data child.
-                let rows = if len == chunk.len() {
-                    chunk.clone()
-                } else {
-                    chunk.slice(range)?
-                };
+        let mut pieces = Vec::new();
 
-                let mut accumulators = empty_accumulators(&self.aggregate_fns, &self.dtype)?;
-                for accumulator in &mut accumulators {
-                    accumulator.accumulate(&rows, ctx)?;
-                }
-                Ok(ZonePiece { len, accumulators })
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
+        for range in piece_ranges(self.zone_len.get(), start, chunk.len()) {
+            pieces.push(self.aggregate_piece(chunk, range, ctx)?);
+        }
 
         Ok(ChunkAggregates { start, pieces })
     }
 
+    /// `range` **must** be nonempty, within `chunk`, and contained in one logical zone.
+    fn aggregate_piece(
+        &self,
+        chunk: &ArrayRef,
+        range: Range<usize>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ZonePiece> {
+        let row_count = range.len();
+
+        // Avoid slicing a whole chunk so cached statistics remain available to the data child.
+        let rows = if row_count == chunk.len() {
+            chunk.clone()
+        } else {
+            chunk.slice(range)?
+        };
+
+        let mut accumulators = empty_accumulators(&self.aggregate_fns, &self.dtype)?;
+
+        for accumulator in &mut accumulators {
+            accumulator.accumulate(&rows, ctx)?;
+        }
+
+        Ok(ZonePiece {
+            row_count,
+            accumulators,
+        })
+    }
+
     /// Merges the aggregates of the next chunk of the stream into the table.
     ///
-    /// Chunks **must** be merged in stream order. Merging fails if `chunk` does not start where
-    /// the previous chunk ended.
-    pub(crate) fn merge(&self, chunk: ChunkAggregates) -> VortexResult<()> {
+    /// Chunks **must** be merged in stream order. Merging fails unless the first chunk starts at
+    /// row zero and each subsequent chunk starts where the previous chunk ended.
+    pub(crate) fn merge_chunk(&self, chunk: ChunkAggregates) -> VortexResult<()> {
         let mut table = self.table.lock();
-        vortex_ensure!(
-            chunk.start == table.rows,
-            "chunks must be merged in stream order, expected a chunk at row {}, got row {}",
-            table.rows,
-            chunk.start
+
+        vortex_ensure_eq!(
+            chunk.start,
+            table.rows_merged,
+            "chunks must be merged in stream order"
         );
 
         for piece in chunk.pieces {
             table.merge_piece(piece, self.zone_len)?;
         }
+
         Ok(())
     }
 
-    /// Closes the final zone if the stream did not end on a zone boundary, and returns the
-    /// table with the aggregates that its fields hold. Returns `None` if no aggregate produced a
-    /// value.
+    /// Returns the table, including any final partial zone, and its aggregates in field order.
+    /// Columns with no valid values are omitted. Returns `None` if no columns remain.
     ///
-    /// This takes the zones out of the table, so it is called once, after the last chunk is
-    /// merged.
-    pub(crate) fn as_array(
+    /// This drains the shared table. Call it **once**, after the last chunk is merged, and do not
+    /// merge further chunks through any handle.
+    pub(crate) fn finish(
         &self,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<(StructArray, Arc<[AggregateFnRef]>)>> {
         let mut table = self.table.lock();
         let zone_len = self.zone_len.get();
-        if !table.rows.is_multiple_of(zone_len) {
+
+        if !table.rows_merged.is_multiple_of(zone_len) {
             table.close_zone()?;
         }
-        let zones = table.rows.div_ceil(zone_len);
 
+        let zone_count = table.rows_merged.div_ceil(zone_len);
         let mut names = Vec::new();
         let mut fields = Vec::new();
         let mut aggregate_fns = Vec::new();
@@ -199,7 +247,8 @@ impl AggregateStatsAccumulator {
             return Ok(None);
         }
 
-        let array = StructArray::try_new(names.into(), fields, zones, Validity::NonNullable)?;
+        let array = StructArray::try_new(names.into(), fields, zone_count, Validity::NonNullable)?;
+
         Ok(Some((array, aggregate_fns.into())))
     }
 }
@@ -207,16 +256,17 @@ impl AggregateStatsAccumulator {
 impl ZoneTable {
     /// Merges `piece` into the open zone, and closes the zone if `piece` fills it.
     fn merge_piece(&mut self, mut piece: ZonePiece, zone_len: NonZeroUsize) -> VortexResult<()> {
-        // Merging into an empty accumulator takes the state of the piece as it is, so a zone
-        // that arrives as one piece records exactly the partials computed over it.
+        // Merging into an empty accumulator takes the piece's state unchanged, so a zone arriving as
+        // one piece records exactly the partials computed over it.
         for (open, accumulator) in self.open.iter_mut().zip_eq(&mut piece.accumulators) {
             open.merge_from(accumulator.as_mut())?;
         }
 
-        self.rows += piece.len;
-        if self.rows.is_multiple_of(zone_len.get()) {
+        self.rows_merged += piece.row_count;
+        if self.rows_merged.is_multiple_of(zone_len.get()) {
             self.close_zone()?;
         }
+
         Ok(())
     }
 
@@ -225,6 +275,7 @@ impl ZoneTable {
         for (builder, open) in self.builders.iter_mut().zip_eq(&mut self.open) {
             builder.append_scalar(open.flush()?)?;
         }
+
         Ok(())
     }
 }
