@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Selection-specific planning without changing the pipeline or planner contracts.
+//! Selection-specific planning without changing the pipeline or step contracts.
 
 use std::ops::Range;
 

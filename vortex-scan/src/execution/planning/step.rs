@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! The planner side of the protocol: work scopes, object state, and planner outputs.
+//! Scan steps, their outputs, and the shared work protocol.
 
 use std::fmt;
 use std::ops::Range;
@@ -42,44 +42,44 @@ pub enum State {
 /// Returning `NeedsIO` registers the batch immediately, and each request in it exactly once. The
 /// next `state()` determines whether the object waits or has more CPU work. Optional requests
 /// never require a wait or delivery. After `Done` the object is dropped without further calls.
-pub enum PlannerOutput {
-    /// The planner has finished.
+pub enum StepOutput {
+    /// The step has finished.
     Done,
-    /// A CPU-only checkpoint; the driver requeues the planner.
+    /// A CPU-only checkpoint; the driver requeues the step.
     Continue,
-    /// Requests the planner publishes: fetches it needs, and optional hints.
+    /// Requests the step publishes: fetches it needs, and optional hints.
     NeedsIO(IoBatch),
-    /// A child planner, with the scope it is responsible for.
-    Planner(WorkScope, Box<dyn Planner>),
-    /// A child planner independent of this one, with the scope it is responsible for. The run
+    /// A child step, with the scope it is responsible for.
+    Step(WorkScope, Box<dyn Step>),
+    /// A child step independent of this one, with the scope it is responsible for. The run
     /// hands it to its owner as [`Progress::Spawn`](super::driver::Progress::Spawn) instead of
-    /// running it: the owner may run it anywhere, including on another thread, and this planner
+    /// running it: the owner may run it anywhere, including on another thread, and this step
     /// continues at once.
-    Spawn(WorkScope, Box<dyn Planner>),
+    Spawn(WorkScope, Box<dyn Step>),
     /// A morsel authorised to produce arrays for the scope.
     Morsel(WorkScope, Box<dyn Morsel>),
 }
 
-/// A planner decides which work is needed.
+/// A step decides which work is needed.
 ///
 /// It privately owns cursors, selections, and pending inputs. `compute()` advances CPU work
 /// when `state()` reports `NeedsCompute` and may produce one child, one IO batch, a checkpoint,
-/// or finish. A planner moves between threads with the run that owns it.
-pub trait Planner: IoConsumer + Send {
-    /// Reports what the planner needs next without doing work.
+/// or finish. A step moves between threads with the run that owns it.
+pub trait Step: IoConsumer + Send {
+    /// Reports what the step needs next without doing work.
     fn state(&self) -> State;
 
     /// Advances CPU work. Only called when [`state`](Self::state) is `NeedsCompute`.
-    fn compute(&mut self) -> VortexResult<PlannerOutput>;
+    fn compute(&mut self) -> VortexResult<StepOutput>;
 }
 
-impl fmt::Debug for PlannerOutput {
+impl fmt::Debug for StepOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Done => f.write_str("Done"),
             Self::Continue => f.write_str("Continue"),
             Self::NeedsIO(batch) => f.debug_tuple("NeedsIO").field(batch).finish(),
-            Self::Planner(scope, _) => f.debug_tuple("Planner").field(scope).finish(),
+            Self::Step(scope, _) => f.debug_tuple("Step").field(scope).finish(),
             Self::Spawn(scope, _) => f.debug_tuple("Spawn").field(scope).finish(),
             Self::Morsel(scope, _) => f.debug_tuple("Morsel").field(scope).finish(),
         }

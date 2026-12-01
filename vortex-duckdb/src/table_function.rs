@@ -185,7 +185,7 @@ pub struct GlobalState {
     pub projection: BoundExpression,
     pub filter: Filter,
     pub file_row_number_column_pos: Option<usize>,
-    /// Whether the scan runs on the planner-driven V2 executor.
+    /// Whether the scan runs on the V2 executor.
     pub scan_v2: bool,
 
     // Following fields are used only in aggregate scans.

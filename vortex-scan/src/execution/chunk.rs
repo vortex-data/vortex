@@ -17,10 +17,10 @@ use vortex_mask::Mask;
 use super::PreparedScan;
 use super::SegmentLocation;
 use super::selection::plan_selection;
-use crate::planning::planner::Planner;
-use crate::planning::planner::PlannerOutput;
-use crate::planning::planner::State;
-use crate::planning::planner::WorkScope;
+use crate::planning::step::State;
+use crate::planning::step::Step;
+use crate::planning::step::StepOutput;
+use crate::planning::step::WorkScope;
 use crate::selection::Selection;
 
 /// The row grid every chunk boundary lies on.
@@ -110,10 +110,10 @@ impl Iterator for ScanChunks {
     }
 }
 
-/// Emits one planner per chunk of a scan's rows, in row order, each spawned as independent so
+/// Emits one step per chunk of a scan's rows, in row order, each spawned as independent so
 /// the driver may run it beside the others. A chunk none of whose rows is selected and kept is
 /// never planned.
-pub struct ChunkPlanner {
+pub struct ChunkStep {
     scan: Arc<PreparedScan>,
     rows: Range<u64>,
     chunks: ScanChunks,
@@ -122,8 +122,8 @@ pub struct ChunkPlanner {
     kept: Option<Mask>,
 }
 
-impl ChunkPlanner {
-    /// The planner of the chunks of `rows`, planning only what `selection` and `kept`, the rows
+impl ChunkStep {
+    /// The step of the chunks of `rows`, planning only what `selection` and `kept`, the rows
     /// zone pruning left over `rows`, leave something of.
     pub fn new(
         scan: Arc<PreparedScan>,
@@ -142,11 +142,11 @@ impl ChunkPlanner {
     }
 }
 
-impl IoConsumer for ChunkPlanner {
+impl IoConsumer for ChunkStep {
     fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
 }
 
-impl Planner for ChunkPlanner {
+impl Step for ChunkStep {
     fn state(&self) -> State {
         if self.chunks.is_empty() {
             State::Done
@@ -155,18 +155,17 @@ impl Planner for ChunkPlanner {
         }
     }
 
-    fn compute(&mut self) -> VortexResult<PlannerOutput> {
+    fn compute(&mut self) -> VortexResult<StepOutput> {
         let kept = self.kept.as_ref().map(|kept| (kept, self.rows.start));
         for chunk in self.chunks.by_ref() {
             let scope = WorkScope {
                 file_ordinal: 0,
                 rows: chunk,
             };
-            if let Some((scope, planner)) = plan_selection(&self.scan, scope, &self.selection, kept)
-            {
-                return Ok(PlannerOutput::Spawn(scope, planner));
+            if let Some((scope, step)) = plan_selection(&self.scan, scope, &self.selection, kept) {
+                return Ok(StepOutput::Spawn(scope, step));
             }
         }
-        Ok(PlannerOutput::Done)
+        Ok(StepOutput::Done)
     }
 }

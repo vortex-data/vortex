@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Scripted planners, morsels, and a recording IO source for driver tests.
+//! Scripted steps, morsels, and a recording IO source for driver tests.
 //!
 //! A scripted object follows its script exactly and panics when the driver calls it against the
 //! protocol, so a driver bug becomes a test failure that names the script position.
@@ -37,10 +37,10 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::planning::morsel::Morsel;
 use crate::planning::morsel::MorselOutput;
-use crate::planning::planner::Planner;
-use crate::planning::planner::PlannerOutput;
-use crate::planning::planner::State;
-use crate::planning::planner::WorkScope;
+use crate::planning::step::State;
+use crate::planning::step::Step;
+use crate::planning::step::StepOutput;
+use crate::planning::step::WorkScope;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -58,13 +58,15 @@ impl Log {
     }
 }
 
-/// One scripted planner step. Every step but `Await` and `Wait` is the output of one `compute()`.
-pub enum PlannerStep {
+/// One action in a scripted scan step.
+///
+/// Each action except `Await` and `Wait` produces one `compute()` output.
+pub enum StepAction {
     Done,
     Continue,
     /// Publishes the batch and goes straight on to the next step.
     NeedsIO(IoBatch),
-    Planner(WorkScope, Vec<PlannerStep>),
+    Step(WorkScope, Vec<StepAction>),
     Morsel(WorkScope, Vec<MorselStep>),
     /// Publishes the batch, then waits until every request in it is delivered.
     Io(IoBatch),
@@ -103,17 +105,17 @@ impl Pending {
     }
 }
 
-pub struct ScriptedPlanner {
+pub struct ScriptedStep {
     name: &'static str,
-    script: Vec<PlannerStep>,
+    script: Vec<StepAction>,
     position: usize,
     /// What the step at `position` waits for, once it has published or received something.
     pending: Option<Pending>,
     log: Log,
 }
 
-impl ScriptedPlanner {
-    pub fn new(name: &'static str, script: Vec<PlannerStep>, log: &Log) -> Self {
+impl ScriptedStep {
+    pub fn new(name: &'static str, script: Vec<StepAction>, log: &Log) -> Self {
         Self {
             name,
             script,
@@ -123,18 +125,18 @@ impl ScriptedPlanner {
         }
     }
 
-    /// A fresh scripted planner, boxed as the driver takes it.
-    pub fn boxed(name: &'static str, script: Vec<PlannerStep>, log: &Log) -> Box<dyn Planner> {
+    /// A fresh scripted step, boxed as the driver takes it.
+    pub fn boxed(name: &'static str, script: Vec<StepAction>, log: &Log) -> Box<dyn Step> {
         Box::new(Self::new(name, script, log))
     }
 }
 
-impl IoConsumer for ScriptedPlanner {
+impl IoConsumer for ScriptedStep {
     fn set_io_result(&mut self, request: IoRequestId, _result: BufferHandle) {
         self.log
             .push(format!("deliver {} {}", self.name, request.0));
         let position = self.position;
-        if let Some(PlannerStep::Await(ids)) = self.script.get(position)
+        if let Some(StepAction::Await(ids)) = self.script.get(position)
             && self.pending.is_none()
         {
             self.pending = Some(Pending(ids.clone()));
@@ -152,19 +154,19 @@ impl IoConsumer for ScriptedPlanner {
     }
 }
 
-impl Planner for ScriptedPlanner {
+impl Step for ScriptedStep {
     fn state(&self) -> State {
         match self.script.get(self.position) {
             None => State::Done,
-            Some(PlannerStep::Io(_)) if self.pending.is_none() => State::NeedsCompute,
-            Some(PlannerStep::Io(_) | PlannerStep::Await(_) | PlannerStep::Wait) => State::Waiting,
+            Some(StepAction::Io(_)) if self.pending.is_none() => State::NeedsCompute,
+            Some(StepAction::Io(_) | StepAction::Await(_) | StepAction::Wait) => State::Waiting,
             Some(_) => State::NeedsCompute,
         }
     }
 
-    fn compute(&mut self) -> VortexResult<PlannerOutput> {
+    fn compute(&mut self) -> VortexResult<StepOutput> {
         let position = self.position;
-        if let Some(PlannerStep::Io(batch)) = self.script.get(position) {
+        if let Some(StepAction::Io(batch)) = self.script.get(position) {
             assert!(
                 self.pending.is_none(),
                 "{}: compute called while script step {position} waits for IO",
@@ -173,26 +175,26 @@ impl Planner for ScriptedPlanner {
             self.log.push(format!("publish {}", self.name));
             // A batch with nothing to wait for is left for the driver to reject.
             self.pending = Some(Pending::of(batch));
-            return Ok(PlannerOutput::NeedsIO(batch.clone()));
+            return Ok(StepOutput::NeedsIO(batch.clone()));
         }
         self.log.push(format!("compute {}", self.name));
         self.position += 1;
         let Some(slot) = self.script.get_mut(position) else {
             panic!("{}: compute past the end of the script", self.name);
         };
-        let step = std::mem::replace(slot, PlannerStep::Done);
+        let step = std::mem::replace(slot, StepAction::Done);
         Ok(match step {
-            PlannerStep::Done => PlannerOutput::Done,
-            PlannerStep::Continue => PlannerOutput::Continue,
-            PlannerStep::NeedsIO(batch) => PlannerOutput::NeedsIO(batch),
-            PlannerStep::Planner(scope, script) => {
-                PlannerOutput::Planner(scope, Self::boxed("child", script, &self.log))
+            StepAction::Done => StepOutput::Done,
+            StepAction::Continue => StepOutput::Continue,
+            StepAction::NeedsIO(batch) => StepOutput::NeedsIO(batch),
+            StepAction::Step(scope, script) => {
+                StepOutput::Step(scope, Self::boxed("child", script, &self.log))
             }
-            PlannerStep::Morsel(scope, script) => PlannerOutput::Morsel(
+            StepAction::Morsel(scope, script) => StepOutput::Morsel(
                 scope,
                 Box::new(ScriptedMorsel::new("morsel", script, &self.log)),
             ),
-            PlannerStep::Io(_) | PlannerStep::Await(_) | PlannerStep::Wait => panic!(
+            StepAction::Io(_) | StepAction::Await(_) | StepAction::Wait => panic!(
                 "{}: compute called while script step {position} waits for IO",
                 self.name
             ),

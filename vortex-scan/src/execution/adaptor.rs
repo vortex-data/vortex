@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Adapts pipeline execution to the planner I/O and compute protocol.
+//! Adapts pipeline execution to the step I/O and compute protocol.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use crate::execution::SegmentLocation;
 use crate::execution::pipeline::ReadId;
 use crate::execution::pipeline::Scan;
 use crate::execution::pipeline::Turn;
-use crate::planning::planner::State;
+use crate::planning::step::State;
 use crate::source::SegmentId;
 
 /// Rows a running plan produced, in row order.
@@ -44,7 +44,7 @@ pub(super) enum AdaptorStep {
     Piece(Piece),
 }
 
-/// Adapts a pipeline [`Scan`] to the planner I/O and compute protocol.
+/// Adapts a pipeline [`Scan`] to the step I/O and compute protocol.
 ///
 /// Each scan read becomes a `Fetch` of its segment, and each delivery is handed back to the scan
 /// under its own id at the segment's alignment.

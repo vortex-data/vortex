@@ -7,7 +7,7 @@
 //!
 //! The indexes it will hold are ordinary Vortex files: an index is written with the Vortex
 //! writer and read back through scan v2, and a search is a sequence of scans over the index file
-//! followed by scans of only the data rows it selects. Run as planners under a plan driver, the
+//! followed by scans of only the data rows it selects. Run as steps under a scan driver, the
 //! index reads and the data reads they lead to are scheduled and coalesced like any other scan.
 //!
 //! Planned contents, each added separately:
@@ -16,5 +16,5 @@
 //!   reads, and standalone index files bound to the data files they cover;
 //! - index kinds: a trigram index for `LIKE`, an inverted index for full-text search and BM25,
 //!   and an IVF index for vector search;
-//! - a planner that turns an index search into a plan over the data files it selects, and an
+//! - a step that turns an index search into a plan over the data files it selects, and an
 //!   example that runs one.

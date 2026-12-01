@@ -120,7 +120,7 @@ struct Args {
     #[arg(long, value_delimiter = ',', value_parser = value_parser!(Format))]
     formats: Vec<Format>,
 
-    /// Use the V1 Vortex scan. Pass `--scan-v1 false` to use the planner-driven V2 scan.
+    /// Use the V1 Vortex scan. Pass `--scan-v1 false` to use the V2 scan.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     scan_v1: bool,
 

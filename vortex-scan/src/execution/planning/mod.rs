@@ -3,13 +3,13 @@
 
 //! Composable scan planning through explicit IO and CPU state machines.
 //!
-//! Planners and morsels are `Send` and move between threads with the run that owns them;
+//! Steps and morsels are `Send` and move between threads with the run that owns them;
 //! stage-specific phases remain private to those implementations.
 
 pub mod driver;
 pub mod morsel;
 pub mod next;
-pub mod planner;
+pub mod step;
 
 #[cfg(test)]
 mod tests;

@@ -201,7 +201,7 @@ extensions_options! {
     /// [`ParquetFormatFactory::new_with_options`]: https://docs.rs/datafusion/latest/datafusion/datasource/file_format/parquet/struct.ParquetFormatFactory.html#method.new_with_options
     /// [`JsonFormatFactory::new_with_options`]: https://docs.rs/datafusion/latest/datafusion/datasource/file_format/json/struct.JsonFormatFactory.html#method.new_with_options
     pub struct VortexTableOptions {
-        /// Use the planner-driven V2 scan executor for supported layouts.
+        /// Use the V2 scan executor for supported layouts.
         ///
         /// Disabled by default. Select V2 before creating a table with
         /// `SET vortex.scan_v2 = true` (with the `vortex` options extension registered),

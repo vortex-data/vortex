@@ -24,22 +24,22 @@ use crate::execution::pipeline::Split;
 use crate::plan::selection::selected;
 use crate::planning::morsel::Morsel;
 use crate::planning::morsel::MorselOutput;
-use crate::planning::planner::Planner;
-use crate::planning::planner::PlannerOutput;
-use crate::planning::planner::State;
-use crate::planning::planner::WorkScope;
+use crate::planning::step::State;
+use crate::planning::step::Step;
+use crate::planning::step::StepOutput;
+use crate::planning::step::WorkScope;
 
 const MAX_OUTPUT_ROWS: usize = 65_536;
 
 /// Keeps sparse selections together and subdivides dense selections to avoid large copies when
 /// converting chunked projection results to Arrow.
-pub(super) struct ProjectionPlanner {
+pub(super) struct ProjectionStep {
     scan: Arc<PreparedScan>,
     selected: IntoIter<SelectedRows>,
 }
 
-impl ProjectionPlanner {
-    /// Creates a planner for `selected`.
+impl ProjectionStep {
+    /// Creates a step for `selected`.
     pub(super) fn new(scan: Arc<PreparedScan>, selected: SelectedRows) -> Self {
         let selected = if selected.mask.true_count() <= MAX_OUTPUT_ROWS {
             vec![selected]
@@ -70,11 +70,11 @@ impl ProjectionPlanner {
     }
 }
 
-impl IoConsumer for ProjectionPlanner {
+impl IoConsumer for ProjectionStep {
     fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
 }
 
-impl Planner for ProjectionPlanner {
+impl Step for ProjectionStep {
     fn state(&self) -> State {
         if !self.selected.as_slice().is_empty() {
             State::NeedsCompute
@@ -83,14 +83,14 @@ impl Planner for ProjectionPlanner {
         }
     }
 
-    fn compute(&mut self) -> VortexResult<PlannerOutput> {
+    fn compute(&mut self) -> VortexResult<StepOutput> {
         let Some(selected) = self.selected.next() else {
-            return Ok(PlannerOutput::Done);
+            return Ok(StepOutput::Done);
         };
         if selected.mask.all_false() {
-            return Ok(PlannerOutput::Done);
+            return Ok(StepOutput::Done);
         }
-        Ok(PlannerOutput::Morsel(
+        Ok(StepOutput::Morsel(
             selected.scope.clone(),
             Box::new(ProjectionMorsel::new(Arc::clone(&self.scan), selected)),
         ))

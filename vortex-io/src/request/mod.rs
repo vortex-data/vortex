@@ -75,7 +75,7 @@ pub struct Completion {
 }
 
 /// IO registration and dispatch for one registration scope, such as the work descended from one
-/// root planner. Services may decline optional hints. Accepted optional work belongs to the
+/// root step. Services may decline optional hints. Accepted optional work belongs to the
 /// source, not to the publishing stage, and lives until the source is cleared or dropped.
 pub trait IoSource: Send + Sync {
     /// Registers a whole batch before any of its reads become eligible for dispatch.

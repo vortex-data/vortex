@@ -12,13 +12,13 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::analysis::referenced_field_paths;
-pub use crate::execution::ChunkPlanner;
+pub use crate::execution::ChunkStep;
 use crate::execution::FILTERED_ROWS_PER_CHUNK;
 pub use crate::execution::FilterPlans;
 use crate::execution::MAX_ROWS_PER_CHUNK;
 pub use crate::execution::PreparedScan;
 pub use crate::execution::PruneNext;
-pub use crate::execution::PrunePlanner;
+pub use crate::execution::PruneStep;
 use crate::execution::ROW_BLOCK_SIZE;
 pub use crate::execution::SegmentLocation;
 pub use crate::execution::cache::ScanCache;
@@ -30,7 +30,7 @@ use crate::selection::Selection;
 use crate::source::ScanInput;
 use crate::strict_sorted_buffer::StrictSortedBuffer;
 
-/// Prepares a scan on the planner-driven executor.
+/// Prepares a scan on the V2 scan executor.
 ///
 /// This builder plans a source without reading its payloads.
 /// Driving the plan is the engine's: see [`PreparedScan`]. Row limits are not supported.

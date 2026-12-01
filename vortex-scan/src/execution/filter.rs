@@ -33,7 +33,7 @@ use super::SelectedRows;
 use super::adaptor::AdaptorStep;
 use super::adaptor::Piece;
 use super::adaptor::ScanAdaptor;
-use super::projection::ProjectionPlanner;
+use super::projection::ProjectionStep;
 use crate::execution::filter_expr::FilterExpr;
 use crate::execution::pipeline::Scan;
 use crate::execution::pipeline::Split;
@@ -45,9 +45,9 @@ use crate::plan::Zoned;
 use crate::plan::builtins::zoned::contains_stat_fn;
 use crate::plan::optimize;
 use crate::plan::plan_row_idx_expression;
-use crate::planning::planner::Planner;
-use crate::planning::planner::PlannerOutput;
-use crate::planning::planner::State;
+use crate::planning::step::State;
+use crate::planning::step::Step;
+use crate::planning::step::StepOutput;
 use crate::source::SegmentId;
 
 /// Plans and adaptive conjunct ordering shared by every chunk of a scan.
@@ -183,7 +183,7 @@ fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
 /// The first compute starts the reads of every conjunct's segments for the selected rows and
 /// announces the projection's, so the conjuncts run back to back and the projection's reads
 /// coalesce with them. Conjuncts run in the order the shared [`FilterExpr`] picks.
-pub(super) struct FilterPlanner {
+pub(super) struct FilterStep {
     scan: Arc<PreparedScan>,
     selected: Option<SelectedRows>,
     filter: Arc<FilterPlans>,
@@ -213,7 +213,7 @@ pub(super) fn segments_read<'a>(
     Ok(segments)
 }
 
-impl FilterPlanner {
+impl FilterStep {
     pub(super) fn new(scan: Arc<PreparedScan>, selected: SelectedRows) -> Self {
         let filter = Arc::clone(scan.filter.as_ref().vortex_expect("filter plans exist"));
         Self {
@@ -256,7 +256,7 @@ pub(super) fn piece_mask(session: &VortexSession, piece: Piece) -> VortexResult<
     piece.array.fill_null(false)?.execute::<Mask>(&mut ctx)
 }
 
-impl IoConsumer for FilterPlanner {
+impl IoConsumer for FilterStep {
     fn set_io_result(&mut self, request: IoRequestId, result: BufferHandle) {
         if let Some((_, _, adaptor)) = &mut self.active {
             adaptor.set_io_result(request, result);
@@ -264,7 +264,7 @@ impl IoConsumer for FilterPlanner {
     }
 }
 
-impl Planner for FilterPlanner {
+impl Step for FilterStep {
     fn state(&self) -> State {
         if self.selected.is_none() {
             return State::Done;
@@ -275,9 +275,9 @@ impl Planner for FilterPlanner {
         }
     }
 
-    fn compute(&mut self) -> VortexResult<PlannerOutput> {
+    fn compute(&mut self) -> VortexResult<StepOutput> {
         let Some(selected) = &mut self.selected else {
-            return Ok(PlannerOutput::Done);
+            return Ok(StepOutput::Done);
         };
         if !self.announced {
             self.announced = true;
@@ -318,17 +318,17 @@ impl Planner for FilterPlanner {
                 &mut batch,
             );
             if !batch.is_empty() {
-                return Ok(PlannerOutput::NeedsIO(batch));
+                return Ok(StepOutput::NeedsIO(batch));
             }
         }
         if let Some((index, version, adaptor)) = &mut self.active {
             if adaptor.state() != State::Done {
                 return Ok(match adaptor.compute()? {
-                    AdaptorStep::Yield => PlannerOutput::Continue,
-                    AdaptorStep::NeedsIO(batch) => PlannerOutput::NeedsIO(batch),
+                    AdaptorStep::Yield => StepOutput::Continue,
+                    AdaptorStep::NeedsIO(batch) => StepOutput::NeedsIO(batch),
                     AdaptorStep::Piece(piece) => {
                         self.pieces.push(piece_mask(&self.scan.session, piece)?);
-                        PlannerOutput::Continue
+                        StepOutput::Continue
                     }
                 });
             }
@@ -358,7 +358,7 @@ impl Planner for FilterPlanner {
         }
         if selected.mask.all_false() {
             self.selected = None;
-            return Ok(PlannerOutput::Done);
+            return Ok(StepOutput::Done);
         }
         while let Some(index) = self.filter.expression.next_conjunct(&self.remaining) {
             self.remaining.set(index, false);
@@ -402,12 +402,12 @@ impl Planner for FilterPlanner {
                 version,
                 ScanAdaptor::new(scan, Arc::clone(&self.scan.locations)),
             ));
-            return Ok(PlannerOutput::Continue);
+            return Ok(StepOutput::Continue);
         }
         let selected = self.selected.take().vortex_expect("selected rows exist");
-        Ok(PlannerOutput::Planner(
+        Ok(StepOutput::Step(
             selected.scope.clone(),
-            Box::new(ProjectionPlanner::new(Arc::clone(&self.scan), selected)),
+            Box::new(ProjectionStep::new(Arc::clone(&self.scan), selected)),
         ))
     }
 }

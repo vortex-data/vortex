@@ -58,10 +58,10 @@ use crate::plan::ZonedPlan;
 use crate::planning::driver::Batch;
 use crate::planning::driver::Progress;
 use crate::planning::driver::Run;
-use crate::planning::planner::Planner;
-use crate::planning::planner::PlannerOutput;
-use crate::planning::planner::State;
-use crate::planning::planner::WorkScope;
+use crate::planning::step::State;
+use crate::planning::step::Step;
+use crate::planning::step::StepOutput;
+use crate::planning::step::WorkScope;
 use crate::prepare::ScanBuilder;
 use crate::prepare::filtered_rows_per_chunk;
 use crate::row_idx::row_idx;
@@ -196,19 +196,19 @@ fn table_chunk(start: usize) -> VortexResult<ArrayRef> {
     .into_array())
 }
 
-/// Composes a scan's planners the way an engine does: the pruning plans first when there is a filter,
+/// Composes a scan's steps the way an engine does: the pruning plans first when there is a filter,
 /// continuing into the chunks of the rows they keep.
-fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Planner> {
+fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Step> {
     let chunks = {
         let scan = Arc::clone(scan);
         let rows = rows.clone();
-        move |kept: Option<Mask>| -> Box<dyn Planner> {
+        move |kept: Option<Mask>| -> Box<dyn Step> {
             let selection = scan.selection().clone();
-            Box::new(ChunkPlanner::new(scan, rows, selection, kept))
+            Box::new(ChunkStep::new(scan, rows, selection, kept))
         }
     };
     if scan.filter().is_some() {
-        Box::new(PrunePlanner::new(Arc::clone(scan), rows, Box::new(chunks)))
+        Box::new(PruneStep::new(Arc::clone(scan), rows, Box::new(chunks)))
     } else {
         chunks(None)
     }
@@ -604,17 +604,17 @@ async fn selected_split_scope_is_bounded_before_projection() -> VortexResult<()>
             .with_row_indices(StrictSortedBuffer::try_new(Buffer::from(vec![7, 2001]))?)
             .prepare()?,
     );
-    let mut chunks = ChunkPlanner::new(
+    let mut chunks = ChunkStep::new(
         Arc::clone(&scan),
         scan.rows().clone(),
         scan.selection().clone(),
         None,
     );
-    let PlannerOutput::Spawn(scope, _) = chunks.compute()? else {
+    let StepOutput::Spawn(scope, _) = chunks.compute()? else {
         vortex_bail!("the selected rows were not planned");
     };
     assert_eq!(scope.rows, 7..2002);
-    assert!(matches!(chunks.compute()?, PlannerOutput::Done));
+    assert!(matches!(chunks.compute()?, StepOutput::Done));
     Ok(())
 }
 
@@ -689,15 +689,15 @@ async fn prune(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Optio
     let next = {
         let scan = Arc::clone(scan);
         let kept = Arc::clone(&kept);
-        move |rows_kept: Option<Mask>| -> Box<dyn Planner> {
+        move |rows_kept: Option<Mask>| -> Box<dyn Step> {
             *kept.lock() = rows_kept;
             let selection = scan.selection().clone();
-            Box::new(ChunkPlanner::new(scan, 0..0, selection, None))
+            Box::new(ChunkStep::new(scan, 0..0, selection, None))
         }
     };
     let mut run = Run::new();
     run.admit(
-        Box::new(PrunePlanner::new(
+        Box::new(PruneStep::new(
             Arc::clone(scan),
             rows.clone(),
             Box::new(next),
@@ -711,8 +711,8 @@ async fn prune(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Optio
     loop {
         match run.advance()? {
             Progress::Batch(_) => vortex_bail!("pruning alone produced a batch"),
-            Progress::Spawn(scope, planner) => {
-                run.admit(planner, scope, io.session());
+            Progress::Spawn(scope, step) => {
+                run.admit(step, scope, io.session());
             }
             Progress::RootDone(_) if run.live_roots() > 0 => {}
             Progress::RootDone(_) | Progress::Idle => return Ok(kept.lock().take()),
@@ -991,7 +991,7 @@ async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexRes
     Ok(())
 }
 
-/// Filters referencing `row_idx()` are excluded from metadata-only pruning so `PrunePlanner`
+/// Filters referencing `row_idx()` are excluded from metadata-only pruning so `PruneStep`
 /// neither materializes `[0..file_rows)` nor attempts to execute unresolved `StatFn` nodes.
 #[rstest]
 #[case::row_idx_only(gt(row_idx(), lit(3_990u64)), 9)]
@@ -1207,16 +1207,16 @@ async fn all_pruned_first_conjunct_short_circuits_second_conjunct_and_continuati
     let next = {
         let scan = Arc::clone(&scan);
         let called = Arc::clone(&called);
-        move |_mask: Option<Mask>| -> Box<dyn Planner> {
+        move |_mask: Option<Mask>| -> Box<dyn Step> {
             called.store(true, Ordering::SeqCst);
             let selection = scan.selection().clone();
-            Box::new(ChunkPlanner::new(scan, 0..0, selection, None))
+            Box::new(ChunkStep::new(scan, 0..0, selection, None))
         }
     };
     let io = scan.io();
     let mut run = Run::new();
     run.admit(
-        Box::new(PrunePlanner::new(Arc::clone(&scan), 0..16, Box::new(next))),
+        Box::new(PruneStep::new(Arc::clone(&scan), 0..16, Box::new(next))),
         WorkScope {
             file_ordinal: 0,
             rows: 0..16,
@@ -1226,8 +1226,8 @@ async fn all_pruned_first_conjunct_short_circuits_second_conjunct_and_continuati
     loop {
         match run.advance()? {
             Progress::Batch(_) => vortex_bail!("pruning alone produced a batch"),
-            Progress::Spawn(scope, planner) => {
-                run.admit(planner, scope, io.session());
+            Progress::Spawn(scope, step) => {
+                run.admit(step, scope, io.session());
             }
             Progress::RootDone(_) if run.live_roots() > 0 => {}
             Progress::RootDone(_) | Progress::Idle => break,
@@ -1242,7 +1242,7 @@ async fn all_pruned_first_conjunct_short_circuits_second_conjunct_and_continuati
 }
 
 #[test]
-fn prune_planner_handles_unprunable_scans_and_prefetches_all_zone_maps() -> VortexResult<()> {
+fn prune_step_handles_unprunable_scans_and_prefetches_all_zone_maps() -> VortexResult<()> {
     // Unprunable scan continues immediately with `None` and issues zero IO.
     let (unprunable, store) =
         zoned_two_column_scan(Some(gt(get_item("a", root()), lit(5i32))), false, None)?;
@@ -1253,13 +1253,13 @@ fn prune_planner_handles_unprunable_scans_and_prefetches_all_zone_maps() -> Vort
         Box::new(move |mask| {
             *kept.lock() = mask;
             let selection = scan.selection().clone();
-            Box::new(ChunkPlanner::new(scan, 0..0, selection, None)) as Box<dyn Planner>
+            Box::new(ChunkStep::new(scan, 0..0, selection, None)) as Box<dyn Step>
         })
     };
-    let mut planner = PrunePlanner::new(Arc::clone(&unprunable), 0..16, next);
-    assert_eq!(planner.state(), State::NeedsCompute);
-    let PlannerOutput::Planner(scope, _) = planner.compute()? else {
-        vortex_bail!("unprunable filter must continue immediately to next planner");
+    let mut step = PruneStep::new(Arc::clone(&unprunable), 0..16, next);
+    assert_eq!(step.state(), State::NeedsCompute);
+    let StepOutput::Step(scope, _) = step.compute()? else {
+        vortex_bail!("unprunable filter must continue immediately to next step");
     };
     assert_eq!(scope.rows, 0..16);
     assert!(kept.lock().is_none());
@@ -1271,12 +1271,12 @@ fn prune_planner_handles_unprunable_scans_and_prefetches_all_zone_maps() -> Vort
         gt(get_item("b", root()), lit(3i32)),
     );
     let (prunable, _) = zoned_two_column_scan(Some(filter), true, None)?;
-    let mut planner = PrunePlanner::new(
+    let mut step = PruneStep::new(
         prunable,
         0..16,
         Box::new(|_| unreachable!("not reached before IO")),
     );
-    let PlannerOutput::NeedsIO(batch) = planner.compute()? else {
+    let StepOutput::NeedsIO(batch) = step.compute()? else {
         vortex_bail!("expected prefetch hints for both columns' zone maps");
     };
     assert_eq!(batch.len(), 2);

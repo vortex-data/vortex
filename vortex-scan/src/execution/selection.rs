@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Resolves known selections before allocating a chunk's planner or its masks.
+//! Resolves known selections before allocating a chunk's step or its masks.
 
 use std::sync::Arc;
 
@@ -10,11 +10,11 @@ use vortex_mask::Mask;
 
 use super::PreparedScan;
 use super::SelectedRows;
-use crate::planning::planner::Planner;
-use crate::planning::planner::WorkScope;
+use crate::planning::step::Step;
+use crate::planning::step::WorkScope;
 use crate::selection::Selection;
 
-/// Plans only the selected span of a chunk, with one planner and one mask per chunk.
+/// Plans only the selected span of a chunk, with one step and one mask per chunk.
 ///
 /// `kept` is the mask zone pruning left over the scan's rows, with the row its first bit
 /// stands for. A chunk none of whose rows were kept is not planned.
@@ -23,7 +23,7 @@ pub(super) fn plan_selection(
     scope: WorkScope,
     selection: &Selection,
     kept: Option<(&Mask, u64)>,
-) -> Option<(WorkScope, Box<dyn Planner>)> {
+) -> Option<(WorkScope, Box<dyn Step>)> {
     let mut selected = select_rows(scope, selection)?;
     if let Some((kept, first_row)) = kept {
         let offset = usize::try_from(selected.scope.rows.start - first_row)
@@ -37,7 +37,7 @@ pub(super) fn plan_selection(
         selected.mask = mask.slice(first..end);
     }
     let scope = selected.scope.clone();
-    Some((scope, scan.split_planner(selected)))
+    Some((scope, scan.split_step(selected)))
 }
 
 fn select_rows(mut scope: WorkScope, selection: &Selection) -> Option<SelectedRows> {

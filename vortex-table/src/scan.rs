@@ -6,7 +6,7 @@
 //! ordinary scan, in table order.
 //!
 //! Every file is scanned by its own [`ScanDriver`]. TODO: once IO requests carry a source id, a
-//! single plan driver can run all the files' planners together.
+//! single plan driver can run all the files' steps together.
 
 use std::sync::Arc;
 

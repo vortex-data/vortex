@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Native layout inputs for the planner-driven scan engine.
+//! Native layout inputs for the V2 scan engine.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -11,11 +11,11 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
 use vortex_scan::plan::LazyPlanRef;
-pub use vortex_scan::prepare::ChunkPlanner;
+pub use vortex_scan::prepare::ChunkStep;
 pub use vortex_scan::prepare::FilterPlans;
 pub use vortex_scan::prepare::PreparedScan;
 pub use vortex_scan::prepare::PruneNext;
-pub use vortex_scan::prepare::PrunePlanner;
+pub use vortex_scan::prepare::PruneStep;
 use vortex_scan::prepare::ScanBuilder as EngineScanBuilder;
 pub use vortex_scan::prepare::ScanCache;
 pub use vortex_scan::prepare::SegmentLocation;
@@ -47,7 +47,7 @@ pub fn partition_row_range(bytes: Range<u64>, file_size: u64, row_count: u64) ->
     start..row(bytes.end).max(start)
 }
 
-/// The parts of a file the planner-driven executor reads through.
+/// The parts of a file the V2 scan executor reads through.
 #[derive(Clone)]
 pub struct ScanFile {
     /// The root layout to scan.

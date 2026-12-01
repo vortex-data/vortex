@@ -65,16 +65,16 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     session
 });
 
-/// Whether scans run on the planner-driven V2 executor. Set `VORTEX_SCAN_V2=1` to enable it.
+/// Whether scans run on the V2 executor. Set `VORTEX_SCAN_V2=1` to enable it.
 static SCAN_V2: LazyLock<AtomicBool> =
     LazyLock::new(|| AtomicBool::new(std::env::var("VORTEX_SCAN_V2").is_ok_and(|v| v == "1")));
 
-/// Selects the planner-driven V2 scan executor for scans initialized from now on.
+/// Selects the V2 scan executor for scans initialized from now on.
 pub fn set_scan_v2(enabled: bool) {
     SCAN_V2.store(enabled, Ordering::Relaxed);
 }
 
-/// Whether scans initialized now use the planner-driven V2 scan executor.
+/// Whether scans initialized now use the V2 scan executor.
 pub fn scan_v2() -> bool {
     SCAN_V2.load(Ordering::Relaxed)
 }

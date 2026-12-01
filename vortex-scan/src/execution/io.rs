@@ -298,16 +298,16 @@ mod tests {
     use crate::execution::operator::Source;
     use crate::execution::operator::SourceBlocked;
     use crate::execution::operator::SourceReady;
-    use crate::execution::operator::Step;
+    use crate::execution::operator::Step as OperatorStep;
     use crate::execution::pipeline::Chain;
     use crate::execution::pipeline::synthetic::SyntheticPlan;
-    use crate::execution::projection::ProjectionPlanner;
+    use crate::execution::projection::ProjectionStep;
     use crate::planning::driver::Progress;
     use crate::planning::driver::Run;
-    use crate::planning::planner::Planner;
-    use crate::planning::planner::PlannerOutput;
-    use crate::planning::planner::State;
-    use crate::planning::planner::WorkScope;
+    use crate::planning::step::State;
+    use crate::planning::step::Step;
+    use crate::planning::step::StepOutput;
+    use crate::planning::step::WorkScope;
     use crate::selection::Selection;
     use crate::source::SegmentFuture;
     use crate::source::SegmentId;
@@ -488,9 +488,9 @@ mod tests {
         }
 
         impl Operator for FirstOf {
-            fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<Step> {
+            fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorStep> {
                 if self.done {
-                    return Ok(Step::End);
+                    return Ok(OperatorStep::End);
                 }
                 let (segment, _) = cx
                     .take_segment()
@@ -504,7 +504,7 @@ mod tests {
                     Validity::NonNullable,
                 )
                 .into_array();
-                Ok(Step::Final(value))
+                Ok(OperatorStep::Final(value))
             }
         }
 
@@ -565,13 +565,13 @@ mod tests {
             chunk_rows: 1,
         });
 
-        struct ParentPlanner(VecDeque<(WorkScope, Box<dyn Planner>)>);
+        struct ParentStep(VecDeque<(WorkScope, Box<dyn Step>)>);
 
-        impl IoConsumer for ParentPlanner {
+        impl IoConsumer for ParentStep {
             fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
         }
 
-        impl Planner for ParentPlanner {
+        impl Step for ParentStep {
             fn state(&self) -> State {
                 if self.0.is_empty() {
                     State::Done
@@ -580,10 +580,10 @@ mod tests {
                 }
             }
 
-            fn compute(&mut self) -> VortexResult<PlannerOutput> {
+            fn compute(&mut self) -> VortexResult<StepOutput> {
                 Ok(match self.0.pop_front() {
-                    Some((scope, planner)) => PlannerOutput::Planner(scope, planner),
-                    None => PlannerOutput::Done,
+                    Some((scope, step)) => StepOutput::Step(scope, step),
+                    None => StepOutput::Done,
                 })
             }
         }
@@ -596,18 +596,18 @@ mod tests {
                     file_ordinal: 0,
                     rows: row..row + 1,
                 };
-                let planner: Box<dyn Planner> = Box::new(ProjectionPlanner::new(
+                let step: Box<dyn Step> = Box::new(ProjectionStep::new(
                     Arc::clone(&scan),
                     SelectedRows {
                         scope: scope.clone(),
                         mask: Mask::new_true(1),
                     },
                 ));
-                (scope, planner)
+                (scope, step)
             })
             .collect();
         run.admit(
-            Box::new(ParentPlanner(children)),
+            Box::new(ParentStep(children)),
             WorkScope {
                 file_ordinal: 0,
                 rows: 0..2,
@@ -643,8 +643,8 @@ mod tests {
                 }
                 Progress::RootDone(_) => {}
                 Progress::Idle => break,
-                Progress::Spawn(scope, planner) => {
-                    run.admit(planner, scope, Arc::clone(&io));
+                Progress::Spawn(scope, step) => {
+                    run.admit(step, scope, Arc::clone(&io));
                 }
             }
         }

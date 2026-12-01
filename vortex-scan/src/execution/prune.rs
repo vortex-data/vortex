@@ -26,20 +26,20 @@ use super::filter::segments_read;
 use crate::execution::pipeline::Scan;
 use crate::execution::pipeline::Split;
 use crate::plan::PlanRef;
-use crate::planning::planner::Planner;
-use crate::planning::planner::PlannerOutput;
-use crate::planning::planner::State;
-use crate::planning::planner::WorkScope;
+use crate::planning::step::State;
+use crate::planning::step::Step;
+use crate::planning::step::StepOutput;
+use crate::planning::step::WorkScope;
 
-/// The planner a prune planner continues into, given the rows pruning kept, or `None` when
+/// The step a prune step continues into, given the rows pruning kept, or `None` when
 /// no pruning plan ran.
-pub type PruneNext = Box<dyn FnOnce(Option<Mask>) -> Box<dyn Planner> + Send>;
+pub type PruneNext = Box<dyn FnOnce(Option<Mask>) -> Box<dyn Step> + Send>;
 
-/// Evaluates the filter's pruning plans over the scan's rows and emits the planner it was
+/// Evaluates the filter's pruning plans over the scan's rows and emits the step it was
 /// built to continue into, with the rows no plan pruned. The zone maps are the only reads,
 /// started together. Rows every plan prunes end the scan here: nothing is emitted. A filter
-/// without pruning plans emits the next planner at once.
-pub struct PrunePlanner {
+/// without pruning plans emits the next step at once.
+pub struct PruneStep {
     scan: Arc<PreparedScan>,
     rows: Range<u64>,
     /// What to emit once every pruning plan has run, taken when it is.
@@ -57,8 +57,8 @@ pub struct PrunePlanner {
     done: bool,
 }
 
-impl PrunePlanner {
-    /// The planner of `scan`'s filter's pruning plans over `rows`, continuing into `next`.
+impl PruneStep {
+    /// The step of `scan`'s filter's pruning plans over `rows`, continuing into `next`.
     pub fn new(scan: Arc<PreparedScan>, rows: Range<u64>, next: PruneNext) -> Self {
         let pruning: Vec<_> = scan
             .filter
@@ -82,7 +82,7 @@ impl PrunePlanner {
     }
 }
 
-impl IoConsumer for PrunePlanner {
+impl IoConsumer for PruneStep {
     fn set_io_result(&mut self, request: IoRequestId, result: BufferHandle) {
         if let Some(adaptor) = &mut self.active {
             adaptor.set_io_result(request, result);
@@ -90,7 +90,7 @@ impl IoConsumer for PrunePlanner {
     }
 }
 
-impl Planner for PrunePlanner {
+impl Step for PruneStep {
     fn state(&self) -> State {
         if self.done {
             return State::Done;
@@ -101,9 +101,9 @@ impl Planner for PrunePlanner {
         }
     }
 
-    fn compute(&mut self) -> VortexResult<PlannerOutput> {
+    fn compute(&mut self) -> VortexResult<StepOutput> {
         if self.done {
-            return Ok(PlannerOutput::Done);
+            return Ok(StepOutput::Done);
         }
         if !self.announced {
             self.announced = true;
@@ -125,17 +125,17 @@ impl Planner for PrunePlanner {
                 &mut batch,
             );
             if !batch.is_empty() {
-                return Ok(PlannerOutput::NeedsIO(batch));
+                return Ok(StepOutput::NeedsIO(batch));
             }
         }
         if let Some(adaptor) = &mut self.active {
             if adaptor.state() != State::Done {
                 return Ok(match adaptor.compute()? {
-                    AdaptorStep::Yield => PlannerOutput::Continue,
-                    AdaptorStep::NeedsIO(batch) => PlannerOutput::NeedsIO(batch),
+                    AdaptorStep::Yield => StepOutput::Continue,
+                    AdaptorStep::NeedsIO(batch) => StepOutput::NeedsIO(batch),
                     AdaptorStep::Piece(piece) => {
                         self.pieces.push(piece_mask(&self.scan.session, piece)?);
-                        PlannerOutput::Continue
+                        StepOutput::Continue
                     }
                 });
             }
@@ -156,7 +156,7 @@ impl Planner for PrunePlanner {
         }
         if self.mask.all_false() {
             self.done = true;
-            return Ok(PlannerOutput::Done);
+            return Ok(StepOutput::Done);
         }
         if let Some(plan) = self.pruning.next() {
             let scan = Scan::try_new(
@@ -170,9 +170,9 @@ impl Planner for PrunePlanner {
             .with_row_offset(self.scan.row_offset)
             .with_value_cache(self.scan.values.clone());
             self.active = Some(ScanAdaptor::new(scan, Arc::clone(&self.scan.locations)));
-            return Ok(PlannerOutput::Continue);
+            return Ok(StepOutput::Continue);
         }
-        // Every pruning plan has run: the planner this one continues into gets the kept rows.
+        // Every pruning plan has run: the step this one continues into gets the kept rows.
         self.done = true;
         tracing::debug!(
             row_start = self.rows.start,
@@ -183,11 +183,11 @@ impl Planner for PrunePlanner {
         let next = self
             .next
             .take()
-            .ok_or_else(|| vortex_err!("the prune planner has nothing to continue into"))?;
+            .ok_or_else(|| vortex_err!("the prune step has nothing to continue into"))?;
         let kept = self
             .pruned
             .then(|| std::mem::replace(&mut self.mask, Mask::new_true(0)));
-        Ok(PlannerOutput::Planner(
+        Ok(StepOutput::Step(
             WorkScope {
                 file_ordinal: 0,
                 rows: self.rows.clone(),

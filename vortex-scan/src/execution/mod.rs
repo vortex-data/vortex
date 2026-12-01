@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! The planners of a V2 scan, and the prepared plans they run.
+//! The steps of a V2 scan, and the prepared plans they run.
 //!
-//! A [`PreparedScan`] holds a scan's plans over one file. An engine composes the planners over it
-//! and drives them: a [`PrunePlanner`] evaluates the filter's pruning plans over the scan's rows and
-//! emits the planner it was built to continue into, with the rows they keep; a [`ChunkPlanner`]
-//! cuts those rows into chunks and spawns a `FilterPlanner` or a `ProjectionPlanner` per
-//! chunk; a filter planner runs its chunk's conjuncts and emits a projection planner for the rows
-//! that survive; a projection planner emits one morsel per piece of its rows. A planner only
+//! A [`PreparedScan`] holds a scan's plans over one file. An engine composes the steps over it
+//! and drives them: a [`PruneStep`] evaluates the filter's pruning plans over the scan's rows and
+//! emits the step it was built to continue into, with the rows they keep; a [`ChunkStep`]
+//! cuts those rows into chunks and spawns a `FilterStep` or a `ProjectionStep` per
+//! chunk; a filter step runs its chunk's conjuncts and emits a projection step for the rows
+//! that survive; a projection step emits one morsel per piece of its rows. A step only
 //! says what it needs, compute or reads; where either runs is the engine's driver's decision.
 
 pub mod cache;
@@ -37,7 +37,7 @@ pub use vortex_io::segments::SegmentLocation;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-pub use self::chunk::ChunkPlanner;
+pub use self::chunk::ChunkStep;
 pub(crate) use self::chunk::FILTERED_ROWS_PER_CHUNK;
 pub(crate) use self::chunk::MAX_ROWS_PER_CHUNK;
 pub(crate) use self::chunk::ROW_BLOCK_SIZE;
@@ -46,22 +46,22 @@ pub(crate) use self::chunk::row_chunks;
 pub(crate) use self::chunk::rows_per_chunk;
 #[cfg(test)]
 pub(crate) use self::chunk::scan_chunks;
-use self::filter::FilterPlanner;
 pub use self::filter::FilterPlans;
-use self::projection::ProjectionPlanner;
+use self::filter::FilterStep;
+use self::projection::ProjectionStep;
 pub use self::prune::PruneNext;
-pub use self::prune::PrunePlanner;
+pub use self::prune::PruneStep;
 use crate::execution::cache::ScanCache;
 use crate::execution::io::SegmentScanIo;
 use crate::execution::pipeline::ValueCache;
 use crate::plan::PlanRef;
-use crate::planning::planner::Planner;
-use crate::planning::planner::WorkScope;
+use crate::planning::step::Step;
+use crate::planning::step::WorkScope;
 use crate::selection::Selection;
 use crate::source::SegmentSource;
 
-/// A scan's plans over one file, built once from the file's footer and read by every planner of
-/// the scan. Nothing here touches a segment, and no planner plans again.
+/// A scan's plans over one file, built once from the file's footer and read by every step of
+/// the scan. Nothing here touches a segment, and no step plans again.
 pub struct PreparedScan {
     /// The session used for decoding and expression evaluation.
     pub(crate) session: VortexSession,
@@ -85,7 +85,7 @@ pub struct PreparedScan {
     /// Whole values, such as dictionary values, shared by the chunks of this scan. Their plans
     /// always read the same complete row domain, independently of a chunk's selection.
     pub(crate) values: ValueCache,
-    /// The rows of one chunk, the unit of work a chunk planner emits.
+    /// The rows of one chunk, the unit of work a chunk step emits.
     pub(crate) chunk_rows: usize,
 }
 
@@ -105,24 +105,24 @@ impl PreparedScan {
         self.filter.as_deref()
     }
 
-    /// The service a driver takes IO sessions from: every read a planner of the scan requests is
+    /// The service a driver takes IO sessions from: every read a step of the scan requests is
     /// served from it by segment.
     pub fn io(&self) -> Arc<dyn IoService> {
         Arc::new(SegmentScanIo::new(Arc::clone(&self.segments)))
     }
 
-    /// The planner of one chunk's selected rows: its conjuncts when the scan has a filter, else
+    /// The step of one chunk's selected rows: its conjuncts when the scan has a filter, else
     /// its projection.
-    fn split_planner(self: &Arc<Self>, selected: SelectedRows) -> Box<dyn Planner> {
+    fn split_step(self: &Arc<Self>, selected: SelectedRows) -> Box<dyn Step> {
         if self.filter.is_some() {
-            Box::new(FilterPlanner::new(Arc::clone(self), selected))
+            Box::new(FilterStep::new(Arc::clone(self), selected))
         } else {
-            Box::new(ProjectionPlanner::new(Arc::clone(self), selected))
+            Box::new(ProjectionStep::new(Arc::clone(self), selected))
         }
     }
 }
 
-/// The rows a planner works on: a chunk, and which of its rows are selected.
+/// The rows a step works on: a chunk, and which of its rows are selected.
 struct SelectedRows {
     /// The chunk the rows belong to.
     scope: WorkScope,

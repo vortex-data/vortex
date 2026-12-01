@@ -17,9 +17,9 @@ use vortex_io::segments::SegmentId;
 use super::*;
 use crate::execution::planning::tests::scripted::Log;
 use crate::execution::planning::tests::scripted::MorselStep;
-use crate::execution::planning::tests::scripted::PlannerStep;
 use crate::execution::planning::tests::scripted::RecordingIoSource;
-use crate::execution::planning::tests::scripted::ScriptedPlanner;
+use crate::execution::planning::tests::scripted::ScriptedStep;
+use crate::execution::planning::tests::scripted::StepAction;
 use crate::execution::planning::tests::scripted::array_of;
 use crate::execution::planning::tests::scripted::ctx;
 use crate::execution::planning::tests::scripted::scope;
@@ -54,8 +54,8 @@ fn lifo_source() -> Arc<RecordingIoSource> {
     Arc::new(source)
 }
 
-fn one_batch_morsel(scope: WorkScope, rows: u64) -> PlannerStep {
-    PlannerStep::Morsel(
+fn one_batch_morsel(scope: WorkScope, rows: u64) -> StepAction {
+    StepAction::Morsel(
         scope,
         vec![
             MorselStep::Compute(MorselOutput::Batch(array_of(rows))),
@@ -67,7 +67,7 @@ fn one_batch_morsel(scope: WorkScope, rows: u64) -> PlannerStep {
 #[test]
 fn root_done_produces_nothing() -> VortexResult<()> {
     let log = Log::default();
-    let root = ScriptedPlanner::boxed("root", vec![PlannerStep::Done], &log);
+    let root = ScriptedStep::boxed("root", vec![StepAction::Done], &log);
     let batches = driver(&source()).run(root)?;
     assert!(batches.is_empty());
     assert_eq!(log.events(), vec!["compute root"]);
@@ -77,9 +77,9 @@ fn root_done_produces_nothing() -> VortexResult<()> {
 #[test]
 fn one_morsel_one_batch() -> VortexResult<()> {
     let log = Log::default();
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
-        vec![one_batch_morsel(scope(10..20), 3), PlannerStep::Done],
+        vec![one_batch_morsel(scope(10..20), 3), StepAction::Done],
         &log,
     );
     let batches = driver(&source()).run(root)?;
@@ -92,12 +92,12 @@ fn one_morsel_one_batch() -> VortexResult<()> {
 #[test]
 fn two_morsels_emit_in_order() -> VortexResult<()> {
     let log = Log::default();
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
         vec![
             one_batch_morsel(scope(0..1), 1),
             one_batch_morsel(scope(1..3), 2),
-            PlannerStep::Done,
+            StepAction::Done,
         ],
         &log,
     );
@@ -112,17 +112,17 @@ fn two_morsels_emit_in_order() -> VortexResult<()> {
 #[test]
 fn dfs_finishes_child_subtree_before_parent_continues() -> VortexResult<()> {
     let log = Log::default();
-    let child = PlannerStep::Planner(
+    let child = StepAction::Step(
         scope(0..5),
-        vec![one_batch_morsel(scope(0..5), 1), PlannerStep::Done],
+        vec![one_batch_morsel(scope(0..5), 1), StepAction::Done],
     );
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "parent",
         vec![
             child,
-            PlannerStep::Continue,
+            StepAction::Continue,
             one_batch_morsel(scope(5..10), 2),
-            PlannerStep::Done,
+            StepAction::Done,
         ],
         &log,
     );
@@ -151,11 +151,11 @@ fn dfs_finishes_child_subtree_before_parent_continues() -> VortexResult<()> {
 fn needs_io_delivers_every_request_in_order() -> VortexResult<()> {
     let log = Log::default();
     let source = source();
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
         vec![
-            PlannerStep::Io(vec![request(0, 4), request(1, 0)]),
-            PlannerStep::Done,
+            StepAction::Io(vec![request(0, 4), request(1, 0)]),
+            StepAction::Done,
         ],
         &log,
     );
@@ -177,19 +177,19 @@ fn needs_io_delivers_every_request_in_order() -> VortexResult<()> {
     Ok(())
 }
 
-/// A fetch published while CPU work is left is performed once, and delivered when the planner
+/// A fetch published while CPU work is left is performed once, and delivered when the step
 /// gets round to waiting for it.
 #[test]
 fn fetch_published_ahead_is_delivered_when_awaited() -> VortexResult<()> {
     let log = Log::default();
     let source = source();
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
         vec![
-            PlannerStep::NeedsIO(vec![request(0, 0)]),
-            PlannerStep::Continue,
-            PlannerStep::Await(vec![IoRequestId(0)]),
-            PlannerStep::Done,
+            StepAction::NeedsIO(vec![request(0, 0)]),
+            StepAction::Continue,
+            StepAction::Await(vec![IoRequestId(0)]),
+            StepAction::Done,
         ],
         &log,
     );
@@ -210,13 +210,9 @@ fn fetch_published_ahead_is_delivered_when_awaited() -> VortexResult<()> {
 #[test]
 fn continue_requeues() -> VortexResult<()> {
     let log = Log::default();
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
-        vec![
-            PlannerStep::Continue,
-            PlannerStep::Continue,
-            PlannerStep::Done,
-        ],
+        vec![StepAction::Continue, StepAction::Continue, StepAction::Done],
         &log,
     );
     driver(&source()).run(root)?;
@@ -235,11 +231,11 @@ fn io_failure_propagates_after_two_performs() -> VortexResult<()> {
     let log = Log::default();
     let source = source();
     source.fail(segment_target(4), "disk on fire");
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
         vec![
-            PlannerStep::Io(vec![request(0, 0), request(1, 4)]),
-            PlannerStep::Done,
+            StepAction::Io(vec![request(0, 0), request(1, 4)]),
+            StepAction::Done,
         ],
         &log,
     );
@@ -256,11 +252,11 @@ fn io_failure_propagates_after_two_performs() -> VortexResult<()> {
 fn completions_out_of_order_within_one_batch() -> VortexResult<()> {
     let log = Log::default();
     let source = lifo_source();
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
         vec![
-            PlannerStep::Io(vec![request(0, 0), request(1, 4)]),
-            PlannerStep::Done,
+            StepAction::Io(vec![request(0, 0), request(1, 4)]),
+            StepAction::Done,
         ],
         &log,
     );
@@ -287,17 +283,14 @@ fn completions_out_of_order_across_parked_items() -> VortexResult<()> {
     let log = Log::default();
     let source = lifo_source();
     let child = |id: u32, offset: u32| {
-        PlannerStep::Planner(
+        StepAction::Step(
             scope(0..1),
-            vec![
-                PlannerStep::Io(vec![request(id, offset)]),
-                PlannerStep::Done,
-            ],
+            vec![StepAction::Io(vec![request(id, offset)]), StepAction::Done],
         )
     };
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
-        vec![child(5, 0), child(6, 4), PlannerStep::Done],
+        vec![child(5, 0), child(6, 4), StepAction::Done],
         &log,
     );
     driver(&source).run(root)?;
@@ -317,10 +310,10 @@ fn completions_out_of_order_across_parked_items() -> VortexResult<()> {
 #[test]
 fn morsel_needs_io_midway() -> VortexResult<()> {
     let log = Log::default();
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
         vec![
-            PlannerStep::Morsel(
+            StepAction::Morsel(
                 scope(0..4),
                 vec![
                     MorselStep::Compute(MorselOutput::Batch(array_of(1))),
@@ -329,7 +322,7 @@ fn morsel_needs_io_midway() -> VortexResult<()> {
                     MorselStep::Compute(MorselOutput::Done),
                 ],
             ),
-            PlannerStep::Done,
+            StepAction::Done,
         ],
         &log,
     );
@@ -342,26 +335,26 @@ fn morsel_needs_io_midway() -> VortexResult<()> {
 
 #[rstest]
 #[case::empty_batch(
-    vec![PlannerStep::Morsel(scope(0..1), vec![MorselStep::Compute(MorselOutput::Batch(array_of(0)))])],
+    vec![StepAction::Morsel(scope(0..1), vec![MorselStep::Compute(MorselOutput::Batch(array_of(0)))])],
     "empty batch"
 )]
-#[case::empty_io(vec![PlannerStep::Io(vec![])], "empty batch")]
+#[case::empty_io(vec![StepAction::Io(vec![])], "empty batch")]
 #[case::republished_fetch(
     vec![
-        PlannerStep::NeedsIO(vec![request(0, 0)]),
-        PlannerStep::NeedsIO(vec![request(0, 0)]),
+        StepAction::NeedsIO(vec![request(0, 0)]),
+        StepAction::NeedsIO(vec![request(0, 0)]),
     ],
     "published while it is outstanding"
 )]
-#[case::waiting_for_nothing(vec![PlannerStep::Wait], "waits with no outstanding fetch")]
+#[case::waiting_for_nothing(vec![StepAction::Wait], "waits with no outstanding fetch")]
 #[case::still_waiting_after_the_last_delivery(
-    vec![PlannerStep::Io(vec![request(0, 0)]), PlannerStep::Wait],
+    vec![StepAction::Io(vec![request(0, 0)]), StepAction::Wait],
     "waits with no outstanding fetch"
 )]
-fn protocol_errors(#[case] mut steps: Vec<PlannerStep>, #[case] message: &str) -> VortexResult<()> {
+fn protocol_errors(#[case] mut steps: Vec<StepAction>, #[case] message: &str) -> VortexResult<()> {
     let log = Log::default();
-    steps.push(PlannerStep::Done);
-    let root = ScriptedPlanner::boxed("root", steps, &log);
+    steps.push(StepAction::Done);
+    let root = ScriptedStep::boxed("root", steps, &log);
     let err = driver(&source()).run(root).err().map(|e| e.to_string());
     assert!(
         err.as_deref().is_some_and(|m| m.contains(message)),
@@ -373,9 +366,9 @@ fn protocol_errors(#[case] mut steps: Vec<PlannerStep>, #[case] message: &str) -
 #[test]
 fn step_limit_is_enforced() -> VortexResult<()> {
     let log = Log::default();
-    let mut steps: Vec<_> = (0..100).map(|_| PlannerStep::Continue).collect();
-    steps.push(PlannerStep::Done);
-    let root = ScriptedPlanner::boxed("root", steps, &log);
+    let mut steps: Vec<_> = (0..100).map(|_| StepAction::Continue).collect();
+    steps.push(StepAction::Done);
+    let root = ScriptedStep::boxed("root", steps, &log);
     let driver = Driver::new(source() as Arc<dyn IoSource>).with_step_limit(10);
     let err = driver.run(root).err().map(|e| e.to_string());
     assert!(
@@ -396,12 +389,12 @@ fn optional_publication_does_not_park_or_receive_bytes(
     let source = source();
     let mut optional = request(0, 0);
     optional.intent = intent;
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "warm",
         vec![
-            PlannerStep::NeedsIO(vec![optional]),
+            StepAction::NeedsIO(vec![optional]),
             one_batch_morsel(scope(0..1), 1),
-            PlannerStep::Done,
+            StepAction::Done,
         ],
         &log,
     );
@@ -424,9 +417,9 @@ fn optional_requests_cannot_be_wait_dependencies() -> VortexResult<()> {
     let source = source();
     let mut optional = request(0, 0);
     optional.intent = IoIntent::Announce;
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
-        vec![PlannerStep::Io(vec![optional])],
+        vec![StepAction::Io(vec![optional])],
         &Log::default(),
     );
     let error = driver(&source)
@@ -443,12 +436,12 @@ fn optional_registration_can_be_promoted_to_fetch() -> VortexResult<()> {
     let source = source();
     let mut optional = request(0, 0);
     optional.intent = IoIntent::Announce;
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
         vec![
-            PlannerStep::NeedsIO(vec![optional]),
-            PlannerStep::Io(vec![request(0, 0)]),
-            PlannerStep::Done,
+            StepAction::NeedsIO(vec![optional]),
+            StepAction::Io(vec![request(0, 0)]),
+            StepAction::Done,
         ],
         &Log::default(),
     );
@@ -463,21 +456,21 @@ const _: () = {
     assert_send::<Run>();
 };
 
-fn ready_root(name: &'static str, log: &Log, rows: Range<u64>) -> Box<dyn Planner> {
-    ScriptedPlanner::boxed(
+fn ready_root(name: &'static str, log: &Log, rows: Range<u64>) -> Box<dyn Step> {
+    ScriptedStep::boxed(
         name,
-        vec![one_batch_morsel(scope(rows), 1), PlannerStep::Done],
+        vec![one_batch_morsel(scope(rows), 1), StepAction::Done],
         log,
     )
 }
 
-fn reading_root(name: &'static str, log: &Log, rows: Range<u64>) -> Box<dyn Planner> {
-    ScriptedPlanner::boxed(
+fn reading_root(name: &'static str, log: &Log, rows: Range<u64>) -> Box<dyn Step> {
+    ScriptedStep::boxed(
         name,
         vec![
-            PlannerStep::Io(vec![request(0, 0)]),
+            StepAction::Io(vec![request(0, 0)]),
             one_batch_morsel(scope(rows), 2),
-            PlannerStep::Done,
+            StepAction::Done,
         ],
         log,
     )
@@ -630,11 +623,7 @@ fn a_waiting_item_is_not_revisited_per_delivery() -> VortexResult<()> {
         })
         .collect();
     let io = Arc::new(io);
-    let root = ScriptedPlanner::boxed(
-        "root",
-        vec![PlannerStep::Io(batch), PlannerStep::Done],
-        &log,
-    );
+    let root = ScriptedStep::boxed("root", vec![StepAction::Io(batch), StepAction::Done], &log);
     // Publish and the final compute: the deliveries in between cost no visit.
     Driver::new(Arc::clone(&io) as Arc<dyn IoSource>)
         .with_step_limit(2)
@@ -647,18 +636,18 @@ fn a_waiting_item_is_not_revisited_per_delivery() -> VortexResult<()> {
 fn waking_subtree_precedes_an_already_discovered_sibling() -> VortexResult<()> {
     let log = Log::default();
     let io = source();
-    let root = ScriptedPlanner::boxed(
+    let root = ScriptedStep::boxed(
         "root",
         vec![
-            PlannerStep::Planner(
+            StepAction::Step(
                 scope(0..1),
                 vec![
-                    PlannerStep::Io(vec![request(0, 0)]),
+                    StepAction::Io(vec![request(0, 0)]),
                     one_batch_morsel(scope(0..1), 1),
-                    PlannerStep::Done,
+                    StepAction::Done,
                 ],
             ),
-            PlannerStep::Morsel(
+            StepAction::Morsel(
                 scope(1..2),
                 vec![
                     MorselStep::Compute(MorselOutput::Batch(array_of(1))),
@@ -666,7 +655,7 @@ fn waking_subtree_precedes_an_already_discovered_sibling() -> VortexResult<()> {
                     MorselStep::Compute(MorselOutput::Done),
                 ],
             ),
-            PlannerStep::Done,
+            StepAction::Done,
         ],
         &log,
     );
@@ -696,12 +685,12 @@ fn runnable_roots_follow_admission_order() -> VortexResult<()> {
     let log = Log::default();
     let mut run = Run::new().with_step_limit(1_000);
     for rows in [0..1, 1..2] {
-        let root = ScriptedPlanner::boxed(
+        let root = ScriptedStep::boxed(
             "root",
             vec![
-                PlannerStep::Continue,
+                StepAction::Continue,
                 one_batch_morsel(scope(rows.clone()), 1),
-                PlannerStep::Done,
+                StepAction::Done,
             ],
             &log,
         );
@@ -775,12 +764,12 @@ fn polls_io_while_a_later_branch_keeps_computing() -> VortexResult<()> {
     let mut run = Run::new().with_step_limit(1_000);
     run.admit(reading_root("earlier", &log, 0..1), scope(0..1), io);
     let mut script: Vec<_> = (0..IO_POLL_INTERVAL * 2)
-        .map(|_| PlannerStep::Continue)
+        .map(|_| StepAction::Continue)
         .collect();
     script.push(one_batch_morsel(scope(1..2), 1));
-    script.push(PlannerStep::Done);
+    script.push(StepAction::Done);
     run.admit(
-        ScriptedPlanner::boxed("later", script, &log),
+        ScriptedStep::boxed("later", script, &log),
         scope(1..2),
         source(),
     );
@@ -797,10 +786,10 @@ fn polls_io_while_a_later_branch_keeps_computing() -> VortexResult<()> {
     Ok(())
 }
 
-/// Planner that spawns one independent root, then performs a fetch and emits a batch.
+/// Step that spawns one independent root, then performs a fetch and emits a batch.
 struct SpawningRoot {
-    spawned: Option<(WorkScope, Box<dyn Planner>)>,
-    inner: Box<dyn Planner>,
+    spawned: Option<(WorkScope, Box<dyn Step>)>,
+    inner: Box<dyn Step>,
 }
 
 impl IoConsumer for SpawningRoot {
@@ -809,7 +798,7 @@ impl IoConsumer for SpawningRoot {
     }
 }
 
-impl Planner for SpawningRoot {
+impl Step for SpawningRoot {
     fn state(&self) -> State {
         if self.spawned.is_some() {
             State::NeedsCompute
@@ -818,9 +807,9 @@ impl Planner for SpawningRoot {
         }
     }
 
-    fn compute(&mut self) -> VortexResult<PlannerOutput> {
+    fn compute(&mut self) -> VortexResult<StepOutput> {
         if let Some((scope, child)) = self.spawned.take() {
-            return Ok(PlannerOutput::Spawn(scope, child));
+            return Ok(StepOutput::Spawn(scope, child));
         }
         self.inner.compute()
     }
