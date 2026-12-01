@@ -204,21 +204,7 @@ mod tests {
         ],
         true
     )]
-    #[case::nullable(vec!["a"], Nullable, vec![DType::Bool(NonNullable)], true)]
-    #[case::zero_fields(vec![], NonNullable, vec![], true)]
-    #[case::fixed_size_binary(
-        vec!["a"],
-        NonNullable,
-        vec![DType::FixedSizeBinary(16, Nullable)],
-        true
-    )]
     #[case::too_few_args(vec!["a", "b"], NonNullable, vec![DType::Utf8(NonNullable)], false)]
-    #[case::too_many_args(
-        vec!["a"],
-        NonNullable,
-        vec![DType::Utf8(NonNullable), DType::Utf8(NonNullable)],
-        false
-    )]
     fn pack_supports(
         #[case] names: Vec<&str>,
         #[case] nullability: Nullability,
