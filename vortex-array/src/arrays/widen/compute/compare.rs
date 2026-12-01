@@ -48,6 +48,10 @@ impl CompareKernel for Widen {
             return Ok(None);
         };
         if !fits {
+            if values.dtype().is_float() {
+                // Non-exact float constants can lie between representable values, so decline.
+                return Ok(None);
+            }
             return compare_out_of_range(lhs, constant, operator, ctx).map(Some);
         }
 
