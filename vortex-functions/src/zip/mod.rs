@@ -303,10 +303,9 @@ fn zip_impl(
 
 /// Returns whether [`builder_with_capacity_in`] supports `dtype`, which has no builder when it is
 /// or contains a union.
-fn has_builder(dtype: &DType) -> bool {
+pub(crate) fn has_builder(dtype: &DType) -> bool {
     match dtype {
-        // TODO(FixedSizeBinary): there is no builder for fixed-size binary yet.
-        DType::Union(..) | DType::FixedSizeBinary(..) => false,
+        DType::Union(..) => false,
         DType::List(element, _) | DType::FixedSizeList(element, ..) => has_builder(element),
         DType::Map(map, _) => has_builder(&map.key_dtype()) && has_builder(&map.value_dtype()),
         DType::Struct(fields, _) => fields.fields().all(|field| has_builder(&field)),
@@ -317,6 +316,7 @@ fn has_builder(dtype: &DType) -> bool {
         | DType::Decimal(..)
         | DType::Utf8(_)
         | DType::Binary(_)
+        | DType::FixedSizeBinary(..)
         | DType::Variant(_) => true,
     }
 }
@@ -449,6 +449,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::Struct;
     use vortex_array::arrays::StructArray;
@@ -755,6 +756,24 @@ mod tests {
                 Scalar::variant(Scalar::primitive(expected, Nullability::NonNullable)),
             );
         }
+        Ok(())
+    }
+
+    /// Fixed-size binary arrays have no zip kernel, so a mixed mask zips them through the builder
+    /// fallback.
+    #[test]
+    fn test_zip_fixed_size_binary_mixed_mask() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let if_true = FixedSizeBinaryArray::from_iter([b"aa", b"bb", b"cc"], 2).into_array();
+        let if_false = FixedSizeBinaryArray::from_option_iter([Some(b"xx"), None, Some(b"zz")], 2)
+            .into_array();
+
+        let zipped = Mask::from_iter([true, false, false])
+            .into_array()
+            .zip(if_true, if_false)?;
+
+        let expected = FixedSizeBinaryArray::from_option_iter([Some(b"aa"), None, Some(b"zz")], 2);
+        assert_arrays_eq!(zipped, expected, &mut ctx);
         Ok(())
     }
 

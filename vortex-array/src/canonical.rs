@@ -11,6 +11,7 @@ use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
 
@@ -55,6 +56,7 @@ use crate::arrays::decimal::DecimalDataParts;
 use crate::arrays::extension::ExtensionArrayExt;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryDataParts;
 use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
+use crate::arrays::fixed_width;
 use crate::arrays::listview::ListViewDataParts;
 use crate::arrays::listview::ListViewRebuildMode;
 use crate::arrays::map::MapArrayExt;
@@ -72,6 +74,7 @@ use crate::dtype::PType;
 use crate::match_each_decimal_value_type;
 use crate::match_each_native_ptype;
 use crate::matcher::Matcher;
+use crate::patches::Patches;
 use crate::validity::Validity;
 
 /// Returns the id of the canonical encoding for arrays of `dtype`, or `None` for a dtype that has
@@ -323,6 +326,27 @@ impl Canonical {
 
     pub fn is_empty(&self) -> bool {
         match_each_canonical!(self, |arr| arr.is_empty())
+    }
+
+    /// Replaces the values and validity at the patch indices in a primitive, decimal, or
+    /// fixed-size binary array.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for other encodings, incompatible patch values, or out-of-bounds indices.
+    pub fn patch_fixed_width(
+        self,
+        patches: &Patches,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        match self {
+            Self::Primitive(array) => fixed_width::patch(array, patches, ctx).map(Self::Primitive),
+            Self::Decimal(array) => fixed_width::patch(array, patches, ctx).map(Self::Decimal),
+            Self::FixedSizeBinary(array) => {
+                fixed_width::patch(array, patches, ctx).map(Self::FixedSizeBinary)
+            }
+            array => vortex_bail!("Fixed-width patching is unsupported for {}", array.dtype()),
+        }
     }
 }
 

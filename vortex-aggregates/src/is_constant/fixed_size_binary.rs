@@ -22,16 +22,22 @@ pub(super) fn check_fixed_size_binary_constant(array: &FixedSizeBinaryArray) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::LazyLock;
 
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::FixedSizeBinaryArray;
+    use vortex_array::arrays::FixedSizeListArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::validity::Validity;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::is_constant::is_constant;
+    use crate::is_constant::supports_is_constant;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -49,6 +55,29 @@ mod tests {
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         assert_eq!(is_constant(&array.into_array(), &mut ctx)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_fixed_size_binary_is_constant() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements =
+            FixedSizeBinaryArray::from_iter([b"aa", b"bb", b"aa", b"bb"], 2).into_array();
+        let fsl = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 2)?.into_array();
+        assert!(is_constant(&fsl, &mut ctx)?);
+
+        let fsb = DType::FixedSizeBinary(4, Nullability::NonNullable);
+        let list_fsb = DType::List(Arc::new(fsb.clone()), Nullability::NonNullable);
+        let fsl_fsb = DType::FixedSizeList(Arc::new(fsb.clone()), 2, Nullability::NonNullable);
+        let map_fsb = DType::map(
+            fsb,
+            DType::FixedSizeBinary(2, Nullability::Nullable),
+            false,
+            Nullability::NonNullable,
+        )?;
+        assert!(supports_is_constant(&fsl_fsb));
+        assert!(supports_is_constant(&list_fsb));
+        assert!(supports_is_constant(&map_fsb));
         Ok(())
     }
 }
