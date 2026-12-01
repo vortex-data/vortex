@@ -109,7 +109,8 @@ message CompareMode {
 // Options for `vortex.compare`
 message CompareOpts {
   CompareOp op = 1;
-  // An absent mode leaves the float order unspecified.
+  // How the comparison orders values. Options written before the mode existed have none, and
+  // compare in total order.
   CompareMode mode = 2;
 
   enum CompareOp {

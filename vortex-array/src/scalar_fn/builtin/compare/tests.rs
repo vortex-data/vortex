@@ -1562,17 +1562,25 @@ fn compare_options_round_trip(#[case] options: CompareOptions) -> VortexResult<(
     Ok(())
 }
 
+/// Options written before the mode existed have no mode. They compare in total order, including
+/// over floats.
 #[test]
-fn compare_options_without_mode_are_unspecified() -> VortexResult<()> {
+fn compare_options_without_mode_use_total_order() -> VortexResult<()> {
     let bytes = pb::CompareOpts {
         op: pb::compare_opts::CompareOp::Lt.into(),
         mode: None,
     }
     .encode_to_vec();
 
+    let options = Compare.deserialize(&bytes, &SESSION)?;
     assert_eq!(
-        Compare.deserialize(&bytes, &SESSION)?,
-        CompareOptions::new(CompareOperator::Lt, CompareMode::UNSPECIFIED)
+        options,
+        CompareOptions::new(CompareOperator::Lt, CompareMode::TOTAL_ORDER)
+    );
+    let float = DType::Primitive(PType::F64, Nullability::NonNullable);
+    assert_eq!(
+        Compare.return_dtype(&options, &[float.clone(), float])?,
+        DType::Bool(Nullability::NonNullable)
     );
     Ok(())
 }

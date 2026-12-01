@@ -167,10 +167,7 @@ impl ScalarFnVTable for Compare {
         Ok(Some(
             pb::CompareOpts {
                 op: pb::compare_opts::CompareOp::from(options.operator).into(),
-                mode: options
-                    .compare_mode
-                    .float_order()
-                    .map(|_| options.compare_mode.into()),
+                mode: Some(options.compare_mode.into()),
             }
             .encode_to_vec(),
         ))
@@ -184,11 +181,12 @@ impl ScalarFnVTable for Compare {
         let opts = pb::CompareOpts::decode(metadata)?;
         let operator = pb::compare_opts::CompareOp::try_from(opts.op)?.into();
 
+        // Options written before the mode existed have no mode. They compare in total order.
         let compare_mode = opts
             .mode
             .map(CompareMode::try_from)
             .transpose()?
-            .unwrap_or_default();
+            .unwrap_or(CompareMode::TOTAL_ORDER);
 
         Ok(CompareOptions::new(operator, compare_mode))
     }

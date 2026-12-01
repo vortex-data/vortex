@@ -175,7 +175,8 @@ pub mod compare_mode {
 pub struct CompareOpts {
     #[prost(enumeration = "compare_opts::CompareOp", tag = "1")]
     pub op: i32,
-    /// An absent mode leaves the float order unspecified.
+    /// How the comparison orders values. Options written before the mode existed have none, and
+    /// compare in total order.
     #[prost(message, optional, tag = "2")]
     pub mode: ::core::option::Option<CompareMode>,
 }

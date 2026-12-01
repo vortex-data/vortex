@@ -73,7 +73,7 @@ impl ScalarFnVTable for DynamicComparison {
     ) -> std::fmt::Result {
         Display::fmt(expr.display_child(0), f)?;
         write!(f, " {} dynamic(", dynamic.operator)?;
-        if !dynamic.compare_mode.is_total_order() {
+        if dynamic.compare_mode.float_order().is_some() && !dynamic.compare_mode.is_total_order() {
             write!(f, "mode=[{}], ", dynamic.compare_mode)?;
         }
         match dynamic.scalar() {
@@ -363,14 +363,17 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::scalar_fn::builtin::operators::FloatOrder;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
+    use vortex_expr::col;
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
     use super::*;
     use crate::expr::dynamic;
+    use crate::expr::dynamic_with_mode;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -496,5 +499,43 @@ mod tests {
         assert_arrays_eq!(result, BoolArray::from_iter([true, true, false]), &mut ctx);
 
         Ok(())
+    }
+
+    #[test]
+    fn fmt_sql_omits_unspecified_and_total_order_modes() {
+        let int_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let unspecified = dynamic_with_mode(
+            CompareOperator::Gt,
+            CompareMode::UNSPECIFIED,
+            || Some(5i32.into()),
+            int_dtype,
+            true,
+            col("a"),
+        );
+        assert_eq!(unspecified.to_string(), "$.a > dynamic(scalar=5i32)");
+
+        let float_dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let total = dynamic_with_mode(
+            CompareOperator::Gt,
+            CompareMode::TOTAL_ORDER,
+            || None,
+            float_dtype.clone(),
+            true,
+            col("a"),
+        );
+        assert_eq!(total.to_string(), "$.a > dynamic(scalar=<none>)");
+
+        let canonical = dynamic_with_mode(
+            CompareOperator::Gt,
+            CompareMode::new(FloatOrder::Canonical),
+            || None,
+            float_dtype,
+            true,
+            col("a"),
+        );
+        assert_eq!(
+            canonical.to_string(),
+            "$.a > dynamic(mode=[floats=canonical], scalar=<none>)"
+        );
     }
 }
