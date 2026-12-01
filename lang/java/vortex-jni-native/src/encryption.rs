@@ -27,6 +27,7 @@ use vortex::file::encryption::KeyConfig;
 use vortex::file::encryption::KeyRetriever;
 use vortex::io::runtime::Handle;
 
+use crate::envelope::NativeEnvelope;
 use crate::errors::JNIError;
 use crate::io::with_jvm;
 
@@ -265,14 +266,31 @@ pub(crate) fn extract_file_decryption(
             if retriever_obj.is_null() {
                 throw_runtime!("FileDecryption has neither a key nor a KeyRetriever");
             }
-            let vm = env.get_java_vm()?;
-            let global = Arc::new(env.new_global_ref(&retriever_obj)?);
-            env.delete_local_ref(retriever_obj);
-            Arc::new(JavaKeyRetriever {
-                vm,
-                retriever: global,
-                handle,
-            })
+            if env.is_instance_of(
+                &retriever_obj,
+                jni::jni_str!("dev/vortex/api/EnvelopeEncryption"),
+            )? {
+                let ptr = env
+                    .call_method(
+                        &retriever_obj,
+                        jni::jni_str!("nativePointer"),
+                        jni::jni_sig!("()J"),
+                        &[],
+                    )?
+                    .j()?;
+                env.delete_local_ref(retriever_obj);
+                let native = unsafe { NativeEnvelope::from_ptr(ptr) }?;
+                native.arc() as Arc<dyn KeyRetriever>
+            } else {
+                let vm = env.get_java_vm()?;
+                let global = Arc::new(env.new_global_ref(&retriever_obj)?);
+                env.delete_local_ref(retriever_obj);
+                Arc::new(JavaKeyRetriever {
+                    vm,
+                    retriever: global,
+                    handle,
+                })
+            }
         };
 
     let mut decryption = FileDecryption::new(keys);

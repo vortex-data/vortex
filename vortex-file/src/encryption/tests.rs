@@ -944,17 +944,18 @@ impl KmsClient for TestKms {
 }
 
 async fn write_envelope(envelope: &EnvelopeEncryption) -> VortexResult<ByteBuffer> {
-    let encryption = FileEncryption::new(envelope.key_config("footer-mek").await?).with_field_key(
-        FieldPath::from_name(SECRET_COLUMN),
-        "pii",
-        envelope.key_config("pii-mek").await?,
-    );
+    let encryption = FileEncryption::new(envelope.key_config("footer-master").await?)
+        .with_field_key(
+            FieldPath::from_name(SECRET_COLUMN),
+            "pii",
+            envelope.key_config("pii-master").await?,
+        );
     write(Some(encryption)).await
 }
 
 #[tokio::test]
 async fn envelope_double_wrapping() -> VortexResult<()> {
-    let kms = Arc::new(TestKms::new(&["footer-mek", "pii-mek"]));
+    let kms = Arc::new(TestKms::new(&["footer-master", "pii-master"]));
     let writer = EnvelopeEncryption::new(Arc::clone(&kms) as _);
     let first = write_envelope(&writer).await?;
     let second = write_envelope(&writer).await?;
@@ -973,7 +974,7 @@ async fn envelope_double_wrapping() -> VortexResult<()> {
 
 #[tokio::test]
 async fn envelope_single_wrapping() -> VortexResult<()> {
-    let kms = Arc::new(TestKms::new(&["footer-mek", "pii-mek"]));
+    let kms = Arc::new(TestKms::new(&["footer-master", "pii-master"]));
     let envelope = Arc::new(
         EnvelopeEncryption::new(Arc::clone(&kms) as _)
             .with_single_wrapping()
@@ -981,7 +982,7 @@ async fn envelope_single_wrapping() -> VortexResult<()> {
     );
     assert_eq!(
         envelope
-            .key_config("footer-mek")
+            .key_config("footer-master")
             .await?
             .key()
             .as_bytes()
@@ -997,7 +998,7 @@ async fn envelope_single_wrapping() -> VortexResult<()> {
 
 #[tokio::test]
 async fn envelope_master_key_rotation() -> VortexResult<()> {
-    let kms = Arc::new(TestKms::new(&["footer-mek", "pii-mek"]));
+    let kms = Arc::new(TestKms::new(&["footer-master", "pii-master"]));
     let store = Arc::new(InMemoryKeyMaterialStore::default());
     let envelope = Arc::new(
         EnvelopeEncryption::new(Arc::clone(&kms) as _)
@@ -1008,13 +1009,13 @@ async fn envelope_master_key_rotation() -> VortexResult<()> {
 
     // After rotating the master keys and retiring their old versions, a reader without cached
     // keys can still read the file.
-    for id in ["footer-mek", "pii-mek"] {
+    for id in ["footer-master", "pii-master"] {
         kms.rotate(id);
     }
     let report = envelope.rotate_master_keys().await?;
     assert_eq!(report.rewrapped, 2);
     assert!(report.failed.is_empty());
-    for id in ["footer-mek", "pii-mek"] {
+    for id in ["footer-master", "pii-master"] {
         kms.retire_old_versions(id);
     }
     let reader = EnvelopeEncryption::new(Arc::clone(&kms) as _)
@@ -1033,17 +1034,17 @@ async fn envelope_master_key_rotation() -> VortexResult<()> {
 
 #[tokio::test]
 async fn envelope_rotation_requires_external_key_material() {
-    let envelope = EnvelopeEncryption::new(Arc::new(TestKms::new(&["mek"])));
+    let envelope = EnvelopeEncryption::new(Arc::new(TestKms::new(&["master"])));
     expect_err(envelope.rotate_master_keys().await, "external key material");
 }
 
 /// Expired KEKs are replaced, so that new files pick up master key rotations.
 #[tokio::test]
 async fn envelope_kek_lifetime() -> VortexResult<()> {
-    let kms = Arc::new(TestKms::new(&["mek"]));
+    let kms = Arc::new(TestKms::new(&["master"]));
     let envelope = EnvelopeEncryption::new(Arc::clone(&kms) as _).with_kek_lifetime(Duration::ZERO);
-    envelope.key_config("mek").await?;
-    envelope.key_config("mek").await?;
+    envelope.key_config("master").await?;
+    envelope.key_config("master").await?;
     assert_eq!(kms.wraps.load(Ordering::Relaxed), 2);
     Ok(())
 }
@@ -1051,11 +1052,11 @@ async fn envelope_kek_lifetime() -> VortexResult<()> {
 /// Key material that fails to rewrap is reported, and the rest is still rewrapped.
 #[tokio::test]
 async fn envelope_rotation_reports_failures() -> VortexResult<()> {
-    let kms = Arc::new(TestKms::new(&["mek"]));
+    let kms = Arc::new(TestKms::new(&["master"]));
     let store = Arc::new(InMemoryKeyMaterialStore::default());
     let envelope = EnvelopeEncryption::new(Arc::clone(&kms) as _)
         .with_external_key_material(Arc::clone(&store) as _);
-    envelope.key_config("mek").await?;
+    envelope.key_config("master").await?;
     store.put("corrupt", b"not key material").await?;
 
     let report = envelope.rotate_master_keys().await?;
@@ -1067,7 +1068,7 @@ async fn envelope_rotation_reports_failures() -> VortexResult<()> {
 
 #[test]
 fn envelope_rejects_invalid_data_key_length() {
-    let envelope = EnvelopeEncryption::new(Arc::new(TestKms::new(&["mek"])));
+    let envelope = EnvelopeEncryption::new(Arc::new(TestKms::new(&["master"])));
     expect_err(envelope.with_data_key_length(7), "16, 24, or 32 bytes");
 }
 
@@ -1591,21 +1592,21 @@ async fn standalone_plaintext_footer_encrypts_footer_key_statistics() -> VortexR
 async fn envelope_kek_cache_is_scoped_to_master_key() -> VortexResult<()> {
     use crate::flatbuffers::key_material as km;
 
-    let kms = Arc::new(TestKms::new(&["mek-1", "mek-2"]));
+    let kms = Arc::new(TestKms::new(&["master-1", "master-2"]));
     let envelope = EnvelopeEncryption::new(Arc::clone(&kms) as _);
-    let key = envelope.key_config("mek-1").await?;
-    // The KEK of "mek-1" is now cached; unwrapping the genuine material needs no KMS call.
+    let key = envelope.key_config("master-1").await?;
+    // The KEK of "master-1" is now cached; unwrapping the genuine material needs no KMS call.
     let unwraps = kms.unwraps.load(Ordering::Relaxed);
     envelope.retrieve_key(key.key_metadata()).await?;
     assert_eq!(kms.unwraps.load(Ordering::Relaxed), unwraps);
 
-    // Copy the material, but claim that "mek-2" wraps the KEK.
+    // Copy the material, but claim that "master-2" wraps the KEK.
     let forged = {
         let metadata = flatbuffers::root::<km::EnvelopeKeyMetadata>(key.key_metadata())?;
         let material = metadata.material().vortex_expect("inline key material");
         let mut fbb = FlatBufferBuilder::new();
         let args = km::KeyMaterialArgs {
-            master_key_id: Some(fbb.create_string("mek-2")),
+            master_key_id: Some(fbb.create_string("master-2")),
             wrapped_dek: Some(fbb.create_vector(material.wrapped_dek().bytes())),
             kek_id: material.kek_id().map(|id| fbb.create_vector(id.bytes())),
             wrapped_kek: material
