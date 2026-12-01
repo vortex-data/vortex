@@ -22,6 +22,7 @@ use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::extension::datetime::Timestamp;
 use vortex_array::extension::datetime::check_time_of_day;
 use vortex_array::extension::datetime::map_counts;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr as pb;
 use vortex_array::proto::expr::change_time_unit_opts::Rounding as PbRounding;
 use vortex_array::scalar_fn::Arity;
@@ -139,7 +140,7 @@ impl ScalarFnVTable for ChangeTimeUnit {
         Ok(DType::Extension(target))
     }
 
-    fn supports(&self, options: &Self::Options, args: &[DType]) -> bool {
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
         match args {
             [_] => self.return_dtype(options, args).is_ok(),
             _ => false,

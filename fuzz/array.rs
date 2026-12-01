@@ -36,6 +36,7 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -46,6 +47,7 @@ use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
 use vortex_array::arrays::arbitrary::ArbitraryWith;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
+use vortex_array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArrayExt;
@@ -71,6 +73,7 @@ use vortex_array::match_each_native_ptype;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::builtin::compare::scalar_cmp;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
@@ -1231,7 +1234,8 @@ fn fill_null_canonical_array(
         Canonical::VarBinView(array) => {
             fill_varbinview_array(array, fill_value, result_nullability, ctx)
         }
-        Canonical::Struct(_)
+        Canonical::FixedSizeBinary(_)
+        | Canonical::Struct(_)
         | Canonical::List(_)
         | Canonical::Map(_)
         | Canonical::FixedSizeList(_)
@@ -1691,6 +1695,16 @@ fn mask_canonical_array(
             )
             .into_array()
         }
+        Canonical::FixedSizeBinary(array) => {
+            let new_validity = mask_validity(&array.validity()?, mask, ctx);
+            FixedSizeBinaryArray::try_new_handle(
+                array.buffer_handle().clone(),
+                array.byte_width(),
+                new_validity,
+                array.len(),
+            )?
+            .into_array()
+        }
         Canonical::List(array) => {
             let new_validity = mask_validity(&array.validity()?, mask, ctx);
 
@@ -1802,6 +1816,10 @@ fn scalar_at_canonical_array(
             })
         }
         Canonical::VarBinView(array) => varbin_scalar(array.bytes_at(index), array.dtype()),
+        Canonical::FixedSizeBinary(array) => Scalar::try_new(
+            array.dtype().clone(),
+            Some(ScalarValue::Binary(array.value(index).to_vec().into())),
+        )?,
         Canonical::List(array) => {
             let list = array.list_elements_at(index, ctx)?;
             let children: Vec<Scalar> = (0..list.len())

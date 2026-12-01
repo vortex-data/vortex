@@ -13,6 +13,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListView;
@@ -301,7 +302,6 @@ pub(super) fn execute_sparse(parts: SparseParts, ctx: &mut ExecutionCtx) -> Vort
 
     // The primitive decoder subtracts the logical offset as it writes. Other decoders receive slice-relative indices.
     Ok(match &dtype {
-        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         DType::Null => {
             assert!(fill_value.is_null());
             NullArray::new(len).into_array()
@@ -334,6 +334,15 @@ pub(super) fn execute_sparse(parts: SparseParts, ctx: &mut ExecutionCtx) -> Vort
         dtype @ DType::Binary(..) => {
             let fill = fill_value.as_binary().value().cloned();
             execute_varbin(&patches, &fill_value, dtype.clone(), fill, len, ctx)?
+        }
+        DType::FixedSizeBinary(..) => {
+            // TODO(connor): Share sparse materialization across fixed-width encodings once
+            // PatchedArray supports Decimal and FixedSizeBinary.
+            ConstantArray::new(fill_value.cast(&dtype)?, len)
+                .into_array()
+                .execute::<FixedSizeBinaryArray>(ctx)?
+                .patch(&patches, ctx)?
+                .into_array()
         }
         DType::List(values_dtype, nullability) => execute_sparse_lists(
             &patches,

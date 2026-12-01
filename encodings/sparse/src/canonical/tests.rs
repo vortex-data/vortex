@@ -17,6 +17,7 @@ use vortex_array::arrays::Chunked;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListViewArray;
@@ -899,6 +900,29 @@ fn test_sparse_decimal() -> VortexResult<()> {
         Validity::from_mask(Mask::from_excluded_indices(10, vec![8]), Nullable),
         &mut ctx,
     );
+    assert_arrays_eq!(sparse, expected, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::value_fill(
+    Scalar::fixed_size_binary(b"ff".to_vec(), Nullable),
+    [Some(b"ab"), Some(b"ff"), None, Some(b"ff"), Some(b"cd")],
+)]
+#[case::null_fill(
+    Scalar::null(DType::FixedSizeBinary(2, Nullable)),
+    [Some(b"ab"), None, None, None, Some(b"cd")],
+)]
+fn test_sparse_fixed_size_binary(
+    #[case] fill_scalar: Scalar,
+    #[case] expected: [Option<&[u8; 2]>; 5],
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let indices = buffer![0u32, 2, 4].into_array();
+    let patch_values =
+        FixedSizeBinaryArray::from_option_iter([Some(b"ab"), None, Some(b"cd")], 2).into_array();
+    let sparse = Sparse::try_new(indices, patch_values, 5, fill_scalar, &mut ctx)?;
+    let expected = FixedSizeBinaryArray::from_option_iter(expected, 2);
     assert_arrays_eq!(sparse, expected, &mut ctx);
     Ok(())
 }

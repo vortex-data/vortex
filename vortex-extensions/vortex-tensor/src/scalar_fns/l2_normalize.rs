@@ -27,6 +27,7 @@ use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::proto::dtype as pb;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::match_each_float_ptype;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -102,6 +103,18 @@ impl ScalarFnVTable for L2Normalize {
 
     fn return_dtype(&self, _options: &Self::Options, arg_dtypes: &[DType]) -> VortexResult<DType> {
         l2_normalize_dtype(&arg_dtypes[0])
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        match args {
+            [input] => validate_tensor_float_input(input).is_ok(),
+            _ => false,
+        }
     }
 
     fn execute(

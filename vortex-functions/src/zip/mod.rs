@@ -45,6 +45,7 @@ use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::StructFields;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::Arity;
@@ -90,6 +91,7 @@ pub(crate) fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Zip.id(), Widen, ZipExecuteAdaptor(Widen));
     kernels.register_reduce_parent_rule(Zip, Extension, const { &ZipReduceAdaptor(Extension) });
     kernels.register_reduce_parent_rule(Zip, Null, const { &ZipReduceAdaptor(Null) });
+    kernels.register_scalar_fn_supports(Zip);
 }
 
 /// An expression that conditionally selects between two arrays based on a boolean mask.
@@ -173,6 +175,21 @@ impl ScalarFnVTable for Zip {
             arg_dtypes[2]
         );
         zip_return_dtype(&arg_dtypes[0], &arg_dtypes[1])
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        // A mixed mask zips through an array builder, which some dtypes do not have.
+        match args {
+            [if_true, if_false, DType::Bool(_)] => {
+                zip_nullability_union(if_true, if_false).is_some_and(|dtype| has_builder(&dtype))
+            }
+            _ => false,
+        }
     }
 
     fn execute(

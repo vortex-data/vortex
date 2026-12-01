@@ -27,8 +27,9 @@ use crate::matcher::Matcher;
 
 /// Asks whether a parent supports children of these dtypes.
 ///
-/// [`ExecuteParentKernel::supports`] receives one to ask about the dtypes nested in its own, such
-/// as the elements of a list. It answers from the same snapshot of the session's support
+/// [`ExecuteParentKernel::supports`] and
+/// [`ScalarFnVTable::supports`](crate::scalar_fn::ScalarFnVTable::supports) receive one to ask
+/// about the dtypes nested in their own, such as the elements of a list. It answers from the same snapshot of the session's support
 /// declarations as the question that called it.
 pub type SupportsFn<'a> = &'a dyn Fn(&ArrayDataRef, &[DType]) -> bool;
 
