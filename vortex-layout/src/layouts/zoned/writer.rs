@@ -222,6 +222,13 @@ impl LayoutStrategy for ZonedStrategy {
                 .await;
         }
 
+        // Neither the zoned layout nor the legacy layout holds more than one zone table.
+        vortex_ensure!(
+            zone_map_options.len() == 1,
+            "A column holds at most one zone map, got {}",
+            zone_map_options.len()
+        );
+
         // Readers before `vortex.zoned` only know the legacy `vortex.stats` layout. If the write
         // does not permit either layout, the column gets no zone map.
         if !ctx.allows_layout(&Zoned.id()) {
@@ -243,13 +250,6 @@ impl LayoutStrategy for ZonedStrategy {
                 .write_stream(ctx, segment_sink, stream, eof, session)
                 .await;
         }
-
-        // The zoned layout holds one zone table.
-        vortex_ensure!(
-            zone_map_options.len() == 1,
-            "A column holds at most one zone map, got {}",
-            zone_map_options.len()
-        );
 
         let dtype = stream.dtype().clone();
         let zone_maps = zone_map_options
@@ -800,6 +800,14 @@ mod tests {
         strategy: impl LayoutStrategy,
         array: ArrayRef,
     ) -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
+        write_with(ArrayContext::empty().into(), strategy, array)
+    }
+
+    fn write_with(
+        ctx: LayoutWriterContext,
+        strategy: impl LayoutStrategy,
+        array: ArrayRef,
+    ) -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
         let segments = Arc::new(TestSegments::default());
         let (ptr, eof) = SequenceId::root().split();
         let stream = array.to_array_stream().sequenced(ptr);
@@ -810,7 +818,7 @@ mod tests {
                 .with::<RuntimeSession>()
                 .with_handle(handle);
             strategy
-                .write_stream(ArrayContext::empty().into(), sink, stream, eof, &session)
+                .write_stream(ctx, sink, stream, eof, &session)
                 .await
         })?;
         Ok((segments, layout))
@@ -1008,8 +1016,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn several_zone_maps_per_column_are_rejected() {
+    /// Neither `vortex.zoned` nor the legacy `vortex.stats` holds more than one zone table.
+    #[rstest]
+    #[case::zoned(LayoutWriterContext::new(ArrayContext::empty()))]
+    #[case::legacy(
+        LayoutWriterContext::new(ArrayContext::empty())
+            .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]))
+    )]
+    fn several_zone_maps_per_column_are_rejected(#[case] ctx: LayoutWriterContext) {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
@@ -1019,7 +1033,7 @@ mod tests {
             },
         );
 
-        let error = write(strategy, buffer![1i32, 2, 3].into_array())
+        let error = write_with(ctx, strategy, buffer![1i32, 2, 3].into_array())
             .err()
             .vortex_expect("several zone maps must fail the write");
 
