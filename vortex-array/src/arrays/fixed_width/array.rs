@@ -9,11 +9,12 @@ use vortex_error::vortex_err;
 use crate::array::Array;
 use crate::array::ArrayView;
 use crate::array::VTable;
+use crate::dtype::DType;
 use crate::validity::Validity;
 
 /// Type-specific access needed by shared fixed-width structural compute.
 ///
-/// The shared `take` and `filter` kernels view an implementing array as `array.len()` records of
+/// The shared structural kernels view an implementing array as `array.len()` records of
 /// [`byte_width`] bytes each, which lets them move whole records without knowing the logical
 /// type.
 ///
@@ -27,14 +28,15 @@ pub(crate) trait FixedWidthArray: VTable {
     /// The returned buffer must contain exactly `array.len() * byte_width` bytes.
     fn values(array: ArrayView<'_, Self>) -> ByteBuffer;
 
-    /// Rebuilds an array of this encoding from a records buffer, preserving the logical type of
-    /// `array`.
+    /// Consumes an array to reuse its records buffer when it is uniquely owned.
+    fn into_values(array: Array<Self>) -> ByteBuffer;
+
+    /// Rebuilds an array of this encoding from a records buffer and the original `dtype`.
     ///
-    /// Callers must provide a `values` buffer of exactly `len * byte_width` bytes and a
-    /// `validity` with logical length `len`. The shared kernels enforce the buffer length through
-    /// the module-level `with_values` helper rather than in each implementation.
+    /// Callers must provide a `values` buffer of exactly `len * byte_width` bytes and a `validity`
+    /// with logical length `len`.
     fn with_values(
-        array: ArrayView<'_, Self>,
+        dtype: &DType,
         values: ByteBuffer,
         len: usize,
         validity: Validity,
@@ -57,5 +59,5 @@ pub(crate) fn with_values<V: FixedWidthArray>(
         expected_len,
         "Fixed-width values buffer length does not match expected length",
     );
-    V::with_values(array, values, len, validity)
+    V::with_values(array.dtype(), values, len, validity)
 }

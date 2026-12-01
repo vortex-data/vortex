@@ -136,8 +136,8 @@ fn patch() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let patches = Patches::new(
         5,
-        0,
-        buffer![1u32, 4].into_array(),
+        10,
+        buffer![11u32, 14].into_array(),
         FixedSizeBinaryArray::from_option_iter([Some(b"xyz"), None], 3).into_array(),
         None,
         &mut ctx,
