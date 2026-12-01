@@ -6,16 +6,16 @@
 //! notice. It is not published, and no other crate in the workspace depends on it.
 //!
 //! The table is deliberately minimal. A [`Manifest`], itself a Vortex file, lists the data files
-//! with where each one's footer starts. A [`TableScan`] opens each file through an [`Openable`],
-//! several at once and each with one read of its footer, drops the files whose statistics rule
-//! out the filter, and runs each kept file's ordinary scan, in table order. See `examples/table_scan.rs`.
+//! with where each one's footer starts. A [`TableScan`] is one scan whose units are the files: a
+//! worker that claims a file opens it through an [`Openable`] with one read of its footer, drops
+//! it when its statistics rule out the filter, and continues into the file's parts. See
+//! `examples/table_scan.rs`.
 
 pub mod manifest;
 pub mod scan;
 
 pub use manifest::Manifest;
 pub use manifest::ManifestEntry;
-pub use scan::PlannedFile;
 pub use scan::TableScan;
 pub use vortex_io::FileSystemOpenable;
 pub use vortex_io::Openable;

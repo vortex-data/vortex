@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Writes a table of ten Vortex files and a manifest, then scans it with a filter: each file opens
-//! with one read of its footer, found at the offset the manifest records, the files' statistics
-//! rule out the ones that cannot match, and each kept file runs its ordinary scan.
+//! Writes a table of ten Vortex files and a manifest, then scans it with a filter as one scan whose
+//! units are the files: each file opens with one read of its footer, found at the offset the
+//! manifest records, its statistics rule it out when it cannot match, and each kept file
+//! continues into its parts.
 //!
 //! ```sh
 //! cargo run -p vortex-table --example table_scan
@@ -75,20 +76,21 @@ async fn main() -> VortexResult<()> {
         Arc::new(FileReadAt::open(&manifest_path, session.handle())?),
     )
     .await?;
-    let scan = TableScan::new(session.clone()).with_filter(gt_eq(col("x"), lit(750_000u64)));
+    let dtype =
+        StructArray::from_fields(&[("x", PrimitiveArray::from_iter(0..1u64).into_array())])?
+            .into_array()
+            .dtype()
+            .clone();
+    let scan = TableScan::new(session.clone(), dtype).with_filter(gt_eq(col("x"), lit(750_000u64)));
     let fs: FileSystemRef = Arc::new(StdFileSystem::new(session.handle()));
-    let files = scan
-        .plan(&manifest, |entry| {
+    let rows: usize = scan
+        .run(&manifest, |entry| {
             let path = dir.path().join(&entry.path);
             Ok(Arc::new(FileSystemOpenable::new(
                 Arc::clone(&fs),
                 path.to_string_lossy().as_ref(),
             )))
-        })
-        .await?;
-    println!("kept {} of {} files", files.len(), manifest.entries.len());
-    let rows: usize = scan
-        .run(files)?
+        })?
         .try_fold(0, |rows, chunk| async move { Ok(rows + chunk.len()) })
         .await?;
     println!("scanned {rows} rows");

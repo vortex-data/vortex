@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
+use parking_lot::Mutex;
 use vortex::VortexSessionDefault;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
@@ -17,6 +20,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::dtype::DType;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
@@ -27,8 +31,10 @@ use vortex_expr::lit;
 use vortex_file::DeserializeStep;
 use vortex_file::Footer;
 use vortex_file::WriteOptionsSessionExt;
+use vortex_io::VortexReadAt;
 use vortex_io::filesystem::FileSystemRef;
 use vortex_io::object_store::ObjectStoreFileSystem;
+use vortex_io::session::IoSchedulerSessionExt;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
@@ -147,7 +153,12 @@ async fn table() -> VortexResult<(
         data_file(1500..4000).await?,
     ];
     let manifest = manifest(&files).await?;
-    let open = move |entry: &ManifestEntry| -> VortexResult<Arc<dyn Openable>> {
+    Ok((manifest, buffers(files.to_vec())))
+}
+
+/// Opens the file of manifest entry `data/part-{i}.vortex` from `files[i]`.
+fn buffers(files: Vec<ByteBuffer>) -> impl Fn(&ManifestEntry) -> VortexResult<Arc<dyn Openable>> {
+    move |entry: &ManifestEntry| -> VortexResult<Arc<dyn Openable>> {
         let path = entry.path.as_str();
         let i: usize = path
             .trim_start_matches("data/part-")
@@ -158,14 +169,20 @@ async fn table() -> VortexResult<(
             path,
             Arc::new(files[i].clone()),
         )))
-    };
-    Ok((manifest, open))
+    }
 }
 
-async fn collect(scan: &TableScan, files: Vec<crate::PlannedFile>) -> VortexResult<ArrayRef> {
-    let dtype = files[0].file.dtype().clone();
-    let chunks: Vec<ArrayRef> = scan.run(files)?.try_collect().await?;
-    Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
+fn xs_dtype() -> VortexResult<DType> {
+    Ok(xs(0..1)?.dtype().clone())
+}
+
+async fn collect(
+    scan: &TableScan,
+    manifest: &Manifest,
+    open: impl Fn(&ManifestEntry) -> VortexResult<Arc<dyn Openable>>,
+) -> VortexResult<ArrayRef> {
+    let chunks: Vec<ArrayRef> = scan.run(manifest, open)?.try_collect().await?;
+    Ok(ChunkedArray::try_new(chunks, xs_dtype()?)?.into_array())
 }
 
 fn xs(rows: std::ops::Range<u64>) -> VortexResult<ArrayRef> {
@@ -178,10 +195,8 @@ fn xs(rows: std::ops::Range<u64>) -> VortexResult<ArrayRef> {
 #[tokio::test]
 async fn a_scan_returns_every_row_in_table_order() -> VortexResult<()> {
     let (manifest, open) = table().await?;
-    let scan = TableScan::new(SESSION.clone());
-    let files = scan.plan(&manifest, open).await?;
-    assert_eq!(files.len(), 3);
-    let actual = collect(&scan, files).await?;
+    let scan = TableScan::new(SESSION.clone(), xs_dtype()?);
+    let actual = collect(&scan, &manifest, open).await?;
     assert_arrays_eq!(actual, xs(0..4000)?, &mut SESSION.create_execution_ctx());
     Ok(())
 }
@@ -189,13 +204,27 @@ async fn a_scan_returns_every_row_in_table_order() -> VortexResult<()> {
 #[tokio::test]
 async fn a_filter_prunes_files_on_their_statistics() -> VortexResult<()> {
     let (manifest, open) = table().await?;
-    let scan = TableScan::new(SESSION.clone()).with_filter(gt_eq(col("x"), lit(1600u64)));
-    let files = scan.plan(&manifest, open).await?;
-    // Only the third file can hold x >= 1600; it starts at table row 1500.
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].row_offset, 1500);
-    let actual = collect(&scan, files).await?;
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let open = {
+        let opened = Arc::clone(&opened);
+        move |entry: &ManifestEntry| -> VortexResult<Arc<dyn Openable>> {
+            Ok(Arc::new(Counting {
+                inner: open(entry)?,
+                opened: Arc::clone(&opened),
+            }))
+        }
+    };
+    let scan =
+        TableScan::new(SESSION.clone(), xs_dtype()?).with_filter(gt_eq(col("x"), lit(1600u64)));
+    let actual = collect(&scan, &manifest, open).await?;
     assert_arrays_eq!(actual, xs(1600..4000)?, &mut SESSION.create_execution_ctx());
+    // Each file is opened for its footer, and only the third, which can hold x >= 1600, again
+    // for its data.
+    let opened = opened.lock();
+    for pruned in ["data/part-0.vortex", "data/part-1.vortex"] {
+        let opens = opened.iter().filter(|key| key.as_ref() == pruned).count();
+        assert_eq!(opens, 1, "{pruned}");
+    }
     Ok(())
 }
 
@@ -220,20 +249,95 @@ async fn a_scan_opens_files_on_a_file_system() -> VortexResult<()> {
         Arc::new(store),
         SESSION.handle(),
     ));
-    let scan = TableScan::new(SESSION.clone()).with_filter(gt_eq(col("x"), lit(1200u64)));
-    let files = scan
-        .plan(&manifest, |entry| {
-            Ok(Arc::new(FileSystemOpenable::new(
-                Arc::clone(&fs),
-                entry.path.as_str(),
-            )))
-        })
-        .await?;
-    assert_eq!(
-        files.iter().map(|file| file.row_offset).collect::<Vec<_>>(),
-        vec![1000, 1500]
-    );
-    let actual = collect(&scan, files).await?;
+    let scan =
+        TableScan::new(SESSION.clone(), xs_dtype()?).with_filter(gt_eq(col("x"), lit(1200u64)));
+    let actual = collect(&scan, &manifest, |entry| {
+        Ok(Arc::new(FileSystemOpenable::new(
+            Arc::clone(&fs),
+            entry.path.as_str(),
+        )))
+    })
+    .await?;
     assert_arrays_eq!(actual, xs(1200..4000)?, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+/// An [`Openable`] that records each open, by key.
+#[derive(Debug)]
+struct Counting {
+    inner: Arc<dyn Openable>,
+    opened: Arc<Mutex<Vec<Arc<str>>>>,
+}
+
+impl Openable for Counting {
+    fn key(&self) -> &Arc<str> {
+        self.inner.key()
+    }
+
+    fn open(&self) -> BoxFuture<'static, VortexResult<Arc<dyn VortexReadAt>>> {
+        self.opened.lock().push(Arc::clone(self.inner.key()));
+        self.inner.open()
+    }
+}
+
+/// `count` one-row files, the `i`th holding `x` = i, and their manifest.
+async fn tiny_files(count: u64) -> VortexResult<(Manifest, Vec<ByteBuffer>)> {
+    let mut files = Vec::new();
+    let mut manifest = Manifest::default();
+    for i in 0..count {
+        let bytes = data_file(i..i + 1).await?;
+        let path = format!("data/part-{i}.vortex");
+        manifest
+            .entries
+            .push(ManifestEntry::read(&SESSION, path, Arc::new(bytes.clone())).await?);
+        files.push(bytes);
+    }
+    Ok((manifest, files))
+}
+
+const TINY_FILES: u64 = 10_000;
+
+/// Ten thousand tiny files are one scan: every row is returned once, in table order, and the
+/// files open at once stay bounded by the worker's claims, far below the number of files.
+#[tokio::test]
+async fn ten_thousand_tiny_files_are_one_scan() -> VortexResult<()> {
+    let (manifest, files) = tiny_files(TINY_FILES).await?;
+    // A session of its own, so its scheduler counts only this scan's objects.
+    let session = VortexSession::default().with_tokio();
+    let scan = TableScan::new(session.clone(), xs_dtype()?);
+    let chunks: Vec<ArrayRef> = scan.run(&manifest, buffers(files))?.try_collect().await?;
+    let actual = ChunkedArray::try_new(chunks, xs_dtype()?)?.into_array();
+    assert_arrays_eq!(
+        actual,
+        xs(0..TINY_FILES)?,
+        &mut session.create_execution_ctx()
+    );
+    let peak = session.io_scheduler().peak_objects();
+    assert!(peak <= 128, "{peak} objects were open at once");
+    assert_eq!(session.io_scheduler().registered_objects(), 0);
+    Ok(())
+}
+
+/// A scan that stops at a row limit opens only the files it claimed before it stopped.
+#[tokio::test]
+async fn a_row_limit_opens_fewer_files_than_the_table_has() -> VortexResult<()> {
+    const FILES: usize = 1000;
+    let (manifest, files) = tiny_files(u64::try_from(FILES)?).await?;
+    let open = buffers(files);
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let counting = {
+        let opened = Arc::clone(&opened);
+        move |entry: &ManifestEntry| -> VortexResult<Arc<dyn Openable>> {
+            Ok(Arc::new(Counting {
+                inner: open(entry)?,
+                opened: Arc::clone(&opened),
+            }))
+        }
+    };
+    let scan = TableScan::new(SESSION.clone(), xs_dtype()?).with_limit(3);
+    let actual = collect(&scan, &manifest, counting).await?;
+    assert_arrays_eq!(actual, xs(0..3)?, &mut SESSION.create_execution_ctx());
+    let opened = opened.lock().iter().cloned().collect::<BTreeSet<_>>().len();
+    assert!(opened < FILES / 4, "{opened} of {FILES} files were opened");
     Ok(())
 }
