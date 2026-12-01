@@ -138,12 +138,6 @@ impl<'a> MapScalar<'a> {
         self.entries().map(|(_, value)| value)
     }
 
-    /// Test helper that casts using positional struct matching.
-    #[cfg(test)]
-    pub(crate) fn cast(&self, dtype: &DType) -> VortexResult<Scalar> {
-        self.cast_with_mode(dtype, StructCastMode::ByPosition)
-    }
-
     /// Casts this map scalar to another map dtype using `mode` for nested struct fields.
     ///
     /// # Errors
@@ -227,6 +221,7 @@ mod tests {
     use crate::dtype::PType;
     use crate::scalar::Scalar;
     use crate::scalar::ScalarValue;
+    use crate::scalar::StructCastMode;
 
     fn dtype() -> VortexResult<DType> {
         DType::map(
@@ -432,7 +427,12 @@ mod tests {
         )?;
         let scalar = Scalar::null(dtype()?);
 
-        assert!(scalar.as_map().cast(&target_dtype).is_err());
+        assert!(
+            scalar
+                .as_map()
+                .cast_with_mode(&target_dtype, StructCastMode::ByPosition)
+                .is_err()
+        );
 
         Ok(())
     }

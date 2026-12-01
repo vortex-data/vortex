@@ -239,68 +239,29 @@ impl<'a> StructScalar<'a> {
             return Scalar::try_new(dtype.clone(), None);
         };
 
-        let fields = match mode {
-            StructCastMode::ByPosition => {
-                if st.fields().len() != own_st.fields().len() {
-                    vortex_bail!(
-                        "Cannot cast between structs with different number of fields: {} and {}",
-                        own_st.fields().len(),
-                        st.fields().len()
+        let mut fields = Vec::with_capacity(st.nfields());
+        visit_struct_cast_fields(own_st, st, mode, |src_idx, target_dtype| {
+            let value = match src_idx {
+                None => {
+                    vortex_ensure!(
+                        target_dtype.is_nullable(),
+                        "CAST for struct only supports added nullable fields"
                     );
+                    None
                 }
-                Self::cast_fields_by_position(own_st, st, fs, mode)?
-            }
-            StructCastMode::ByName if own_st.names() == st.names() => {
-                Self::cast_fields_by_position(own_st, st, fs, mode)?
-            }
-            StructCastMode::ByName => map_struct_cast_fields(own_st, st)
-                .into_iter()
-                .zip(st.fields())
-                .map(|(src_idx, target_dtype)| match src_idx {
-                    None => {
-                        vortex_ensure!(
-                            target_dtype.is_nullable(),
-                            "CAST for struct only supports added nullable fields"
-                        );
-                        Ok(None)
-                    }
-                    Some(src_idx) => Scalar::try_new(
-                        own_st
-                            .field_by_index(src_idx)
-                            .vortex_expect("valid source field index"),
-                        fs[src_idx].clone(),
-                    )?
-                    .cast_with_mode(&target_dtype, mode)
-                    .map(|s| s.into_value()),
-                })
-                .collect::<VortexResult<Vec<_>>>()?,
-        };
-        Scalar::try_new(dtype.clone(), Some(ScalarValue::Tuple(fields)))
-    }
-
-    fn cast_fields_by_position(
-        own_st: &StructFields,
-        st: &StructFields,
-        fs: &[Option<ScalarValue>],
-        mode: StructCastMode,
-    ) -> VortexResult<Vec<Option<ScalarValue>>> {
-        fs.iter()
-            .enumerate()
-            .map(|(i, f)| {
-                Scalar::try_new(
+                Some(src_idx) => Scalar::try_new(
                     own_st
-                        .field_by_index(i)
-                        .vortex_expect("Iterating over scalar fields"),
-                    f.clone(),
+                        .field_by_index(src_idx)
+                        .vortex_expect("valid source field index"),
+                    fs[src_idx].clone(),
                 )?
-                .cast_with_mode(
-                    &st.field_by_index(i)
-                        .vortex_expect("Iterating over scalar fields"),
-                    mode,
-                )
-                .map(|s| s.into_value())
-            })
-            .collect()
+                .cast_with_mode(&target_dtype, mode)?
+                .into_value(),
+            };
+            fields.push(value);
+            Ok(())
+        })?;
+        Scalar::try_new(dtype.clone(), Some(ScalarValue::Tuple(fields)))
     }
 
     /// Projects this struct scalar to include only the specified fields.
@@ -356,6 +317,43 @@ pub(crate) fn map_struct_cast_fields(
         .collect()
 }
 
+/// Walks each target struct field paired with its optional source field index under `mode`.
+///
+/// Under [`StructCastMode::ByPosition`], returns an error if `source` and `target` have different
+/// field counts; otherwise yields `(Some(i), target_dtype)` for each index `i`.
+/// Under [`StructCastMode::ByName`], yields `(src_idx, target_dtype)` using occurrence-order name
+/// matching, where `None` indicates an added field.
+pub(crate) fn visit_struct_cast_fields(
+    source: &StructFields,
+    target: &StructFields,
+    mode: StructCastMode,
+    mut on_field: impl FnMut(Option<usize>, DType) -> VortexResult<()>,
+) -> VortexResult<()> {
+    match mode {
+        StructCastMode::ByPosition => {
+            if source.nfields() != target.nfields() {
+                vortex_bail!(
+                    "Cannot cast between structs with different number of fields: {} and {}",
+                    source.nfields(),
+                    target.nfields()
+                );
+            }
+            for (i, target_dtype) in target.fields().enumerate() {
+                on_field(Some(i), target_dtype)?;
+            }
+        }
+        StructCastMode::ByName => {
+            for (src_idx, target_dtype) in map_struct_cast_fields(source, target)
+                .into_iter()
+                .zip(target.fields())
+            {
+                on_field(src_idx, target_dtype)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Recursively validates struct cast dtype rules (including inside nested structs, lists,
 /// fixed-size lists, and maps) for null scalars and empty containers where per-element casting
 /// does not run.
@@ -365,46 +363,25 @@ pub(crate) fn check_struct_cast_dtypes(
     mode: StructCastMode,
 ) -> VortexResult<()> {
     match (source, target) {
-        (DType::Struct(src_fields, _), DType::Struct(target_fields, _)) => match mode {
-            StructCastMode::ByPosition => {
-                if src_fields.nfields() != target_fields.nfields() {
-                    vortex_bail!(
-                        "Cannot cast between structs with different number of fields: {} and {}",
-                        src_fields.nfields(),
-                        target_fields.nfields()
-                    );
-                }
-                for (src_dtype, target_dtype) in src_fields.fields().zip(target_fields.fields()) {
-                    check_struct_cast_dtypes(&src_dtype, &target_dtype, mode)?;
-                }
-            }
-            StructCastMode::ByName if src_fields.names() == target_fields.names() => {
-                for (src_dtype, target_dtype) in src_fields.fields().zip(target_fields.fields()) {
-                    check_struct_cast_dtypes(&src_dtype, &target_dtype, mode)?;
-                }
-            }
-            StructCastMode::ByName => {
-                for (src_idx, target_dtype) in map_struct_cast_fields(src_fields, target_fields)
-                    .into_iter()
-                    .zip(target_fields.fields())
-                {
-                    match src_idx {
-                        None => {
-                            vortex_ensure!(
-                                target_dtype.is_nullable(),
-                                "CAST for struct only supports added nullable fields"
-                            );
-                        }
-                        Some(i) => {
-                            let src_dtype = src_fields
-                                .field_by_index(i)
-                                .vortex_expect("valid source field index");
-                            check_struct_cast_dtypes(&src_dtype, &target_dtype, mode)?;
-                        }
+        (DType::Struct(src_fields, _), DType::Struct(target_fields, _)) => {
+            visit_struct_cast_fields(src_fields, target_fields, mode, |src_idx, target_dtype| {
+                match src_idx {
+                    None => {
+                        vortex_ensure!(
+                            target_dtype.is_nullable(),
+                            "CAST for struct only supports added nullable fields"
+                        );
+                    }
+                    Some(i) => {
+                        let src_dtype = src_fields
+                            .field_by_index(i)
+                            .vortex_expect("valid source field index");
+                        check_struct_cast_dtypes(&src_dtype, &target_dtype, mode)?;
                     }
                 }
-            }
-        },
+                Ok(())
+            })?;
+        }
         (DType::List(src_elem, _), DType::List(dst_elem, _))
         | (DType::FixedSizeList(src_elem, ..), DType::FixedSizeList(dst_elem, ..))
         | (DType::List(src_elem, _), DType::FixedSizeList(dst_elem, ..))
@@ -478,6 +455,8 @@ mod tests {
     use std::hash::Hasher;
     use std::sync::Arc;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -485,6 +464,8 @@ mod tests {
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::ConstantArray;
+    use crate::arrays::PrimitiveArray;
+    use crate::arrays::StructArray;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
@@ -495,6 +476,7 @@ mod tests {
     use crate::extension::datetime::TimeUnit;
     use crate::extension::datetime::Timestamp;
     use crate::scalar::PValue;
+    use crate::validity::Validity;
 
     fn setup_types() -> (DType, DType, DType) {
         let f0_dt = DType::Primitive(I32, Nullability::NonNullable);
@@ -1211,12 +1193,12 @@ mod tests {
         let list_scalar = Scalar::list(
             Arc::new(list_src_elem.clone()),
             vec![Scalar::struct_(
-                list_src_elem,
+                list_src_elem.clone(),
                 [Scalar::from(10_i32), Scalar::from(20_i32)],
             )],
             Nullability::NonNullable,
         );
-        let list_target = DType::List(Arc::new(list_dst_elem), Nullability::NonNullable);
+        let list_target = DType::List(Arc::new(list_dst_elem.clone()), Nullability::NonNullable);
 
         let pos_elem: Vec<_> = list_scalar
             .cast(&list_target)?
@@ -1239,7 +1221,245 @@ mod tests {
             .vortex_expect("non-null")
             .collect();
         assert_eq!(named_elem, vec![Scalar::from(20_i64), Scalar::from(10_i64)]);
+
+        // Non-empty FixedSizeList<Struct>, Map<i32, Struct>, and nested Struct<Struct> propagate mode.
+        let inner_scalar = Scalar::struct_(
+            list_src_elem.clone(),
+            [Scalar::from(10_i32), Scalar::from(20_i32)],
+        );
+
+        let fsl_scalar = Scalar::fixed_size_list(
+            list_src_elem.clone(),
+            vec![inner_scalar.clone()],
+            Nullability::NonNullable,
+        );
+        let fsl_target =
+            DType::FixedSizeList(Arc::new(list_dst_elem.clone()), 1, Nullability::NonNullable);
+        let fsl_pos: Vec<_> = fsl_scalar
+            .cast(&fsl_target)?
+            .as_list()
+            .element(0)
+            .vortex_expect("fsl element 0")
+            .as_struct()
+            .fields_iter()
+            .vortex_expect("non-null")
+            .collect();
+        assert_eq!(fsl_pos, vec![Scalar::from(10_i64), Scalar::from(20_i64)]);
+        let fsl_named: Vec<_> = fsl_scalar
+            .cast_with_mode(&fsl_target, StructCastMode::ByName)?
+            .as_list()
+            .element(0)
+            .vortex_expect("fsl element 0")
+            .as_struct()
+            .fields_iter()
+            .vortex_expect("non-null")
+            .collect();
+        assert_eq!(fsl_named, vec![Scalar::from(20_i64), Scalar::from(10_i64)]);
+
+        let map_src_dtype = DType::map(
+            DType::Primitive(I32, Nullability::NonNullable),
+            list_src_elem.clone(),
+            false,
+            Nullability::NonNullable,
+        )?;
+        let map_dst_dtype = DType::map(
+            DType::Primitive(I32, Nullability::NonNullable),
+            list_dst_elem.clone(),
+            false,
+            Nullability::NonNullable,
+        )?;
+        let non_empty_map =
+            Scalar::map(map_src_dtype, [(Scalar::from(1_i32), inner_scalar.clone())]);
+        let map_pos: Vec<_> = non_empty_map
+            .cast(&map_dst_dtype)?
+            .as_map()
+            .entry(0)
+            .vortex_expect("map entry 0")
+            .1
+            .as_struct()
+            .fields_iter()
+            .vortex_expect("non-null")
+            .collect();
+        assert_eq!(map_pos, vec![Scalar::from(10_i64), Scalar::from(20_i64)]);
+        let map_named: Vec<_> = non_empty_map
+            .cast_with_mode(&map_dst_dtype, StructCastMode::ByName)?
+            .as_map()
+            .entry(0)
+            .vortex_expect("map entry 0")
+            .1
+            .as_struct()
+            .fields_iter()
+            .vortex_expect("non-null")
+            .collect();
+        assert_eq!(map_named, vec![Scalar::from(20_i64), Scalar::from(10_i64)]);
+
+        let outer_src = Scalar::struct_(
+            DType::struct_([("inner", list_src_elem)], Nullability::NonNullable),
+            [inner_scalar],
+        );
+        let outer_dst = DType::struct_([("inner", list_dst_elem)], Nullability::NonNullable);
+        let nested_pos: Vec<_> = outer_src
+            .cast(&outer_dst)?
+            .as_struct()
+            .field("inner")
+            .vortex_expect("inner")
+            .as_struct()
+            .fields_iter()
+            .vortex_expect("non-null")
+            .collect();
+        assert_eq!(nested_pos, vec![Scalar::from(10_i64), Scalar::from(20_i64)]);
+        let nested_named: Vec<_> = outer_src
+            .cast_with_mode(&outer_dst, StructCastMode::ByName)?
+            .as_struct()
+            .field("inner")
+            .vortex_expect("inner")
+            .as_struct()
+            .fields_iter()
+            .vortex_expect("non-null")
+            .collect();
+        assert_eq!(
+            nested_named,
+            vec![Scalar::from(20_i64), Scalar::from(10_i64)]
+        );
         Ok(())
+    }
+
+    #[hegel::test(test_cases = 50)]
+    fn prop_constant_and_struct_array_cast_match_by_name(tc: TestCase) {
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let name_pool = ["a", "b", "c", "d", "e"];
+        let num_rows = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+        let num_src_fields = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+
+        let mut src_names = Vec::with_capacity(num_src_fields);
+        let mut src_columns = Vec::with_capacity(num_src_fields);
+        for _ in 0..num_src_fields {
+            let name = name_pool[tc.draw(gs::integers::<usize>().max_value(name_pool.len() - 1))];
+            src_names.push(name);
+            let nullable = tc.draw(gs::booleans());
+            let col = if nullable {
+                let vals = tc.draw(
+                    gs::vecs(gs::optional(gs::integers::<i32>()))
+                        .min_size(num_rows)
+                        .max_size(num_rows),
+                );
+                PrimitiveArray::from_option_iter(vals).into_array()
+            } else {
+                let vals = tc.draw(
+                    gs::vecs(gs::integers::<i32>())
+                        .min_size(num_rows)
+                        .max_size(num_rows),
+                );
+                PrimitiveArray::from_iter(vals).into_array()
+            };
+            src_columns.push(col);
+        }
+
+        let src_nullable = tc.draw(gs::booleans());
+        let validity = if src_nullable {
+            let valids = tc.draw(
+                gs::vecs(gs::booleans())
+                    .min_size(num_rows)
+                    .max_size(num_rows),
+            );
+            Validity::from_iter(valids)
+        } else {
+            Validity::NonNullable
+        };
+        let struct_array = StructArray::try_new(
+            FieldNames::from_iter(src_names.iter().copied()),
+            src_columns,
+            num_rows,
+            validity,
+        )
+        .vortex_expect("valid struct array");
+
+        // Build a target schema that permutes, drops, widens, and/or adds nullable fields.
+        let num_dst_fields = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+        let mut dst_names = Vec::with_capacity(num_dst_fields);
+        let mut dst_dtypes = Vec::with_capacity(num_dst_fields);
+        let mut src_counts = HashMap::<&str, usize>::new();
+        for name in &src_names {
+            *src_counts.entry(name).or_default() += 1;
+        }
+        let mut used_counts = HashMap::<&str, usize>::new();
+        for _ in 0..num_dst_fields {
+            let name = name_pool[tc.draw(gs::integers::<usize>().max_value(name_pool.len() - 1))];
+            let seen = used_counts.entry(name).or_default();
+            let has_match = *seen < src_counts.get(name).copied().unwrap_or(0);
+            *seen += 1;
+
+            let ptype = if tc.draw(gs::booleans()) { I64 } else { I32 };
+            let nullability = if !has_match {
+                Nullability::Nullable
+            } else {
+                // Find the matching occurrence's nullability so the cast is valid.
+                let mut occ = 0;
+                let mut matched_nullable = false;
+                for (idx, sname) in src_names.iter().enumerate() {
+                    if *sname == name {
+                        occ += 1;
+                        if occ == *seen {
+                            matched_nullable = struct_array
+                                .dtype()
+                                .as_struct_fields_opt()
+                                .vortex_expect("struct")
+                                .field_by_index(idx)
+                                .vortex_expect("field")
+                                .is_nullable();
+                            break;
+                        }
+                    }
+                }
+                if matched_nullable || tc.draw(gs::booleans()) {
+                    Nullability::Nullable
+                } else {
+                    Nullability::NonNullable
+                }
+            };
+            dst_names.push(name);
+            dst_dtypes.push(DType::Primitive(ptype, nullability));
+        }
+
+        let dst_nullability = if src_nullable || tc.draw(gs::booleans()) {
+            Nullability::Nullable
+        } else {
+            Nullability::NonNullable
+        };
+        let target_dtype = DType::Struct(
+            StructFields::new(FieldNames::from_iter(dst_names), dst_dtypes),
+            dst_nullability,
+        );
+
+        let struct_array_ref = struct_array.into_array();
+        let array_cast = struct_array_ref
+            .clone()
+            .cast(target_dtype.clone())
+            .vortex_expect("array cast succeeds");
+        for i in 0..num_rows {
+            let row = struct_array_ref
+                .execute_scalar(i, &mut ctx)
+                .vortex_expect("row scalar");
+            let const_cast = ConstantArray::new(row.clone(), 1)
+                .into_array()
+                .cast(target_dtype.clone())
+                .vortex_expect("constant cast succeeds");
+            let expected = ConstantArray::new(
+                array_cast
+                    .execute_scalar(i, &mut ctx)
+                    .vortex_expect("expected row scalar"),
+                1,
+            )
+            .into_array();
+            assert_arrays_eq!(const_cast, expected, &mut ctx);
+            assert_eq!(
+                row.cast_with_mode(&target_dtype, StructCastMode::ByName)
+                    .vortex_expect("scalar by-name cast succeeds"),
+                expected
+                    .execute_scalar(0, &mut ctx)
+                    .vortex_expect("expected scalar")
+            );
+        }
     }
 
     #[test]

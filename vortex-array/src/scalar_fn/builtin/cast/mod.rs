@@ -41,7 +41,7 @@ use crate::dtype::DType;
 use crate::dtype::StructFields;
 use crate::proto::expr as pb;
 use crate::scalar::StructCastMode;
-use crate::scalar::map_struct_cast_fields;
+use crate::scalar::visit_struct_cast_fields;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::ExecutionArgs;
@@ -128,31 +128,12 @@ fn check_struct_extension_cast(
     target: &StructFields,
     mode: StructCastMode,
 ) -> VortexResult<()> {
-    match mode {
-        StructCastMode::ByPosition => {
-            if source.nfields() == target.nfields() {
-                for (source, target) in source.fields().zip(target.fields()) {
-                    check_extension_cast_with_mode(&source, &target, mode)?;
-                }
-            }
+    visit_struct_cast_fields(source, target, mode, |src_idx, target_dtype| {
+        if let Some(src_dtype) = src_idx.and_then(|i| source.field_by_index(i)) {
+            check_extension_cast_with_mode(&src_dtype, &target_dtype, mode)?;
         }
-        StructCastMode::ByName if source.names() == target.names() => {
-            for (source, target) in source.fields().zip(target.fields()) {
-                check_extension_cast_with_mode(&source, &target, mode)?;
-            }
-        }
-        StructCastMode::ByName => {
-            for (src_idx, target) in map_struct_cast_fields(source, target)
-                .into_iter()
-                .zip(target.fields())
-            {
-                if let Some(source) = src_idx.and_then(|i| source.field_by_index(i)) {
-                    check_extension_cast_with_mode(&source, &target, mode)?;
-                }
-            }
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// A cast expression that converts values to a target data type.

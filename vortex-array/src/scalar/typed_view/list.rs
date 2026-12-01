@@ -185,12 +185,6 @@ impl<'a> ListScalar<'a> {
         })
     }
 
-    /// Test helper that casts using positional struct matching.
-    #[cfg(test)]
-    pub(crate) fn cast(&self, dtype: &DType) -> VortexResult<Scalar> {
-        self.cast_with_mode(dtype, StructCastMode::ByPosition)
-    }
-
     /// Casts the list to the target [`DType`] using `mode` for nested struct fields.
     ///
     /// # Panics
@@ -499,7 +493,9 @@ mod tests {
             Nullability::NonNullable,
         );
 
-        let casted = list.cast(&target_dtype).unwrap();
+        let casted = list
+            .cast_with_mode(&target_dtype, StructCastMode::ByPosition)
+            .unwrap();
         let casted_list = casted.as_list();
 
         assert_eq!(casted_list.len(), 2);
