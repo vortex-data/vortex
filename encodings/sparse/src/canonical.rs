@@ -367,11 +367,15 @@ fn execute_sparse_extension(
     let fill = fill_value.as_extension();
     let ext_dtype = fill.ext_dtype().clone();
     let storage_fill = fill.to_storage_scalar();
+    // The storage sparse decoders expect canonical patch values, but a canonical extension array
+    // may still hold non-canonical storage.
     let patches = patches.map_values(|values| {
         Ok(values
             .execute::<ExtensionArray>(ctx)?
             .storage_array()
-            .clone())
+            .clone()
+            .execute::<Canonical>(ctx)?
+            .into_array())
     })?;
     let storage = execute_sparse(
         SparseParts {
