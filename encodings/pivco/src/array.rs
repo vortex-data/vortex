@@ -15,6 +15,23 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use num_traits::AsPrimitive;
+use pivco::BlockReader;
+use pivco::DEFAULT_BLOCK_SHIFT;
+use pivco::DecodeWorkspace;
+use pivco::EMPTY_TREE_BYTES;
+use pivco::MAX_BLOCK_SHIFT;
+use pivco::MIN_BLOCK_SHIFT;
+use pivco::PivcoBlockOffset;
+use pivco::PivcoOptions;
+use pivco::PivcoTree;
+use pivco::RankPredicate;
+use pivco::block_header_stride;
+use pivco::compute_tree_max_ebits;
+use pivco::encode_pow2_bin;
+use pivco::encode_primitive_slice;
+use pivco::max_nonneg_u64;
+use pivco::sym_max_value;
+use pivco::validate_block_headers;
 use vortex_array::Array;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayHash;
@@ -48,6 +65,7 @@ use vortex_array::vtable::validity_to_child;
 use vortex_buffer::Alignment;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BufferMut;
+use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -56,23 +74,9 @@ use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
 
-use crate::codec::BlockReader;
-use crate::codec::DEFAULT_BLOCK_SHIFT;
-use crate::codec::DecodeWorkspace;
-use crate::codec::MAX_BLOCK_SHIFT;
-use crate::codec::MIN_BLOCK_SHIFT;
-use crate::codec::PivcoBlockOffset;
-use crate::codec::PivcoOptions;
-use crate::codec::RankPredicate;
-use crate::codec::block_header_stride;
-use crate::codec::encode_primitive_slice;
-use crate::codec::validate_block_headers;
-use crate::pow2_bin::encode_pow2_bin;
-use crate::pow2_bin::max_nonneg_u64;
-use crate::pow2_bin::sym_max_value;
-use crate::tree::EMPTY_TREE_BYTES;
-use crate::tree::PivcoTree;
-use crate::tree::compute_tree_max_ebits;
+fn map_pivco_err(e: pivco::Error) -> vortex_error::VortexError {
+    vortex_err!("{e}")
+}
 
 /// The serialized and in-memory [`ArrayId`] of [`Pivco`] (`"vortex.pivco"`).
 pub fn pivco_id() -> ArrayId {
@@ -167,14 +171,16 @@ impl<'a> PivcoBlockDecoder<'a> {
         Out: Copy,
         F: Copy + Fn(u64) -> Out,
     {
-        self.reader.decode_range_into(
-            block_idx,
-            in_block_start,
-            in_block_end,
-            &mut self.ws,
-            dst_slice,
-            map_out,
-        )
+        self.reader
+            .decode_range_into(
+                block_idx,
+                in_block_start,
+                in_block_end,
+                &mut self.ws,
+                dst_slice,
+                map_out,
+            )
+            .map_err(map_pivco_err)
     }
 
     /// Decodes a single element `(block_idx, pos_in_block)` via top-down `O(depth)` point access.
@@ -184,7 +190,9 @@ impl<'a> PivcoBlockDecoder<'a> {
         block_idx: usize,
         pos_in_block: usize,
     ) -> VortexResult<u64> {
-        self.reader.decode_value_at(block_idx, pos_in_block)
+        self.reader
+            .decode_value_at(block_idx, pos_in_block)
+            .map_err(map_pivco_err)
     }
 }
 
@@ -193,12 +201,12 @@ impl Display for PivcoData {
         write!(
             f,
             "order_preserving: {}, block_shift: {}, offset: {}, last_block_len: {}, extra_bits: {}, leaves: {}",
-            self.tree.is_order_preserving,
+            self.tree.is_order_preserving(),
             self.block_shift,
             self.offset,
             self.last_block_len,
             self.has_extra_bits,
-            self.tree.rank_to_sym.len()
+            self.tree.rank_to_sym().len()
         )
     }
 }
@@ -356,9 +364,10 @@ impl PivcoData {
             dtype.is_int(),
             "PivcoArray requires an integer dtype, got {dtype}"
         );
-        let max_val = max_nonneg_u64(dtype.as_ptype())
+        let ptype = dtype.as_ptype();
+        let max_val = max_nonneg_u64((ptype.byte_width() * 8) as u8, ptype.is_signed_int())
             .ok_or_else(|| vortex_err!("PivcoArray requires an integer dtype, got {dtype}"))?;
-        for &sym in &self.tree.rank_to_sym {
+        for &sym in self.tree.rank_to_sym() {
             let sym_max = sym_max_value(sym);
             vortex_ensure!(
                 sym_max <= max_val,
@@ -486,7 +495,8 @@ impl PivcoData {
                 self.raw_base_word_offset,
                 expected_blocks,
                 self.has_extra_bits,
-            )?;
+            )
+            .map_err(map_pivco_err)?;
         }
         Ok(())
     }
@@ -653,7 +663,9 @@ impl PivcoData {
         let pos = usize::from(self.offset) + index;
         let block_idx = pos >> self.block_shift;
         let pos_in_block = pos & (reader.block_values() - 1);
-        reader.decode_value_at(block_idx, pos_in_block)
+        reader
+            .decode_value_at(block_idx, pos_in_block)
+            .map_err(map_pivco_err)
     }
 
     pub(crate) fn scalar_at(
@@ -815,9 +827,9 @@ impl PivcoData {
             CompareOperator::Eq | CompareOperator::NotEq => {
                 let negate = operator == CompareOperator::NotEq;
                 let (sym, ebits, _) = encode_pow2_bin(rhs_u64);
-                let rank = tree.sym_to_rank[usize::from(sym)];
+                let rank = tree.sym_to_rank()[usize::from(sym)];
                 let sym_present = tree
-                    .rank_to_sym
+                    .rank_to_sym()
                     .get(usize::from(rank))
                     .is_some_and(|&s| s == sym);
 
@@ -829,12 +841,17 @@ impl PivcoData {
 
                 // Direct spine-walking equality when `ebits == 0` (`rhs_u64 < 32`).
                 if ebits == 0 {
-                    if tree.rank_to_sym.len() == 1 {
+                    if tree.rank_to_sym().len() == 1 {
                         return Ok(Some(ConstantCompareResult::Constant(!negate)));
                     }
                     let reader = self.block_reader(len)?;
-                    let bits = reader.evaluate_spine_predicate(RankPredicate::Eq(rank), negate)?;
-                    return Ok(Some(ConstantCompareResult::Bits(bits)));
+                    let bits = reader
+                        .evaluate_spine_predicate(RankPredicate::Eq(rank), negate)
+                        .map_err(map_pivco_err)?;
+                    return Ok(Some(ConstantCompareResult::Bits(BitBuffer::new(
+                        ByteBuffer::from(bits),
+                        len,
+                    ))));
                 }
 
                 Ok(None)
@@ -872,34 +889,38 @@ impl PivcoData {
                     _ => unreachable!(),
                 };
 
-                if !tree.is_order_preserving {
+                if !tree.is_order_preserving() {
                     // Even in `Huffman` mode, `u < 1` (`u == 0`) or `u >= 1` (`u != 0`) is an exact
                     // `sym == 0` spine query.
                     if threshold == 1 {
-                        let rank0 = tree.sym_to_rank[0];
+                        let rank0 = tree.sym_to_rank()[0];
                         let has_zero = tree
-                            .rank_to_sym
+                            .rank_to_sym()
                             .get(usize::from(rank0))
                             .is_some_and(|&s| s == 0);
                         if !has_zero {
                             return Ok(Some(ConstantCompareResult::Constant(negate)));
                         }
-                        if tree.rank_to_sym.len() == 1 {
+                        if tree.rank_to_sym().len() == 1 {
                             return Ok(Some(ConstantCompareResult::Constant(!negate)));
                         }
                         let reader = self.block_reader(len)?;
-                        let bits =
-                            reader.evaluate_spine_predicate(RankPredicate::Eq(rank0), negate)?;
-                        return Ok(Some(ConstantCompareResult::Bits(bits)));
+                        let bits = reader
+                            .evaluate_spine_predicate(RankPredicate::Eq(rank0), negate)
+                            .map_err(map_pivco_err)?;
+                        return Ok(Some(ConstantCompareResult::Bits(BitBuffer::new(
+                            ByteBuffer::from(bits),
+                            len,
+                        ))));
                     }
                     return Ok(None);
                 }
 
                 // In `OrderPreserving` mode (`rank_to_sym` strictly sorted):
                 let (target_sym, _ebits, target_raw) = encode_pow2_bin(threshold);
-                let split_rank = tree.rank_to_sym.partition_point(|&s| s < target_sym) as u8;
+                let split_rank = tree.rank_to_sym().partition_point(|&s| s < target_sym) as u8;
                 let target_sym_present = tree
-                    .rank_to_sym
+                    .rank_to_sym()
                     .get(usize::from(split_rank))
                     .is_some_and(|&s| s == target_sym);
 
@@ -910,13 +931,17 @@ impl PivcoData {
                     if split_rank == 0 {
                         return Ok(Some(ConstantCompareResult::Constant(negate)));
                     }
-                    if usize::from(split_rank) == tree.rank_to_sym.len() {
+                    if usize::from(split_rank) == tree.rank_to_sym().len() {
                         return Ok(Some(ConstantCompareResult::Constant(!negate)));
                     }
                     let reader = self.block_reader(len)?;
-                    let bits =
-                        reader.evaluate_spine_predicate(RankPredicate::Lt(split_rank), negate)?;
-                    return Ok(Some(ConstantCompareResult::Bits(bits)));
+                    let bits = reader
+                        .evaluate_spine_predicate(RankPredicate::Lt(split_rank), negate)
+                        .map_err(map_pivco_err)?;
+                    return Ok(Some(ConstantCompareResult::Bits(BitBuffer::new(
+                        ByteBuffer::from(bits),
+                        len,
+                    ))));
                 }
 
                 Ok(None)
@@ -1121,8 +1146,26 @@ impl Pivco {
         let validity = array.validity()?;
         let mask = validity.execute_mask(len, ctx)?;
 
+        let pivco_validity = match &mask {
+            vortex_mask::Mask::AllTrue(_) => pivco::Validity::AllValid,
+            vortex_mask::Mask::AllFalse(_) => pivco::Validity::AllInvalid,
+            vortex_mask::Mask::Values(mv) => {
+                let bb = mv.bit_buffer();
+                pivco::Validity::Bitmask {
+                    bytes: bb.inner().as_ref(),
+                    bit_offset: bb.offset(),
+                }
+            }
+        };
+
         let encoded = match_each_integer_ptype!(ptype, |T| {
-            encode_primitive_slice::<T>(array.as_slice::<T>(), ptype.is_signed_int(), &mask, opts)?
+            encode_primitive_slice::<T>(
+                array.as_slice::<T>(),
+                ptype.is_signed_int(),
+                pivco_validity,
+                opts,
+            )
+            .map_err(map_pivco_err)?
         });
 
         let data = PivcoData::try_new(
@@ -1132,9 +1175,19 @@ impl Pivco {
             0,
             0,
             Arc::new(encoded.tree),
-            BufferHandle::new_host(encoded.block_headers),
-            BufferHandle::new_host(encoded.tree_payload),
-            BufferHandle::new_host(encoded.raw_bits),
+            BufferHandle::new_host(
+                vortex_buffer::Buffer::from(encoded.block_headers)
+                    .into_byte_buffer()
+                    .aligned(Alignment::of::<u32>()),
+            ),
+            BufferHandle::new_host(
+                ByteBuffer::from(encoded.tree_payload).aligned(Alignment::of::<u32>()),
+            ),
+            BufferHandle::new_host(
+                vortex_buffer::Buffer::from(encoded.raw_bits)
+                    .into_byte_buffer()
+                    .aligned(Alignment::of::<u64>()),
+            ),
         )?;
         let out = Self::try_new(dtype, len, data, validity)?;
         out.statistics().inherit_from(array.statistics());

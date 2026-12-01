@@ -8120,6 +8120,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pivco"
+version = "0.0.1"
+source = "git+https://github.com/spiraldb/pivco?rev=6f62adab776c5e6e8548aee0571f5f9244f15a96#6f62adab776c5e6e8548aee0571f5f9244f15a96"
+dependencies = [
+ "num-traits",
+ "once_cell",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12196,6 +12205,7 @@ dependencies = [
  "hegeltest",
  "mimalloc",
  "num-traits",
+ "pivco",
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",

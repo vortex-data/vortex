@@ -18,13 +18,8 @@
 //! [`pivco-huffman`]: https://github.com/MarcinZukowski/pivco-huffman
 
 mod array;
-mod bitmap_rans;
-mod codec;
 mod compute;
 mod plugin;
-mod pow2_bin;
-mod simd;
-mod tree;
 
 pub use array::Pivco;
 pub use array::PivcoArray;
@@ -34,18 +29,31 @@ pub use array::PivcoData;
 pub use array::PivcoMetadata;
 pub use array::PivcoSlots;
 pub use array::pivco_id;
-pub use codec::DEFAULT_BLOCK_SHIFT;
-pub use codec::MAX_BLOCK_SHIFT;
-pub use codec::MAX_BLOCK_VALUES;
-pub use codec::MIN_BLOCK_SHIFT;
-pub use codec::PivcoOptions;
-pub use codec::block_header_stride;
-pub use codec::estimate_compressed_bits;
+pub use pivco::DEFAULT_BLOCK_SHIFT;
+pub use pivco::EBITS_TABLE;
+pub use pivco::MAX_BLOCK_SHIFT;
+pub use pivco::MAX_BLOCK_VALUES;
+pub use pivco::MAX_SYMS;
+pub use pivco::MIN_BLOCK_SHIFT;
+pub use pivco::PivcoOptions;
+pub use pivco::PivcoTreeMode;
+pub use pivco::block_header_stride;
+pub use pivco::pow2_sym_and_ebits;
 pub use plugin::PivcoPlugin;
-pub use pow2_bin::EBITS_TABLE;
-pub use pow2_bin::MAX_SYMS;
-pub use pow2_bin::pow2_sym_and_ebits;
-pub use tree::PivcoTreeMode;
+use vortex_error::VortexResult;
+use vortex_error::vortex_err;
+
+/// Estimates total compressed payload bits for `total_valid` elements with `Pow2-Bin` symbol
+/// histogram `counts` encoded at `block_len`.
+pub fn estimate_compressed_bits(
+    counts: &[u64; MAX_SYMS],
+    total_valid: usize,
+    block_len: usize,
+    opts: PivcoOptions,
+) -> VortexResult<(usize, bool)> {
+    pivco::estimate_compressed_bits(counts, total_valid, block_len, opts)
+        .map_err(|e| vortex_err!("{e}"))
+}
 use vortex_array::ArrayVTable;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::Filter;
