@@ -206,6 +206,14 @@ impl ScalarFnVTable for Cast {
         Ok(dtype.clone())
     }
 
+    fn supports(&self, target: &DType, args: &[DType]) -> bool {
+        // What `execute` handles itself; the canonical encodings' cast kernels declare the rest.
+        match args {
+            [source] => source == target || TemporalCast::classify(source, target).is_some(),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         target_dtype: &DType,
@@ -281,9 +289,10 @@ impl ScalarFnVTable for Cast {
         }))
     }
 
-    fn is_strict(&self, _instance: &DType) -> bool {
-        // Cast options can pin a non-nullable output dtype instead of propagating nullability.
-        false
+    fn is_strict(&self, dtype: &DType) -> bool {
+        // A cast to a nullable dtype keeps every null input null, as `validity` shows. A cast to a
+        // non-nullable dtype fails on a null input instead.
+        dtype.is_nullable()
     }
 }
 
