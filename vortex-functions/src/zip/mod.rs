@@ -303,7 +303,7 @@ fn zip_impl(
 
 /// Returns whether [`builder_with_capacity_in`] supports `dtype`, which has no builder when it is
 /// or contains a union.
-fn has_builder(dtype: &DType) -> bool {
+pub(crate) fn has_builder(dtype: &DType) -> bool {
     match dtype {
         // TODO(FixedSizeBinary): there is no builder for fixed-size binary yet.
         DType::Union(..) | DType::FixedSizeBinary(..) => false,
