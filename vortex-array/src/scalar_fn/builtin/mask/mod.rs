@@ -19,6 +19,7 @@ use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::masked::mask_validity_canonical;
 use crate::builtins::ArrayBuiltins;
+use crate::canonical_encoding_id;
 use crate::child_to_validity;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
@@ -96,6 +97,13 @@ impl ScalarFnVTable for Mask {
         Ok(arg_dtypes[0].as_nullable())
     }
 
+    fn supports(&self, _options: &Self::Options, args: &[DType]) -> bool {
+        match args {
+            [input, DType::Bool(Nullability::NonNullable)] => mask_supported(input),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,
@@ -156,6 +164,14 @@ impl ScalarFnVTable for Mask {
     }
 }
 
+/// Whether `execute_canonical` can execute `dtype` to a [`Canonical`] array and mask it.
+fn mask_supported(dtype: &DType) -> bool {
+    match dtype {
+        DType::Extension(ext) => mask_supported(ext.storage_dtype()),
+        _ => canonical_encoding_id(dtype).is_some(),
+    }
+}
+
 /// Try to handle masking when at least one of the input or mask is a constant array.
 ///
 /// Returns `Ok(Some(result))` if the constant case was handled, `Ok(None)` if not.
@@ -193,4 +209,80 @@ fn execute_canonical(
     let validity = child_to_validity(Some(&mask_array), Nullability::Nullable);
     let canonical = input.execute::<Canonical>(ctx)?;
     Ok(mask_validity_canonical(canonical, validity, ctx)?.into_array())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
+    use vortex_error::VortexExpect;
+    use vortex_session::VortexSession;
+
+    use crate::dtype::DType;
+    use crate::dtype::Nullability::NonNullable;
+    use crate::dtype::Nullability::Nullable;
+    use crate::dtype::PType;
+    use crate::dtype::StructFields;
+    use crate::dtype::UnionVariants;
+    use crate::dtype::extension::ExtId;
+    use crate::dtype::extension::ForeignExtDType;
+    use crate::optimizer::kernels::ArrayKernelsExt;
+    use crate::optimizer::kernels::KernelSession;
+    use crate::scalar_fn::EmptyOptions;
+    use crate::scalar_fn::ScalarFnVTableExt;
+    use crate::scalar_fn::builtin::mask::Mask;
+
+    static SESSION: LazyLock<VortexSession> =
+        LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
+
+    const MASK: DType = DType::Bool(NonNullable);
+    const FSB: DType = DType::FixedSizeBinary(16, NonNullable);
+
+    fn int() -> DType {
+        DType::Primitive(PType::I32, NonNullable)
+    }
+
+    fn struct_with_fsb() -> DType {
+        DType::Struct([("a", FSB)].into_iter().collect::<StructFields>(), Nullable)
+    }
+
+    fn union() -> DType {
+        let variants = UnionVariants::try_new(
+            ["a", "b"].into(),
+            vec![int(), DType::Utf8(Nullable)],
+            vec![0, 1],
+        )
+        .vortex_expect("valid union variants");
+        DType::Union(variants, NonNullable)
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "test-only extension id")]
+    fn extension(storage: DType) -> DType {
+        DType::Extension(
+            ForeignExtDType::from_parts(ExtId::new("test.foreign"), vec![], storage)
+                .vortex_expect("valid foreign extension"),
+        )
+    }
+
+    /// Every input with a canonical encoding is masked by `execute`; `return_dtype` also accepts
+    /// `FixedSizeBinary`, which has none and fails to execute.
+    #[rstest]
+    #[case::primitive(vec![int(), MASK], true)]
+    #[case::struct_with_fsb(vec![struct_with_fsb(), MASK], true)]
+    #[case::union(vec![union(), MASK], true)]
+    #[case::variant(vec![DType::Variant(Nullable), MASK], true)]
+    #[case::null(vec![DType::Null, MASK], true)]
+    #[case::extension(vec![extension(int()), MASK], true)]
+    #[case::fixed_size_binary(vec![FSB, MASK], false)]
+    #[case::extension_over_fsb(vec![extension(FSB), MASK], false)]
+    #[case::nullable_mask(vec![int(), DType::Bool(Nullable)], false)]
+    #[case::one_arg(vec![int()], false)]
+    #[case::three_args(vec![int(), MASK, MASK], false)]
+    fn mask_supports(#[case] args: Vec<DType>, #[case] supported: bool) {
+        assert_eq!(
+            SESSION.kernels().supports(&Mask.bind(EmptyOptions), &args),
+            supported
+        );
+    }
 }
