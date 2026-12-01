@@ -43,6 +43,8 @@ use crate::trace_op;
 
 pub mod kernels;
 pub mod rules;
+#[cfg(test)]
+mod support_tests;
 
 /// Last zero-based fixpoint pass attempted before treating continued rewrites as an infinite loop.
 /// Increasing this value permits longer rewrite chains but delays detection of cyclic rules.
