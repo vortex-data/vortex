@@ -240,11 +240,28 @@ impl ExecuteParentKernel<Dict> for DictSparseScalarFnKernel {
             return Ok(None);
         }
 
+        // Empty inputs are cheap to evaluate directly, and skipping the function would bypass
+        // execution-time checks that run even on empty inputs.
         if array.is_empty() {
-            return Ok(Some(Canonical::empty(parent.dtype()).into_array()));
+            return Ok(None);
+        }
+
+        // A strict function with a null constant sibling short-circuits to null without evaluating
+        // the dictionary. Decline here so we do not execute codes or values unnecessarily.
+        let has_null_constant_sibling = signature.is_strict()
+            && parent
+                .iter_children()
+                .enumerate()
+                .any(|(idx, child)| idx != child_idx && child.as_::<Constant>().scalar().is_null());
+        if has_null_constant_sibling {
+            return Ok(None);
         }
 
         let codes = array.codes().clone().execute::<PrimitiveArray>(ctx)?;
+        if !codes.buffer_handle().is_on_host() {
+            return Ok(None);
+        }
+
         let codes_validity = codes.validity()?;
         let codes_mask = codes_validity.execute_mask(codes.len(), ctx)?;
 
@@ -893,6 +910,25 @@ mod tests {
 
         let error = expr.execute::<Canonical>(&mut ctx).unwrap_err();
         assert!(error.to_string().contains("division by zero"));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_dict_scalar_fn_declines_on_null_constant_sibling() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let divisor = DictArray::try_new(
+            buffer![0u8, 1, 0, 1].into_array(),
+            buffer![0i32, 2].into_array(),
+        )?
+        .into_array();
+        let dividend = ConstantArray::new(Scalar::from(None::<i32>), 4).into_array();
+        let expr = Numeric::try_new(dividend, divisor, NumericOperator::Div)?.into_array();
+
+        assert_arrays_eq!(
+            expr,
+            PrimitiveArray::from_option_iter([None::<i32>, None, None, None]),
+            &mut ctx
+        );
         Ok(())
     }
 }
