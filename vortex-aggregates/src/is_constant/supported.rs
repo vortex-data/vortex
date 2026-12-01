@@ -18,7 +18,7 @@ use vortex_array::scalar_fn::builtin::compare::comparable;
 /// map checks instead compare their elements with [`Compare`], so they require [`comparable`]
 /// elements, keys, and values. Union and variant arrays have no constant check.
 ///
-/// [`Compare`]: crate::scalar_fn::builtin::compare::Compare
+/// [`Compare`]: vortex_array::scalar_fn::builtin::compare::Compare
 /// [`is_constant`]: super::is_constant
 pub fn supports_is_constant(dtype: &DType) -> bool {
     match dtype {

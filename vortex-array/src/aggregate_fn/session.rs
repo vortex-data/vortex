@@ -28,7 +28,7 @@ use crate::arrays::chunked::compute::aggregate::ChunkedArrayAggregate;
 ///
 /// The default session registers the built-in aggregate functions and kernels. Additional
 /// aggregate functions and kernels may be registered by extensions when they are added to a
-/// [`VortexSession`](vortex_session::VortexSession).
+/// [`VortexSession`].
 #[derive(Clone, Debug)]
 pub struct AggregateFnSession {
     registry: AggregateFnRegistry,
