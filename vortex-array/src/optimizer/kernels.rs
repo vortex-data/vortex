@@ -288,14 +288,14 @@ impl<F: ScalarFnVTable> Debug for ScalarFnSupports<F> {
 impl<F: ScalarFnVTable> DynSupports for ScalarFnSupports<F> {
     fn supports(
         &self,
-        _supports: SupportsFn<'_>,
+        supports: SupportsFn<'_>,
         parent: &ArrayDataRef,
         children: &[DType],
     ) -> bool {
         parent
             .as_opt::<ScalarFn>()
             .and_then(|data| data.scalar_fn().as_opt::<F>())
-            .is_some_and(|options| self.0.supports(options, children))
+            .is_some_and(|options| self.0.supports(supports, options, children))
     }
 }
 
@@ -700,14 +700,19 @@ impl<S: SessionExt> ArrayKernelsExt for S {}
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
     use std::sync::LazyLock;
 
     use vortex_error::VortexResult;
+    use vortex_error::vortex_bail;
     use vortex_session::VortexSession;
+    use vortex_session::registry::CachedId;
 
     use super::ArrayKernelsExt;
     use super::KernelSession;
+    use crate::ArrayRef;
     use crate::ArrayVTable;
+    use crate::ExecutionCtx;
     use crate::IntoArray;
     use crate::array::ArrayDataRef;
     use crate::arrays::Bool;
@@ -717,6 +722,11 @@ mod tests {
     use crate::dtype::PType;
     use crate::extension::datetime::TimeUnit;
     use crate::extension::datetime::Timestamp;
+    use crate::kernel::SupportsFn;
+    use crate::scalar_fn::Arity;
+    use crate::scalar_fn::ChildName;
+    use crate::scalar_fn::ExecutionArgs;
+    use crate::scalar_fn::ScalarFnId;
     use crate::scalar_fn::ScalarFnVTable;
     use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::boolean::Boolean;
@@ -742,10 +752,10 @@ mod tests {
 
         let kernels = SESSION.kernels();
         // The identity cast, which `Cast` itself declares.
-        assert!(kernels.supports(&lifted, std::slice::from_ref(&i32)));
-        assert!(kernels.supports(&existing, std::slice::from_ref(&i32)));
+        assert!(kernels.supports(&lifted, slice::from_ref(&i32)));
+        assert!(kernels.supports(&existing, slice::from_ref(&i32)));
         // Nothing declares a cast from i32 to Utf8.
-        assert!(!kernels.supports(&Cast.bind(utf8), std::slice::from_ref(&i32)));
+        assert!(!kernels.supports(&Cast.bind(utf8), slice::from_ref(&i32)));
         // `Cast` declares the temporal casts it executes itself.
         let timestamp = |unit| DType::Extension(Timestamp::new(unit, NonNullable).erased());
         assert!(kernels.supports(
@@ -755,6 +765,69 @@ mod tests {
         // FixedSizeBinary has no canonical encoding, so no kernel answers for it.
         assert!(!kernels.supports(&Cast.bind(i32), &[DType::FixedSizeBinary(16, NonNullable)]));
         Ok(())
+    }
+
+    /// Casts its one argument to the target in its options, declaring support by asking the
+    /// session about that nested cast.
+    #[derive(Clone)]
+    struct CastArg;
+
+    impl ScalarFnVTable for CastArg {
+        type Options = DType;
+
+        fn id(&self) -> ScalarFnId {
+            static ID: CachedId = CachedId::new("test.cast_arg");
+            *ID
+        }
+
+        fn arity(&self, _options: &Self::Options) -> Arity {
+            Arity::Exact(1)
+        }
+
+        fn child_name(&self, _options: &Self::Options, _child_idx: usize) -> ChildName {
+            ChildName::from("input")
+        }
+
+        fn return_dtype(&self, target: &DType, _args: &[DType]) -> VortexResult<DType> {
+            Ok(target.clone())
+        }
+
+        fn supports(&self, supports: SupportsFn<'_>, target: &DType, args: &[DType]) -> bool {
+            match args {
+                [arg] => supports(
+                    &ArrayDataRef::from(&Cast.bind(target.clone())),
+                    slice::from_ref(arg),
+                ),
+                _ => false,
+            }
+        }
+
+        fn execute(
+            &self,
+            _target: &DType,
+            _args: &dyn ExecutionArgs,
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<ArrayRef> {
+            vortex_bail!("CastArg only declares support")
+        }
+    }
+
+    /// A scalar function's own declaration answers from the cast declarations it asks about.
+    #[test]
+    fn scalar_fn_supports_asks_nested_questions() {
+        let session = VortexSession::empty().with::<KernelSession>();
+        let i32 = DType::Primitive(PType::I32, NonNullable);
+        let i64 = DType::Primitive(PType::I64, NonNullable);
+        let fsb = DType::FixedSizeBinary(16, NonNullable);
+
+        let kernels = session.kernels();
+        assert!(!kernels.supports(&CastArg.bind(i64.clone()), slice::from_ref(&i32)));
+
+        kernels.register_scalar_fn_supports(CastArg);
+        assert!(kernels.supports(&CastArg.bind(i64.clone()), slice::from_ref(&i32)));
+        // Nothing declares a cast from FixedSizeBinary.
+        assert!(!kernels.supports(&CastArg.bind(i64.clone()), &[fsb]));
+        assert!(!kernels.supports(&CastArg.bind(i64), &[]));
     }
 
     #[test]

@@ -120,18 +120,8 @@ pub struct FuzzFileAction {
 
 impl<'a> Arbitrary<'a> for FuzzFileAction {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let array = ArbitraryArray::arbitrary_with_config(
-            u,
-            &ArbitraryArrayConfig {
-                dtype: None,
-                len: 0..=FUZZ_FILE_ARRAY_MAX_LEN,
-            },
-        )?
-        .0;
+        let (array, write_settings) = file_input(u)?;
         let dtype = array.dtype().clone();
-        let mut write_settings = WriteSettings::arbitrary(u)?;
-        write_settings.disable_editions = false;
-        write_settings.unrestricted = false;
         Ok(FuzzFileAction {
             array,
             projection_expr: projection_expr(u, &dtype)?,
@@ -139,6 +129,18 @@ impl<'a> Arbitrary<'a> for FuzzFileAction {
             write_settings,
         })
     }
+}
+
+pub fn file_input(u: &mut Unstructured<'_>) -> arbitrary::Result<(ArrayRef, WriteSettings)> {
+    let config = ArbitraryArrayConfig {
+        dtype: None,
+        len: 0..=FUZZ_FILE_ARRAY_MAX_LEN,
+    };
+    let array = ArbitraryArray::arbitrary_with_config(u, &config)?.0;
+    let mut write_settings = WriteSettings::arbitrary(u)?;
+    write_settings.disable_editions = false;
+    write_settings.unrestricted = false;
+    Ok((array, write_settings))
 }
 
 pub fn report_on_panic(report: fn()) {
