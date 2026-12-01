@@ -1204,9 +1204,13 @@ impl CudaStream {
         self: &Arc<Self>,
         source: &Source,
     ) -> Result<CudaSlice<T>, DriverError> {
+        // SAFETY: The slice is used only by the copy below, enqueued on this stream.
+        let (source, record_source) = unsafe { source.stream_synced_slice(self) }?;
         // SAFETY: Fully written by the copy below.
         let mut target = unsafe { self.alloc(source.len()) }?;
-        self.memcpy_htod(source, &mut target)?;
+        // SAFETY: The guard keeps the source borrowed until the copy no longer reads it.
+        let result = unsafe { self.memcpy_htod_async(source, &mut target) };
+        Self::finish_host_upload(result, record_source)?;
         Ok(target)
     }
 
@@ -1228,6 +1232,14 @@ impl CudaStream {
         let (source, record_source) = unsafe { source.stream_synced_slice(self) }?;
         // SAFETY: The guard keeps the source borrowed until the copy no longer reads it.
         let result = unsafe { self.memcpy_htod_async(source, target) };
+        Self::finish_host_upload(result, record_source)
+    }
+
+    /// Finishes the host guard and preserves the copy error if both operations fail.
+    fn finish_host_upload(
+        result: Result<(), DriverError>,
+        record_source: SyncOnDrop<'_>,
+    ) -> Result<(), DriverError> {
         let finished = record_source.finish();
         result.inspect_err(|_| {
             if let Err(error) = finished {
