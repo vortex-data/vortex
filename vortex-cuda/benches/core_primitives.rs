@@ -88,28 +88,31 @@ impl PinnedHostBuffer {
         }
     }
 
-    /// Enqueues the copy, runs any requested CPU work, then waits for the transfer.
-    fn copy_to_and_wait(
-        &self,
-        stream: &Arc<CudaStream>,
-        destination: &mut CudaSlice<u8>,
-        cpu_work_duration: Option<Duration>,
-    ) {
+    fn as_slice(&self) -> &[u8] {
         // SAFETY: `self` owns these `len` bytes and keeps them alive for the borrow.
         // `allocate_filled` initialized every byte.
-        let source = unsafe { std::slice::from_raw_parts(self.pointer, self.len) };
-        let wait_for_copy = SyncOnDrop::wait_for(stream);
-        // SAFETY: The copy can keep reading the pinned buffer after enqueueing. The shared
-        // borrow keeps it alive and unchanged while the guard waits for the stream.
-        // If CPU work panics, dropping the guard still waits for the stream.
-        unsafe { stream.memcpy_htod_async(source, destination) }.expect("enqueue pinned host copy");
-
-        if let Some(duration) = cpu_work_duration {
-            synthetic_cpu_work(duration);
-        }
-
-        wait_for_copy.finish().expect("wait for pinned host copy");
+        unsafe { std::slice::from_raw_parts(self.pointer, self.len) }
     }
+}
+
+/// Enqueues the copy, runs any requested CPU work, then waits for the transfer.
+fn copy_to_and_wait(
+    stream: &Arc<CudaStream>,
+    source: &[u8],
+    destination: &mut CudaSlice<u8>,
+    cpu_work_duration: Option<Duration>,
+) {
+    let wait_for_copy = SyncOnDrop::wait_for(stream);
+    // SAFETY: CUDA can keep reading the source after enqueueing. The shared borrow keeps it
+    // alive and unchanged while the guard waits for the stream. If CPU work panics, dropping
+    // the guard still waits for the stream.
+    unsafe { stream.memcpy_htod_async(source, destination) }.expect("enqueue host copy");
+
+    if let Some(duration) = cpu_work_duration {
+        synthetic_cpu_work(duration);
+    }
+
+    wait_for_copy.finish().expect("wait for host copy");
 }
 
 impl Drop for PinnedHostBuffer {
@@ -317,7 +320,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            source.copy_to_and_wait(&stream, &mut dest, None);
+                            copy_to_and_wait(&stream, source.as_slice(), &mut dest, None);
                         },
                         BatchSize::PerIteration,
                     ),
@@ -330,8 +333,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
-                            stream.synchronize().expect("synchronize stream");
+                            copy_to_and_wait(&stream, &source, &mut dest, None);
                         },
                         BatchSize::PerIteration,
                     ),
@@ -368,7 +370,12 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            source.copy_to_and_wait(&stream, &mut dest, Some(CPU_WORK_DURATION));
+                            copy_to_and_wait(
+                                &stream,
+                                source.as_slice(),
+                                &mut dest,
+                                Some(CPU_WORK_DURATION),
+                            );
                         },
                         BatchSize::PerIteration,
                     ),
@@ -381,9 +388,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                             (source, dest)
                         },
                         |(source, mut dest)| {
-                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
-                            synthetic_cpu_work(CPU_WORK_DURATION);
-                            stream.synchronize().expect("synchronize stream");
+                            copy_to_and_wait(&stream, &source, &mut dest, Some(CPU_WORK_DURATION));
                         },
                         BatchSize::PerIteration,
                     ),
@@ -416,7 +421,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                         |source| {
                             let mut dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
-                            source.copy_to_and_wait(&stream, &mut dest, None);
+                            copy_to_and_wait(&stream, source.as_slice(), &mut dest, None);
                         },
                         BatchSize::PerIteration,
                     ),
@@ -429,8 +434,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                         |source| {
                             let mut dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
-                            stream.memcpy_htod(&source, &mut dest).expect("memcpy_htod");
-                            stream.synchronize().expect("synchronize stream");
+                            copy_to_and_wait(&stream, &source, &mut dest, None);
                         },
                         BatchSize::PerIteration,
                     ),
