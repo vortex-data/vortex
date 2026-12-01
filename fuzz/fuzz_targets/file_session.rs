@@ -36,7 +36,6 @@ use vortex_fuzz::SESSION;
 use vortex_fuzz::enable_fuzz_editions;
 use vortex_fuzz::file::FuzzFileAction;
 use vortex_fuzz::file::has_duplicate_field_names;
-use vortex_fuzz::file::has_nullable_struct;
 use vortex_fuzz::file::report_on_panic;
 use vortex_io::runtime::BlockingRuntime;
 use vortex_io::session::RuntimeSessionExt;
@@ -113,8 +112,7 @@ fn drops(mask: &Mask, index: usize) -> bool {
 
 fn run_file_session(fuzz: FuzzFileSession) -> VortexResult<bool> {
     let FuzzFileSession { action, variants } = fuzz;
-    if has_nullable_struct(action.array.dtype()) || has_duplicate_field_names(action.array.dtype())
-    {
+    if has_duplicate_field_names(action.array.dtype()) {
         return Ok(false);
     }
 

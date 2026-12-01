@@ -443,6 +443,12 @@ impl ListViewArray {
     /// over all indices `i` of offsets. Otherwise, `offsets` and `sizes` may hold references to elements that no longer exist
     /// and the array will be corrupted.
     pub unsafe fn trim_elements(&self, start: usize, end: usize) -> VortexResult<ListViewArray> {
+        // Trimming an already-exact domain needs no new slice or subtraction expression.
+        // This keeps offset/size types, physical representations and truthful caches intact.
+        if start == 0 && end == self.elements().len() {
+            return Ok(self.clone());
+        }
+
         let adjusted_offsets = match_each_integer_ptype!(self.offsets().dtype().as_ptype(), |O| {
             let offset = <O as FromPrimitive>::from_usize(start)
                 .vortex_expect("unable to convert the min offset `start` into a `usize`");

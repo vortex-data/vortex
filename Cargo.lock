@@ -11593,6 +11593,7 @@ dependencies = [
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
+ "vortex-sparse",
 ]
 
 [[package]]
@@ -11832,13 +11833,13 @@ version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
  "fsst-rs",
+ "hegeltest",
  "mimalloc",
  "num-traits",
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",
  "simdutf8",
- "test-with",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -11854,6 +11855,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-buffer 60.2.0",
  "codspeed-divan-compat",
+ "hegeltest",
  "insta",
  "itertools 0.14.0",
  "jiff 1.0.3",
@@ -11906,8 +11908,6 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-file",
- "vortex-fsst",
- "vortex-functions",
  "vortex-io",
  "vortex-json",
  "vortex-mask",
@@ -12172,6 +12172,7 @@ dependencies = [
  "mimalloc",
  "pco",
  "prost 0.14.6",
+ "rand 0.10.4",
  "rstest",
  "vortex-array",
  "vortex-arrow",
@@ -12179,6 +12180,7 @@ dependencies = [
  "vortex-error",
  "vortex-mask",
  "vortex-session",
+ "vortex-zigzag",
 ]
 
 [[package]]
@@ -12511,6 +12513,7 @@ name = "vortex-web-wasm"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
  "arrow-ipc 60.2.0",
  "arrow-schema 60.2.0",
  "console_error_panic_hook",
@@ -12529,12 +12532,15 @@ dependencies = [
 name = "vortex-zigzag"
 version = "0.1.0"
 dependencies = [
+ "codspeed-divan-compat",
+ "mimalloc",
  "num-traits",
  "rstest",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
  "vortex-error",
+ "vortex-fastlanes",
  "vortex-mask",
  "vortex-session",
  "zigzag",

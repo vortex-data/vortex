@@ -1,23 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 statement ok
 CREATE TABLE partitioned AS SELECT range % 3 AS i, range AS j FROM range(4);
 
 statement ok
 COPY (SELECT i AS filename, j FROM partitioned)
-TO '${WORK_DIR}/filename-collision.vortex' (FORMAT vortex);
+TO '${TMP_FILE}' (FORMAT vortex);
 
 statement error
-SELECT * FROM read_vortex('${WORK_DIR}/filename-collision.vortex', filename=true);
+SELECT * FROM read_vortex('${TMP_FILE}', filename=true);
 
-query IIT
-SELECT * FROM read_vortex('${WORK_DIR}/filename-collision.vortex', filename='other_filename')
-ORDER BY j;
+query IIT rowsort
+SELECT * FROM read_vortex('${TMP_FILE}', filename='other_filename');
 ----
-0 0 ${WORK_DIR}/filename-collision.vortex
-1 1 ${WORK_DIR}/filename-collision.vortex
-2 2 ${WORK_DIR}/filename-collision.vortex
-0 3 ${WORK_DIR}/filename-collision.vortex
+0 0 ${TMP_FILE}
+0 3 ${TMP_FILE}
+1 1 ${TMP_FILE}
+2 2 ${TMP_FILE}
