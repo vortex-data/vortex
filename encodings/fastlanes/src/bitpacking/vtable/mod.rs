@@ -22,10 +22,10 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
-use vortex_array::install::Encoding;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::patches::Patches;
 use vortex_array::patches::PatchesData;
+use vortex_array::registration::EncodingRegistration;
 use vortex_array::require_opt_child;
 use vortex_array::require_patches;
 use vortex_array::require_validity;
@@ -65,8 +65,9 @@ mod validity;
 pub type BitPackedArray = Array<BitPacked>;
 
 /// Adds the rules and kernels that [`BitPacked`] provides as the child of other parents.
-pub(crate) fn register(encoding: Encoding<BitPacked>) -> Encoding<BitPacked> {
-    rules::register(kernels::register(encoding))
+pub(crate) fn register(encoding: &EncodingRegistration<BitPacked>) {
+    kernels::register(encoding);
+    rules::register(encoding);
 }
 
 impl ArrayHash for BitPackedData {

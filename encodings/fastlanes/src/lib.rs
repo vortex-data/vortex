@@ -59,22 +59,22 @@ use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::patched::use_experimental_patches;
-use vortex_array::install::Encoding;
-use vortex_array::install::InstallExt;
+use vortex_array::registration::RegisterExt;
 use vortex_array::session::ArraySessionExt;
 use vortex_session::VortexSession;
 
 /// Initialize fastlanes encodings in the given session.
 pub fn initialize(session: &VortexSession) {
-    let bitpacked = Encoding::new(BitPacked).aggregate(IsConstant, &BitPackedIsConstantKernel);
+    let bitpacked = session.encoding(BitPacked);
     // If we're using the experimental Patched encoding, register a shim
     // for BitPacked with interior patches decode as Patched array.
-    let bitpacked = if use_experimental_patches() {
-        bitpacked.plugin(BitPackedPatchedPlugin)
+    if use_experimental_patches() {
+        bitpacked.plugin(BitPackedPatchedPlugin);
     } else {
-        bitpacked.plugin(BitPackedPlugin)
-    };
-    session.install(with_bitpacked_kernels(bitpacked));
+        bitpacked.plugin(BitPackedPlugin);
+    }
+    bitpacked.aggregate(IsConstant, &BitPackedIsConstantKernel);
+    register_bitpacked_kernels(&bitpacked);
 
     session.arrays().register(Delta);
     session.arrays().register(FoRPlugin);

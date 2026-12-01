@@ -22,11 +22,11 @@ pub(crate) use plugin::BitPackedPatchedPlugin;
 pub use plugin::BitPackedPlugin;
 pub use plugin::bitpacked_v1_id;
 pub use plugin::bitpacked_v2_id;
-use vortex_array::install::Encoding;
+use vortex_array::registration::EncodingRegistration;
 pub use vtable::BitPacked;
 pub use vtable::BitPackedArray;
 
 /// Adds the rules and kernels that [`BitPacked`] provides as the child of other parents.
-pub(crate) fn with_bitpacked_kernels(encoding: Encoding<BitPacked>) -> Encoding<BitPacked> {
-    vtable::register(encoding)
+pub(crate) fn register_bitpacked_kernels(encoding: &EncodingRegistration<BitPacked>) {
+    vtable::register(encoding);
 }
