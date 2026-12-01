@@ -18,6 +18,7 @@ use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
+use vortex_array::arrays::variant::decode_unshredded_storage;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
@@ -201,6 +202,11 @@ fn is_complete(core: &ArrayRef, shredded: &ArrayRef, ctx: &mut ExecutionCtx) -> 
     }
     if shredded.dtype().is_struct() {
         let object = shredded.clone().execute::<StructArray>(ctx)?;
+
+        // Each field probes the core for a residual. Decode the core once, so that the probes do
+        // not each decode its metadata and value buffers again.
+        let core = &decode_unshredded_storage(core.clone(), ctx)?;
+
         for (name, field) in object.names().iter().zip(object.iter_unmasked_fields()) {
             if matches!(
                 field.dtype(),
