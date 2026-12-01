@@ -17,8 +17,6 @@ members = [
     "vortex-expr",
     "vortex-arrow",
     "vortex-row",
-    "vortex-tensor",
-    "vortex-json",
     "vortex-compressor",
     "vortex-btrblocks",
     "vortex-layout",
@@ -64,8 +62,12 @@ members = [
     "encodings/bytebool",
     "encodings/parquet-variant",
     "encodings/onpair",
-    "encodings/uuid",
     "encodings/elias-fano",
+    # Extensions
+    "vortex-extensions/vortex-json",
+    "vortex-extensions/vortex-spatial",
+    "vortex-extensions/vortex-tensor",
+    "vortex-extensions/vortex-uuid",
     # Benchmarks
     "benchmarks/bench-support",
     "benchmarks/lance-bench",
@@ -74,7 +76,6 @@ members = [
     "benchmarks/duckdb-bench",
     "benchmarks/random-access-bench",
     "benchmarks/string-bench",
-    "vortex-spatial",
 ]
 exclude = ["lang/java/testfiles", "wasm-test"]
 resolver = "3"
@@ -325,7 +326,7 @@ vortex-fsst = { version = "0.1.0", path = "./encodings/fsst", default-features =
 vortex-functions = { version = "0.1.0", path = "./vortex-functions", default-features = false }
 vortex-io = { version = "0.1.0", path = "./vortex-io", default-features = false }
 vortex-ipc = { version = "0.1.0", path = "./vortex-ipc", default-features = false }
-vortex-json = { version = "0.1.0", path = "./vortex-json", default-features = false }
+vortex-json = { version = "0.1.0", path = "./vortex-extensions/vortex-json", default-features = false }
 vortex-layout = { version = "0.1.0", path = "./vortex-layout", default-features = false }
 vortex-mask = { version = "0.1.0", path = "./vortex-mask", default-features = false }
 vortex-metrics = { version = "0.1.0", path = "./vortex-metrics", default-features = false }
@@ -337,10 +338,10 @@ vortex-scan = { version = "0.1.0", path = "./vortex-scan", default-features = fa
 vortex-sequence = { version = "0.1.0", path = "encodings/sequence", default-features = false }
 vortex-session = { version = "0.1.0", path = "./vortex-session", default-features = false }
 vortex-sparse = { version = "0.1.0", path = "./encodings/sparse", default-features = false }
-vortex-spatial = { version = "0.1.0", path = "./vortex-spatial", default-features = false }
-vortex-tensor = { version = "0.1.0", path = "./vortex-tensor", default-features = false }
+vortex-spatial = { version = "0.1.0", path = "./vortex-extensions/vortex-spatial", default-features = false }
+vortex-tensor = { version = "0.1.0", path = "./vortex-extensions/vortex-tensor", default-features = false }
 vortex-utils = { version = "0.1.0", path = "./vortex-utils", default-features = false }
-vortex-uuid = { version = "0.1.0", path = "./encodings/uuid", default-features = false }
+vortex-uuid = { version = "0.1.0", path = "./vortex-extensions/vortex-uuid", default-features = false }
 vortex-zigzag = { version = "0.1.0", path = "./encodings/zigzag", default-features = false }
 vortex-zstd = { version = "0.1.0", path = "./encodings/zstd", default-features = false }
 # END crates published by this project

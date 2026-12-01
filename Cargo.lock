@@ -12512,6 +12512,7 @@ name = "vortex-web-wasm"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
  "arrow-ipc 60.2.0",
  "arrow-schema 60.2.0",
  "console_error_panic_hook",

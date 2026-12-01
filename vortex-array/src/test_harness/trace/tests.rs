@@ -5,6 +5,8 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hasher;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use rstest::fixture;
 use rstest::rstest;
@@ -80,7 +82,11 @@ fn stack_parent_session() -> VortexSession {
     let session = VortexSession::empty().with::<ArraySession>();
     let kernels = session.kernels();
     kernels.register_execute_parent_kernel(StackParent.id(), StackChild, StackDeclineKernel);
-    kernels.register_execute_parent_kernel(StackParent.id(), StackChild, StackParentKernel);
+    kernels.register_execute_parent_kernel(
+        StackParent.id(),
+        StackChild,
+        StackParentKernel::default(),
+    );
     drop(kernels);
     session
 }
@@ -306,8 +312,10 @@ impl ExecuteParentKernel<StackChild> for StackDeclineKernel {
     }
 }
 
-#[derive(Debug)]
-struct StackParentKernel;
+#[derive(Debug, Default)]
+struct StackParentKernel {
+    seen_once: AtomicBool,
+}
 
 impl ExecuteParentKernel<StackChild> for StackParentKernel {
     type Parent = StackParent;
@@ -319,11 +327,10 @@ impl ExecuteParentKernel<StackChild> for StackParentKernel {
         child_idx: usize,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        if parent
-            .slots()
-            .get(child_idx)
-            .is_some_and(|slot| slot.is_none())
-        {
+        // Decline the initial child_execute_parent probe so the parent suspends via ExecuteSlot,
+        // then accept the stack_execute_parent probe with the child slot restored.
+        if self.seen_once.swap(true, Ordering::Relaxed) {
+            assert!(parent.slots()[child_idx].is_some());
             return Ok(Some(PrimitiveArray::from_iter([1i32, 2, 3]).into_array()));
         }
 
