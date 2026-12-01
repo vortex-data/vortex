@@ -41,6 +41,7 @@ use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::masked::MaskedArrayExt;
 use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::varbinview::ResolvedViews;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
@@ -374,28 +375,8 @@ fn resolve_shadowed_residual_rows(
     let residual_views = residual.resolved_views();
     let metadata_views = row_metadata.resolved_views();
 
-    let mut conflict_rows = Vec::new();
-    let check_row = |row: usize| -> VortexResult<()> {
-        let PqVariant::Object(residual_object) =
-            PqVariant::try_new(metadata_views.bytes(row), residual_views.bytes(row))?
-        else {
-            return Ok(());
-        };
-        for entry in residual_object.iter_try() {
-            let (name, _) = entry?;
-            if shredded_fields.find(name).is_some() {
-                conflict_rows.push(row);
-                break;
-            }
-        }
-        Ok(())
-    };
-    match &active {
-        Mask::AllTrue(_) => (0..len).try_for_each(check_row)?,
-        Mask::AllFalse(_) => return Ok((Some(value), typed_value)),
-        Mask::Values(values) => values.bit_buffer().set_indices().try_for_each(check_row)?,
-    }
-
+    let conflict_rows =
+        find_shadowed_residual_rows(&active, &metadata_views, &residual_views, &shredded_fields)?;
     if conflict_rows.is_empty() {
         return Ok((Some(value), typed_value));
     }
@@ -421,32 +402,13 @@ fn resolve_shadowed_residual_rows(
 
     let mut merged = Vec::with_capacity(conflict_rows.len());
     for (conflict_idx, &row) in conflict_rows.iter().enumerate() {
-        let metadata_bytes = metadata_views.bytes(row);
-        let PqVariant::Object(residual_object) =
-            PqVariant::try_new(metadata_bytes, residual_views.bytes(row))?
-        else {
-            unreachable!("conflict rows were verified to hold residual objects");
-        };
-        let PqVariant::Object(typed_object) =
-            PqVariant::try_new(metadata_bytes, unshredded_views.bytes(conflict_idx))?
-        else {
-            vortex_bail!("unshredded struct typed_value must produce a Variant object");
-        };
-
-        let mut metadata_builder = ReadOnlyMetadataBuilder::new(&residual_object.metadata);
-        let mut value_builder = ValueBuilder::new();
-        let mut object_builder = ObjectBuilder::new(
-            ParentState::variant(&mut value_builder, &mut metadata_builder),
-            false,
-        );
-        merge_variant_objects(
-            &mut object_builder,
-            &typed_object,
-            &residual_object,
+        let bytes = merge_shadowed_row(
+            metadata_views.bytes(row),
+            residual_views.bytes(row),
+            unshredded_views.bytes(conflict_idx),
             &shredded_fields,
         )?;
-        object_builder.finish();
-        merged.push((row, value_builder.into_inner()));
+        merged.push((row, bytes));
     }
 
     let mut merged_iter = merged.iter().peekable();
@@ -466,6 +428,65 @@ fn resolve_shadowed_residual_rows(
         .optimize_ctx(ctx)?;
 
     Ok((Some(updated_value), updated_typed_value))
+}
+
+fn find_shadowed_residual_rows(
+    active: &Mask,
+    metadata: &ResolvedViews<'_>,
+    residual: &ResolvedViews<'_>,
+    shredded_fields: &StructFields,
+) -> VortexResult<Vec<usize>> {
+    let mut conflict_rows = Vec::new();
+    let mut check_row = |row: usize| -> VortexResult<()> {
+        if let PqVariant::Object(residual_object) =
+            PqVariant::try_new(metadata.bytes(row), residual.bytes(row))?
+        {
+            for entry in residual_object.iter_try() {
+                let (name, _) = entry?;
+                if shredded_fields.find(name).is_some() {
+                    conflict_rows.push(row);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    };
+    match active {
+        Mask::AllTrue(len) => (0..*len).try_for_each(&mut check_row)?,
+        Mask::AllFalse(_) => {}
+        Mask::Values(values) => values.bit_buffer().set_indices().try_for_each(check_row)?,
+    }
+    Ok(conflict_rows)
+}
+
+fn merge_shadowed_row(
+    metadata_bytes: &[u8],
+    residual_bytes: &[u8],
+    typed_bytes: &[u8],
+    shredded_fields: &StructFields,
+) -> VortexResult<Vec<u8>> {
+    let PqVariant::Object(residual_object) = PqVariant::try_new(metadata_bytes, residual_bytes)?
+    else {
+        unreachable!("conflict rows were verified to hold residual objects");
+    };
+    let PqVariant::Object(typed_object) = PqVariant::try_new(metadata_bytes, typed_bytes)? else {
+        vortex_bail!("unshredded struct typed_value must produce a Variant object");
+    };
+
+    let mut metadata_builder = ReadOnlyMetadataBuilder::new(&residual_object.metadata);
+    let mut value_builder = ValueBuilder::new();
+    let mut object_builder = ObjectBuilder::new(
+        ParentState::variant(&mut value_builder, &mut metadata_builder),
+        false,
+    );
+    merge_variant_objects(
+        &mut object_builder,
+        &typed_object,
+        &residual_object,
+        shredded_fields,
+    )?;
+    object_builder.finish();
+    Ok(value_builder.into_inner())
 }
 
 fn merge_variant_objects<S: BuilderSpecificState>(
