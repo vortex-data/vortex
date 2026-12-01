@@ -55,7 +55,7 @@ impl CastReduce for FixedSizeBinary {
 
 impl CastKernel for FixedSizeBinary {
     fn supports(_supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
-        source.eq_ignore_nullability(target)
+        matches!(source, DType::FixedSizeBinary(..)) && source.eq_ignore_nullability(target)
     }
 
     fn cast(

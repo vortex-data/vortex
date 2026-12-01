@@ -39,8 +39,8 @@ impl CastReduce for Bool {
 }
 
 impl CastKernel for Bool {
-    fn supports(_supports: SupportsFn<'_>, _source: &DType, target: &DType) -> bool {
-        target.is_boolean() || target.is_primitive()
+    fn supports(_supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
+        source.is_boolean() && (target.is_boolean() || target.is_primitive())
     }
 
     fn cast(

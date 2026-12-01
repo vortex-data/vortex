@@ -64,14 +64,14 @@ impl ExecuteParentKernel<Struct> for StructCastKernel {
         let (Some(target), [source]) = (cast_target(parent), children) else {
             return false;
         };
-        if source == target {
-            return true;
-        }
         let (Some(source), Some(target)) =
             (source.as_struct_fields_opt(), target.as_struct_fields_opt())
         else {
             return false;
         };
+        if source == target {
+            return true;
+        }
         // As `struct_cast_fields`: fields match by name, and a field the source lacks becomes
         // nulls, so it must be nullable.
         target
