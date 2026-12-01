@@ -296,6 +296,52 @@ fn a_suffix_of_an_object_of_known_length_is_read_as_a_range() -> VortexResult<()
     Ok(())
 }
 
+/// A suffix longer than an object returns the whole object, whether the scheduler knows its
+/// length and reads a range, or the store reports it with the bytes.
+#[test]
+fn a_suffix_longer_than_its_object_returns_the_whole_object() -> VortexResult<()> {
+    let scheduler = IoScheduler::new();
+    let known = scheduler.register(ObjectSpec {
+        len: Some(6),
+        ..spec(4, None)
+    });
+    let unknown = scheduler.register(spec(4, None));
+    let scope = scheduler.scope();
+    let mut session = scheduler.session();
+    for (owner, object) in [known, unknown].into_iter().enumerate() {
+        session.submit(
+            &scope,
+            object,
+            IoOwnerId(owner as u64),
+            &mut vec![IoRequest {
+                intent: IoIntent::Fetch,
+                request: IoRequestId(0),
+                read: ByteRead::Suffix { len: 10 },
+            }],
+        )?;
+    }
+    let reads = take(&scheduler);
+    assert_eq!(reads.len(), 2);
+    assert_eq!(range_of(&reads[0]), (0, 6));
+    scheduler.complete(reads[0].id, answer(&reads[0]));
+    assert_eq!(reads[1].read, ByteRead::Suffix { len: 10 });
+    scheduler.complete(
+        reads[1].id,
+        Ok(ReadResult {
+            bytes: BufferHandle::new_host(ByteBuffer::from(vec![0u8; 6])),
+            object_len: Some(6),
+        }),
+    );
+    let delivered = drain(&mut session);
+    assert_eq!(delivered.len(), 2);
+    for completion in &delivered {
+        let result = completion.result.as_ref().map_err(|e| vortex_err!("{e}"))?;
+        assert_eq!(result.bytes.len(), 6);
+        assert_eq!(result.object_len, Some(6));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct CountingWaker(AtomicUsize);
 

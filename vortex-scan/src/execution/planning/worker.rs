@@ -8,8 +8,9 @@
 //! its parent, so a parent's continuation follows its emitted child's entire subtree. Waiting work
 //! is skipped and regains its priority when a read it waits for completes.
 //!
-//! A worker claims a unit when none of its steps can compute and the bytes it holds are below its
-//! read-ahead, [`DEFAULT_READ_AHEAD_BYTES`] unless the scan sets one, so its reads run ahead of its compute by a bounded amount, and the units
+//! A worker claims a unit when none of its steps can compute, the bytes it holds are below its
+//! read-ahead, [`DEFAULT_READ_AHEAD_BYTES`] unless the scan sets one, and fewer than
+//! [`MAX_LIVE_CLAIMS`] of its claimed units are still running, so its reads run ahead of its compute by a bounded amount, and the units
 //! it has not claimed stay where other workers can take them. It returns `Pending` only in a pass
 //! where nothing could compute and the session's completions, or the work's claims when nothing
 //! is live, were `Pending`, so its waker is registered wherever it waits.
@@ -22,12 +23,13 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 
 use futures::Stream;
 use vortex_array::ArrayRef;
-use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -40,6 +42,7 @@ use vortex_io::request::IoScheduler;
 use vortex_io::request::IoScope;
 use vortex_io::request::IoSession;
 use vortex_io::request::ObjectId;
+use vortex_io::request::ReadResult;
 use vortex_utils::aliases::hash_map::Entry;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
@@ -59,6 +62,11 @@ use crate::planning::step::WorkScope;
 /// The bytes a worker's reads may hold, in flight or delivered, before it stops claiming units,
 /// unless its scan sets its own read-ahead.
 pub(crate) const DEFAULT_READ_AHEAD_BYTES: u64 = 32 << 20;
+
+/// The claimed units a worker may run at once. Read-ahead bounds the bytes of what a worker runs;
+/// this bounds the units, so units that read almost nothing, such as the footers of a table's
+/// tiny files, cannot keep a worker claiming, and opening objects, until it has claimed them all.
+pub(crate) const MAX_LIVE_CLAIMS: usize = 64;
 
 /// Visits between polls of the session's completions while work stays runnable.
 const IO_POLL_INTERVAL: usize = 64;
@@ -82,6 +90,8 @@ struct Item {
     object: Option<ObjectId>,
     /// Held while the chain of a claimed unit of an expanding plan is live.
     pending: Option<Arc<Pending>>,
+    /// Held while the chain of a claimed unit is live.
+    claim: Arc<LiveClaim>,
     /// The item's key: its claim's key, or its parent's priority when it was emitted.
     path: Vec<u64>,
     /// Children emitted so far. The item's continuation sorts after every one of them.
@@ -110,7 +120,7 @@ impl Item {
         }
     }
 
-    fn deliver(&mut self, request: IoRequestId, result: BufferHandle) -> VortexResult<()> {
+    fn deliver(&mut self, request: IoRequestId, result: ReadResult) -> VortexResult<()> {
         if !self.outstanding.remove(&request) {
             vortex_bail!(
                 "completion for {request:?} of {:?}, which is not outstanding",
@@ -118,8 +128,8 @@ impl Item {
             );
         }
         match &mut self.kind {
-            Kind::Step(step) => step.set_io_result(request, result),
-            Kind::Morsel(morsel) => morsel.set_io_result(request, result),
+            Kind::Step(step) => step.set_io_read(request, result),
+            Kind::Morsel(morsel) => morsel.set_io_read(request, result),
         }
         Ok(())
     }
@@ -131,10 +141,27 @@ impl Item {
             kind,
             object: self.object,
             pending: self.pending.clone(),
+            claim: Arc::clone(&self.claim),
             path: self.child_path(),
             next_child: 0,
             outstanding: HashSet::default(),
         })
+    }
+}
+
+/// Counts one claimed unit of a worker as running until the unit's chain ends.
+struct LiveClaim(Arc<AtomicUsize>);
+
+impl LiveClaim {
+    fn new(live: &Arc<AtomicUsize>) -> Arc<Self> {
+        live.fetch_add(1, Ordering::Relaxed);
+        Arc::new(Self(Arc::clone(live)))
+    }
+}
+
+impl Drop for LiveClaim {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -187,6 +214,8 @@ pub(crate) struct Worker {
     limit: RowLimit,
     /// The bytes this worker's reads may hold before it stops claiming units.
     read_ahead: u64,
+    /// This worker's claimed units whose chains are live.
+    live_claims: Arc<AtomicUsize>,
     next_owner: u64,
     visits_until_poll: usize,
     finished: bool,
@@ -215,6 +244,7 @@ impl Worker {
             },
             limit,
             read_ahead: DEFAULT_READ_AHEAD_BYTES,
+            live_claims: Arc::default(),
             next_owner: 0,
             visits_until_poll: 0,
             finished: false,
@@ -261,7 +291,10 @@ impl Worker {
                 continue;
             }
             let live = self.is_live();
-            if !live || self.io.bytes_held() < self.read_ahead {
+            if !live
+                || (self.io.bytes_held() < self.read_ahead
+                    && self.live_claims.load(Ordering::Relaxed) < MAX_LIVE_CLAIMS)
+            {
                 match self.work.poll_claim(self.id, cx) {
                     Poll::Ready(Some(claim)) => {
                         self.start(claim);
@@ -298,6 +331,7 @@ impl Worker {
             kind: Kind::Step(step),
             object: range.object,
             pending,
+            claim: LiveClaim::new(&self.live_claims),
             path: key,
             next_child: 0,
             outstanding: HashSet::default(),
@@ -355,7 +389,7 @@ impl Worker {
             request,
             result,
         } = completion;
-        let result = result?.bytes;
+        let result = result?;
         if let Entry::Occupied(mut parked) = self.parked.entry(owner) {
             let item = parked.get_mut();
             item.deliver(request, result)?;
@@ -429,6 +463,14 @@ impl Worker {
             Output::Step(StepOutput::Step(scope, child)) => {
                 let id = self.owner();
                 let child = item.child(id, scope, Kind::Step(child));
+                self.queue.insert(child);
+                self.queue.insert(item);
+            }
+            Output::Step(StepOutput::Open(object, child)) => {
+                let id = self.owner();
+                let scope = item.scope.clone();
+                let mut child = item.child(id, scope, Kind::Step(child));
+                child.object = Some(object);
                 self.queue.insert(child);
                 self.queue.insert(item);
             }

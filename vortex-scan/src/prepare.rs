@@ -23,7 +23,6 @@ use crate::execution::ROW_BLOCK_SIZE;
 pub use crate::execution::SegmentLocation;
 pub use crate::execution::cache::ScanCache;
 pub use crate::execution::cache::WeakScanCache;
-use crate::execution::io::ScanObject;
 use crate::execution::io::ScanSegments;
 pub use crate::execution::parts_range;
 use crate::execution::rows_per_chunk;
@@ -166,7 +165,7 @@ impl ScanBuilder {
             MAX_ROWS_PER_CHUNK
         };
         let values = cache.values();
-        let object = ScanObject::register(self.session.io_scheduler(), file.source.object);
+        let object = self.session.io_scheduler().registration(file.source.object);
         Ok(PreparedScan {
             session: self.session,
             rows: self.row_range.unwrap_or(0..row_count),

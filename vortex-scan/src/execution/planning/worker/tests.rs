@@ -11,16 +11,22 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_io::request::ByteRead;
 use vortex_io::request::IoRequest;
+use vortex_io::request::ObjectIdentity;
+use vortex_io::request::ObjectSpec;
 
 use super::*;
 use crate::execution::planning::tests::scripted::Log;
 use crate::execution::planning::tests::scripted::MorselStep;
 use crate::execution::planning::tests::scripted::RecordingIo;
+use crate::execution::planning::tests::scripted::ScriptedUnits;
 use crate::execution::planning::tests::scripted::ScriptedStep;
 use crate::execution::planning::tests::scripted::StepAction;
 use crate::execution::planning::tests::scripted::array_of;
 use crate::execution::planning::tests::scripted::ctx;
 use crate::execution::planning::tests::scripted::scope;
+use crate::exec::ExhaustedFlag;
+use crate::planning::step::OpenStep;
+use crate::planning::unit::WorkRange;
 
 fn request(id: u32, offset: u32) -> IoRequest {
     IoRequest {
@@ -610,5 +616,51 @@ fn polls_io_while_a_later_unit_keeps_computing() -> VortexResult<()> {
         later_visits > 0 && later_visits <= IO_POLL_INTERVAL + 1,
         "{later_visits}"
     );
+    Ok(())
+}
+
+/// A unit that opens an object runs its child chain on that object, although its range names
+/// none.
+#[test]
+fn an_opened_child_reads_the_opened_object() -> VortexResult<()> {
+    let log = Log::default();
+    let io = source();
+    let identity = ObjectIdentity::unique("opened");
+    let opened = io.scheduler().register(ObjectSpec {
+        identity: Arc::clone(&identity),
+        open: None,
+        concurrency: 1,
+        coalesce: None,
+        len: None,
+    });
+    let open: Box<dyn Step> = Box::new(OpenStep::new(opened, reading_unit("child", &log, 3)));
+    let range = WorkRange::new(None, Arc::new(ScriptedUnits::new(vec![open])), 0..1);
+    let mut worker = Worker::new(
+        Work::new(range, ExhaustedFlag::new()),
+        io.scheduler(),
+        RowLimit::new(None),
+        false,
+    );
+    assert_eq!(lengths(&io.drain(&mut worker)?), vec![3]);
+    assert_eq!(io.performed_on(), vec![Arc::clone(&identity.location)]);
+    Ok(())
+}
+
+/// Units that each wait on a small read stop a worker claiming at [`MAX_LIVE_CLAIMS`], however
+/// far its bytes are below its read-ahead.
+#[test]
+fn live_claims_bound_a_worker_whose_units_read_little() -> VortexResult<()> {
+    let log = Log::default();
+    let io = source();
+    let units = MAX_LIVE_CLAIMS * 3;
+    let steps = (0..units)
+        .map(|_| reading_unit("unit", &log, 1))
+        .collect::<Vec<_>>();
+    let work = Work::new(io.range(steps), ExhaustedFlag::new());
+    let mut worker = Worker::new(Arc::clone(&work), io.scheduler(), RowLimit::new(None), false);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut worker).poll_next(&mut cx).is_pending());
+    assert_eq!(work.progress().claimed, MAX_LIVE_CLAIMS);
+    assert_eq!(lengths(&io.drain(&mut worker)?), vec![1; units]);
     Ok(())
 }

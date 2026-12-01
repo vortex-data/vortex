@@ -94,6 +94,8 @@ struct State {
     next_scope: u64,
     next_session: u64,
     live_scopes: usize,
+    /// The most objects registered at once.
+    peak_objects: usize,
     in_flight: HashMap<PhysicalReadId, InFlight>,
     sessions: HashMap<SessionId, Arc<Mailbox>>,
     /// The targets each owner fetches, so `release` finds them.
@@ -225,7 +227,17 @@ impl IoScheduler {
                 by_offset: BTreeMap::new(),
             },
         );
+        state.peak_objects = state.peak_objects.max(state.objects.len());
         id
+    }
+
+    /// Registers an object for as long as the returned registration, or a clone of its `Arc`,
+    /// lives.
+    pub fn registration(self: &Arc<Self>, object: ObjectSpec) -> ObjectRegistration {
+        ObjectRegistration {
+            id: self.register(object),
+            scheduler: Arc::clone(self),
+        }
     }
 
     /// Undoes one [`register`](Self::register). The object is forgotten at zero.
@@ -267,6 +279,16 @@ impl IoScheduler {
             scheduler: Arc::downgrade(self),
             _not_sync: PhantomData,
         }
+    }
+
+    /// The number of objects registered now. For tests and diagnostics.
+    pub fn registered_objects(&self) -> usize {
+        self.state.lock().objects.len()
+    }
+
+    /// The most objects ever registered at once. For tests and diagnostics.
+    pub fn peak_objects(&self) -> usize {
+        self.state.lock().peak_objects
     }
 
     /// The number of scopes not yet dropped. For tests and diagnostics.
@@ -440,6 +462,8 @@ impl State {
             ByteRead::Suffix { len } => match object.spec.len {
                 Some(object_len) => {
                     let offset = object_len.saturating_sub(u64::from(len));
+                    let len = u32::try_from(object_len - offset)
+                        .vortex_expect("a suffix's length bounds its range");
                     let read = ByteRead::range(offset, len, Alignment::none());
                     (read, offset, Some(object_len), vec![seed])
                 }
@@ -537,7 +561,15 @@ impl State {
                 continue;
             };
             let delivered = match &result {
-                Ok(read) => member_result(&key, entry.alignment, flight.base, read)
+                Ok(read) => member_result(
+                    &key,
+                    entry.alignment,
+                    flight.base,
+                    &ReadResult {
+                        bytes: read.bytes.clone(),
+                        object_len: read.object_len.or(flight.object_len),
+                    },
+                )
                     .map(|bytes| ReadResult {
                         bytes,
                         object_len: read.object_len.or(flight.object_len),
@@ -612,9 +644,14 @@ fn member_result(
             read.bytes.slice(start..end).ensure_aligned(alignment)
         }
         ByteRead::Suffix { len } => {
-            if read.bytes.len() != usize::try_from(len)? {
+            // An object shorter than the suffix is returned whole.
+            let expected = match read.object_len {
+                Some(object_len) => u64::from(len).min(object_len),
+                None => u64::from(len),
+            };
+            if read.bytes.len() as u64 != expected {
                 return Err(vortex_err!(
-                    "suffix read returned {} bytes, not {len}",
+                    "suffix read of {len} bytes returned {}, not {expected}",
                     read.bytes.len()
                 ));
             }
@@ -681,6 +718,36 @@ impl Drop for ScopeInner {
 impl fmt::Debug for IoScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("IoScope").field(&self.0.id).finish()
+    }
+}
+
+/// One registration of an object, undone when it drops.
+pub struct ObjectRegistration {
+    id: ObjectId,
+    scheduler: Arc<IoScheduler>,
+}
+
+impl ObjectRegistration {
+    /// The registered object.
+    pub fn id(&self) -> ObjectId {
+        self.id
+    }
+
+    /// The scheduler the object is registered with.
+    pub fn scheduler(&self) -> &Arc<IoScheduler> {
+        &self.scheduler
+    }
+}
+
+impl fmt::Debug for ObjectRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ObjectRegistration").field(&self.id).finish()
+    }
+}
+
+impl Drop for ObjectRegistration {
+    fn drop(&mut self) {
+        self.scheduler.unregister(self.id);
     }
 }
 

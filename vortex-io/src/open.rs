@@ -16,6 +16,7 @@ use futures::future;
 use futures::future::BoxFuture;
 use vortex_error::VortexResult;
 
+use crate::CoalesceConfig;
 use crate::VortexReadAt;
 use crate::filesystem::FileSystemRef;
 
@@ -27,7 +28,23 @@ pub trait Openable: Send + Sync + fmt::Debug + 'static {
 
     /// Opens the source for positional reads.
     fn open(&self) -> BoxFuture<'static, VortexResult<Arc<dyn VortexReadAt>>>;
+
+    /// How many reads of the opened source may be in flight at once, known before it is opened.
+    /// Defaults to [`DEFAULT_OPEN_CONCURRENCY`].
+    fn concurrency(&self) -> usize {
+        DEFAULT_OPEN_CONCURRENCY
+    }
+
+    /// How nearby reads of the opened source coalesce, known before it is opened. Defaults to
+    /// object storage's, the cautious choice for a source of unknown kind.
+    fn coalesce_config(&self) -> Option<CoalesceConfig> {
+        Some(CoalesceConfig::object_storage())
+    }
 }
+
+/// Reads of a source, opened from an [`Openable`] that does not say otherwise, that may be in
+/// flight at once.
+pub const DEFAULT_OPEN_CONCURRENCY: usize = 64;
 
 /// A source that is open already, such as an in-memory buffer.
 #[derive(Clone)]
@@ -59,6 +76,14 @@ impl Openable for ReadAtOpenable {
 
     fn open(&self) -> BoxFuture<'static, VortexResult<Arc<dyn VortexReadAt>>> {
         future::ready(Ok(Arc::clone(&self.read))).boxed()
+    }
+
+    fn concurrency(&self) -> usize {
+        self.read.concurrency()
+    }
+
+    fn coalesce_config(&self) -> Option<CoalesceConfig> {
+        self.read.coalesce_config()
     }
 }
 

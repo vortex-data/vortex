@@ -7,8 +7,12 @@ use std::fmt;
 use std::ops::Range;
 
 use vortex_error::VortexResult;
+use vortex_error::vortex_panic;
+use vortex_array::buffer::BufferHandle;
 use vortex_io::request::IoBatch;
 use vortex_io::request::IoConsumer;
+use vortex_io::request::IoRequestId;
+use vortex_io::request::ObjectId;
 
 use crate::planning::morsel::Morsel;
 use crate::planning::unit::WorkRange;
@@ -52,6 +56,9 @@ pub enum StepOutput {
     NeedsIO(IoBatch),
     /// A child step, with the scope it is responsible for, reading the same object.
     Step(WorkScope, Box<dyn Step>),
+    /// A child step reading `object`, with the step's own scope. The chain that continues from
+    /// the child reads `object`.
+    Open(ObjectId, Box<dyn Step>),
     /// Finishes the step. The range is every unit it found: the worker queues them in place of
     /// the step, where other workers may take them.
     Expand(WorkRange),
@@ -79,8 +86,47 @@ impl fmt::Debug for StepOutput {
             Self::Continue => f.write_str("Continue"),
             Self::NeedsIO(batch) => f.debug_tuple("NeedsIO").field(batch).finish(),
             Self::Step(scope, _) => f.debug_tuple("Step").field(scope).finish(),
+            Self::Open(object, _) => f.debug_tuple("Open").field(object).finish(),
             Self::Expand(range) => f.debug_tuple("Expand").field(range).finish(),
             Self::Morsel(scope, _) => f.debug_tuple("Morsel").field(scope).finish(),
         }
+    }
+}
+
+/// A unit's step that opens an object: its first `compute()` continues as `child` reading
+/// `object`, and its second finishes. The child holds whatever keeps the object registered.
+pub struct OpenStep {
+    open: Option<(ObjectId, Box<dyn Step>)>,
+}
+
+impl OpenStep {
+    /// Continues as `child`, reading `object`.
+    pub fn new(object: ObjectId, child: Box<dyn Step>) -> Self {
+        Self {
+            open: Some((object, child)),
+        }
+    }
+}
+
+impl IoConsumer for OpenStep {
+    fn set_io_result(&mut self, request: IoRequestId, _result: BufferHandle) {
+        vortex_panic!("an open step requests nothing, but got {request:?}");
+    }
+}
+
+impl Step for OpenStep {
+    fn state(&self) -> State {
+        if self.open.is_some() {
+            State::NeedsCompute
+        } else {
+            State::Done
+        }
+    }
+
+    fn compute(&mut self) -> VortexResult<StepOutput> {
+        Ok(match self.open.take() {
+            Some((object, child)) => StepOutput::Open(object, child),
+            None => StepOutput::Done,
+        })
     }
 }

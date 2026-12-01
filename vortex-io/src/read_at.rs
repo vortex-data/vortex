@@ -121,15 +121,14 @@ pub trait VortexReadAt: Send + Sync + 'static {
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>>;
 
-    /// Reads the last `len` bytes, reporting the source's length with them.
+    /// Reads the last `len` bytes, or the whole source when it is shorter, reporting the source's
+    /// length with them.
     fn read_suffix(self: Arc<Self>, len: u32) -> BoxFuture<'static, VortexResult<ReadResult>> {
         async move {
             let size = self.size().await?;
-            let Some(offset) = size.checked_sub(u64::from(len)) else {
-                vortex_bail!("suffix of {len} bytes is longer than the {size}-byte source");
-            };
+            let offset = size.saturating_sub(u64::from(len));
             let bytes = self
-                .read_at(offset, usize::try_from(len)?, Alignment::none())
+                .read_at(offset, usize::try_from(size - offset)?, Alignment::none())
                 .await?;
             Ok(ReadResult {
                 bytes,
@@ -185,6 +184,10 @@ impl VortexReadAt for Arc<dyn VortexReadAt> {
         self.as_ref().read_at(offset, length, alignment)
     }
 
+    fn read_suffix(self: Arc<Self>, len: u32) -> BoxFuture<'static, VortexResult<ReadResult>> {
+        Arc::clone(&*self).read_suffix(len)
+    }
+
     fn read_ranges(&self, requests: Arc<[ReadAtRequest]>) -> ReadAtStream {
         self.as_ref().read_ranges(requests)
     }
@@ -214,6 +217,10 @@ impl<R: VortexReadAt> VortexReadAt for Arc<R> {
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
         self.as_ref().read_at(offset, length, alignment)
+    }
+
+    fn read_suffix(self: Arc<Self>, len: u32) -> BoxFuture<'static, VortexResult<ReadResult>> {
+        Arc::clone(&*self).read_suffix(len)
     }
 
     fn read_ranges(&self, requests: Arc<[ReadAtRequest]>) -> ReadAtStream {

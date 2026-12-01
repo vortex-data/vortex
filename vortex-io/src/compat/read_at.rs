@@ -9,7 +9,6 @@ use futures::future::BoxFuture;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 
 use crate::CoalesceConfig;
 use crate::ReadAtRequest;
@@ -49,11 +48,9 @@ impl<R: VortexReadAt> VortexReadAt for Compat<R> {
     fn read_suffix(self: Arc<Self>, len: u32) -> BoxFuture<'static, VortexResult<ReadResult>> {
         async move {
             let size = self.size().await?;
-            let Some(offset) = size.checked_sub(u64::from(len)) else {
-                vortex_bail!("suffix of {len} bytes is longer than the {size}-byte source");
-            };
+            let offset = size.saturating_sub(u64::from(len));
             let bytes = self
-                .read_at(offset, usize::try_from(len)?, Alignment::none())
+                .read_at(offset, usize::try_from(size - offset)?, Alignment::none())
                 .await?;
             Ok(ReadResult {
                 bytes,

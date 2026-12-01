@@ -310,6 +310,8 @@ pub struct RecordingIo {
     object: ObjectId,
     canned: Mutex<HashMap<u64, Canned>>,
     performed: Mutex<Vec<ByteRead>>,
+    /// The location of each performed read's object.
+    performed_on: Mutex<Vec<Arc<str>>>,
     order: Order,
 }
 
@@ -338,6 +340,7 @@ impl RecordingIo {
             object,
             canned: Mutex::default(),
             performed: Mutex::default(),
+            performed_on: Mutex::default(),
             order,
         }
     }
@@ -361,6 +364,11 @@ impl RecordingIo {
         self.performed.lock().clone()
     }
 
+    /// The location of the object of each read performed, in order.
+    pub fn performed_on(&self) -> Vec<Arc<str>> {
+        self.performed_on.lock().clone()
+    }
+
     /// Performs every read the scheduler forms now, and returns how many.
     pub fn pump(&self) -> usize {
         let mut reads = Vec::new();
@@ -368,6 +376,9 @@ impl RecordingIo {
         self.performed
             .lock()
             .extend(reads.iter().map(|read| read.read));
+        self.performed_on
+            .lock()
+            .extend(reads.iter().map(|read| Arc::clone(&read.identity.location)));
         if matches!(self.order, Order::Lifo) {
             reads.reverse();
         }
