@@ -52,24 +52,15 @@ use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
 
-/// Returns whether a cast from `from` to `to` cannot fail on a non-null value.
-pub fn casts_non_null_values_losslessly(from: &DType, to: &DType) -> bool {
-    match (from, to) {
-        (DType::Primitive(from, _), DType::Primitive(to, _)) => from.casts_losslessly_to(*to),
-        (from, to) => from.as_nullable() == to.as_nullable(),
-    }
-}
-
-/// Returns whether casting from `from` to `to` cannot fail on any non-null value.
+/// Returns whether casting from `from` to `to` cannot fail on any non-null value, assuming a cast
+/// kernel supports the `(from, to)` pair.
 ///
-/// This checks value conversion only; callers casting from a nullable source to a non-nullable
-/// target must still ensure no nulls are present.
+/// This checks value conversion only; callers must ensure the cast is supported (for example via
+/// [`ArrayKernels::supports`](crate::optimizer::kernels::ArrayKernels::supports)) and, when
+/// casting from a nullable source to a non-nullable target, that no nulls are present.
 pub fn cast_is_infallible_for_values(from: &DType, to: &DType) -> bool {
-    if from == to {
+    if from == to || from.as_nullable() == to.as_nullable() {
         return true;
-    }
-    if from.as_nullable() == to.as_nullable() {
-        return supports_nullability_cast(from);
     }
     match (from, to) {
         // Every float target accepts all primitive values (rounding or saturating to infinity);
@@ -88,15 +79,6 @@ pub fn cast_is_infallible_for_values(from: &DType, to: &DType) -> bool {
         // Every native decimal converts to f64 across the full i8 scale range.
         (DType::Decimal(..), DType::Primitive(PType::F64, _)) => true,
         _ => false,
-    }
-}
-
-fn supports_nullability_cast(dtype: &DType) -> bool {
-    match dtype {
-        // Union and Variant canonical cast kernels currently reject casting outright.
-        DType::Union(..) | DType::Variant(_) => false,
-        DType::Extension(ext) => supports_nullability_cast(ext.storage_dtype()),
-        _ => true,
     }
 }
 

@@ -12,8 +12,10 @@ use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
@@ -156,16 +158,26 @@ impl StatDerivation for CastStatDerivation {
         aggregate_fn: &AggregateFnRef,
         session: &VortexSession,
     ) -> Option<BoundExpression> {
+        let scalar_fn = expr.as_scalar()?;
         let input = expr.child(0);
         let target = expr.as_::<Cast>();
         if !is_infallible_stat_cast(input.dtype(), target) {
             return None;
         }
+        let kernels = session.kernels();
+        if !kernels.supports(scalar_fn, std::slice::from_ref(input.dtype())) {
+            return None;
+        }
         if aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>() {
             // Preserve nullability so missing or empty-zone stats stay null rather than failing a
             // cast to a non-nullable target dtype.
-            return stat_expr(input, aggregate_fn, session)
-                .map(|stat| cast(stat, target.as_nullable()));
+            let stat = stat_expr(input, aggregate_fn, session)?;
+            let target_nullable = target.as_nullable();
+            let stat_cast = Cast.bind(target_nullable.clone());
+            if !kernels.supports(&stat_cast, std::slice::from_ref(stat.dtype())) {
+                return None;
+            }
+            return Some(cast(stat, target_nullable));
         }
         // An infallible cast keeps NaNs as NaNs and nulls as nulls. It changes the sum's dtype
         // and the size of each value, so neither carries over from the input.
@@ -1014,7 +1026,7 @@ mod tests {
             None
         );
 
-        // Union and Variant reject outer-nullability casts in their canonical cast kernels.
+        // Types without a canonical cast kernel reject outer-nullability casts.
         let union_variants = UnionVariants::new(
             ["i"].into(),
             vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
@@ -1026,6 +1038,7 @@ mod tests {
                     DType::Union(union_variants.clone(), Nullability::NonNullable),
                 ),
                 ("v", DType::Variant(Nullability::NonNullable)),
+                ("b", DType::FixedSizeBinary(16, Nullability::NonNullable)),
             ]),
             Nullability::NonNullable,
         );
@@ -1041,6 +1054,11 @@ mod tests {
             .bind(&union_scope)?;
         assert_eq!(variant_cast.falsify(&SESSION)?, None);
         assert_eq!(variant_cast.satisfy(&SESSION)?, None);
+
+        let fsb_dtype = DType::FixedSizeBinary(16, Nullability::Nullable);
+        let fsb_cast = is_not_null(cast(col("b"), fsb_dtype)).bind(&union_scope)?;
+        assert_eq!(fsb_cast.falsify(&SESSION)?, None);
+        assert_eq!(fsb_cast.satisfy(&SESSION)?, None);
         Ok(())
     }
 }
