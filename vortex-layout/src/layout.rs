@@ -433,6 +433,9 @@ impl LayoutChildType {
     }
 }
 
+/// The visitor that `visit_layouts` passes down its walk.
+type LayoutVisitor<'a> = dyn FnMut(&[LayoutChildType], &[SegmentId]) -> VortexResult<()> + 'a;
+
 impl dyn DynLayout + '_ {
     /// Returns a cloned erased layout reference.
     pub fn to_layout(&self) -> LayoutRef {
@@ -488,15 +491,16 @@ impl dyn DynLayout + '_ {
     ///
     /// `visit` receives the child types on the way from this layout to the visited one, e.g.
     /// `[Field("a"), Auxiliary("zones")]`, and the segments that the visited layout references
-    /// directly. The path is empty for this layout itself.
+    /// directly. The path is empty for this layout itself. The walk stops at the first error,
+    /// from `visit` or from building a child, and returns it.
     ///
     /// Unlike [`Self::children`] and [`Self::depth_first_traversal`], the walk leaves no child
     /// behind in this layout. So a walk over the layout of a cached footer does not grow it.
     pub fn visit_layouts(
         &self,
-        mut visit: impl FnMut(&[LayoutChildType], &[SegmentId]),
+        mut visit: impl FnMut(&[LayoutChildType], &[SegmentId]) -> VortexResult<()>,
     ) -> VortexResult<()> {
-        visit(&[], &self.segment_ids());
+        visit(&[], &self.segment_ids())?;
         self.visit_children(&mut Vec::new(), &mut visit)
     }
 
@@ -505,7 +509,7 @@ impl dyn DynLayout + '_ {
     fn visit_children(
         &self,
         path: &mut Vec<LayoutChildType>,
-        visit: &mut dyn FnMut(&[LayoutChildType], &[SegmentId]),
+        visit: &mut LayoutVisitor<'_>,
     ) -> VortexResult<()> {
         for slot in 0..self.nslots() {
             // An absent slot, such as the validity of a non-nullable struct, has no type.
@@ -517,9 +521,9 @@ impl dyn DynLayout + '_ {
             // builds no leaf: a column holds one for each chunk. It builds any other child only
             // for its visit, and drops it after the child's subtree.
             if let Some(segment_ids) = self.dyn_leaf_slot_segment_ids(slot) {
-                visit(path, &segment_ids);
+                visit(path, &segment_ids)?;
             } else if let Some(child) = self.dyn_slot_uncached(slot)? {
-                visit(path, &child.segment_ids());
+                visit(path, &child.segment_ids())?;
                 child.visit_children(path, visit)?;
             }
             path.pop();

@@ -66,6 +66,7 @@ impl CompressedFieldSizes {
                     }
                 }
             }
+            Ok(())
         })?;
 
         for (segment_id, path) in attribution {
@@ -255,6 +256,7 @@ mod tests {
             let mut visits = Vec::new();
             root.visit_layouts(|path, segment_ids| {
                 visits.push((path.to_vec(), segment_ids.to_vec()));
+                Ok(())
             })?;
 
             let mut expected = vec![(Vec::new(), root.segment_ids())];
@@ -290,7 +292,7 @@ mod tests {
         };
 
         assert!(!holds_child()?, "a reopened footer holds no child");
-        root.visit_layouts(|_, _| {})?;
+        root.visit_layouts(|_, _| Ok(()))?;
         assert!(!holds_child()?, "the walk left a child in the footer");
 
         // The check sees the child that `children` leaves behind.
