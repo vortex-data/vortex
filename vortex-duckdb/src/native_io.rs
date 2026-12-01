@@ -105,6 +105,10 @@ pub(crate) struct NativeIoStats {
     pub blocked_on_latch: AtomicU64,
     /// Latch tasks that gave up after [`LATCH_WAIT`] without being woken.
     pub latch_timeouts: AtomicU64,
+    /// Files open through DuckDB's file system now.
+    pub open_files: AtomicU64,
+    /// The most files open through DuckDB's file system at once.
+    pub peak_open_files: AtomicU64,
 }
 
 pub(crate) static NATIVE_IO_STATS: LazyLock<NativeIoStats> = LazyLock::new(Default::default);

@@ -3,29 +3,36 @@
 
 //! Reading objects through a DuckDB client context's file system.
 
+use std::collections::VecDeque;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::io::request::ByteRead;
 use vortex::io::request::ReadResult;
-use vortex_utils::aliases::hash_map::HashMap;
 
+use super::NATIVE_IO_STATS;
 use super::ObjectReader;
 use super::read_with;
 use crate::cpp;
 use crate::duckdb::check_vx_error;
 
+/// The most handles a query keeps open between reads.
+const MAX_IDLE_FILES: usize = 64;
+
 /// Reads objects through the file system of one query's client context, which outlives every
 /// read of the query.
 ///
 /// Each read takes an idle handle of its object, or opens one, so no handle serves two reads at
-/// once. Handles are kept, for later reads of their object, until the query ends.
+/// once. A handle is kept for a later read of its object, up to [`MAX_IDLE_FILES`] across all
+/// objects, the least recently used closing first, so a scan of many files holds few open.
 pub(crate) struct DuckDbFileSystem {
     client_context: ClientContextPtr,
-    idle: Mutex<HashMap<Arc<str>, Vec<FsFile>>>,
+    /// Idle handles, the least recently used first.
+    idle: Mutex<VecDeque<(Arc<str>, FsFile)>>,
 }
 
 impl DuckDbFileSystem {
@@ -42,23 +49,26 @@ impl DuckDbFileSystem {
     }
 
     fn take(&self, location: &str) -> VortexResult<FsFile> {
-        if let Some(file) = self
-            .idle
-            .lock()
-            .get_mut(location)
-            .and_then(|idle| idle.pop())
-        {
-            return Ok(file);
+        let idle = {
+            let mut idle = self.idle.lock();
+            idle.iter()
+                .rposition(|(path, _)| &**path == location)
+                .and_then(|at| idle.remove(at))
+        };
+        match idle {
+            Some((_, file)) => Ok(file),
+            None => FsFile::open(self.client_context.0, location),
         }
-        FsFile::open(self.client_context.0, location)
     }
 
     fn give_back(&self, location: &str, file: FsFile) {
-        self.idle
-            .lock()
-            .entry(Arc::from(location))
-            .or_default()
-            .push(file);
+        let closed = {
+            let mut idle = self.idle.lock();
+            idle.push_back((Arc::from(location), file));
+            (idle.len() > MAX_IDLE_FILES).then(|| idle.pop_front())
+        };
+        // Closing a file can take I/O, so it happens outside the lock.
+        drop(closed);
     }
 }
 
@@ -106,6 +116,10 @@ impl FsFile {
         if file.is_null() {
             vortex_bail!("DuckDB could not open {location}");
         }
+        let open = NATIVE_IO_STATS.open_files.fetch_add(1, Ordering::Relaxed) + 1;
+        NATIVE_IO_STATS
+            .peak_open_files
+            .fetch_max(open, Ordering::Relaxed);
         Ok(Self(file))
     }
 
@@ -135,5 +149,6 @@ impl FsFile {
 impl Drop for FsFile {
     fn drop(&mut self) {
         unsafe { cpp::duckdb_vx_fs_close(self.0) };
+        NATIVE_IO_STATS.open_files.fetch_sub(1, Ordering::Relaxed);
     }
 }

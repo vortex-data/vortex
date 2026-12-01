@@ -65,6 +65,14 @@ pub(crate) use spatial_loader::load_spatial;
 
 #[cfg(test)]
 mod native_io_test;
+/// Serializes the tests that switch the process-wide scan mode, so one test's mode never leaks
+/// into another's queries.
+#[cfg(test)]
+pub(crate) fn lock_scan_mode() -> parking_lot::MutexGuard<'static, ()> {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    LOCK.lock()
+}
+
 #[cfg(test)]
 mod s3_test;
 #[cfg(all(test, duckdb_release))]
