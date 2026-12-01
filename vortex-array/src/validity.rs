@@ -38,6 +38,7 @@ use crate::patches::Patches;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
+use crate::stats::Stat;
 
 /// Validity information for an array.
 #[derive(Clone)]
@@ -409,30 +410,35 @@ impl Validity {
 
     /// Convert into a non-nullable variant, computing statistics if necessary.
     ///
-    /// Returns `None` when the array contains invalid values (so the cast cannot be performed),
-    /// either because it is [`Validity::AllInvalid`] or because the validity array's minimum is
-    /// `false`.
+    /// Returns `Ok(None)` when the array contains invalid values (so the cast cannot be
+    /// performed), either because it is [`Validity::AllInvalid`] or because the validity array's
+    /// minimum is `false`.
+    ///
+    /// Returns `Err` when the validity array fails to execute. A lazy validity array can fail,
+    /// for example when it holds a cast of a null value to a non-nullable type.
     ///
     /// The result depends on the statistics of the validity array, which can come from untrusted
     /// input. An encoding must not depend on this result for memory safety. An encoding that does
     /// not validate the values at null rows, such as `VarBin`, must read the validity values
     /// itself before it makes those rows valid.
     #[inline]
-    pub fn into_non_nullable(self, len: usize, ctx: &mut ExecutionCtx) -> Option<Validity> {
+    pub fn into_non_nullable(
+        self,
+        len: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Validity>> {
         match self {
-            _ if len == 0 => Some(Validity::NonNullable),
-            Self::NonNullable => Some(Self::NonNullable),
-            Self::AllValid => Some(Self::NonNullable),
-            Self::AllInvalid => None,
+            _ if len == 0 => Ok(Some(Validity::NonNullable)),
+            Self::NonNullable => Ok(Some(Self::NonNullable)),
+            Self::AllValid => Ok(Some(Self::NonNullable)),
+            Self::AllInvalid => Ok(None),
             Self::Array(is_valid) => {
-                is_valid
+                let min = is_valid
                     .statistics()
-                    .compute_min::<bool>(ctx)
-                    .vortex_expect("validity array must support min")
-                    .then(|| {
-                        // min true => all true
-                        Self::NonNullable
-                    })
+                    .compute_stat(Stat::Min, ctx)?
+                    .vortex_expect("validity array must support min");
+                // min true => all true
+                Ok(bool::try_from(&min)?.then_some(Self::NonNullable))
             }
         }
     }
@@ -476,7 +482,7 @@ impl Validity {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Validity> {
         match nullability {
-            Nullability::NonNullable => self.into_non_nullable(len, ctx).ok_or_else(|| {
+            Nullability::NonNullable => self.into_non_nullable(len, ctx)?.ok_or_else(|| {
                 vortex_err!("Cannot cast array with invalid values to non-nullable type.")
             }),
             Nullability::Nullable => Ok(self.into_nullable()),

@@ -78,20 +78,24 @@ impl CastKernel for VarBinView {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
     use crate::arrays::VarBinViewArray;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::compute::conformance::cast::test_cast_conformance;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -136,6 +140,31 @@ mod tests {
             .cast(non_nullable_source)
             .and_then(|a| a.execute::<Canonical>(&mut ctx).map(|c| c.into_array()));
         assert!(result.is_err(), "Expected error, got: {result:?}");
+    }
+
+    /// Regression test for <https://github.com/vortex-data/vortex/issues/12513>: a lazy validity
+    /// array that fails to execute must turn a cast to non-nullable into an error, not a panic.
+    #[test]
+    fn cast_to_non_nullable_propagates_validity_error() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // Executing this lazy cast fails because the source holds a null.
+        let validity = BoolArray::from_iter([Some(true), None, Some(true)])
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let values = VarBinViewArray::from_iter_str(["a", "b", "c"]);
+        let varbin = VarBinViewArray::new_handle(
+            values.views_handle().clone(),
+            Arc::clone(values.data_buffers()),
+            DType::Utf8(Nullability::Nullable),
+            Validity::Array(validity),
+        );
+
+        let result = varbin
+            .into_array()
+            .cast(DType::Utf8(Nullability::NonNullable))?
+            .execute::<Canonical>(&mut ctx);
+        assert!(result.is_err(), "Expected error, got: {result:?}");
+        Ok(())
     }
 
     #[rstest]
