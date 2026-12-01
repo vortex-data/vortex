@@ -75,6 +75,9 @@ use crate::footer::MAX_METADATA_KEY_BYTES;
 use crate::footer::MAX_METADATA_SEGMENTS;
 use crate::segments::writer::BufferedSegmentSink;
 
+/// Default limit on in-progress compression and segment-write bytes per file write (128 MiB).
+const DEFAULT_BACKPRESSURE_LIMIT: u64 = 128 * 1024 * 1024;
+
 /// Configure a new writer, which can eventually be used to write an [`ArrayStream`] into a sink
 /// that implements [`VortexWrite`].
 ///
@@ -115,7 +118,7 @@ impl VortexWriteOptions {
         VortexWriteOptions {
             strategy: None,
             disable_editions: false,
-            backpressure: Backpressure::new(),
+            backpressure: Backpressure::with_limit(DEFAULT_BACKPRESSURE_LIMIT),
             session,
             exclude_dtype: false,
             file_statistics: FileStatsSelection::new(),
@@ -150,10 +153,10 @@ impl VortexWriteOptions {
         self
     }
 
-    /// Use `backpressure` as the byte accounting and the limit of the write.
+    /// Use `backpressure` as the byte accounting and in-progress limit of the write.
     ///
-    /// The write takes the next chunk from its input only while the held bytes are below the
-    /// limit of `backpressure`, or while no work is in progress. See [`Backpressure`].
+    /// By default, a write waits while 128 MiB or more are in progress. Pass
+    /// [`Backpressure::with_limit`] for a custom limit or [`Backpressure::new`] for no limit.
     pub fn with_backpressure(mut self, backpressure: Backpressure) -> Self {
         self.backpressure = backpressure;
         self
@@ -380,14 +383,20 @@ impl VortexWriteOptions {
 
         let (mut ptr, eof) = SequenceId::root().split();
 
-        // Take a chunk from the input only while the held bytes are below the limit. The second
-        // check uses the counts of the time after the wait for the chunk.
+        // Take a chunk from the input only while the bytes in progress are below the limit. The
+        // second check uses the counts from after the wait for the chunk while keeping it counted
+        // as pending.
         let stream = unfold(
             (stream, self.backpressure.clone()),
             |(mut stream, backpressure)| async move {
                 backpressure.ready().await;
                 let chunk = stream.next().await?;
+                let pending = chunk
+                    .as_ref()
+                    .ok()
+                    .map(|array| backpressure.reserve_pending(array.nbytes()));
                 backpressure.ready().await;
+                drop(pending);
                 Some((chunk, (stream, backpressure)))
             },
         );
@@ -428,14 +437,9 @@ impl VortexWriteOptions {
         let mut write = Cursor::new(self.backpressure.track_output(write));
         write.write_all(ByteBuffer::copy_from(MAGIC_BYTES)).await?;
 
-        // Create a channel to send buffers from the segment sink to the output stream.
-        let (send, recv_stream) = bounded(1);
-
-        let segments = Arc::new(BufferedSegmentSink::new(
-            send,
-            write.position(),
-            self.backpressure.clone(),
-        ));
+        let (segments, mut recv_stream) =
+            BufferedSegmentSink::new(write.position(), self.backpressure.clone());
+        let segments = Arc::new(segments);
 
         // We spawn the layout future so it is driven in the background while we write the
         // buffer stream, so we don't need to poll it until all buffers have been drained.
@@ -454,15 +458,17 @@ impl VortexWriteOptions {
             Ok::<_, VortexError>((layout, segments.segment_specs()))
         });
 
-        // Flush buffers as they arrive
-        pin_mut!(recv_stream);
-        while let Some(segment_buffer) = recv_stream.next().await {
-            let (buffer, reservation) = segment_buffer.into_parts();
-            if !buffer.is_empty() {
-                write.write_all(buffer).await?;
+        // Flush segments in sequence order as they arrive.
+        while let Some(segment) = recv_stream.next().await {
+            let (buffers, reservation) = segment.into_parts();
+            for buffer in buffers {
+                if !buffer.is_empty() {
+                    write.write_all(buffer).await?;
+                }
             }
 
-            // The bytes are in the bytes written now, so they stop counting as buffered.
+            // The bytes are in the bytes written now, so they stop counting as buffered and in
+            // progress.
             drop(reservation);
         }
 
@@ -523,8 +529,9 @@ impl VortexWriteOptions {
     /// Create a push-based [`Writer`] that can be used to incrementally write arrays to the file.
     ///
     /// The write runs in a task on the session's runtime, so `write` receives buffers between
-    /// pushes while that runtime runs tasks. The writer counts only the bytes it holds, so `write`
-    /// must bound its own buffers by waiting in [`VortexWrite::write_all`].
+    /// pushes while that runtime runs tasks. When `write` bounds its own buffers by waiting in
+    /// [`VortexWrite::write_all`], queued segments count as work in progress on the writer's
+    /// [`Backpressure`] limit and slow further pushes.
     ///
     /// Each pushed chunk must have dtype `dtype`. Call [`Writer::finish`] to close the input
     /// stream, flush remaining buffers, and receive the [`WriteSummary`] and `write`.
@@ -565,9 +572,9 @@ impl VortexWriteOptions {
         });
 
         Writer {
-            arrays: Some(arrays_send),
-            task,
             abort: Some(abort),
+            task,
+            arrays: Some(arrays_send),
             terminal_error: None,
             backpressure,
             deferred_metadata,
@@ -712,15 +719,16 @@ type QueuedArray = (VortexResult<ArrayRef>, BackpressureReservation);
 /// An async API for writing Vortex files.
 ///
 /// The write runs in a task on the session's runtime. Dropping the writer before
-/// [`Self::finish`] cancels the write. The writer and the futures of [`Self::push`],
-/// [`Self::push_stream`] and [`Self::finish`] are `Send` when `W` is `Send`.
+/// [`Self::finish`] cancels the write. The writer and the futures of [`Self::ready`],
+/// [`Self::push`], [`Self::push_stream`], [`Self::abort`] and [`Self::finish`] are `Send` when
+/// `W` is `Send`.
 pub struct Writer<W> {
-    // The input channel for sending arrays to the write task.
-    arrays: Option<Sender<QueuedArray>>,
+    // Cancel the write before closing its input, including on implicit drop.
+    abort: Option<oneshot::Sender<()>>,
     // The write task that ultimately produces the footer and gives back the sink.
     task: Task<VortexResult<(WriteSummary, W)>>,
-    // Aborts the write task when it is dropped.
-    abort: Option<oneshot::Sender<()>>,
+    // The input channel for sending arrays to the write task.
+    arrays: Option<Sender<QueuedArray>>,
     // The first terminal error observed from the write task.
     terminal_error: Option<VortexError>,
     // The byte accounting shared with the write task and the layout strategies.
@@ -736,18 +744,31 @@ impl<W> Writer<W> {
         &self.backpressure
     }
 
-    /// Waits until the work in progress of the write is below the limit of its [`Backpressure`].
+    /// Waits until the bytes in progress fall below the limit of [`Self::backpressure`], or
+    /// returns immediately if the write task has already stopped.
     ///
     /// A caller can wait here before it produces the next chunk, so that it does not hold a chunk
     /// while the writer is full.
-    pub async fn ready(&self) {
-        self.backpressure.ready().await
+    pub fn ready(&self) -> impl Future<Output = ()> + Send + use<W> {
+        let stopped = self.terminal_error.is_some();
+        let arrays = self.arrays.clone();
+        let backpressure = self.backpressure.clone();
+
+        async move {
+            let Some(arrays) = arrays.filter(|_| !stopped) else {
+                return;
+            };
+            let ready_fut = backpressure.ready();
+            let closed_fut = arrays.closed();
+            pin_mut!(ready_fut, closed_fut);
+            drop(select(ready_fut, closed_fut).await);
+        }
     }
 
     /// Push a new chunk into the writer.
     ///
-    /// Waits while the input queue of the write task is full. The write task takes chunks from
-    /// the queue only while the held bytes are below the limit of the [`Backpressure`].
+    /// Waits while the bytes in progress are at or above the [`Backpressure`] limit or while the
+    /// input queue of the write task is full.
     pub async fn push(&mut self, chunk: ArrayRef) -> VortexResult<()> {
         let bytes = chunk.nbytes();
         self.send(Ok(chunk), bytes).await
@@ -782,10 +803,6 @@ impl<W> Writer<W> {
         self.backpressure.estimated_size()
     }
 
-    /// Finish writing the Vortex file, flushing any remaining buffers.
-    ///
-    /// Returns the new file's summary and the sink. The write flushes the sink but does not shut
-    /// it down.
     /// Cancel the write without a footer and without a flush of the sink, and wait until the
     /// write task stops.
     pub async fn abort(mut self) {
@@ -796,6 +813,10 @@ impl<W> Writer<W> {
         drop(poll_fn(|cx| self.task.poll_join(cx)).await);
     }
 
+    /// Finish writing the Vortex file, flushing any remaining buffers.
+    ///
+    /// Returns the new file's summary and the sink. The write flushes the sink but does not shut
+    /// it down.
     pub async fn finish(mut self) -> VortexResult<(WriteSummary, W)> {
         if let Some(err) = self.terminal_error.take() {
             return Err(err);
@@ -827,6 +848,16 @@ impl<W> Writer<W> {
 
         let reservation = self.backpressure.reserve_pending(bytes);
         let arrays = self.arrays.as_ref().vortex_expect("missing arrays sender");
+
+        {
+            let ready_fut = self.backpressure.ready();
+            let closed_fut = arrays.closed();
+            pin_mut!(ready_fut, closed_fut);
+            if matches!(select(ready_fut, closed_fut).await, Either::Right(_)) {
+                drop(reservation);
+                return Err(self.record_task_error().await);
+            }
+        }
 
         // The write task closes the channel only when it stops before `finish`.
         if arrays.send((chunk, reservation)).await.is_err() {
@@ -950,6 +981,9 @@ impl WriteSummary {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::marker::PhantomData;
+
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VTable;
@@ -1156,19 +1190,42 @@ mod tests {
         write_options_with_keys(&[]).validate_metadata()
     }
 
-    /// Callers hold a `Writer` inside `Send` futures; this only compiles while that holds.
+    struct NonSyncWrite(Vec<u8>, PhantomData<Cell<()>>);
+
+    impl VortexWrite for NonSyncWrite {
+        fn write_all<B: IoBuf>(&mut self, buffer: B) -> impl Future<Output = io::Result<B>> + Send {
+            VortexWrite::write_all(&mut self.0, buffer)
+        }
+
+        fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+            VortexWrite::flush(&mut self.0)
+        }
+
+        fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+            VortexWrite::shutdown(&mut self.0)
+        }
+    }
+
+    /// Callers hold a `Writer` inside `Send` futures, including with `Send + !Sync` sinks such as
+    /// `ObjectStoreWrite`; this only compiles while that holds.
     #[tokio::test]
     async fn writer_and_its_futures_are_send() {
         fn assert_send<T: Send>(_: &T) {}
 
+        let open = |dtype| {
+            VortexSession::empty()
+                .with_tokio()
+                .write_options()
+                .writer(NonSyncWrite(Vec::new(), PhantomData), dtype)
+        };
+
         let array = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
-        let mut writer = VortexSession::empty()
-            .with_tokio()
-            .write_options()
-            .writer(Vec::<u8>::new(), array.dtype().clone());
+        let mut writer = open(array.dtype().clone());
         assert_send(&writer);
+        assert_send(&writer.ready());
         assert_send(&writer.push(array.clone()));
         assert_send(&writer.push_stream(ArrayStreamExt::boxed(array.to_array_stream())));
         assert_send(&writer.finish());
+        assert_send(&open(array.dtype().clone()).abort());
     }
 }

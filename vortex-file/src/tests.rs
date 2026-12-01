@@ -2314,22 +2314,23 @@ async fn test_full_backpressure_limit_stops_the_input() -> VortexResult<()> {
         .writer(ByteBufferMut::empty(), chunk.dtype().clone());
     assert!(writer.ready().now_or_never().is_none());
 
-    // The first chunk waits in the input queue. The write task does not take it, so the second
-    // push cannot complete.
-    writer.push(chunk.clone()).await?;
+    // Push waits immediately while the in-progress bytes are at the limit, counting the waiting
+    // chunk as pending until room opens.
     {
-        let mut second = pin!(writer.push(chunk.clone()));
+        let mut first = pin!(writer.push(chunk.clone()));
         for _ in 0..16 {
-            assert!(poll!(second.as_mut()).is_pending());
+            assert!(poll!(first.as_mut()).is_pending());
+            assert_eq!(budget.pending_bytes(), chunk.nbytes());
             tokio::task::yield_now().await;
         }
 
         drop(other_work);
-        tokio::time::timeout(Duration::from_secs(10), second)
+        tokio::time::timeout(Duration::from_secs(10), first)
             .await
             .map_err(|_| vortex_err!("the push did not complete after the limit had room"))??;
     }
 
+    writer.push(chunk).await?;
     let (summary, _) = tokio::time::timeout(Duration::from_secs(10), writer.finish())
         .await
         .map_err(|_| vortex_err!("the write did not finish"))??;
@@ -4145,9 +4146,11 @@ mod writer_terminal_error_tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
+    use futures::FutureExt;
     use futures::StreamExt;
     use futures::poll;
     use futures::stream;
+    use parking_lot::Mutex;
     use tokio::sync::Semaphore;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
@@ -4155,6 +4158,7 @@ mod writer_terminal_error_tests {
     use vortex_array::stream::ArrayStreamAdapter;
     use vortex_array::stream::ArrayStreamExt;
     use vortex_buffer::Buffer;
+    use vortex_buffer::ByteBufferMut;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_io::Backpressure;
@@ -4164,6 +4168,7 @@ mod writer_terminal_error_tests {
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 
     use super::SESSION;
+    use crate::OpenOptionsSessionExt;
     use crate::WriteOptionsSessionExt;
 
     fn make_chunk(values: &[u32]) -> VortexResult<ArrayRef> {
@@ -4253,10 +4258,61 @@ mod writer_terminal_error_tests {
         .await
         .map_err(|_| vortex_err!("the segment did not count as work in progress"))?;
 
-        // The write task holds the second chunk at the gate and the third chunk waits in the
-        // input queue. So the fourth push cannot complete until the sink takes the segment.
+        // Once the first segment waits in the sink at the limit, the very next push waits until
+        // the sink accepts data.
+        {
+            let mut second = pin!(writer.push(chunk));
+            for _ in 0..16 {
+                assert!(poll!(second.as_mut()).is_pending());
+                tokio::task::yield_now().await;
+            }
+
+            permits.add_permits(Semaphore::MAX_PERMITS / 2);
+            tokio::time::timeout(Duration::from_secs(10), second)
+                .await
+                .map_err(|_| vortex_err!("the push did not complete after the sink took data"))??;
+        }
+
+        let (summary, _) = tokio::time::timeout(Duration::from_secs(10), writer.finish())
+            .await
+            .map_err(|_| vortex_err!("the write did not finish"))??;
+        assert_eq!(summary.row_count(), 2 * 1024);
+        assert_eq!(budget.in_progress_bytes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_default_backpressure_limit_stops_pushes_to_slow_sink() -> VortexResult<()> {
+        const CHUNK_U32S: usize = 16 * 1024 * 1024;
+
+        // Each chunk is 64 MiB, so two segments in the sink queue reach the 128 MiB default limit.
+        let chunk = Buffer::<u32>::zeroed(CHUNK_U32S).into_array();
+        let permits = Arc::new(Semaphore::new(1));
+
+        let mut writer = SESSION
+            .write_options()
+            .with_strategy(Arc::new(ChunkedLayoutStrategy::new(
+                FlatLayoutStrategy::default(),
+            )))
+            .writer(
+                GatedWrite {
+                    permits: Arc::clone(&permits),
+                },
+                chunk.dtype().clone(),
+            );
+        let backpressure = writer.backpressure().clone();
+
         writer.push(chunk.clone()).await?;
         writer.push(chunk.clone()).await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while backpressure.in_progress_bytes() < 128 * 1024 * 1024 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| vortex_err!("queued segments did not reach the default limit"))?;
+        assert!(writer.ready().now_or_never().is_none());
+
         {
             let mut third = pin!(writer.push(chunk));
             for _ in 0..16 {
@@ -4273,8 +4329,8 @@ mod writer_terminal_error_tests {
         let (summary, _) = tokio::time::timeout(Duration::from_secs(10), writer.finish())
             .await
             .map_err(|_| vortex_err!("the write did not finish"))??;
-        assert_eq!(summary.row_count(), 4 * 1024);
-        assert_eq!(budget.in_progress_bytes(), 0);
+        assert_eq!(summary.row_count(), (3 * CHUNK_U32S) as u64);
+        assert_eq!(backpressure.in_progress_bytes(), 0);
         Ok(())
     }
 
@@ -4367,6 +4423,51 @@ mod writer_terminal_error_tests {
         Ok(())
     }
 
+    struct SharedBufWrite(Arc<Mutex<ByteBufferMut>>);
+
+    impl VortexWrite for SharedBufWrite {
+        async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
+            self.0.lock().extend_from_slice(buffer.as_slice());
+            Ok(buffer)
+        }
+
+        async fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_writer_drop_cancels_without_writing_footer() -> VortexResult<()> {
+        let chunk = make_chunk(&[1, 2, 3])?;
+        for _ in 0..32 {
+            let written = Arc::new(Mutex::new(ByteBufferMut::empty()));
+            let mut writer = SESSION
+                .write_options()
+                .writer(SharedBufWrite(Arc::clone(&written)), chunk.dtype().clone());
+            writer.push(chunk.clone()).await?;
+            drop(writer);
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while Arc::strong_count(&written) > 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .map_err(|_| vortex_err!("dropped writer did not release its sink"))?;
+
+            let bytes = written.lock().clone().freeze();
+            assert!(
+                SESSION.open_options().open_buffer(bytes).is_err(),
+                "dropping a writer without finish must not produce a valid file"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_writer_push_replays_terminal_error() -> VortexResult<()> {
         let chunk = make_chunk(&[1, 2, 3])?;
@@ -4395,6 +4496,25 @@ mod writer_terminal_error_tests {
                 .contains(msg)
         );
         let calls_after_failure = write_calls.load(Ordering::SeqCst);
+
+        // `ready` and `push` must not block once the write task has failed, even if external work
+        // holds the backpressure limit.
+        let budget = Backpressure::with_limit(1);
+        let _held = budget.reserve_buffered(1).in_progress();
+        let mut failing_under_limit = SESSION
+            .write_options()
+            .with_backpressure(budget)
+            .writer(
+                FailingWrite {
+                    write_calls: Arc::new(AtomicUsize::new(0)),
+                    message: msg,
+                },
+                dtype.clone(),
+            );
+        tokio::time::timeout(Duration::from_secs(2), failing_under_limit.ready())
+            .await
+            .map_err(|_| vortex_err!("ready hung after the write task failed"))?;
+        expect_replayed(failing_under_limit.push(chunk.clone()), msg).await;
 
         expect_replayed(writer.push(chunk.clone()), msg).await;
         assert_eq!(write_calls.load(Ordering::SeqCst), calls_after_failure);

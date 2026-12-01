@@ -36,18 +36,15 @@ const DEFAULT_COMPRESSION_RATIO: f64 = 1.0;
 ///
 /// # Limit
 ///
-/// The limit applies to the held bytes: all the buffered bytes, the chunks in compression, and
-/// the bytes that the output did not store yet. See [`Self::held_bytes`].
+/// The limit applies to work in progress: work that completes without more input, such as a chunk
+/// in compression or a segment whose turn to be written came. See [`Self::in_progress_bytes`]. A
+/// holder marks a reservation with [`BackpressureReservation::in_progress`]; bytes that can wait
+/// for more input must not be marked.
 ///
-/// Some of the held bytes are work in progress: work that completes without more input, such as
-/// a chunk in compression or a segment whose turn to be written came. A holder marks them with
-/// [`BackpressureReservation::in_progress`]. Bytes that can wait for more input must not be
-/// marked.
-///
-/// A write takes the next chunk from its input while the held bytes are below the limit, see
-/// [`Self::ready`]. It also takes a chunk when no work is in progress, because then only more
-/// input can release the held bytes. Thus the held bytes can go above the limit, for example
-/// while a dictionary layout holds back the segments that follow it.
+/// A write takes the next chunk from its input while [`Self::in_progress_bytes`] is below the
+/// limit; see [`Self::ready`]. Because the limit is at least one byte, a write with no work in
+/// progress always admits the next chunk, even while a layout holds buffered bytes waiting for
+/// later input.
 ///
 /// Clones share the same counts, so a handle can be captured before the write begins and polled
 /// while it runs.
@@ -57,11 +54,10 @@ pub struct Backpressure {
     scope: Arc<Scope>,
 }
 
-/// A limit, and the held bytes and the bytes in progress of one write.
+/// A limit and the bytes in progress of one write.
 #[derive(Debug)]
 struct Limit {
     limit: u64,
-    held: AtomicU64,
     in_progress: AtomicU64,
     waiters: Mutex<Vec<Waker>>,
 }
@@ -129,27 +125,17 @@ impl Limit {
         Self {
             // A limit of zero would never admit a chunk.
             limit: limit.max(1),
-            held: AtomicU64::new(0),
             in_progress: AtomicU64::new(0),
             waiters: Mutex::new(Vec::new()),
         }
     }
 
-    fn is_below(&self) -> bool {
-        self.held.load(Ordering::Acquire) < self.limit
-    }
-
-    fn is_idle(&self) -> bool {
-        self.in_progress.load(Ordering::Acquire) == 0
-    }
-
     fn has_room(&self) -> bool {
-        self.is_below() || self.is_idle()
+        self.in_progress.load(Ordering::Acquire) < self.limit
     }
 
-    fn release(&self, held: u64, in_progress: u64) {
-        self.held.fetch_sub(held, Ordering::AcqRel);
-        self.in_progress.fetch_sub(in_progress, Ordering::AcqRel);
+    fn release(&self, bytes: u64) {
+        self.in_progress.fetch_sub(bytes, Ordering::AcqRel);
         if !self.has_room() {
             return;
         }
@@ -173,8 +159,7 @@ impl Backpressure {
         Self::with_limit(u64::MAX)
     }
 
-    /// Creates the accounting of a write that waits while it holds `limit` or more bytes and some
-    /// of them are in progress.
+    /// Creates the accounting of a write that waits while `limit` or more bytes are in progress.
     pub fn with_limit(limit: u64) -> Self {
         let scope = Arc::new(Scope::default());
 
@@ -229,11 +214,6 @@ impl Backpressure {
             .iter()
             .map(|scope| scope.pending.load(Ordering::Relaxed))
             .sum()
-    }
-
-    /// Returns the bytes that count on the limit.
-    pub fn held_bytes(&self) -> u64 {
-        self.write.limit.held.load(Ordering::Acquire)
     }
 
     /// Returns the bytes of the work in progress.
@@ -316,11 +296,10 @@ impl Backpressure {
     /// Counts `bytes` as buffered until the returned reservation is dropped.
     pub fn reserve_buffered(&self, bytes: u64) -> BackpressureReservation {
         self.write.buffered.fetch_add(bytes, Ordering::Relaxed);
-        self.write.limit.held.fetch_add(bytes, Ordering::AcqRel);
         self.reservation(State::Buffered, bytes)
     }
 
-    /// Waits until the held bytes are below the limit, or no work is in progress.
+    /// Waits until [`Self::in_progress_bytes`] falls below the limit.
     pub async fn ready(&self) {
         let limit = &self.write.limit;
 
@@ -330,14 +309,12 @@ impl Backpressure {
             }
 
             let mut waiters = limit.waiters.lock();
-            if !waiters.iter().any(|waiter| waiter.will_wake(cx.waker())) {
-                waiters.push(cx.waker().clone());
-            }
-            drop(waiters);
-
-            // A release between the first check and the registration did not see this waker.
+            // A release before the lock was acquired did not see this waker.
             if limit.has_room() {
                 return Poll::Ready(());
+            }
+            if !waiters.iter().any(|waiter| waiter.will_wake(cx.waker())) {
+                waiters.push(cx.waker().clone());
             }
 
             Poll::Pending
@@ -381,12 +358,11 @@ impl BackpressureReservation {
     /// Call this only for work that completes without more input. See [`Backpressure`].
     pub fn in_progress(mut self) -> Self {
         if !self.in_progress {
-            let limit = &self.backpressure.write.limit;
-            // Buffered bytes are held from the time of their reservation.
-            if !matches!(self.state, State::Buffered) {
-                limit.held.fetch_add(self.bytes, Ordering::AcqRel);
-            }
-            limit.in_progress.fetch_add(self.bytes, Ordering::AcqRel);
+            self.backpressure
+                .write
+                .limit
+                .in_progress
+                .fetch_add(self.bytes, Ordering::AcqRel);
             self.in_progress = true;
         }
 
@@ -396,23 +372,23 @@ impl BackpressureReservation {
 
 impl Drop for BackpressureReservation {
     fn drop(&mut self) {
-        let in_progress = if self.in_progress { self.bytes } else { 0 };
-
-        let held = match self.state {
+        match self.state {
             State::Pending => {
-                let pending = &self.backpressure.scope.pending;
-                pending.fetch_sub(self.bytes, Ordering::Relaxed);
-                in_progress
+                self.backpressure
+                    .scope
+                    .pending
+                    .fetch_sub(self.bytes, Ordering::Relaxed);
             }
             State::Buffered => {
-                let buffered = &self.backpressure.write.buffered;
-                buffered.fetch_sub(self.bytes, Ordering::Relaxed);
-                self.bytes
+                self.backpressure
+                    .write
+                    .buffered
+                    .fetch_sub(self.bytes, Ordering::Relaxed);
             }
-        };
+        }
 
-        if held > 0 {
-            self.backpressure.write.limit.release(held, in_progress);
+        if self.in_progress && self.bytes > 0 {
+            self.backpressure.write.limit.release(self.bytes);
         }
     }
 }
@@ -532,35 +508,39 @@ mod tests {
     }
 
     #[test]
-    fn ready_waits_while_the_held_bytes_are_at_the_limit_and_work_is_in_progress() {
+    fn ready_waits_only_while_in_progress_bytes_reach_the_limit() {
         let backpressure = Backpressure::with_limit(10);
         assert!(admits(&backpressure));
 
-        // Pending bytes that are not in progress do not count on the limit.
+        // Pending and buffered bytes waiting for more input do not count toward the limit.
         let _at_rest = backpressure.reserve_pending(100);
-        assert_eq!(backpressure.held_bytes(), 0);
-
-        // Buffered bytes count, but only more input can release them while no work is in
-        // progress.
         let waiting = backpressure.reserve_buffered(12);
-        assert_eq!(backpressure.held_bytes(), 12);
+        assert_eq!(backpressure.in_progress_bytes(), 0);
         assert!(admits(&backpressure));
 
+        // Below the limit, new chunks are still admitted.
         let compressing = backpressure.reserve_pending(6).in_progress();
-        assert_eq!(backpressure.held_bytes(), 18);
         assert_eq!(backpressure.in_progress_bytes(), 6);
+        assert!(admits(&backpressure));
+
+        // Reaching the limit blocks until in-progress work drops below it.
+        let more_compressing = backpressure.reserve_pending(4).in_progress();
+        assert_eq!(backpressure.in_progress_bytes(), 10);
         assert!(!admits(&backpressure));
 
         drop(compressing);
+        assert_eq!(backpressure.in_progress_bytes(), 4);
         assert!(admits(&backpressure));
+        drop(more_compressing);
 
         let writing = waiting.in_progress();
-        assert_eq!(backpressure.held_bytes(), 12);
+        assert_eq!(backpressure.in_progress_bytes(), 12);
         assert!(!admits(&backpressure));
 
         drop(writing);
-        assert_eq!(backpressure.held_bytes(), 0);
+        assert_eq!(backpressure.buffered_bytes(), 0);
         assert_eq!(backpressure.in_progress_bytes(), 0);
+        assert!(admits(&backpressure));
     }
 
     #[tokio::test]

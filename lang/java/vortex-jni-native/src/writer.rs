@@ -3,8 +3,8 @@
 
 //! JNI bindings for the Vortex file writer.
 //!
-//! Writes go through an in-flight queue of at most [`WRITE_CHANNEL_CAPACITY`] pending
-//! batches on the same thread that drives the current-thread runtime.
+//! The file writer queues one pending batch. Its task makes progress while a JNI call drives
+//! the current-thread runtime.
 
 use std::io;
 use std::path::PathBuf;
