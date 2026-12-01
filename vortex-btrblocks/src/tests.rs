@@ -544,10 +544,11 @@ fn test_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
 
 #[test]
 fn test_temporal_avoids_full_storage_compression() -> VortexResult<()> {
+    static TEMPORAL: TemporalScheme = TemporalScheme::v2();
     static PROBE: PrimitiveProbe = PrimitiveProbe::new("test.temporal_probe", PType::I64, false);
     PROBE.reset();
     let comp = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&TemporalScheme)
+        .with_new_scheme(&TEMPORAL)
         .with_new_scheme(&RunEndScheme)
         .with_new_scheme(&PROBE)
         .build();

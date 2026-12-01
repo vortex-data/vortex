@@ -38,6 +38,10 @@ mod tests {
         DateTimeParts::try_from_temporal(temporal, &mut SESSION.create_execution_ctx()).unwrap()
     }
 
+    fn dtp_v2_from_temporal(temporal: TemporalArray) -> DateTimePartsArray {
+        DateTimeParts::try_from_temporal_v2(temporal, &mut SESSION.create_execution_ctx()).unwrap()
+    }
+
     #[rstest]
     // Basic datetime arrays
     #[case::datetime_seconds(dtp_from_temporal(TemporalArray::new_timestamp(
@@ -59,6 +63,32 @@ mod tests {
         buffer![0i64, 86400000000000].into_array(),
         TimeUnit::Nanoseconds,
         Some("UTC".into()),
+    )))]
+    // Scaled subseconds & Time arrays (v2)
+    #[case::datetime_nullable_scaled(dtp_v2_from_temporal(TemporalArray::new_timestamp(
+        PrimitiveArray::from_option_iter([
+            Some(0i64),
+            None,
+            Some(86_400_500_000),
+            Some(-1_250_000),
+            None,
+        ]).into_array(),
+        TimeUnit::Microseconds,
+        Some("UTC".into()),
+    )))]
+    #[case::time_millis(dtp_v2_from_temporal(TemporalArray::new_time(
+        buffer![0i32, 3_600_500, 43_200_123, 86_399_999].into_array(),
+        TimeUnit::Milliseconds,
+    )))]
+    #[case::time_nullable_nanos_scaled_1m(dtp_v2_from_temporal(TemporalArray::new_time(
+        PrimitiveArray::from_option_iter([
+            Some(0i64),
+            None,
+            Some(3_600_500_000_000),
+            Some(43_200_123_000_000),
+            None,
+        ]).into_array(),
+        TimeUnit::Nanoseconds,
     )))]
     // Nullable arrays
     #[case::datetime_nullable_seconds(dtp_from_temporal(TemporalArray::new_timestamp(
