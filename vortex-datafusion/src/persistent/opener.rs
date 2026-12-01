@@ -59,7 +59,6 @@ use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex::layout::scan::v2::partition_row_range;
-use vortex::layout::segments::SegmentSource;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
 use vortex::scalar_fn::builtin::compare::Compare;
@@ -123,12 +122,6 @@ pub(crate) struct VortexOpener {
     /// To save on the overhead of reparsing FlatBuffers and rebuilding the layout tree, we cache
     /// a file reader the first time we read a file.
     pub layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
-    /// Shared V2 segment sources keyed by file path.
-    ///
-    /// Partitions of one file read through one source, so a chunk straddling a partition
-    /// boundary and the file's metadata segments are read once, as they are for V1 through the
-    /// shared layout reader.
-    pub segment_sources: Arc<DashMap<Path, Weak<dyn SegmentSource>>>,
     /// The V2 scan cache each open file's partitions share: its lowered layout, filter and
     /// projection plans, pruned zones and dictionary values, built once per file.
     pub scan_caches: Arc<DashMap<Path, WeakScanCache>>,
@@ -279,7 +272,6 @@ impl FileOpener for VortexOpener {
         let unified_file_schema = Arc::clone(self.table_schema.file_schema());
         let limit = self.limit;
         let layout_readers = Arc::clone(&self.layout_readers);
-        let segment_sources = Arc::clone(&self.segment_sources);
         let scan_caches = Arc::clone(&self.scan_caches);
         let natural_splits = Arc::clone(&self.natural_splits);
         let file_schemas = Arc::clone(&self.file_schemas);
@@ -550,12 +542,9 @@ impl FileOpener for VortexOpener {
                 .map(|limit| (limit, Arc::clone(&output_schema)));
             let map_batch = move |chunk| to_record_batch(chunk, &stream_target_field, &session);
             let stream = if scan_v2 {
+                // Partitions of one file share its reads through the session's I/O scheduler, so
+                // a chunk straddling a partition boundary is read once.
                 let mut scan_file = vxf.scan_file();
-                scan_file.segments = shared_segment_source(
-                    &segment_sources,
-                    &file.object_meta.location,
-                    scan_file.segments,
-                );
                 scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta.location));
                 let mut builder = V2ScanBuilder::new(vxf.session().clone(), scan_file)
                     .with_projection(scan_projection)
@@ -791,30 +780,6 @@ fn shared_scan_cache(scan_caches: &DashMap<Path, WeakScanCache>, path: &Path) ->
         Entry::Vacant(entry) => {
             let fresh = ScanCache::default();
             entry.insert(fresh.downgrade());
-            fresh
-        }
-    }
-}
-
-/// Returns the segment source other partitions of `path` are reading through, or registers
-/// `fresh` as that source. Like the layout readers, a source lives only as long as one scan.
-fn shared_segment_source(
-    segment_sources: &DashMap<Path, Weak<dyn SegmentSource>>,
-    path: &Path,
-    fresh: Arc<dyn SegmentSource>,
-) -> Arc<dyn SegmentSource> {
-    match segment_sources.entry(path.clone()) {
-        Entry::Occupied(mut entry) => {
-            if let Some(shared) = entry.get().upgrade() {
-                tracing::trace!("reusing segment source for {path}");
-                shared
-            } else {
-                entry.insert(Arc::downgrade(&fresh));
-                fresh
-            }
-        }
-        Entry::Vacant(entry) => {
-            entry.insert(Arc::downgrade(&fresh));
             fresh
         }
     }
@@ -1243,7 +1208,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
@@ -1701,7 +1665,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
@@ -1797,7 +1760,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
@@ -1984,7 +1946,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
@@ -2053,7 +2014,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
@@ -2273,7 +2233,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),

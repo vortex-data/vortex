@@ -25,10 +25,11 @@ use vortex::array::ArrayRef;
 use vortex::array::buffer::BufferHandle;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
+use vortex::error::vortex_bail;
 use vortex::io::request::IoConsumer;
 use vortex::io::request::IoRequestId;
-use vortex::io::request::IoService;
 use vortex::io::runtime::BlockingRuntime as _;
+use vortex::io::runtime::ReadDispatcher;
 use vortex::layout::scan::v2::ScanBuilder;
 use vortex::mask::Mask;
 use vortex::scan::planning::driver::Progress;
@@ -51,7 +52,8 @@ const CHUNKS_PER_THREAD: usize = 1;
 /// One file's V2 scan, shared by the threads scanning it.
 pub(crate) struct FileScan {
     scan: Arc<PreparedScan>,
-    io: Arc<dyn IoService>,
+    /// Performs the reads the scan's runs wait for, on the runtime.
+    reads: ReadDispatcher,
     /// The work the root spawned, in row order, that no thread has taken yet.
     queue: Mutex<VecDeque<Work>>,
     /// Set once a thread has taken the last of `queue`.
@@ -85,16 +87,16 @@ impl FileScan {
         dynamic: bool,
     ) -> VortexResult<Self> {
         let scan = Arc::new(builder.prepare()?);
-        let io = scan.io();
+        let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), RUNTIME.handle());
         let rows = scan.rows().clone();
-        let mut root = Run::new();
+        let mut root = Run::new(scan.scheduler());
         root.admit(
             compose(&scan, splits, dynamic),
             WorkScope {
                 file_ordinal: 0,
                 rows,
             },
-            io.session(),
+            scan.object(),
         );
         let mut queue = VecDeque::new();
         loop {
@@ -103,14 +105,12 @@ impl FileScan {
                 Progress::Spawn(scope, chunk) => queue.push_back(Work::Chunk(scope, chunk)),
                 Progress::RootDone(_) if root.live_roots() > 0 => {}
                 Progress::RootDone(_) | Progress::Idle => break,
-                Progress::Waiting => {
-                    RUNTIME.block_on(future::poll_fn(|cx| root.poll_completion(cx)))?;
-                }
+                Progress::Waiting => wait(&reads, &mut root)?,
             }
         }
         Ok(Self {
             scan,
-            io,
+            reads,
             exhausted: AtomicBool::new(queue.is_empty()),
             queue: Mutex::new(queue),
             rows_taken: AtomicU64::new(0),
@@ -136,11 +136,14 @@ impl FileScan {
     /// no more work for the thread. Keeps the thread's run fed with chunks from the file, and
     /// waits for reads on the calling thread.
     pub(crate) fn next_array(&self, run: &mut Run) -> VortexResult<Option<ArrayRef>> {
+        if !Arc::ptr_eq(run.scheduler(), self.scan.scheduler()) {
+            vortex_bail!("a thread's run reads through another I/O scheduler than the scan's");
+        }
         loop {
             while run.live_roots() < CHUNKS_PER_THREAD {
                 match self.next_work() {
                     Some(Work::Chunk(scope, chunk)) => {
-                        run.admit(chunk, scope, self.io.session());
+                        run.admit(chunk, scope, self.scan.object());
                     }
                     Some(Work::Batch(array)) => return Ok(Some(array)),
                     None => break,
@@ -149,13 +152,11 @@ impl FileScan {
             match run.advance()? {
                 Progress::Batch(batch) => return Ok(Some(batch.array)),
                 Progress::Spawn(scope, child) => {
-                    run.admit(child, scope, self.io.session());
+                    run.admit(child, scope, self.scan.object());
                 }
                 Progress::RootDone(_) => {}
                 Progress::Idle => return Ok(None),
-                Progress::Waiting => {
-                    RUNTIME.block_on(future::poll_fn(|cx| run.poll_completion(cx)))?;
-                }
+                Progress::Waiting => wait(&self.reads, run)?,
             }
         }
     }
@@ -296,6 +297,12 @@ fn part_ranges(rows: Range<u64>, splits: &[u64]) -> Vec<Range<u64>> {
         .map(|w| w[0].max(rows.start)..w[1].min(rows.end))
         .filter(|part| part.start < part.end)
         .collect()
+}
+
+/// Performs the reads `run` waits for on the runtime, and blocks until one completes.
+fn wait(reads: &ReadDispatcher, run: &mut Run) -> VortexResult<()> {
+    reads.dispatch();
+    RUNTIME.block_on(future::poll_fn(|cx| run.poll_completion(cx)))
 }
 
 #[cfg(test)]
