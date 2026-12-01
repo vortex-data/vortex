@@ -162,6 +162,7 @@ mod tests {
 
     #[rstest]
     #[case::bool(vec![DType::Bool(NonNullable)], true)]
+    #[case::nullable_bool(vec![DType::Bool(Nullable)], true)]
     #[case::int(vec![DType::Primitive(PType::I32, NonNullable)], false)]
     #[case::two_args(vec![DType::Bool(NonNullable), DType::Bool(NonNullable)], false)]
     fn not_supports(#[case] args: Vec<DType>, #[case] supported: bool) {
