@@ -80,6 +80,9 @@ pub use nested::RowComparator;
 pub use nested::build_comparator as build_row_comparator;
 
 mod primitive;
+mod sorted;
+
+pub(crate) use sorted::compare_sorted_constant;
 
 /// A comparison of two operands with a [`CompareOperator`], in a [`CompareMode`].
 ///
@@ -361,6 +364,11 @@ where
         // Kernels compare in total order. Other modes use the canonical kernels, unless the
         // results agree.
         if mode.agrees_with_total_order(cmp_op, array.dtype(), other.as_constant()) {
+            // An exact cached sortedness statistic lets binary search answer the comparison in
+            // O(log n) probes before an encoding kernel scans every block or element.
+            if let Some(result) = compare_sorted_constant(array.array(), other, cmp_op, ctx)? {
+                return Ok(Some(result));
+            }
             return V::compare(array, other, cmp_op, ctx);
         }
 
@@ -420,6 +428,10 @@ pub(crate) fn execute_compare(
     {
         let result = scalar_cmp(lhs_const.scalar(), rhs_const.scalar(), op)?;
         return Ok(ConstantArray::new(result, lhs.len()).into_array());
+    }
+
+    if let Some(result) = compare_sorted_constant(lhs, rhs, op, ctx)? {
+        return Ok(result);
     }
 
     compare_arrays(lhs, rhs, op, mode, ctx)

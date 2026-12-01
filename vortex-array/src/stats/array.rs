@@ -383,10 +383,16 @@ impl StatsSetRef<'_> {
         self.compute_usize(Stat::UncompressedSizeInBytes, ctx)
     }
 
+    /// Reads a cached boolean stat, such as [`Stat::IsSorted`], without building a [`Scalar`] or
+    /// computing it on a cache miss.
+    pub fn get_bool(&self, stat: Stat) -> Precision<bool> {
+        self.array_stats.read(|stats| stats.get_bool(stat))
+    }
+
     /// Like [`Self::compute_as`], but reads a cached exact value without building a [`Scalar`].
     fn compute_bool(&self, stat: Stat, ctx: &mut ExecutionCtx) -> Option<bool> {
         // Bind the cached value first, so the read lock is released before any computation.
-        let cached = self.array_stats.read(|stats| stats.get_bool(stat));
+        let cached = self.get_bool(stat);
         if let Precision::Exact(value) = cached {
             return Some(value);
         }
