@@ -11,6 +11,7 @@
 //! [`Scheme`]: crate::scheme::Scheme
 
 use vortex_aggregates::is_constant::is_constant;
+use vortex_aggregates::is_constant::supports_is_constant;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::Canonical;
@@ -44,8 +45,9 @@ const CONSTANT_SCHEME_ID: SchemeId = SchemeId {
 
 /// Checks for equal valid values without generating compression statistics.
 ///
-/// The caller has already handled empty and all-null arrays. Unsupported nullable storage types
-/// conservatively return false. All-valid arrays reuse the ordinary constant check.
+/// The caller has already handled empty and all-null arrays. All-valid arrays reuse the ordinary
+/// constant check when [`supports_is_constant`] allows their dtype. Arrays that neither check
+/// supports conservatively return false, so that the compressor keeps them as they are.
 pub(crate) fn is_constant_for_compression(
     array: &ArrayRef,
     allow_masked: bool,
@@ -65,7 +67,9 @@ pub(crate) fn is_constant_for_compression(
             // Compare storage before consulting extension min/max, which can hide NaNs.
             is_constant_for_compression(array.storage_array(), allow_masked, ctx)?
         }
-        Columnar::Canonical(_) if mask.all_true() => is_constant(array, ctx)?,
+        Columnar::Canonical(_) if mask.all_true() && supports_is_constant(array.dtype()) => {
+            is_constant(array, ctx)?
+        }
         Columnar::Canonical(Canonical::Primitive(array)) => {
             match_each_native_ptype!(array.ptype(), |T| {
                 let values = array.as_slice::<T>();

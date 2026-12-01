@@ -110,6 +110,16 @@ pub fn initialize(session: &VortexSession) {
         .register_scalar_fn_supports(convert_time_zone::ConvertTimeZone);
     session.kernels().register_scalar_fn_supports(is_nan::IsNan);
     session.kernels().register_scalar_fn_supports(lower::Lower);
+    session.kernels().register_scalar_fn_supports(merge::Merge);
+    session
+        .kernels()
+        .register_scalar_fn_supports(is_null::IsNull);
+    session
+        .kernels()
+        .register_scalar_fn_supports(list_length::ListLength);
+    session
+        .kernels()
+        .register_scalar_fn_supports(select::Select);
 }
 
 /// A scalar function has a negative cost if applying it to an array and

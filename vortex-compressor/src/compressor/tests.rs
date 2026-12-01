@@ -23,6 +23,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::List;
@@ -1532,6 +1533,19 @@ fn test_fsl_dense_elements_preserve_is_sample() -> VortexResult<()> {
         .ok_or_else(|| vortex_err!("expected FixedSizeList, got {}", compressed.encoding_id()))?
         .elements();
     assert!(!elements.is::<Constant>());
+    assert_arrays_eq!(&compressed, &fsl, &mut exec_ctx);
+    Ok(())
+}
+
+/// The constant check on a fixed-size list compares its elements with the compare function, which
+/// has no fixed-size binary kernel, so the compressor skips the check instead of failing.
+#[test]
+fn fsl_of_fixed_size_binary_skips_constant_check() -> VortexResult<()> {
+    let mut exec_ctx = SESSION.create_execution_ctx();
+    let elements = FixedSizeBinaryArray::from_iter([b"ab"; 6], 2).into_array();
+    let fsl = FixedSizeListArray::new(elements, 2, Validity::NonNullable, 3).into_array();
+
+    let compressed = compressor().compress(&fsl, &mut exec_ctx)?;
     assert_arrays_eq!(&compressed, &fsl, &mut exec_ctx);
     Ok(())
 }
