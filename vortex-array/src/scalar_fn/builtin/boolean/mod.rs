@@ -134,6 +134,10 @@ impl ScalarFnVTable for Boolean {
         Ok(DType::Bool((lhs.is_nullable() || rhs.is_nullable()).into()))
     }
 
+    fn supports(&self, _operator: &BooleanOperator, args: &[DType]) -> bool {
+        matches!(args, [DType::Bool(_), DType::Bool(_)])
+    }
+
     fn execute(
         &self,
         operator: &BooleanOperator,
@@ -278,5 +282,72 @@ impl ScalarFnVTable for Boolean {
 
     fn is_infallible(&self, _operator: &BooleanOperator) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
+    use vortex_error::VortexExpect;
+    use vortex_session::VortexSession;
+
+    use crate::dtype::DType;
+    use crate::dtype::Nullability::NonNullable;
+    use crate::dtype::Nullability::Nullable;
+    use crate::dtype::PType;
+    use crate::dtype::extension::ExtId;
+    use crate::dtype::extension::ForeignExtDType;
+    use crate::optimizer::kernels::ArrayKernelsExt;
+    use crate::optimizer::kernels::KernelSession;
+    use crate::scalar_fn::ScalarFnVTableExt;
+    use crate::scalar_fn::builtin::boolean::Boolean;
+    use crate::scalar_fn::builtin::operators::BooleanOperator;
+
+    static SESSION: LazyLock<VortexSession> =
+        LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
+
+    fn ext_bool() -> DType {
+        #[expect(clippy::disallowed_methods, reason = "test-only extension id")]
+        let id = ExtId::new("test.bool");
+        DType::Extension(
+            ForeignExtDType::from_parts(id, vec![], DType::Bool(NonNullable))
+                .vortex_expect("bool storage is valid"),
+        )
+    }
+
+    #[rstest]
+    #[case::and(
+        BooleanOperator::And,
+        vec![DType::Bool(NonNullable), DType::Bool(Nullable)],
+        true
+    )]
+    #[case::or(
+        BooleanOperator::Or,
+        vec![DType::Bool(Nullable), DType::Bool(NonNullable)],
+        true
+    )]
+    #[case::int_operand(
+        BooleanOperator::And,
+        vec![DType::Bool(NonNullable), DType::Primitive(PType::I32, NonNullable)],
+        false
+    )]
+    #[case::null_operand(BooleanOperator::Or, vec![DType::Null, DType::Bool(Nullable)], false)]
+    #[case::extension_operand(
+        BooleanOperator::And,
+        vec![ext_bool(), DType::Bool(NonNullable)],
+        false
+    )]
+    #[case::one_arg(BooleanOperator::Or, vec![DType::Bool(NonNullable)], false)]
+    fn boolean_supports(
+        #[case] operator: BooleanOperator,
+        #[case] args: Vec<DType>,
+        #[case] supported: bool,
+    ) {
+        assert_eq!(
+            SESSION.kernels().supports(&Boolean.bind(operator), &args),
+            supported
+        );
     }
 }
