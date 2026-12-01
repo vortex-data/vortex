@@ -279,6 +279,14 @@ impl VortexWriteOptions {
         validate_metadata_segments(&self.metadata)
     }
 
+    /// Check the configured [`FileEncryption`] before any bytes are written.
+    pub fn validate_encryption(&self) -> VortexResult<()> {
+        if let Some(encryption) = &self.encryption {
+            encryption.validate()?;
+        }
+        Ok(())
+    }
+
     /// Returns a handle that adds metadata segments while the write runs.
     ///
     /// The write reads the handle after the input stream ends, immediately before the footer.
@@ -357,6 +365,7 @@ impl VortexWriteOptions {
         stream: SendableArrayStream,
     ) -> VortexResult<WriteSummary> {
         validate_metadata_segments(&self.metadata)?;
+        self.validate_encryption()?;
 
         let enforce_editions = !self.disable_editions;
         // The array context is built here, rather than when the options were constructed, so that
