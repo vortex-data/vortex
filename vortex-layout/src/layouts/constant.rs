@@ -9,11 +9,11 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::stream;
 use vortex_aggregates::is_constant::is_constant;
+use vortex_aggregates::is_constant::supports_is_constant;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -85,7 +85,7 @@ impl LayoutStrategy for ConstantStrategy {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
 
-        if !supports_constant_detection(&dtype) {
+        if !supports_is_constant(&dtype) {
             return self
                 .child
                 .write_stream(ctx, segment_sink, stream, eof, session)
@@ -170,29 +170,6 @@ impl LayoutStrategy for ConstantStrategy {
     }
 }
 
-/// Whether [`is_constant`] can examine arrays of `dtype` without an error.
-fn supports_constant_detection(dtype: &DType) -> bool {
-    match dtype {
-        DType::Null
-        | DType::Bool(_)
-        | DType::Primitive(..)
-        | DType::Decimal(..)
-        | DType::Utf8(_)
-        | DType::Binary(_) => true,
-        DType::List(element, _) | DType::FixedSizeList(element, ..) => {
-            supports_constant_detection(element)
-        }
-        DType::Map(map, _) => {
-            supports_constant_detection(&map.key_dtype())
-                && supports_constant_detection(&map.value_dtype())
-        }
-        DType::Struct(fields, _) => fields.fields().all(|f| supports_constant_detection(&f)),
-        DType::Extension(ext) => supports_constant_detection(ext.storage_dtype()),
-        // TODO(FixedSizeBinary): enable once `is_constant` supports fixed-size binary.
-        DType::FixedSizeBinary(..) | DType::Union(..) | DType::Variant(_) => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::iter;
@@ -204,8 +181,10 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::NonNullable;
@@ -371,6 +350,22 @@ mod tests {
         let layout = round_trip(vec![], i64_dtype())?;
 
         assert_eq!(layout.row_count(), 0);
+        Ok(())
+    }
+
+    /// Struct fields are checked with [`is_constant`] on each field, which supports fixed-size
+    /// binary even though list elements of that type cannot be compared yet.
+    #[test]
+    fn constant_struct_of_fixed_size_binary_becomes_one_flat_layout() -> VortexResult<()> {
+        let chunk = || -> VortexResult<ArrayRef> {
+            let ids = FixedSizeBinaryArray::from_iter(iter::repeat_n([7u8; 16], BLOCK_LEN), 16);
+            Ok(StructArray::from_fields(&[("id", ids.into_array())])?.into_array())
+        };
+        let dtype = chunk()?.dtype().clone();
+
+        let layout = round_trip(vec![chunk()?, chunk()?], dtype)?;
+
+        assert!(layout.is::<Flat>());
         Ok(())
     }
 
