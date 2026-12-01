@@ -9,6 +9,7 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
+use super::Numeric;
 use super::numeric_op_result_decimal_dtype as result_decimal_dtype;
 use crate::ArrayRef;
 use crate::Columnar;
@@ -31,9 +32,14 @@ use crate::dtype::NativePType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::i256;
+use crate::extension::datetime::TimeUnit;
+use crate::extension::datetime::Timestamp;
+use crate::optimizer::kernels::ArrayKernelsExt;
+use crate::optimizer::kernels::KernelSession;
 use crate::scalar::DecimalValue;
 use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
+use crate::scalar_fn::ScalarFnVTableExt;
 use crate::stats::Precision;
 use crate::validity::Validity;
 
@@ -923,4 +929,67 @@ fn test_decimal_result_dtype(
 #[test]
 fn test_decimal_mul_result_scale_overflow_errors() {
     assert!(result_decimal_dtype(DecimalDType::new(40, 40), NumericOperator::Mul).is_err());
+}
+
+static KERNEL_SESSION: LazyLock<VortexSession> =
+    LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
+
+fn prim(ptype: PType) -> DType {
+    DType::Primitive(ptype, Nullability::NonNullable)
+}
+
+fn decimal(precision: u8, scale: i8) -> DType {
+    DType::Decimal(
+        DecimalDType::new(precision, scale),
+        Nullability::NonNullable,
+    )
+}
+
+fn timestamp() -> DType {
+    DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullability::NonNullable).erased())
+}
+
+/// The operand dtypes `Numeric` declares, matching what its `execute` handles.
+#[rstest]
+#[case::add_i32(NumericOperator::Add, vec![prim(PType::I32), prim(PType::I32)], true)]
+#[case::add_nullable(
+    NumericOperator::Add,
+    vec![prim(PType::I32), DType::Primitive(PType::I32, Nullability::Nullable)],
+    true
+)]
+#[case::div_f16(NumericOperator::Div, vec![prim(PType::F16), prim(PType::F16)], true)]
+#[case::mul_u64(NumericOperator::Mul, vec![prim(PType::U64), prim(PType::U64)], true)]
+#[case::add_decimal(NumericOperator::Add, vec![decimal(10, 2), decimal(10, 2)], true)]
+#[case::mixed_width(NumericOperator::Add, vec![prim(PType::I32), prim(PType::I64)], false)]
+#[case::mixed_sign(NumericOperator::Add, vec![prim(PType::U8), prim(PType::I8)], false)]
+#[case::decimal_precision(NumericOperator::Add, vec![decimal(10, 2), decimal(12, 2)], false)]
+#[case::decimal_mul_scale_overflow(
+    NumericOperator::Mul,
+    vec![decimal(40, 40), decimal(40, 40)],
+    false
+)]
+#[case::utf8(
+    NumericOperator::Add,
+    vec![DType::Utf8(Nullability::NonNullable), DType::Utf8(Nullability::NonNullable)],
+    false
+)]
+#[case::bool(
+    NumericOperator::Add,
+    vec![DType::Bool(Nullability::NonNullable), DType::Bool(Nullability::NonNullable)],
+    false
+)]
+#[case::null(NumericOperator::Add, vec![DType::Null, prim(PType::I32)], false)]
+#[case::timestamp(NumericOperator::Sub, vec![timestamp(), timestamp()], false)]
+#[case::one_arg(NumericOperator::Add, vec![prim(PType::I32)], false)]
+fn numeric_supports(
+    #[case] operator: NumericOperator,
+    #[case] args: Vec<DType>,
+    #[case] supported: bool,
+) {
+    assert_eq!(
+        KERNEL_SESSION
+            .kernels()
+            .supports(&Numeric.bind(operator), &args),
+        supported
+    );
 }
