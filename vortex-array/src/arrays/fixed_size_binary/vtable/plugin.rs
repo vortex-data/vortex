@@ -10,6 +10,7 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 
+use super::values_len;
 use crate::ArrayDeserialization;
 use crate::ArrayId;
 use crate::ArrayPlugin;
@@ -20,7 +21,6 @@ use crate::VTable;
 use crate::arrays::FixedSizeBinary;
 use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryArraySlotsExt;
-use crate::arrays::fixed_size_binary::array::values_len;
 use crate::dtype::DType;
 use crate::validity::Validity;
 
