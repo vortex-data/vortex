@@ -10,7 +10,6 @@ mod tests;
 
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -46,8 +45,10 @@ use crate::arrays::patched::PatchedSlots;
 use crate::arrays::patched::PatchedSlotsView;
 use crate::arrays::patched::indices::visit_array_chunks;
 use crate::arrays::patched::indices::visit_positions;
+use crate::block::BLOCK_LEN;
 use crate::block::Block;
 use crate::block::BlockOp;
+use crate::block::BlockValidity;
 use crate::block::Values;
 use crate::block::Written;
 use crate::buffer::BufferHandle;
@@ -202,68 +203,81 @@ impl VTable for Patched {
             .execute::<PrimitiveArray>(ctx)?;
         let valid = values.validity()?.execute_mask(values.len(), ctx)?;
         match_each_native_ptype!(array.dtype().as_ptype(), |T| {
-            Ok(Some(Box::new(Replace {
+            Ok(Some(Box::new(PatchReplace {
                 indices,
                 offsets,
                 values: values.to_buffer::<T>(),
                 valid,
                 offset: array.offset,
+                chunk: 0,
                 position: 0,
             }) as Box<dyn BlockOp>))
         })
     }
 }
 
-struct Replace<T: NativePType> {
+/// Patched's block op: writes each patch's value and validity over the rows it replaces, in row
+/// order. A block source may absorb it to patch the values it decodes in the same pass.
+#[derive(Clone)]
+pub struct PatchReplace<T: NativePType> {
     indices: Buffer<u16>,
     offsets: Buffer<u64>,
     values: Buffer<T>,
     valid: Mask,
     offset: usize,
+    chunk: usize,
     position: usize,
 }
 
-impl<T: NativePType> BlockOp for Replace<T> {
-    fn process<'a>(&mut self, mut block: Block<'a>) -> VortexResult<Written<'a>> {
+impl<T: NativePType> PatchReplace<T> {
+    /// Patch `values` and `validity`, the rows from `start` on. Calls must come in row order.
+    pub fn apply(&mut self, start: usize, values: &mut [T], validity: &mut BlockValidity<'_>) {
+        let begin = self.offset + start;
+        let end = begin + values.len();
+        let skip_validity = self.valid.all_true() && validity.known_all_valid();
+        while self.position < self.indices.len() {
+            while self
+                .offsets
+                .get(self.chunk + 1)
+                .is_some_and(|&next| next <= self.position as u64)
+            {
+                self.chunk += 1;
+            }
+            let row = (self.offset / PATCH_CHUNK_SIZE + self.chunk) * PATCH_CHUNK_SIZE
+                + usize::from(self.indices[self.position]);
+            if row >= end {
+                break;
+            }
+            if row >= begin {
+                values[row - begin] = self.values[self.position];
+                if !skip_validity {
+                    validity.set(row - begin, self.valid.value(self.position));
+                }
+            }
+            self.position += 1;
+        }
+    }
+}
+
+impl<T: NativePType> BlockOp for PatchReplace<T> {
+    fn fuse_standalone(&self, rows: usize) -> bool {
+        // A short standalone patch already edits an owned, cache-resident output; at a million
+        // rows, patching each block while it is hot pays off.
+        rows.div_ceil(BLOCK_LEN) >= 1024
+    }
+
+    fn process<'a>(&mut self, block: Block<'a>) -> VortexResult<Written<'a>> {
         let start = block.start();
-        let mut written = match block.values {
+        let Block {
+            values,
+            mut validity,
+            ..
+        } = block;
+        let mut written = match values {
             Values::InPlace(values) => values.written(),
             values => values.map(|v: T| v),
         };
-        let values = written.as_mut_slice::<T>();
-        let begin = self.offset + start;
-        let end = begin + values.len();
-        let skip_validity = self.valid.all_true() && block.validity.known_all_valid();
-        let first_chunk = self.offset / PATCH_CHUNK_SIZE;
-        for chunk in begin / PATCH_CHUNK_SIZE..end.div_ceil(PATCH_CHUNK_SIZE) {
-            let base = chunk * PATCH_CHUNK_SIZE;
-            let stop = self
-                .offsets
-                .get(chunk - first_chunk + 1)
-                .map_or(self.indices.len(), |&next| {
-                    usize::try_from(next).vortex_expect("validated chunk offset")
-                });
-            let pending = &self.indices[self.position..stop];
-            let count = if end - base >= PATCH_CHUNK_SIZE {
-                pending.len()
-            } else {
-                pending.partition_point(|&local| usize::from(local) < end - base)
-            };
-            let positions = &pending[..count];
-            let values_to_apply = &self.values[self.position..self.position + count];
-            for (&local, &value) in positions.iter().zip(values_to_apply) {
-                values[base + usize::from(local) - begin] = value;
-            }
-            if !skip_validity {
-                for (i, &local) in positions.iter().enumerate() {
-                    block.validity.set(
-                        base + usize::from(local) - begin,
-                        self.valid.value(self.position + i),
-                    );
-                }
-            }
-            self.position += count;
-        }
+        self.apply(start, written.as_mut_slice::<T>(), &mut validity);
         Ok(written)
     }
 }
