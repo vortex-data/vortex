@@ -32,9 +32,6 @@ on:
 
 env:
   NIGHTLY_TOOLCHAIN: nightly-2026-11-13
-  # Extracts a single-line PR title from review.json, or empty if absent.
-  TITLE_JQ: >-
-    (.title | strings // "") | gsub("^\\s+|\\s+$"; "") | split("\n")[0] // ""
   # Renders review.json findings as a Markdown list.
   FINDINGS_JQ: >-
     .findings[]? | "- **\(.severity)** `\(.file)\(if .line then ":\(.line)" else "" end)`: \(.issue)"
@@ -634,7 +631,7 @@ jobs:
           branch="fuzzer-fix/issue-${ISSUE_NUMBER}"
           git checkout -b "$branch"
 
-          pr_title="$(jq -r "$TITLE_JQ" "$REVIEW_FILE")"
+          pr_title="$(jq -r '(.title | strings // "") | gsub("^\\s+|\\s+$"; "") | split("\n")[0] // ""' "$REVIEW_FILE" | tr -d '\r\n')"
           if [[ -z "$pr_title" ]]; then
             crash_desc="${ISSUE_TITLE#Fuzzing Crash: }"
             pr_title="Fix $crash_desc (#$ISSUE_NUMBER)"
@@ -648,6 +645,7 @@ jobs:
             "HEAD:refs/heads/$branch"
 
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "title=$pr_title" >> "$GITHUB_OUTPUT"
 
       - name: Open draft pull request for fix branch
         id: pr
@@ -659,8 +657,8 @@ jobs:
           REPO: ${{ github.repository }}
           BASE_BRANCH: ${{ github.event.repository.default_branch }}
           BRANCH_NAME: ${{ steps.commit.outputs.branch }}
+          PR_TITLE: ${{ steps.commit.outputs.title }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
-          ISSUE_TITLE: ${{ steps.fetch_issue.outputs.issue_title }}
           REVIEW_FILE: ${{ runner.temp }}/fuzz-fix/review.json
           WORK_DIR: ${{ runner.temp }}/fuzz-fix
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -674,12 +672,6 @@ jobs:
             echo "Pull request already exists: $existing_pr"
             echo "url=$existing_pr" >> "$GITHUB_OUTPUT"
             exit 0
-          fi
-
-          pr_title="$(jq -r "$TITLE_JQ" "$REVIEW_FILE")"
-          if [[ -z "$pr_title" ]]; then
-            crash_desc="${ISSUE_TITLE#Fuzzing Crash: }"
-            pr_title="Fix $crash_desc (#$ISSUE_NUMBER)"
           fi
 
           # Deliberately "Tracking Issue" rather than "Closes": the nightly
@@ -708,7 +700,7 @@ jobs:
               --draft \
               --base "$BASE_BRANCH" \
               --head "$BRANCH_NAME" \
-              --title "$pr_title" \
+              --title "$PR_TITLE" \
               --body-file "$WORK_DIR/pr-body.md" \
               --label "fuzzer-fix" \
               --label "changelog/fix"
@@ -723,7 +715,8 @@ jobs:
               echo
               echo "$findings"
             } > "$WORK_DIR/pr-nits.md"
-            gh pr comment "$pr_url" --repo "$REPO" --body-file "$WORK_DIR/pr-nits.md"
+            gh pr comment "$pr_url" --repo "$REPO" --body-file "$WORK_DIR/pr-nits.md" \
+              || echo "::warning::Could not post review findings on $pr_url"
           fi
 
       # Runs after every outcome, cancellation included, so the status comment
