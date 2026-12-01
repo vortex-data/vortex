@@ -10,12 +10,9 @@ use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
-use vortex_error::vortex_err;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::IntoArray;
 use crate::array::Array;
 use crate::array::ArrayParts;
 use crate::array::TypedArrayRef;
@@ -23,14 +20,10 @@ use crate::array::child_to_validity;
 use crate::array::validity_to_child;
 use crate::array_slots;
 use crate::arrays::FixedSizeBinary;
-use crate::arrays::FixedSizeBinaryArray;
-use crate::arrays::PrimitiveArray;
-use crate::arrays::primitive::PrimitiveArrayExt;
+use crate::arrays::fixed_width;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
-use crate::dtype::UnsignedPType;
-use crate::match_each_unsigned_integer_ptype;
 use crate::patches::Patches;
 use crate::validity::Validity;
 
@@ -277,6 +270,16 @@ impl Array<FixedSizeBinary> {
         .vortex_expect("each row appends `byte_width` bytes and one validity bit")
     }
 
+    /// Replaces the values and validity at the patch indices.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the patch values have another dtype, ignoring nullability, or if
+    /// a patch index is out of bounds.
+    pub fn patch(self, patches: &Patches, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        fixed_width::patch(self, patches, ctx)
+    }
+
     /// Returns the byte width, values buffer and validity of the array.
     pub fn into_data_parts(self) -> FixedSizeBinaryDataParts {
         let byte_width = FixedSizeBinaryArrayExt::byte_width(&self);
@@ -287,55 +290,6 @@ impl Array<FixedSizeBinary> {
             values: self.into_data().values,
             validity,
         }
-    }
-
-    /// Replaces the values and validity at the patch indices.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the patch values have another dtype, ignoring nullability, or if
-    /// a patch index is out of bounds.
-    pub fn patch(self, patches: &Patches, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        vortex_ensure!(
-            self.dtype().eq_ignore_nullability(patches.values().dtype()),
-            "FixedSizeBinary patch values must have dtype {}, got {}",
-            self.dtype(),
-            patches.values().dtype(),
-        );
-
-        let len = self.len();
-        let byte_width = self.byte_width();
-        let offset = patches.offset();
-        let patch_indices = patches.indices().clone().execute::<PrimitiveArray>(ctx)?;
-        let patch_values = patches
-            .values()
-            .clone()
-            .execute::<FixedSizeBinaryArray>(ctx)?;
-
-        let validity = FixedSizeBinaryArrayExt::validity(&self).patch(
-            len,
-            offset,
-            &patch_indices.clone().into_array(),
-            &patch_values.validity()?,
-            ctx,
-        )?;
-
-        let mut values = self.into_data().values.into_host_sync().into_mut();
-        let patch_bytes = patch_values.values();
-        // Patch indices are non-negative, so signed and unsigned indices can share a kernel.
-        let indices = patch_indices.reinterpret_cast(patch_indices.ptype().to_unsigned());
-        match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
-            patch_records(
-                values.as_mut_slice(),
-                byte_width as usize,
-                len,
-                indices.as_slice::<I>(),
-                offset,
-                patch_bytes.as_slice(),
-            )
-        })?;
-
-        Self::try_new(values.freeze(), byte_width, validity, len)
     }
 
     /// Assembles the parts of an array without checking them. [`Array::try_from_parts`] checks
@@ -351,31 +305,4 @@ impl Array<FixedSizeBinary> {
         let data = FixedSizeBinaryData { values };
         ArrayParts::new(FixedSizeBinary, dtype, len, data, slots)
     }
-}
-
-/// Copies record `i` of `patch_values` over the record at `indices[i] - offset` of `values`.
-fn patch_records<I: UnsignedPType>(
-    values: &mut [u8],
-    byte_width: usize,
-    len: usize,
-    indices: &[I],
-    offset: usize,
-    patch_values: &[u8],
-) -> VortexResult<()> {
-    for (i, index) in indices.iter().enumerate() {
-        let row = index
-            .to_usize()
-            .and_then(|index| index.checked_sub(offset))
-            .filter(|&row| row < len)
-            .ok_or_else(|| {
-                vortex_err!(
-                    "FixedSizeBinary patch index {index} is out of bounds for length {len} at offset {offset}"
-                )
-            })?;
-        let target = row * byte_width;
-        let source = i * byte_width;
-        values[target..target + byte_width]
-            .copy_from_slice(&patch_values[source..source + byte_width]);
-    }
-    Ok(())
 }

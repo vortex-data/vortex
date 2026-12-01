@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use vortex_buffer::ByteBuffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use crate::array::ArrayView;
@@ -9,6 +10,7 @@ use crate::arrays::FixedSizeBinary;
 use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::arrays::fixed_width::FixedWidthArray;
+use crate::dtype::DType;
 use crate::validity::Validity;
 
 impl FixedWidthArray for FixedSizeBinary {
@@ -20,12 +22,19 @@ impl FixedWidthArray for FixedSizeBinary {
         FixedSizeBinaryArrayExt::values(&array)
     }
 
+    fn into_values(array: FixedSizeBinaryArray) -> ByteBuffer {
+        array.into_data().values.into_host_sync()
+    }
+
     fn with_values(
-        array: ArrayView<'_, Self>,
+        dtype: &DType,
         values: ByteBuffer,
         len: usize,
         validity: Validity,
     ) -> VortexResult<FixedSizeBinaryArray> {
-        FixedSizeBinaryArray::try_new(values, array.byte_width(), validity, len)
+        let byte_width = dtype
+            .as_fixed_size_binary_opt()
+            .vortex_expect("expected fixed-size binary dtype");
+        FixedSizeBinaryArray::try_new(values, byte_width, validity, len)
     }
 }
