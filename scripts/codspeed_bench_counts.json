@@ -8,7 +8,7 @@
     "write_compression": 3
   },
   "vortex-alp": {
-    "alp_chain_decode": 2,
+    "alp_chain_decode": 4,
     "alp_compress": 36,
     "alp_fsl_take": 2,
     "alp_rd_take_chunked": 4,
@@ -100,7 +100,7 @@
     "lane_kernels": 7
   },
   "vortex-datetime-parts": {
-    "date_time_parts_decode": 2,
+    "date_time_parts_decode": 3,
     "split_temporal": 6
   },
   "vortex-decimal-byte-parts": {
@@ -191,7 +191,7 @@
     "sequence_probe": 2
   },
   "vortex-sparse": {
-    "sparse_canonical": 6,
+    "sparse_canonical": 7,
     "sparse_dict_codes": 4,
     "sparse_pushdown": 5
   },
