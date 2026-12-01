@@ -640,7 +640,11 @@ fn build_layout_tree(
 fn sum_metadata_bytes(layout: &LayoutRef) -> VortexResult<u64> {
     let mut total = 0u64;
     for node in layout.depth_first_traversal() {
-        total += node?.metadata().len() as u64;
+        // A layout that the session cannot write has no metadata to measure.
+        total += SESSION
+            .layout_serialize(node?.as_ref())
+            .map(|serialized| serialized.metadata.len())
+            .unwrap_or_default() as u64;
     }
     Ok(total)
 }
