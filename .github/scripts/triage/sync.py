@@ -25,7 +25,7 @@ from .hours import (
     window,
     working_days_between,
 )
-from .rules import Owes, Tier, Verdict, assess, parse_time, verdict_context
+from .rules import FUZZER_LABEL, Owes, Tier, Verdict, assess, parse_time, verdict_context
 from .slack import Identity, Message, SlackError, SlackUnknown
 from .state import (
     HELP_EVENT,
@@ -346,9 +346,13 @@ class Run:
         if assessment is None:
             if root is not None and root.state.status is Status.OPEN:
                 # A teammate answered the external comment on a team item. Otherwise the item
-                # lost the label that made it qualify, or everyone outside the team who took part
-                # has joined the team list.
-                answered = item.author_team and any(not e.team for e in item.events)
+                # is no longer tracked, for example after gaining `fuzzer`, losing `bug`, or its
+                # author joining the team list.
+                answered = (
+                    item.author_team
+                    and not (item.kind == "issue" and FUZZER_LABEL in item.labels)
+                    and any(not e.team for e in item.events)
+                )
                 status = Status.ANSWERED if answered else Status.UNTRACKED
                 state = root.state = root.saved = replace(root.state, status=status)
                 self.slack.update(

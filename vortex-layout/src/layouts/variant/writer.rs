@@ -18,6 +18,7 @@ use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
+use vortex_array::arrays::variant::decode_unshredded_storage;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
@@ -32,7 +33,6 @@ use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
-use vortex_utils::aliases::hash_set::HashSet;
 
 use super::CORE;
 use super::SHREDDED;
@@ -137,7 +137,7 @@ impl LayoutStrategy for VariantStrategy {
                             rows,
                             stream,
                             sample_eof,
-                            ctx.size_scope(),
+                            ctx.backpressure(),
                             &mut exec,
                         )
                         .await?;
@@ -262,13 +262,19 @@ fn is_complete(core: &ArrayRef, shredded: &ArrayRef, ctx: &mut ExecutionCtx) -> 
     }
     if shredded.dtype().is_struct() {
         let object = shredded.clone().execute::<StructArray>(ctx)?;
-        let mut nested = Vec::new();
+
+        // Each field probes the core for a residual. Decode the core once, so that the probes do
+        // not each decode its metadata and value buffers again.
+        let core = &decode_unshredded_storage(core.clone(), ctx)?;
+
         for (name, field) in object.names().iter().zip(object.iter_unmasked_fields()) {
             if matches!(
                 field.dtype(),
                 DType::Struct(..) | DType::List(..) | DType::FixedSizeList(..)
             ) {
-                nested.push(name);
+                if !residual_absent(core, name, ctx)? {
+                    return Ok(false);
+                }
                 continue;
             }
             let present = field.validity()?.execute_mask(field.len(), ctx)?;
@@ -277,11 +283,7 @@ fn is_complete(core: &ArrayRef, shredded: &ArrayRef, ctx: &mut ExecutionCtx) -> 
                 return Ok(false);
             }
         }
-        return match nested.as_slice() {
-            [] => Ok(true),
-            [name] => residual_absent(core, name, ctx),
-            names => nested_residuals_absent(core, names, ctx),
-        };
+        return Ok(true);
     }
     Ok(!matches!(
         shredded.dtype(),
@@ -302,31 +304,4 @@ fn residual_absent(
         .validity()?
         .execute_mask(values.len(), ctx)?
         .all_false())
-}
-
-/// Inspect each residual object once when several shredded containers could overlap it.
-fn nested_residuals_absent(
-    core: &ArrayRef,
-    names: &[&FieldName],
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<bool> {
-    let names: HashSet<&str> = names.iter().map(|name| name.as_ref()).collect();
-    let mut probe = core.repeated_probe();
-    for row in 0..core.len() {
-        let scalar = probe.execute_scalar(row, ctx)?;
-        let mut payload = Some(&scalar);
-        while let Some(variant) = payload.and_then(|s| s.as_variant_opt()) {
-            payload = variant.value();
-        }
-        if let Some(object) = payload.and_then(|s| s.as_struct_opt())
-            && !object.is_null()
-            && object
-                .names()
-                .iter()
-                .any(|name| names.contains(name.as_ref()))
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }

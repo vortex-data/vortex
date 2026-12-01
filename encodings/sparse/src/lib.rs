@@ -26,6 +26,7 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::block::BlockSource;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::VarBinViewBuilder;
@@ -42,6 +43,7 @@ use vortex_array::require_opt_child;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::VTable;
@@ -61,6 +63,7 @@ use crate::canonical::append_sparse_to_varbin;
 use crate::canonical::append_sparse_to_varbinview;
 use crate::canonical::execute_sparse;
 
+mod block;
 mod canonical;
 mod compute;
 mod fill;
@@ -250,11 +253,18 @@ impl VTable for Sparse {
         SparseSlots::NAMES[idx].to_string()
     }
 
+    fn block_source(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        block::sparse_source(array, ctx)
+    }
+
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         // Resolve offset first: wrap indices in Binary(indices, offset, Sub) and
         // reassemble with offset=0. Uses slot children (not data) since the executor
         // may have updated slots via reduce_parent/execute_parent.
-        let array = if array.patches().offset() != 0 {
+        let array = if !array.dtype().is_primitive() && array.patches().offset() != 0 {
             let patches = array.resolved_patches()?;
             let resolved_indices = patches.indices().clone();
             // Decompose, update in place, and reassemble without re-validation.
@@ -553,7 +563,11 @@ impl SparseData {
 
         let fill_array = ConstantArray::new(fill.clone(), array.len()).into_array();
         let non_fill_bool = array
-            .compare(fill_array.clone(), CompareOperator::NotEq)?
+            .compare(
+                fill_array.clone(),
+                CompareOperator::NotEq,
+                CompareMode::TOTAL_ORDER,
+            )?
             .fill_null(Scalar::bool(true, Nullability::NonNullable))?
             .execute::<BoolArray>(ctx)?;
         let non_fill_mask = Mask::from_buffer(non_fill_bool.to_bit_buffer());

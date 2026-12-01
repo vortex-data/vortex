@@ -17,6 +17,7 @@
 //!
 //! Call [`initialize`] to register them with a session.
 
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
@@ -69,6 +70,12 @@ pub fn initialize(session: &VortexSession) {
     variant_get::initialize(session);
     zip::initialize(session);
     pruning::initialize(session);
+    session
+        .kernels()
+        .register_scalar_fn_supports(strpos::Strpos);
+    session
+        .kernels()
+        .register_scalar_fn_supports(byte_length::ByteLength);
     let scalar_fns = session.scalar_fns();
     scalar_fns.register(byte_length::ByteLength);
     scalar_fns.register(case_when::CaseWhen);
@@ -88,6 +95,49 @@ pub fn initialize(session: &VortexSession) {
     scalar_fns.register(timestamp_to_time::TimestampToTime);
     scalar_fns.register(variant_pack::VariantPack);
     scalar_fns.register(variant_shred::VariantShred);
+    session
+        .kernels()
+        .register_scalar_fn_supports(change_time_unit::ChangeTimeUnit);
+    session
+        .kernels()
+        .register_scalar_fn_supports(timestamp_to_time::TimestampToTime);
+    session
+        .kernels()
+        .register_scalar_fn_supports(replace_time_zone::ReplaceTimeZone);
+    session
+        .kernels()
+        .register_scalar_fn_supports(timestamp_to_date::TimestampToDate);
+    session
+        .kernels()
+        .register_scalar_fn_supports(convert_time_zone::ConvertTimeZone);
+    session.kernels().register_scalar_fn_supports(is_nan::IsNan);
+    session.kernels().register_scalar_fn_supports(lower::Lower);
+    session.kernels().register_scalar_fn_supports(merge::Merge);
+    session
+        .kernels()
+        .register_scalar_fn_supports(is_null::IsNull);
+    session
+        .kernels()
+        .register_scalar_fn_supports(list_length::ListLength);
+    session
+        .kernels()
+        .register_scalar_fn_supports(select::Select);
+    session
+        .kernels()
+        .register_scalar_fn_supports(list_sum::ListSum);
+    session
+        .kernels()
+        .register_scalar_fn_supports(ext_storage::ExtStorage);
+    // Pruning builds `LowerBound` against this session, though it is not serializable.
+    session
+        .kernels()
+        .register_scalar_fn_supports(lower_bound::LowerBound);
+    session
+        .kernels()
+        .register_scalar_fn_supports(case_when::CaseWhen);
+    session
+        .kernels()
+        .register_scalar_fn_supports(variant_pack::VariantPack);
 }
 
 /// A scalar function has a negative cost if applying it to an array and

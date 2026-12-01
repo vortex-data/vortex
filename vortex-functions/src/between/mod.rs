@@ -29,6 +29,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DType::Bool;
 use vortex_array::dtype::NativePType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::require_input;
@@ -40,7 +41,9 @@ use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::compare::comparable;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_array::scalar_fn::session::ScalarFnSessionExt;
@@ -67,6 +70,7 @@ pub(crate) fn initialize(session: &VortexSession) {
         const { &BetweenReduceAdaptor(Constant) },
     );
     kernels.register_reduce_parent_rule(Between, Widen, const { &BetweenReduceAdaptor(Widen) });
+    kernels.register_scalar_fn_supports(Between);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -182,8 +186,16 @@ pub(crate) fn as_two_compares(
     upper: &ArrayRef,
     options: &BetweenOptions,
 ) -> VortexResult<ArrayRef> {
-    let lower_cmp = lower.compare(arr.clone(), options.lower_strict.to_operator())?;
-    let upper_cmp = arr.compare(upper.clone(), options.upper_strict.to_operator())?;
+    let lower_cmp = lower.compare(
+        arr.clone(),
+        options.lower_strict.to_operator(),
+        CompareMode::TOTAL_ORDER,
+    )?;
+    let upper_cmp = arr.compare(
+        upper.clone(),
+        options.upper_strict.to_operator(),
+        CompareMode::TOTAL_ORDER,
+    )?;
     lower_cmp.boolean(upper_cmp, BooleanOperator::And)
 }
 
@@ -352,6 +364,23 @@ impl ScalarFnVTable for Between {
         Ok(Bool(
             arr_dt.nullability() | lower_dt.nullability() | upper_dt.nullability(),
         ))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        // Whatever the kernels do not handle falls back to two `Compare`s.
+        match args {
+            [arr, lower, upper] => {
+                arr.eq_ignore_nullability(lower)
+                    && arr.eq_ignore_nullability(upper)
+                    && comparable(arr)
+            }
+            _ => false,
+        }
     }
 
     fn execute(

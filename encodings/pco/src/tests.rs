@@ -289,3 +289,48 @@ fn test_f16_nullable_roundtrip() -> VortexResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn test_chunk_metas_nbytes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let empty = Pco::from_primitive(
+        PrimitiveArray::from_iter(Vec::<i32>::new()).as_view(),
+        3,
+        0,
+        &mut ctx,
+    )?;
+    assert_eq!(empty.chunk_metas_nbytes(), 0);
+
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let mut encode = |vals: &[i32]| -> VortexResult<_> {
+        let data = PcoData::from_primitive_with_values_per_chunk(
+            PrimitiveArray::from_iter(vals.iter().copied()).as_view(),
+            3,
+            200,
+            100,
+            &mut ctx,
+        )?;
+        Pco::try_new(dtype.clone(), data, Validity::NonNullable)
+    };
+
+    let chunk_a = vec![0_i32; 200];
+    let chunk_b: Vec<i32> = (0..200_i32).map(|i| (i % 16) * 10_000 + (i / 16)).collect();
+    let pco_a = encode(&chunk_a)?;
+    let pco_b = encode(&chunk_b)?;
+    assert_ne!(pco_a.chunk_metas_nbytes(), pco_b.chunk_metas_nbytes());
+
+    let combined: Vec<i32> = chunk_a.into_iter().chain(chunk_b).collect();
+    let multi = encode(&combined)?;
+    assert_eq!(multi.chunk_metas.len(), 2);
+    assert_eq!(
+        multi.chunk_metas_nbytes(),
+        (multi.chunk_metas[0].len() + multi.chunk_metas[1].len()) as u64
+    );
+    assert_eq!(
+        multi.chunk_metas_nbytes(),
+        pco_a.chunk_metas_nbytes() + pco_b.chunk_metas_nbytes()
+    );
+    assert!(multi.chunk_metas_nbytes() > 0);
+    assert!(multi.chunk_metas_nbytes() < multi.as_array().nbytes());
+    Ok(())
+}

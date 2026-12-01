@@ -106,14 +106,11 @@ class Kind:
 _PR = Kind("🔀", "external PR")
 _ISSUE = Kind("📝", "external issue")
 _BUG = Kind("🐞", f"issue with the `{BUG_LABEL}` label, from outside or inside the team")
-_FUZZER = Kind("🧪", "fuzzer issue")
 _COMMENT = Kind("💬", "external comment on a team issue or PR")
-KINDS = (_PR, _ISSUE, _BUG, _FUZZER, _COMMENT)
+KINDS = (_PR, _ISSUE, _BUG, _COMMENT)
 
 
 def kind_emoji(item: Item, assessment: Assessment) -> str:
-    if assessment.category is Category.FUZZER:
-        return _FUZZER.emoji
     if assessment.category is Category.EXTERNAL_COMMENT:
         return _COMMENT.emoji
     if item.kind == "pr":
@@ -586,7 +583,7 @@ def instructions() -> Message:
             "*How Vortex triage works*",
             "Every 5 minutes on weekdays, from 08:00 London to 19:00 New York, the bot reads "
             "GitHub for open external issues, external PRs, external comments on team items, "
-            "fuzzer issues, and bug issues that the team or a bot opened. Each weekday it posts an "
+            "and non-fuzzer bug issues that the team or a bot opened. Each weekday it posts an "
             "overview and keeps it up to date, and each item gets its own thread here.",
             "",
             "*Sections*",

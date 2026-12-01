@@ -33,6 +33,7 @@ use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::block::BlockSource;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
@@ -195,6 +196,13 @@ impl VTable for Pco {
 
     fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {
         PcoSlots::NAMES[idx].to_string()
+    }
+
+    fn block_source(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        crate::block::pco_source(array, ctx)
     }
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
@@ -675,6 +683,12 @@ impl PcoData {
     /// Returns `true` if the array contains no elements.
     pub fn is_empty(&self) -> bool {
         self.slice_stop == self.slice_start
+    }
+
+    /// Returns the total byte size of all Pco chunk metadata buffers.
+    #[inline]
+    pub fn chunk_metas_nbytes(&self) -> u64 {
+        self.chunk_metas.iter().map(|meta| meta.len() as u64).sum()
     }
 
     pub(crate) fn slice_start(&self) -> usize {

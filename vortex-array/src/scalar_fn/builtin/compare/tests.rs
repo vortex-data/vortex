@@ -16,11 +16,14 @@ use vortex_session::VortexSession;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
+use crate::aggregate_fn::fns::is_constant::is_constant;
+use crate::aggregate_fn::fns::is_constant::supports_is_constant;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
 use crate::arrays::DictArray;
 use crate::arrays::ExtensionArray;
+use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListArray;
 use crate::arrays::ListViewArray;
@@ -53,6 +56,7 @@ use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::compare::Compare;
 use crate::scalar_fn::builtin::compare::CompareOptions;
+use crate::scalar_fn::builtin::compare::comparable;
 use crate::scalar_fn::builtin::compare::scalar_cmp;
 use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
@@ -74,7 +78,11 @@ fn test_bool_basic_comparisons() {
     let matches = arr
         .clone()
         .into_array()
-        .compare(arr.clone().into_array(), CompareOperator::Eq)
+        .compare(
+            arr.clone().into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     assert_arrays_eq!(
         matches,
@@ -85,7 +93,11 @@ fn test_bool_basic_comparisons() {
     let matches = arr
         .clone()
         .into_array()
-        .compare(arr.clone().into_array(), CompareOperator::NotEq)
+        .compare(
+            arr.clone().into_array(),
+            CompareOperator::NotEq,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     assert_arrays_eq!(
         matches,
@@ -101,7 +113,11 @@ fn test_bool_basic_comparisons() {
     let matches = arr
         .clone()
         .into_array()
-        .compare(other.clone().into_array(), CompareOperator::Lte)
+        .compare(
+            other.clone().into_array(),
+            CompareOperator::Lte,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     assert_arrays_eq!(
         matches,
@@ -112,7 +128,11 @@ fn test_bool_basic_comparisons() {
     let matches = arr
         .clone()
         .into_array()
-        .compare(other.clone().into_array(), CompareOperator::Lt)
+        .compare(
+            other.clone().into_array(),
+            CompareOperator::Lt,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     assert_arrays_eq!(
         matches,
@@ -123,7 +143,11 @@ fn test_bool_basic_comparisons() {
     let matches = other
         .clone()
         .into_array()
-        .compare(arr.clone().into_array(), CompareOperator::Gte)
+        .compare(
+            arr.clone().into_array(),
+            CompareOperator::Gte,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     assert_arrays_eq!(
         matches,
@@ -133,7 +157,11 @@ fn test_bool_basic_comparisons() {
 
     let matches = other
         .into_array()
-        .compare(arr.into_array(), CompareOperator::Gt)
+        .compare(
+            arr.into_array(),
+            CompareOperator::Gt,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     assert_arrays_eq!(
         matches,
@@ -149,7 +177,11 @@ fn constant_compare() {
 
     let result = left
         .into_array()
-        .compare(right.into_array(), CompareOperator::Gt)
+        .compare(
+            right.into_array(),
+            CompareOperator::Gt,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     assert_eq!(result.len(), 10);
     let scalar = result
@@ -170,7 +202,9 @@ fn constant_compare() {
 #[case(VarBinViewArray::from_iter_bin(["a".as_bytes(), "b".as_bytes()]).into_array(), VarBinArray::from(vec!["a".as_bytes(), "b".as_bytes()]).into_array())]
 fn compare_different_encodings(#[case] left: ArrayRef, #[case] right: ArrayRef) {
     let mut ctx = SESSION.create_execution_ctx();
-    let res = left.compare(right, CompareOperator::Eq).unwrap();
+    let res = left
+        .compare(right, CompareOperator::Eq, CompareMode::TOTAL_ORDER)
+        .unwrap();
     let expected = BoolArray::from_iter([true, true]);
     assert_arrays_eq!(res, expected, &mut ctx);
 }
@@ -201,7 +235,11 @@ fn test_list_array_comparison() {
     let result = list1
         .clone()
         .into_array()
-        .compare(list2.clone().into_array(), CompareOperator::Eq)
+        .compare(
+            list2.clone().into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     let expected = BoolArray::from_iter([true, true, false]);
     assert_arrays_eq!(result, expected, &mut ctx);
@@ -209,14 +247,22 @@ fn test_list_array_comparison() {
     let result = list1
         .clone()
         .into_array()
-        .compare(list2.clone().into_array(), CompareOperator::NotEq)
+        .compare(
+            list2.clone().into_array(),
+            CompareOperator::NotEq,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     let expected = BoolArray::from_iter([false, false, true]);
     assert_arrays_eq!(result, expected, &mut ctx);
 
     let result = list1
         .into_array()
-        .compare(list2.into_array(), CompareOperator::Lt)
+        .compare(
+            list2.into_array(),
+            CompareOperator::Lt,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     let expected = BoolArray::from_iter([false, false, true]);
     assert_arrays_eq!(result, expected, &mut ctx);
@@ -244,7 +290,11 @@ fn test_list_array_constant_comparison() {
 
     let result = list
         .into_array()
-        .compare(constant.into_array(), CompareOperator::Eq)
+        .compare(
+            constant.into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     let expected = BoolArray::from_iter([false, true, false]);
     assert_arrays_eq!(result, expected, &mut ctx);
@@ -274,14 +324,22 @@ fn test_struct_array_comparison() {
     let result = struct1
         .clone()
         .into_array()
-        .compare(struct2.clone().into_array(), CompareOperator::Eq)
+        .compare(
+            struct2.clone().into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     let expected = BoolArray::from_iter([true, true, false]);
     assert_arrays_eq!(result, expected, &mut ctx);
 
     let result = struct1
         .into_array()
-        .compare(struct2.into_array(), CompareOperator::Gt)
+        .compare(
+            struct2.into_array(),
+            CompareOperator::Gt,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     let expected = BoolArray::from_iter([false, false, true]);
     assert_arrays_eq!(result, expected, &mut ctx);
@@ -308,7 +366,11 @@ fn test_empty_struct_compare() {
 
     let result = empty1
         .into_array()
-        .compare(empty2.into_array(), CompareOperator::Eq)
+        .compare(
+            empty2.into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     let expected = BoolArray::from_iter([true, true, true, true, true]);
     assert_arrays_eq!(result, expected, &mut ctx);
@@ -337,7 +399,11 @@ fn struct_compare_mixed_binary_encodings() {
 
     let result = struct1
         .into_array()
-        .compare(struct2.into_array(), CompareOperator::Eq)
+        .compare(
+            struct2.into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     let expected = BoolArray::from_iter([true, true, false]);
     assert_arrays_eq!(result, expected, &mut ctx);
@@ -386,7 +452,11 @@ fn test_empty_list() {
     let result = list
         .clone()
         .into_array()
-        .compare(list.into_array(), CompareOperator::Eq)
+        .compare(
+            list.into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )
         .unwrap();
     assert!(result.execute_scalar(0, ctx).unwrap().is_valid());
     assert!(result.execute_scalar(1, ctx).unwrap().is_valid());
@@ -395,7 +465,7 @@ fn test_empty_list() {
 }
 
 fn execute_compare_test(lhs: ArrayRef, rhs: ArrayRef, op: CompareOperator) -> ArrayRef {
-    lhs.compare(rhs, op).unwrap()
+    lhs.compare(rhs, op, CompareMode::TOTAL_ORDER).unwrap()
 }
 
 #[test]
@@ -406,7 +476,11 @@ fn comparison_uses_execution_allocator() -> VortexResult<()> {
         .create_execution_ctx();
     let result = buffer![1i32, 2, 3]
         .into_array()
-        .compare(buffer![1i32, 0, 3].into_array(), CompareOperator::Eq)?
+        .compare(
+            buffer![1i32, 0, 3].into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )?
         .execute::<BoolArray>(&mut ctx)?;
     drop(result);
     assert_ne!(allocations.load(Ordering::Relaxed), 0);
@@ -626,9 +700,11 @@ fn nested_decimal_compare() -> VortexResult<()> {
     let lhs = StructArray::from_fields(&[("value", widened.into_array())])?;
     let rhs = StructArray::from_fields(&[("value", canonical.into_array())])?;
 
-    let result = lhs
-        .into_array()
-        .compare(rhs.into_array(), CompareOperator::Lte)?;
+    let result = lhs.into_array().compare(
+        rhs.into_array(),
+        CompareOperator::Lte,
+        CompareMode::TOTAL_ORDER,
+    )?;
     assert_arrays_eq!(
         result,
         BoolArray::from_iter([true, true, false, false]),
@@ -647,14 +723,18 @@ fn decimal_compare_wide_scalar() -> VortexResult<()> {
     let scalar = Scalar::decimal(DecimalValue::I128(0), dtype, Nullability::NonNullable);
     let constant = ConstantArray::new(scalar, array.len()).into_array();
 
-    let result = array.compare(constant.clone(), CompareOperator::Lt)?;
+    let result = array.compare(
+        constant.clone(),
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+    )?;
     assert_arrays_eq!(
         result,
         BoolArray::from_iter([Some(true), None, Some(false), Some(false)]),
         ctx
     );
 
-    let result = constant.compare(array, CompareOperator::Lt)?;
+    let result = constant.compare(array, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
     assert_arrays_eq!(
         result,
         BoolArray::from_iter([Some(false), None, Some(false), Some(true)]),
@@ -710,7 +790,11 @@ fn test_extension_comparison_rejects_mismatched_dtypes_at_binding(
         &inputs,
         |inputs| {
             let error = inputs[0]
-                .compare(inputs[1].clone(), CompareOperator::Lt)
+                .compare(
+                    inputs[1].clone(),
+                    CompareOperator::Lt,
+                    CompareMode::TOTAL_ORDER,
+                )
                 .expect_err("mismatched comparison dtypes must be rejected while binding");
 
             Err(error)
@@ -755,7 +839,7 @@ fn test_extension_comparison_preserves_paths_and_nulls(
 
     assert_execution_paths(
         &[lhs, rhs],
-        |inputs| inputs[0].compare(inputs[1].clone(), operator),
+        |inputs| inputs[0].compare(inputs[1].clone(), operator, CompareMode::TOTAL_ORDER),
         ExpectedOutcome::Array(BoolArray::from_iter(expected).into_array()),
         &mut ctx,
     );
@@ -1135,7 +1219,11 @@ fn primitive_comparisons_across_bitmap_words(
             .zip(&right)
             .map(|(a, b)| a.zip(*b).map(|(a, b)| predicate(a, b))),
     );
-    assert_arrays_eq!(lhs.compare(rhs, op)?, expected, &mut ctx);
+    assert_arrays_eq!(
+        lhs.compare(rhs, op, CompareMode::TOTAL_ORDER)?,
+        expected,
+        &mut ctx
+    );
 
     let constant = ConstantArray::new(
         Scalar::primitive(42u8, Nullability::Nullable).cast(&dtype)?,
@@ -1144,9 +1232,9 @@ fn primitive_comparisons_across_bitmap_words(
     .into_array();
     for swapped in [false, true] {
         let actual = if swapped {
-            constant.compare(lhs.clone(), op)?
+            constant.compare(lhs.clone(), op, CompareMode::TOTAL_ORDER)?
         } else {
-            lhs.compare(constant.clone(), op)?
+            lhs.compare(constant.clone(), op, CompareMode::TOTAL_ORDER)?
         };
         let expected = BoolArray::from_iter(left.iter().map(|value| {
             value.map(|value| {
@@ -1550,4 +1638,277 @@ fn float_order(code: i32) -> pb::compare_mode::TypeOrder {
     pb::compare_mode::TypeOrder {
         order: Some(pb::compare_mode::type_order::Order::Float(code)),
     }
+}
+
+#[rstest]
+#[case::eq(CompareOperator::Eq,       [true,  false, false, false, false])]
+#[case::ne(CompareOperator::NotEq,    [false, true,  true,  true,  true])]
+#[case::lt(CompareOperator::Lt,       [false, true,  false, true,  false])]
+#[case::lte(CompareOperator::Lte,     [true,  true,  false, true,  false])]
+#[case::gt(CompareOperator::Gt,       [false, false, true,  false, true])]
+#[case::gte(CompareOperator::Gte,     [true,  false, true,  false, true])]
+fn fixed_size_binary_compare_all_operators(
+    #[case] op: CompareOperator,
+    #[case] expected: [bool; 5],
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs = FixedSizeBinaryArray::from_iter(
+        [
+            b"\x01\x02", // Equal.
+            b"\x01\x02", // Prefix tie broken by second byte.
+            b"\x02\x00", // Greater in first byte.
+            b"\x7f\xff", // Unsigned byte order: 0x7f < 0x80.
+            b"\xff\x00", // Greater in first byte (0xff > 0x00).
+        ],
+        2,
+    )
+    .into_array();
+    let rhs = FixedSizeBinaryArray::from_iter(
+        [
+            b"\x01\x02", //
+            b"\x01\x03", //
+            b"\x01\xff", //
+            b"\x80\x00", //
+            b"\x00\xff", //
+        ],
+        2,
+    )
+    .into_array();
+
+    let result = lhs.compare(rhs, op, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(result, BoolArray::from_iter(expected), &mut ctx);
+
+    // Array vs constant and constant vs array must match scalar ordering.
+    let pivot = ConstantArray::new(
+        Scalar::fixed_size_binary(b"\x02\x00".to_vec(), Nullability::NonNullable),
+        5,
+    )
+    .into_array();
+    let expected_vs_pivot: Vec<bool> = [
+        b"\x01\x02",
+        b"\x01\x02",
+        b"\x02\x00",
+        b"\x7f\xff",
+        b"\xff\x00",
+    ]
+    .into_iter()
+    .map(|row| match op {
+        CompareOperator::Eq => row == b"\x02\x00",
+        CompareOperator::NotEq => row != b"\x02\x00",
+        CompareOperator::Lt => row < b"\x02\x00",
+        CompareOperator::Lte => row <= b"\x02\x00",
+        CompareOperator::Gt => row > b"\x02\x00",
+        CompareOperator::Gte => row >= b"\x02\x00",
+    })
+    .collect();
+
+    let lhs_vs_const = lhs.compare(pivot.clone(), op, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        lhs_vs_const,
+        BoolArray::from_iter(expected_vs_pivot.clone()),
+        &mut ctx
+    );
+
+    let const_vs_lhs = pivot.compare(lhs, op.swap(), CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        const_vs_lhs,
+        BoolArray::from_iter(expected_vs_pivot),
+        &mut ctx
+    );
+
+    Ok(())
+}
+
+#[test]
+fn fixed_size_binary_compare_nulls_and_empty() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs = FixedSizeBinaryArray::from_option_iter(
+        [
+            Some(b"aa"), // Both valid, less.
+            None,        // Left null.
+            Some(b"cc"), // Right null.
+            None,        // Both null.
+            Some(b"dd"), // Both valid, equal.
+        ],
+        2,
+    )
+    .into_array();
+    let rhs = FixedSizeBinaryArray::from_option_iter(
+        [
+            Some(b"ab"), //
+            Some(b"bb"), //
+            None,        //
+            None,        //
+            Some(b"dd"), //
+        ],
+        2,
+    )
+    .into_array();
+
+    let lt = lhs.compare(rhs.clone(), CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        lt,
+        BoolArray::from_iter([Some(true), None, None, None, Some(false)]),
+        &mut ctx
+    );
+
+    let eq = lhs.compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        eq,
+        BoolArray::from_iter([Some(false), None, None, None, Some(true)]),
+        &mut ctx
+    );
+
+    let empty = FixedSizeBinaryArray::from_iter(Vec::<&[u8]>::new(), 3).into_array();
+    let empty_eq = empty
+        .clone()
+        .compare(empty, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(empty_eq, BoolArray::from_iter(Vec::<bool>::new()), &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn fixed_size_binary_compare_zero_width() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs = FixedSizeBinaryArray::from_option_iter([Some(&b""[..]), None, Some(&b""[..])], 0)
+        .into_array();
+    let rhs = FixedSizeBinaryArray::from_option_iter([Some(&b""[..]), Some(&b""[..]), None], 0)
+        .into_array();
+
+    let eq = lhs.compare(rhs.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(eq, BoolArray::from_iter([Some(true), None, None]), &mut ctx);
+
+    let lt = lhs.compare(rhs, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        lt,
+        BoolArray::from_iter([Some(false), None, None]),
+        &mut ctx
+    );
+
+    let constant = ConstantArray::new(
+        Scalar::fixed_size_binary(Vec::<u8>::new(), Nullability::NonNullable),
+        3,
+    )
+    .into_array();
+    let gte = lhs.compare(constant, CompareOperator::Gte, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        gte,
+        BoolArray::from_iter([Some(true), None, Some(true)]),
+        &mut ctx
+    );
+
+    Ok(())
+}
+
+#[test]
+fn fixed_size_binary_compare_mismatched_width_errors() {
+    let width_two = FixedSizeBinaryArray::from_iter([b"ab"], 2).into_array();
+    let width_three = FixedSizeBinaryArray::from_iter([b"abc"], 3).into_array();
+    let var_bin = VarBinViewArray::from_iter_bin([b"ab".as_slice()]).into_array();
+
+    assert!(
+        width_two
+            .compare(width_three, CompareOperator::Eq, CompareMode::TOTAL_ORDER)
+            .is_err()
+    );
+    assert!(
+        width_two
+            .compare(var_bin, CompareOperator::Eq, CompareMode::TOTAL_ORDER)
+            .is_err()
+    );
+}
+
+#[test]
+fn fixed_size_binary_compare_nested() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs_struct = StructArray::try_new(
+        FieldNames::from(["bytes", "empty"]),
+        vec![
+            FixedSizeBinaryArray::from_option_iter(
+                [
+                    Some(b"\x01\x02"),
+                    Some(b"\x7f\x00"),
+                    None,
+                    Some(b"\x01\x02"),
+                ],
+                2,
+            )
+            .into_array(),
+            FixedSizeBinaryArray::from_iter([&b""[..]; 4], 0).into_array(),
+        ],
+        4,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let rhs_struct = StructArray::try_new(
+        FieldNames::from(["bytes", "empty"]),
+        vec![
+            FixedSizeBinaryArray::from_option_iter(
+                [
+                    Some(b"\x01\x02"),
+                    Some(b"\x80\x00"),
+                    Some(b"\x00\x00"),
+                    None,
+                ],
+                2,
+            )
+            .into_array(),
+            FixedSizeBinaryArray::from_iter([&b""[..]; 4], 0).into_array(),
+        ],
+        4,
+        Validity::NonNullable,
+    )?
+    .into_array();
+
+    // Row 0: equal; row 1: 0x7f < 0x80; row 2: null < non-null; row 3: non-null > null.
+    let lt = lhs_struct.compare(rhs_struct, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        lt,
+        BoolArray::from_iter([false, true, true, false]),
+        &mut ctx
+    );
+
+    // Fixed-size list of fixed-size binary values exercises nested compare and `is_constant`.
+    let elements = FixedSizeBinaryArray::from_iter([b"aa", b"bb", b"aa", b"bb"], 2).into_array();
+    let fsl = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 2)?.into_array();
+    assert!(is_constant(&fsl, &mut ctx)?);
+
+    Ok(())
+}
+
+#[test]
+fn comparable_fixed_size_binary() -> VortexResult<()> {
+    let fsb = DType::FixedSizeBinary(4, Nullability::NonNullable);
+    let zero_width = DType::FixedSizeBinary(0, Nullability::Nullable);
+    let list_fsb = DType::List(Arc::new(fsb.clone()), Nullability::NonNullable);
+    let fsl_fsb = DType::FixedSizeList(Arc::new(fsb.clone()), 2, Nullability::NonNullable);
+    let struct_fsb = DType::struct_([("a", fsb.clone())], Nullability::NonNullable);
+    let map_fsb = DType::map(
+        fsb.clone(),
+        DType::FixedSizeBinary(2, Nullability::Nullable),
+        false,
+        Nullability::NonNullable,
+    )?;
+
+    assert!(comparable(&fsb));
+    assert!(comparable(&zero_width));
+    assert!(comparable(&list_fsb));
+    assert!(comparable(&fsl_fsb));
+    assert!(comparable(&struct_fsb));
+    assert!(comparable(&map_fsb));
+    assert!(supports_is_constant(&fsl_fsb));
+    assert!(supports_is_constant(&list_fsb));
+    assert!(supports_is_constant(&map_fsb));
+
+    let opts = CompareOptions::from(CompareOperator::Lt);
+    assert!(Compare.supports(&|_, _| false, &opts, &[fsb.clone(), fsb.as_nullable()]));
+    assert!(!Compare.supports(
+        &|_, _| false,
+        &opts,
+        &[fsb, DType::FixedSizeBinary(8, Nullability::NonNullable)]
+    ));
+    assert!(!comparable(&DType::Variant(Nullability::NonNullable)));
+
+    Ok(())
 }

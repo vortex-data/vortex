@@ -22,6 +22,7 @@ use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::extension::datetime::Timestamp;
 use vortex_array::extension::datetime::check_time_of_day;
 use vortex_array::extension::datetime::map_counts;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr as pb;
 use vortex_array::proto::expr::change_time_unit_opts::Rounding as PbRounding;
 use vortex_array::scalar_fn::Arity;
@@ -139,6 +140,13 @@ impl ScalarFnVTable for ChangeTimeUnit {
         Ok(DType::Extension(target))
     }
 
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        match args {
+            [_] => self.return_dtype(options, args).is_ok(),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
@@ -178,18 +186,25 @@ impl ScalarFnVTable for ChangeTimeUnit {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDTypeRef;
+    use vortex_array::extension::datetime::Date;
     use vortex_array::extension::datetime::TemporalRounding;
     use vortex_array::extension::datetime::Time;
     use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::extension::datetime::Timestamp;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_buffer::buffer;
@@ -200,9 +215,63 @@ mod tests {
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
+    use super::ChangeTimeUnit;
+    use super::ChangeTimeUnitOptions;
     use crate::expr::change_time_unit;
 
     const NON_NULLABLE: Nullability = Nullability::NonNullable;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_array::initialize(&session);
+        crate::initialize(&session);
+        session
+    });
+
+    #[rstest]
+    #[case::timestamp_ns_to_ms(
+        vec![DType::Extension(Timestamp::new(TimeUnit::Nanoseconds, NON_NULLABLE).erased())],
+        TimeUnit::Milliseconds,
+        true
+    )]
+    #[case::date_ms_to_days(
+        vec![DType::Extension(Date::new(TimeUnit::Milliseconds, NON_NULLABLE).erased())],
+        TimeUnit::Days,
+        true
+    )]
+    #[case::date_ms_to_s(
+        vec![DType::Extension(Date::new(TimeUnit::Milliseconds, NON_NULLABLE).erased())],
+        TimeUnit::Seconds,
+        false
+    )]
+    #[case::time_ms_to_days(
+        vec![DType::Extension(Time::new(TimeUnit::Milliseconds, NON_NULLABLE).erased())],
+        TimeUnit::Days,
+        false
+    )]
+    #[case::same_unit(
+        vec![DType::Extension(Timestamp::new(TimeUnit::Nanoseconds, NON_NULLABLE).erased())],
+        TimeUnit::Nanoseconds,
+        false
+    )]
+    #[case::i64(vec![DType::Primitive(PType::I64, NON_NULLABLE)], TimeUnit::Milliseconds, false)]
+    #[case::no_args(vec![], TimeUnit::Milliseconds, false)]
+    fn supports_coarser_temporal_units(
+        #[case] args: Vec<DType>,
+        #[case] unit: TimeUnit,
+        #[case] supported: bool,
+    ) {
+        let options = ChangeTimeUnitOptions {
+            unit,
+            rounding: TemporalRounding::Floor,
+        };
+        assert_eq!(
+            SESSION
+                .kernels()
+                .supports(&ChangeTimeUnit.bind(options), &args),
+            supported
+        );
+    }
 
     #[rstest]
     #[case::toward_zero(TemporalRounding::TowardZero, [Some(0), Some(0), None])]

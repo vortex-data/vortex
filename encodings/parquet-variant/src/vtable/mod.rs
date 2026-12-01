@@ -264,6 +264,7 @@ mod tests {
     use vortex_array::stream::ArrayStreamExt;
     use vortex_array::validity::Validity;
     use vortex_arrow::ArrowSessionExt;
+    use vortex_arrow::ExecuteArrowExt;
     use vortex_buffer::BitBuffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_buffer::buffer;
@@ -923,6 +924,95 @@ mod tests {
             typed.dtype(),
             &DType::Primitive(PType::I32, Nullability::NonNullable)
         );
+        Ok(())
+    }
+
+    /// Shreds `rows` into Parquet Variant storage, with `path` typed as `dtype`.
+    fn shredded_chunk(
+        rows: &[Option<&str>],
+        path: &str,
+        dtype: &DataType,
+    ) -> VortexResult<ArrayRef> {
+        let strings: ArrowArrayRef = Arc::new(StringArray::from(rows.to_vec()));
+        let original = json_to_variant(&strings)?;
+        let shredded = if path.is_empty() {
+            shred_variant(&original, dtype)?
+        } else {
+            shred_variant(
+                &original,
+                &ShreddedSchemaBuilder::new().with_path(path, dtype)?.build(),
+            )?
+        };
+        ParquetVariant::from_arrow_variant_nullable(&shredded, &SESSION.arrow())
+    }
+
+    /// Arrow export must preserve every row when a file read combines chunks with different
+    /// shredded fields or incompatible types at the same path.
+    #[rstest]
+    #[case::conflicting_object_and_scalar(
+        shredded_chunk(&[None, Some(r#"{"a":{"x":7,"y":"z"}}"#)], "a.x", &DataType::Int64),
+        shredded_chunk(&[None, Some(r#"{"a":42,"extra":0}"#)], "a", &DataType::Int32),
+        Some(2),
+    )]
+    #[case::missing_field(
+        shredded_chunk(&[Some("[]")], "b", &DataType::Boolean),
+        shredded_chunk(&[Some(r#"{"a":[{"x":2},{"y":4},null]}"#)], "a", &DataType::Utf8),
+        Some(2),
+    )]
+    #[case::nested_field(
+        shredded_chunk(&[None], "a", &DataType::Int32),
+        shredded_chunk(
+            &[Some(r#"{"a":[],"b":{}}"#), Some(r#"{"b":false}"#)],
+            "a[*].x",
+            &DataType::Int32,
+        ),
+        None,
+    )]
+    #[case::top_level(
+        shredded_chunk(&[Some("3")], "", &DataType::Int32),
+        shredded_chunk(&[Some(r#""hello""#); 2], "", &DataType::Utf8),
+        None,
+    )]
+    #[tokio::test]
+    async fn test_file_roundtrip_mixed_shredding_exports_to_arrow(
+        #[case] first: VortexResult<ArrayRef>,
+        #[case] second: VortexResult<ArrayRef>,
+        #[case] row_block_size: Option<usize>,
+        parquet_variant_file_session: VortexResult<VortexSession>,
+    ) -> VortexResult<()> {
+        let session = parquet_variant_file_session?;
+        let dtype = DType::Variant(Nullability::Nullable);
+        let expected = ChunkedArray::try_new([first?, second?], dtype.clone())?.into_array();
+        let mut strategy = vortex_file::WriteStrategyBuilder::from_session(&session);
+        if let Some(size) = row_block_size {
+            strategy = strategy.with_row_block_size(size);
+        }
+
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_strategy(strategy.build())
+            .write(&mut bytes, expected.to_array_stream())
+            .await?;
+        let actual = session
+            .open_options()
+            .open_buffer(bytes)?
+            .scan()?
+            .into_array_stream()?
+            .read_all()
+            .await?;
+
+        let field = SESSION.arrow().to_arrow_field("v", &dtype)?;
+        let mut ctx = SESSION.create_execution_ctx();
+        let exported = actual.execute_arrow(Some(&field), &mut ctx)?;
+        let restored = SESSION.arrow().from_arrow_array(exported, &field)?;
+        assert_eq!(restored.len(), expected.len());
+        for row in 0..expected.len() {
+            assert!(variant_scalars_equal(
+                &restored.execute_scalar(row, &mut ctx)?,
+                &expected.execute_scalar(row, &mut ctx)?,
+            ));
+        }
         Ok(())
     }
 }

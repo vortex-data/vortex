@@ -13,8 +13,8 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_error::VortexResult;
+use vortex_io::Backpressure;
 
-use crate::SizeScope;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
 use crate::sequence::SequentialStreamAdapter;
@@ -30,14 +30,14 @@ pub(super) async fn sample_prefix(
     rows: usize,
     mut input: SendableSequentialStream,
     eof: SequencePointer,
-    scope: &SizeScope,
+    backpressure: &Backpressure,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ArrayRef, SendableSequentialStream)> {
     let dtype = input.dtype().clone();
     let mut remaining = rows - first.len();
     let mut sample = vec![first.clone()];
     let mut bytes = first.nbytes();
-    let mut buffered = vec![(first, scope.reserve(bytes))];
+    let mut buffered = vec![(first, backpressure.reserve_pending(bytes))];
 
     let mut ids = loop {
         let Some((id, chunk)) = input.try_next().await? else {
@@ -58,7 +58,7 @@ pub(super) async fn sample_prefix(
         bytes = bytes
             .saturating_add(size)
             .saturating_add(size_of::<ArrayRef>() as u64);
-        buffered.push((chunk, scope.reserve(size)));
+        buffered.push((chunk, backpressure.reserve_pending(size)));
         if remaining == 0 || bytes >= MAX_BUFFERED_BYTES {
             break id.descend();
         }

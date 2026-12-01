@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bit_vec::BitVec;
 use rustc_hash::FxHashSet;
 use vortex_array::VortexSessionExecute;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_error::VortexExpect;
@@ -22,19 +23,17 @@ use vortex_io::request::IoConsumer;
 use vortex_io::request::IoIntent;
 use vortex_io::request::IoRequest;
 use vortex_io::request::IoRequestId;
-use vortex_io::request::IoResult;
+use vortex_io::request::IoTarget;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use super::FILTERED_ROWS_PER_CHUNK;
 use super::PreparedScan;
-use super::SegmentLocation;
 use super::SelectedRows;
 use super::adaptor::AdaptorStep;
 use super::adaptor::Piece;
 use super::adaptor::ScanAdaptor;
 use super::projection::ProjectionPlanner;
-use super::segment_target;
 use crate::execution::filter_expr::FilterExpr;
 use crate::execution::pipeline::Scan;
 use crate::execution::pipeline::Split;
@@ -84,11 +83,11 @@ impl FilterPlans {
             .conjuncts()
             .iter()
             .map(|expr| {
-                let plan = optimize(
+                // Keep the selection visible to the predicate's leaves when planning reads.
+                optimize(
                     plan_row_idx_expression(expr.clone(), root.clone(), session)?,
                     session,
-                )?;
-                Ok(FilterPlan::new(plan).into_plan())
+                )
             })
             .collect::<VortexResult<_>>()?;
         let pruning = expression
@@ -232,7 +231,6 @@ impl FilterPlanner {
 
 /// Publishes a hint for each of `segments` not in `seen`, and adds it there.
 pub(super) fn hint(
-    locations: &[SegmentLocation],
     next_hint: &mut u32,
     intent: IoIntent,
     segments: &[SegmentId],
@@ -246,7 +244,7 @@ pub(super) fn hint(
         batch.push(IoRequest {
             intent,
             request: IoRequestId(*next_hint),
-            target: segment_target(&locations[*segment as usize]),
+            target: IoTarget::segment(segment),
         });
         *next_hint -= 1;
     }
@@ -259,7 +257,7 @@ pub(super) fn piece_mask(session: &VortexSession, piece: Piece) -> VortexResult<
 }
 
 impl IoConsumer for FilterPlanner {
-    fn set_io_result(&mut self, request: IoRequestId, result: IoResult) {
+    fn set_io_result(&mut self, request: IoRequestId, result: BufferHandle) {
         if let Some((_, _, adaptor)) = &mut self.active {
             adaptor.set_io_result(request, result);
         }
@@ -305,9 +303,7 @@ impl Planner for FilterPlanner {
             )?;
             let mut batch = Vec::new();
             let mut seen = FxHashSet::default();
-            let locations = &self.scan.locations;
             hint(
-                locations,
                 &mut self.next_hint,
                 IoIntent::Prefetch,
                 &predicates,
@@ -315,7 +311,6 @@ impl Planner for FilterPlanner {
                 &mut batch,
             );
             hint(
-                locations,
                 &mut self.next_hint,
                 IoIntent::Announce,
                 &projection,
@@ -383,9 +378,18 @@ impl Planner for FilterPlanner {
                 );
                 continue;
             }
+            let predicate = self.filter.predicates[index].clone();
+            // For dense selections, evaluate the vectorized predicate before gathering rows.
+            let predicate = if !selected.mask.all_true()
+                && selected.mask.true_count().saturating_mul(2) >= selected.mask.len()
+            {
+                FilterPlan::new(predicate).into_plan()
+            } else {
+                predicate
+            };
             let scan = Scan::try_new(
                 self.scan.session.clone(),
-                self.filter.predicates[index].clone(),
+                predicate,
                 vec![Split {
                     rows: selected.scope.rows.clone(),
                     mask: selected.mask.clone(),
