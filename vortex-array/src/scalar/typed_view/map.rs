@@ -17,6 +17,8 @@ use crate::dtype::DType;
 use crate::dtype::MapDType;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+use crate::scalar::StructCastMode;
+use crate::scalar::check_struct_cast_dtypes;
 
 /// A scalar value representing an ordered sequence of map key/value entries.
 ///
@@ -144,7 +146,16 @@ impl<'a> MapScalar<'a> {
     /// target claims sorted keys when this scalar's dtype does not make that assertion. Also
     /// returns an error for direct null-map casts; callers should use [`Scalar::cast`] so null
     /// handling and sortedness checks stay centralized.
+    #[cfg(test)]
     pub(crate) fn cast(&self, dtype: &DType) -> VortexResult<Scalar> {
+        self.cast_with_mode(dtype, StructCastMode::ByPosition)
+    }
+
+    pub(crate) fn cast_with_mode(
+        &self,
+        dtype: &DType,
+        mode: StructCastMode,
+    ) -> VortexResult<Scalar> {
         let target = dtype
             .as_map_opt()
             .ok_or_else(|| vortex_err!("Cannot cast map to {dtype}: target must be a map"))?;
@@ -165,6 +176,10 @@ impl<'a> MapScalar<'a> {
 
         let target_key = target.key_dtype();
         let target_value = target.value_dtype();
+        if entries.is_empty() {
+            check_struct_cast_dtypes(&self.map_dtype().key_dtype(), &target_key, mode)?;
+            check_struct_cast_dtypes(&self.map_dtype().value_dtype(), &target_value, mode)?;
+        }
         let entries = entries
             .iter()
             .map(|entry| {
@@ -175,8 +190,8 @@ impl<'a> MapScalar<'a> {
                         .as_list(),
                 );
                 Ok(Some(ScalarValue::Tuple(vec![
-                    key.cast(&target_key)?.into_value(),
-                    value.cast(&target_value)?.into_value(),
+                    key.cast_with_mode(&target_key, mode)?.into_value(),
+                    value.cast_with_mode(&target_value, mode)?.into_value(),
                 ])))
             })
             .collect::<VortexResult<Vec<_>>>()?;
