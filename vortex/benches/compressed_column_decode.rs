@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Decoding the multi-level trees that the BtrBlocks compressor writes for common columns, at a
-//! scan split's rows. Each tree is built explicitly, in the shape the compressor writes, so a
+//! Decoding the multi-level trees that the BtrBlocks compressor writes for common columns. Each tree is built explicitly, in the shape the compressor writes, so a
 //! compressor change does not silently change what is measured.
 //!
 //! Run with `cargo bench -p vortex --bench compressed_column_decode`.
@@ -52,8 +51,9 @@ fn main() {
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
 
-/// A scan split's rows, whose intermediates fit in L2.
-const LEN: usize = 64 * 1024;
+/// Eight blocks, enough for block fusion, and few enough to keep the slowest tree under CodSpeed's
+/// 1 ms budget.
+const LEN: usize = 8 * 1024;
 
 /// `values`, which must be non-negative, bit-packed at the narrowest width that holds them.
 fn pack(values: &PrimitiveArray) -> ArrayRef {
