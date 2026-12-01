@@ -215,6 +215,13 @@ impl ScalarFnVTable for Compare {
         Ok(DType::Bool((lhs.is_nullable() || rhs.is_nullable()).into()))
     }
 
+    fn supports(&self, _options: &CompareOptions, args: &[DType]) -> bool {
+        match args {
+            [lhs, rhs] => lhs.eq_ignore_nullability(rhs) && comparable(lhs),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         options: &CompareOptions,
@@ -449,6 +456,23 @@ fn compare_arrays(
         DType::Union(..) | DType::Variant(_) | DType::Extension(_) => {
             vortex_bail!("compare is not supported for dtype {}", lhs.dtype())
         }
+    }
+}
+
+/// Returns whether [`compare_arrays`] and the nested comparator compare values of `dtype`.
+fn comparable(dtype: &DType) -> bool {
+    match dtype {
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_) => true,
+        DType::Struct(fields, _) => fields.fields().all(|field| comparable(&field)),
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => comparable(element),
+        DType::Map(map, _) => comparable(&map.key_dtype()) && comparable(&map.value_dtype()),
+        DType::Extension(ext) => comparable(ext.storage_dtype()),
+        DType::FixedSizeBinary(..) | DType::Union(..) | DType::Variant(_) => false,
     }
 }
 

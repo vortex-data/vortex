@@ -40,12 +40,15 @@ use crate::dtype::FieldName;
 use crate::dtype::FieldNames;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
+use crate::dtype::UnionVariants;
 use crate::extension::datetime::Time;
 use crate::extension::datetime::TimeUnit;
 use crate::extension::datetime::Timestamp;
 use crate::extension::datetime::TimestampOptions;
 use crate::memory::MemorySessionExt;
 use crate::memory::test_allocator::counting_allocator;
+use crate::optimizer::kernels::ArrayKernelsExt;
+use crate::optimizer::kernels::KernelSession;
 use crate::proto::expr as pb;
 use crate::scalar::DecimalValue;
 use crate::scalar::Scalar;
@@ -62,6 +65,9 @@ use crate::test_harness::assert_execution_paths;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+static KERNEL_SESSION: LazyLock<VortexSession> =
+    LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
 
 #[test]
 fn test_bool_basic_comparisons() {
@@ -1634,4 +1640,52 @@ fn float_order(code: i32) -> pb::compare_mode::TypeOrder {
     pb::compare_mode::TypeOrder {
         order: Some(pb::compare_mode::type_order::Order::Float(code)),
     }
+}
+
+const I32: DType = DType::Primitive(PType::I32, Nullability::NonNullable);
+const FSB: DType = DType::FixedSizeBinary(4, Nullability::NonNullable);
+const VARIANT: DType = DType::Variant(Nullability::NonNullable);
+
+fn union_dtype() -> DType {
+    DType::Union(
+        UnionVariants::new(FieldNames::from(["a"]), vec![I32]).vortex_expect("valid union"),
+        Nullability::NonNullable,
+    )
+}
+
+fn timestamp_dtype() -> DType {
+    DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullability::NonNullable).erased())
+}
+
+/// The dtypes `Compare` declares, matching what its `execute` compares. `return_dtype` accepts
+/// `FixedSizeBinary`, `Union` and `Variant`, at the top level or nested, but `execute` rejects
+/// them.
+#[rstest]
+#[case::null(vec![DType::Null, DType::Null], true)]
+#[case::int(vec![I32, I32], true)]
+#[case::nullability(vec![I32, I32.as_nullable()], true)]
+#[case::widths(vec![I32, DType::Primitive(PType::I64, Nullability::NonNullable)], false)]
+#[case::utf8(vec![DType::Utf8(Nullability::NonNullable); 2], true)]
+#[case::decimal(
+    vec![DType::Decimal(DecimalDType::new(10, 2), Nullability::NonNullable); 2],
+    true
+)]
+#[case::list(vec![DType::list(I32, Nullability::NonNullable); 2], true)]
+#[case::map(vec![map_dtype(Nullability::NonNullable).vortex_expect("valid map"); 2], true)]
+#[case::timestamp(vec![timestamp_dtype(); 2], true)]
+#[case::fixed_size_binary(vec![FSB, FSB], false)]
+#[case::union(vec![union_dtype(), union_dtype()], false)]
+#[case::variant(vec![VARIANT, VARIANT], false)]
+#[case::list_of_fixed_size_binary(vec![DType::list(FSB, Nullability::NonNullable); 2], false)]
+#[case::struct_with_variant(
+    vec![DType::struct_([("a", I32), ("b", VARIANT)], Nullability::NonNullable); 2],
+    false
+)]
+#[case::one_arg(vec![I32], false)]
+fn compare_supports(#[case] args: Vec<DType>, #[case] supported: bool) {
+    let compare = Compare.bind(CompareOptions::from(CompareOperator::Eq));
+    assert_eq!(
+        KERNEL_SESSION.kernels().supports(&compare, &args),
+        supported
+    );
 }
