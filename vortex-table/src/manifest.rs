@@ -31,7 +31,7 @@ use vortex_error::vortex_err;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::VortexFile;
 use vortex_file::WriteOptionsSessionExt;
-use vortex_file::v2::ScanDriver;
+use vortex_file::v2::ScanRunner;
 use vortex_io::VortexReadAt;
 use vortex_io::VortexWrite;
 use vortex_io::session::RuntimeSessionExt;
@@ -162,7 +162,7 @@ impl Manifest {
     pub async fn read(session: &VortexSession, read: Arc<dyn VortexReadAt>) -> VortexResult<Self> {
         let file = session.open_options().open(read).await?;
         // One ordered stream: the manifest is small, and its rows are the table's file order.
-        let chunks: Vec<ArrayRef> = ScanDriver::new(session.handle(), 1, true)
+        let chunks: Vec<ArrayRef> = ScanRunner::new(session.handle(), 1, true)
             .run(ScanBuilder::new(session.clone(), file.scan_file()))
             .try_collect()
             .await?;

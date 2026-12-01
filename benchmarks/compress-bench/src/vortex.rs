@@ -13,15 +13,15 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::pin_mut;
 use vortex::array::IntoArray;
-use vortex::arrow::ArrowScanExt;
+use vortex::arrow::record_batch_fn;
 use vortex::dtype::FieldNames;
 use vortex::expr::root;
 use vortex::expr::select;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::WriteOptionsSessionExt;
+use vortex::file::v2::ScanRunner;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::scan::v2::ScanBuilder;
-use vortex::scan::execution::driver::ScanDriver;
 use vortex::utils::parallelism::get_available_parallelism;
 use vortex_bench::CompactionStrategy;
 use vortex_bench::Format;
@@ -116,12 +116,13 @@ async fn vortex_decompress_read(data: Bytes) -> Result<()> {
             .optimize_recursive()?;
         scan = scan.with_projection(projection);
     }
-    let stream = ScanDriver::new(
+    let to_record_batch = record_batch_fn(&SESSION, scan.dtype(), None)?;
+    let stream = ScanRunner::new(
         SESSION.handle(),
         4 * get_available_parallelism().unwrap_or(1),
         true,
     )
-    .run_record_batches(scan, None);
+    .run_mapped(scan, to_record_batch);
     pin_mut!(stream);
 
     while let Some(batch) = stream.next().await {

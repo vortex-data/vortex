@@ -6,7 +6,7 @@
 use libfuzzer_sys::Corpus;
 use libfuzzer_sys::fuzz_target;
 use vortex::layout::scan::v2::ScanBuilder;
-use vortex_file::v2::ScanDriver;
+use vortex_file::v2::ScanRunner;
 use vortex_fuzz::RUNTIME;
 use vortex_fuzz::SESSION;
 use vortex_fuzz::scan_expr::run_file_scan_expr;
@@ -18,7 +18,7 @@ fuzz_target!(|data: &[u8]| -> Corpus {
         let scan = ScanBuilder::new(SESSION.clone(), file.scan_file())
             .with_projection(projection)
             .with_some_filter(filter);
-        let driver = ScanDriver::new(SESSION.handle(), 2, true);
+        let driver = ScanRunner::new(SESSION.handle(), 2, true);
         Ok(RUNTIME.block_on_stream(driver.run(scan)))
     })
 });

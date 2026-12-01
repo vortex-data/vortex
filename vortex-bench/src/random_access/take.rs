@@ -35,9 +35,9 @@ use vortex::array::stream::ArrayStreamExt;
 use vortex::buffer::Buffer;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
+use vortex::file::v2::ScanRunner;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::scan::v2::ScanBuilder;
-use vortex::scan::execution::driver::ScanDriver;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::utils::parallelism::get_available_parallelism;
 
@@ -195,7 +195,7 @@ impl RandomAccessor for VortexRandomAccessor {
         let indices = StrictSortedBuffer::try_new(Buffer::from(indices.to_vec()))?;
         let scan =
             ScanBuilder::new(SESSION.clone(), self.file.scan_file()).with_row_indices(indices);
-        let stream = ScanDriver::new(
+        let stream = ScanRunner::new(
             SESSION.handle(),
             4 * get_available_parallelism().unwrap_or(1),
             true,
