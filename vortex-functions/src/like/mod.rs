@@ -53,6 +53,7 @@ pub(crate) fn initialize(session: &VortexSession) {
     session
         .kernels()
         .register_reduce_parent_rule(Like, Dict, const { &LikeReduceAdaptor(Dict) });
+    session.kernels().register_scalar_fn_supports(Like);
 }
 
 /// Options for SQL LIKE function
@@ -171,6 +172,10 @@ impl ScalarFnVTable for Like {
         Ok(DType::Bool(
             (input.is_nullable() || pattern.is_nullable()).into(),
         ))
+    }
+
+    fn supports(&self, _options: &Self::Options, args: &[DType]) -> bool {
+        matches!(args, [DType::Utf8(_), DType::Utf8(_)])
     }
 
     fn execute(
@@ -465,7 +470,12 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::Nullability::NonNullable;
+    use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::dtype::PType;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_expr::get_item;
     use vortex_expr::lit;
     use vortex_expr::root;
@@ -690,6 +700,27 @@ mod tests {
         assert_eq!(
             like_expr.return_dtype(&dtype).unwrap(),
             DType::Bool(Nullability::NonNullable)
+        );
+    }
+
+    fn utf8() -> DType {
+        DType::Utf8(NonNullable)
+    }
+
+    #[rstest]
+    #[case::utf8(vec![utf8(), utf8()], true)]
+    #[case::nullable(vec![DType::Utf8(Nullable), DType::Utf8(Nullable)], true)]
+    #[case::binary_input(vec![DType::Binary(NonNullable), utf8()], false)]
+    #[case::binary_pattern(vec![utf8(), DType::Binary(NonNullable)], false)]
+    #[case::int_input(vec![DType::Primitive(PType::I32, NonNullable), utf8()], false)]
+    #[case::one_arg(vec![utf8()], false)]
+    #[case::three_args(vec![utf8(), utf8(), utf8()], false)]
+    fn like_supports(#[case] args: Vec<DType>, #[case] supported: bool) {
+        assert_eq!(
+            SESSION
+                .kernels()
+                .supports(&Like.bind(LikeOptions::default()), &args),
+            supported
         );
     }
 
