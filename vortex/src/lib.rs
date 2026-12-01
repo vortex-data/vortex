@@ -144,6 +144,8 @@ pub mod expr {
         pub use vortex_expr::bound::*;
         #[doc(no_inline)]
         pub use vortex_functions::expr::bound::*;
+        #[doc(no_inline)]
+        pub use vortex_temporal::expr::bound_replace_time_zone as replace_time_zone;
     }
 }
 use vortex_array::memory::MemorySession;

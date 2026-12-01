@@ -7,7 +7,9 @@
 
 use std::sync::Arc;
 
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::EmptyOptions;
+use vortex_error::VortexExpect;
 use vortex_expr::Expression;
 use vortex_expr::ScalarFnExprExt;
 
@@ -93,4 +95,19 @@ pub fn replace_time_zone(
     options: ReplaceTimeZoneOptions,
 ) -> Expression {
     ReplaceTimeZone.new_expr(options, [input, ambiguous])
+}
+
+/// Create a bound timezone replacement expression.
+///
+/// # Panics
+///
+/// Panics if the input is not a timestamp or the ambiguity expression is not UTF-8.
+pub fn bound_replace_time_zone(
+    input: BoundExpression,
+    ambiguous: BoundExpression,
+    options: ReplaceTimeZoneOptions,
+) -> BoundExpression {
+    ReplaceTimeZone
+        .try_new_bound_expr(options, [input, ambiguous])
+        .vortex_expect("timezone replacement requires a timestamp and a UTF-8 ambiguity policy")
 }
