@@ -9,6 +9,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
+use vortex_io::request::IoScheduler;
 use vortex_io::session::IoSchedulerSessionExt;
 use vortex_session::VortexSession;
 
@@ -45,6 +46,7 @@ pub struct ScanBuilder {
     selection: Selection,
     row_offset: u64,
     skip_unselective_dynamic: bool,
+    scheduler: Option<Arc<IoScheduler>>,
 }
 
 impl ScanBuilder {
@@ -60,6 +62,7 @@ impl ScanBuilder {
             selection: Selection::default(),
             row_offset: 0,
             skip_unselective_dynamic: false,
+            scheduler: None,
         }
     }
 
@@ -121,6 +124,13 @@ impl ScanBuilder {
         self
     }
 
+    /// Forms the scan's reads in `scheduler` instead of the session's, for a host that performs
+    /// every read of its scheduler itself and so must not share it with other hosts.
+    pub fn with_io_scheduler(mut self, scheduler: Arc<IoScheduler>) -> Self {
+        self.scheduler = Some(scheduler);
+        self
+    }
+
     /// Initializes the source plan and plans the filter and the projection, from the file's cache
     /// where an earlier scan planned them already. Touches no segment. Lowering and optimizing a
     /// wide file is real CPU, so a host runs this where it runs compute.
@@ -165,7 +175,10 @@ impl ScanBuilder {
             MAX_ROWS_PER_CHUNK
         };
         let values = cache.values();
-        let object = self.session.io_scheduler().registration(file.source.object);
+        let scheduler = self
+            .scheduler
+            .unwrap_or_else(|| self.session.io_scheduler());
+        let object = scheduler.registration(file.source.object);
         Ok(PreparedScan {
             session: self.session,
             rows: self.row_range.unwrap_or(0..row_count),
