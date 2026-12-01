@@ -186,6 +186,28 @@ pub(crate) fn extract_file_encryption(
     env.delete_local_ref(field_configs_arr);
 
     let mut base = FileEncryption::new(footer_key);
+    if env
+        .call_method(
+            obj,
+            jni::jni_str!("plaintextFooter"),
+            jni::jni_sig!("()Z"),
+            &[],
+        )?
+        .z()?
+    {
+        base = base.with_plaintext_footer();
+    }
+    if env
+        .call_method(
+            obj,
+            jni::jni_str!("plaintextFields"),
+            jni::jni_sig!("()Z"),
+            &[],
+        )?
+        .z()?
+    {
+        base = base.with_plaintext_fields();
+    }
     if let Some(aad_prefix) = aad_prefix {
         base = base.with_aad_prefix(aad_prefix);
     }
