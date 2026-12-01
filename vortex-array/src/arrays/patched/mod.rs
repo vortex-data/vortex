@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 pub use array::*;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+pub use vtable::PatchReplace;
 
 use crate::ArrayId;
 
