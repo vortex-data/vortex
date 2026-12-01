@@ -27,9 +27,26 @@ runs:
         echo "cargo-codspeed ${versions[0]}"
         echo "version=${versions[0]}" >> "$GITHUB_OUTPUT"
 
+    # Runner images can ship cargo-codspeed already. `cargo codspeed --version` prints to stderr
+    # and exits 1, so compare its output rather than its status.
+    - name: Check for preinstalled cargo-codspeed
+      id: installed
+      shell: bash
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        found=$({ cargo codspeed --version 2>&1 || true; } | head -n1)
+        if [ "$found" = "cargo-codspeed $VERSION" ]; then
+          echo "Using preinstalled $found"
+          echo "matches=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "matches=false" >> "$GITHUB_OUTPUT"
+        fi
+
     # cargo-codspeed publishes no prebuilt binaries, so it is always built from source. This
     # action caches the build, keyed by version, architecture and glibc.
     - name: Install cargo-codspeed
+      if: steps.installed.outputs.matches != 'true'
       uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995  # v3
       with:
         tool: cargo-codspeed@${{ steps.version.outputs.version }}
