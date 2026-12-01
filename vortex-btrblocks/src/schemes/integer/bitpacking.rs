@@ -10,8 +10,8 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
-use vortex_array::arrays::Patched;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::patched::integer_patches_id;
 use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
@@ -180,7 +180,7 @@ impl Scheme for BitPackingScheme {
             BitPackingSchemeMode::V2 => vec![bitpacked_v1_id(), bitpacked_v2_id(), Constant.id()],
         };
         if use_experimental_patches() {
-            encodings.push(Patched.id());
+            encodings.push(integer_patches_id());
         }
         encodings
     }

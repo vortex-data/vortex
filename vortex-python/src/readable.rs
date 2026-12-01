@@ -32,6 +32,7 @@ use vortex::array::buffer::BufferHandle;
 use vortex::buffer::Alignment;
 use vortex::buffer::ByteBuffer;
 use vortex::buffer::ByteBufferMut;
+use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
@@ -305,7 +306,10 @@ impl VortexReadAt for PyReadable {
                                 read_fully(py, obj, protocol, offset, buffer).map(|b| b.freeze())
                             }
                         }
-                        .map_err(|err| vortex_err!("Python read of {offset}..{end} failed: {err}"))
+                        .map_err(|err| {
+                            VortexError::external(err)
+                                .with_context(format!("Python read of {offset}..{end} failed"))
+                        })
                     })?;
                     Ok(BufferHandle::new_host(buffer))
                 })
