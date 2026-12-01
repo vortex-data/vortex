@@ -133,6 +133,9 @@ pub fn initialize(session: &VortexSession) {
     session
         .kernels()
         .register_scalar_fn_supports(case_when::CaseWhen);
+    session
+        .kernels()
+        .register_scalar_fn_supports(variant_pack::VariantPack);
 }
 
 /// A scalar function has a negative cost if applying it to an array and
