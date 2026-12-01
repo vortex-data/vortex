@@ -383,17 +383,6 @@ pub trait BlockSource: Send {
         validity: &mut BlockValidity<'_>,
     ) -> VortexResult<SourceBlock<'s>>;
 
-    /// Optionally fill the final output directly when the remaining ops can run in place.
-    /// Returning `None` leaves the source and validity untouched so `fill` can serve the rows.
-    fn fill_output<'a>(
-        &mut self,
-        _rows: Range<usize>,
-        _output: BlockOut<'a>,
-        _validity: &mut BlockValidity<'_>,
-    ) -> VortexResult<Option<Written<'a>>> {
-        Ok(None)
-    }
-
     /// The row at which this source would start its second block if it chose its own blocks,
     /// modulo [`BLOCK_LEN`]: a sliced BitPacked array's offset into its first chunk, so its blocks
     /// line up with its chunks. The program cuts blocks at these boundaries.

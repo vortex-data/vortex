@@ -20,7 +20,6 @@ use vortex_array::arrays::Primitive;
 use vortex_array::block::Block;
 use vortex_array::block::BlockBuf;
 use vortex_array::block::BlockOp;
-use vortex_array::block::BlockOut;
 use vortex_array::block::BlockPatches;
 use vortex_array::block::BlockSource;
 use vortex_array::block::BlockValidity;
@@ -50,7 +49,6 @@ use crate::FoRArraySlotsExt;
 use crate::FoRReferences;
 use crate::unpack_iter::BitPackingStrategy;
 use crate::unpack_iter::UnpackStrategy;
-use crate::unpack_iter::unpack_chunk;
 use crate::unpack_iter::validate_packed;
 
 /// BitPacked's block source, for arrays with one global bit width.
@@ -223,35 +221,6 @@ impl<T: PhysicalPType, S: UnpackStrategy<T> + Send> BlockSource for PackedSource
             offset,
             len: rows.len(),
         })
-    }
-
-    fn fill_output<'a>(
-        &mut self,
-        rows: Range<usize>,
-        output: BlockOut<'a>,
-        validity: &mut BlockValidity<'_>,
-    ) -> VortexResult<Option<Written<'a>>> {
-        if rows.len() != FL_CHUNK_SIZE {
-            return Ok(None);
-        }
-        let first = self.offset + rows.start;
-        vortex_ensure!(
-            first.is_multiple_of(FL_CHUNK_SIZE),
-            "unaligned full FastLanes block"
-        );
-        let size = 128 * self.bit_width / size_of::<T>();
-        let start = first / FL_CHUNK_SIZE * size;
-        let packed = &self.packed[start..start + size];
-        // SAFETY: packed and output hold exactly one full chunk, and unpack_chunk initializes it.
-        let written = unsafe {
-            output.fill_with::<T>(|dst| {
-                let values = unpack_chunk(&self.strategy, self.bit_width, packed, dst);
-                if let Some(patches) = &mut self.patches {
-                    patches.apply(rows.start, values, validity);
-                }
-            })
-        };
-        Ok(Some(written))
     }
 
     fn block_offset(&self) -> usize {
@@ -498,8 +467,8 @@ mod tests {
     /// FoR over BitPacked alone runs FoR's own fused kernel. Above it, each FoR asks for its
     /// child as its spine, so the executor descends to FoR over BitPacked. On the way back up that
     /// leaf starts a block program, each FoR extends it with its op, and the root drives it once:
-    /// FoR over BitPacked unpacks full chunks into the output, and each op adds its reference
-    /// there in place.
+    /// FoR over BitPacked unpacks into scratch, ops that keep the width add their reference in
+    /// place, and the last op writes the output.
     #[rstest]
     #[case::fused_for_bp_alone(1, "")]
     #[case::two_levels(
@@ -508,7 +477,7 @@ mod tests {
 fuse start array=fastlanes.for.v2(u32, len=3000)
 fuse extend parent=fastlanes.for.v2(u32, len=3000) ops=1
 drive ops=1 len=3000
-block_op 0 in_place u32->u32 output -> output"
+block_op 0 copy u32->u32 scratch0 -> output"
     )]
     #[case::four_levels(
         4,
@@ -520,9 +489,9 @@ fuse extend parent=fastlanes.for.v2(u32, len=3000) ops=1
 fuse extend parent=fastlanes.for.v2(u32, len=3000) ops=2
 fuse extend parent=fastlanes.for.v2(u32, len=3000) ops=3
 drive ops=3 len=3000
-block_op 0 in_place u32->u32 output -> output
-block_op 1 in_place u32->u32 output -> output
-block_op 2 in_place u32->u32 output -> output"
+block_op 0 in_place u32->u32 scratch0 -> scratch0
+block_op 1 in_place u32->u32 scratch0 -> scratch0
+block_op 2 copy u32->u32 scratch0 -> output"
     )]
     fn for_stack_schedule(#[case] depth: usize, #[case] expected: &str) -> VortexResult<()> {
         assert_eq!(fusion_trace(for_stack(3000, depth, false)?)?, expected);
