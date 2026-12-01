@@ -114,6 +114,9 @@ pub fn initialize(session: &VortexSession) {
     session
         .kernels()
         .register_scalar_fn_supports(is_null::IsNull);
+    session
+        .kernels()
+        .register_scalar_fn_supports(list_length::ListLength);
 }
 
 /// A scalar function has a negative cost if applying it to an array and
