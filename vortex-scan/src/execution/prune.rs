@@ -121,9 +121,10 @@ impl Step for PruneStep {
                 &mut self.next_hint,
                 IoIntent::Prefetch,
                 &segments,
+                &self.scan.segments,
                 &mut seen,
                 &mut batch,
-            );
+            )?;
             if !batch.is_empty() {
                 return Ok(StepOutput::NeedsIO(batch));
             }
@@ -169,7 +170,7 @@ impl Step for PruneStep {
             )?
             .with_row_offset(self.scan.row_offset)
             .with_value_cache(self.scan.values.clone());
-            self.active = Some(ScanAdaptor::new(scan, Arc::clone(&self.scan.locations)));
+            self.active = Some(ScanAdaptor::new(scan, Arc::clone(&self.scan.segments)));
             return Ok(StepOutput::Continue);
         }
         // Every pruning plan has run: the step this one continues into gets the kept rows.

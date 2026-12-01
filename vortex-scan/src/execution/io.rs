@@ -1,698 +1,99 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::task::Context;
-use std::task::Poll;
-use std::task::Waker;
+//! Where a scan's segments come from: bytes it already holds, or byte ranges of its object.
 
-use futures::FutureExt;
-use futures::StreamExt;
-use futures::TryFutureExt;
-use futures::future::AbortHandle;
-use futures::future::Aborted;
-use futures::future::BoxFuture;
-use futures::future::Shared;
-use futures::future::abortable;
-use futures::stream::FuturesUnordered;
-use parking_lot::Mutex;
+use std::sync::Arc;
+
 use vortex_array::buffer::BufferHandle;
-use vortex_error::VortexError;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
-use vortex_io::request::Completion;
-use vortex_io::request::IoBatch;
-use vortex_io::request::IoIntent;
-use vortex_io::request::IoOwnerId;
-use vortex_io::request::IoRequestId;
-use vortex_io::request::IoService;
-use vortex_io::request::IoSource;
+use vortex_io::request::ByteRead;
+use vortex_io::request::IoScheduler;
+use vortex_io::request::ObjectId;
+use vortex_io::request::ObjectSpec;
 use vortex_utils::aliases::hash_map::HashMap;
 
-use crate::source::SegmentFuture;
+use super::retain::RetainedSegments;
+use crate::execution::SegmentLocation;
 use crate::source::SegmentId;
-use crate::source::SegmentSource;
 
-/// Serves splits from any [`SegmentSource`], by segment id.
-pub(crate) struct SegmentScanIo {
-    segments: Arc<dyn SegmentSource>,
+/// A scan's segments: their locations in the scan's object, the ones held without I/O, and the
+/// recently read ones the file's scans retain.
+pub(crate) struct ScanSegments {
+    locations: Arc<[SegmentLocation]>,
+    resident: Arc<HashMap<SegmentId, ByteBuffer>>,
+    retained: Arc<RetainedSegments>,
 }
 
-impl SegmentScanIo {
-    pub(crate) fn new(segments: Arc<dyn SegmentSource>) -> Self {
-        Self { segments }
-    }
-}
-
-impl IoService for SegmentScanIo {
-    fn session(&self) -> Arc<dyn IoSource> {
-        Arc::new(SegmentIoSource::new(Arc::clone(&self.segments)))
-    }
-}
-
-/// Serves a split's segment requests from a segment source, without blocking.
-///
-/// [`submit`](IoSource::submit) starts its read at once,
-/// [`poll`](IoSource::poll) takes a finished one if there is any, and the split's future awaits
-/// the next with [`poll_completion`](IoSource::poll_completion) when the driver has nothing else
-/// to run. [`wait`](IoSource::wait) is never called.
-///
-/// An announcement requests the segment and holds the request, never polled, until a prefetch or
-/// fetch consumes it, so a source that coalesces requests can fold it into a nearby read.
-pub(super) struct SegmentIoSource {
-    segments: Arc<dyn SegmentSource>,
-    reads: Mutex<FuturesUnordered<BoxFuture<'static, Result<Completion, Aborted>>>>,
-    ready: Mutex<VecDeque<Completion>>,
-    /// Per-owner abort handles for in-flight subscriptions; aborted on [`release`](IoSource::release)
-    /// so retired subscriptions drop immediately while leaving the underlying shared read intact.
-    owners: Mutex<HashMap<IoOwnerId, HashMap<IoRequestId, AbortHandle>>>,
-    /// Every read the session has started, by segment, shared by later fetches of the segment
-    /// until the session is cleared.
-    prefetched: Mutex<HashMap<SegmentId, Prefetched>>,
-    /// Announced segments, requested and never polled.
-    announced: Mutex<HashMap<SegmentId, VecDeque<SegmentFuture>>>,
-}
-
-/// A read started ahead of the fetch that needs it.
-type Prefetched = Shared<BoxFuture<'static, Result<BufferHandle, Arc<VortexError>>>>;
-
-impl SegmentIoSource {
-    pub(super) fn new(segments: Arc<dyn SegmentSource>) -> Self {
+impl ScanSegments {
+    pub(crate) fn new(
+        locations: Arc<[SegmentLocation]>,
+        resident: Arc<HashMap<SegmentId, ByteBuffer>>,
+        retained: Arc<RetainedSegments>,
+    ) -> Self {
         Self {
-            segments,
-            reads: Mutex::new(FuturesUnordered::new()),
-            ready: Mutex::default(),
-            owners: Mutex::default(),
-            prefetched: Mutex::default(),
-            announced: Mutex::default(),
-        }
-    }
-
-    fn remove_owner_handle(&self, owner: IoOwnerId, request: IoRequestId) {
-        let mut owners = self.owners.lock();
-        if let Some(handles) = owners.get_mut(&owner) {
-            handles.remove(&request);
-            if handles.is_empty() {
-                owners.remove(&owner);
-            }
-        }
-    }
-}
-
-impl IoSource for SegmentIoSource {
-    fn submit(&self, owner: IoOwnerId, batch: IoBatch) -> VortexResult<()> {
-        let reads = self.reads.lock();
-        let mut ready = self.ready.lock();
-        let mut prefetched = self.prefetched.lock();
-        let mut owners = self.owners.lock();
-        for request in batch {
-            let segment = request.target.segment;
-            if request.intent == IoIntent::Announce {
-                self.announced
-                    .lock()
-                    .entry(segment)
-                    .or_default()
-                    .push_back(self.segments.request(segment));
-                continue;
-            }
-            if request.intent == IoIntent::Prefetch {
-                prefetched.entry(segment).or_insert_with(|| {
-                    let read = self
-                        .announced
-                        .lock()
-                        .get_mut(&segment)
-                        .and_then(VecDeque::pop_front)
-                        .unwrap_or_else(|| self.segments.request(segment))
-                        .map_err(Arc::new)
-                        .boxed()
-                        .shared();
-                    // Polling registers the read as wanted, so the source starts it now.
-                    drop(
-                        read.clone()
-                            .poll_unpin(&mut Context::from_waker(Waker::noop())),
-                    );
-                    read
-                });
-                continue;
-            }
-            // A segment stays with the session once read, so a later stage or morsel of the
-            // split that reads it again shares the read instead of starting another once the
-            // first has completed.
-            let mut bytes = prefetched
-                .entry(segment)
-                .or_insert_with(|| {
-                    self.announced
-                        .lock()
-                        .get_mut(&segment)
-                        .and_then(VecDeque::pop_front)
-                        .unwrap_or_else(|| self.segments.request(segment))
-                        .map_err(Arc::new)
-                        .boxed()
-                        .shared()
-                })
-                .clone()
-                .map_err(move |err| vortex_err!("read of segment {segment} failed: {err}"))
-                .boxed();
-            let id = request.request;
-            // In-memory and cached segments need no allocated asynchronous task. A pending
-            // read is polled again by FuturesUnordered before the driver can go to sleep.
-            if let Poll::Ready(result) = bytes.poll_unpin(&mut Context::from_waker(Waker::noop())) {
-                ready.push_back(Completion {
-                    owner,
-                    request: id,
-                    result,
-                });
-                continue;
-            }
-            let (read, abort) = abortable(async move {
-                Completion {
-                    owner,
-                    request: id,
-                    result: bytes.await,
-                }
-            });
-            owners.entry(owner).or_default().insert(id, abort);
-            reads.push(read.boxed());
-        }
-        Ok(())
-    }
-
-    fn poll(&self) -> VortexResult<Option<Completion>> {
-        if let Some(completion) = self.ready.lock().pop_front() {
-            return Ok(Some(completion));
-        }
-        // The split's future polls again with its own waker before it waits, so a read that
-        // finishes after this check is not missed.
-        let mut reads = self.reads.lock();
-        let mut cx = Context::from_waker(Waker::noop());
-        loop {
-            match reads.poll_next_unpin(&mut cx) {
-                Poll::Ready(Some(Ok(completion))) => {
-                    drop(reads);
-                    self.remove_owner_handle(completion.owner, completion.request);
-                    return Ok(Some(completion));
-                }
-                Poll::Ready(Some(Err(_))) => continue,
-                Poll::Ready(None) | Poll::Pending => return Ok(None),
-            }
-        }
-    }
-
-    fn poll_completion(&self, cx: &mut Context<'_>) -> Poll<VortexResult<Completion>> {
-        if let Some(completion) = self.ready.lock().pop_front() {
-            return Poll::Ready(Ok(completion));
-        }
-        let mut reads = self.reads.lock();
-        loop {
-            match reads.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(completion))) => {
-                    drop(reads);
-                    self.remove_owner_handle(completion.owner, completion.request);
-                    return Poll::Ready(Ok(completion));
-                }
-                Poll::Ready(Some(Err(_))) => continue,
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(vortex_err!(
-                        "The split's driver is waiting with no reads in flight"
-                    )));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-
-    fn wait(&self) -> VortexResult<Completion> {
-        vortex_bail!("SegmentIoSource is awaited through poll_completion, not waited on")
-    }
-
-    fn release(&self, owner: IoOwnerId) {
-        let handles = self.owners.lock().remove(&owner);
-        if let Some(handles) = handles {
-            for handle in handles.into_values() {
-                handle.abort();
-            }
-        }
-        self.ready
-            .lock()
-            .retain(|completion| completion.owner != owner);
-    }
-
-    fn clear(&self) {
-        self.owners.lock().clear();
-        self.reads.lock().clear();
-        self.ready.lock().clear();
-        self.prefetched.lock().clear();
-        self.announced.lock().clear();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-    use std::task::Context;
-    use std::task::Poll;
-    use std::task::Waker;
-
-    use futures::FutureExt;
-    use futures::channel::oneshot;
-    use futures::future;
-    use parking_lot::Mutex;
-    use vortex_array::IntoArray;
-    use vortex_array::VortexSessionExecute;
-    use vortex_array::arrays::ChunkedArray;
-    use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::assert_arrays_eq;
-    use vortex_array::buffer::BufferHandle;
-    use vortex_array::dtype::DType;
-    use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
-    use vortex_array::validity::Validity;
-    use vortex_buffer::Alignment;
-    use vortex_buffer::Buffer;
-    use vortex_buffer::ByteBuffer;
-    use vortex_error::VortexResult;
-    use vortex_error::vortex_bail;
-    use vortex_error::vortex_err;
-    use vortex_io::request::IoConsumer;
-    use vortex_io::request::IoIntent;
-    use vortex_io::request::IoOwnerId;
-    use vortex_io::request::IoRequest;
-    use vortex_io::request::IoRequestId;
-    use vortex_io::request::IoSource;
-    use vortex_io::request::IoTarget;
-    use vortex_mask::Mask;
-
-    use super::SegmentIoSource;
-    use crate::execution::PreparedScan;
-    use crate::execution::SegmentLocation;
-    use crate::execution::SelectedRows;
-    use crate::execution::cache::ScanCache;
-    use crate::execution::operator::Cx;
-    use crate::execution::operator::Input;
-    use crate::execution::operator::Operator;
-    use crate::execution::operator::Source;
-    use crate::execution::operator::SourceBlocked;
-    use crate::execution::operator::SourceReady;
-    use crate::execution::operator::Step as OperatorStep;
-    use crate::execution::pipeline::Chain;
-    use crate::execution::pipeline::synthetic::SyntheticPlan;
-    use crate::execution::projection::ProjectionStep;
-    use crate::planning::driver::Progress;
-    use crate::planning::driver::Run;
-    use crate::planning::step::State;
-    use crate::planning::step::Step;
-    use crate::planning::step::StepOutput;
-    use crate::planning::step::WorkScope;
-    use crate::selection::Selection;
-    use crate::source::SegmentFuture;
-    use crate::source::SegmentId;
-    use crate::source::SegmentSource;
-    use crate::test::SESSION;
-
-    /// Serves four bytes per segment and counts the reads it is asked for.
-    #[derive(Default)]
-    struct CountingSegments(AtomicUsize);
-
-    impl SegmentSource for CountingSegments {
-        fn request(&self, id: SegmentId) -> SegmentFuture {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            let bytes = ByteBuffer::from(vec![u8::try_from(*id).unwrap_or(u8::MAX); 4]);
-            future::ready(Ok(BufferHandle::new_host(bytes))).boxed()
-        }
-    }
-
-    fn request(intent: IoIntent, id: u32) -> IoRequest {
-        IoRequest {
-            intent,
-            request: IoRequestId(id),
-            target: IoTarget::segment(SegmentId::from(0)),
-        }
-    }
-
-    struct MixedSegments(Mutex<Option<oneshot::Receiver<ByteBuffer>>>);
-
-    impl SegmentSource for MixedSegments {
-        fn request(&self, id: SegmentId) -> SegmentFuture {
-            if *id == 0 {
-                return future::ready(Ok(BufferHandle::new_host(ByteBuffer::from(vec![0; 4]))))
-                    .boxed();
-            }
-            let receiver = self.0.lock().take().expect("one pending read");
-            async move {
-                receiver
-                    .await
-                    .map(BufferHandle::new_host)
-                    .map_err(|err| vortex_err!("{err}"))
-            }
-            .boxed()
-        }
-    }
-
-    #[tokio::test]
-    async fn pending_read_wakes_after_an_immediate_completion() -> VortexResult<()> {
-        let (sender, receiver) = oneshot::channel();
-        let segments = Arc::new(MixedSegments(Mutex::new(Some(receiver))));
-        let io = SegmentIoSource::new(segments);
-        let mut pending = request(IoIntent::Fetch, 1);
-        pending.target = IoTarget::segment(SegmentId::from(1));
-        io.submit(IoOwnerId(0), vec![pending, request(IoIntent::Fetch, 0)])?;
-        let immediate = io.poll()?.expect("the in-memory read is already ready");
-        assert_eq!(immediate.request, IoRequestId(0));
-        assert!(immediate.result.is_ok());
-        assert!(io.poll()?.is_none());
-
-        let delivery = tokio::spawn(async move {
-            tokio::task::yield_now().await;
-            sender
-                .send(ByteBuffer::from(vec![1; 4]))
-                .expect("read is live");
-        });
-        let completed = std::future::poll_fn(|cx| io.poll_completion(cx)).await?;
-        assert_eq!(completed.request, IoRequestId(1));
-        assert!(completed.result.is_ok());
-        assert!(io.owners.lock().is_empty());
-        delivery.await.expect("delivery task succeeds");
-        assert!(io.poll()?.is_none());
-        Ok(())
-    }
-
-    /// A fetch of a prefetched segment waits on the prefetch's read rather than reading again,
-    /// only the fetch is delivered, and a later fetch of the segment shares the same read.
-    #[tokio::test]
-    async fn fetch_reuses_a_prefetched_read() -> VortexResult<()> {
-        let segments = Arc::new(CountingSegments::default());
-        let io = SegmentIoSource::new(Arc::clone(&segments) as _);
-
-        io.submit(IoOwnerId(0), vec![request(IoIntent::Prefetch, 0)])?;
-        assert_eq!(segments.0.load(Ordering::Relaxed), 1);
-        io.submit(IoOwnerId(0), vec![request(IoIntent::Fetch, 1)])?;
-        assert_eq!(segments.0.load(Ordering::Relaxed), 1);
-
-        let completion = std::future::poll_fn(|cx| io.poll_completion(cx)).await?;
-        assert_eq!(completion.request, IoRequestId(1));
-        assert!(completion.result.is_ok());
-        assert!(io.poll()?.is_none());
-
-        io.submit(IoOwnerId(0), vec![request(IoIntent::Fetch, 2)])?;
-        let completion = std::future::poll_fn(|cx| io.poll_completion(cx)).await?;
-        assert_eq!(completion.request, IoRequestId(2));
-        assert!(completion.result.is_ok());
-        assert_eq!(segments.0.load(Ordering::Relaxed), 1);
-
-        io.clear();
-        io.submit(IoOwnerId(0), vec![request(IoIntent::Fetch, 3)])?;
-        assert!(
-            std::future::poll_fn(|cx| io.poll_completion(cx))
-                .await?
-                .result
-                .is_ok()
-        );
-        assert_eq!(segments.0.load(Ordering::Relaxed), 2);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn announcements_keep_independent_consumers() -> VortexResult<()> {
-        let segments = Arc::new(CountingSegments::default());
-        let io = SegmentIoSource::new(Arc::clone(&segments) as _);
-        io.submit(
-            IoOwnerId(0),
-            vec![
-                request(IoIntent::Announce, 0),
-                request(IoIntent::Announce, 1),
-            ],
-        )?;
-        assert_eq!(segments.0.load(Ordering::Relaxed), 2);
-        for id in 2..5 {
-            io.submit(IoOwnerId(0), vec![request(IoIntent::Fetch, id)])?;
-            assert!(
-                std::future::poll_fn(|cx| io.poll_completion(cx))
-                    .await?
-                    .result
-                    .is_ok()
-            );
-            // The first fetch takes one announcement and the session keeps its read, so the
-            // later fetches share it and the other announcement is never consumed.
-            assert_eq!(segments.0.load(Ordering::Relaxed), 2);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn release_drops_queued_ready_completions() -> VortexResult<()> {
-        let segments = Arc::new(CountingSegments::default());
-        let io = SegmentIoSource::new(segments);
-        io.submit(IoOwnerId(0), vec![request(IoIntent::Fetch, 0)])?;
-        io.submit(IoOwnerId(1), vec![request(IoIntent::Fetch, 1)])?;
-
-        io.release(IoOwnerId(0));
-
-        let remaining = io
-            .poll()?
-            .expect("other owner's ready completion must remain");
-        assert_eq!(remaining.owner, IoOwnerId(1));
-        assert_eq!(remaining.request, IoRequestId(1));
-        assert!(io.poll()?.is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn retired_projection_suppresses_late_inflight_completion() -> VortexResult<()> {
-        struct FirstOf {
-            wanted: Vec<SegmentId>,
-            done: bool,
-        }
-
-        impl Source for FirstOf {
-            fn ready(&mut self, cx: &mut Cx<'_>) -> VortexResult<SourceReady> {
-                if self.done {
-                    return Ok(SourceReady::Ready);
-                }
-                if !self.wanted.is_empty() {
-                    while let Some(segment) = self.wanted.pop() {
-                        cx.request_read(segment);
-                    }
-                    return Ok(SourceReady::Blocked(SourceBlocked::Io));
-                }
-                Ok(if cx.has_bytes() {
-                    SourceReady::Ready
-                } else {
-                    SourceReady::Blocked(SourceBlocked::Io)
-                })
-            }
-        }
-
-        impl Operator for FirstOf {
-            fn compute(&mut self, _input: Input, cx: &mut Cx<'_>) -> VortexResult<OperatorStep> {
-                if self.done {
-                    return Ok(OperatorStep::End);
-                }
-                let (segment, _) = cx
-                    .take_segment()
-                    .ok_or_else(|| vortex_err!("FirstOf computed before a read arrived"))?;
-                self.done = true;
-                let value = PrimitiveArray::from_buffer_handle(
-                    BufferHandle::new_host(
-                        Buffer::from(vec![u64::from(*segment)]).into_byte_buffer(),
-                    ),
-                    PType::U64,
-                    Validity::NonNullable,
-                )
-                .into_array();
-                Ok(OperatorStep::Final(value))
-            }
-        }
-
-        struct GatedSegments(Mutex<[Option<oneshot::Receiver<ByteBuffer>>; 3]>);
-
-        impl SegmentSource for GatedSegments {
-            fn request(&self, id: SegmentId) -> SegmentFuture {
-                let receiver = self.0.lock()[usize::try_from(*id).expect("segment fits")]
-                    .take()
-                    .expect("each segment requested once");
-                async move {
-                    receiver
-                        .await
-                        .map(BufferHandle::new_host)
-                        .map_err(|err| vortex_err!("{err}"))
-                }
-                .boxed()
-            }
-        }
-
-        let (tx0, rx0) = oneshot::channel();
-        let (tx1, rx1) = oneshot::channel();
-        let (tx2, rx2) = oneshot::channel();
-        let segments: Arc<dyn SegmentSource> =
-            Arc::new(GatedSegments(Mutex::new([Some(rx0), Some(rx1), Some(rx2)])));
-        let locations: Arc<[SegmentLocation]> =
-            Arc::from([0, 4, 8].map(|offset| SegmentLocation {
-                offset,
-                length: 4,
-                alignment: Alignment::none(),
-            }));
-        let cache = ScanCache::with_retained_bytes(0);
-        let values = cache.values();
-        let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
-        let projection = SyntheticPlan::new(dtype.clone(), 2, Vec::new(), |rows, _, _| {
-            let wanted = if rows.start == 0 {
-                vec![SegmentId::from(1), SegmentId::from(0)]
-            } else {
-                vec![SegmentId::from(2)]
-            };
-            Ok(Some(Chain::new(FirstOf {
-                wanted,
-                done: false,
-            })))
-        })
-        .into_plan();
-        let scan = Arc::new(PreparedScan {
-            session: SESSION.clone(),
-            rows: 0..2,
-            selection: Selection::All,
-            segments,
-            cache,
             locations,
-            projection,
-            filter: None,
-            row_offset: 0,
-            values,
-            chunk_rows: 1,
-        });
-
-        struct ParentStep(VecDeque<(WorkScope, Box<dyn Step>)>);
-
-        impl IoConsumer for ParentStep {
-            fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
+            resident,
+            retained,
         }
-
-        impl Step for ParentStep {
-            fn state(&self) -> State {
-                if self.0.is_empty() {
-                    State::Done
-                } else {
-                    State::NeedsCompute
-                }
-            }
-
-            fn compute(&mut self) -> VortexResult<StepOutput> {
-                Ok(match self.0.pop_front() {
-                    Some((scope, step)) => StepOutput::Step(scope, step),
-                    None => StepOutput::Done,
-                })
-            }
-        }
-
-        let io = scan.io().session();
-        let mut run = Run::new();
-        let children = (0..2u64)
-            .map(|row| {
-                let scope = WorkScope {
-                    file_ordinal: 0,
-                    rows: row..row + 1,
-                };
-                let step: Box<dyn Step> = Box::new(ProjectionStep::new(
-                    Arc::clone(&scan),
-                    SelectedRows {
-                        scope: scope.clone(),
-                        mask: Mask::new_true(1),
-                    },
-                ));
-                (scope, step)
-            })
-            .collect();
-        run.admit(
-            Box::new(ParentStep(children)),
-            WorkScope {
-                file_ordinal: 0,
-                rows: 0..2,
-            },
-            Arc::clone(&io),
-        );
-
-        let mut tx0 = Some(tx0);
-        let mut tx1 = Some(tx1);
-        let mut tx2 = Some(tx2);
-        let mut batches = Vec::new();
-        loop {
-            match run.advance()? {
-                Progress::Batch(batch) => batches.push(batch.array),
-                Progress::Waiting => {
-                    if let Some(tx) = tx0.take() {
-                        tx.send(ByteBuffer::from(vec![0u8; 4]))
-                            .expect("segment 0 receiver is live");
-                    } else if let Some(tx) = tx1.take() {
-                        // Deliver the retired projection's in-flight segment 1 first; it must be
-                        // suppressed rather than delivered to `Run`, while segment 2 reaches the
-                        // live sibling.
-                        tx.send(ByteBuffer::from(vec![1u8; 4]))
-                            .expect("segment 1 read still finishes");
-                        assert!(io.poll()?.is_none());
-                        tx2.take()
-                            .expect("segment 2 sender")
-                            .send(ByteBuffer::from(vec![2u8; 4]))
-                            .expect("segment 2 receiver is live");
-                    }
-                    let completion = std::future::poll_fn(|cx| io.poll_completion(cx)).await?;
-                    run.complete(completion)?;
-                }
-                Progress::RootDone(_) => {}
-                Progress::Idle => break,
-                Progress::Spawn(scope, step) => {
-                    run.admit(step, scope, Arc::clone(&io));
-                }
-            }
-        }
-        assert_arrays_eq!(
-            ChunkedArray::try_new(batches, dtype)?.into_array(),
-            PrimitiveArray::from_iter([0u64, 2]).into_array(),
-            &mut SESSION.create_execution_ctx()
-        );
-        Ok(())
     }
 
-    #[test]
-    fn release_drops_inflight_subscription_without_waiting_for_read() -> VortexResult<()> {
-        let (_sender, receiver) = oneshot::channel();
-        let segments = Arc::new(MixedSegments(Mutex::new(Some(receiver))));
-        let io = SegmentIoSource::new(segments);
-        let mut pending = request(IoIntent::Fetch, 1);
-        pending.target = IoTarget::segment(SegmentId::from(1));
-
-        io.submit(IoOwnerId(0), vec![pending])?;
-        io.release(IoOwnerId(0));
-
-        let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Err(err)) = io.poll_completion(&mut cx) else {
-            vortex_bail!("releasing the only subscriber leaves no reads in flight");
-        };
-        assert!(
-            err.to_string().contains("no reads in flight"),
-            "unexpected error: {err}"
-        );
-        assert!(io.reads.lock().is_empty());
-        Ok(())
+    /// The segment's bytes when they are held, so reading it needs no I/O.
+    pub(crate) fn held(&self, id: SegmentId) -> Option<BufferHandle> {
+        if let Some(bytes) = self.resident.get(&id) {
+            return Some(BufferHandle::new_host(bytes.clone()));
+        }
+        self.retained.get(id)
     }
 
-    #[test]
-    fn clear_drops_pending_owner_subscriptions() -> VortexResult<()> {
-        let (_sender, receiver) = oneshot::channel();
-        let segments = Arc::new(MixedSegments(Mutex::new(Some(receiver))));
-        let io = SegmentIoSource::new(segments);
-        let mut pending = request(IoIntent::Fetch, 1);
-        pending.target = IoTarget::segment(SegmentId::from(1));
+    /// The byte range of the scan's object that holds the segment.
+    pub(crate) fn byte_read(&self, id: SegmentId) -> VortexResult<ByteRead> {
+        let location = self.location(id)?;
+        Ok(ByteRead::range(
+            location.offset,
+            location.length,
+            location.alignment,
+        ))
+    }
 
-        io.submit(IoOwnerId(0), vec![pending])?;
-        assert!(!io.owners.lock().is_empty());
+    /// Keeps a segment just read for the file's later chunks and scans.
+    pub(crate) fn retain(&self, id: SegmentId, bytes: &BufferHandle) {
+        self.retained.insert(id, bytes);
+    }
 
-        io.clear();
-        assert!(io.owners.lock().is_empty());
-        assert!(io.reads.lock().is_empty());
-        Ok(())
+    pub(crate) fn location(&self, id: SegmentId) -> VortexResult<SegmentLocation> {
+        self.locations
+            .get(*id as usize)
+            .copied()
+            .ok_or_else(|| vortex_err!("segment {id} has no known location"))
+    }
+}
+
+/// A scan's object, registered with its session's scheduler while the scan lives.
+pub(crate) struct ScanObject {
+    scheduler: Arc<IoScheduler>,
+    id: ObjectId,
+}
+
+impl ScanObject {
+    pub(crate) fn register(scheduler: Arc<IoScheduler>, spec: ObjectSpec) -> Self {
+        let id = scheduler.register(spec);
+        Self { scheduler, id }
+    }
+
+    pub(crate) fn scheduler(&self) -> &Arc<IoScheduler> {
+        &self.scheduler
+    }
+
+    pub(crate) fn id(&self) -> ObjectId {
+        self.id
+    }
+}
+
+impl Drop for ScanObject {
+    fn drop(&mut self) {
+        self.scheduler.unregister(self.id);
     }
 }

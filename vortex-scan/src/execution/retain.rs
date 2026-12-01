@@ -4,17 +4,12 @@
 //! Keeps recently read segments so the chunks of a scan that share a segment read it once.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use futures::FutureExt;
-use futures::TryFutureExt;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
 
-use crate::source::SegmentFuture;
 use crate::source::SegmentId;
-use crate::source::SegmentSource;
 
 /// The host bytes of recently read segments, evicting the least recently used past a budget.
 ///
@@ -23,7 +18,7 @@ use crate::source::SegmentSource;
 /// source shares a read only while it is in flight, so a chunk that starts after its neighbour
 /// finished would read the segment again. Neighbouring chunks run close together, so a small
 /// budget is enough to read each such segment once.
-pub(super) struct RetainedSegments {
+pub(crate) struct RetainedSegments {
     budget: u64,
     state: Mutex<State>,
 }
@@ -55,7 +50,7 @@ impl RetainedSegments {
         }
     }
 
-    fn get(&self, id: SegmentId) -> Option<BufferHandle> {
+    pub(crate) fn get(&self, id: SegmentId) -> Option<BufferHandle> {
         let mut state = self.state.lock();
         state.tick += 1;
         let tick = state.tick;
@@ -67,7 +62,7 @@ impl RetainedSegments {
         Some(buffer)
     }
 
-    fn insert(&self, id: SegmentId, buffer: &BufferHandle) {
+    pub(crate) fn insert(&self, id: SegmentId, buffer: &BufferHandle) {
         let len = buffer.len() as u64;
         if !buffer.is_on_host() || len > self.budget / 4 {
             return;
@@ -89,26 +84,6 @@ impl RetainedSegments {
                 state.bytes -= evicted.len() as u64;
             }
         }
-    }
-}
-
-/// Serves segments from [`RetainedSegments`] before reading them from `inner`, and retains
-/// what it reads.
-pub(super) struct RetainingSegmentSource {
-    pub(super) inner: Arc<dyn SegmentSource>,
-    pub(super) retained: Arc<RetainedSegments>,
-}
-
-impl SegmentSource for RetainingSegmentSource {
-    fn request(&self, id: SegmentId) -> SegmentFuture {
-        if let Some(buffer) = self.retained.get(id) {
-            return futures::future::ready(Ok(buffer)).boxed();
-        }
-        let retained = Arc::clone(&self.retained);
-        self.inner
-            .request(id)
-            .inspect_ok(move |buffer| retained.insert(id, buffer))
-            .boxed()
     }
 }
 

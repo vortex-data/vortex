@@ -8,7 +8,8 @@
 //! filter and the chunks of the rows they keep after, and runs them on planning runs it owns:
 //! the root run stepped on `spawn_cpu` tasks as the stream is polled, each spawned chunk on a
 //! task of its own, up to the concurrency, or on the root run when driving chunks inline. Each
-//! root reads through its own IO session. Per-batch output mapping runs on the task that
+//! run reads through its own session of the scan's I/O scheduler, and performs the reads the
+//! scheduler forms on the runtime before it waits. Per-batch output mapping runs on the task that
 //! produced the batch, beside the scan's other chunks.
 
 use std::future;
@@ -27,8 +28,10 @@ use futures::stream::BoxStream;
 use vortex_array::ArrayRef;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
-use vortex_io::request::IoService;
+use vortex_io::request::ObjectId;
 use vortex_io::runtime::Handle;
+use vortex_io::runtime::IoStream;
+use vortex_io::runtime::ReadDispatcher;
 use vortex_mask::Mask;
 
 use crate::planning::driver::Progress;
@@ -140,10 +143,14 @@ impl ScanDriver {
             file_ordinal: 0,
             rows: scan.rows().clone(),
         };
-        let io = scan.io();
+        let io = ScanIo {
+            reads: ReadDispatcher::new(Arc::clone(scan.scheduler()), self.handle.clone()),
+            object: scan.object(),
+        };
+        let reads = io.reads.clone();
         let root = compose(&scan);
         let (chunk_handle, chunk_io, chunk_map) =
-            (self.handle.clone(), Arc::clone(&io), Arc::clone(&map_fn));
+            (self.handle.clone(), io.clone(), Arc::clone(&map_fn));
         let slots = self
             .budget
             .map(|budget| (Arc::new(Semaphore::new(1)), budget.slots));
@@ -155,7 +162,7 @@ impl ScanDriver {
                 Yielded::Spawn(scope, chunk) => {
                     let (handle, io, map_fn) = (
                         chunk_handle.clone(),
-                        Arc::clone(&chunk_io),
+                        chunk_io.clone(),
                         Arc::clone(&chunk_map),
                     );
                     let Some((own, shared)) = slots.clone() else {
@@ -180,16 +187,34 @@ impl ScanDriver {
             Poll::Ready(None)
         }));
         if !self.ordered {
-            return batches.map_ok(|(_, batch)| batch).boxed();
+            return IoStream::with_dispatcher(batches.map_ok(|(_, batch)| batch).boxed(), reads)
+                .boxed();
         }
-        stream::once(async move {
+        let ordered = stream::once(async move {
             let mut held: Vec<(u64, A)> = batches.try_collect().await?;
             // Morsels finish in whatever order their reads arrive.
             held.sort_by_key(|(start, _)| *start);
             VortexResult::Ok(stream::iter(held.into_iter().map(|(_, batch)| Ok(batch))))
         })
         .try_flatten()
-        .boxed()
+        .boxed();
+        IoStream::with_dispatcher(ordered, reads).boxed()
+    }
+}
+
+/// How a scan's runs reach its object: the object, and the dispatcher that performs the reads
+/// their sessions' demand forms.
+#[derive(Clone)]
+struct ScanIo {
+    reads: ReadDispatcher,
+    object: ObjectId,
+}
+
+impl ScanIo {
+    /// Performs the reads `run` waits for, then waits for one to complete.
+    async fn wait(&self, run: &mut Run) -> VortexResult<()> {
+        self.reads.dispatch();
+        future::poll_fn(|cx| run.poll_completion(cx)).await
     }
 }
 
@@ -248,26 +273,25 @@ struct RunState<A> {
     handle: Handle,
     /// Taken while a CPU step runs on its task and put back with its result.
     run: Option<Run>,
-    /// Each root owns a session that the run clears when the root retires.
-    io: Arc<dyn IoService>,
+    io: ScanIo,
     map_fn: MapFn<A>,
     /// Whether a spawned chunk runs on this run, as another root, instead of being yielded.
     inline: bool,
 }
 
-/// Runs `root` over `scope` on a planning run of its own, reading through `io`, each CPU step
+/// Runs `root` over `scope` on a planning run of its own, reading `io`'s object, each CPU step
 /// on a `spawn_cpu` task, and yields its mapped batches and, unless `inline`, the chunks it
 /// spawns.
 fn run_stream<A: Send + 'static>(
     handle: Handle,
     root: Box<dyn Step>,
     scope: WorkScope,
-    io: Arc<dyn IoService>,
+    io: ScanIo,
     map_fn: MapFn<A>,
     inline: bool,
 ) -> BoxStream<'static, VortexResult<Yielded<A>>> {
-    let mut run = Run::new();
-    run.admit(root, scope, io.session());
+    let mut run = Run::new(io.reads.scheduler());
+    run.admit(root, scope, io.object);
     let state = RunState {
         handle,
         run: Some(run),
@@ -306,14 +330,14 @@ fn run_stream<A: Send + 'static>(
                     return Ok(Some((Yielded::Batch(start, batch), state)));
                 }
                 DriverProgress::Spawn(scope, child) if state.inline => {
-                    run.admit(child, scope, state.io.session());
+                    run.admit(child, scope, state.io.object);
                 }
                 DriverProgress::Spawn(scope, child) => {
                     return Ok(Some((Yielded::Spawn(scope, child), state)));
                 }
                 DriverProgress::RootDone if run.live_roots() > 0 => {}
                 DriverProgress::RootDone | DriverProgress::Idle => return Ok(None),
-                DriverProgress::Waiting => future::poll_fn(|cx| run.poll_completion(cx)).await?,
+                DriverProgress::Waiting => state.io.wait(run).await?,
             }
         }
     })
@@ -327,13 +351,13 @@ fn chunk_stream<A: Send + 'static>(
     handle: &Handle,
     root: Box<dyn Step>,
     scope: WorkScope,
-    io: Arc<dyn IoService>,
+    io: ScanIo,
     map_fn: MapFn<A>,
 ) -> BoxStream<'static, VortexResult<(u64, A)>> {
     let (mut send, recv) = mpsc::channel(1);
     let task = handle.spawn(async move {
-        let mut run = Run::new();
-        run.admit(root, scope, io.session());
+        let mut run = Run::new(io.reads.scheduler());
+        run.admit(root, scope, io.object);
         loop {
             match run.advance()? {
                 Progress::Batch(batch) => {
@@ -345,11 +369,11 @@ fn chunk_stream<A: Send + 'static>(
                     }
                 }
                 Progress::Spawn(scope, child) => {
-                    run.admit(child, scope, io.session());
+                    run.admit(child, scope, io.object);
                 }
                 Progress::RootDone(_) if run.live_roots() > 0 => {}
                 Progress::RootDone(_) | Progress::Idle => return Ok(()),
-                Progress::Waiting => future::poll_fn(|cx| run.poll_completion(cx)).await?,
+                Progress::Waiting => io.wait(&mut run).await?,
             }
         }
     });

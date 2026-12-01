@@ -16,11 +16,9 @@ use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
 
 use super::retain::RetainedSegments;
-use super::retain::RetainingSegmentSource;
 use crate::execution::FilterPlans;
 use crate::execution::pipeline::ValueCache;
 use crate::plan::PlanRef;
-use crate::source::SegmentSource;
 
 /// Reusable state for repeated scans of one source.
 ///
@@ -100,12 +98,9 @@ impl ScanCache {
         Ok(plans)
     }
 
-    /// Serves `segments` through the segments the file's scans retain.
-    pub(crate) fn retaining(&self, segments: Arc<dyn SegmentSource>) -> Arc<dyn SegmentSource> {
-        Arc::new(RetainingSegmentSource {
-            inner: segments,
-            retained: Arc::clone(&self.0.retained),
-        })
+    /// The segments the file's scans retain.
+    pub(crate) fn retained(&self) -> Arc<RetainedSegments> {
+        Arc::clone(&self.0.retained)
     }
 
     pub(crate) fn values(&self) -> ValueCache {

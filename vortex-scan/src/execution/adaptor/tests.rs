@@ -18,12 +18,14 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_io::request::ByteRead;
 use vortex_io::request::IoIntent;
 use vortex_io::request::IoRequestId;
-use vortex_io::request::IoTarget;
 use vortex_mask::Mask;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use super::*;
+use crate::execution::SegmentLocation;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
@@ -36,19 +38,34 @@ use crate::execution::pipeline::Split;
 use crate::execution::pipeline::synthetic::RowSource;
 use crate::execution::pipeline::synthetic::SyntheticPlan;
 use crate::execution::pipeline::synthetic::empty_segment;
+use crate::execution::retain::RetainedSegments;
 use crate::plan::ConcatPlan;
 use crate::test::SESSION;
 use crate::test::Store;
 
-fn locations(entries: &[(u64, u32, usize)]) -> Arc<[SegmentLocation]> {
-    entries
-        .iter()
-        .map(|&(offset, length, align)| SegmentLocation {
-            offset,
-            length,
-            alignment: Alignment::new(align),
-        })
-        .collect()
+fn locations(entries: &[(u64, u32, usize)]) -> Arc<ScanSegments> {
+    segments(
+        entries
+            .iter()
+            .map(|&(offset, length, align)| SegmentLocation {
+                offset,
+                length,
+                alignment: Alignment::new(align),
+            })
+            .collect(),
+        HashMap::default(),
+    )
+}
+
+fn segments(
+    locations: Arc<[SegmentLocation]>,
+    resident: HashMap<SegmentId, ByteBuffer>,
+) -> Arc<ScanSegments> {
+    Arc::new(ScanSegments::new(
+        locations,
+        Arc::new(resident),
+        Arc::new(RetainedSegments::new(0)),
+    ))
 }
 
 #[test]
@@ -62,7 +79,7 @@ fn empty_scan_yields_and_transitions_to_done() -> VortexResult<()> {
             mask: Mask::new_false(4),
         }],
     )?;
-    let mut adaptor = ScanAdaptor::new(scan, Arc::new([]));
+    let mut adaptor = ScanAdaptor::new(scan, locations(&[]));
 
     assert_eq!(adaptor.state(), State::NeedsCompute);
     assert!(matches!(adaptor.compute()?, AdaptorStep::Yield));
@@ -81,7 +98,7 @@ fn multi_piece_scan_numbers_pieces_sequentially() -> VortexResult<()> {
             mask: Mask::new_true(5),
         }],
     )?;
-    let mut adaptor = ScanAdaptor::new(scan, Arc::new([]));
+    let mut adaptor = ScanAdaptor::new(scan, locations(&[]));
 
     let mut pieces = Vec::new();
     while adaptor.state() != State::Done {
@@ -157,7 +174,7 @@ fn batches_consecutive_reads_and_retains_pending_output() -> VortexResult<()> {
         ],
     )?
     .with_max_active(2);
-    let mut adaptor = ScanAdaptor::new(scan, Arc::clone(&locs));
+    let mut adaptor = ScanAdaptor::new(scan, segments(Arc::clone(&locs), HashMap::default()));
 
     // First compute coalesces both reads into one NeedsIO batch and retains split 0's output.
     let AdaptorStep::NeedsIO(batch) = adaptor.compute()? else {
@@ -166,15 +183,18 @@ fn batches_consecutive_reads_and_retains_pending_output() -> VortexResult<()> {
     assert_eq!(batch.len(), 2);
     assert!(batch.iter().all(|req| req.intent == IoIntent::Fetch));
     assert_ne!(batch[0].request, batch[1].request);
-    let mut targets: Vec<_> = batch.iter().map(|req| req.target).collect();
-    targets.sort_by_key(|target| target.segment);
-    assert_eq!(
-        targets,
-        vec![
-            IoTarget::segment(SegmentId::from(0)),
-            IoTarget::segment(SegmentId::from(1)),
-        ]
-    );
+    let segment_of = |read: &ByteRead| {
+        let index = locs
+            .iter()
+            .position(|location| {
+                *read == ByteRead::range(location.offset, location.length, location.alignment)
+            })
+            .expect("a read of a known segment");
+        SegmentId::from(u32::try_from(index).expect("few segments"))
+    };
+    let mut read: Vec<_> = batch.iter().map(|req| segment_of(&req.read)).collect();
+    read.sort();
+    assert_eq!(read, vec![SegmentId::from(0), SegmentId::from(1)]);
     // Split 0's output is buffered in `pending`, so the adaptor stays NeedsCompute before IO.
     assert_eq!(adaptor.state(), State::NeedsCompute);
     let AdaptorStep::Piece(in_memory_piece) = adaptor.compute()? else {
@@ -192,12 +212,12 @@ fn batches_consecutive_reads_and_retains_pending_output() -> VortexResult<()> {
     assert!(matches!(adaptor.compute()?, AdaptorStep::Yield));
     assert_eq!(adaptor.state(), State::Waiting);
 
-    // Deliver the two reads in reverse order, choosing bytes from each request's target so a
+    // Deliver the two reads in reverse order, choosing bytes from each request's read so a
     // swapped request-to-read mapping would decode the wrong array.
-    let bytes_for = |target: &IoTarget| store.read(target.segment);
-    adaptor.set_io_result(batch[1].request, bytes_for(&batch[1].target));
+    let bytes_for = |read: &ByteRead| store.read(segment_of(read));
+    adaptor.set_io_result(batch[1].request, bytes_for(&batch[1].read));
     assert_eq!(adaptor.state(), State::NeedsCompute);
-    adaptor.set_io_result(batch[0].request, bytes_for(&batch[0].target));
+    adaptor.set_io_result(batch[0].request, bytes_for(&batch[0].read));
 
     let mut remaining = Vec::new();
     while adaptor.state() != State::Done {
@@ -296,6 +316,38 @@ fn set_io_result_aligns_delivered_buffer_to_segment_alignment() -> VortexResult<
     Ok(())
 }
 
+/// A segment the scan holds is handed to it at once: no request is published for it.
+#[test]
+fn held_segment_is_delivered_without_io() -> VortexResult<()> {
+    let store = Arc::new(Store::default());
+    let values = Buffer::from(vec![1i32, 2]).into_array();
+    let plan = store.flat(&values)?;
+    let locs = store.input(plan.clone()).locations;
+    let bytes = store.read(SegmentId::from(0)).try_into_host_sync()?;
+    let scan = Scan::try_new(
+        SESSION.clone(),
+        plan,
+        vec![Split {
+            rows: 0..2,
+            mask: Mask::new_true(2),
+        }],
+    )?;
+    let resident = HashMap::from_iter([(SegmentId::from(0), bytes)]);
+    let mut adaptor = ScanAdaptor::new(scan, segments(locs, resident));
+
+    let mut pieces = Vec::new();
+    while adaptor.state() != State::Done {
+        match adaptor.compute()? {
+            AdaptorStep::Piece(piece) => pieces.push(piece.array),
+            AdaptorStep::Yield => {}
+            AdaptorStep::NeedsIO(_) => vortex_bail!("a held segment must not be requested"),
+        }
+    }
+    assert_eq!(pieces.len(), 1);
+    assert_arrays_eq!(pieces[0], values, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
 #[test]
 fn unknown_segment_id_errors_with_context() -> VortexResult<()> {
     let plan = RowSource::plan(2, vec![2], Some(SegmentId::from(5)), false);
@@ -368,6 +420,6 @@ fn set_io_result_panics_on_unknown_request_id() {
         }],
     )
     .expect("scan");
-    let mut adaptor = ScanAdaptor::new(scan, Arc::new([]));
+    let mut adaptor = ScanAdaptor::new(scan, locations(&[]));
     adaptor.set_io_result(IoRequestId(99), empty_segment());
 }

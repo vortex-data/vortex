@@ -44,6 +44,8 @@ use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_functions::expr::dynamic;
 use vortex_io::request::IoIntent;
+use vortex_io::runtime::ReadDispatcher;
+use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -66,6 +68,8 @@ use crate::prepare::ScanBuilder;
 use crate::prepare::filtered_rows_per_chunk;
 use crate::row_idx::row_idx;
 use crate::source::ScanInput;
+use crate::source::ScanSource;
+use crate::source::SegmentSource;
 use crate::strict_sorted_buffer::StrictSortedBuffer;
 use crate::test::SESSION;
 use crate::test::Store;
@@ -214,29 +218,35 @@ fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Step> {
     }
 }
 
+/// Performs the reads `run` waits for on the current runtime, then waits for one to complete.
+async fn wait(run: &mut Run, reads: &ReadDispatcher) -> VortexResult<()> {
+    reads.dispatch();
+    std::future::poll_fn(|cx| run.poll_completion(cx)).await
+}
+
 /// Runs `rows` of a prepared scan on one planning run, every spawned chunk admitted to it, and
 /// returns its batches in row order, each with the rows it stands for.
 async fn run_batches(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Vec<Batch>> {
-    let io = scan.io();
-    let mut run = Run::new();
+    let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), TokioRuntime::current());
+    let mut run = Run::new(scan.scheduler());
     run.admit(
         compose(scan, rows.clone()),
         WorkScope {
             file_ordinal: 0,
             rows,
         },
-        io.session(),
+        scan.object(),
     );
     let mut batches = Vec::new();
     loop {
         match run.advance()? {
             Progress::Batch(batch) => batches.push(batch),
             Progress::Spawn(scope, chunk) => {
-                run.admit(chunk, scope, io.session());
+                run.admit(chunk, scope, scan.object());
             }
             Progress::RootDone(_) if run.live_roots() > 0 => {}
             Progress::RootDone(_) | Progress::Idle => break,
-            Progress::Waiting => std::future::poll_fn(|cx| run.poll_completion(cx)).await?,
+            Progress::Waiting => wait(&mut run, &reads).await?,
         }
     }
     batches.sort_by_key(|batch| batch.scope.rows.start);
@@ -684,7 +694,7 @@ async fn pruned_rows_get_no_chunk(
 
 /// Runs only the pruning plans of `scan` over `rows`, returning the rows they kept.
 async fn prune(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Option<Mask>> {
-    let io = scan.io();
+    let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), TokioRuntime::current());
     let kept = Arc::new(parking_lot::Mutex::new(None));
     let next = {
         let scan = Arc::clone(scan);
@@ -695,7 +705,7 @@ async fn prune(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Optio
             Box::new(ChunkStep::new(scan, 0..0, selection, None))
         }
     };
-    let mut run = Run::new();
+    let mut run = Run::new(scan.scheduler());
     run.admit(
         Box::new(PruneStep::new(
             Arc::clone(scan),
@@ -706,17 +716,17 @@ async fn prune(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Optio
             file_ordinal: 0,
             rows,
         },
-        io.session(),
+        scan.object(),
     );
     loop {
         match run.advance()? {
             Progress::Batch(_) => vortex_bail!("pruning alone produced a batch"),
             Progress::Spawn(scope, step) => {
-                run.admit(step, scope, io.session());
+                run.admit(step, scope, scan.object());
             }
             Progress::RootDone(_) if run.live_roots() > 0 => {}
             Progress::RootDone(_) | Progress::Idle => return Ok(kept.lock().take()),
-            Progress::Waiting => std::future::poll_fn(|cx| run.poll_completion(cx)).await?,
+            Progress::Waiting => wait(&mut run, &reads).await?,
         }
     }
 }
@@ -1193,10 +1203,13 @@ async fn all_pruned_first_conjunct_short_circuits_second_conjunct_and_continuati
     // `zoned_two_column_input` appends `b`'s zone map as the last segment in `store`.
     let b_zone_seg = crate::source::SegmentId::try_from(store.len() - 1)?;
     let dtype = input.dtype.clone();
-    input.segments = Arc::new(CorruptSecondZoneMap {
-        inner: Arc::clone(&store),
-        corrupt_segment: b_zone_seg,
-    });
+    input.source = ScanSource::segments(
+        Arc::new(CorruptSecondZoneMap {
+            inner: Arc::clone(&store),
+            corrupt_segment: b_zone_seg,
+        }),
+        &input.locations,
+    );
     let scan = Arc::new(
         ScanBuilder::new(SESSION.clone(), input)
             .with_some_filter(Some(filter.bind(&dtype)?))
@@ -1213,25 +1226,25 @@ async fn all_pruned_first_conjunct_short_circuits_second_conjunct_and_continuati
             Box::new(ChunkStep::new(scan, 0..0, selection, None))
         }
     };
-    let io = scan.io();
-    let mut run = Run::new();
+    let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), TokioRuntime::current());
+    let mut run = Run::new(scan.scheduler());
     run.admit(
         Box::new(PruneStep::new(Arc::clone(&scan), 0..16, Box::new(next))),
         WorkScope {
             file_ordinal: 0,
             rows: 0..16,
         },
-        io.session(),
+        scan.object(),
     );
     loop {
         match run.advance()? {
             Progress::Batch(_) => vortex_bail!("pruning alone produced a batch"),
             Progress::Spawn(scope, step) => {
-                run.admit(step, scope, io.session());
+                run.admit(step, scope, scan.object());
             }
             Progress::RootDone(_) if run.live_roots() > 0 => {}
             Progress::RootDone(_) | Progress::Idle => break,
-            Progress::Waiting => std::future::poll_fn(|cx| run.poll_completion(cx)).await?,
+            Progress::Waiting => wait(&mut run, &reads).await?,
         }
     }
     assert!(
@@ -1282,6 +1295,6 @@ fn prune_step_handles_unprunable_scans_and_prefetches_all_zone_maps() -> VortexR
     assert_eq!(batch.len(), 2);
     assert!(batch.iter().all(|req| req.intent == IoIntent::Prefetch));
     assert_ne!(batch[0].request, batch[1].request);
-    assert_ne!(batch[0].target, batch[1].target);
+    assert_ne!(batch[0].read, batch[1].read);
     Ok(())
 }

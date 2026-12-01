@@ -2,56 +2,50 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::ops::Range;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::task::Waker;
 
 use rstest::rstest;
 use vortex_array::assert_arrays_eq;
+use vortex_buffer::Alignment;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_io::request::ByteRead;
 use vortex_io::request::IoRequest;
-use vortex_io::request::IoTarget;
-use vortex_io::segments::SegmentId;
 
 use super::*;
 use crate::execution::planning::tests::scripted::Log;
 use crate::execution::planning::tests::scripted::MorselStep;
-use crate::execution::planning::tests::scripted::RecordingIoSource;
+use crate::execution::planning::tests::scripted::RecordingIo;
 use crate::execution::planning::tests::scripted::ScriptedStep;
 use crate::execution::planning::tests::scripted::StepAction;
 use crate::execution::planning::tests::scripted::array_of;
 use crate::execution::planning::tests::scripted::ctx;
 use crate::execution::planning::tests::scripted::scope;
 
-fn request(id: u32, segment: u32) -> IoRequest {
+fn request(id: u32, offset: u32) -> IoRequest {
     IoRequest {
         intent: IoIntent::Fetch,
         request: IoRequestId(id),
-        target: segment_target(segment),
+        read: read_at(offset),
     }
 }
 
-fn segment_target(segment: u32) -> IoTarget {
-    IoTarget::segment(SegmentId::from(segment))
+fn read_at(offset: u32) -> ByteRead {
+    ByteRead::range(u64::from(offset), 4, Alignment::none())
 }
 
-fn driver(source: &Arc<RecordingIoSource>) -> Driver {
-    Driver::new(Arc::clone(source) as Arc<dyn IoSource>).with_step_limit(1_000)
-}
-
-fn source() -> Arc<RecordingIoSource> {
-    let source = RecordingIoSource::default();
+fn source() -> RecordingIo {
+    let source = RecordingIo::default();
     source.canned_bytes(0, buffer![0u8, 1, 2, 3].into_byte_buffer());
     source.canned_bytes(4, buffer![4u8, 5, 6, 7].into_byte_buffer());
-    Arc::new(source)
+    source
 }
 
-fn lifo_source() -> Arc<RecordingIoSource> {
-    let source = RecordingIoSource::lifo();
+fn lifo_source() -> RecordingIo {
+    let source = RecordingIo::lifo();
     source.canned_bytes(0, buffer![0u8, 1, 2, 3].into_byte_buffer());
     source.canned_bytes(4, buffer![4u8, 5, 6, 7].into_byte_buffer());
-    Arc::new(source)
+    source
 }
 
 fn one_batch_morsel(scope: WorkScope, rows: u64) -> StepAction {
@@ -68,7 +62,7 @@ fn one_batch_morsel(scope: WorkScope, rows: u64) -> StepAction {
 fn root_done_produces_nothing() -> VortexResult<()> {
     let log = Log::default();
     let root = ScriptedStep::boxed("root", vec![StepAction::Done], &log);
-    let batches = driver(&source()).run(root)?;
+    let batches = source().run(root, 1_000)?;
     assert!(batches.is_empty());
     assert_eq!(log.events(), vec!["compute root"]);
     Ok(())
@@ -82,7 +76,7 @@ fn one_morsel_one_batch() -> VortexResult<()> {
         vec![one_batch_morsel(scope(10..20), 3), StepAction::Done],
         &log,
     );
-    let batches = driver(&source()).run(root)?;
+    let batches = source().run(root, 1_000)?;
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].scope, scope(10..20));
     assert_arrays_eq!(batches[0].array, array_of(3), &mut ctx());
@@ -101,7 +95,7 @@ fn two_morsels_emit_in_order() -> VortexResult<()> {
         ],
         &log,
     );
-    let batches = driver(&source()).run(root)?;
+    let batches = source().run(root, 1_000)?;
     let scopes: Vec<_> = batches.iter().map(|batch| batch.scope.clone()).collect();
     assert_eq!(scopes, vec![scope(0..1), scope(1..3)]);
     assert_arrays_eq!(batches[0].array, array_of(1), &mut ctx());
@@ -126,7 +120,7 @@ fn dfs_finishes_child_subtree_before_parent_continues() -> VortexResult<()> {
         ],
         &log,
     );
-    let batches = driver(&source()).run(root)?;
+    let batches = source().run(root, 1_000)?;
     let scopes: Vec<_> = batches.iter().map(|batch| batch.scope.clone()).collect();
     assert_eq!(scopes, vec![scope(0..5), scope(5..10)]);
     assert_eq!(
@@ -159,12 +153,9 @@ fn needs_io_delivers_every_request_in_order() -> VortexResult<()> {
         ],
         &log,
     );
-    let batches = driver(&source).run(root)?;
+    let batches = source.run(root, 1_000)?;
     assert!(batches.is_empty());
-    assert_eq!(
-        source.performed(),
-        vec![segment_target(4), segment_target(0)]
-    );
+    assert_eq!(source.performed(), vec![read_at(4), read_at(0)]);
     assert_eq!(
         log.events(),
         vec![
@@ -193,8 +184,8 @@ fn fetch_published_ahead_is_delivered_when_awaited() -> VortexResult<()> {
         ],
         &log,
     );
-    driver(&source).run(root)?;
-    assert_eq!(source.performed(), vec![segment_target(0)]);
+    source.run(root, 1_000)?;
+    assert_eq!(source.performed(), vec![read_at(0)]);
     assert_eq!(
         log.events(),
         vec![
@@ -215,7 +206,7 @@ fn continue_requeues() -> VortexResult<()> {
         vec![StepAction::Continue, StepAction::Continue, StepAction::Done],
         &log,
     );
-    driver(&source()).run(root)?;
+    source().run(root, 1_000)?;
     assert_eq!(
         log.events()
             .iter()
@@ -230,7 +221,7 @@ fn continue_requeues() -> VortexResult<()> {
 fn io_failure_propagates_after_two_performs() -> VortexResult<()> {
     let log = Log::default();
     let source = source();
-    source.fail(segment_target(4), "disk on fire");
+    source.fail(4, "disk on fire");
     let root = ScriptedStep::boxed(
         "root",
         vec![
@@ -239,7 +230,7 @@ fn io_failure_propagates_after_two_performs() -> VortexResult<()> {
         ],
         &log,
     );
-    let err = driver(&source).run(root).err().map(|e| e.to_string());
+    let err = source.run(root, 1_000).err().map(|e| e.to_string());
     assert!(
         err.as_deref().is_some_and(|m| m.contains("disk on fire")),
         "{err:?}"
@@ -260,10 +251,10 @@ fn completions_out_of_order_within_one_batch() -> VortexResult<()> {
         ],
         &log,
     );
-    driver(&source).run(root)?;
+    source.run(root, 1_000)?;
     assert_eq!(
         source.performed(),
-        vec![segment_target(0), segment_target(4)],
+        vec![read_at(0), read_at(4)],
         "submitted in request order"
     );
     assert_eq!(
@@ -293,7 +284,7 @@ fn completions_out_of_order_across_parked_items() -> VortexResult<()> {
         vec![child(5, 0), child(6, 4), StepAction::Done],
         &log,
     );
-    driver(&source).run(root)?;
+    source.run(root, 1_000)?;
     let deliveries: Vec<_> = log
         .events()
         .into_iter()
@@ -326,7 +317,7 @@ fn morsel_needs_io_midway() -> VortexResult<()> {
         ],
         &log,
     );
-    let batches = driver(&source()).run(root)?;
+    let batches = source().run(root, 1_000)?;
     assert_eq!(batches.len(), 2);
     assert_arrays_eq!(batches[0].array, array_of(1), &mut ctx());
     assert_arrays_eq!(batches[1].array, array_of(2), &mut ctx());
@@ -355,7 +346,7 @@ fn protocol_errors(#[case] mut steps: Vec<StepAction>, #[case] message: &str) ->
     let log = Log::default();
     steps.push(StepAction::Done);
     let root = ScriptedStep::boxed("root", steps, &log);
-    let err = driver(&source()).run(root).err().map(|e| e.to_string());
+    let err = source().run(root, 1_000).err().map(|e| e.to_string());
     assert!(
         err.as_deref().is_some_and(|m| m.contains(message)),
         "{err:?}"
@@ -369,8 +360,7 @@ fn step_limit_is_enforced() -> VortexResult<()> {
     let mut steps: Vec<_> = (0..100).map(|_| StepAction::Continue).collect();
     steps.push(StepAction::Done);
     let root = ScriptedStep::boxed("root", steps, &log);
-    let driver = Driver::new(source() as Arc<dyn IoSource>).with_step_limit(10);
-    let err = driver.run(root).err().map(|e| e.to_string());
+    let err = source().run(root, 10).err().map(|e| e.to_string());
     assert!(
         err.as_deref()
             .is_some_and(|m| m.contains("step limit of 10")),
@@ -398,11 +388,8 @@ fn optional_publication_does_not_park_or_receive_bytes(
         ],
         &log,
     );
-    let batches = driver(&source).run(root)?;
+    let batches = source.run(root, 1_000)?;
     assert_eq!(batches.len(), 1);
-    let submitted = source.submissions();
-    assert_eq!(submitted.len(), 1);
-    assert_eq!(submitted[0].1.intent, intent);
     assert!(source.performed().is_empty());
     assert!(
         !log.events()
@@ -422,10 +409,7 @@ fn optional_requests_cannot_be_wait_dependencies() -> VortexResult<()> {
         vec![StepAction::Io(vec![optional])],
         &Log::default(),
     );
-    let error = driver(&source)
-        .run(root)
-        .err()
-        .map(|error| error.to_string());
+    let error = source.run(root, 1_000).err().map(|error| error.to_string());
     assert!(error.is_some_and(|error| error.contains("waits with no outstanding fetch")));
     assert!(source.performed().is_empty());
     Ok(())
@@ -445,8 +429,7 @@ fn optional_registration_can_be_promoted_to_fetch() -> VortexResult<()> {
         ],
         &Log::default(),
     );
-    driver(&source).run(root)?;
-    assert_eq!(source.submissions().len(), 2);
+    source.run(root, 1_000)?;
     assert_eq!(source.performed().len(), 1);
     Ok(())
 }
@@ -497,22 +480,18 @@ fn drain(run: &mut Run) -> VortexResult<Vec<String>> {
 }
 
 /// Roots run side by side: a root with ready work finishes while another waits for its read, and
-/// each root reads through, and finally clears, its own session.
+/// each root's demand lives under a scope of its own, dropped when the root finishes.
 #[test]
 fn roots_finish_independently() -> VortexResult<()> {
     let log = Log::default();
-    let (reading_io, ready_io) = (source(), source());
-    let mut run = Run::new().with_step_limit(1_000);
+    let io = source();
+    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
     let reading = run.admit(
         reading_root("reading", &log, 0..2),
         scope(0..2),
-        Arc::clone(&reading_io) as Arc<dyn IoSource>,
+        io.object(),
     );
-    let ready = run.admit(
-        ready_root("ready", &log, 2..3),
-        scope(2..3),
-        Arc::clone(&ready_io) as Arc<dyn IoSource>,
-    );
+    let ready = run.admit(ready_root("ready", &log, 2..3), scope(2..3), io.object());
     assert_eq!((reading, ready), (RootId(0), RootId(1)));
     assert_eq!(run.live_roots(), 2);
 
@@ -521,33 +500,34 @@ fn roots_finish_independently() -> VortexResult<()> {
         vec!["batch RootId(1) 2..3", "done RootId(1)", "waiting"]
     );
     assert_eq!(run.live_roots(), 1);
-    assert_eq!((reading_io.clears(), ready_io.clears()), (0, 1));
-    assert!(ready_io.submissions().is_empty());
+    assert_eq!(io.scheduler().live_scopes(), 1);
 
-    run.complete(reading_io.wait()?)?;
+    io.wait(&mut run)?;
     assert_eq!(
         drain(&mut run)?,
         vec!["batch RootId(0) 0..2", "done RootId(0)", "idle"]
     );
     assert_eq!(run.live_roots(), 0);
-    assert_eq!(reading_io.clears(), 1);
+    assert_eq!(io.scheduler().live_scopes(), 0);
     Ok(())
 }
 
 #[test]
 fn poll_completion_delivers_from_every_waiting_root() -> VortexResult<()> {
     let log = Log::default();
-    let sources = [source(), source()];
-    let mut run = Run::new().with_step_limit(1_000);
-    for (index, io) in sources.iter().enumerate() {
-        let rows = index as u64..index as u64 + 1;
+    let io = source();
+    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
+    for index in 0..2u64 {
+        let rows = index..index + 1;
         run.admit(
             reading_root("root", &log, rows.clone()),
             scope(rows),
-            Arc::clone(io) as Arc<dyn IoSource>,
+            io.object(),
         );
     }
     assert_eq!(drain(&mut run)?, vec!["waiting"]);
+    // Both roots fetch the same bytes, so one read answers both.
+    assert_eq!(io.pump(), 1);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(run.poll_completion(&mut cx), Poll::Ready(Ok(()))));
     let mut events = drain(&mut run)?;
@@ -566,26 +546,22 @@ fn poll_completion_delivers_from_every_waiting_root() -> VortexResult<()> {
 }
 
 #[test]
-fn cancel_drops_a_roots_work_and_clears_its_session() -> VortexResult<()> {
+fn cancel_drops_a_roots_work_and_its_demand() -> VortexResult<()> {
     let log = Log::default();
-    let (cancelled_io, kept_io) = (source(), source());
-    let mut run = Run::new().with_step_limit(1_000);
+    let io = source();
+    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
     let cancelled = run.admit(
         reading_root("cancelled", &log, 0..2),
         scope(0..2),
-        Arc::clone(&cancelled_io) as Arc<dyn IoSource>,
+        io.object(),
     );
-    run.admit(
-        reading_root("kept", &log, 2..4),
-        scope(2..4),
-        Arc::clone(&kept_io) as Arc<dyn IoSource>,
-    );
+    run.admit(reading_root("kept", &log, 2..4), scope(2..4), io.object());
     assert_eq!(drain(&mut run)?, vec!["waiting"]);
 
     run.cancel(cancelled);
     assert_eq!(run.live_roots(), 1);
-    assert_eq!(cancelled_io.clears(), 1);
-    run.complete(kept_io.wait()?)?;
+    assert_eq!(io.scheduler().live_scopes(), 1);
+    io.wait(&mut run)?;
     assert_eq!(
         drain(&mut run)?,
         vec!["batch RootId(1) 2..4", "done RootId(1)", "idle"]
@@ -595,18 +571,15 @@ fn cancel_drops_a_roots_work_and_clears_its_session() -> VortexResult<()> {
 }
 
 #[test]
-fn dropping_a_run_clears_every_live_session() -> VortexResult<()> {
+fn dropping_a_run_drops_its_demand() -> VortexResult<()> {
     let log = Log::default();
     let io = source();
-    let mut run = Run::new();
-    run.admit(
-        reading_root("root", &log, 0..2),
-        scope(0..2),
-        Arc::clone(&io) as Arc<dyn IoSource>,
-    );
+    let mut run = Run::new(io.scheduler());
+    run.admit(reading_root("root", &log, 0..2), scope(0..2), io.object());
     assert_eq!(drain(&mut run)?, vec!["waiting"]);
     drop(run);
-    assert_eq!(io.clears(), 1);
+    assert_eq!(io.scheduler().live_scopes(), 0);
+    assert_eq!(io.pump(), 0, "demand dropped before forming is never read");
     Ok(())
 }
 
@@ -615,19 +588,16 @@ fn dropping_a_run_clears_every_live_session() -> VortexResult<()> {
 fn a_waiting_item_is_not_revisited_per_delivery() -> VortexResult<()> {
     const FETCHES: u32 = 64;
     let log = Log::default();
-    let io = RecordingIoSource::default();
+    let io = RecordingIo::default();
     let batch: Vec<IoRequest> = (0..FETCHES)
         .map(|id| {
-            io.canned_bytes(id * 4, buffer![0u8; 4].into_byte_buffer());
+            io.canned_bytes(u64::from(id * 4), buffer![0u8; 4].into_byte_buffer());
             request(id, id * 4)
         })
         .collect();
-    let io = Arc::new(io);
     let root = ScriptedStep::boxed("root", vec![StepAction::Io(batch), StepAction::Done], &log);
     // Publish and the final compute: the deliveries in between cost no visit.
-    Driver::new(Arc::clone(&io) as Arc<dyn IoSource>)
-        .with_step_limit(2)
-        .run(root)?;
+    io.run(root, 2)?;
     assert_eq!(io.performed().len(), FETCHES as usize);
     Ok(())
 }
@@ -659,14 +629,14 @@ fn waking_subtree_precedes_an_already_discovered_sibling() -> VortexResult<()> {
         ],
         &log,
     );
-    let mut run = Run::new().with_step_limit(1_000);
-    run.admit(root, scope(0..2), Arc::clone(&io) as Arc<dyn IoSource>);
+    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
+    run.admit(root, scope(0..2), io.object());
     let Progress::Batch(batch) = run.advance()? else {
         panic!("the later sibling should run while the first child waits");
     };
     assert_eq!(batch.scope, scope(1..2));
 
-    run.complete(io.wait()?)?;
+    io.wait(&mut run)?;
     // The waking child creates a grandchild after the sibling already exists. Its subtree
     // must still win, including over the sibling's continuation after its first batch.
     let Progress::Batch(batch) = run.advance()? else {
@@ -683,7 +653,8 @@ fn waking_subtree_precedes_an_already_discovered_sibling() -> VortexResult<()> {
 #[test]
 fn runnable_roots_follow_admission_order() -> VortexResult<()> {
     let log = Log::default();
-    let mut run = Run::new().with_step_limit(1_000);
+    let io = source();
+    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
     for rows in [0..1, 1..2] {
         let root = ScriptedStep::boxed(
             "root",
@@ -694,7 +665,7 @@ fn runnable_roots_follow_admission_order() -> VortexResult<()> {
             ],
             &log,
         );
-        run.admit(root, scope(rows), source());
+        run.admit(root, scope(rows), io.object());
     }
     assert_eq!(
         drain(&mut run)?,
@@ -709,60 +680,19 @@ fn runnable_roots_follow_admission_order() -> VortexResult<()> {
     Ok(())
 }
 
-/// Makes the recording source's completions available to nonblocking polling.
-struct PollingSource {
-    inner: Arc<RecordingIoSource>,
-    outstanding: AtomicUsize,
-}
-
-impl IoSource for PollingSource {
-    fn submit(&self, owner: IoOwnerId, batch: IoBatch) -> VortexResult<()> {
-        self.outstanding.fetch_add(
-            batch
-                .iter()
-                .filter(|request| request.intent == IoIntent::Fetch)
-                .count(),
-            Ordering::Relaxed,
-        );
-        self.inner.submit(owner, batch)
-    }
-
-    fn poll(&self) -> VortexResult<Option<Completion>> {
-        if self.outstanding.load(Ordering::Relaxed) == 0 {
-            return Ok(None);
-        }
-        self.wait().map(Some)
-    }
-
-    fn poll_completion(&self, _cx: &mut Context<'_>) -> Poll<VortexResult<Completion>> {
-        Poll::Ready(self.wait())
-    }
-
-    fn wait(&self) -> VortexResult<Completion> {
-        let completion = self.inner.wait()?;
-        self.outstanding.fetch_sub(1, Ordering::Relaxed);
-        Ok(completion)
-    }
-
-    fn release(&self, owner: IoOwnerId) {
-        self.inner.release(owner);
-    }
-
-    fn clear(&self) {
-        self.outstanding.store(0, Ordering::Relaxed);
-        self.inner.clear();
-    }
-}
-
 #[test]
 fn polls_io_while_a_later_branch_keeps_computing() -> VortexResult<()> {
     let log = Log::default();
-    let io = Arc::new(PollingSource {
-        inner: source(),
-        outstanding: AtomicUsize::new(0),
-    });
-    let mut run = Run::new().with_step_limit(1_000);
-    run.admit(reading_root("earlier", &log, 0..1), scope(0..1), io);
+    let io = source();
+    let mut run = Run::new(io.scheduler()).with_step_limit(1_000);
+    run.admit(
+        reading_root("earlier", &log, 0..1),
+        scope(0..1),
+        io.object(),
+    );
+    assert_eq!(drain(&mut run)?, vec!["waiting"]);
+    // The earlier root's read completes while the later root computes.
+    io.pump();
     let mut script: Vec<_> = (0..IO_POLL_INTERVAL * 2)
         .map(|_| StepAction::Continue)
         .collect();
@@ -771,7 +701,7 @@ fn polls_io_while_a_later_branch_keeps_computing() -> VortexResult<()> {
     run.admit(
         ScriptedStep::boxed("later", script, &log),
         scope(1..2),
-        source(),
+        io.object(),
     );
     let Progress::Batch(batch) = run.advance()? else {
         panic!("ready IO should wake the earlier root before the later root finishes");
@@ -783,52 +713,5 @@ fn polls_io_while_a_later_branch_keeps_computing() -> VortexResult<()> {
         .filter(|event| event.as_str() == "compute later")
         .count();
     assert!(later_visits > 0 && later_visits <= IO_POLL_INTERVAL);
-    Ok(())
-}
-
-/// Step that spawns one independent root, then performs a fetch and emits a batch.
-struct SpawningRoot {
-    spawned: Option<(WorkScope, Box<dyn Step>)>,
-    inner: Box<dyn Step>,
-}
-
-impl IoConsumer for SpawningRoot {
-    fn set_io_result(&mut self, request: IoRequestId, result: BufferHandle) {
-        self.inner.set_io_result(request, result);
-    }
-}
-
-impl Step for SpawningRoot {
-    fn state(&self) -> State {
-        if self.spawned.is_some() {
-            State::NeedsCompute
-        } else {
-            self.inner.state()
-        }
-    }
-
-    fn compute(&mut self) -> VortexResult<StepOutput> {
-        if let Some((scope, child)) = self.spawned.take() {
-            return Ok(StepOutput::Spawn(scope, child));
-        }
-        self.inner.compute()
-    }
-}
-
-#[test]
-fn single_session_driver_rejects_spawned_independent_root() -> VortexResult<()> {
-    let log = Log::default();
-    let child = reading_root("child", &log, 2..4);
-    let root = Box::new(SpawningRoot {
-        spawned: Some((scope(2..4), child)),
-        inner: reading_root("parent", &log, 0..2),
-    });
-    let Err(err) = Driver::new(source()).with_step_limit(1_000).run(root) else {
-        vortex_bail!("Driver::run must reject spawned independent roots");
-    };
-    assert!(
-        err.to_string().contains("single root"),
-        "unexpected error: {err}"
-    );
     Ok(())
 }

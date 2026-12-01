@@ -13,6 +13,7 @@ use arrow_array::types::Int32Type;
 use arrow_schema::Field;
 use futures::Stream;
 use futures::TryStreamExt;
+use futures::executor::block_on;
 use futures::stream;
 use rstest::rstest;
 use vortex_array::ArrayContext;
@@ -49,6 +50,8 @@ use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_functions::expr::is_null;
 use vortex_functions::expr::select;
+use vortex_io::runtime::ReadDispatcher;
+use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_scan::execution::SegmentLocation;
@@ -67,6 +70,7 @@ use super::PruneStep;
 use super::ROW_BLOCK_SIZE;
 use super::ScanBuilder;
 use super::ScanFile;
+use super::ScanSource;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
@@ -180,8 +184,7 @@ fn zoned_table() -> Arc<dyn LayoutStrategy> {
     Arc::new(TableStrategy::new(chunked_flat(), Arc::new(zoned)))
 }
 
-/// A [`ScanFile`] over test segments. They have no byte offsets, and the scan fetches them by id,
-/// so each location is a placeholder whose offset is its id.
+/// A [`ScanFile`] over test segments, laid out one after another in id order.
 fn scan_file(segments: &Arc<dyn SegmentSource>, layout: &LayoutRef) -> VortexResult<ScanFile> {
     let mut count = 0;
     for layout in layout.depth_first_traversal() {
@@ -189,17 +192,22 @@ fn scan_file(segments: &Arc<dyn SegmentSource>, layout: &LayoutRef) -> VortexRes
             count = count.max(*id as usize + 1);
         }
     }
-    let locations = (0..count as u64)
-        .map(|offset| SegmentLocation {
+    let mut offset = 0;
+    let mut locations = Vec::with_capacity(count);
+    for id in 0..count {
+        let id = SegmentId::from(u32::try_from(id)?);
+        let length = u32::try_from(block_on(segments.request(id))?.len())?;
+        locations.push(SegmentLocation {
             offset,
-            length: 0,
+            length,
             alignment: Alignment::none(),
-        })
-        .collect();
+        });
+        offset += u64::from(length);
+    }
     Ok(ScanFile {
         layout: Arc::clone(layout),
-        locations,
-        segments: Arc::clone(segments),
+        source: ScanSource::segments(Arc::clone(segments), &locations),
+        locations: locations.into(),
         cache: None,
     })
 }
@@ -236,26 +244,29 @@ fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Step> {
 /// Runs `rows` of a prepared scan on one planning run, every spawned chunk admitted to it, and
 /// returns its batches in row order, each with the rows it stands for.
 async fn run_batches(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Vec<Batch>> {
-    let io = scan.io();
-    let mut run = Run::new();
+    let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), TokioRuntime::current());
+    let mut run = Run::new(scan.scheduler());
     run.admit(
         compose(scan, rows.clone()),
         WorkScope {
             file_ordinal: 0,
             rows,
         },
-        io.session(),
+        scan.object(),
     );
     let mut batches = Vec::new();
     loop {
         match run.advance()? {
             Progress::Batch(batch) => batches.push(batch),
             Progress::Spawn(scope, chunk) => {
-                run.admit(chunk, scope, io.session());
+                run.admit(chunk, scope, scan.object());
             }
             Progress::RootDone(_) if run.live_roots() > 0 => {}
             Progress::RootDone(_) | Progress::Idle => break,
-            Progress::Waiting => poll_fn(|cx| run.poll_completion(cx)).await?,
+            Progress::Waiting => {
+                reads.dispatch();
+                poll_fn(|cx| run.poll_completion(cx)).await?
+            }
         }
     }
     batches.sort_by_key(|batch| batch.scope.rows.start);
@@ -294,13 +305,14 @@ async fn collect_scan(dtype: DType, builder: ScanBuilder) -> VortexResult<ArrayR
 /// Runs `builder` on both executors and checks the V2 one returns the same rows.
 async fn assert_same_as_v1(
     session: &VortexSession,
+    segments: &Arc<dyn SegmentSource>,
     make: impl Fn() -> VortexResult<ScanBuilder>,
 ) -> VortexResult<()> {
     let builder = make()?;
     let dtype = builder.dtype().clone();
     let reader = builder.file.layout.new_reader(
         "".into(),
-        Arc::clone(&builder.file.segments),
+        Arc::clone(segments),
         session,
         &Default::default(),
     )?;
@@ -350,7 +362,7 @@ async fn large_filtered_chunks_match_v1(#[case] cutoff: i32) -> VortexResult<()>
         )
         .await?;
     let segments: Arc<dyn SegmentSource> = segments;
-    assert_same_as_v1(&session, || {
+    assert_same_as_v1(&session, &segments, || {
         Ok(builder(&session, &segments, &layout)?
             .with_some_filter(Some(gt(root(), lit(cutoff)).bind(&dtype)?)))
     })
@@ -374,7 +386,7 @@ async fn filter_matches_v1(
 ) -> VortexResult<()> {
     let session = new_session().with_tokio();
     let (segments, layout) = write(&session, strategy.get().as_ref()).await?;
-    assert_same_as_v1(&session, || {
+    assert_same_as_v1(&session, &segments, || {
         let mut scan = builder(&session, &segments, &layout)?
             .with_projection(
                 pack([("strings", get_item("strings", root()))], false.into())
@@ -417,7 +429,7 @@ async fn matches_v1(
 ) -> VortexResult<()> {
     let session = new_session().with_tokio();
     let (segments, layout) = write(&session, strategy.get().as_ref()).await?;
-    assert_same_as_v1(&session, || {
+    assert_same_as_v1(&session, &segments, || {
         let mut builder = builder(&session, &segments, &layout)?;
         if let Some(row_range) = row_range.clone() {
             builder = builder.with_row_range(row_range);
@@ -439,7 +451,7 @@ async fn projection_matches_v1(
     let session = new_session().with_tokio();
     let (segments, layout) = write(&session, strategy.get().as_ref()).await?;
     let dtype = layout.dtype().clone();
-    assert_same_as_v1(&session, || {
+    assert_same_as_v1(&session, &segments, || {
         let projection = pack(
             [
                 ("strings", get_item("strings", root())),
@@ -507,6 +519,8 @@ async fn predicate_only_reads_selected_chunks(
         .with_some_filter(Some(
             gt(get_item("strings", root()), lit("")).bind(layout.dtype())?,
         ));
+    // Laying out the test segments measured each one.
+    source.reset();
     let actual = collect_scan(scan.dtype().clone(), scan).await?;
     assert_arrays_eq!(
         actual,
@@ -535,7 +549,7 @@ async fn projection_skips_unsupported_unselected_layouts() -> VortexResult<()> {
     let session = new_session().with_tokio();
     let strategy = TableStrategy::new(chunked_flat(), chunked_flat()).with_list_layout();
     let (segments, layout) = write(&session, &strategy).await?;
-    assert_same_as_v1(&session, || {
+    assert_same_as_v1(&session, &segments, || {
         Ok(builder(&session, &segments, &layout)?
             .with_projection(get_item("ints", root()).bind(layout.dtype())?))
     })
@@ -595,6 +609,8 @@ async fn nullable_struct_projection_preserves_validity(
     let scan_source: Arc<dyn SegmentSource> = Arc::<CountingSegmentSource>::clone(&source);
     let projection = projection.bind(layout.dtype())?;
     let scan = builder(&session, &scan_source, &layout)?.with_projection(projection.clone());
+    // Laying out the test segments measured each one.
+    source.reset();
     let actual = collect_scan(scan.dtype().clone(), scan).await?;
 
     let expected = input.apply_bound(&projection)?;
@@ -787,6 +803,8 @@ async fn assert_projection_reads(
         }
         Executor::V2 => {
             let scan = builder(&session, &scan_source, &layout)?.with_projection(scan_projection);
+            // Laying out the test segments measured each one.
+            source.reset();
             collect_scan(dtype, scan).await?
         }
     };

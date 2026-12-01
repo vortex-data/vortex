@@ -23,6 +23,7 @@ use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_layout::scan::v2::ScanFile;
+use vortex_layout::scan::v2::ScanSource;
 use vortex_layout::segments::SegmentSource;
 use vortex_layout::segments::UsageSegmentSource;
 use vortex_scan::DataSourceRef;
@@ -48,6 +49,8 @@ pub struct VortexFile {
     footer: Footer,
     /// The segment source used to read segments from this file.
     segment_source: Arc<dyn SegmentSource>,
+    /// How V2 scans read this file's bytes, or `None` to read through `segment_source`.
+    scan_source: Option<ScanSource>,
     /// The Vortex session used to open this file.
     session: VortexSession,
     /// User-defined metadata values resolved for this file open.
@@ -99,12 +102,18 @@ impl VortexFile {
         Self {
             footer,
             segment_source,
+            scan_source: None,
             session,
             metadata: Arc::new(HashMap::new()),
             layout_reader_cache: None,
             scan_cache: None,
             usage: None,
         }
+    }
+
+    pub(crate) fn with_scan_source(mut self, scan_source: ScanSource) -> Self {
+        self.scan_source = Some(scan_source);
+        self
     }
 
     pub(crate) fn with_metadata(mut self, metadata: Arc<HashMap<String, ByteBuffer>>) -> Self {
@@ -125,6 +134,7 @@ impl VortexFile {
         Self {
             footer: self.footer,
             segment_source: self.segment_source,
+            scan_source: self.scan_source,
             session: self.session,
             metadata: self.metadata,
             layout_reader_cache: Some(OnceLock::new()),
@@ -191,6 +201,7 @@ impl VortexFile {
     /// replacement source does not count reads.
     pub fn with_segment_source(mut self, segment_source: Arc<dyn SegmentSource>) -> Self {
         self.segment_source = segment_source;
+        self.scan_source = None;
         self.usage = None;
         if self.layout_reader_cache.is_some() {
             self.layout_reader_cache = Some(OnceLock::new());
@@ -272,7 +283,7 @@ impl VortexFile {
     }
 
     /// The parts of this file the V2 scan executor reads through: its root layout,
-    /// where each of its segments lives, and its segment source.
+    /// where each of its segments lives, and how their bytes are read.
     ///
     /// Pass this to [`vortex_layout::scan::v2::ScanBuilder::new`] to build a V2 scan explicitly.
     /// With [caching](Self::with_caching), every returned [`ScanFile`] shares one [`ScanCache`].
@@ -281,10 +292,14 @@ impl VortexFile {
             Some(cache) => (Arc::clone(&cache.locations), Some(cache.plans.clone())),
             None => (self.footer.segment_locations(), None),
         };
+        let source = match &self.scan_source {
+            Some(source) => source.clone(),
+            None => ScanSource::segments(Arc::clone(&self.segment_source), &locations),
+        };
         ScanFile {
             layout: Arc::clone(self.footer.layout()),
             locations,
-            segments: Arc::clone(&self.segment_source),
+            source,
             cache,
         }
     }

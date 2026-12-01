@@ -86,6 +86,11 @@ impl CountingSegmentSource {
     pub fn requested_segments(&self) -> Vec<SegmentId> {
         self.requested.lock().clone()
     }
+
+    /// Forgets the requests made so far.
+    pub fn reset(&self) {
+        self.requested.lock().clear();
+    }
 }
 
 impl SegmentSource for CountingSegmentSource {

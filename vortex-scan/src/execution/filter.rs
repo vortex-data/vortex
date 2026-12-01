@@ -23,7 +23,6 @@ use vortex_io::request::IoConsumer;
 use vortex_io::request::IoIntent;
 use vortex_io::request::IoRequest;
 use vortex_io::request::IoRequestId;
-use vortex_io::request::IoTarget;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -33,6 +32,7 @@ use super::SelectedRows;
 use super::adaptor::AdaptorStep;
 use super::adaptor::Piece;
 use super::adaptor::ScanAdaptor;
+use super::io::ScanSegments;
 use super::projection::ProjectionStep;
 use crate::execution::filter_expr::FilterExpr;
 use crate::execution::pipeline::Scan;
@@ -229,25 +229,28 @@ impl FilterStep {
     }
 }
 
-/// Publishes a hint for each of `segments` not in `seen`, and adds it there.
+/// Publishes a hint for each of `segments` not in `seen` and not already held, and adds it to
+/// `seen`.
 pub(super) fn hint(
     next_hint: &mut u32,
     intent: IoIntent,
     segments: &[SegmentId],
+    held: &ScanSegments,
     seen: &mut FxHashSet<SegmentId>,
     batch: &mut IoBatch,
-) {
+) -> VortexResult<()> {
     for &segment in segments {
-        if !seen.insert(segment) {
+        if !seen.insert(segment) || held.held(segment).is_some() {
             continue;
         }
         batch.push(IoRequest {
             intent,
             request: IoRequestId(*next_hint),
-            target: IoTarget::segment(segment),
+            read: held.byte_read(segment)?,
         });
         *next_hint -= 1;
     }
+    Ok(())
 }
 
 /// Executes a scan's boolean piece to a mask, nulls as false.
@@ -307,16 +310,18 @@ impl Step for FilterStep {
                 &mut self.next_hint,
                 IoIntent::Prefetch,
                 &predicates,
+                &self.scan.segments,
                 &mut seen,
                 &mut batch,
-            );
+            )?;
             hint(
                 &mut self.next_hint,
                 IoIntent::Announce,
                 &projection,
+                &self.scan.segments,
                 &mut seen,
                 &mut batch,
-            );
+            )?;
             if !batch.is_empty() {
                 return Ok(StepOutput::NeedsIO(batch));
             }
@@ -400,7 +405,7 @@ impl Step for FilterStep {
             self.active = Some((
                 index,
                 version,
-                ScanAdaptor::new(scan, Arc::clone(&self.scan.locations)),
+                ScanAdaptor::new(scan, Arc::clone(&self.scan.segments)),
             ));
             return Ok(StepOutput::Continue);
         }
