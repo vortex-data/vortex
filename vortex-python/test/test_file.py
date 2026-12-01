@@ -496,12 +496,25 @@ def test_write_failure_after_first_poll_keeps_consumed_stream_semantics(tmp_path
     dest1 = str(tmp_path / "first.vortex")
     dest2 = str(tmp_path / "retry.vortex")
 
-    with pytest.raises(RuntimeError, match="producer failed"):
+    with pytest.raises(ValueError, match="producer failed"):
         vx.io.write(it, dest1)
 
     assert calls == [1, 2]
     vx.io.write(it, dest2)
     assert vx.open(dest2).to_arrow().read_all().to_pydict() == {"value": []}
+
+
+def test_nullable_struct_to_arrow_raises_value_error(tmp_path) -> None:
+    arr = vx.array(pa.array([{"x": 1}, None]))
+    path = str(tmp_path / "nullable_struct.vortex")
+    vx.io.write(arr, path)
+    for reader in (
+        vx.open(path).to_arrow(),
+        vx.open(path).to_dataset().to_record_batch_reader(),
+        vx.ArrayIterator.from_iter(arr.dtype, iter([arr])).to_arrow(),
+    ):
+        with pytest.raises(ValueError, match="Cannot convert nullable StructArray to RecordBatch"):
+            reader.read_all()
 
 
 @pytest.mark.parametrize("compact", [False, True])

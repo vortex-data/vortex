@@ -14,7 +14,9 @@ use crate::array::ArrayView;
 use crate::arrays::BoolArray;
 use crate::arrays::Decimal;
 use crate::arrays::DecimalArray;
+use crate::dtype::DType;
 use crate::dtype::NativeDecimalType;
+use crate::kernel::SupportsFn;
 use crate::match_each_decimal_value_type;
 use crate::scalar::DecimalValue;
 use crate::scalar::Scalar;
@@ -41,6 +43,10 @@ impl FillNullKernel for Decimal {
             fill_buffer::<T>(array, &is_invalid, &fill, validity)
         });
         Ok(Some(result.into_array()))
+    }
+
+    fn supports(_supports: SupportsFn<'_>, _input: &DType, _fill: &DType) -> bool {
+        true
     }
 }
 
