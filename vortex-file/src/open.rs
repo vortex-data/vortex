@@ -15,6 +15,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::VortexReadAt;
 use vortex_io::request::ObjectIdentity;
+use vortex_io::request::ObjectSpec;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::scan::v2::ScanSource;
 use vortex_layout::segments::InstrumentedSegmentCache;
@@ -40,7 +41,7 @@ use crate::segments::FileSegmentSource;
 use crate::segments::InitialReadSegmentCache;
 use crate::segments::RequestMetrics;
 
-const INITIAL_READ_SIZE: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
+pub(crate) const INITIAL_READ_SIZE: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
 
 struct FooterRead {
     footer: Footer,
@@ -456,7 +457,7 @@ impl VortexOpenOptions {
     }
 
     /// Collect segments that were covered by the initial read.
-    fn collect_initial_segments(
+    pub(crate) fn collect_initial_segments(
         initial_offset: u64,
         initial_read: &ByteBuffer,
         footer: &Footer,
@@ -568,8 +569,18 @@ fn file_scan_source<R: VortexReadAt + Clone>(
         }),
         None => ObjectIdentity::unique("file"),
     };
-    let mut source =
-        ScanSource::read_at(identity, Arc::new(reader.clone()) as Arc<dyn VortexReadAt>);
+    let object = ObjectSpec::read_at(identity, Arc::new(reader.clone()) as Arc<dyn VortexReadAt>);
+    footer_scan_source(footer, object, file_size, initial_segments)
+}
+
+/// The scan source of a file whose footer has been read: `object`, of `file_size` bytes when
+/// known, with the segments the footer read covered held.
+pub(crate) fn footer_scan_source(
+    footer: &Footer,
+    mut object: ObjectSpec,
+    file_size: Option<u64>,
+    initial_segments: HashMap<SegmentId, ByteBuffer>,
+) -> ScanSource {
     // Aligning a coalesced read's start down can add up to (alignment - 1) bytes, so the payload
     // window keeps its size.
     let max_alignment = footer
@@ -578,12 +589,15 @@ fn file_scan_source<R: VortexReadAt + Clone>(
         .map(|segment| segment.alignment)
         .max()
         .unwrap_or_else(Alignment::none);
-    if let Some(config) = &mut source.object.coalesce {
+    if let Some(config) = &mut object.coalesce {
         let extra = (max_alignment.as_usize() as u64).saturating_sub(1);
         config.max_size = config.max_size.saturating_add(extra);
     }
-    source.object.len = file_size;
-    source.with_resident(initial_segments)
+    object.len = file_size.or(object.len);
+    ScanSource {
+        object,
+        resident: Arc::new(initial_segments),
+    }
 }
 
 #[cfg(test)]
