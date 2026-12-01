@@ -768,8 +768,7 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::PType;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype_with_id;
     use crate::kernel::SupportsFn;
     use crate::scalar_fn::Arity;
     use crate::scalar_fn::ChildName;
@@ -804,11 +803,16 @@ mod tests {
         assert!(kernels.supports(&existing, slice::from_ref(&i32)));
         // Nothing declares a cast from i32 to Utf8.
         assert!(!kernels.supports(&Cast.bind(utf8), slice::from_ref(&i32)));
-        // Core casts do not reinterpret values between temporal units.
-        let timestamp = |unit| DType::Extension(Timestamp::new(unit, NonNullable).erased());
+        // Core casts do not reinterpret values between extension types.
+        let generic_extension = |id| {
+            DType::Extension(
+                extension_dtype_with_id(id, vec![], DType::Primitive(PType::I64, NonNullable))
+                    .expect("build generic extension dtype"),
+            )
+        };
         assert!(!kernels.supports(
-            &Cast.bind(timestamp(TimeUnit::Nanoseconds)),
-            &[timestamp(TimeUnit::Milliseconds)]
+            &Cast.bind(generic_extension("test.target")),
+            &[generic_extension("test.source")]
         ));
         // FixedSizeBinary only casts to the same width, not to i32.
         assert!(!kernels.supports(&Cast.bind(i32), &[DType::FixedSizeBinary(16, NonNullable)]));

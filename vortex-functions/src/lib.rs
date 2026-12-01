@@ -9,7 +9,7 @@
 //! `vortex_array::scalar_fn::builtin`. This crate holds struct projection and merging ([`select`],
 //! [`merge`]), null checks ([`is_null`]), conditionals
 //! ([`case_when`], [`zip`]), list functions ([`list_length`], [`list_sum`], [`list_transform`]),
-//! [`byte_length`], [`ext_storage`] and [`replace_time_zone`], string functions ([`lower`],
+//! [`byte_length`] and [`ext_storage`], string functions ([`lower`],
 //! [`strpos`]), string and range predicates ([`like`], [`between`], [`list_contains`],
 //! [`is_nan`]) and the scan-time [`dynamic`] and
 //! [`dynamic_expression`] functions, whose value changes during a scan, along with their
@@ -29,9 +29,6 @@ pub mod between;
 pub mod builtins;
 pub mod byte_length;
 pub mod case_when;
-pub mod change_time_unit;
-pub mod convert_time_zone;
-pub mod date_to_timestamp;
 pub mod dynamic;
 pub mod dynamic_expression;
 pub mod expr;
@@ -49,11 +46,8 @@ pub mod lower;
 pub mod lower_bound;
 pub mod merge;
 pub mod pruning;
-pub mod replace_time_zone;
 pub mod select;
 pub mod strpos;
-pub mod timestamp_to_date;
-pub mod timestamp_to_time;
 pub mod variant_get;
 pub mod variant_pack;
 pub mod zip;
@@ -72,9 +66,6 @@ pub fn initialize(session: &VortexSession) {
     pruning::initialize(session);
     session.register_scalar_fn(byte_length::ByteLength);
     session.register_scalar_fn(case_when::CaseWhen);
-    session.register_scalar_fn(change_time_unit::ChangeTimeUnit);
-    session.register_scalar_fn(convert_time_zone::ConvertTimeZone);
-    session.register_scalar_fn(date_to_timestamp::DateToTimestamp);
     session.register_scalar_fn(ext_storage::ExtStorage);
     session.register_scalar_fn(is_nan::IsNan);
     session.register_scalar_fn(is_null::IsNull);
@@ -82,11 +73,8 @@ pub fn initialize(session: &VortexSession) {
     session.register_scalar_fn(list_sum::ListSum);
     session.register_scalar_fn(lower::Lower);
     session.register_scalar_fn(merge::Merge);
-    session.register_scalar_fn(replace_time_zone::ReplaceTimeZone);
     session.register_scalar_fn(select::Select);
     session.register_scalar_fn(strpos::Strpos);
-    session.register_scalar_fn(timestamp_to_date::TimestampToDate);
-    session.register_scalar_fn(timestamp_to_time::TimestampToTime);
     session.register_scalar_fn(variant_pack::VariantPack);
     // Pruning builds `LowerBound` against this session, though it is not serializable.
     session

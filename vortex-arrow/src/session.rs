@@ -61,7 +61,6 @@ use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::dtype::session::DTypeSessionExt;
 use vortex_array::dtype::session::ExtDTypeRegistry;
-use vortex_array::extension::datetime::AnyTemporal;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -73,6 +72,7 @@ use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 use vortex_session::registry::Id;
+use vortex_temporal::datetime::AnyTemporal;
 
 use crate::ArrowExportOptions;
 use crate::IntoVortexArray;

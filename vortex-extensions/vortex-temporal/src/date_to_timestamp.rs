@@ -11,11 +11,6 @@ use std::fmt;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
-use vortex_array::extension::datetime::AnyTemporal;
-use vortex_array::extension::datetime::TemporalMetadata;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
-use vortex_array::extension::datetime::map_counts;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -30,6 +25,12 @@ use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use crate::datetime::AnyTemporal;
+use crate::datetime::TemporalMetadata;
+use crate::datetime::TimeUnit;
+use crate::datetime::Timestamp;
+use crate::datetime::map_counts;
+
 /// Options for [`DateToTimestamp`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DateToTimestampOptions {
@@ -43,8 +44,7 @@ impl fmt::Display for DateToTimestampOptions {
     }
 }
 
-/// Convert a [`Date`](vortex_array::extension::datetime::Date) to an unzoned [`Timestamp`] at the
-/// start of the day.
+/// Convert a [`Date`](crate::datetime::Date) to an unzoned [`Timestamp`] at the start of the day.
 ///
 /// See [`date_to_timestamp`](crate::expr::date_to_timestamp) for the contract.
 #[derive(Clone)]
@@ -164,9 +164,6 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::optimizer::kernels::ArrayKernelsExt;
     use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::test_harness::ExpectedOutcome;
@@ -181,10 +178,13 @@ mod tests {
 
     use super::DateToTimestamp;
     use super::DateToTimestampOptions;
+    use crate::datetime::Date;
+    use crate::datetime::TimeUnit;
+    use crate::datetime::Timestamp;
     use crate::expr::date_to_timestamp;
     use crate::expr::timestamp_to_date;
-    use crate::tests::SESSION;
-    use crate::tests::primitive_array;
+    use crate::tests::common::SESSION;
+    use crate::tests::common::primitive_array;
 
     const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 

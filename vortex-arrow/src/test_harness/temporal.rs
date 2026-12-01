@@ -25,16 +25,16 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::Duration;
-    use vortex_array::extension::datetime::Time;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::Duration;
+    use vortex_temporal::datetime::Time;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use crate::ArrowSessionExt;
     use crate::test_harness::StorageCase;
@@ -42,7 +42,11 @@ mod tests {
     use crate::test_harness::check_generated;
     use crate::test_harness::generate::draw_validity;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
+        session
+    });
 
     #[derive(Clone, Copy, Debug)]
     enum TemporalKind {

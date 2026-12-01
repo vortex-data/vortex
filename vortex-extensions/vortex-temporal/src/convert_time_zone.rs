@@ -18,8 +18,6 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::dtype::DType;
-use vortex_array::extension::datetime::Timestamp;
-use vortex_array::extension::datetime::TimestampOptions;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::Scalar;
@@ -33,6 +31,9 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+
+use crate::datetime::Timestamp;
+use crate::datetime::TimestampOptions;
 
 /// Options for [`ConvertTimeZone`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -162,9 +163,6 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::extension::ExtDTypeRef;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::optimizer::kernels::ArrayKernelsExt;
     use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::test_harness::ExpectedOutcome;
@@ -179,6 +177,9 @@ mod tests {
 
     use super::ConvertTimeZone;
     use super::ConvertTimeZoneOptions;
+    use crate::datetime::Date;
+    use crate::datetime::TimeUnit;
+    use crate::datetime::Timestamp;
     use crate::expr::convert_time_zone;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
