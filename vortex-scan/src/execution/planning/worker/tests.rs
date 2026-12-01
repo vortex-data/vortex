@@ -450,7 +450,10 @@ fn a_ready_unit_runs_while_an_earlier_one_reads() -> VortexResult<()> {
     let log = Log::default();
     let io = source();
     let mut worker = io.worker(
-        vec![reading_unit("reading", &log, 2), ready_unit("ready", &log, 1)],
+        vec![
+            reading_unit("reading", &log, 2),
+            ready_unit("ready", &log, 1),
+        ],
         false,
     );
     let first = io.next(&mut worker).transpose()?;
@@ -468,7 +471,10 @@ fn an_ordered_worker_returns_units_in_order() -> VortexResult<()> {
     let log = Log::default();
     let io = source();
     let mut worker = io.worker(
-        vec![reading_unit("reading", &log, 2), ready_unit("ready", &log, 1)],
+        vec![
+            reading_unit("reading", &log, 2),
+            ready_unit("ready", &log, 1),
+        ],
         true,
     );
     assert_eq!(lengths(&io.drain(&mut worker)?), vec![2, 1]);
@@ -600,6 +606,9 @@ fn polls_io_while_a_later_unit_keeps_computing() -> VortexResult<()> {
         .iter()
         .filter(|event| event.as_str() == "compute later")
         .count();
-    assert!(later_visits > 0 && later_visits <= IO_POLL_INTERVAL + 1, "{later_visits}");
+    assert!(
+        later_visits > 0 && later_visits <= IO_POLL_INTERVAL + 1,
+        "{later_visits}"
+    );
     Ok(())
 }

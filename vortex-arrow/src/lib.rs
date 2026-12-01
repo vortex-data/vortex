@@ -16,8 +16,8 @@
 //! no explicit registration is required. It can look up the extension types of its Vortex session
 //! by their Vortex IDs (see [`ArrowSession`]).
 //!
-//! [`ArrowScanExt`] adapts scan drivers to Arrow record-batch streams, performing conversion on
-//! the workers producing the scan batches.
+//! [`record_batch_fn`] executes a scan's batches to Arrow record batches, for a host to apply on
+//! the workers producing them.
 
 pub mod convert;
 mod datum;
@@ -53,5 +53,5 @@ pub use null_buffer::to_arrow_null_buffer;
 pub use null_buffer::to_null_buffer;
 pub use options::*;
 pub use scalar::ToArrowDatum;
-pub use scan::ArrowScanExt;
+pub use scan::record_batch_fn;
 pub use session::*;

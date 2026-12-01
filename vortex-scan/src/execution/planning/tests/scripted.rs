@@ -15,7 +15,6 @@ use std::task::Poll;
 use std::task::Waker;
 
 use futures::Stream;
-
 use parking_lot::Mutex;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -397,7 +396,11 @@ impl RecordingIo {
     /// A range of one unit per step, reading this source's object.
     pub fn range(&self, steps: Vec<Box<dyn Step>>) -> WorkRange {
         let units = u32::try_from(steps.len()).expect("few scripted units");
-        WorkRange::new(Some(self.object), Arc::new(ScriptedUnits::new(steps)), 0..units)
+        WorkRange::new(
+            Some(self.object),
+            Arc::new(ScriptedUnits::new(steps)),
+            0..units,
+        )
     }
 
     /// Polls `worker` once, performing the reads it waits for until it returns something.

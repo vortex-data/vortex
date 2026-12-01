@@ -48,7 +48,6 @@ vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-mask = { workspace = true }
-vortex-scan = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]

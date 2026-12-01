@@ -25,8 +25,8 @@ use super::prune::PruneStep;
 use super::selection::plan_selection;
 use super::units::at_least_units;
 use super::units::units;
-use crate::plan::PlanRef;
 use crate::plan::Concat;
+use crate::plan::PlanRef;
 use crate::planning::step::State;
 use crate::planning::step::Step;
 use crate::planning::step::StepOutput;
@@ -220,9 +220,13 @@ impl ChunksPlan {
         let chunks: Vec<Range<u64>> = scan_chunks(part.clone(), scan.chunk_rows).collect();
         let offset =
             |row: u64| usize::try_from(row - part.start).vortex_expect("a part fits usize");
-        let weights = Weights::new(chunks.iter().map(|chunk| match &kept {
-            Some(kept) => kept.slice(offset(chunk.start)..offset(chunk.end)).true_count() as u64,
-            None => scan.selection().row_count_in_range(chunk),
+        let weights = Weights::new(chunks.iter().map(|chunk| {
+            match &kept {
+                Some(kept) => kept
+                    .slice(offset(chunk.start)..offset(chunk.end))
+                    .true_count() as u64,
+                None => scan.selection().row_count_in_range(chunk),
+            }
         }));
         let units = u32::try_from(chunks.len()).vortex_expect("a part has fewer than 2^32 chunks");
         let object = Some(scan.object());

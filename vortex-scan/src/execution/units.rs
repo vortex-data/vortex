@@ -28,7 +28,6 @@ const MAX_PART_ROWS: u64 = 128 * BLOCK;
 /// neighbour.
 const MIN_UNIT_ROWS: u64 = BLOCK;
 
-
 /// The points at which a scan of `rows` is cut into parts: `rows.start`, each cut in order, then
 /// `rows.end`. A scan with no rows has no parts.
 ///
@@ -347,7 +346,6 @@ pub(crate) fn at_least_units(
         })
         .collect()
 }
-
 
 /// The parts between consecutive `points`.
 fn parts_between(points: &[u64]) -> Vec<Range<u64>> {

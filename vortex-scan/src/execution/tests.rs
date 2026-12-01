@@ -51,24 +51,24 @@ use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use crate::exec::ExhaustedFlag;
+use crate::exec::RowLimit;
 use crate::execution::SegmentLocation;
+use crate::execution::parts::ChunksPlan;
+use crate::execution::parts::parts_over;
 use crate::execution::row_chunks;
 use crate::execution::scan_chunks;
 use crate::execution::*;
 use crate::plan::ConcatPlan;
 use crate::plan::PlanRef;
 use crate::plan::ZonedPlan;
-use crate::exec::ExhaustedFlag;
-use crate::exec::RowLimit;
-use crate::execution::parts::ChunksPlan;
-use crate::execution::parts::parts_over;
+use crate::planning::step::State;
+use crate::planning::step::Step;
+use crate::planning::step::StepOutput;
 use crate::planning::tests::scripted::ScriptedUnits;
 use crate::planning::unit::WorkRange;
 use crate::planning::work::Work;
 use crate::planning::worker::Worker;
-use crate::planning::step::State;
-use crate::planning::step::Step;
-use crate::planning::step::StepOutput;
 use crate::prepare::ScanBuilder;
 use crate::prepare::filtered_rows_per_chunk;
 use crate::row_idx::row_idx;
@@ -209,9 +209,13 @@ fn table_chunk(start: usize) -> VortexResult<ArrayRef> {
 async fn drive(scan: &Arc<PreparedScan>, range: WorkRange) -> VortexResult<Vec<ArrayRef>> {
     let work = Work::new(range, ExhaustedFlag::new());
     let worker = Worker::new(work, scan.scheduler(), RowLimit::new(None), true);
-    IoStream::new(worker, Arc::clone(scan.scheduler()), TokioRuntime::current())
-        .try_collect()
-        .await
+    IoStream::new(
+        worker,
+        Arc::clone(scan.scheduler()),
+        TokioRuntime::current(),
+    )
+    .try_collect()
+    .await
 }
 
 /// A range of one unit whose step is `step`, reading `scan`'s object.

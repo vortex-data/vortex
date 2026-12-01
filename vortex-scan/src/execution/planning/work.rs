@@ -317,7 +317,11 @@ fn back_half(ranges: &mut VecDeque<Keyed>, weight: u64, units: u64) -> VecDeque<
         }
         // Cut this range at the unit whose back part brings the taken weight closest to the goal.
         let units = last.range.units.clone();
-        let lowest = if keeps_front { units.start } else { units.start + 1 };
+        let lowest = if keeps_front {
+            units.start
+        } else {
+            units.start + 1
+        };
         let mut best = (u64::MAX, units.end);
         for cut in (lowest..units.end).rev() {
             let distance = (back + heft(last, cut..units.end)).abs_diff(goal);

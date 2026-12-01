@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::task::Poll;
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_schema::Field;
+use futures::StreamExt;
 use futures::TryStreamExt;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
@@ -20,22 +23,25 @@ use vortex_array::dtype::StructFields;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
-use vortex_arrow::ArrowScanExt;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
+use vortex_arrow::record_batch_fn;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_expr::Expression;
 use vortex_expr::col;
 use vortex_expr::root;
+use vortex_io::runtime::IoStream;
 use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSession;
 use vortex_layout::scan::v2::ScanBuilder;
 use vortex_layout::session::LayoutSession;
+use vortex_scan::DataSourceScan;
+use vortex_scan::PlanScan;
 use vortex_session::VortexSession;
 
-use super::ScanDriver;
+use super::ScanRunner;
 use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
 use crate::WriteOptionsSessionExt;
@@ -68,8 +74,8 @@ async fn file() -> VortexResult<VortexFile> {
     SESSION.open_options().open_buffer(buf)
 }
 
-fn driver() -> ScanDriver {
-    ScanDriver::new(TokioRuntime::current(), 2, true)
+fn driver() -> ScanRunner {
+    ScanRunner::new(TokioRuntime::current(), 2, true)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -90,11 +96,14 @@ async fn record_batches_match_arrays() -> VortexResult<()> {
         .collect::<VortexResult<Vec<_>>>()?;
 
     let derived: Vec<RecordBatch> = driver()
-        .run_record_batches(scan(), None)
+        .run_mapped(scan(), record_batch_fn(&SESSION, scan().dtype(), None)?)
         .try_collect()
         .await?;
     let given: Vec<RecordBatch> = driver()
-        .run_record_batches(scan(), Some(schema))
+        .run_mapped(
+            scan(),
+            record_batch_fn(&SESSION, scan().dtype(), Some(schema))?,
+        )
         .try_collect()
         .await?;
 
@@ -309,4 +318,75 @@ mod parity {
         }
         Ok(())
     }
+}
+
+/// Several streams of one opened scan balance a single file by stealing: each row is returned
+/// once, and more than one stream returns rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_of_one_file_share_its_work() -> VortexResult<()> {
+    const CHUNKS: u64 = 64;
+    const CHUNK_ROWS: u64 = 16_384;
+    const STREAMS: usize = 4;
+    let ids = ChunkedArray::from_iter((0..CHUNKS).map(|chunk| {
+        PrimitiveArray::from_iter(chunk * CHUNK_ROWS..(chunk + 1) * CHUNK_ROWS).into_array()
+    }))
+    .into_array();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(
+            &mut buf,
+            StructArray::from_fields(&[("id", ids)])?
+                .into_array()
+                .to_array_stream(),
+        )
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let scan = ScanBuilder::new(SESSION.clone(), file.scan_file())
+        .with_projection(col("id").bind(file.dtype())?)
+        .prepare()?;
+    let scheduler = Arc::clone(scan.scheduler());
+    let exec = Box::new(PlanScan::prepared(scan)?).open()?;
+    let mut streams: Vec<_> = (0..STREAMS)
+        .map(|_| {
+            IoStream::new(
+                exec.stream(),
+                Arc::clone(&scheduler),
+                TokioRuntime::current(),
+            )
+        })
+        .collect();
+
+    // Polled in turn on this task, so no stream runs ahead of the others for lack of a thread.
+    let mut rows = vec![Vec::new(); STREAMS];
+    let mut live = vec![true; STREAMS];
+    while live.iter().any(|live| *live) {
+        for (index, stream) in streams.iter_mut().enumerate() {
+            if !live[index] {
+                continue;
+            }
+            match poll_fn(|cx| Poll::Ready(stream.poll_next_unpin(cx))).await {
+                Poll::Ready(Some(batch)) => {
+                    let batch =
+                        batch?.execute::<PrimitiveArray>(&mut SESSION.create_execution_ctx())?;
+                    rows[index].extend_from_slice(batch.as_slice::<u64>());
+                }
+                Poll::Ready(None) => live[index] = false,
+                Poll::Pending => {}
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+
+    assert!(exec.is_exhausted());
+    let producing = rows.iter().filter(|rows| !rows.is_empty()).count();
+    assert!(
+        producing > 1,
+        "rows per stream: {:?}",
+        rows.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    let mut all: Vec<u64> = rows.into_iter().flatten().collect();
+    all.sort_unstable();
+    assert_eq!(all, (0..CHUNKS * CHUNK_ROWS).collect::<Vec<_>>());
+    Ok(())
 }
