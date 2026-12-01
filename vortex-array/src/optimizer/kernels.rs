@@ -40,10 +40,14 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::array::ArrayDataRef;
 use crate::array::VTable;
 use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::AnyScalarFn;
+use crate::canonical_encoding_id;
+use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::matcher::Matcher;
 use crate::optimizer::reduce_parent_with_kernels;
 use crate::optimizer::rules::ArrayParentReduceRule;
@@ -244,6 +248,60 @@ where
     }
 }
 
+impl<V, K> DynSupports for RegisteredExecuteParentKernel<V, K>
+where
+    V: VTable,
+    K: ExecuteParentKernel<V>,
+{
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        // Only a kernel on the canonical encoding of the first child declares support. Kernels
+        // on other encodings are fast paths.
+        children.first().and_then(canonical_encoding_id) == Some(self._child.id())
+            && self.kernel.supports(supports, parent, children)
+    }
+}
+
+/// One support declaration: from an execute-parent kernel, or from a scalar function's
+/// [`ScalarFnVTable::supports`].
+pub(crate) trait DynSupports: Debug + Send + Sync + 'static {
+    /// Whether `parent` executes children of these dtypes, one per slot.
+    fn supports(&self, supports: SupportsFn<'_>, parent: &ArrayDataRef, children: &[DType])
+    -> bool;
+}
+
+/// Erases [`ScalarFnVTable::supports`] of the function `F`.
+struct ScalarFnSupports<F>(F);
+
+impl<F: ScalarFnVTable> Debug for ScalarFnSupports<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ScalarFnSupports")
+            .field(&self.0.id())
+            .finish()
+    }
+}
+
+impl<F: ScalarFnVTable> DynSupports for ScalarFnSupports<F> {
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        parent
+            .as_opt::<ScalarFn>()
+            .and_then(|data| data.scalar_fn().as_opt::<F>())
+            .is_some_and(|options| self.0.supports(options, children))
+    }
+}
+
+/// Every support declaration, keyed by the id of the parent it is about.
+type SupportDeclarations = HashMap<Id, Box<[Arc<dyn DynSupports>]>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 #[repr(transparent)]
 pub(crate) struct ExecuteParentFnId(u64);
@@ -304,6 +362,8 @@ impl ReduceParent<AnyScalarFn> for AnyScalarFn {
 pub struct ArrayKernels {
     reduce_parent: Arc<ArcSwap<ParentReduceKernels>>,
     execute_parent: Arc<ArcSwap<ParentExecutionKernels>>,
+    /// The only place support is read from: every declaration, by parent id.
+    supports: Arc<ArcSwap<SupportDeclarations>>,
 }
 
 impl Default for ArrayKernels {
@@ -318,6 +378,7 @@ impl ArrayKernels {
         Self {
             reduce_parent: Arc::default(),
             execute_parent: Arc::default(),
+            supports: Arc::default(),
         }
     }
 
@@ -417,11 +478,28 @@ impl ArrayKernels {
         K: ExecuteParentKernel<V>,
     {
         let child_id = child.id();
-        let kernel: ExecuteParentKernelRef = Arc::new(RegisteredExecuteParentKernel {
+        let registered = Arc::new(RegisteredExecuteParentKernel {
             _child: child,
             kernel,
         });
+        self.push_supports(parent, Arc::clone(&registered) as Arc<dyn DynSupports>);
+        let kernel: ExecuteParentKernelRef = registered;
         self.push_execute_parent(parent, child_id, &[kernel]);
+    }
+
+    /// Register [`ScalarFnVTable::supports`] of `scalar_fn`: the arguments its own `execute`
+    /// handles, beside those its execute-parent kernels declare.
+    pub fn register_scalar_fn_supports<F: ScalarFnVTable>(&self, scalar_fn: F) {
+        let id = ScalarFnVTable::id(&scalar_fn);
+        self.push_supports(id, Arc::new(ScalarFnSupports(scalar_fn)));
+    }
+
+    fn push_supports(&self, parent: Id, declaration: Arc<dyn DynSupports>) {
+        self.supports.rcu(|current| {
+            let mut next = SupportDeclarations::clone(current);
+            append(next.entry(parent).or_default(), [Arc::clone(&declaration)]);
+            next
+        });
     }
 
     /// Append `kernels` for `(parent, child)` and record that `parent` owns execute-parent kernels.
@@ -449,6 +527,25 @@ impl ArrayKernels {
             .contains_key(&hash_fn_id(parent, child))
     }
 
+    /// Returns whether `parent` can execute children of these dtypes, one per slot.
+    ///
+    /// Every support declaration lives in one map on the session, keyed by parent id: those of
+    /// the execute-parent kernels, registered with them, and those of scalar functions,
+    /// registered with [`Self::register_scalar_fn_supports`]. The children are supported if any
+    /// declaration for the parent says so.
+    ///
+    /// `parent` is anything that converts into its vtable and data, without children: a bound
+    /// scalar function, which is the `ScalarFn` encoding bound to it, or an existing array. So
+    /// both of these ask the declarations for `Cast`:
+    ///
+    /// ```ignore
+    /// kernels.supports(&Cast.bind(target), &[source]);
+    /// kernels.supports(&cast_array, &[source]);
+    /// ```
+    pub fn supports(&self, parent: impl Into<ArrayDataRef>, children: &[DType]) -> bool {
+        supports_in(&self.supports.load_full(), &parent.into(), children)
+    }
+
     /// Return the currently published parent-reduce kernel snapshot.
     pub(crate) fn reduce_parent_snapshot(&self) -> Arc<ParentReduceKernels> {
         self.reduce_parent.load_full()
@@ -466,6 +563,22 @@ impl ArrayKernels {
     pub(crate) fn execute_parent_snapshot(&self) -> Arc<ParentExecutionKernels> {
         self.execute_parent.load_full()
     }
+}
+
+/// [`ArrayKernels::supports`] over one snapshot of the support declarations, which nested
+/// questions read too.
+fn supports_in(
+    declarations: &SupportDeclarations,
+    parent: &ArrayDataRef,
+    children: &[DType],
+) -> bool {
+    let nested =
+        |parent: &ArrayDataRef, children: &[DType]| supports_in(declarations, parent, children);
+    declarations.get(&parent.id()).is_some_and(|registered| {
+        registered
+            .iter()
+            .any(|declaration| declaration.supports(&nested, parent, children))
+    })
 }
 
 fn hash_fn_id(parent: Id, child: Id) -> u64 {
@@ -536,6 +649,9 @@ impl KernelSession {
         let this = Self::empty();
         this.kernels.reduce_parent.store(Arc::new(reduce_parent));
         this.kernels.execute_parent.store(Arc::new(execute_parent));
+        this.kernels
+            .supports
+            .store(self.kernels.supports.load_full());
         this
     }
 }
@@ -586,17 +702,60 @@ impl<S: SessionExt> ArrayKernelsExt for S {}
 mod tests {
     use std::sync::LazyLock;
 
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use super::ArrayKernelsExt;
     use super::KernelSession;
     use crate::ArrayVTable;
+    use crate::IntoArray;
+    use crate::array::ArrayDataRef;
     use crate::arrays::Bool;
+    use crate::arrays::PrimitiveArray;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability::NonNullable;
+    use crate::dtype::PType;
+    use crate::extension::datetime::TimeUnit;
+    use crate::extension::datetime::Timestamp;
     use crate::scalar_fn::ScalarFnVTable;
+    use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::boolean::Boolean;
+    use crate::scalar_fn::builtin::cast::Cast;
 
     static SESSION: LazyLock<VortexSession> =
         LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
+
+    /// A cast lifted from `Cast.bind` and an existing `ScalarFnArray(Cast)` are the same parent,
+    /// so they ask the same kernels and get the same answer.
+    #[test]
+    fn lifted_and_existing_cast_ask_the_same_kernels() -> VortexResult<()> {
+        let i32 = DType::Primitive(PType::I32, NonNullable);
+        let utf8 = DType::Utf8(NonNullable);
+        let input = PrimitiveArray::from_iter([1i32, 2]).into_array();
+
+        let lifted = Cast.bind(i32.clone());
+        let existing = Cast::try_new(input, i32.clone())?.into_array();
+        assert_eq!(
+            ArrayDataRef::from(&lifted).id(),
+            ArrayDataRef::from(&existing).id()
+        );
+
+        let kernels = SESSION.kernels();
+        // The identity cast, which `Cast` itself declares.
+        assert!(kernels.supports(&lifted, std::slice::from_ref(&i32)));
+        assert!(kernels.supports(&existing, std::slice::from_ref(&i32)));
+        // Nothing declares a cast from i32 to Utf8.
+        assert!(!kernels.supports(&Cast.bind(utf8), std::slice::from_ref(&i32)));
+        // `Cast` declares the temporal casts it executes itself.
+        let timestamp = |unit| DType::Extension(Timestamp::new(unit, NonNullable).erased());
+        assert!(kernels.supports(
+            &Cast.bind(timestamp(TimeUnit::Nanoseconds)),
+            &[timestamp(TimeUnit::Milliseconds)]
+        ));
+        // FixedSizeBinary has no canonical encoding, so no kernel answers for it.
+        assert!(!kernels.supports(&Cast.bind(i32), &[DType::FixedSizeBinary(16, NonNullable)]));
+        Ok(())
+    }
 
     #[test]
     fn kernel_session_default_registers_builtin_kernels() {
