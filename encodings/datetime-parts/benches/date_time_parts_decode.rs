@@ -120,6 +120,26 @@ fn bench_timestamps(bencher: Bencher, days: ArrayRef) {
         .bench_values(|(array, mut ctx)| array.execute::<Canonical>(&mut ctx).unwrap());
 }
 
+/// A single day's events with packed seconds and constant days and subseconds.
+#[divan::bench]
+fn intraday_packed_seconds(bencher: Bencher) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype =
+        DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased());
+    let days = ConstantArray::new(Scalar::from(20_000i32), LEN).into_array();
+    let seconds = PrimitiveArray::from_iter((0..LEN).map(|i| i32::try_from(i / 4).unwrap()));
+    let seconds = bitpack_encode(&seconds, 14, None, &mut ctx)
+        .unwrap()
+        .into_array();
+    let subseconds = ConstantArray::new(Scalar::from(0i32), LEN).into_array();
+    let array = DateTimeParts::try_new(dtype, days, seconds, subseconds)
+        .unwrap()
+        .into_array();
+    bencher
+        .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
+        .bench_values(|(array, mut ctx)| array.execute::<Canonical>(&mut ctx).unwrap());
+}
+
 /// A daily ingestion batch including one late event from the preceding day per hundred rows.
 #[divan::bench]
 fn timestamps_late_events(bencher: Bencher) {
