@@ -21,6 +21,7 @@ use crate::arrays::Constant;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
+use crate::kernel::SupportsFn;
 use crate::matcher::Matcher;
 use crate::proto::expr as pb;
 use crate::require_input;
@@ -134,7 +135,12 @@ impl ScalarFnVTable for Boolean {
         Ok(DType::Bool((lhs.is_nullable() || rhs.is_nullable()).into()))
     }
 
-    fn supports(&self, _operator: &BooleanOperator, args: &[DType]) -> bool {
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _operator: &BooleanOperator,
+        args: &[DType],
+    ) -> bool {
         matches!(args, [DType::Bool(_), DType::Bool(_)])
     }
 
