@@ -26,8 +26,11 @@ use crate::arrays::chunked::compute::aggregate::ChunkedArrayAggregate;
 
 /// Session state for aggregate functions and encoding-specific aggregate kernels.
 ///
-/// The default session registers the built-in aggregate functions and kernels. Additional
-/// aggregate functions and kernels may be registered by extensions when they are added to a
+/// The default session registers only the `all_non_distinct` aggregate and the `Chunked`
+/// aggregate kernel. Sessions that compute statistics (such as `Min`, `Max`, `Sum`, or
+/// `IsSorted`) must register the built-in aggregates via `vortex_aggregates::initialize`,
+/// `VortexSessionDefault`, or `vortex_file::register_default_encodings`. Additional aggregate
+/// functions and kernels may be registered by extensions when they are added to a
 /// [`VortexSession`].
 #[derive(Clone, Debug)]
 pub struct AggregateFnSession {

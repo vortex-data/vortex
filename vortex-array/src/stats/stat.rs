@@ -307,6 +307,17 @@ impl Display for Stat {
     }
 }
 
+// Both Spark and DataFusion use this heuristic.
+// - https://github.com/apache/spark/blob/fcf636d9eb8d645c24be3db2d599aba2d7e2955a/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/Sum.scala#L66
+// - https://github.com/apache/datafusion/blob/4153adf2c0f6e317ef476febfdc834208bd46622/datafusion/functions-aggregate/src/sum.rs#L188
+/// Returns the decimal dtype a sum over `input` widens to.
+pub fn sum_decimal_dtype(input: &DecimalDType) -> DecimalDType {
+    DecimalDType::new(
+        u8::min(MAX_PRECISION, input.precision() + 10),
+        input.scale(),
+    )
+}
+
 fn sum_return_dtype(input_dtype: &DType) -> Option<DType> {
     Some(match input_dtype {
         DType::Bool(_) => DType::Primitive(PType::U64, Nullable),
@@ -320,13 +331,9 @@ fn sum_return_dtype(input_dtype: &DType) -> Option<DType> {
             // Float sums cannot overflow, but all-null floats still sum to null.
             PType::F16 | PType::F32 | PType::F64 => DType::Primitive(PType::F64, Nullable),
         },
-        DType::Decimal(decimal_dtype, _) => DType::Decimal(
-            DecimalDType::new(
-                u8::min(MAX_PRECISION, decimal_dtype.precision() + 10),
-                decimal_dtype.scale(),
-            ),
-            Nullable,
-        ),
+        DType::Decimal(decimal_dtype, _) => {
+            DType::Decimal(sum_decimal_dtype(decimal_dtype), Nullable)
+        }
         _ => return None,
     })
 }
