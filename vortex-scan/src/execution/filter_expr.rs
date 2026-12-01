@@ -10,7 +10,7 @@ use itertools::Itertools;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use sketches_ddsketch::DDSketch;
-use vortex_array::dtype::Field;
+use vortex_array::dtype::FieldPath;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
@@ -19,7 +19,6 @@ use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_expr::bound::and_collect as bound_and_collect;
 use vortex_functions::dynamic::DynamicExprUpdates;
-use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::analysis::referenced_field_paths;
 
@@ -78,56 +77,56 @@ fn bound_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
     conjuncts
 }
 
-/// The top-level fields a conjunct reads, or `None` when it reads the whole scope.
-fn top_level_fields(expr: &BoundExpression) -> Option<HashSet<Field>> {
-    let paths = referenced_field_paths(expr).ok()?;
-    paths
-        .iter()
-        .map(|path| path.parts().first().cloned())
-        .collect()
+/// The field paths a conjunct reads. A conjunct whose paths cannot be determined reads the whole
+/// scope, as the root path.
+fn field_paths(expr: &BoundExpression) -> Vec<FieldPath> {
+    referenced_field_paths(expr)
+        .map(|paths| paths.into_iter().collect())
+        .unwrap_or_else(|_| vec![FieldPath::root()])
 }
 
-/// Group conjuncts into the connected components of the graph linking conjuncts that read a
-/// common top-level field. A conjunct reading the whole scope links with every conjunct that
-/// reads any field, and a conjunct with dynamic expressions links with none. Members and groups
-/// keep their input order.
+/// Whether two field paths read overlapping data: one is a prefix of the other.
+fn paths_overlap(lhs: &FieldPath, rhs: &FieldPath) -> bool {
+    let (lhs, rhs) = (lhs.parts(), rhs.parts());
+    let len = lhs.len().min(rhs.len());
+    lhs[..len] == rhs[..len]
+}
+
+/// Group conjuncts into the connected components of the graph linking conjuncts that read
+/// overlapping field paths, where one path is a prefix of the other. Conjuncts on sibling fields
+/// of one struct stay apart, so each can still narrow the mask for the next. A conjunct reading
+/// the whole scope links with every conjunct that reads any field, and a conjunct with dynamic
+/// expressions links with none. Members and groups keep their input order.
 fn group_conjuncts(conjuncts: Vec<BoundExpression>) -> Vec<Vec<BoundExpression>> {
     struct Group {
         members: Vec<usize>,
-        fields: HashSet<Field>,
-        reads_all: bool,
+        paths: Vec<FieldPath>,
         dynamic: bool,
     }
 
     impl Group {
-        fn reads_any(&self) -> bool {
-            self.reads_all || !self.fields.is_empty()
-        }
-
         fn links(&self, other: &Group) -> bool {
             !self.dynamic
                 && !other.dynamic
-                && ((self.reads_all && other.reads_any())
-                    || (other.reads_all && self.reads_any())
-                    || !self.fields.is_disjoint(&other.fields))
+                && self
+                    .paths
+                    .iter()
+                    .any(|lhs| other.paths.iter().any(|rhs| paths_overlap(lhs, rhs)))
         }
     }
 
     let mut groups: Vec<Group> = Vec::new();
     for (idx, conjunct) in conjuncts.iter().enumerate() {
-        let fields = top_level_fields(conjunct);
         let mut group = Group {
             members: vec![idx],
-            reads_all: fields.is_none(),
-            fields: fields.unwrap_or_default(),
+            paths: field_paths(conjunct),
             dynamic: DynamicExprUpdates::new(conjunct).is_some(),
         };
         let (linked, mut rest): (Vec<_>, Vec<_>) =
             groups.into_iter().partition(|g| g.links(&group));
         for g in linked {
             group.members.extend(g.members);
-            group.fields.extend(g.fields);
-            group.reads_all |= g.reads_all;
+            group.paths.extend(g.paths);
         }
         group.members.sort_unstable();
         rest.push(group);
@@ -341,6 +340,7 @@ mod tests {
     use vortex_expr::and_collect;
     use vortex_expr::col;
     use vortex_expr::eq;
+    use vortex_expr::get_item;
     use vortex_expr::gt;
     use vortex_expr::lit;
     use vortex_expr::lt;
@@ -431,6 +431,38 @@ mod tests {
                 and_collect(members).expect("non-empty").bind(&dtype)?
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn groups_nested_conjuncts_by_full_field_path() -> VortexResult<()> {
+        let leaf = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let dtype = DType::Struct(
+            StructFields::from_iter([(
+                "s",
+                DType::Struct(
+                    StructFields::from_iter([("x", leaf.clone()), ("y", leaf)]),
+                    Nullability::NonNullable,
+                ),
+            )]),
+            Nullability::NonNullable,
+        );
+        let x_gt = gt(get_item("x", col("s")), lit(1i32));
+        let x_lt = lt(get_item("x", col("s")), lit(5i32));
+        let y_eq = eq(get_item("y", col("s")), lit(2i32));
+        let filter = FilterExpr::new(
+            and_collect([x_gt.clone(), y_eq.clone(), x_lt.clone()])
+                .expect("non-empty")
+                .bind(&dtype)?,
+        );
+
+        // `s.x` conjuncts share a unit; `s.y` is a sibling field, so it stays apart.
+        assert_eq!(filter.conjuncts().len(), 2);
+        assert_eq!(
+            filter.members(0),
+            [x_gt.bind(&dtype)?, x_lt.bind(&dtype)?].as_slice()
+        );
+        assert_eq!(filter.members(1), [y_eq.bind(&dtype)?].as_slice());
         Ok(())
     }
 
