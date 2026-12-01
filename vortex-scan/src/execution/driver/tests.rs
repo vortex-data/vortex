@@ -53,7 +53,6 @@ use crate::source::SegmentFuture;
 use crate::source::SegmentId;
 use crate::source::SegmentSource;
 use crate::test::NoSegments;
-use crate::test::flat;
 
 fn builder() -> ScanBuilder {
     let plan = RowSource::plan(20, vec![4, 7, 9], None, false);
@@ -347,13 +346,8 @@ fn concurrency_bounds_chunks_in_flight_in_total(
     Ok(())
 }
 
-fn chunked_builder(chunks: usize) -> ScanBuilder {
-    let plan = RowSource::plan(
-        (chunks * MAX_ROWS_PER_CHUNK) as u64,
-        Vec::new(),
-        None,
-        false,
-    );
+fn rows_builder(rows: u64) -> ScanBuilder {
+    let plan = RowSource::plan(rows, Vec::new(), None, false);
     ScanBuilder::new(
         VortexSession::empty().with_tokio(),
         ScanInput {
@@ -364,6 +358,10 @@ fn chunked_builder(chunks: usize) -> ScanBuilder {
             cache: None,
         },
     )
+}
+
+fn chunked_builder(chunks: usize) -> ScanBuilder {
+    rows_builder((chunks * MAX_ROWS_PER_CHUNK) as u64)
 }
 
 /// Drivers sharing a budget run at most its chunks plus one of their own each, all together.
@@ -571,34 +569,16 @@ async fn run_reports_preparation_error_as_first_stream_item() -> VortexResult<()
     Ok(())
 }
 
-/// A corrupt file can declare almost `u64::MAX` rows for a layout that holds one. The scan plans
-/// its chunks as it goes, so it reports the failed read of the first chunk instead of allocating a
-/// range for each of the declared rows' 145 trillion chunks up front.
 #[tokio::test]
-async fn huge_declared_row_count_reports_the_failed_read() -> VortexResult<()> {
-    let session = VortexSession::empty().with_tokio();
-    let dtype = vortex_array::dtype::DType::Binary(vortex_array::dtype::Nullability::NonNullable);
-    let plan = flat(9_511_602_413_006_487_553, dtype.clone(), 0);
-    let builder = ScanBuilder::new(
-        session.clone(),
-        ScanInput {
-            dtype,
-            root: LazyPlanRef::ready(plan),
-            locations: Arc::new([SegmentLocation {
-                offset: 0,
-                length: 0,
-                alignment: Alignment::none(),
-            }]),
-            segments: Arc::new(NoSegments),
-            cache: None,
-        },
-    );
-    let err = ScanDriver::new(session.handle(), 1, true)
+async fn huge_row_count_plans_chunks_lazily() -> VortexResult<()> {
+    let builder = rows_builder(u64::MAX);
+    let handle = builder.session().handle();
+    let batch = ScanDriver::new(handle, 1, false)
         .run(builder)
-        .try_collect::<Vec<_>>()
+        .next()
         .await
-        .err()
-        .ok_or_else(|| vortex_err!("a scan of a missing segment succeeded"))?;
-    assert!(err.to_string().contains("must not request bytes"), "{err}");
+        .transpose()?
+        .ok_or_else(|| vortex_err!("expected first chunk"))?;
+    assert_eq!(batch.len(), MAX_ROWS_PER_CHUNK);
     Ok(())
 }

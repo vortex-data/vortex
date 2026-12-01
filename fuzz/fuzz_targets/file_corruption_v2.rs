@@ -21,9 +21,7 @@ use vortex_io::runtime::BlockingRuntime;
 
 fn read_corrupted(ctx: &mut ExecutionCtx, file: Vec<u8>) -> VortexResult<()> {
     let file = SESSION.open_options().open_buffer(file)?;
-    // A corrupted row count can declare billions of rows over a segment that is still a valid
-    // array of any length, such as a constant: a consistent file that no reader can scan within
-    // the fuzzer's time limit. The written array has at most `FUZZ_FILE_ARRAY_MAX_LEN` rows.
+    // Bound declared row count so corrupted footers do not time out the fuzzer.
     if file.row_count() > FUZZ_FILE_ARRAY_MAX_LEN as u64 {
         return Ok(());
     }

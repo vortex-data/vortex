@@ -5,6 +5,7 @@
 
 use std::iter::StepBy;
 use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use vortex_error::VortexResult;
@@ -59,18 +60,12 @@ pub(crate) fn row_chunks(rows: Range<u64>, rows_per_chunk: usize) -> Vec<Range<u
         .collect()
 }
 
-/// The chunks a scan of `rows` plans: the file's fixed chunk boundaries clipped to `rows`, with a
-/// chunk at either edge of `rows` that is under half of `rows_per_chunk` joined to its neighbour.
-/// An engine cuts a file into partitions whose edges fall off the chunk grid, and a short edge
-/// chunk would cost a whole chunk's planning and conjunct setup for a few rows.
-///
-/// The chunks are produced as they are planned: the row count comes from the file, and a corrupt
-/// one can declare more chunks than memory holds.
+/// Fixed chunk boundaries clipped to `rows`, joining edge chunks under half of `rows_per_chunk`
+/// to their neighbour. Produced lazily so a huge declared row count does not allocate up front.
 pub(crate) fn scan_chunks(rows: Range<u64>, rows_per_chunk: usize) -> ScanChunks {
     let step = rows_per_chunk as u64;
     let half = step / 2;
-    // The grid boundaries strictly inside `rows`, from the first past `rows.start` to the last
-    // before `rows.end`. Dropping the outer ones joins the short edge chunks to their neighbours.
+    // Interior grid cuts strictly inside `rows`; dropping outer ones joins short edge chunks.
     let mut first = (rows.start / step)
         .checked_add(1)
         .and_then(|block| block.checked_mul(step))
@@ -82,27 +77,20 @@ pub(crate) fn scan_chunks(rows: Range<u64>, rows_per_chunk: usize) -> ScanChunks
     if first <= last && first - rows.start < half {
         first = first.saturating_add(step);
     }
-    // `last` lies before `rows.end`, so it is below `u64::MAX`.
-    let cuts = if first <= last { first..last + 1 } else { 0..0 };
     ScanChunks {
         next: rows.start,
         end: rows.end,
-        cuts: cuts.step_by(rows_per_chunk),
+        cuts: (first..=last).step_by(rows_per_chunk),
     }
 }
 
-/// The chunks of [`scan_chunks`], in row order.
 pub(crate) struct ScanChunks {
-    /// The first row of the next chunk.
     next: u64,
-    /// The end of the scan's rows.
     end: u64,
-    /// The boundaries between the remaining chunks.
-    cuts: StepBy<Range<u64>>,
+    cuts: StepBy<RangeInclusive<u64>>,
 }
 
 impl ScanChunks {
-    /// Whether every chunk has been produced.
     fn is_empty(&self) -> bool {
         self.next >= self.end
     }
