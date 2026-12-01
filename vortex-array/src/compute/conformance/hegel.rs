@@ -34,6 +34,7 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::match_each_integer_ptype;
 use crate::optimizer::ArrayOptimizer;
+use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::serde::SerializeOptions;
 use crate::serde::SerializedArray;
@@ -314,8 +315,8 @@ fn check_compare(
     let rhs = ConstantArray::new(pivot, len).into_array();
     let op = tc.draw(gs::sampled_from(&ALL_COMPARE_OPERATORS));
 
-    let actual = encoded.compare(rhs.clone(), op)?;
-    let expected = canonical.compare(rhs, op)?;
+    let actual = encoded.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
+    let expected = canonical.compare(rhs, op, CompareMode::TOTAL_ORDER)?;
     assert_arrays_eq!(actual, expected, ctx);
     Ok(())
 }

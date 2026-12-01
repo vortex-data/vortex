@@ -23,7 +23,9 @@ use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::optimizer::rules::ArrayReduceRule;
 use crate::optimizer::rules::ReduceRuleSet;
 use crate::scalar::Scalar;
+use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::CastExecuteAdaptor;
 use crate::scalar_fn::builtin::cast::CastReduceAdaptor;
 use crate::scalar_fn::builtin::mask::Mask as MaskFn;
 use crate::scalar_fn::builtin::mask::MaskReduceAdaptor;
@@ -57,6 +59,7 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_reduce_parent_rule(Filter, Extension, const { &ExtensionFilterPushDownRule });
     kernels.register_reduce_parent_rule(Cast, Extension, const { &CastReduceAdaptor(Extension) });
+    kernels.register_execute_parent_kernel(Cast.id(), Extension, CastExecuteAdaptor(Extension));
     kernels.register_reduce_parent_rule(
         Filter,
         Extension,
@@ -124,6 +127,7 @@ mod tests {
     use crate::scalar::Scalar;
     use crate::scalar::ScalarValue;
     use crate::scalar_fn::builtin::compare::Compare;
+    use crate::scalar_fn::builtin::operators::CompareMode;
     use crate::scalar_fn::builtin::operators::CompareOperator;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -244,9 +248,14 @@ mod tests {
         let storage = buffer![15i64, 25, 35].into_array();
         let ext_array = ExtensionArray::new(ext_dtype, storage).into_array();
 
-        let scalar_fn_array = Compare::try_new(constant_ext, ext_array, CompareOperator::Lt)
-            .unwrap()
-            .into_array();
+        let scalar_fn_array = Compare::try_new(
+            constant_ext,
+            ext_array,
+            CompareOperator::Lt,
+            CompareMode::TOTAL_ORDER,
+        )
+        .unwrap()
+        .into_array();
 
         let optimized = scalar_fn_array.optimize_recursive(&SESSION).unwrap();
         let scalar_fn = optimized.as_opt::<ScalarFn>().unwrap();
@@ -273,9 +282,14 @@ mod tests {
         let ext_array2 = ExtensionArray::new(ext_dtype, storage2).into_array();
 
         // Both children are extension arrays (not constants)
-        let scalar_fn_array = Compare::try_new(ext_array1, ext_array2, CompareOperator::Lt)
-            .unwrap()
-            .into_array();
+        let scalar_fn_array = Compare::try_new(
+            ext_array1,
+            ext_array2,
+            CompareOperator::Lt,
+            CompareMode::TOTAL_ORDER,
+        )
+        .unwrap()
+        .into_array();
 
         let optimized = scalar_fn_array.optimize_ctx(&SESSION).unwrap();
 

@@ -84,6 +84,7 @@ use crate::extension::datetime::Timestamp;
 use crate::match_each_decimal_value_type;
 use crate::scalar::DecimalValue;
 use crate::scalar::Scalar;
+use crate::scalar::ScalarValue;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -157,6 +158,14 @@ fn draw_scalar_for_dtype(tc: &TestCase, dtype: &DType) -> Scalar {
             };
             let byte = tc.draw(gs::integers::<u8>());
             Scalar::binary(vec![byte; len], *n)
+        }
+        DType::FixedSizeBinary(byte_width, _) => {
+            let byte = tc.draw(gs::integers::<u8>());
+            Scalar::try_new(
+                dtype.clone(),
+                Some(ScalarValue::Binary(vec![byte; *byte_width as usize].into())),
+            )
+            .vortex_expect("fixed size binary scalar")
         }
         DType::Struct(fields, n) => {
             let children: Vec<_> = fields
@@ -366,7 +375,7 @@ fn hegel_primitive_builders_state_machine(tc: TestCase) {
 fn hegel_decimal_and_scalar_builders_state_machine(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let nullable = Nullability::from(tc.draw(gs::booleans()));
-    let dtype = match tc.draw(gs::integers::<u8>().max_value(9)) {
+    let dtype = match tc.draw(gs::integers::<u8>().max_value(10)) {
         0..=5 => {
             let (precision, scale) =
                 ALL_DECIMAL_DTYPES[tc.draw(gs::integers::<usize>().max_value(5))];
@@ -374,7 +383,8 @@ fn hegel_decimal_and_scalar_builders_state_machine(tc: TestCase) {
         }
         6 => DType::Utf8(nullable),
         7 => DType::Binary(nullable),
-        8 => DType::Null,
+        8 => DType::FixedSizeBinary(4, nullable),
+        9 => DType::Null,
         _ => DType::Extension(Timestamp::new(TimeUnit::Milliseconds, nullable).erased()),
     };
     run_builder_state_machine(&tc, dtype, &mut ctx);
@@ -1275,6 +1285,7 @@ fn builder_reuses_its_allocator_after_finish() {
 #[case::f64(DType::Primitive(PType::F64, Nullability::NonNullable))]
 #[case::utf8(DType::Utf8(Nullability::NonNullable))]
 #[case::binary(DType::Binary(Nullability::NonNullable))]
+#[case::fixed_size_binary(DType::FixedSizeBinary(4, Nullability::NonNullable))]
 #[case::decimal(DType::Decimal(DecimalDType::new(10, 2), Nullability::NonNullable))]
 #[case::list(DType::List(
     Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
@@ -1312,6 +1323,10 @@ fn test_append_nulls_panics_on_non_nullable(#[case] dtype: DType, #[values(1, 3)
 #[case::utf8(
     DType::Utf8(Nullability::NonNullable),
     Scalar::binary(vec![0u8, 1, 2], Nullability::NonNullable)
+)]
+#[case::fixed_size_binary(
+    DType::FixedSizeBinary(4, Nullability::NonNullable),
+    Scalar::from(true)
 )]
 #[case::struct_(
     DType::Struct(

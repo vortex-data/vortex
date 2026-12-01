@@ -250,18 +250,22 @@ pub(crate) fn row_width_for_dtype(dtype: &DType) -> VortexResult<RowWidth> {
         },
         DType::Struct(fields, _) => {
             // Struct is fixed iff all its fields are fixed; sum their widths plus a sentinel.
-            let mut total: u32 = 1; // outer sentinel
+            // Every field is checked, so a struct with an unsupported field is rejected even
+            // after a variable-width one.
+            let mut total = Some(1u32); // outer sentinel
             for field_dtype in fields.fields() {
                 match row_width_for_dtype(&field_dtype)? {
                     RowWidth::Fixed(w) => {
-                        total = total.checked_add(w).ok_or_else(|| {
-                            vortex_error::vortex_err!("Struct row width overflows u32")
-                        })?;
+                        if let Some(sum) = total {
+                            total = Some(sum.checked_add(w).ok_or_else(|| {
+                                vortex_error::vortex_err!("Struct row width overflows u32")
+                            })?);
+                        }
                     }
-                    RowWidth::Variable => return Ok(RowWidth::Variable),
+                    RowWidth::Variable => total = None,
                 }
             }
-            Ok(RowWidth::Fixed(total))
+            Ok(total.map_or(RowWidth::Variable, RowWidth::Fixed))
         }
         DType::Map(map_dtype, _) => {
             row_width_for_dtype(&map_dtype.entries_dtype())?;

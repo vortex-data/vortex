@@ -8,14 +8,23 @@ name: Codspeed Benchmarking
 #   unrelated to the PR being tested.
 # - `workflow_dispatch`: groups by branch and queues if run on develop.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || '' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'push' && format('{0}-{1}', github.ref, github.sha)
+        || format('{0}-{1}', github.event.pull_request.head.repo.full_name || github.repository, github.head_ref || github.ref_name) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' && github.event_name != 'merge_group' }}
 on:
   push:
     branches: [develop]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
-  workflow_dispatch: { }
+  merge_group: { }
+  workflow_dispatch:
+    inputs:
+      run_cuda:
+        description: "Run CUDA benchmarks"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -27,21 +36,66 @@ env:
 
 jobs:
   changes:
-    name: "Detect CUDA changes"
+    name: "Detect benchmark and CUDA changes"
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       pull-requests: read
     outputs:
-      run-cuda-benchmarks: ${{ github.event_name != 'pull_request' || steps.filter.outputs.cuda == 'true' }}
+      # Simulation shards and Python benchmarks run on every pull request that changes code.
+      run-codspeed: >-
+        ${{ github.event_name == 'push'
+            || github.event_name == 'workflow_dispatch'
+            || (github.event_name == 'pull_request'
+                && (contains(github.event.pull_request.labels.*.name, 'changelog/performance')
+                    || contains(github.event.pull_request.labels.*.name, 'bench/codspeed')
+                    || steps.filter.outputs.bench == 'true'
+                    || steps.filter.outputs.code == 'true')) }}
+      # Walltime legs hold metal hosts, so pull requests run them only when labelled or when
+      # benchmarks change.
+      run-codspeed-walltime: >-
+        ${{ github.event_name == 'push'
+            || github.event_name == 'workflow_dispatch'
+            || (github.event_name == 'pull_request'
+                && (contains(github.event.pull_request.labels.*.name, 'changelog/performance')
+                    || contains(github.event.pull_request.labels.*.name, 'bench/codspeed')
+                    || steps.filter.outputs.bench == 'true')) }}
+      run-cuda-benchmarks: >-
+        ${{ github.event_name == 'push'
+            || (github.event_name == 'workflow_dispatch' && inputs.run_cuda != false)
+            || (github.event_name == 'pull_request'
+                && steps.filter.outputs.cuda == 'true'
+                && (contains(github.event.pull_request.labels.*.name, 'changelog/performance')
+                    || contains(github.event.pull_request.labels.*.name, 'bench/codspeed')
+                    || steps.filter.outputs.bench == 'true')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        if: github.event_name == 'pull_request'
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d  # v4
         id: filter
         if: github.event_name == 'pull_request'
         with:
           filters: |
+            bench:
+              - "**/benches/**"
+              - "vortex-bench/**"
+              - "vortex-python/benchmark/**"
+              - "benchmarks/**"
+              - "scripts/codspeed_bench_counts.json"
+              - "scripts/codspeed_shards.py"
+              - "scripts/bench-taskset.sh"
+              - "scripts/setup-benchmark.sh"
+              - ".github/workflows/codspeed.yml"
+            code:
+              - "**/*.rs"
+              - "**/Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - ".cargo/**"
+              - "vortex-python/**"
+              - "pyproject.toml"
+              - "uv.lock"
             cuda:
               - "vortex-cuda/**"
               # Only this workflow defines the CUDA benchmark jobs.
@@ -52,7 +106,7 @@ jobs:
   # slots, keeping allocation modes separate. It reads only manifests and committed estimates.
   plan-codspeed:
     name: "Plan Codspeed shards"
-    if: github.event.pull_request.draft != true
+    needs: [changes]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -60,8 +114,17 @@ jobs:
       shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        if: needs.changes.outputs.run-codspeed == 'true'
       - id: plan
-        run: python3 scripts/codspeed_shards.py plan >> "$GITHUB_OUTPUT"
+        env:
+          RUN_CODSPEED: ${{ needs.changes.outputs.run-codspeed }}
+        run: |
+          if [ "$RUN_CODSPEED" = "true" ]; then
+            python3 scripts/codspeed_shards.py plan >> "$GITHUB_OUTPUT"
+          else
+            echo "active=[]" >> "$GITHUB_OUTPUT"
+            echo "shards={}" >> "$GITHUB_OUTPUT"
+          fi
 
   bench-codspeed:
     needs: [plan-codspeed]
@@ -116,9 +179,7 @@ jobs:
             if: steps.shard.outputs.active == 'true'
           - name: Install Codspeed
             if: steps.shard.outputs.active == 'true'
-            uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-            with:
-              tool: cargo-codspeed
+            uses: ./.github/actions/setup-codspeed
       # The CodSpeed action does its setup (CLI install, its Valgrind package, runner start-up)
       # inside the step that runs the benchmarks, so it starts alongside the build and its
       # command waits for the build to report an exit status before running anything.
@@ -137,12 +198,9 @@ jobs:
               cargo codspeed build --locked ${{ steps.shard.outputs.build-args }} --profile bench
           - name: Run benchmarks
             if: steps.shard.outputs.active == 'true'
-            uses: CodSpeedHQ/action@78102a468f96d8e0ccb92d0ec49425753fc42062  # v5
+            uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f  # v5.6.3
             env:
-              # codspeed-divan-compat 6 runs each benchmark in a new process by default. Simulation
-              # measures one iteration without warmup, so each benchmark then also pays for a cold
-              # allocator and cold caches. This adds about 15 µs to each benchmark and hides small
-              # changes in short benchmarks. Run all benchmarks of a target in one process, as before.
+              # Run all benchmarks in one process, as before CodSpeed 6.
               CODSPEED_PROCESS_ISOLATION: "false"
               # Allocators return freed memory to the OS and grow their heaps with system calls. A
               # system call inside a measured iteration is left out of the measure, so CodSpeed reports
@@ -174,7 +232,8 @@ jobs:
 
   bench-codspeed-python:
     name: "Benchmark with Codspeed (Python)"
-    if: github.event.pull_request.draft != true
+    needs: [changes]
+    if: needs.changes.outputs.run-codspeed == 'true'
     timeout-minutes: 45
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
@@ -217,7 +276,7 @@ jobs:
               cd vortex-python
               uv run --all-packages --no-sync python -m benchmark.data "$VORTEX_BENCH_DATA_DIR"
           - name: Run benchmarks
-            uses: CodSpeedHQ/action@78102a468f96d8e0ccb92d0ec49425753fc42062  # v5
+            uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f  # v5.6.3
             env:
               VORTEX_BENCH_DATA_DIR: ${{ runner.temp }}/vortex-bench-data
               # Drive scans on the calling thread. Background workers wake every 100 ms to check
@@ -240,10 +299,11 @@ jobs:
   # Compile on smaller VMs from the same CPU family as the measurement hosts. Globally
   # enabled features also affect build scripts, so the build host must support them.
   bench-codspeed-cpu-features-build:
-    if: github.event.pull_request.draft != true && github.repository == 'vortex-data/vortex'
+    needs: [changes]
+    if: github.repository == 'vortex-data/vortex'
     strategy:
       fail-fast: false
-      matrix: &cpu-feature-matrix
+      matrix:
         include:
           # avx2 and avx512 share a family so the only difference between the two series is
           # the build flags, not the silicon. c7i.metal-24xl is the smaller of the two c7i
@@ -270,27 +330,38 @@ jobs:
             rustflags: "-C target-feature=+neon -C force-frame-pointers=yes"
     name: "Build Codspeed CPU benchmarks (${{ matrix.features }})"
     timeout-minutes: 30
+    # Matrix legs are required checks in ruleset 2474110; when gated off, expand on ubuntu-latest
+    # and fast-pass without launching EC2 build instances.
     runs-on: >-
-      runs-on=${{ github.run_id }}/region=us-east-1/runner=${{ matrix.build-runner }}/tag=bench-codspeed-cpu-features-build-${{ matrix.features }}
+      ${{ needs.changes.outputs.run-codspeed-walltime == 'true'
+          && format('runs-on={0}/region=us-east-1/runner={1}/tag=bench-codspeed-cpu-features-build-{2}', github.run_id, matrix.build-runner, matrix.features)
+          || 'ubuntu-latest' }}
     steps:
+      - name: Skip non-performance run
+        if: needs.changes.outputs.run-codspeed-walltime != 'true'
+        run: echo "Skipping CodSpeed CPU benchmark build (no performance label or benchmark file changes)."
       - parallel:
           - uses: runs-on/action@v2
+            if: needs.changes.outputs.run-codspeed-walltime == 'true'
             with:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+            if: needs.changes.outputs.run-codspeed-walltime == 'true'
       - parallel:
           - uses: ./.github/actions/setup-prebuild
+            if: needs.changes.outputs.run-codspeed-walltime == 'true'
             with:
               enable-sccache: "true"
           - uses: ./.github/actions/system-info
+            if: needs.changes.outputs.run-codspeed-walltime == 'true'
       - parallel:
           - name: Install Codspeed
-            uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-            with:
-              tool: cargo-codspeed
+            if: needs.changes.outputs.run-codspeed-walltime == 'true'
+            uses: ./.github/actions/setup-codspeed
           # Select individual targets: selecting packages also links their untagged binaries,
           # including nearly all of vortex-array, even though this job never measures them.
           - name: Select tagged benchmark targets
+            if: needs.changes.outputs.run-codspeed-walltime == 'true'
             id: select
             run: |
               python3 - <<'EOF' >> "$GITHUB_OUTPUT"
@@ -311,6 +382,7 @@ jobs:
               print("benches=" + " ".join(f"--bench {name}" for name in sorted({bench for _, bench in tagged})))
               EOF
       - name: Build benchmarks
+        if: needs.changes.outputs.run-codspeed-walltime == 'true'
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
           VORTEX_BENCH_VARIANT: ${{ matrix.features }}
@@ -322,28 +394,40 @@ jobs:
           cargo codspeed build --locked -m walltime --profile bench \
             ${{ steps.select.outputs.packages }} ${{ steps.select.outputs.benches }}
       - name: Package benchmark executables
-        run: tar -C target -I 'zstd -T0 -3' -cf codspeed-cpu-benchmarks.tar.zst codspeed
+        if: needs.changes.outputs.run-codspeed-walltime == 'true'
+        run: tar -C target -I 'zstd -T0 -3' -cf codspeed-cpu-benchmarks-${{ matrix.features }}.tar.zst codspeed
       - name: Upload benchmark executables
+        if: needs.changes.outputs.run-codspeed-walltime == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: codspeed-cpu-benchmarks-${{ matrix.features }}
-          path: codspeed-cpu-benchmarks.tar.zst
+          path: codspeed-cpu-benchmarks-${{ matrix.features }}.tar.zst
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
 
-  # Only measurements need metal. Reuse the build matrix to keep each artifact paired
-  # with the matching CPU family, image, and benchmark-name filter.
+  # Only measurements need metal. The two x86 legs share one host and run one after the
+  # other: they are built for the same silicon and differ only in build flags, so a second
+  # host buys nothing but cost. Each leg's executables stay in their own target directory.
   bench-codspeed-cpu-features:
-    if: github.repository == 'vortex-data/vortex'
-    needs: [bench-codspeed-cpu-features-build]
+    if: github.repository == 'vortex-data/vortex' && needs.changes.outputs.run-codspeed-walltime == 'true'
+    needs: [changes, bench-codspeed-cpu-features-build]
     strategy:
       fail-fast: false
-      matrix: *cpu-feature-matrix
-    name: "Benchmark with Codspeed (${{ matrix.features }})"
-    timeout-minutes: 30
+      matrix:
+        include:
+          - arch: amd64
+            runner: amd64-codspeed-walltime
+            features: "avx2 avx512"
+            artifacts: "codspeed-cpu-benchmarks-avx*"
+          - arch: arm64
+            runner: arm64-codspeed-walltime
+            features: "neon"
+            artifacts: "codspeed-cpu-benchmarks-neon"
+    name: "Benchmark with Codspeed (${{ matrix.arch }}: ${{ matrix.features }})"
+    timeout-minutes: 50
     runs-on: >-
-      runs-on=${{ github.run_id }}/region=us-east-1/runner=${{ matrix.runner }}/tag=bench-codspeed-cpu-features-${{ matrix.features }}
+      runs-on=${{ github.run_id }}/region=us-east-1/runner=${{ matrix.runner }}/tag=bench-codspeed-cpu-features-${{ matrix.arch }}
     steps:
       - parallel:
           # Initialise the RunsOn artifact proxy used by download-artifact.
@@ -352,20 +436,27 @@ jobs:
       - parallel:
           - uses: ./.github/actions/setup-prebuild
           - uses: ./.github/actions/system-info
+          # Each tarball is named after its features, so the downloads can share one directory.
+          # Without merging, one match lands directly in `path` and several in subdirectories.
           - name: Download benchmark executables
             uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
             with:
-              name: codspeed-cpu-benchmarks-${{ matrix.features }}
+              pattern: ${{ matrix.artifacts }}
+              path: codspeed-artifacts
+              merge-multiple: true
       - parallel:
           - name: Install Codspeed
-            uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-            with:
-              tool: cargo-codspeed
+            uses: ./.github/actions/setup-codspeed
           # The tar archive preserves executable permissions lost by upload-artifact.
           - name: Unpack benchmark executables
+            env:
+              FEATURES: ${{ matrix.features }}
             run: |
-              mkdir -p target
-              tar -C target --zstd -xf codspeed-cpu-benchmarks.tar.zst
+              for features in $FEATURES; do
+                mkdir -p "target-$features"
+                tar -C "target-$features" --zstd \
+                  -xf "codspeed-artifacts/codspeed-cpu-benchmarks-$features.tar.zst"
+              done
       # Pinning clocks and reserving CPUs only pays off for walltime measurements, so this
       # runs here but not in the simulation job. It must come after setup, which itself
       # spawns processes that would otherwise be pinned to the housekeeping CPUs.
@@ -379,13 +470,22 @@ jobs:
       # so this selects paths of the form `<bench target>::<features>::<name>`. That middle
       # component only exists because `#[cpu_features]` puts it there: an untagged benchmark has one
       # component fewer and cannot match, whatever it is called.
+      #
+      # The legs run in sequence inside one CodSpeed run, which uploads them together. Their
+      # benchmark names carry the feature prefix and suffix, so they do not collide.
       - name: Run benchmarks
-        uses: CodSpeedHQ/action@78102a468f96d8e0ccb92d0ec49425753fc42062  # v5
+        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f  # v5.6.3
         env:
           # Use more samples to reduce noise between walltime runs.
           DIVAN_SAMPLE_COUNT: "1000"
+          FEATURES: ${{ matrix.features }}
         with:
-          run: bash scripts/bench-taskset.sh cargo codspeed run -- '.*::${{ matrix.features }}::'
+          run: |
+            set -e
+            for features in $FEATURES; do
+              CARGO_TARGET_DIR="target-$features" bash scripts/bench-taskset.sh \
+                cargo codspeed run -- ".*::$features::"
+            done
           token: ${{ secrets.CODSPEED_TOKEN }}
           mode: "walltime"
 
@@ -394,7 +494,7 @@ jobs:
   bench-codspeed-cuda-build:
     needs: [changes]
     if: >-
-      !cancelled() && github.repository == 'vortex-data/vortex' &&
+      github.repository == 'vortex-data/vortex' &&
       needs.changes.outputs.run-cuda-benchmarks == 'true'
     name: "Build Codspeed CUDA benchmarks"
     timeout-minutes: 30
@@ -411,9 +511,7 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           enable-sccache: "true"
       - name: Install Codspeed
-        uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/setup-codspeed
       - name: Build benchmarks
         # cargo-codspeed forces -Cdebuginfo=2 -Cstrip=none
         # https://github.com/CodSpeedHQ/codspeed-rust/issues/190
@@ -479,9 +577,7 @@ jobs:
               name: codspeed-cuda-benchmarks
       - parallel:
           - name: Install Codspeed
-            uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-            with:
-              tool: cargo-codspeed
+            uses: ./.github/actions/setup-codspeed
           - name: Unpack CUDA benchmark executables
             run: |
               mkdir -p target
@@ -489,7 +585,7 @@ jobs:
       - name: Restore executable permissions
         run: find target/codspeed -type f -exec chmod +x {} +
       - name: Run benchmarks
-        uses: CodSpeedHQ/action@78102a468f96d8e0ccb92d0ec49425753fc42062  # v5
+        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f  # v5.6.3
         env:
           CARGO_MANIFEST_DIR: ${{ github.workspace }}/vortex-cuda
         with:

@@ -50,6 +50,7 @@ use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
@@ -129,24 +130,11 @@ impl Display for CompareOptions {
 }
 
 impl Compare {
-    /// Creates a lazy comparison of `lhs` and `rhs`.
+    /// Creates a lazy comparison of `lhs` with `rhs` that orders values in `compare_mode`.
     ///
     /// The operands must have the same logical dtype, ignoring nullability, even when they are
     /// empty or null. Extension dtypes must match, including their metadata; storage dtypes are
     /// distinct.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the children have different lengths or incompatible dtypes.
-    pub fn try_new(
-        lhs: ArrayRef,
-        rhs: ArrayRef,
-        operator: CompareOperator,
-    ) -> VortexResult<ScalarFnArray> {
-        ScalarFnArray::try_new(Compare.bind(operator.into()), [lhs, rhs])
-    }
-
-    /// Creates a lazy comparison of `lhs` with `rhs` that orders values in `compare_mode`.
     ///
     /// Use [`CompareMode::TOTAL_ORDER`] when the comparison must keep `-0.0` and `+0.0` distinct,
     /// as compression must.
@@ -154,7 +142,7 @@ impl Compare {
     /// # Errors
     ///
     /// Returns an error if the children have different lengths or incompatible dtypes.
-    pub fn try_new_with_mode(
+    pub fn try_new(
         lhs: ArrayRef,
         rhs: ArrayRef,
         operator: CompareOperator,
@@ -226,6 +214,18 @@ impl ScalarFnVTable for Compare {
         validate_comparison_dtypes(lhs, rhs)?;
 
         Ok(DType::Bool((lhs.is_nullable() || rhs.is_nullable()).into()))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &CompareOptions,
+        args: &[DType],
+    ) -> bool {
+        match args {
+            [lhs, rhs] => lhs.eq_ignore_nullability(rhs) && comparable(lhs),
+            _ => false,
+        }
     }
 
     fn execute(
@@ -465,6 +465,28 @@ fn compare_arrays(
     }
 }
 
+/// Returns whether [`Compare`] can compare two values of `dtype`.
+///
+/// Every value type is comparable except `FixedSizeBinary`, `Union` and `Variant`. A struct, list,
+/// fixed-size list or map is comparable when all of its fields, elements, keys and values are, and
+/// an extension type is comparable when its storage type is. Functions that execute through
+/// [`Compare`] can use this to declare the dtypes they support.
+pub fn comparable(dtype: &DType) -> bool {
+    match dtype {
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_) => true,
+        DType::Struct(fields, _) => fields.fields().all(|field| comparable(&field)),
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => comparable(element),
+        DType::Map(map, _) => comparable(&map.key_dtype()) && comparable(&map.value_dtype()),
+        DType::Extension(ext) => comparable(ext.storage_dtype()),
+        DType::FixedSizeBinary(..) | DType::Union(..) | DType::Variant(_) => false,
+    }
+}
+
 /// Returns the storage of an extension array or constant.
 ///
 /// Extension constants retain their constant encoding. Other extension arrays execute to their
@@ -546,7 +568,7 @@ pub(super) fn compare_validity(
     rhs: Validity,
     nullability: Nullability,
 ) -> VortexResult<Validity> {
-    Ok(lhs.and(rhs)?.union_nullability(nullability))
+    Ok(lhs.and_lazy(rhs)?.union_nullability(nullability))
 }
 
 #[cfg(test)]
