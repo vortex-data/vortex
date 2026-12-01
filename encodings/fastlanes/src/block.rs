@@ -64,7 +64,7 @@ pub(crate) fn packed_source(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Box<dyn BlockSource>>> {
     match_each_integer_ptype!(bp.dtype().as_ptype(), |T| {
-        packed_source_with::<T, _>(bp, BitPackingStrategy, |value| value, ctx)
+        packed_source_with::<T, _>(bp, BitPackingStrategy, true, |value| value, ctx)
     })
 }
 
@@ -98,9 +98,12 @@ where
         .as_primitive()
         .typed_value::<T>()
         .vortex_expect("FoR reference is non-null");
+    // FastLanes' fused unpack needs initialized output, so writing into the final allocation would
+    // zero each chunk first, which costs more than decoding into scratch and copying it out.
     packed_source_with::<T, _>(
         bp,
         FoRStrategy(reference.as_()),
+        false,
         |value: T| value.wrapping_add(&reference),
         ctx,
     )
@@ -122,10 +125,11 @@ impl<T: PhysicalPType<Physical: FastLanesFoR>> UnpackStrategy<T> for FoRStrategy
 }
 
 /// A source unpacking each chunk of `bp` with `strategy`, and patching its values mapped by
-/// `patch`.
+/// `patch`. With `direct_output`, it offers to unpack full chunks into the final allocation.
 fn packed_source_with<T, S>(
     bp: ArrayView<'_, BitPacked>,
     strategy: S,
+    direct_output: bool,
     patch: impl Fn(T) -> T,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Box<dyn BlockSource>>>
@@ -160,6 +164,7 @@ where
         packed,
         widths,
         wrapper_patches: None,
+        direct_output,
         validity,
         offset,
         patches,
@@ -192,6 +197,9 @@ struct PackedSource<T: PhysicalPType, S> {
     offset: usize,
     patches: Option<BlockPatches<T>>,
     wrapper_patches: Option<PatchReplace<T>>,
+    /// Whether `strategy` unpacks into uninitialized memory, so full chunks may go straight into
+    /// the final allocation.
+    direct_output: bool,
 }
 
 enum PackedWidths {
@@ -287,7 +295,8 @@ impl<T: PhysicalPType, S: UnpackStrategy<T> + Send> BlockSource for PackedSource
     }
 
     fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
-        Some(self)
+        self.direct_output
+            .then_some(self as &mut dyn OutputBlockSource)
     }
 
     fn validity(&self) -> &Mask {
@@ -717,7 +726,7 @@ mod tests {
 fuse start array=fastlanes.for.v2(u32, len=3000)
 fuse extend parent=fastlanes.for.v2(u32, len=3000) ops=1
 drive ops=1 len=3000
-block_op 0 in_place u32->u32 output -> output"
+block_op 0 copy u32->u32 scratch0 -> output"
     )]
     #[case::four_levels(
         4,

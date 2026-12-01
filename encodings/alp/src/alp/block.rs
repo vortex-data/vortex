@@ -213,7 +213,7 @@ mod tests {
 fuse start array=fastlanes.for.v2({int}, len={len})
 fuse extend parent=vortex.alp({float}, len={len}) ops=1
 drive ops=1 len={len}
-block_op 0 in_place {}->{} output -> output",
+block_op 0 copy {}->{} scratch0 -> output",
                 ptype(&int),
                 ptype(&float),
             )
