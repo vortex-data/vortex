@@ -31,6 +31,7 @@ use vortex::layout::LayoutChildType;
 use vortex::layout::LayoutRef;
 use vortex::layout::layouts::flat::Flat;
 use vortex::layout::scan::scan_builder::ScanBuilder;
+use vortex::layout::session::LayoutSessionExt;
 use vortex::session::VortexSession;
 use vortex::session::registry::ReadContext;
 use wasm_bindgen::prelude::*;
@@ -623,7 +624,11 @@ fn build_layout_tree(
         dtype: layout.dtype().to_string(),
         row_count,
         row_offset: parent_row_offset,
-        metadata_bytes: layout.metadata().len(),
+        // A layout that the session cannot write has no metadata to measure.
+        metadata_bytes: SESSION
+            .layout_serialize(layout.as_ref())
+            .map(|serialized| serialized.metadata.len())
+            .unwrap_or_default(),
         segment_ids: layout.segment_ids().iter().map(|s| **s).collect(),
         child_type: child_type.clone(),
         children: children_json,
