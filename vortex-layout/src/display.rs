@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use futures::future::try_join_all;
 use termtree::Tree;
 use vortex_array::serde::SerializedArray;
 use vortex_error::VortexResult;
+use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::LayoutRef;
@@ -14,6 +16,8 @@ use crate::layouts::flat::Flat;
 use crate::layouts::flat::FlatLayout;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
+use crate::session::LayoutSession;
+use crate::session::LayoutSessionExt;
 
 /// Display the layout as a tree, fetching segment sizes from the segment source.
 ///
@@ -114,6 +118,19 @@ pub struct DisplayLayoutTree {
     verbose: bool,
 }
 
+/// The size of the metadata that `layout` is written with by its built-in plugin, or `None` if no
+/// built-in plugin writes it.
+///
+/// A layout holds no wire metadata of its own, so the tree display asks the plugin for it.
+fn metadata_len(layout: &LayoutRef) -> Option<usize> {
+    static SESSION: LazyLock<VortexSession> =
+        LazyLock::new(|| VortexSession::empty().with::<LayoutSession>());
+    SESSION
+        .layout_serialize(layout.as_ref())
+        .ok()
+        .map(|serialization| serialization.metadata.len())
+}
+
 impl DisplayLayoutTree {
     /// Create a new display tree without pre-fetched segment buffer sizes.
     pub fn new(layout: LayoutRef, verbose: bool) -> Self {
@@ -139,9 +156,8 @@ impl DisplayLayoutTree {
 
         // Add metadata and row count if verbose
         if self.verbose {
-            let metadata = layout.metadata();
-            if !metadata.is_empty() {
-                node_parts.push(format!("metadata: {} bytes", metadata.len()));
+            if let Some(metadata_len) = metadata_len(&layout).filter(|&len| len > 0) {
+                node_parts.push(format!("metadata: {metadata_len} bytes"));
             }
             node_parts.push(format!("rows: {}", layout.row_count()));
         }

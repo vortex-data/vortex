@@ -18,6 +18,7 @@ use crate::LayoutPlugin;
 use crate::LayoutPluginRef;
 use crate::LayoutReaderRef;
 use crate::LayoutRef;
+use crate::LayoutSerialization;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
 
@@ -42,6 +43,18 @@ impl LayoutPlugin for ForeignLayoutEncoding {
         self.id
     }
 
+    /// Writes a foreign layout back as the node it was read from.
+    fn serialize(
+        &self,
+        layout: &dyn DynLayout,
+        _session: &VortexSession,
+    ) -> VortexResult<LayoutSerialization> {
+        let Some(serialization) = foreign_serialization(layout) else {
+            vortex_bail!("foreign layout plugin cannot serialize a layout it did not read");
+        };
+        Ok(serialization)
+    }
+
     fn deserialize(
         &self,
         parts: LayoutDeserialization<'_>,
@@ -60,6 +73,15 @@ impl LayoutPlugin for ForeignLayoutEncoding {
             child_layouts,
         ))
     }
+}
+
+/// The node that a foreign layout was read from, or `None` if `layout` is not a foreign layout.
+pub(crate) fn foreign_serialization(layout: &dyn DynLayout) -> Option<LayoutSerialization> {
+    let layout = layout.as_any().downcast_ref::<ForeignLayout>()?;
+    Some(LayoutSerialization {
+        serialized_id: layout.encoding.id(),
+        metadata: layout.metadata.clone(),
+    })
 }
 
 /// Placeholder layout used when deserializing an unknown layout encoding ID.
@@ -149,10 +171,6 @@ impl DynLayout for ForeignLayout {
 
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType> {
         (slot < self.children.len()).then(|| LayoutChildType::Auxiliary(format!("[{slot}]").into()))
-    }
-
-    fn dyn_metadata(&self) -> Vec<u8> {
-        self.metadata.clone()
     }
 
     fn dyn_segment_ids(&self) -> Vec<SegmentId> {

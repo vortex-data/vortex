@@ -272,6 +272,7 @@ mod tests {
     use crate::flatbuffers::layout as fbl;
     use crate::layouts::flat::Flat;
     use crate::layouts::flat::FlatLayout;
+    use crate::layouts::foreign::foreign_serialization;
     use crate::segments::SegmentId;
     use crate::session::LayoutSession;
     use crate::session::LayoutSessionExt;
@@ -297,7 +298,11 @@ mod tests {
             VTable::id(&Flat)
         }
 
-        fn serialized_ids(&self) -> Vec<LayoutId> {
+        fn read_ids(&self) -> Vec<LayoutId> {
+            self.write_ids()
+        }
+
+        fn write_ids(&self) -> Vec<LayoutId> {
             let mut ids = vec![VTable::id(&Flat)];
             if self.declare_v0 {
                 ids.push(flat_v0_id());
@@ -308,11 +313,12 @@ mod tests {
         fn serialize(
             &self,
             layout: &dyn DynLayout,
-            _session: &VortexSession,
+            session: &VortexSession,
         ) -> VortexResult<LayoutSerialization> {
+            // Both IDs share the flat wire format.
             Ok(LayoutSerialization {
                 serialized_id: flat_v0_id(),
-                metadata: layout.metadata(),
+                ..LayoutPlugin::serialize(&Flat, layout, session)?
             })
         }
 
@@ -335,6 +341,13 @@ mod tests {
 
     /// Writes a flat layout through `layout_ctx` with `plugin` registered for flat layouts, then
     /// reads it back.
+    /// The metadata that a foreign layout was read with.
+    fn foreign_metadata(layout: &LayoutRef) -> Vec<u8> {
+        foreign_serialization(layout.as_ref())
+            .map(|serialization| serialization.metadata)
+            .unwrap_or_default()
+    }
+
     fn round_trip(plugin: FlatV0, layout_ctx: &LayoutContext) -> VortexResult<LayoutRef> {
         let session = VortexSession::empty().with::<LayoutSession>();
         let plugin: Arc<dyn LayoutPlugin> = Arc::new(plugin);
@@ -451,7 +464,7 @@ mod tests {
 
         assert_eq!(layout.encoding_id().as_ref(), "vortex.test.foreign_layout");
         assert_eq!(layout.row_count(), 10);
-        assert_eq!(layout.metadata(), vec![1, 2, 3]);
+        assert_eq!(foreign_metadata(&layout), vec![1, 2, 3]);
         assert_eq!(layout.segment_ids().len(), 1);
         assert_eq!(*layout.segment_ids()[0], 7);
         assert_eq!(layout.nchildren(), 1);
@@ -461,6 +474,6 @@ mod tests {
             child.encoding_id().as_ref(),
             "vortex.test.foreign_child_layout"
         );
-        assert_eq!(child.metadata(), vec![9]);
+        assert_eq!(foreign_metadata(&child), vec![9]);
     }
 }

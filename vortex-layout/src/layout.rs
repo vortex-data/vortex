@@ -9,7 +9,6 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use itertools::Itertools;
-use vortex_array::SerializeMetadata;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_error::VortexExpect;
@@ -260,9 +259,6 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     /// Returns the relationship of the child in logical `slot`, or `None` if the slot is absent.
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType>;
 
-    /// Serializes layout-specific metadata.
-    fn dyn_metadata(&self) -> Vec<u8>;
-
     /// Returns directly referenced segment IDs.
     fn dyn_segment_ids(&self) -> Vec<SegmentId>;
 
@@ -327,10 +323,6 @@ impl<V: VTable> DynLayout for Layout<V> {
 
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType> {
         Layout::slot_type(self, slot)
-    }
-
-    fn dyn_metadata(&self) -> Vec<u8> {
-        V::metadata(self).serialize()
     }
 
     fn dyn_segment_ids(&self) -> Vec<SegmentId> {
@@ -428,11 +420,6 @@ impl dyn DynLayout + '_ {
     /// Returns the relationship of the child in logical `slot`, or `None` if the slot is absent.
     pub fn slot_type(&self, slot: usize) -> Option<LayoutChildType> {
         self.dyn_slot_type(slot)
-    }
-
-    /// Returns serialized layout-specific metadata.
-    pub fn metadata(&self) -> Vec<u8> {
-        self.dyn_metadata()
     }
 
     /// Returns directly referenced segment IDs.

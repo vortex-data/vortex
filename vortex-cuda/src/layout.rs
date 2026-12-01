@@ -16,8 +16,10 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use vortex::array::ArrayRef;
 use vortex::array::ArrayVTable;
+use vortex::array::DeserializeMetadata;
 use vortex::array::MaskFuture;
 use vortex::array::ProstMetadata;
+use vortex::array::SerializeMetadata;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::Constant;
 use vortex::array::builtins::ArrayBuiltins;
@@ -42,21 +44,26 @@ use vortex::encodings::fsst::FSST;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
+use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_panic;
 use vortex::expr::ArrayExprExt;
 use vortex::expr::BoundExpression;
 use vortex::file::WriteStrategyBuilder;
 use vortex::flatbuffers::FlatBuffer;
 use vortex::flatbuffers::array as fba;
+use vortex::layout::DynLayout;
 use vortex::layout::Layout;
+use vortex::layout::LayoutBuildContext;
 use vortex::layout::LayoutChildType;
-use vortex::layout::LayoutDeserializeArgs;
+use vortex::layout::LayoutDeserialization;
 use vortex::layout::LayoutId;
 use vortex::layout::LayoutParts;
+use vortex::layout::LayoutPlugin;
 use vortex::layout::LayoutPluginRef;
 use vortex::layout::LayoutReader;
 use vortex::layout::LayoutReaderRef;
 use vortex::layout::LayoutRef;
+use vortex::layout::LayoutSerialization;
 use vortex::layout::LayoutStrategy;
 use vortex::layout::LayoutWriterContext;
 use vortex::layout::RowSplits;
@@ -144,49 +151,10 @@ impl CudaFlatData {
 
 impl VTable for CudaFlat {
     type LayoutData = CudaFlatData;
-    type Metadata = ProstMetadata<CudaFlatLayoutMetadata>;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.cuda_flat");
         *ID
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        ProstMetadata(CudaFlatLayoutMetadata {
-            array_encoding_tree: layout.array_tree.to_vec(),
-            host_buffers: layout
-                .host_buffers
-                .iter()
-                .map(|(&idx, buf)| InlinedBuffer {
-                    buffer_index: idx,
-                    data: buf.to_vec(),
-                })
-                .collect(),
-        })
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &CudaFlatLayoutMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        if args.segment_ids.len() != 1 {
-            vortex_bail!("CudaFlatLayout must have exactly one segment ID");
-        }
-        if args.children.nchildren() != 0 {
-            vortex_bail!("CudaFlatLayout must not have children");
-        }
-        let host_buffers = metadata
-            .host_buffers
-            .iter()
-            .map(|hb| (hb.buffer_index, ByteBuffer::from(hb.data.clone())))
-            .collect();
-        Ok(CudaFlatData {
-            segment_id: args.segment_ids[0],
-            ctx: args.array_read_ctx.clone(),
-            array_tree: ByteBuffer::from(metadata.array_encoding_tree.clone()),
-            host_buffers: Arc::new(host_buffers),
-        })
     }
 
     fn child_dtype(_layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -211,6 +179,84 @@ impl VTable for CudaFlat {
             session: session.clone(),
             array: Default::default(),
         }))
+    }
+}
+
+/// The wire format of [`CudaFlat`]: its metadata inlines the array tree and the host buffers.
+impl LayoutPlugin for CudaFlat {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn id(&self) -> LayoutId {
+        VTable::id(self)
+    }
+
+    fn serialize(
+        &self,
+        layout: &dyn DynLayout,
+        _session: &VortexSession,
+    ) -> VortexResult<LayoutSerialization> {
+        let Some(layout) = layout.as_opt::<Self>() else {
+            vortex_bail!(
+                "{} plugin cannot serialize a layout of another encoding",
+                LayoutPlugin::id(self)
+            );
+        };
+        let metadata: ProstMetadata<CudaFlatLayoutMetadata> = {
+            ProstMetadata(CudaFlatLayoutMetadata {
+                array_encoding_tree: layout.array_tree.to_vec(),
+                host_buffers: layout
+                    .host_buffers
+                    .iter()
+                    .map(|(&idx, buf)| InlinedBuffer {
+                        buffer_index: idx,
+                        data: buf.to_vec(),
+                    })
+                    .collect(),
+            })
+        };
+        Ok(LayoutSerialization {
+            serialized_id: LayoutPlugin::id(self),
+            metadata: metadata.serialize(),
+        })
+    }
+
+    fn deserialize(
+        &self,
+        parts: LayoutDeserialization<'_>,
+        ctx: &LayoutBuildContext<'_>,
+    ) -> VortexResult<LayoutRef> {
+        vortex_ensure_eq!(
+            parts.serialized_id,
+            LayoutPlugin::id(self),
+            "{} plugin does not recognize the serialized ID",
+            LayoutPlugin::id(self)
+        );
+        let metadata =
+            &<ProstMetadata<CudaFlatLayoutMetadata> as DeserializeMetadata>::deserialize(
+                parts.metadata,
+            )?;
+        let layout = parts.build(self, ctx, |args| {
+            if args.segment_ids.len() != 1 {
+                vortex_bail!("CudaFlatLayout must have exactly one segment ID");
+            }
+            if args.children.nchildren() != 0 {
+                vortex_bail!("CudaFlatLayout must not have children");
+            }
+            let host_buffers = metadata
+                .host_buffers
+                .iter()
+                .map(|hb| (hb.buffer_index, ByteBuffer::from(hb.data.clone())))
+                .collect();
+            Ok(CudaFlatData {
+                segment_id: args.segment_ids[0],
+                ctx: args.array_read_ctx.clone(),
+                array_tree: ByteBuffer::from(metadata.array_encoding_tree.clone()),
+                host_buffers: Arc::new(host_buffers),
+            })
+        })?;
+        Ok(layout.into_layout())
     }
 }
 
@@ -914,7 +960,7 @@ mod tests {
                     assert!(
                         session
                             .enabled_component_ids(ComponentKind::Layout)
-                            .contains(&CudaFlat.id())
+                            .contains(&VTable::id(&CudaFlat))
                     );
                 });
             }

@@ -53,6 +53,7 @@ use super::IndexedLayout;
 use super::IndexedStrategy;
 use super::test_harness::check_roundtrip;
 use crate::LayoutChildType;
+use crate::LayoutPlugin;
 use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
@@ -700,7 +701,8 @@ async fn indexed_layout_metadata() -> VortexResult<()> {
     )
     .await?;
 
-    check_metadata("indexed.metadata", &layout.metadata());
+    let serialized = LayoutPlugin::serialize(&Indexed, layout.as_ref(), &session)?;
+    check_metadata("indexed.metadata", &serialized.metadata);
     Ok(())
 }
 
