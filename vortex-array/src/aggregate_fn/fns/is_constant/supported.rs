@@ -10,6 +10,7 @@
 //! [`is_constant`]: super::is_constant
 
 use crate::dtype::DType;
+use crate::scalar_fn::builtin::compare::comparable;
 
 /// Whether [`is_constant`](super::is_constant) can examine arrays of `dtype` without an error.
 ///
@@ -25,35 +26,10 @@ pub fn supports_is_constant(dtype: &DType) -> bool {
         | DType::Utf8(_)
         | DType::Binary(_)
         | DType::FixedSizeBinary(..) => true,
-        DType::List(element, _) | DType::FixedSizeList(element, ..) => {
-            supports_value_comparison(element)
-        }
-        DType::Map(map, _) => {
-            supports_value_comparison(&map.key_dtype())
-                && supports_value_comparison(&map.value_dtype())
-        }
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => comparable(element),
+        DType::Map(map, _) => comparable(&map.key_dtype()) && comparable(&map.value_dtype()),
         DType::Struct(fields, _) => fields.fields().all(|f| supports_is_constant(&f)),
         DType::Extension(ext) => supports_is_constant(ext.storage_dtype()),
         DType::Union(..) | DType::Variant(_) => false,
-    }
-}
-
-/// Whether the compare function can compare list elements or map entries of `dtype`.
-///
-/// The compare function has no fixed-size binary kernel yet, so a fixed-size binary value
-/// anywhere inside an element blocks the comparison.
-fn supports_value_comparison(dtype: &DType) -> bool {
-    match dtype {
-        DType::FixedSizeBinary(..) => false,
-        DType::List(element, _) | DType::FixedSizeList(element, ..) => {
-            supports_value_comparison(element)
-        }
-        DType::Map(map, _) => {
-            supports_value_comparison(&map.key_dtype())
-                && supports_value_comparison(&map.value_dtype())
-        }
-        DType::Struct(fields, _) => fields.fields().all(|f| supports_value_comparison(&f)),
-        DType::Extension(ext) => supports_value_comparison(ext.storage_dtype()),
-        _ => supports_is_constant(dtype),
     }
 }
