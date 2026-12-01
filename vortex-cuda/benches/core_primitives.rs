@@ -72,13 +72,13 @@ struct PinnedHostBuffer {
 impl PinnedHostBuffer {
     fn allocate_filled(context: &Arc<CudaContext>, len: usize, flags: u32) -> Self {
         context.bind_to_thread().expect("bind CUDA context");
-        // SAFETY: The context is current on this thread.
+        // SAFETY: The call above made the CUDA context current on this thread.
         let pointer = unsafe { memory::malloc_host(len, flags) }
             .expect("allocate pinned host buffer")
             .cast::<u8>();
 
-        // CUDA leaves the memory uninitialized. Fill it before borrowing it as a byte slice.
-        // SAFETY: The allocation is writable for `len` bytes.
+        // SAFETY: CUDA returned `len` writable bytes. Fill them through the raw pointer because
+        // Rust requires initialized bytes before we can borrow them as a byte slice.
         unsafe { pointer.write_bytes(COPY_FILL_BYTE, len) };
 
         Self {
@@ -95,11 +95,13 @@ impl PinnedHostBuffer {
         destination: &mut CudaSlice<u8>,
         cpu_work_duration: Option<Duration>,
     ) {
-        // SAFETY: `allocate_filled` initializes all bytes, and `self` owns the allocation.
+        // SAFETY: `self` owns these `len` bytes and keeps them alive for the borrow.
+        // `allocate_filled` initialized every byte.
         let source = unsafe { std::slice::from_raw_parts(self.pointer, self.len) };
         let wait_for_copy = SyncOnDrop::wait_for(stream);
-        // SAFETY: The borrow keeps the source alive and immutable while the guard waits for the
-        // copy, including if this function unwinds.
+        // SAFETY: The copy can keep reading the pinned buffer after enqueueing. The shared
+        // borrow keeps it alive and unchanged while the guard waits for the stream.
+        // If CPU work panics, dropping the guard still waits for the stream.
         unsafe { stream.memcpy_htod_async(source, destination) }.expect("enqueue pinned host copy");
 
         if let Some(duration) = cpu_work_duration {
@@ -117,8 +119,8 @@ impl Drop for PinnedHostBuffer {
             return;
         }
 
-        // SAFETY: This buffer owns the allocation, and `copy_to_and_wait` waits for its copies
-        // before the borrow of this buffer ends.
+        // SAFETY: This pointer came from `malloc_host`. All copies go through `copy_to_and_wait`,
+        // which waits for CUDA to stop reading the buffer before releasing its borrow.
         if let Err(error) = unsafe { memory::free_host(self.pointer.cast()) } {
             tracing::error!(%error, "Failed to free CUDA host buffer");
         }
