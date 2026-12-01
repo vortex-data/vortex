@@ -291,8 +291,8 @@ impl<'a> Node<'a> {
 fn list(element: &DType, size: Option<u32>) -> DType {
     let (element, nullable) = (Arc::new(element.clone()), Nullability::Nullable);
     size.map_or_else(
-        || DType::List(element.clone(), nullable),
-        |size| DType::FixedSizeList(element.clone(), size, nullable),
+        || DType::List(Arc::clone(&element), nullable),
+        |size| DType::FixedSizeList(Arc::clone(&element), size, nullable),
     )
 }
 
