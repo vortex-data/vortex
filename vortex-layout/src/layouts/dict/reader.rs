@@ -165,25 +165,39 @@ impl DictReader {
     }
 }
 
+/// Returns whether evaluating the function at `node` on every dictionary value gives the same rows
+/// as evaluating it on each row.
+///
+/// The values include entries that no selected row uses, so the function must not fail on any of
+/// them. A null code makes a null row without reading a value, so with nullable codes the function
+/// must also keep a null input null. A lossless, null-safe `cast` cannot fail, although its
+/// signature does not promise that.
+fn is_safe_on_values(node: &BoundExpression, nullable_codes: bool) -> bool {
+    let Some(scalar_fn) = node.as_scalar() else {
+        return true;
+    };
+
+    let signature = scalar_fn.signature();
+    if nullable_codes && !signature.is_strict() {
+        return false;
+    }
+    if signature.is_infallible() {
+        return true;
+    }
+    if !scalar_fn.is::<Cast>() {
+        return false;
+    }
+
+    let from = node.children()[0].dtype();
+    let to = node.dtype();
+    let null_safe = to.is_nullable() || !from.is_nullable();
+    null_safe && casts_non_null_values_losslessly(from, to)
+}
+
 fn can_eval_filter_on_values(expr: &BoundExpression, nullable_codes: bool) -> bool {
     let mut can_push = true;
     pre_order_visit_down(expr, |node: &BoundExpression| {
-        can_push &= node.as_scalar().is_none_or(|scalar_fn| {
-            let signature = scalar_fn.signature();
-            if nullable_codes && !signature.is_strict() {
-                return false;
-            }
-            if signature.is_infallible() {
-                return true;
-            }
-            if !scalar_fn.is::<Cast>() {
-                return false;
-            }
-            let from = node.children()[0].dtype();
-            let to = node.dtype();
-            let null_safe = to.is_nullable() || !from.is_nullable();
-            null_safe && casts_non_null_values_losslessly(from, to)
-        });
+        can_push &= is_safe_on_values(node, nullable_codes);
         Ok(if can_push {
             TraversalOrder::Continue
         } else {
@@ -204,26 +218,30 @@ const PUSHDOWN_ANNOTATION: &str = "";
 /// right is the optional inner part that we want to apply to array before
 /// canonicalizing.
 ///
-/// We want to push to the array only if the expression has a negative cost, is infallible, and is
-/// strict. Strictness ensures dictionary null codes still force a null result after pushdown.
+/// A subexpression moves into the inner part only when it reads the root, its top function has a
+/// negative cost, and every function in it passes [`is_safe_on_values`]. A check of the top
+/// function alone would let a function below it fail on a value that no selected row uses.
 fn split_expression_for_pushdown(
     expr: &BoundExpression,
+    nullable_codes: bool,
 ) -> VortexResult<(BoundExpression, Option<BoundExpression>)> {
-    let references_root =
-        label_bound_tree(expr, BoundExpression::is_root, |acc, &child| acc | child);
+    // Label each subexpression with whether it reads the root and whether every function in it is
+    // safe to evaluate on every value.
+    let labels = label_bound_tree(
+        expr,
+        |node| (node.is_root(), is_safe_on_values(node, nullable_codes)),
+        |(references_root, safe), &(child_references_root, child_safe)| {
+            (references_root | child_references_root, safe & child_safe)
+        },
+    );
     let annotations = direct_bound_annotations(expr, |expr: &BoundExpression| {
         let Some(scalar_fn) = expr.as_scalar() else {
             return vec![];
         };
-        let signature = scalar_fn.signature();
-        if signature.is_infallible()
-            && signature.is_strict()
-            && is_negative_cost(scalar_fn.id())
-            && references_root
-                .get(&ExactBoundExpr(expr.clone()))
-                .copied()
-                .unwrap_or(true)
-        {
+        let pushable = labels
+            .get(&ExactBoundExpr(expr.clone()))
+            .is_some_and(|&(references_root, safe)| references_root && safe);
+        if pushable && is_negative_cost(scalar_fn.id()) {
             vec![PUSHDOWN_ANNOTATION]
         } else {
             vec![]
@@ -290,6 +308,10 @@ impl LayoutReader for DictReader {
         let session = self.session.clone();
 
         if !can_eval_filter_on_values(expr, self.codes.dtype().is_nullable()) {
+            // TODO(connor): Split an unsafe predicate as `split_expression_for_pushdown` splits a
+            // projection, so that its safe subexpressions still run once per value instead of once
+            // per row. This path evaluates the whole predicate on the rows today, so the next step
+            // is to evaluate the inner part on the values and the outer part on the selected rows.
             let total_row_count = self.layout.row_count();
             let is_full_range = row_range.start == 0 && row_range.end == total_row_count;
             let layout_all_values_referenced = self.layout.has_all_values_referenced();
@@ -327,7 +349,6 @@ impl LayoutReader for DictReader {
             }));
         }
 
-        // TODO(joe): fix up expr partitioning with fallibility and strictness annotations
         let values_eval = self.values_eval(expr);
 
         Ok(MaskFuture::new(mask.len(), async move {
@@ -351,14 +372,14 @@ impl LayoutReader for DictReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<BoxFuture<'static, VortexResult<ArrayRef>>> {
-        // TODO: fix up expr partitioning with fallibility and strictness annotations
         let codes_root = root().bind(self.codes.dtype())?;
         let codes_eval = self
             .codes
             .projection_evaluation(row_range, &codes_root, mask)
             .map_err(|err| err.with_context("While evaluating projection on codes"))?;
 
-        let (expr_outer, expr_inner) = split_expression_for_pushdown(expr)?;
+        let (expr_outer, expr_inner) =
+            split_expression_for_pushdown(expr, self.codes.dtype().is_nullable())?;
 
         let values_eval = if let Some(inner) = expr_inner {
             // "outer" takes a struct field with PUSHDOWN_ANNOTATION name, so
@@ -417,6 +438,7 @@ impl LayoutReader for DictReader {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::sync::Arc;
     use std::sync::LazyLock;
     use std::sync::atomic::AtomicUsize;
@@ -439,6 +461,7 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::dict::DictArrayExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
@@ -462,6 +485,7 @@ mod tests {
     use vortex_expr::bound::pack as bound_pack;
     use vortex_expr::cast;
     use vortex_expr::eq;
+    use vortex_expr::fill_null;
     use vortex_expr::get_item;
     use vortex_expr::gt;
     use vortex_expr::is_not_null;
@@ -872,12 +896,13 @@ mod tests {
         Ok(())
     }
 
+    /// Splits `expr` bound to `dtype` for a dictionary with nullable codes, the strictest case.
     fn split_bound(
         expr: Expression,
         dtype: &DType,
     ) -> VortexResult<(BoundExpression, Option<BoundExpression>)> {
         let bound = expr.bind(dtype)?;
-        split_expression_for_pushdown(&bound)
+        split_expression_for_pushdown(&bound, true)
     }
 
     fn pushed_scope(inner: &BoundExpression) -> DType {
@@ -931,6 +956,18 @@ mod tests {
         let (outer, inner) = split_bound(expr.clone(), &dtype).unwrap();
         assert_eq!(outer, expr.bind(&dtype).unwrap());
         assert_eq!(inner, None);
+    }
+
+    #[test]
+    fn split_expr_pushes_lossless_cast_with_non_nullable_codes() -> VortexResult<()> {
+        // A cast that only widens nullability cannot fail, and no code is null.
+        let expr = byte_length(cast(root(), DType::Utf8(Nullability::Nullable)));
+        let dtype = DType::Utf8(Nullability::NonNullable);
+        let (outer, inner) = split_expression_for_pushdown(&expr.bind(&dtype)?, false)?;
+        let expected_inner = pushed_inner([expr]).bind(&dtype)?;
+        assert_eq!(outer, pushed_ref(0).bind(&pushed_scope(&expected_inner))?);
+        assert_eq!(inner, Some(expected_inner));
+        Ok(())
     }
 
     struct FailOnceSegmentSource {
@@ -1201,6 +1238,58 @@ mod tests {
                 .filter_evaluation(&(0..4), &predicate, MaskFuture::ready(input_mask.clone()))?
                 .await?;
             assert_eq!(masked_result, input_mask);
+            Ok(())
+        })
+    }
+
+    /// A negative-cost function over a child that is unsafe to evaluate on every value stays above
+    /// the dictionary, so the projection returns what evaluating each row returns.
+    #[rstest]
+    #[case::fallible_child(
+        // Rows 1..4 use only the values 1 and 2, so the unused 0 must not reach the division.
+        buffer![0i32, 1, 2].into_array(),
+        buffer![0u8, 1, 2, 1].into_array(),
+        1..4,
+        get_item(
+            "q",
+            pack(
+                [("q", numeric(NumericOperator::Div, lit(12i32), root()))],
+                Nullability::NonNullable,
+            ),
+        ),
+        buffer![12i32, 6, 12].into_array(),
+    )]
+    #[case::non_strict_child(
+        // `fill_null` gives the row of the null code a value, which a result on the values loses.
+        VarBinViewArray::from_iter_str(["a", "bc"]).into_array(),
+        PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]).into_array(),
+        0..3,
+        byte_length(fill_null(root(), lit("x"))),
+        buffer![1u64, 1, 2].into_array(),
+    )]
+    fn test_dict_reader_projection_keeps_unsafe_subtree_above_dictionary(
+        #[case] values: ArrayRef,
+        #[case] codes: ArrayRef,
+        #[case] row_range: Range<u64>,
+        #[case] expr: Expression,
+        #[case] expected: ArrayRef,
+    ) -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let mut ctx = session.create_execution_ctx();
+            let segments = Arc::new(TestSegments::default());
+            let values = write_flat_layout(values, &segments, &session).await?;
+            let codes = write_flat_layout(codes, &segments, &session).await?;
+            let layout =
+                DictLayout::new_with_all_values_referenced(values, codes, true).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+
+            let expr = expr.bind(reader.dtype())?;
+            let projected = reader
+                .projection_evaluation(&row_range, &expr, MaskFuture::new_true(expected.len()))?
+                .await?;
+            assert_arrays_eq!(projected, expected, &mut ctx);
             Ok(())
         })
     }
