@@ -25,6 +25,7 @@ use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::ResolvedViews;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::require_input;
@@ -174,7 +175,12 @@ impl ScalarFnVTable for Like {
         ))
     }
 
-    fn supports(&self, _options: &Self::Options, args: &[DType]) -> bool {
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
         matches!(args, [DType::Utf8(_), DType::Utf8(_)])
     }
 

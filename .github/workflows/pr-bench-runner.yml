@@ -154,7 +154,9 @@ jobs:
 
       # Every install and download below is independent of the others.
       - parallel:
+          # The CI images include the DuckDB CLI.
           - name: Install DuckDB
+            if: github.repository != 'vortex-data/vortex'
             uses: ./.github/actions/setup-duckdb
           - uses: ./.github/actions/system-info
           - name: Download benchmark binary

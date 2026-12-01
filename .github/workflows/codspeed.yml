@@ -179,9 +179,7 @@ jobs:
             if: steps.shard.outputs.active == 'true'
           - name: Install Codspeed
             if: steps.shard.outputs.active == 'true'
-            uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-            with:
-              tool: cargo-codspeed
+            uses: ./.github/actions/setup-codspeed
       # The CodSpeed action does its setup (CLI install, its Valgrind package, runner start-up)
       # inside the step that runs the benchmarks, so it starts alongside the build and its
       # command waits for the build to report an exit status before running anything.
@@ -202,10 +200,7 @@ jobs:
             if: steps.shard.outputs.active == 'true'
             uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f  # v5.6.3
             env:
-              # codspeed-divan-compat 6 runs each benchmark in a new process by default. Simulation
-              # measures one iteration without warmup, so each benchmark then also pays for a cold
-              # allocator and cold caches. This adds about 15 µs to each benchmark and hides small
-              # changes in short benchmarks. Run all benchmarks of a target in one process, as before.
+              # Run all benchmarks in one process, as before CodSpeed 6.
               CODSPEED_PROCESS_ISOLATION: "false"
               # Allocators return freed memory to the OS and grow their heaps with system calls. A
               # system call inside a measured iteration is left out of the measure, so CodSpeed reports
@@ -362,32 +357,13 @@ jobs:
       - parallel:
           - name: Install Codspeed
             if: needs.changes.outputs.run-codspeed-walltime == 'true'
-            uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-            with:
-              tool: cargo-codspeed
+            uses: ./.github/actions/setup-codspeed
           # Select individual targets: selecting packages also links their untagged binaries,
           # including nearly all of vortex-array, even though this job never measures them.
           - name: Select tagged benchmark targets
             if: needs.changes.outputs.run-codspeed-walltime == 'true'
             id: select
-            run: |
-              python3 - <<'EOF' >> "$GITHUB_OUTPUT"
-              import json, pathlib, subprocess
-
-              meta = json.loads(subprocess.check_output(
-                  ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
-              tagged = sorted(
-                  (package["name"], target["name"])
-                  for package in meta["packages"]
-                  for target in package["targets"]
-                  if "bench" in target["kind"]
-                  and "#[vortex_bench_support::cpu_features" in pathlib.Path(target["src_path"]).read_text()
-              )
-              if not tagged:
-                  raise SystemExit("no benchmark carries `#[cpu_features]`; this job has nothing to measure")
-              print("packages=" + " ".join(f"-p {name}" for name in sorted({package for package, _ in tagged})))
-              print("benches=" + " ".join(f"--bench {name}" for name in sorted({bench for _, bench in tagged})))
-              EOF
+            run: python3 scripts/codspeed_shards.py cpu-features >> "$GITHUB_OUTPUT"
       - name: Build benchmarks
         if: needs.changes.outputs.run-codspeed-walltime == 'true'
         env:
@@ -453,9 +429,7 @@ jobs:
               merge-multiple: true
       - parallel:
           - name: Install Codspeed
-            uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-            with:
-              tool: cargo-codspeed
+            uses: ./.github/actions/setup-codspeed
           # The tar archive preserves executable permissions lost by upload-artifact.
           - name: Unpack benchmark executables
             env:
@@ -520,9 +494,7 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           enable-sccache: "true"
       - name: Install Codspeed
-        uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/setup-codspeed
       - name: Build benchmarks
         # cargo-codspeed forces -Cdebuginfo=2 -Cstrip=none
         # https://github.com/CodSpeedHQ/codspeed-rust/issues/190
@@ -588,9 +560,7 @@ jobs:
               name: codspeed-cuda-benchmarks
       - parallel:
           - name: Install Codspeed
-            uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-            with:
-              tool: cargo-codspeed
+            uses: ./.github/actions/setup-codspeed
           - name: Unpack CUDA benchmark executables
             run: |
               mkdir -p target

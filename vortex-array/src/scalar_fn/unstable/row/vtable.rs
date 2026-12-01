@@ -30,6 +30,7 @@ use super::visitor::Fused;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::dtype::DType;
+use crate::kernel::SupportsFn;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::ExecutionArgs;
@@ -69,7 +70,7 @@ impl<F: RowFn> ScalarFnVTable for F {
 
     // Planning checks the arity and validates every argument dtype against the element types the
     // dispatch selects, which are the types execute decodes.
-    fn supports(&self, options: &Self::Options, args: &[DType]) -> bool {
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
         row_fn_return_dtype(self, options, args).is_ok()
     }
 

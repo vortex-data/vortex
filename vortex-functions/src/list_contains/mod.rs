@@ -40,6 +40,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::Nullability;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
@@ -54,6 +55,7 @@ use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::compare::comparable;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -95,6 +97,7 @@ pub(crate) fn initialize(session: &VortexSession) {
         RunEnd,
         const { &ListContainsElementReduceAdaptor(RunEnd) },
     );
+    kernels.register_scalar_fn_supports(ListContains);
 }
 
 #[derive(Clone)]
@@ -320,6 +323,20 @@ impl ScalarFnVTable for ListContains {
         Ok(DType::Bool(
             options.result_nullability(list_dtype, needle_dtype),
         ))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        match args {
+            [DType::List(element, _), needle] => {
+                element.eq_ignore_nullability(needle) && comparable(element)
+            }
+            _ => false,
+        }
     }
 
     fn execute(

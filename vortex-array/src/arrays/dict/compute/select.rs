@@ -23,7 +23,7 @@ use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::cast::Cast;
-use crate::scalar_fn::builtin::cast::casts_non_null_values_losslessly;
+use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use crate::validity::Validity;
 
 /// Returns the rows of `array` that `codes` select.
@@ -130,7 +130,7 @@ fn is_infallible(array: &ArrayView<'_, ScalarFn>) -> bool {
             .validity()
             .is_ok_and(|validity| validity.definitely_no_nulls());
 
-    null_safe && casts_non_null_values_losslessly(from, to)
+    null_safe && cast_is_infallible_for_values(from, to)
 }
 
 /// Applies the scalar functions of `array` to the rows of their inputs that `codes` select.
