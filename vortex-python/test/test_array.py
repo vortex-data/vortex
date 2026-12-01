@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 import decimal
+import uuid
 
 import pyarrow as pa
 import pytest
@@ -196,3 +197,41 @@ def test_chunked_struct_to_arrow_table_combine_chunks() -> None:
     table = arr.to_arrow_table(combine_chunks=True)
     assert table.column("x").num_chunks == 1
     assert table.column("x").to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pa.uuid() requires pyarrow >= 18")
+def test_chunked_uuid_extension_to_arrow_array_preserves_extension_type() -> None:
+    u1 = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    u2 = uuid.UUID("87654321-4321-8765-4321-876543218765")
+    # Import through pa.table so Arrow Field extension metadata produces vortex.uuid chunks.
+    t1 = vortex.array(pa.table({"u": pa.array([u1.bytes], type=pa.uuid())}))
+    t2 = vortex.array(pa.table({"u": pa.array([u2.bytes, None], type=pa.uuid())}))
+    assert isinstance(t1, vortex.ChunkedArray) and isinstance(t2, vortex.ChunkedArray)
+    s1, s2 = t1.chunks()[0], t2.chunks()[0]
+    assert isinstance(s1, vortex.StructArray) and isinstance(s2, vortex.StructArray)
+    chunked = vortex.ChunkedArray.from_chunks([s1.field("u"), s2.field("u")])
+
+    exported = chunked.to_arrow_array()
+    assert isinstance(exported, pa.ChunkedArray) and exported.type == pa.uuid()
+    assert exported.to_pylist() == [u1, u2, None]
+    assert chunked.to_arrow_array(combine_chunks=True) == pa.array([u1.bytes, u2.bytes, None], type=pa.uuid())
+    assert vortex.ChunkedArray.from_chunks([], dtype=chunked.dtype).to_arrow_array().type == pa.uuid()
+
+
+def test_large_list_default_to_arrow_array_preserves_large_list_type() -> None:
+    expected = pa.array([[1, 2], None, [3]], type=pa.large_list(pa.int64()))
+    exported = vortex.array(expected).to_arrow_array()
+    assert exported.type == pa.large_list(pa.int64())
+    assert exported == expected
+
+
+def test_array_iterator_preserves_python_exceptions() -> None:
+    batch = vortex.array(pa.array([1, 2, 3]))
+
+    def failing():
+        yield batch
+        raise KeyboardInterrupt("boom")
+
+    it = vortex.ArrayIterator.from_iter(batch.dtype, iter(failing()))
+    with pytest.raises(KeyboardInterrupt, match="boom"):
+        it.read_all()

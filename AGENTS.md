@@ -309,7 +309,9 @@ CodSpeed measures the change against a baseline:
 
 1. Open a PR into `develop` that adds only the benchmark: the benchmark file, its `[[bench]]`
    entry, and its entry in `scripts/codspeed_bench_counts.json`, which holds the number of
-   benchmarks it runs under `cfg(codspeed)`. It must build and run on `develop` without the change.
+   benchmarks it runs under `cfg(codspeed)`. It must build and run on `develop` without the change,
+   and all CodSpeed benchmarks MUST run in less than 1 ms per iteration (see
+   `docs/developer-guide/benchmarking.md`).
 2. Open the change as a second PR based on the benchmark branch, with `Stacked on #N`. CodSpeed
    compares it against the benchmark branch.
 3. Merge the benchmark PR first. Merge the change only once its base is `develop` again; GitHub
