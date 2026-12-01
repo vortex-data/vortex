@@ -29,7 +29,7 @@ use vortex_array::dtype::FieldName;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 
 use crate::layouts::file_stats::contains_variant;
 use crate::layouts::zoned::schema::aggregate_state_dtype;
@@ -171,11 +171,10 @@ impl AggregateStatsAccumulator {
     pub(crate) fn merge_chunk(&self, chunk: ChunkAggregates) -> VortexResult<()> {
         let mut table = self.table.lock();
 
-        vortex_ensure!(
-            chunk.start == table.rows_merged,
-            "chunks must be merged in stream order, expected a chunk at row {}, got row {}",
+        vortex_ensure_eq!(
+            chunk.start,
             table.rows_merged,
-            chunk.start
+            "chunks must be merged in stream order"
         );
 
         for piece in chunk.pieces {
