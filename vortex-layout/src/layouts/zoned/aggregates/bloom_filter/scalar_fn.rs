@@ -23,6 +23,7 @@ use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::VarBinViewArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -97,6 +98,15 @@ impl ScalarFnVTable for BloomContains {
         );
 
         Ok(DType::Bool(args[0].nullability() | args[1].nullability()))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Binary(_), needle] if is_bloom_valid_dtype(needle))
     }
 
     // Execution can only fail for one of the following three reasons:

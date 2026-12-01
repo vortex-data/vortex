@@ -10,6 +10,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use itertools::Itertools;
+use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -23,6 +24,8 @@ use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::listview::ListViewRebuildMode;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
+use vortex_array::expr::BoundExpression;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -105,6 +108,34 @@ impl ScalarFnVTable for ListTransform {
             }
         };
         Ok(DType::List(Arc::new(element), args[0].nullability()))
+    }
+
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        options: &ListTransformOptions,
+        args: &[DType],
+    ) -> bool {
+        let [list] = args else {
+            return false;
+        };
+
+        match options {
+            ListTransformOptions::Lambda(lambda) => {
+                let Ok(element) = element_dtype(list, lambda.params()) else {
+                    return false;
+                };
+                let Ok(bound) = lambda.bind(&element) else {
+                    return false;
+                };
+
+                bound_expr_supported(supports, bound.body())
+            }
+            ListTransformOptions::Bound(lambda) => {
+                check_bound_to(lambda, list).is_ok()
+                    && bound_expr_supported(supports, lambda.body())
+            }
+        }
     }
 
     fn bind_options(
@@ -230,6 +261,20 @@ fn transform_list(
         unsafe { ListArray::new_unchecked(values, list.offsets().clone(), list.list_validity()) }
             .into_array(),
     )
+}
+
+fn bound_expr_supported(supports: SupportsFn<'_>, expr: &BoundExpression) -> bool {
+    let Some(scalar_fn) = expr.as_scalar() else {
+        return true;
+    };
+
+    let child_dtypes: Vec<_> = expr.children().iter().map(|c| c.dtype().clone()).collect();
+
+    supports(&ArrayDataRef::from(scalar_fn), &child_dtypes)
+        && expr
+            .children()
+            .iter()
+            .all(|child| bound_expr_supported(supports, child))
 }
 
 /// The lambda over a list view's elements, inside the view's offsets, sizes and validity.
