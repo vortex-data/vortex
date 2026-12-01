@@ -58,31 +58,35 @@ fn ctx() -> ExecutionCtx {
 type Fills = Arc<Mutex<Vec<Range<usize>>>>;
 
 /// Emits row `r` as `r as i32` into its scratch, or straight into the output when `direct`, and
-/// records the rows it was asked for.
+/// records the rows it was asked for, and separately those it wrote into the output.
 struct Counter {
     block_offset: usize,
     validity: Mask,
     direct: bool,
     fills: Fills,
+    outputs: Fills,
 }
 
 fn counter(validity: Mask, block_offset: usize) -> (Box<dyn BlockSource>, Fills) {
-    counter_with_output(validity, block_offset, true)
+    let (source, fills, _) = counter_with_output(validity, block_offset, true);
+    (source, fills)
 }
 
+/// A counter, its fills, and the fills it wrote straight into the output.
 fn counter_with_output(
     validity: Mask,
     block_offset: usize,
     direct: bool,
-) -> (Box<dyn BlockSource>, Fills) {
-    let fills = Fills::default();
+) -> (Box<dyn BlockSource>, Fills, Fills) {
+    let (fills, outputs) = (Fills::default(), Fills::default());
     let source = Counter {
         block_offset,
         validity,
         direct,
         fills: Arc::clone(&fills),
+        outputs: Arc::clone(&outputs),
     };
-    (Box::new(source), fills)
+    (Box::new(source), fills, outputs)
 }
 
 impl BlockSource for Counter {
@@ -127,6 +131,7 @@ impl OutputBlockSource for Counter {
         _validity: &mut BlockValidity<'_>,
     ) -> VortexResult<Written<'a>> {
         self.fills.lock().push(rows.clone());
+        self.outputs.lock().push(rows.clone());
         let values = rows.map(i32::try_from).collect::<Result<Vec<_>, _>>()?;
         output.push_map(&values, |v: i32| v);
         output.finish()
@@ -291,7 +296,7 @@ fn programs_match_row_by_row(tc: TestCase) {
     let last = tc.draw(gs::integers::<u8>().max_value(2));
     let direct = tc.draw(gs::booleans());
 
-    let (source, fills) = counter_with_output(mask.clone(), block_offset, direct);
+    let (source, fills, outputs) = counter_with_output(mask.clone(), block_offset, direct);
     let mut ops: Vec<(Box<dyn BlockOp>, PType)> = adds
         .iter()
         .map(|&in_place| (add::<i32>(in_place), PType::I32))
@@ -317,6 +322,11 @@ fn programs_match_row_by_row(tc: TestCase) {
 
     let fills = fills.lock();
     assert_eq!(fills.iter().map(Range::len).sum::<usize>(), len);
+    // With no op, a source that decodes into the output writes every block there, and any other
+    // copies each block out of its scratch.
+    if adds.is_empty() && last == 2 {
+        assert_eq!(*outputs.lock(), if direct { fills.clone() } else { vec![] });
+    }
     for (i, rows) in fills.iter().enumerate() {
         assert!(rows.len() <= BLOCK_LEN && !rows.is_empty(), "{rows:?}");
         if i > 0 {

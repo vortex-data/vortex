@@ -797,13 +797,14 @@ impl OutputBlockSource for DirectSource {
 
 impl BlockSource for DirectSource {
     fn try_absorb(&mut self, op: &dyn BlockOp) -> bool {
+        // Absorbs at most one op: the program offers the next one too.
         if self.can_absorb
-            && self.absorbed_delta == 0
             && let Some(hook) = (op as &dyn std::any::Any).downcast_ref::<HookOp>()
             && hook.absorbable
         {
             self.absorbed_delta = hook.delta;
             self.absorbed_null = hook.null_row;
+            self.can_absorb = false;
             return true;
         }
         false
@@ -1142,6 +1143,24 @@ fn fuse_standalone_declines_unless_chained_or_direct_output() -> VortexResult<()
     assert!(
         direct_trace.contains("block_op 0 in_place i32->i32 output -> output"),
         "{direct_trace}"
+    );
+
+    // Over a child that becomes a canonical leaf only once executed, the op waits in its frame
+    // and decides there: alone it declines, and under a fusing parent it chains.
+    let (pass_leaf, _) = counter(3, 3000, 0);
+    let pass_trace = fused_eq(
+        hook_op(declining, op(TestOpKind::Pass, pass_leaf)),
+        expected_counter(3, 3000, 7, None, &[]),
+    )?;
+    assert!(!pass_trace.contains("fuse "), "{pass_trace}");
+    let (pass_leaf, _) = counter(3, 3000, 0);
+    let pass_chained_trace = fused_eq(
+        add(hook_op(declining, op(TestOpKind::Pass, pass_leaf))),
+        expected_counter(3, 3000, 8, None, &[]),
+    )?;
+    assert!(
+        pass_chained_trace.contains("drive ops=2 len=3000"),
+        "{pass_chained_trace}"
     );
 
     // A copying op over a chain that starts below it joins that chain.
