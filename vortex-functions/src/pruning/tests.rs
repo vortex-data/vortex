@@ -733,9 +733,9 @@ fn test_chained_float_cast_nan_guard(
         lit(Scalar::primitive(5.0f64, Nullable)),
     );
     let s_chain = total_cmp(
-        CompareOperator::Gte,
+        CompareOperator::Lte,
         chained,
-        lit(Scalar::primitive(1.0f64, Nullable)),
+        lit(Scalar::primitive(5.0f64, Nullable)),
     );
     let cols = vec![arrays::PrimitiveArray::from_iter(vals).into_array()];
     let zone =
