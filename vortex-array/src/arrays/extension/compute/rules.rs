@@ -143,6 +143,7 @@ mod tests {
     use crate::EmptyMetadata;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
     use crate::arrays::Constant;
     use crate::arrays::ConstantArray;
     use crate::arrays::Dict;
@@ -359,14 +360,22 @@ mod tests {
             .as_opt::<Dict>()
             .expect("Extension(Dict) should normalize to Dict(Extension)");
 
-        assert_eq!(dict_result.dtype(), &DType::Extension(nullable_ext_dtype));
+        assert_eq!(
+            dict_result.dtype(),
+            &DType::Extension(nullable_ext_dtype.clone())
+        );
         assert!(dict_result.has_all_values_referenced());
         let ext_values = dict_result
             .values()
             .as_opt::<Extension>()
             .expect("Dict values should be Extension");
         assert_eq!(ext_values.dtype(), &DType::Extension(test_ext_dtype()));
-        assert_arrays_eq!(optimized, ext_dict, &mut SESSION.create_execution_ctx());
+        let expected = ExtensionArray::new(
+            nullable_ext_dtype,
+            PrimitiveArray::from_option_iter([Some(10i64), None, Some(20)]).into_array(),
+        )
+        .into_array();
+        assert_arrays_eq!(optimized, expected, &mut SESSION.create_execution_ctx());
 
         Ok(())
     }
@@ -384,7 +393,9 @@ mod tests {
             .expect("Dict(Extension) should remain Dict(Extension)");
 
         assert!(dict_result.values().is::<Extension>());
-        assert_arrays_eq!(optimized, dict_ext, &mut SESSION.create_execution_ctx());
+        let expected =
+            ExtensionArray::new(test_ext_dtype(), buffer![10i64, 20, 10].into_array()).into_array();
+        assert_arrays_eq!(optimized, expected, &mut SESSION.create_execution_ctx());
 
         Ok(())
     }
@@ -414,7 +425,11 @@ mod tests {
             "expected Compare(Extension(Dict), Constant) to optimize to Dict, got {}",
             optimized.encoding_id()
         );
-        assert_arrays_eq!(optimized, compare, &mut SESSION.create_execution_ctx());
+        assert_arrays_eq!(
+            optimized,
+            BoolArray::from_iter([true, false, true, false]),
+            &mut SESSION.create_execution_ctx()
+        );
 
         Ok(())
     }
