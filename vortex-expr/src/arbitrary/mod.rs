@@ -39,12 +39,16 @@ use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 
 use crate::Expression;
+use crate::cast;
+use crate::fill_null;
 use crate::get_item;
 use crate::lit;
 use crate::root;
@@ -226,8 +230,18 @@ impl Synthesizer {
     }
 
     /// Synthesizes an expression returning exactly `target` with the default depth budget.
+    ///
+    /// Retries a few times when the expression does not read the scope, since an expression of
+    /// only literals folds to a constant and never runs a kernel on the input.
     pub fn synthesize(&self, u: &mut Unstructured<'_>, target: &DType) -> AResult<Expression> {
-        self.expr(u, target, MAX_DEPTH)
+        let mut expr = self.expr(u, target, MAX_DEPTH)?;
+        for _ in 0..3 {
+            if reads_scope(&expr) {
+                break;
+            }
+            expr = self.expr(u, target, MAX_DEPTH)?;
+        }
+        Ok(expr)
     }
 
     /// Synthesizes an expression returning exactly `target` using at most `depth` functions on
@@ -242,7 +256,8 @@ impl Synthesizer {
         self.leaf(u, target)
     }
 
-    /// Calls a random hook that applies to `target`, of only leaf hooks if `leaf`.
+    /// Calls a random hook that applies to `target`, from the leaf hooks if `leaf` and from the
+    /// others otherwise, so that leaves such as literals only end branches.
     fn choose_call(
         &self,
         u: &mut Unstructured<'_>,
@@ -254,9 +269,7 @@ impl Synthesizer {
             .iter()
             .map(Box::as_ref)
             .filter(|hook| {
-                (self.fallible || !hook.fallible())
-                    && (!leaf || hook.leaf())
-                    && hook.applies(target)
+                (self.fallible || !hook.fallible()) && hook.leaf() == leaf && hook.applies(target)
             })
             .collect();
         if hooks.is_empty() {
@@ -303,8 +316,16 @@ impl Synthesizer {
             .filter(|(_, dtype)| dtype == target)
             .map(|(expr, _)| expr)
             .collect();
-        if !paths.is_empty() && u.ratio(3, 4)? {
+        if !paths.is_empty() && u.ratio(7, 8)? {
             return Ok((*u.choose(&paths)?).clone());
+        }
+        // Otherwise read a path that differs only in nullability, so that most expressions read
+        // the input rather than fold to constants.
+        if paths.is_empty()
+            && u.ratio(3, 4)?
+            && let Some(expr) = self.adjusted_path(u, target)?
+        {
+            return Ok(expr);
         }
         match self.choose_call(u, target, true)? {
             // A leaf hook that asks for an expression would recurse without bound.
@@ -313,6 +334,32 @@ impl Synthesizer {
             }
             Some(_) | None => Err(arbitrary::Error::IncorrectFormat),
         }
+    }
+
+    /// A scope path of `target`'s dtype with the other nullability, adjusted to `target`: cast
+    /// to widen it to nullable, or with nulls filled to narrow it.
+    fn adjusted_path(
+        &self,
+        u: &mut Unstructured<'_>,
+        target: &DType,
+    ) -> AResult<Option<Expression>> {
+        let paths: Vec<&Expression> = self
+            .paths
+            .iter()
+            .filter(|(_, dtype)| dtype.eq_ignore_nullability(target))
+            .map(|(expr, _)| expr)
+            .collect();
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let path = (*u.choose(&paths)?).clone();
+        if target.is_nullable() {
+            return Ok(Some(cast(path, target.clone())));
+        }
+        if !FillNull::supports_dtype(target) {
+            return Ok(None);
+        }
+        Ok(Some(fill_null(path, lit(random_scalar(u, target)?))))
     }
 
     /// A dtype for an operand whose own dtype the target does not determine, such as the input
@@ -329,10 +376,20 @@ impl Synthesizer {
             .filter(|dtype| accept(dtype))
             .collect();
         if !dtypes.is_empty() && u.ratio(3, 4)? {
-            return Ok(u.choose(&dtypes)?.with_nullability(u.arbitrary()?));
+            // Mostly keep the path's nullability, so the operand can read it directly.
+            let dtype = (*u.choose(&dtypes)?).clone();
+            if u.ratio(3, 4)? {
+                return Ok(dtype);
+            }
+            return Ok(dtype.with_nullability(u.arbitrary()?));
         }
         Ok(random_scalar_dtype(u)?.with_nullability(u.arbitrary()?))
     }
+}
+
+/// Whether `expr` reads its input, rather than only literals.
+pub fn reads_scope(expr: &Expression) -> bool {
+    expr.is_root() || expr.children().iter().any(reads_scope)
 }
 
 /// Splits a result nullability over `N` operands whose nullabilities are OR-ed into it.

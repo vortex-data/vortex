@@ -69,7 +69,8 @@ impl<'a> Arbitrary<'a> for TypecheckInput {
         if fallible {
             synthesizer = synthesizer.with_fallible();
         }
-        let target = match u.int_in_range(0..=2)? {
+        // Mostly target the dtype of a scope path, which expressions can build from the input.
+        let target = match u.int_in_range(0..=5)? {
             0 => u.arbitrary()?,
             1 => random_scalar_dtype(u)?,
             _ => u.choose(synthesizer.paths())?.1.clone(),
