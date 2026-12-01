@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use vortex_utils::aliases::hash_map::HashMap;
+use vortex_buffer::Alignment;
 
 use super::*;
 
-fn segment(id: u32) -> IoTarget {
-    IoTarget::segment(SegmentId::from(id))
+fn range(offset: u64) -> ByteRead {
+    ByteRead::range(offset, 4, Alignment::none())
 }
 
 fn empty() -> BufferHandle {
@@ -14,61 +14,27 @@ fn empty() -> BufferHandle {
 }
 
 #[test]
-fn request_id_is_a_map_key() {
-    let mut pending: HashMap<IoRequestId, IoTarget> = HashMap::default();
-    pending.insert(IoRequestId(0), segment(0));
-    pending.insert(IoRequestId(1), segment(1));
-    assert_eq!(pending.remove(&IoRequestId(0)), Some(segment(0)));
-    assert!(pending.contains_key(&IoRequestId(1)));
-    assert!(!pending.contains_key(&IoRequestId(0)));
-}
-
-#[test]
-fn batches_compare_structurally() {
-    let batch: IoBatch = vec![IoRequest {
-        intent: IoIntent::Fetch,
-        request: IoRequestId(3),
-        target: segment(0),
-    }];
+fn byte_reads_ignore_alignment_when_compared() {
     assert_eq!(
-        batch,
-        vec![IoRequest {
-            intent: IoIntent::Fetch,
-            request: IoRequestId(3),
-            target: segment(0),
-        }]
+        ByteRead::range(8, 4, Alignment::new(8)),
+        ByteRead::range(8, 4, Alignment::none())
     );
-    for request in [
-        IoRequest {
-            intent: IoIntent::Prefetch,
-            ..batch[0]
-        },
-        IoRequest {
-            request: IoRequestId(4),
-            ..batch[0]
-        },
-        IoRequest {
-            target: segment(1),
-            ..batch[0]
-        },
-    ] {
-        assert_ne!(batch, vec![request]);
-    }
-    assert_eq!(format!("{:?}", IoRequestId(3)), "IoRequestId(3)");
+    assert_ne!(range(8), range(12));
+    assert_ne!(range(8), ByteRead::Suffix { len: 4 });
 }
 
 #[test]
 fn slot_allocates_fresh_ids_and_hands_back_one_result() {
     let mut slot = IoSlot::default();
     assert!(!slot.is_waiting());
-    let batch = slot.issue(segment(0));
+    let batch = slot.issue(range(0));
     assert_eq!(batch[0].request, IoRequestId(0));
     assert!(slot.is_waiting());
     slot.deliver(IoRequestId(0), empty());
     assert!(!slot.is_waiting());
     assert!(slot.take().is_some());
     assert!(slot.take().is_none());
-    let batch = slot.issue(segment(0));
+    let batch = slot.issue(range(0));
     assert_eq!(batch[0].request, IoRequestId(1));
 }
 
@@ -76,6 +42,6 @@ fn slot_allocates_fresh_ids_and_hands_back_one_result() {
 #[should_panic(expected = "not outstanding")]
 fn slot_rejects_unknown_ids() {
     let mut slot = IoSlot::default();
-    slot.issue(segment(0));
+    slot.issue(range(0));
     slot.deliver(IoRequestId(7), empty());
 }

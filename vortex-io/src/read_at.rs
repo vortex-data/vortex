@@ -22,6 +22,8 @@ use vortex_metrics::MetricBuilder;
 use vortex_metrics::MetricsRegistry;
 use vortex_metrics::Timer;
 
+use crate::request::ReadResult;
+
 /// Configuration for coalescing nearby I/O requests into single operations.
 #[derive(Clone, Copy, Debug)]
 pub struct CoalesceConfig {
@@ -118,6 +120,24 @@ pub trait VortexReadAt: Send + Sync + 'static {
         length: usize,
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>>;
+
+    /// Reads the last `len` bytes, reporting the source's length with them.
+    fn read_suffix(self: Arc<Self>, len: u32) -> BoxFuture<'static, VortexResult<ReadResult>> {
+        async move {
+            let size = self.size().await?;
+            let Some(offset) = size.checked_sub(u64::from(len)) else {
+                vortex_bail!("suffix of {len} bytes is longer than the {size}-byte source");
+            };
+            let bytes = self
+                .read_at(offset, usize::try_from(len)?, Alignment::none())
+                .await?;
+            Ok(ReadResult {
+                bytes,
+                object_len: Some(size),
+            })
+        }
+        .boxed()
+    }
 
     /// Request multiple asynchronous positional reads.
     ///

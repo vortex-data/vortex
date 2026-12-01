@@ -5,6 +5,7 @@
 
 mod file;
 mod read;
+mod read_at;
 mod slot;
 
 use std::fmt;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 
 pub use file::*;
 use futures::future::BoxFuture;
+pub use read_at::SegmentReadAt;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_error::VortexError;

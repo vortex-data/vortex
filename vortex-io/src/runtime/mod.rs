@@ -24,6 +24,8 @@ mod blocking;
 pub use blocking::*;
 mod handle;
 pub use handle::*;
+mod io_stream;
+pub use io_stream::*;
 mod platform;
 pub mod single;
 
