@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
+use futures::StreamExt;
 use object_store::registry::ObjectStoreRegistry;
 use url::Url;
 use vortex::array::ArrayRef;
@@ -24,17 +25,22 @@ use vortex::file::multi::MultiFileSession;
 use vortex::file::multi::open_cached;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::file::v2::FileStatsLayoutReader;
-use vortex::functions::dynamic::DynamicExprUpdates;
 use vortex::io::compat::Compat;
 use vortex::io::filesystem::FileSystemRef;
 use vortex::io::object_store::ObjectStoreFileSystem;
+use vortex::io::request::IoScheduler;
 use vortex::io::runtime::BlockingRuntime as _;
+use vortex::io::runtime::IoStream;
 use vortex::io::std_file::StdFileSystem;
 use vortex::layout::LayoutReaderRef;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex::layout::scan::v2::ScanFile;
 use vortex::mask::Mask;
+use vortex::scan::DataSourceScan;
+use vortex::scan::PlanScan;
+use vortex::scan::ScanExec;
+use vortex::scan::ScanStream;
 use vortex::session::SessionExt as _;
 
 use crate::REGISTRY;
@@ -48,7 +54,6 @@ use crate::exporter::ArrayExporter;
 use crate::exporter::ConversionCache;
 use crate::projection::Filter;
 use crate::projection::extract_schema_from_dtype;
-use crate::scan_v2::FileScan;
 use crate::table_function::BindState;
 use crate::table_function::GlobalState;
 use crate::table_function::LocalState;
@@ -129,11 +134,44 @@ pub struct FileScanState {
     reader: LayoutReaderRef,
     /// The file as the V2 executor reads it.
     scan_file: ScanFile,
-    /// The file's V2 scan, which every thread scanning the file drives. Set when the file is
-    /// initialized for a V2 scan.
-    v2: OnceLock<FileScan>,
+    /// The file's opened V2 scan, whose streams the threads scanning the file poll. Set when the
+    /// file is initialized for a V2 scan.
+    v2: OnceLock<V2Scan>,
     cache: ConversionCache,
 }
+
+/// A file's opened V2 scan, and the scheduler whose reads its streams form.
+struct V2Scan {
+    exec: ScanExec,
+    scheduler: Arc<IoScheduler>,
+}
+
+impl V2Scan {
+    /// One worker of the scan for a thread, performing its reads on the runtime. Reads nothing.
+    fn stream(&self) -> V2Stream {
+        IoStream::new(
+            self.exec.stream(),
+            Arc::clone(&self.scheduler),
+            RUNTIME.handle(),
+        )
+    }
+
+    /// The percentage of the scan's known units that threads have claimed.
+    fn progress(&self) -> f64 {
+        if self.exec.is_exhausted() {
+            return 100.0;
+        }
+        match self.exec.progress() {
+            Some(progress) if progress.total > 0 => {
+                100.0 * progress.claimed as f64 / progress.total as f64
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// One thread's worker of a file's V2 scan.
+pub(crate) type V2Stream = IoStream<ScanStream>;
 
 impl OpenFileReader {
     async fn open(path: String) -> VortexResult<Self> {
@@ -224,17 +262,10 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
     // global lock.
     if global.scan_v2 {
         let state = file.scan_state();
-        let splits = ScanBuilder::new(SESSION.clone(), Arc::clone(&state.reader))
-            .with_projection(global.projection.clone())
-            .with_some_filter(global.filter.filter.clone())
-            .full_file_splits()?;
-        let dynamic = global
-            .filter
-            .filter
-            .as_ref()
-            .is_some_and(|filter| DynamicExprUpdates::new(filter).is_some());
-        let scan = FileScan::try_new(v2_builder(state, global), &splits, dynamic)?;
-        if state.v2.set(scan).is_err() {
+        let scan = v2_builder(state, global).prepare()?;
+        let scheduler = Arc::clone(scan.scheduler());
+        let exec = Box::new(PlanScan::prepared(scan)?).open()?;
+        if state.v2.set(V2Scan { exec, scheduler }).is_err() {
             vortex_panic!("file initialized twice");
         }
         return Ok(false);
@@ -290,16 +321,13 @@ fn next_split_item(local: &mut LocalState) -> VortexResult<SplitItem> {
         Some(Split::V1(task)) => Ok(RUNTIME
             .block_on(task)?
             .map_or(SplitItem::Empty, SplitItem::Array)),
-        Some(Split::V2) => {
-            let file = local.file.as_ref().vortex_expect("split without a file");
-            let scan = file
-                .v2
-                .get()
-                .vortex_expect("V2 split of a file without a V2 scan");
+        Some(Split::V2(mut stream)) => {
             let array = match local.pending.pop() {
                 Some(array) => array,
                 None => {
-                    let Some(array) = scan.next_array(&mut local.run)? else {
+                    // The worker computes on this thread; only its reads run on the runtime.
+                    let Some(array) = RUNTIME.block_on(stream.next()).transpose()? else {
+                        // The worker is dropped here, outside DuckDB's global lock.
                         return Ok(SplitItem::Done);
                     };
                     // A V2 batch can join chunks of several layout chunks. Canonicalizing it
@@ -314,7 +342,7 @@ fn next_split_item(local: &mut LocalState) -> VortexResult<SplitItem> {
                     }
                 }
             };
-            local.split = Some(Split::V2);
+            local.split = Some(Split::V2(stream));
             Ok(if array.is_empty() {
                 SplitItem::Empty
             } else {
@@ -333,13 +361,13 @@ fn next_split_item(local: &mut LocalState) -> VortexResult<SplitItem> {
 /// the global lock. It only moves references between the file and the local
 /// state, and reader_scan drops the retired ones.
 pub fn reader_try_initialize_scan(file: &mut OpenFileReader, local: &mut LocalState) -> bool {
-    // A V2 scan's threads take chunks from the file's scan until it has spawned
-    // them all, so the file has work for another thread until then.
+    // A thread joins a file's V2 scan with a worker of its own while the scan has
+    // units no worker has claimed. Creating the worker reads nothing.
     let v2 = file
         .scan_state
         .as_ref()
         .and_then(|state| state.v2.get())
-        .map(|scan| (!scan.is_exhausted()).then_some(Split::V2));
+        .map(|scan| (!scan.exec.is_exhausted()).then(|| Split::V2(Box::new(scan.stream()))));
     let Some(split) = v2.unwrap_or_else(|| file.splits.pop()) else {
         // DuckDB releases the file after this call, under the global lock.
         // Give the reference of the file to this thread so it drops outside.
