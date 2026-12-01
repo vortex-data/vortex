@@ -145,15 +145,19 @@ fn intraday_packed_seconds(bencher: Bencher) {
         .bench_values(|(array, mut ctx)| array.execute::<Canonical>(&mut ctx).unwrap());
 }
 
+/// Rows in a batch of event timestamps, enough for fusion to apply while staying within the
+/// CodSpeed budget.
+const EVENTS_LEN: usize = 8 * 1024;
+
 /// A daily ingestion batch including one late event from the preceding day per hundred rows.
 #[divan::bench]
 fn timestamps_late_events(bencher: Bencher) {
-    let indices = PrimitiveArray::from_iter((0..u32::try_from(LEN).unwrap()).step_by(100));
+    let indices = PrimitiveArray::from_iter((0..u32::try_from(EVENTS_LEN).unwrap()).step_by(100));
     let values = PrimitiveArray::from_iter(std::iter::repeat_n(19_999i32, indices.len()));
     let days = Sparse::try_new(
         indices.into_array(),
         values.into_array(),
-        LEN,
+        EVENTS_LEN,
         Scalar::from(20_000i32),
         &mut SESSION.create_execution_ctx(),
     )
