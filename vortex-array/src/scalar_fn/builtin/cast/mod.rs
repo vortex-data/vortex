@@ -121,11 +121,8 @@ fn check_struct_extension_cast(source: &StructFields, target: &StructFields) -> 
         return Ok(());
     }
 
-    for (src_idx, target) in crate::scalar::map_struct_cast_fields(source, target)
-        .into_iter()
-        .zip(target.fields())
-    {
-        if let Some(source) = src_idx.and_then(|i| source.field_by_index(i)) {
+    for (name, target) in target.names().iter().zip(target.fields()) {
+        if let Some(source) = source.field(name) {
             check_extension_cast(&source, &target)?;
         }
     }

@@ -22,7 +22,6 @@ use crate::dtype::StructFields;
 use crate::kernel::ExecuteParentKernel;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::scalar::Scalar;
-use crate::scalar::map_struct_cast_fields;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::builtin::cast::Cast;
 
@@ -97,11 +96,8 @@ pub(crate) fn struct_cast_fields(
             cast_fields.push(cast_field);
         }
     } else {
-        for (src_field_idx, target_type) in map_struct_cast_fields(source_sdtype, target_type)
-            .into_iter()
-            .zip_eq(target_type.fields())
-        {
-            match src_field_idx {
+        for (target_name, target_type) in target_type.names().iter().zip_eq(target_type.fields()) {
+            match source_sdtype.find(target_name) {
                 None => {
                     // No source field with this name => evolve the schema compatibly.
                     // If the field is nullable, we add a new ConstantArray field with the type.

@@ -10,14 +10,11 @@ use std::hash::Hash;
 use std::hash::Hasher;
 
 use itertools::Itertools;
-use smallvec::SmallVec;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
-use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::dtype::DType;
 use crate::dtype::FieldName;
@@ -201,15 +198,9 @@ impl<'a> StructScalar<'a> {
 
     /// Casts this struct scalar to another struct type.
     ///
-    /// When the source and target have identical field names in the same order, fields are cast
-    /// positionally. Otherwise, fields are matched by name (reordering, dropping extra source
-    /// fields, and filling missing nullable target fields with null), matching `StructArray` cast
-    /// semantics.
-    ///
     /// # Errors
     ///
-    /// Returns an error if the target type is not a struct, if an added target field is
-    /// non-nullable, or if any matched field cast fails.
+    /// Returns an error if the target type is not a struct or if the number of fields don't match.
     pub fn cast(&self, dtype: &DType) -> VortexResult<Scalar> {
         let DType::Struct(st, _) = dtype else {
             vortex_bail!(
@@ -219,13 +210,17 @@ impl<'a> StructScalar<'a> {
         };
         let own_st = self.struct_fields();
 
-        let Some(fs) = self.fields else {
-            check_struct_cast_added_fields(self.dtype(), dtype)?;
-            return Scalar::try_new(dtype.clone(), None);
-        };
+        if st.fields().len() != own_st.fields().len() {
+            vortex_bail!(
+                "Cannot cast between structs with different number of fields: {} and {}",
+                own_st.fields().len(),
+                st.fields().len()
+            );
+        }
 
-        let fields = if own_st.names() == st.names() {
-            fs.iter()
+        if let Some(fs) = self.fields {
+            let fields = fs
+                .iter()
                 .enumerate()
                 .map(|(i, f)| {
                     Scalar::try_new(
@@ -240,31 +235,11 @@ impl<'a> StructScalar<'a> {
                     )
                     .map(|s| s.into_value())
                 })
-                .collect::<VortexResult<Vec<_>>>()?
+                .collect::<VortexResult<Vec<_>>>()?;
+            Scalar::try_new(dtype.clone(), Some(ScalarValue::Tuple(fields)))
         } else {
-            map_struct_cast_fields(own_st, st)
-                .into_iter()
-                .zip(st.fields())
-                .map(|(src_idx, target_dtype)| match src_idx {
-                    None => {
-                        vortex_ensure!(
-                            target_dtype.is_nullable(),
-                            "CAST for struct only supports added nullable fields"
-                        );
-                        Ok(None)
-                    }
-                    Some(src_idx) => Scalar::try_new(
-                        own_st
-                            .field_by_index(src_idx)
-                            .vortex_expect("valid source field index"),
-                        fs[src_idx].clone(),
-                    )?
-                    .cast(&target_dtype)
-                    .map(|s| s.into_value()),
-                })
-                .collect::<VortexResult<Vec<_>>>()?
-        };
-        Scalar::try_new(dtype.clone(), Some(ScalarValue::Tuple(fields)))
+            Ok(Scalar::null(dtype.clone()))
+        }
     }
 
     /// Projects this struct scalar to include only the specified fields.
@@ -300,71 +275,6 @@ impl<'a> StructScalar<'a> {
 
         Scalar::try_new(projected_dtype, Some(new_fields))
     }
-}
-
-/// Maps each target struct field to the matching source field index by `(name, occurrence)`,
-/// or `None` when the target field has no remaining source field with the same name.
-pub(crate) fn map_struct_cast_fields(
-    source: &StructFields,
-    target: &StructFields,
-) -> Vec<Option<usize>> {
-    let mut positions: HashMap<&FieldName, SmallVec<[usize; 1]>> =
-        HashMap::with_capacity(source.nfields());
-    for (i, name) in source.names().as_ref().iter().enumerate().rev() {
-        positions.entry(name).or_default().push(i);
-    }
-    target
-        .names()
-        .iter()
-        .map(|target_name| positions.get_mut(target_name).and_then(SmallVec::pop))
-        .collect()
-}
-
-/// Recursively checks that any target struct field absent from `source` (including inside
-/// nested structs, lists, fixed-size lists, and maps) is nullable, matching
-/// [`struct_cast_fields`](crate::arrays::struct_::compute::cast::struct_cast_fields).
-pub(crate) fn check_struct_cast_added_fields(source: &DType, target: &DType) -> VortexResult<()> {
-    match (source, target) {
-        (DType::Struct(src_fields, _), DType::Struct(target_fields, _)) => {
-            if src_fields.names() == target_fields.names() {
-                for (src_dtype, target_dtype) in src_fields.fields().zip(target_fields.fields()) {
-                    check_struct_cast_added_fields(&src_dtype, &target_dtype)?;
-                }
-            } else {
-                for (src_idx, target_dtype) in map_struct_cast_fields(src_fields, target_fields)
-                    .into_iter()
-                    .zip(target_fields.fields())
-                {
-                    match src_idx {
-                        None => {
-                            vortex_ensure!(
-                                target_dtype.is_nullable(),
-                                "CAST for struct only supports added nullable fields"
-                            );
-                        }
-                        Some(i) => {
-                            let src_dtype = src_fields
-                                .field_by_index(i)
-                                .vortex_expect("valid source field index");
-                            check_struct_cast_added_fields(&src_dtype, &target_dtype)?;
-                        }
-                    }
-                }
-            }
-        }
-        (DType::List(src_elem, _), DType::List(dst_elem, _))
-        | (DType::FixedSizeList(src_elem, ..), DType::FixedSizeList(dst_elem, ..))
-        | (DType::List(src_elem, _), DType::FixedSizeList(dst_elem, ..))
-        | (DType::FixedSizeList(src_elem, ..), DType::List(dst_elem, ..)) => {
-            check_struct_cast_added_fields(src_elem, dst_elem)?;
-        }
-        (DType::Map(src_map, _), DType::Map(dst_map, _)) => {
-            check_struct_cast_added_fields(&src_map.key_dtype(), &dst_map.key_dtype())?;
-            check_struct_cast_added_fields(&src_map.value_dtype(), &dst_map.value_dtype())?;
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 impl Scalar {
@@ -421,18 +331,10 @@ impl Scalar {
 #[cfg(test)]
 mod tests {
     use std::hash::DefaultHasher;
-    use std::sync::Arc;
 
     use vortex_error::VortexResult;
-    use vortex_session::VortexSession;
 
     use super::*;
-    use crate::Canonical;
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::arrays::ConstantArray;
-    use crate::arrays::struct_::StructArrayExt;
-    use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
@@ -559,357 +461,6 @@ mod tests {
             vec![Scalar::from(1i32)],
         );
         assert_eq!(scalar.as_struct().partial_cmp(&other.as_struct()), None);
-        Ok(())
-    }
-
-    #[test]
-    fn test_struct_cast_schema_evolution_matches_struct_array() -> VortexResult<()> {
-        let src_dtype = DType::struct_(
-            [
-                ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
-                ("b", DType::Primitive(PType::I64, Nullability::NonNullable)),
-            ],
-            Nullability::NonNullable,
-        );
-        let src = Scalar::struct_(src_dtype, vec![Scalar::from(1i32), Scalar::from(2i64)]);
-
-        // Reordering fields must match by name (not positionally swap values).
-        let reordered_dtype = DType::struct_(
-            [
-                ("b", DType::Primitive(PType::I64, Nullability::NonNullable)),
-                ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
-            ],
-            Nullability::NonNullable,
-        );
-        let reordered = src.cast(&reordered_dtype)?;
-        assert_eq!(
-            reordered
-                .as_struct()
-                .field("b")
-                .unwrap()
-                .as_primitive()
-                .typed_value::<i64>(),
-            Some(2)
-        );
-        assert_eq!(
-            reordered
-                .as_struct()
-                .field("a")
-                .unwrap()
-                .as_primitive()
-                .typed_value::<i32>(),
-            Some(1)
-        );
-
-        // Verify ConstantArray::cast matches Canonical StructArray::cast on reordered fields.
-        let session = VortexSession::empty();
-        let mut ctx = session.create_execution_ctx();
-        let const_casted = ConstantArray::new(src.clone(), 1)
-            .into_array()
-            .cast(reordered_dtype.clone())?
-            .execute_scalar(0, &mut ctx)?;
-        let struct_casted = ConstantArray::new(src.clone(), 1)
-            .into_array()
-            .execute::<Canonical>(&mut ctx)?
-            .into_array()
-            .cast(reordered_dtype)?
-            .execute_scalar(0, &mut ctx)?;
-        assert_eq!(const_casted, reordered);
-        assert_eq!(struct_casted, reordered);
-
-        // Dropping a field and adding a nullable field fills the added field with null.
-        let evolved_dtype = DType::struct_(
-            [
-                ("a", DType::Primitive(PType::I64, Nullability::NonNullable)),
-                ("c", DType::Primitive(PType::I32, Nullability::Nullable)),
-            ],
-            Nullability::NonNullable,
-        );
-        let evolved = src.cast(&evolved_dtype)?;
-        assert_eq!(
-            evolved
-                .as_struct()
-                .field("a")
-                .unwrap()
-                .as_primitive()
-                .typed_value::<i64>(),
-            Some(1)
-        );
-        assert!(evolved.as_struct().field("c").unwrap().is_null());
-
-        // Renaming fields with the same field count matches by name (not positionally).
-        let renamed_nullable = DType::struct_(
-            [
-                ("x", DType::Primitive(PType::I32, Nullability::Nullable)),
-                ("y", DType::Primitive(PType::I64, Nullability::Nullable)),
-            ],
-            Nullability::NonNullable,
-        );
-        let renamed = src.cast(&renamed_nullable)?;
-        assert!(renamed.as_struct().field("x").unwrap().is_null());
-        assert!(renamed.as_struct().field("y").unwrap().is_null());
-        let struct_renamed = ConstantArray::new(src.clone(), 1)
-            .into_array()
-            .execute::<Canonical>(&mut ctx)?
-            .into_array()
-            .cast(renamed_nullable)?
-            .execute_scalar(0, &mut ctx)?;
-        assert_eq!(struct_renamed, renamed);
-
-        let renamed_nonnull = DType::struct_(
-            [
-                ("x", DType::Primitive(PType::I32, Nullability::NonNullable)),
-                ("y", DType::Primitive(PType::I64, Nullability::NonNullable)),
-            ],
-            Nullability::NonNullable,
-        );
-        assert!(src.cast(&renamed_nonnull).is_err());
-
-        // Adding a non-nullable field is rejected.
-        let added_nonnull = DType::struct_(
-            [
-                ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
-                ("c", DType::Primitive(PType::I32, Nullability::NonNullable)),
-            ],
-            Nullability::NonNullable,
-        );
-        assert!(src.cast(&added_nonnull).is_err());
-
-        // Null nullable struct cast to nullable struct adding a non-nullable field is rejected
-        // by both Scalar::cast and StructScalar::cast (matching StructArray::cast).
-        let null_struct = Scalar::null(DType::struct_(
-            [("a", DType::Primitive(PType::I32, Nullability::Nullable))],
-            Nullability::Nullable,
-        ));
-        let nullable_added_nonnull = DType::struct_(
-            [
-                ("a", DType::Primitive(PType::I32, Nullability::Nullable)),
-                ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
-            ],
-            Nullability::Nullable,
-        );
-        let err = null_struct.cast(&nullable_added_nonnull).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("CAST for struct only supports added nullable fields"),
-            "{err}"
-        );
-        let err = null_struct
-            .as_struct()
-            .cast(&nullable_added_nonnull)
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("CAST for struct only supports added nullable fields"),
-            "{err}"
-        );
-        // Adding a nullable field to a null struct succeeds with a typed null.
-        let nullable_added_nullable = DType::struct_(
-            [
-                ("a", DType::Primitive(PType::I32, Nullability::Nullable)),
-                ("b", DType::Primitive(PType::I32, Nullability::Nullable)),
-            ],
-            Nullability::Nullable,
-        );
-        let null_evolved = null_struct.as_struct().cast(&nullable_added_nullable)?;
-        assert!(null_evolved.is_null());
-        assert_eq!(null_evolved.dtype(), &nullable_added_nullable);
-
-        // Direct StructScalar::cast on null to non-nullable struct returns Err instead of panicking.
-        assert!(null_struct.as_struct().cast(&added_nonnull).is_err());
-
-        // Repeated field names match by occurrence rather than overwriting later occurrences.
-        let dup_src_dtype = DType::Struct(
-            StructFields::new(
-                ["x", "x", "old"].into(),
-                vec![
-                    DType::Primitive(PType::I32, Nullability::NonNullable),
-                    DType::Primitive(PType::I32, Nullability::NonNullable),
-                    DType::Primitive(PType::I32, Nullability::Nullable),
-                ],
-            ),
-            Nullability::NonNullable,
-        );
-        let dup_dst_dtype = DType::Struct(
-            StructFields::new(
-                ["x", "x", "new"].into(),
-                vec![
-                    DType::Primitive(PType::I64, Nullability::NonNullable),
-                    DType::Primitive(PType::I64, Nullability::NonNullable),
-                    DType::Primitive(PType::I32, Nullability::Nullable),
-                ],
-            ),
-            Nullability::NonNullable,
-        );
-        let dup_src = Scalar::struct_(
-            dup_src_dtype,
-            [
-                Scalar::from(1_i32),
-                Scalar::from(2_i32),
-                Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
-            ],
-        );
-        let dup_scalar = dup_src.cast(&dup_dst_dtype)?;
-        let dup_fields = dup_scalar
-            .as_struct()
-            .fields_iter()
-            .vortex_expect("non-null")
-            .collect::<Vec<_>>();
-        assert_eq!(
-            dup_fields,
-            vec![
-                Scalar::from(1_i64),
-                Scalar::from(2_i64),
-                Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
-            ]
-        );
-        let dup_arr = ConstantArray::new(dup_src.clone(), 1)
-            .into_array()
-            .execute::<Canonical>(&mut ctx)?
-            .into_array()
-            .cast(dup_dst_dtype)?
-            .execute::<Canonical>(&mut ctx)?
-            .into_array();
-        assert_eq!(dup_arr.execute_scalar(0, &mut ctx)?, dup_scalar);
-
-        // An extra non-nullable occurrence of an existing name is treated as an added field.
-        let dup_extra_nonnull = DType::Struct(
-            StructFields::new(
-                ["x", "x", "x"].into(),
-                vec![
-                    DType::Primitive(PType::I32, Nullability::NonNullable),
-                    DType::Primitive(PType::I32, Nullability::NonNullable),
-                    DType::Primitive(PType::I32, Nullability::NonNullable),
-                ],
-            ),
-            Nullability::NonNullable,
-        );
-        assert!(dup_src.cast(&dup_extra_nonnull).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn test_struct_cast_added_fields_nested_and_containers() -> VortexResult<()> {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-
-        // Null outer struct recursively validates added non-nullable fields in nested child structs.
-        let nested_src_dtype = DType::struct_(
-            [(
-                "inner",
-                DType::struct_(
-                    [("x", DType::Primitive(PType::I32, Nullability::NonNullable))],
-                    Nullability::NonNullable,
-                ),
-            )],
-            Nullability::Nullable,
-        );
-        let nested_dst_dtype = DType::struct_(
-            [(
-                "inner",
-                DType::Struct(
-                    StructFields::new(
-                        ["x", "x"].into(),
-                        vec![
-                            DType::Primitive(PType::I32, Nullability::NonNullable),
-                            DType::Primitive(PType::I32, Nullability::NonNullable),
-                        ],
-                    ),
-                    Nullability::NonNullable,
-                ),
-            )],
-            Nullability::Nullable,
-        );
-        let nested_null = Scalar::null(nested_src_dtype);
-        let scalar_err = nested_null.cast(&nested_dst_dtype).unwrap_err();
-        assert!(
-            scalar_err
-                .to_string()
-                .contains("CAST for struct only supports added nullable fields"),
-            "{scalar_err}"
-        );
-        // ConstantArray::cast propagates the added-field error directly without materializing.
-        let const_err = ConstantArray::new(nested_null.clone(), 1)
-            .into_array()
-            .cast(nested_dst_dtype.clone())
-            .and_then(|a| a.execute::<Canonical>(&mut ctx))
-            .unwrap_err();
-        let mat_err = ConstantArray::new(nested_null, 1)
-            .into_array()
-            .execute::<Canonical>(&mut ctx)?
-            .into_array()
-            .cast(nested_dst_dtype)
-            .and_then(|a| a.execute::<Canonical>(&mut ctx))
-            .and_then(|c| {
-                c.into_struct()
-                    .unmasked_field(0)
-                    .clone()
-                    .execute::<Canonical>(&mut ctx)
-            })
-            .unwrap_err();
-        assert!(
-            const_err
-                .to_string()
-                .contains("CAST for struct only supports added nullable fields"),
-            "{const_err}"
-        );
-        assert!(
-            mat_err
-                .to_string()
-                .contains("CAST for struct only supports added nullable fields"),
-            "{mat_err}"
-        );
-
-        // Container-nested structs (e.g. List<Struct>) are also validated on null scalars.
-        let list_src = Scalar::null(DType::List(
-            Arc::new(DType::struct_(
-                [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
-                Nullability::NonNullable,
-            )),
-            Nullability::Nullable,
-        ));
-        let list_dst = DType::List(
-            Arc::new(DType::struct_(
-                [
-                    ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
-                    ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
-                ],
-                Nullability::NonNullable,
-            )),
-            Nullability::Nullable,
-        );
-        let list_err = list_src.cast(&list_dst).unwrap_err();
-        assert!(
-            list_err
-                .to_string()
-                .contains("CAST for struct only supports added nullable fields"),
-            "{list_err}"
-        );
-        // Non-null empty collections also reject added non-nullable struct fields consistently.
-        let empty_list = Scalar::list_empty(
-            Arc::new(DType::struct_(
-                [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
-                Nullability::NonNullable,
-            )),
-            Nullability::NonNullable,
-        );
-        let empty_scalar_err = empty_list.cast(&list_dst).unwrap_err();
-        let empty_const_err = ConstantArray::new(empty_list, 1)
-            .into_array()
-            .cast(list_dst)
-            .and_then(|a| a.execute::<Canonical>(&mut ctx))
-            .unwrap_err();
-        assert!(
-            empty_scalar_err
-                .to_string()
-                .contains("CAST for struct only supports added nullable fields"),
-            "{empty_scalar_err}"
-        );
-        assert!(
-            empty_const_err
-                .to_string()
-                .contains("CAST for struct only supports added nullable fields"),
-            "{empty_const_err}"
-        );
         Ok(())
     }
 
