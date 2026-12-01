@@ -34,11 +34,13 @@ use vortex_array::dtype::UnionVariants;
 use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::extension::datetime::Timestamp;
 use vortex_array::scalar::Scalar;
+use vortex_array::serde::SerializeOptions;
 use vortex_array::validity::Validity;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_io::Backpressure;
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_utils::aliases::hash_set::HashSet;
@@ -133,6 +135,74 @@ fn cuts_are_invariant_to_incoming_chunk_splits() -> VortexResult<()> {
     assert_eq!(offset, rows.len());
     assert_eq!(whole, split_cuts);
     Ok(())
+}
+
+#[test]
+fn zero_width_rows_reach_the_chunk_limit() -> VortexResult<()> {
+    let array = FixedSizeBinaryArray::try_new(ByteBuffer::empty(), 0, Validity::NonNullable, 9)?;
+    let rows = row_digests(
+        &Canonical::FixedSizeBinary(array),
+        &mut SESSION.create_execution_ctx(),
+    )?;
+    let mut cutter = RollingCutter::new(&ContentDefinedChunkingOptions {
+        min_chunk_bytes: 3,
+        max_chunk_bytes: 4,
+        boundary_mask_bits: 63,
+    });
+    assert_eq!(cutter.process_rows(&rows), [4, 8]);
+    Ok(())
+}
+
+#[test]
+fn string_block_bytes_are_independent_of_the_source_buffers() -> VortexResult<()> {
+    let first = Some("first out-of-line string");
+    let last = Some("last out-of-line string");
+    let whole = VarBinViewArray::from_iter_nullable_str([first, None, last]);
+    let dtype = whole.dtype().clone();
+    let left = VarBinViewArray::from_iter_nullable_str([Some("unrelated leading string"), first]);
+    let right =
+        VarBinViewArray::from_iter_nullable_str([None, last, Some("unrelated trailing string")]);
+    let encode = |mut parts: Vec<ArrayRef>| {
+        let block = take_block(&mut parts, &dtype, &mut SESSION.create_execution_ctx())?;
+        block.serialize(
+            &ArrayContext::empty(),
+            &SESSION,
+            &SerializeOptions::default(),
+        )
+    };
+    assert_eq!(
+        encode(vec![left.slice(1..2)?, right.slice(0..2)?])?,
+        encode(vec![whole.into_array()])?
+    );
+    Ok(())
+}
+
+#[test]
+fn retained_tail_counts_toward_the_write_estimate() -> VortexResult<()> {
+    block_on(|handle| async move {
+        let session = new_session().with_handle(handle);
+        let backpressure = Backpressure::new();
+        let tracker = backpressure.clone();
+        let array = PrimitiveArray::from_iter(0..32u64).into_array();
+        let dtype = array.dtype().clone();
+        let (mut ptr, eof) = SequenceId::root().split();
+        let input = async_stream::stream! {
+            yield Ok((ptr.advance(), array));
+            assert_eq!(tracker.pending_bytes(), 32 * 8);
+        };
+        let layout = CdcRepartitionStrategy::new(FlatLayoutStrategy::default(), test_options())
+            .write_stream(
+                LayoutWriterContext::with_backpressure(ArrayContext::empty(), backpressure.clone()),
+                Arc::new(TestSegments::default()),
+                SequentialStreamAdapter::new(dtype, input).sendable(),
+                eof,
+                &session,
+            )
+            .await?;
+        assert_eq!(layout.row_count(), 32);
+        assert_eq!(backpressure.pending_bytes(), 0);
+        Ok(())
+    })
 }
 
 #[test]

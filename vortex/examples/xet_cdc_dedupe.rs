@@ -8,8 +8,8 @@
 //! Xet-backed storage (e.g. the Hugging Face Hub) splits every uploaded file into ~64 KiB
 //! chunks with a GEAR rolling hash and stores each distinct chunk once. This example writes a
 //! dataset, derives edited versions of it (append / insert / delete / update), writes each
-//! version with both strategies, and reports how many of the new file's Xet chunks already
-//! exist in the previous version — i.e. how many bytes an upload would actually transfer.
+//! version with both strategies, and reports the total size of distinct Xet chunks an upload
+//! would need to add to the previous version.
 //!
 //! Run with: cargo run --release --example xet_cdc_dedupe
 //!
@@ -250,6 +250,7 @@ async fn main() -> anyhow::Result<()> {
         let started = Instant::now();
         let (v1, v1_column_sizes) = write_file(&session, cdc, &base).await?;
         let write_secs = started.elapsed().as_secs_f64();
+        let v1_set = chunk_set(&v1);
 
         // Sanity: the written file must read back with the right number of rows.
         let row_count = session
@@ -272,13 +273,14 @@ async fn main() -> anyhow::Result<()> {
                 fs::write(format!("{dir}/{writer_name}_v2_{tag}.vortex"), &v2)?;
             }
 
-            let v1_set = chunk_set(&v1);
             let v2_set = chunk_set(&v2);
             let v2_map = chunk_map(&v2, &v1_set);
             let v1_map = chunk_map(&v1, &v2_set);
 
-            let new_bytes = v2_map.total_bytes - v2_map.shared_bytes;
-            let dedup_pct = 100.0 * v2_map.shared_bytes as f64 / v2_map.total_bytes as f64;
+            // Multiple occurrences of a new chunk require a single upload.
+            let new_bytes: usize = v2_set.difference(&v1_set).map(|chunk| chunk.len()).sum();
+            let dedup_pct =
+                100.0 * (v2_map.total_bytes - new_bytes) as f64 / v2_map.total_bytes as f64;
             println!(
                 "{:<10} {:<18} {:>7.1}MB {:>7.1}MB {:>10.2}MB {:>9.1}%",
                 writer_name,

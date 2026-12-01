@@ -14,8 +14,7 @@
 //! file, but it cannot see through re-encoded data: it only deduplicates ranges that are
 //! byte-identical between two files.
 //!
-//! Vortex compresses each chunk of a column independently and deterministically, so two files
-//! that contain an identical *logical* chunk of a column produce identical bytes for that chunk.
+//! Compressing each chunk of a column independently lets unchanged chunks produce reusable bytes.
 //! The default write strategy, however, cuts columns into fixed row-count blocks
 //! (multiples of 8192 rows). Inserting or deleting a single row therefore shifts the contents of
 //! every downstream block by one row, every block after the edit re-encodes differently, and
@@ -25,8 +24,7 @@
 //! a rolling hash over the *logical values* of the column, the same trick Parquet's
 //! `use_content_defined_chunking` writer option applies to data pages. After an insert, delete,
 //! or localized edit, the boundary positions re-synchronize with the surrounding content within
-//! roughly one chunk, so all other chunks re-encode to byte-identical segments that Xet's
-//! byte-level chunker can deduplicate.
+//! roughly one chunk on typical data, so Xet can reuse encoded segments beyond the edit.
 //!
 //! # How boundaries are chosen
 //!
@@ -42,8 +40,8 @@
 //! after the first row that takes it to
 //! [`max_chunk_bytes`](ContentDefinedChunkingOptions::max_chunk_bytes).
 //!
-//! Chunk size budgets are measured in *serialized value bytes* (a deterministic function of the
-//! logical content), not encoded on-disk bytes.
+//! Chunk size budgets use serialized value widths. Each row costs at least one byte so even
+//! zero-width types reach the maximum.
 //!
 //! [Xet chunking spec]: https://huggingface.co/docs/xet/chunking
 
@@ -62,6 +60,9 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::VarBinViewArray;
+use vortex_array::builders::ArrayBuilder;
+use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -73,6 +74,7 @@ use self::digest::row_digests;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
+use crate::layouts::repartition::exact_size;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -90,7 +92,7 @@ pub struct ContentDefinedChunkingOptions {
     pub max_chunk_bytes: u64,
     /// The number of leading bits of the rolling hash that must all be zero after a row for a
     /// chunk to end there, so candidates appear roughly every `2^boundary_mask_bits` rows; the
-    /// byte budgets above then clamp chunks into `[min_chunk_bytes, max_chunk_bytes]`.
+    /// byte budgets above limit which candidates are accepted.
     pub boundary_mask_bits: u32,
 }
 
@@ -130,12 +132,6 @@ impl ContentDefinedChunkingOptions {
     }
 
     fn boundary_mask(&self) -> u64 {
-        if self.boundary_mask_bits == 0 || self.boundary_mask_bits > 63 {
-            vortex_panic!(
-                "boundary_mask_bits must be in 1..=63, got {}",
-                self.boundary_mask_bits
-            );
-        }
         u64::MAX << (64 - self.boundary_mask_bits)
     }
 }
@@ -144,9 +140,8 @@ impl ContentDefinedChunkingOptions {
 ///
 /// **Unstable / experimental**: see the [module docs](self) for the motivation and algorithm.
 ///
-/// Identical runs of rows produce identical boundary decisions no matter where they appear in
-/// the stream, so files written from edited versions of the same data share most of their
-/// chunks, and therefore most of their bytes.
+/// Once the rolling hash and size limits select a common boundary after an edit, subsequent
+/// unchanged rows produce the same cuts.
 #[derive(Clone)]
 pub struct CdcRepartitionStrategy {
     child: Arc<dyn LayoutStrategy>,
@@ -161,15 +156,7 @@ impl CdcRepartitionStrategy {
     /// If the options are inconsistent (`min_chunk_bytes >= max_chunk_bytes`, or
     /// `boundary_mask_bits` outside `1..=63`).
     pub fn new<S: LayoutStrategy>(child: S, options: ContentDefinedChunkingOptions) -> Self {
-        if options.min_chunk_bytes >= options.max_chunk_bytes {
-            vortex_panic!(
-                "min_chunk_bytes ({}) must be smaller than max_chunk_bytes ({})",
-                options.min_chunk_bytes,
-                options.max_chunk_bytes
-            );
-        }
-        // Force mask validation eagerly so misconfiguration fails at strategy construction.
-        let _ = options.boundary_mask();
+        options.validate().unwrap_or_else(|err| vortex_panic!(err));
         Self {
             child: Arc::new(child),
             options,
@@ -191,6 +178,8 @@ impl LayoutStrategy for CdcRepartitionStrategy {
         let dtype_clone = dtype.clone();
         let options = self.options.clone();
         let cdc_session = session.clone();
+        let ctx = ctx.with_child_scope();
+        let backpressure = ctx.backpressure().clone();
 
         let repartitioned_stream = try_stream! {
             let stream = stream.peekable();
@@ -200,29 +189,36 @@ impl LayoutStrategy for CdcRepartitionStrategy {
             let mut cutter = RollingCutter::new(&options);
             // Canonical slices accumulated since the previous emitted boundary.
             let mut pending: Vec<ArrayRef> = Vec::new();
+            let mut reservations = Vec::new();
 
             while let Some(chunk) = stream.as_mut().next().await {
                 let (sequence_id, chunk) = chunk?;
                 let mut sequence_pointer = sequence_id.descend();
 
                 let canonical = chunk.execute::<Canonical>(&mut exec_ctx)?;
-                let digests = row_digests(&canonical, &mut exec_ctx)?;
+                let cuts = cutter.process_rows(&row_digests(&canonical, &mut exec_ctx)?);
                 let canonical = canonical.into_array();
 
                 let mut start = 0;
-                for cut in cutter.process_rows(&digests) {
+                for cut in cuts {
                     pending.push(canonical.slice(start..cut)?);
                     start = cut;
                     let block = take_block(&mut pending, &dtype_clone, &mut exec_ctx)?;
                     yield (sequence_pointer.advance(), block);
+                    reservations.clear();
                 }
                 if start < canonical.len() {
-                    pending.push(canonical.slice(start..canonical.len())?);
+                    let tail = canonical.slice(start..canonical.len())?;
+                    // Keep retained tails in the file size estimate while awaiting more input.
+                    let size = exact_size(&tail, &mut exec_ctx)?;
+                    reservations.push(backpressure.reserve_pending(size));
+                    pending.push(tail);
                 }
 
                 if stream.as_mut().peek().await.is_none() && !pending.is_empty() {
                     let block = take_block(&mut pending, &dtype_clone, &mut exec_ctx)?;
                     yield (sequence_pointer.advance(), block);
+                    reservations.clear();
                 }
             }
         };
@@ -245,6 +241,26 @@ fn take_block(
     dtype: &DType,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    if matches!(dtype, DType::Binary(_) | DType::Utf8(_)) {
+        // Views can point outside a cut or into several source batches. Pack the values in
+        // row order so the compressor sees the same bytes for the same block in either case.
+        let len = pending.iter().map(|part| part.len()).sum();
+        let mut builder =
+            VarBinViewBuilder::with_capacity_in(dtype.clone(), len, ctx.allocator().clone());
+        for part in pending.drain(..) {
+            let array = part.execute::<VarBinViewArray>(ctx)?;
+            let valid = array.validity()?.execute_mask(array.len(), ctx)?;
+            let views = array.resolved_views();
+            for row in 0..array.len() {
+                if valid.value(row) {
+                    builder.append_value(views.bytes(row));
+                } else {
+                    builder.append_null();
+                }
+            }
+        }
+        return Ok(builder.finish_into_varbinview().into_array());
+    }
     Ok(ChunkedArray::try_new(pending.drain(..), dtype.clone())?
         .into_array()
         .execute::<Canonical>(ctx)?
@@ -277,7 +293,7 @@ impl RollingCutter {
         let mut cuts = Vec::new();
         for (row, digest) in rows.iter().enumerate() {
             self.hasher.update(&digest.hash.to_le_bytes());
-            self.serialized_bytes += digest.width;
+            self.serialized_bytes = self.serialized_bytes.saturating_add(digest.width.max(1));
             if self.serialized_bytes >= self.max_chunk_bytes
                 || (self.serialized_bytes >= self.min_chunk_bytes
                     && self.hasher.is_match(self.boundary_mask))

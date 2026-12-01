@@ -4271,14 +4271,15 @@ async fn test_content_defined_chunking_roundtrip() -> VortexResult<()> {
         z ^ (z >> 27)
     };
     let ids = PrimitiveArray::from_iter((0..len).map(|i| i as u64));
-    let values = PrimitiveArray::from_iter((0..len).map(|i| f64::from_bits(mix(i) | (1023 << 52))));
+    let values =
+        PrimitiveArray::from_iter((0..len).map(|i| f64::from_bits((mix(i) >> 12) | (1023 << 52))));
     let names = VarBinViewArray::from_iter_str((0..len).map(|i| format!("user-{}", mix(i) % 1000)));
     let st = StructArray::from_fields(&[
         ("id", ids.into_array()),
         ("value", values.into_array()),
         ("name", names.into_array()),
     ])?;
-    let expected = st.clone();
+    let expected = st.clone().into_array();
 
     let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
         .with_data_strategy(ContentDefinedChunkingOptions {
@@ -4296,20 +4297,8 @@ async fn test_content_defined_chunking_roundtrip() -> VortexResult<()> {
         .await?;
 
     let file = SESSION.open_options().open_buffer(buf)?;
-    let actual = file
-        .scan()?
-        .into_array_stream()?
-        .read_all()
-        .await?
-        .execute::<StructArray>(&mut ctx)?;
-
-    assert_eq!(actual.len(), len);
-    for (field, expected_field) in actual
-        .iter_unmasked_fields()
-        .zip(expected.iter_unmasked_fields())
-    {
-        assert_arrays_eq!(field.clone(), expected_field.clone(), &mut ctx);
-    }
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, expected, &mut ctx);
 
     // Zone maps are written over fixed row blocks even though the data chunks are
     // content-defined: a pruning filter over the sorted id column must still read correctly.
@@ -4320,7 +4309,7 @@ async fn test_content_defined_chunking_roundtrip() -> VortexResult<()> {
         .into_array_stream()?
         .read_all()
         .await?;
-    assert_eq!(filtered.len(), 1000);
+    assert_arrays_eq!(filtered, expected.slice(len - 1000..len)?, &mut ctx);
     Ok(())
 }
 

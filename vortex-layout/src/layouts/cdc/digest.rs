@@ -328,20 +328,20 @@ fn nested_digests(
 }
 
 /// Read an offsets or sizes array into element indices.
-// The macro covers every integer width, including the signed and 64-bit ones whose conversion
-// really can fail, so the conversion stays fallible for the narrow arms too.
-#[allow(clippy::unnecessary_fallible_conversions)]
 fn to_indices(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<usize>> {
     let array = array.clone().execute::<PrimitiveArray>(ctx)?;
-    match_each_integer_ptype!(array.ptype(), |P| {
-        array
-            .as_slice::<P>()
-            .iter()
-            .map(|index| {
-                usize::try_from(*index).map_err(|_| vortex_err!("list index does not fit usize"))
-            })
-            .collect()
-    })
+    match_each_integer_ptype!(array.ptype(), |P| collect_indices(array.as_slice::<P>()))
+}
+
+fn collect_indices<P: Copy + TryInto<usize>>(values: &[P]) -> VortexResult<Vec<usize>> {
+    values
+        .iter()
+        .map(|&index| {
+            index
+                .try_into()
+                .map_err(|_| vortex_err!("list index does not fit usize"))
+        })
+        .collect()
 }
 
 /// A [`Hasher`] that folds written bytes into a whitened digest, so values with no flat buffer
