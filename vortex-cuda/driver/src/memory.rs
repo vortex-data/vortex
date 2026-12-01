@@ -824,15 +824,27 @@ fn access<'a>(
 /// Keeps the device memory traits implemented only here: copies trust their lengths and access
 /// tracking for memory safety.
 mod sealed {
-    pub trait Sealed {}
+    // Keep the seal non-generic so Rust can still rule out downstream implementations
+    // for a given self type during coherence checks. See rust-lang/rust#165474.
+    pub trait Sealed {
+        type DeviceSliceElement;
+    }
 }
 
-impl<T> sealed::Sealed for CudaSlice<T> {}
-impl<T> sealed::Sealed for CudaView<'_, T> {}
-impl<T> sealed::Sealed for CudaViewMut<'_, T> {}
+impl<T> sealed::Sealed for CudaSlice<T> {
+    type DeviceSliceElement = T;
+}
+
+impl<T> sealed::Sealed for CudaView<'_, T> {
+    type DeviceSliceElement = T;
+}
+
+impl<T> sealed::Sealed for CudaViewMut<'_, T> {
+    type DeviceSliceElement = T;
+}
 
 /// Device memory with a length and an allocation stream.
-pub trait DeviceSlice<T>: sealed::Sealed {
+pub trait DeviceSlice<T>: sealed::Sealed<DeviceSliceElement = T> {
     /// The number of elements.
     fn len(&self) -> usize;
 
@@ -1411,6 +1423,15 @@ mod tests {
 
     use super::*;
     use crate::tests::capture_logs;
+
+    #[test]
+    fn test_device_slice_seal_binds_element_type() {
+        fn element_identity<T, D: DeviceSlice<T>>(element: D::DeviceSliceElement) -> T {
+            element
+        }
+
+        assert_eq!(element_identity::<_, CudaSlice<u32>>(42), 42);
+    }
 
     #[test]
     fn finish_returns_error_without_logging_or_retrying_on_drop() {
