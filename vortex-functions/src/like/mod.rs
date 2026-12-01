@@ -50,11 +50,10 @@ use vortex_session::registry::CachedId;
 
 /// Registers [`Like`] and its rule for dictionary-encoded arrays.
 pub(crate) fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(Like);
+    session.register_scalar_fn(Like);
     session
         .kernels()
         .register_reduce_parent_rule(Like, Dict, const { &LikeReduceAdaptor(Dict) });
-    session.kernels().register_scalar_fn_supports(Like);
 }
 
 /// Options for SQL LIKE function

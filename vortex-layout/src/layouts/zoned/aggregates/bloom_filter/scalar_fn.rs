@@ -333,7 +333,7 @@ mod tests {
 
     fn register(session: &VortexSession, options: BloomOptions) {
         session.aggregate_fns().register(BloomFilter);
-        session.scalar_fns().register(BloomContains);
+        session.register_scalar_fn(BloomContains);
         session.stats().register_rewrite(BloomEqRewrite { options });
     }
 

@@ -10,6 +10,7 @@ use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 use vortex_session::registry::Id;
 
+use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::scalar_fn::ScalarFnPluginRef;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::builtin::boolean::Boolean;
@@ -85,5 +86,47 @@ pub trait ScalarFnSessionExt: SessionExt {
     fn scalar_fns(&self) -> SessionGuard<'_, ScalarFnSession> {
         self.get::<ScalarFnSession>()
     }
+
+    /// Registers a scalar function in both the vtable registry and kernel support map.
+    ///
+    /// Prefer this over calling [`ScalarFnSession::register`] and
+    /// [`ArrayKernels::register_scalar_fn_supports`] separately.
+    ///
+    /// [`ArrayKernels::register_scalar_fn_supports`]: crate::optimizer::kernels::ArrayKernels::register_scalar_fn_supports
+    fn register_scalar_fn<V: ScalarFnVTable>(&self, vtable: V) {
+        self.scalar_fns().register(vtable.clone());
+        self.kernels().register_scalar_fn_supports(vtable);
+    }
 }
 impl<S: SessionExt> ScalarFnSessionExt for S {}
+
+#[cfg(test)]
+mod tests {
+    use vortex_session::VortexSession;
+
+    use super::ScalarFnSession;
+    use super::ScalarFnSessionExt;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
+    use crate::optimizer::kernels::ArrayKernelsExt;
+    use crate::optimizer::kernels::KernelSession;
+    use crate::scalar_fn::EmptyOptions;
+    use crate::scalar_fn::ScalarFnVTable;
+    use crate::scalar_fn::ScalarFnVTableExt;
+    use crate::scalar_fn::builtin::not::Not;
+
+    #[test]
+    fn register_scalar_fn_registers_vtable_and_supports() {
+        let session = VortexSession::empty()
+            .with::<ScalarFnSession>()
+            .with::<KernelSession>();
+
+        session.register_scalar_fn(Not);
+
+        assert!(session.scalar_fns().registry().get(&Not.id()).is_some());
+        assert!(session.kernels().supports(
+            &Not.bind(EmptyOptions),
+            &[DType::Bool(Nullability::NonNullable)],
+        ));
+    }
+}

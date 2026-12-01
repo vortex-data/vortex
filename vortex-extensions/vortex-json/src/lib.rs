@@ -30,7 +30,7 @@ use vortex_session::VortexSession;
 pub fn initialize(session: &VortexSession) {
     session.dtypes().register(Json);
     session.arrow().register_extension(Json);
-    session.scalar_fns().register(JsonToVariant);
+    session.register_scalar_fn(JsonToVariant);
 
     // JSON is an opt-in durable dtype, so it belongs to an independently enabled edition family.
     // `initialize` is idempotent, hence the guard around declaration registration.
