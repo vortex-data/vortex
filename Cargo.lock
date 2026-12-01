@@ -11593,6 +11593,7 @@ dependencies = [
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
+ "vortex-sparse",
 ]
 
 [[package]]
@@ -12171,6 +12172,7 @@ dependencies = [
  "mimalloc",
  "pco",
  "prost 0.14.6",
+ "rand 0.10.4",
  "rstest",
  "vortex-array",
  "vortex-arrow",
@@ -12178,6 +12180,7 @@ dependencies = [
  "vortex-error",
  "vortex-mask",
  "vortex-session",
+ "vortex-zigzag",
 ]
 
 [[package]]
