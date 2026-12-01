@@ -180,7 +180,7 @@ jobs:
               cargo codspeed build --locked ${{ steps.shard.outputs.build-args }} --profile bench
           - name: Run benchmarks
             if: steps.shard.outputs.active == 'true'
-            uses: CodSpeedHQ/action@78102a468f96d8e0ccb92d0ec49425753fc42062  # v5
+            uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f  # v5.6.3
             env:
               # codspeed-divan-compat 6 runs each benchmark in a new process by default. Simulation
               # measures one iteration without warmup, so each benchmark then also pays for a cold
@@ -261,7 +261,7 @@ jobs:
               cd vortex-python
               uv run --all-packages --no-sync python -m benchmark.data "$VORTEX_BENCH_DATA_DIR"
           - name: Run benchmarks
-            uses: CodSpeedHQ/action@78102a468f96d8e0ccb92d0ec49425753fc42062  # v5
+            uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f  # v5.6.3
             env:
               VORTEX_BENCH_DATA_DIR: ${{ runner.temp }}/vortex-bench-data
               # Drive scans on the calling thread. Background workers wake every 100 ms to check
@@ -441,7 +441,7 @@ jobs:
       # component only exists because `#[cpu_features]` puts it there: an untagged benchmark has one
       # component fewer and cannot match, whatever it is called.
       - name: Run benchmarks
-        uses: CodSpeedHQ/action@78102a468f96d8e0ccb92d0ec49425753fc42062  # v5
+        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f  # v5.6.3
         env:
           # Use more samples to reduce noise between walltime runs.
           DIVAN_SAMPLE_COUNT: "1000"
@@ -550,7 +550,7 @@ jobs:
       - name: Restore executable permissions
         run: find target/codspeed -type f -exec chmod +x {} +
       - name: Run benchmarks
-        uses: CodSpeedHQ/action@78102a468f96d8e0ccb92d0ec49425753fc42062  # v5
+        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f  # v5.6.3
         env:
           CARGO_MANIFEST_DIR: ${{ github.workspace }}/vortex-cuda
         with:
