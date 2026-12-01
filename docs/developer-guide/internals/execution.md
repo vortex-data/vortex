@@ -210,12 +210,13 @@ execute_until<M>(root):
     │     restore builder, │
     │     loop             ▼
     │         ┌────────────────────────────────────────────┐
-    │         │ Step 2a: execute_parent_for_child(         │
-    │         │            stack.top.parent_array,         │
-    │         │            current_array )                 │
-    │         │ lookup session kernels by key:             │
-    │         │   (parent.encoding_id(),                   │
-    │         │    child.encoding_id())                    │
+    │         │ Step 2a: if stack.top exists and           │
+    │         │   stack.top.parent_builder is None and     │
+    │         │   kernels exist for (parent, child):       │
+    │         │   reattach child into parent               │
+    │         │   execute_parent_for_child(parent, child)  │
+    │         │   - Some -> pop, inherit stats, replace    │
+    │         │   - None -> detach child again             │
     │         ├────────────┬───────────────────────────────┘
     │         │ Some       │ None
     │         │            │
@@ -253,9 +254,12 @@ execute_until<M>(root):
     └──────────────────────────────────────────────────────
 ```
 
-Step 2a and Step 2b are skipped while `current_builder` is active. `AppendChild` partially
-consumes `current_array`: some slots already live in the builder, so a parent rewrite would
-observe inconsistent state and could discard accumulated builder data.
+Step 2a is skipped while a builder is active on either `current_array` or `stack.top`, and Step 2b
+is skipped while `current_builder` is active. `AppendChild` partially consumes an array: some slots
+already live in the builder, so a parent rewrite would observe inconsistent state and could lose or
+duplicate accumulated builder data. When Step 2a probes registered kernels, it temporarily reattaches
+`current_array` into `stack.top.parent_array` so kernels never observe a detached `None` slot, and
+detaches it again if all kernels decline.
 
 Both Step 2a and Step 2b route through `execute_parent_for_child`, which looks up
 `(parent.encoding_id(), child.encoding_id())` in the session kernel snapshot.
