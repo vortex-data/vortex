@@ -7,6 +7,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
+use crate::ArrayRef;
 use crate::array::ArrayData;
 use crate::array::ArrayId;
 use crate::array::VTable;
@@ -48,6 +49,19 @@ impl ArrayDataRef {
     /// Returns the encoding's data, erased.
     pub fn data_any(&self) -> &dyn Any {
         self.0.data_any()
+    }
+}
+
+/// An array's own vtable and data. See [`ArrayRef::array_data`](crate::ArrayRef::array_data).
+impl From<&ArrayRef> for ArrayDataRef {
+    fn from(array: &ArrayRef) -> Self {
+        array.array_data()
+    }
+}
+
+impl<V: VTable> From<ArrayData<V>> for ArrayDataRef {
+    fn from(data: ArrayData<V>) -> Self {
+        data.erased()
     }
 }
 

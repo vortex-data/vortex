@@ -30,6 +30,10 @@ use vortex_session::VortexSession;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+/// Rows in the posting list: eight 1,024-row blocks, enough for block fusion to apply while
+/// keeping one iteration under CodSpeed's 1 ms budget.
+const LEN: usize = 8_192;
+
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     vortex_elias_fano::initialize(&session);
@@ -48,7 +52,7 @@ fn packed_postings(bencher: Bencher) {
     let mut ctx = SESSION.create_execution_ctx();
     let mut rng = StdRng::seed_from_u64(42);
     let mut id = 0u32;
-    let plain = PrimitiveArray::from_iter((0..65_536).map(|_| {
+    let plain = PrimitiveArray::from_iter((0..LEN).map(|_| {
         id += rng.random_range(1..32);
         id
     }));
