@@ -131,3 +131,38 @@ fn filter_unit_decodes_compact_column_once(
 
     Ok(())
 }
+
+/// Evaluates `filter` over the rows of `array` that `mask` keeps, as the flat reader does when
+/// the incoming mask is sparse.
+fn evaluate_sparse(
+    session: &VortexSession,
+    array: &ArrayRef,
+    filter: &Expression,
+    mask: &Mask,
+) -> VortexResult<Mask> {
+    let bound = filter.bind(array.dtype())?;
+    array
+        .filter(mask.clone())?
+        .apply_bound(&bound)?
+        .fill_null(false)?
+        .execute::<Mask>(&mut session.create_execution_ctx())
+}
+
+#[rstest]
+#[case::compact_strings(strings(), string_conjuncts())]
+#[case::compact_integers(integers(), integer_conjuncts())]
+fn sparse_filter_unit_decodes_compact_column_once(
+    #[case] array: ArrayRef,
+    #[case] conjuncts: [Expression; 2],
+) -> VortexResult<()> {
+    let session = VortexSession::default();
+    let compressed = compact(&session, &array)?;
+    let unit = vortex::expr::and_collect(conjuncts.iter().cloned()).expect("two conjuncts");
+    let mask = Mask::from_indices(ROWS, (0..ROWS).step_by(10));
+
+    let (actual, stats) = cache_activity(|| evaluate_sparse(&session, &compressed, &unit, &mask));
+    assert_eq!(stats.hits, 1, "{stats:?}");
+    let expected = evaluate_sparse(&session, &array, &unit, &mask)?;
+    assert_eq!(actual?, expected);
+    Ok(())
+}

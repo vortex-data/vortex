@@ -154,11 +154,11 @@ impl LayoutReader for FlatReader {
 
             let mask_density = mask.density();
             let array_mask = if mask_density < EXPR_EVAL_THRESHOLD {
-                // We have the choice to apply the filter or the expression first, we apply the
-                // expression first so that it can try pushing down itself and then the filter
-                // after this.
-                let array = array.apply_bound(&expr)?;
+                // Filter before applying the expression, so the conjuncts of a filter unit share
+                // one filtered column and its canonical form is cached across them. Applying the
+                // expression first would push a separate filter into each conjunct.
                 let array = array.filter(mask.clone())?;
+                let array = array.apply_bound(&expr)?;
                 let mut ctx = session.create_execution_ctx();
                 let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
 
