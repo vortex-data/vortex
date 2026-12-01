@@ -14,6 +14,17 @@ public final class NativeWriter {
 
     private NativeWriter() {}
 
+    /** Open a file writer with the default chunking strategy. */
+    public static long create(
+            long sessionPointer,
+            String uri,
+            long arrowSchemaAddress,
+            Map<String, String> options,
+            Map<String, byte[]> metadata,
+            boolean compact) {
+        return createWithOptions(sessionPointer, uri, arrowSchemaAddress, options, metadata, compact, false);
+    }
+
     /**
      * Open a writer at {@code uri} that accepts batches matching the Arrow schema at {@code arrowSchemaAddress}.
      *
@@ -21,7 +32,7 @@ public final class NativeWriter {
      * @param compact write with the compact strategy, which prefers a smaller file over read throughput
      * @param contentDefinedChunking partition columns at content-defined boundaries for deduplication
      */
-    public static native long create(
+    public static native long createWithOptions(
             long sessionPointer,
             String uri,
             long arrowSchemaAddress,
@@ -29,6 +40,16 @@ public final class NativeWriter {
             Map<String, byte[]> metadata,
             boolean compact,
             boolean contentDefinedChunking);
+
+    /** Open a stream writer with the default chunking strategy. */
+    public static long createStream(
+            long sessionPointer,
+            Object writable,
+            long arrowSchemaAddress,
+            Map<String, byte[]> metadata,
+            boolean compact) {
+        return createStreamWithOptions(sessionPointer, writable, arrowSchemaAddress, metadata, compact, false);
+    }
 
     /**
      * Open a writer that streams the file into a caller-provided {@link dev.vortex.io.NativeWritable}. The native side
@@ -38,7 +59,7 @@ public final class NativeWriter {
      * @param compact write with the compact strategy, which prefers a smaller file over read throughput
      * @param contentDefinedChunking partition columns at content-defined boundaries for deduplication
      */
-    public static native long createStream(
+    public static native long createStreamWithOptions(
             long sessionPointer,
             Object writable,
             long arrowSchemaAddress,

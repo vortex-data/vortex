@@ -120,7 +120,6 @@ public final class IndependentBuffersTest {
                     ffiSchema.memoryAddress(),
                     Map.of(),
                     Map.of(),
-                    false,
                     false);
             try {
                 Data.exportVectorSchemaRoot(allocator, root, null, array);

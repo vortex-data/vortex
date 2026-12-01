@@ -309,7 +309,7 @@ fn write_summary_to_java<'local>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
+pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createWithOptions(
     mut env: EnvUnowned,
     _class: JClass,
     session_ptr: jlong,
@@ -376,7 +376,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
 /// driving the write task. The Java caller owns the underlying stream and must close
 /// it after `NativeWriter.close` returns; the native side only flushes.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
+pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStreamWithOptions(
     mut env: EnvUnowned,
     _class: JClass,
     session_ptr: jlong,

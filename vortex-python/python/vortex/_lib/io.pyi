@@ -48,11 +48,11 @@ class VortexWriteOptions:
         max_chunk_bytes: int | None = None,
         boundary_mask_bits: int | None = None,
     ) -> VortexWriteOptions: ...
-    @staticmethod
     def write(
+        self,
         iter: IntoArrayIterator,
         path: str,
         *,
         store: ObjectStore | None = None,
-    ) -> VortexWriteOptions: ...
+    ) -> None: ...
     def write_to(self, iter: IntoArrayIterator, output: _BinaryOutput) -> None: ...

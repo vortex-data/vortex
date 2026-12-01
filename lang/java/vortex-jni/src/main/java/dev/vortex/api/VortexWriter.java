@@ -194,7 +194,7 @@ public final class VortexWriter implements AutoCloseable {
                 final long pointer;
                 try {
                     pointer = uri != null
-                            ? NativeWriter.create(
+                            ? NativeWriter.createWithOptions(
                                     session.nativePointer(),
                                     uri,
                                     ffi.memoryAddress(),
@@ -202,7 +202,7 @@ public final class VortexWriter implements AutoCloseable {
                                     metadata,
                                     compact,
                                     contentDefinedChunking)
-                            : NativeWriter.createStream(
+                            : NativeWriter.createStreamWithOptions(
                                     session.nativePointer(),
                                     writable,
                                     ffi.memoryAddress(),
