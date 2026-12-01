@@ -164,16 +164,18 @@ impl LayoutStrategy for ZonedStrategy {
             }
         }
 
-        // Aggregate before forwarding chunks so the data child can reuse cached statistics.
+        // Aggregate before forwarding chunks so the data child can reuse whole-chunk statistics.
         let compute_session = session.clone();
         let chunk_zone_map = zone_map.clone();
-        let mut chunk_start = 0;
+        let mut next_chunk_start = 0;
+
         let stream = stream
             .map(move |item| {
-                // This runs in stream order, so each chunk knows the row it starts at.
-                let start = chunk_start;
+                // Assign offsets before spawning CPU tasks, while chunks are still in stream order.
+                let chunk_start = next_chunk_start;
+
                 if let Ok((_, chunk)) = &item {
-                    chunk_start += chunk.len();
+                    next_chunk_start += chunk.len();
                 }
 
                 let zone_map = chunk_zone_map.clone();
@@ -181,19 +183,21 @@ impl LayoutStrategy for ZonedStrategy {
 
                 session.handle().spawn_cpu(move || {
                     let (sequence_id, chunk) = item?;
+
                     let aggregates = zone_map.aggregate_chunk(
                         &chunk,
-                        start,
+                        chunk_start,
                         &mut session.create_execution_ctx(),
                     )?;
+
                     Ok::<_, VortexError>((sequence_id, chunk, aggregates))
                 })
             })
             .buffered(self.options.concurrency.get());
 
-        // Accumulate zone stats in stream order so the auxiliary table stays aligned with the
-        // data child.
+        // `buffered` preserves input order even when CPU tasks finish out of order.
         let merge_zone_map = zone_map.clone();
+
         let stream = SequentialStreamAdapter::new(
             dtype,
             stream.map(move |item| {
@@ -219,9 +223,8 @@ impl LayoutStrategy for ZonedStrategy {
             .await?;
 
         let mut exec_ctx = session.create_execution_ctx();
+
         let Some((zone_table, aggregate_fns)) = zone_map.finish(&mut exec_ctx)? else {
-            // If we have no stats (e.g. the DType doesn't support them), then we just return the
-            // child layout.
             return Ok(data_layout);
         };
 
