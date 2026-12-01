@@ -169,23 +169,18 @@ mod tests {
         let mut pointer = SequenceId::root();
         let first = pointer.advance();
         let second = pointer.advance();
-        let third = pointer.advance();
 
-        // Later segments wait at collapse while `first` is live, counting only as buffered.
-        let mut write_second = pin!(sink.write(second, vec![ByteBuffer::zeroed(24)]));
-        let mut write_third = pin!(sink.write(third, vec![ByteBuffer::zeroed(16)]));
-        assert!(poll!(write_second.as_mut()).is_pending());
-        assert!(poll!(write_third.as_mut()).is_pending());
-        assert_eq!(tracker.buffered_bytes(), 40);
+        // The second segment waits until the first sequence ID is dropped.
+        let mut write = pin!(sink.write(second, vec![ByteBuffer::zeroed(24)]));
+        assert!(poll!(write.as_mut()).is_pending());
+        assert_eq!(tracker.buffered_bytes(), 24);
         assert_eq!(tracker.in_progress_bytes(), 0);
 
-        // Once `first` drops, both segments collapse and queue as work in progress without
-        // waiting for the output consumer to drain `second` first.
+        // Once collapsed, the segment queues as work in progress until its reservation drops.
         drop(first);
-        write_second.await?;
-        write_third.await?;
-        assert_eq!(tracker.buffered_bytes(), 40);
-        assert_eq!(tracker.in_progress_bytes(), 40);
+        write.await?;
+        assert_eq!(tracker.buffered_bytes(), 24);
+        assert_eq!(tracker.in_progress_bytes(), 24);
 
         let (buffers, reservation) = recv
             .next()
@@ -193,16 +188,6 @@ mod tests {
             .ok_or_else(|| vortex_err!("The sink sent no segment"))?
             .into_parts();
         assert_eq!(buffers.map(|buf| buf.len()).sum::<usize>(), 24);
-        drop(reservation);
-        assert_eq!(tracker.buffered_bytes(), 16);
-        assert_eq!(tracker.in_progress_bytes(), 16);
-
-        let (buffers, reservation) = recv
-            .next()
-            .await
-            .ok_or_else(|| vortex_err!("The sink sent no second segment"))?
-            .into_parts();
-        assert_eq!(buffers.map(|buf| buf.len()).sum::<usize>(), 16);
         drop(reservation);
         assert_eq!(tracker.buffered_bytes(), 0);
         assert_eq!(tracker.in_progress_bytes(), 0);

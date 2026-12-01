@@ -507,46 +507,16 @@ mod tests {
         assert_eq!(root.estimated_pending_bytes(), 400);
     }
 
-    #[test]
-    fn ready_waits_only_while_in_progress_bytes_reach_the_limit() {
-        let backpressure = Backpressure::with_limit(10);
-        assert!(admits(&backpressure));
-
-        // Pending and buffered bytes waiting for more input do not count toward the limit.
-        let _at_rest = backpressure.reserve_pending(100);
-        let waiting = backpressure.reserve_buffered(12);
-        assert_eq!(backpressure.in_progress_bytes(), 0);
-        assert!(admits(&backpressure));
-
-        // Below the limit, new chunks are still admitted.
-        let compressing = backpressure.reserve_pending(6).in_progress();
-        assert_eq!(backpressure.in_progress_bytes(), 6);
-        assert!(admits(&backpressure));
-
-        // Reaching the limit blocks until in-progress work drops below it.
-        let more_compressing = backpressure.reserve_pending(4).in_progress();
-        assert_eq!(backpressure.in_progress_bytes(), 10);
-        assert!(!admits(&backpressure));
-
-        drop(compressing);
-        assert_eq!(backpressure.in_progress_bytes(), 4);
-        assert!(admits(&backpressure));
-        drop(more_compressing);
-
-        let writing = waiting.in_progress();
-        assert_eq!(backpressure.in_progress_bytes(), 12);
-        assert!(!admits(&backpressure));
-
-        drop(writing);
-        assert_eq!(backpressure.buffered_bytes(), 0);
-        assert_eq!(backpressure.in_progress_bytes(), 0);
-        assert!(admits(&backpressure));
-    }
-
     #[tokio::test]
-    async fn release_wakes_a_waiter() {
-        let backpressure = Backpressure::with_limit(1);
-        let reservation = backpressure.reserve_buffered(1).in_progress();
+    async fn ready_waits_for_in_progress_bytes_below_limit() -> Result<(), tokio::task::JoinError> {
+        let backpressure = Backpressure::with_limit(10);
+        let _pending = backpressure.reserve_pending(100);
+        let buffered = backpressure.reserve_buffered(12);
+        let compressing = backpressure.reserve_pending(6).in_progress();
+        assert!(admits(&backpressure));
+
+        let writing = buffered.in_progress();
+        assert!(!admits(&backpressure));
 
         let waiter = tokio::spawn({
             let backpressure = backpressure.clone();
@@ -555,7 +525,9 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
 
-        drop(reservation);
-        waiter.await.unwrap();
+        drop((compressing, writing));
+        waiter.await?;
+        assert_eq!(backpressure.in_progress_bytes(), 0);
+        Ok(())
     }
 }

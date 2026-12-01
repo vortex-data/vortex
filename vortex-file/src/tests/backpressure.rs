@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::io;
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures::poll;
 use rstest::rstest;
+use tokio::sync::Semaphore;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinArray;
@@ -16,6 +22,10 @@ use vortex_array::field_path;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
+use vortex_io::Backpressure;
+use vortex_io::IoBuf;
+use vortex_io::VortexWrite;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::layouts::buffered::BufferedStrategy;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
@@ -211,5 +221,73 @@ async fn estimated_size_tracks_compressed_output(
         estimate.abs_diff(size) <= size / 5,
         "estimate {estimate}, size {size}"
     );
+    Ok(())
+}
+
+struct GatedWrite(Arc<Semaphore>);
+
+impl VortexWrite for GatedWrite {
+    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
+        self.0.acquire().await.map_err(io::Error::other)?.forget();
+        Ok(buffer)
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn slow_sink_backpressures_pushes_and_limit_one_completes() -> VortexResult<()> {
+    let chunk = buffer![1u32, 2, 3, 4].into_array();
+    let budget = Backpressure::with_limit(1);
+    // One permit lets the magic bytes through; the first segment then waits in the sink.
+    let permits = Arc::new(Semaphore::new(1));
+    let mut writer = SESSION
+        .write_options()
+        .with_strategy(Arc::new(ChunkedLayoutStrategy::new(
+            FlatLayoutStrategy::default(),
+        )))
+        .with_backpressure(budget.clone())
+        .writer(GatedWrite(Arc::clone(&permits)), chunk.dtype().clone());
+
+    writer.push(chunk.clone()).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while budget.in_progress_bytes() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| vortex_err!("segment did not count as in progress"))?;
+
+    let mut ready = pin!(writer.ready());
+    assert!(poll!(ready.as_mut()).is_pending());
+    {
+        let mut second = pin!(writer.push(chunk));
+        assert!(poll!(second.as_mut()).is_pending());
+        permits.add_permits(16);
+        second.await?;
+    }
+    let (summary, _) = writer.finish().await?;
+    assert_eq!(summary.row_count(), 8);
+    assert_eq!(budget.in_progress_bytes(), 0);
+
+    // Buffered dictionary segments waiting for EOF must not deadlock under a 1-byte limit.
+    let dict = ChunkedArray::from_iter([dictionary_batch(0)?, dictionary_batch(1)?]).into_array();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(
+            WriteStrategyBuilder::from_session(&SESSION)
+                .with_data_block_target_bytes(Some(1))
+                .build(),
+        )
+        .with_backpressure(Backpressure::with_limit(1))
+        .write(&mut buf, dict.to_array_stream())
+        .await?;
     Ok(())
 }

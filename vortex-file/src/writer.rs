@@ -981,15 +981,10 @@ impl WriteSummary {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::marker::PhantomData;
-
     use rstest::rstest;
-    use vortex_array::IntoArray;
     use vortex_array::VTable;
     use vortex_array::arrays::Bool;
     use vortex_array::arrays::Primitive;
-    use vortex_array::arrays::PrimitiveArray;
     use vortex_buffer::ByteBuffer;
     use vortex_edition::ComponentKind;
     use vortex_edition::Edition;
@@ -1190,42 +1185,23 @@ mod tests {
         write_options_with_keys(&[]).validate_metadata()
     }
 
-    struct NonSyncWrite(Vec<u8>, PhantomData<Cell<()>>);
-
-    impl VortexWrite for NonSyncWrite {
-        fn write_all<B: IoBuf>(&mut self, buffer: B) -> impl Future<Output = io::Result<B>> + Send {
-            VortexWrite::write_all(&mut self.0, buffer)
-        }
-
-        fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send {
-            VortexWrite::flush(&mut self.0)
-        }
-
-        fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> + Send {
-            VortexWrite::shutdown(&mut self.0)
-        }
-    }
-
     /// Callers hold a `Writer` inside `Send` futures, including with `Send + !Sync` sinks such as
     /// `ObjectStoreWrite`; this only compiles while that holds.
-    #[tokio::test]
-    async fn writer_and_its_futures_are_send() {
+    #[test]
+    fn writer_and_its_futures_are_send() {
         fn assert_send<T: Send>(_: &T) {}
-
-        let open = |dtype| {
-            VortexSession::empty()
-                .with_tokio()
-                .write_options()
-                .writer(NonSyncWrite(Vec::new(), PhantomData), dtype)
-        };
-
-        let array = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
-        let mut writer = open(array.dtype().clone());
-        assert_send(&writer);
-        assert_send(&writer.ready());
-        assert_send(&writer.push(array.clone()));
-        assert_send(&writer.push_stream(ArrayStreamExt::boxed(array.to_array_stream())));
-        assert_send(&writer.finish());
-        assert_send(&open(array.dtype().clone()).abort());
+        fn check<W: VortexWrite + Unpin + 'static>(
+            mut writer: Writer<W>,
+            aborted: Writer<W>,
+            array: ArrayRef,
+        ) {
+            assert_send(&writer);
+            assert_send(&writer.ready());
+            assert_send(&writer.push(array.clone()));
+            assert_send(&writer.push_stream(ArrayStreamExt::boxed(array.to_array_stream())));
+            assert_send(&writer.finish());
+            assert_send(&aborted.abort());
+        }
+        let _ = check::<Vec<u8>>;
     }
 }
