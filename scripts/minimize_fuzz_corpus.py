@@ -83,6 +83,17 @@ def shard_corpus(files: list[Path], directory: Path, shards: int) -> list[Merge]
     return merges
 
 
+DEADLINE = time.monotonic() + float(os.environ.get("MINIMIZE_DEADLINE", "inf"))
+
+
+def drop_failing_inputs(corpus: Path, artifacts: Path) -> bool:
+    failing = [a.name.partition("-")[2] for a in artifacts.iterdir() if DEADLINE != float("inf")]
+    for name in failing:
+        (corpus / name).unlink(missing_ok=True)
+    print(f"Merge is incomplete, dropped {len(failing)} failing inputs from the corpus", flush=True)
+    return bool(failing)
+
+
 async def run_merge(merge: Merge, binary: Path, artifacts: Path, rss_limit_mb: int, env: dict[str, str]) -> bool:
     merge.output.mkdir(parents=True)
     merge.started = time.monotonic()
@@ -137,6 +148,8 @@ async def run_phase(
             for merge in merges:
                 if not merge.finished:
                     merge.report()
+            if pending and time.monotonic() > DEADLINE:
+                return False
         if not all(await asyncio.gather(*tasks)):
             return False
         failed = sum(merge.failed for merge in merges)
@@ -178,7 +191,7 @@ async def minimize(
     merges = shard_corpus(files, work_dir, shards)
     max_failed = int(len(files) * max_failed_fraction)
     if not await run_phase(merges, binary, artifacts, rss_limit_mb, max_failed, env):
-        return False
+        return drop_failing_inputs(corpus, artifacts)
     failed = sum(merge.failed for merge in merges)
     if len(merges) > 1:
         inputs = [merge.output for merge in merges]

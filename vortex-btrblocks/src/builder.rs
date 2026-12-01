@@ -347,11 +347,13 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::Masked;
-    use vortex_array::arrays::Patched;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBin;
     use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::patched::float_patches_id;
+    use vortex_array::arrays::patched::integer_patches_id;
+    use vortex_array::arrays::patched::use_experimental_patches;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::FieldNames;
     use vortex_array::validity::Validity;
@@ -385,28 +387,33 @@ mod tests {
     #[case::decimal_both_ids(&DECIMAL_V2, vec![decimal_byte_parts_v1_id(), DecimalByteParts.id()], true)]
     #[case::bitpacking_without_constant(
         &integer::BITPACKING_V1,
-        vec![bitpacked_v1_id(), Patched.id()],
+        vec![bitpacked_v1_id(), integer_patches_id()],
         false
     )]
     #[case::bitpacking_v1_id(
         &integer::BITPACKING_V1,
-        vec![bitpacked_v1_id(), Constant.id(), Patched.id()],
+        vec![bitpacked_v1_id(), Constant.id(), integer_patches_id()],
         true
+    )]
+    #[case::bitpacking_with_only_float_patches(
+        &integer::BITPACKING_V1,
+        vec![bitpacked_v1_id(), Constant.id(), float_patches_id()],
+        !use_experimental_patches()
     )]
     #[case::bitpacking_both_ids(
         &integer::BITPACKING_V1,
-        vec![bitpacked_v1_id(), bitpacked_v2_id(), Constant.id(), Patched.id()],
+        vec![bitpacked_v1_id(), bitpacked_v2_id(), Constant.id(), integer_patches_id()],
         true
     )]
     #[case::bitpacking_v2_only(
         &integer::BITPACKING_V1,
-        vec![bitpacked_v2_id(), Constant.id(), Patched.id()],
+        vec![bitpacked_v2_id(), Constant.id(), integer_patches_id()],
         false
     )]
     #[case::for_without_bitpacked(&integer::FOR_V1, vec![for_v1_id()], false)]
     #[case::for_with_bitpacked(
         &integer::FOR_V1,
-        vec![for_v1_id(), bitpacked_v1_id(), Constant.id(), Patched.id()],
+        vec![for_v1_id(), bitpacked_v1_id(), Constant.id(), integer_patches_id()],
         true
     )]
     #[case::alp_without_constant(
@@ -416,8 +423,13 @@ mod tests {
     )]
     #[case::alp_with_constant(
         &float::ALPScheme,
-        vec![vortex_alp::ALP.id(), Constant.id()],
+        vec![vortex_alp::ALP.id(), Constant.id(), float_patches_id()],
         true
+    )]
+    #[case::alp_with_only_integer_patches(
+        &float::ALPScheme,
+        vec![vortex_alp::ALP.id(), Constant.id(), integer_patches_id()],
+        !use_experimental_patches()
     )]
     #[case::alprd_without_bitpacked(
         &float::ALPRDScheme,
