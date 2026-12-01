@@ -6,25 +6,34 @@ use datafusion_execution::cache::cache_manager::FileMetadata;
 use vortex::file::Footer;
 use vortex::file::VortexFile;
 
-/// Cached Vortex file metadata for use with DataFusion's [`FileMetadataCache`].
+/// Cached Vortex file metadata stored in DataFusion's [`FileMetadataCache`].
 ///
 /// [`FileMetadataCache`]: datafusion_execution::cache::cache_manager::FileMetadataCache
+#[derive(Clone, Debug)]
 pub struct CachedVortexMetadata {
     footer: Footer,
 }
 
 impl CachedVortexMetadata {
-    /// Create a new cached metadata entry from a VortexFile.
+    /// Creates a cached metadata entry from a [`VortexFile`].
     pub fn new(vortex_file: &VortexFile) -> Self {
-        let footer = vortex_file.footer();
-        Self {
-            footer: footer.clone(),
-        }
+        Self::from_footer(vortex_file.footer().clone())
     }
 
-    /// Get the cached footer.
+    /// Creates a cached metadata entry from a [`Footer`].
+    pub fn from_footer(footer: Footer) -> Self {
+        Self { footer }
+    }
+
+    /// Returns the cached [`Footer`].
     pub fn footer(&self) -> &Footer {
         &self.footer
+    }
+}
+
+impl From<Footer> for CachedVortexMetadata {
+    fn from(footer: Footer) -> Self {
+        Self::from_footer(footer)
     }
 }
 

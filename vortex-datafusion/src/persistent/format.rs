@@ -393,6 +393,22 @@ impl VortexFormatFactory {
         self.expression_converter = Some(expression_converter);
         self
     }
+
+    /// Returns the [`VortexSession`] configured on this factory.
+    pub fn session(&self) -> &VortexSession {
+        &self.session
+    }
+
+    /// Returns explicit factory-level [`VortexTableOptions`], or `None` when formats inherit
+    /// session options on [`FileFormatFactory::create`].
+    pub fn options(&self) -> Option<&VortexTableOptions> {
+        self.options.as_ref()
+    }
+
+    /// Returns the custom [`ExpressionConverter`], or `None` when formats use the default.
+    pub fn expression_converter(&self) -> Option<&Arc<dyn ExpressionConverter>> {
+        self.expression_converter.as_ref()
+    }
 }
 
 impl FileFormatFactory for VortexFormatFactory {
@@ -466,12 +482,6 @@ impl VortexFormat {
         }
     }
 
-    /// Returns the format-specific configuration that will be copied into the
-    /// [`VortexSource`] created for a scan.
-    pub fn options(&self) -> &VortexTableOptions {
-        &self.opts
-    }
-
     /// Sets the [`ExpressionConverter`] used by every [`VortexSource`] created by this format.
     pub fn with_expression_converter(
         mut self,
@@ -479,6 +489,22 @@ impl VortexFormat {
     ) -> Self {
         self.expression_converter = Some(expression_converter);
         self
+    }
+
+    /// Returns the format-specific configuration that will be copied into the
+    /// [`VortexSource`] created for a scan.
+    pub fn options(&self) -> &VortexTableOptions {
+        &self.opts
+    }
+
+    /// Returns the [`VortexSession`] configured on this format.
+    pub fn session(&self) -> &VortexSession {
+        &self.session
+    }
+
+    /// Returns the custom [`ExpressionConverter`], or `None` when sources use the default.
+    pub fn expression_converter(&self) -> Option<&Arc<dyn ExpressionConverter>> {
+        self.expression_converter.as_ref()
     }
 }
 

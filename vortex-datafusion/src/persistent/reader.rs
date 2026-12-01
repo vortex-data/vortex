@@ -3,6 +3,7 @@
 
 //! Factory for creating [`VortexReadAt`] instances for [`PartitionedFile`]s.
 
+use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ use vortex::session::VortexSession;
 /// - coalesce I/O in a remote storage layer.
 ///
 /// [`VortexSource::with_vortex_reader_factory`]: crate::VortexSource::with_vortex_reader_factory
-pub trait VortexReaderFactory: Debug + Send + Sync + 'static {
+pub trait VortexReaderFactory: Any + Debug + Send + Sync {
     /// Create a reader for a target object.
     fn create_reader(
         &self,
@@ -60,6 +61,11 @@ impl DefaultVortexReaderFactory {
     /// ```
     pub fn new(object_store: Arc<dyn ObjectStore>) -> Self {
         Self { object_store }
+    }
+
+    /// Returns the [`ObjectStore`] used by this factory's readers.
+    pub fn object_store(&self) -> &Arc<dyn ObjectStore> {
+        &self.object_store
     }
 }
 
