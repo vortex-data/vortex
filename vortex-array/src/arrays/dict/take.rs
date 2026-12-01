@@ -17,6 +17,7 @@ use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::dict::DictArraySlotsExt;
+use crate::block::MAX_UNFUSED_LEN;
 use crate::kernel::ExecuteParentKernel;
 use crate::matcher::Matcher;
 use crate::optimizer::rules::ArrayParentReduceRule;
@@ -200,6 +201,12 @@ where
         let codes = evaluate_fallible_codes(array.is_empty(), parent.codes(), ctx)?;
         if let Some(result) = short_circuit::<V>(array, &codes) {
             return Ok(Some(result));
+        }
+        // Dict::execute handles this lookup at the root. Leaving the dictionary intact lets
+        // a waiting spine parent consume the lookup block by block.
+        if parent.len() > MAX_UNFUSED_LEN && super::block::can_source(parent.codes(), array.array())
+        {
+            return Ok(None);
         }
         let result = <V as TakeExecute>::take(array, &codes, ctx)?;
         if let Some(taken) = &result {

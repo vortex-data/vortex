@@ -117,6 +117,8 @@ jobs:
           EXTRA_ENV: ${{ inputs.extra_env }}
           MINIMIZE_SHARDS: ${{ inputs.shards }}
           RSS_LIMIT_MB: ${{ inputs.rss_limit_mb }}
+          # This fuzzer generates many slow (>10 for each) files
+          MINIMIZE_DEADLINE: ${{ startsWith(inputs.fuzz_target, 'file_corruption') && '12600' || 'inf' }}
         run: .github/scripts/minimize-fuzz-corpus.sh
 
       - name: Persist corpus

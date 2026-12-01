@@ -38,7 +38,9 @@ use crate::arrays::VarBinView;
 use crate::arrays::struct_::compute::cast::struct_cast;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::dtype::PType;
 use crate::dtype::StructFields;
+use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -51,11 +53,33 @@ use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
 
-/// Returns whether a cast from `from` to `to` cannot fail on a non-null value.
-pub fn casts_non_null_values_losslessly(from: &DType, to: &DType) -> bool {
+/// Returns whether casting from `from` to `to` cannot fail on any non-null value, assuming a cast
+/// kernel supports the `(from, to)` pair.
+///
+/// This checks value conversion only; callers must ensure the cast is supported (for example via
+/// [`ArrayKernels::supports`](crate::optimizer::kernels::ArrayKernels::supports)) and, when
+/// casting from a nullable source to a non-nullable target, that no nulls are present.
+pub fn cast_is_infallible_for_values(from: &DType, to: &DType) -> bool {
+    if from == to || from.as_nullable() == to.as_nullable() {
+        return true;
+    }
     match (from, to) {
-        (DType::Primitive(from, _), DType::Primitive(to, _)) => from.casts_losslessly_to(*to),
-        (from, to) => from.as_nullable() == to.as_nullable(),
+        // Every float target accepts all primitive values (rounding or saturating to infinity);
+        // integer targets accept all source values only when the cast is lossless.
+        (DType::Primitive(from, _), DType::Primitive(to, _)) => {
+            to.is_float() || from.casts_losslessly_to(*to)
+        }
+        // Bool maps false -> 0 and true -> 1 for every primitive target.
+        (DType::Bool(_), DType::Primitive(..)) => true,
+        // Increasing scale without reducing integer digits keeps every decimal value in range.
+        (DType::Decimal(from, _), DType::Decimal(to, _)) => {
+            to.scale() >= from.scale()
+                && i16::from(to.precision()) - i16::from(to.scale())
+                    >= i16::from(from.precision()) - i16::from(from.scale())
+        }
+        // Every native decimal converts to f64 across the full i8 scale range.
+        (DType::Decimal(..), DType::Primitive(PType::F64, _)) => true,
+        _ => false,
     }
 }
 
@@ -206,6 +230,14 @@ impl ScalarFnVTable for Cast {
         Ok(dtype.clone())
     }
 
+    fn supports(&self, _supports: SupportsFn<'_>, target: &DType, args: &[DType]) -> bool {
+        // What `execute` handles itself; the canonical encodings' cast kernels declare the rest.
+        match args {
+            [source] => source == target || TemporalCast::classify(source, target).is_some(),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         target_dtype: &DType,
@@ -281,9 +313,10 @@ impl ScalarFnVTable for Cast {
         }))
     }
 
-    fn is_strict(&self, _instance: &DType) -> bool {
-        // Cast options can pin a non-nullable output dtype instead of propagating nullability.
-        false
+    fn is_strict(&self, dtype: &DType) -> bool {
+        // A cast to a nullable dtype keeps every null input null, as `validity` shows. A cast to a
+        // non-nullable dtype fails on a null input instead.
+        dtype.is_nullable()
     }
 }
 
