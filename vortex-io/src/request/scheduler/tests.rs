@@ -36,7 +36,9 @@ fn answer(read: &PhysicalRead) -> VortexResult<ReadResult> {
     let ByteRead::Range { offset, len, .. } = read.read else {
         unreachable!()
     };
-    let bytes: Vec<u8> = (offset..offset + u64::from(len)).map(|b| b as u8).collect();
+    let bytes: Vec<u8> = (offset..offset + u64::from(len))
+        .map(|b| b.to_le_bytes()[0])
+        .collect();
     Ok(ReadResult::bytes(BufferHandle::new_host(ByteBuffer::from(
         bytes,
     ))))
@@ -325,13 +327,13 @@ fn a_pending_poll_is_woken_by_the_completion() -> VortexResult<()> {
             .poll_completions(&mut Context::from_waker(&waker), &mut ready)
             .is_pending()
     );
-    let read = reads.into_iter().next().unwrap();
+    let read = reads.into_iter().next().expect("one read");
     std::thread::spawn({
         let scheduler = Arc::clone(&scheduler);
         move || scheduler.complete(read.id, answer(&read))
     })
     .join()
-    .unwrap();
+    .map_err(|_| vortex_err!("the completing thread panicked"))?;
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
     assert!(matches!(
         session.poll_completions(&mut Context::from_waker(&waker), &mut ready),

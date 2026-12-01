@@ -551,6 +551,41 @@ impl VortexOpenOptions {
     }
 }
 
+/// How V2 scans read a file opened from `reader`: through the session's I/O scheduler, as one
+/// object shared by every open of the same URI and size, with the segments the footer read
+/// covered held.
+fn file_scan_source<R: VortexReadAt + Clone>(
+    footer: &Footer,
+    reader: &R,
+    file_size: Option<u64>,
+    initial_segments: HashMap<SegmentId, ByteBuffer>,
+) -> ScanSource {
+    let identity = match reader.uri() {
+        Some(uri) => Arc::new(ObjectIdentity {
+            location: Arc::clone(uri),
+            version: file_size.map(|size| Arc::from(size.to_string())),
+            scope: Arc::from([]),
+        }),
+        None => ObjectIdentity::unique("file"),
+    };
+    let mut source =
+        ScanSource::read_at(identity, Arc::new(reader.clone()) as Arc<dyn VortexReadAt>);
+    // Aligning a coalesced read's start down can add up to (alignment - 1) bytes, so the payload
+    // window keeps its size.
+    let max_alignment = footer
+        .segment_locations()
+        .iter()
+        .map(|segment| segment.alignment)
+        .max()
+        .unwrap_or_else(Alignment::none);
+    if let Some(config) = &mut source.object.coalesce {
+        let extra = (max_alignment.as_usize() as u64).saturating_sub(1);
+        config.max_size = config.max_size.saturating_add(extra);
+    }
+    source.object.len = file_size;
+    source.with_resident(initial_segments)
+}
+
 #[cfg(test)]
 mod tests {
     use std::alloc::Layout;
@@ -951,39 +986,4 @@ mod tests {
 
         Ok(())
     }
-}
-
-/// How V2 scans read a file opened from `reader`: through the session's I/O scheduler, as one
-/// object shared by every open of the same URI and size, with the segments the footer read
-/// covered held.
-fn file_scan_source<R: VortexReadAt + Clone>(
-    footer: &Footer,
-    reader: &R,
-    file_size: Option<u64>,
-    initial_segments: HashMap<SegmentId, ByteBuffer>,
-) -> ScanSource {
-    let identity = match reader.uri() {
-        Some(uri) => Arc::new(ObjectIdentity {
-            location: Arc::clone(uri),
-            version: file_size.map(|size| Arc::from(size.to_string())),
-            scope: Arc::from([]),
-        }),
-        None => ObjectIdentity::unique("file"),
-    };
-    let mut source =
-        ScanSource::read_at(identity, Arc::new(reader.clone()) as Arc<dyn VortexReadAt>);
-    // Aligning a coalesced read's start down can add up to (alignment - 1) bytes, so the payload
-    // window keeps its size.
-    let max_alignment = footer
-        .segment_locations()
-        .iter()
-        .map(|segment| segment.alignment)
-        .max()
-        .unwrap_or_else(Alignment::none);
-    if let Some(config) = &mut source.object.coalesce {
-        let extra = (max_alignment.as_usize() as u64).saturating_sub(1);
-        config.max_size = config.max_size.saturating_add(extra);
-    }
-    source.object.len = file_size;
-    source.with_resident(initial_segments)
 }
