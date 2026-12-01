@@ -77,6 +77,11 @@ impl CountingSegmentSource {
         }
     }
 
+    /// Returns the segments requested so far, in request order.
+    pub fn requested(&self) -> Vec<SegmentId> {
+        self.requested.lock().clone()
+    }
+
     /// Returns how many segments have been requested so far.
     pub fn requests(&self) -> usize {
         self.requested.lock().len()

@@ -358,6 +358,8 @@ pub fn reader_try_initialize_scan(file: &mut OpenFileReader, local: &mut LocalSt
     {
         let previous = local.file.replace(Arc::clone(scan_state));
         local.retired_files.extend(previous);
+        local.run.clear();
+        local.pending.clear();
     }
 
     local.split = Some(split);

@@ -42,6 +42,9 @@ pub use self::chunk::ChunkPlanner;
 pub(crate) use self::chunk::FILTERED_ROWS_PER_CHUNK;
 pub(crate) use self::chunk::MAX_ROWS_PER_CHUNK;
 pub(crate) use self::chunk::ROW_BLOCK_SIZE;
+pub(crate) use self::chunk::list_rows_per_chunk;
+pub(crate) use self::chunk::partition_block_rows;
+pub use self::chunk::partition_row_range;
 #[cfg(test)]
 pub(crate) use self::chunk::row_chunks;
 pub(crate) use self::chunk::rows_per_chunk;
@@ -100,12 +103,40 @@ pub struct PreparedScan {
     pub(crate) values: ValueCache,
     /// The rows of one chunk, the unit of work a chunk planner emits.
     pub(crate) chunk_rows: usize,
+    /// The grid an engine's partitions of the file are cut on.
+    pub(crate) partition_block_rows: usize,
+    /// Whether the projection or filter reads any [`ListPack`](crate::plan::ListPack).
+    pub(crate) reads_lists: bool,
 }
 
 impl PreparedScan {
     /// The rows of the file's row domain the scan covers.
     pub fn rows(&self) -> &Range<u64> {
         &self.rows
+    }
+
+    /// Restricts the scan to a contiguous range of the file's rows. A range that starts after it
+    /// ends selects no rows.
+    pub fn with_row_range(mut self, rows: Range<u64>) -> Self {
+        self.rows = rows.start..rows.end.max(rows.start);
+        self
+    }
+
+    /// The rows a byte range of the file's `file_size` bytes stands for, when an engine splits
+    /// the file by bytes before opening it. Consecutive byte ranges give consecutive row ranges
+    /// that tile the file.
+    ///
+    /// Their boundaries lie on 8,192-row blocks, so that chunks stay block aligned, or on the
+    /// finer grid of this scan's chunks when its projection reads lists that long. The grid
+    /// follows from the file and the projection alone, so every partition of a scan maps a byte
+    /// to the same row whatever its filter holds when it is opened.
+    pub fn partition_row_range(&self, bytes: Range<u64>, file_size: u64) -> Range<u64> {
+        partition_row_range(
+            bytes,
+            file_size,
+            self.projection.row_count(),
+            self.partition_block_rows,
+        )
     }
 
     /// The rows of [`rows`](Self::rows) the scan selects.
@@ -116,6 +147,11 @@ impl PreparedScan {
     /// The filter's plans, when the scan has a filter.
     pub fn filter(&self) -> Option<&FilterPlans> {
         self.filter.as_deref()
+    }
+
+    /// Whether the scan's projection or filter reads any [`ListPack`](crate::plan::ListPack).
+    pub fn reads_lists(&self) -> bool {
+        self.reads_lists
     }
 
     /// The service a driver takes IO sessions from: every read a planner of the scan requests is

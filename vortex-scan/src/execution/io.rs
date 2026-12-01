@@ -31,6 +31,7 @@ use vortex_io::request::IoResult;
 use vortex_io::request::IoService;
 use vortex_io::request::IoSource;
 use vortex_io::request::IoTarget;
+use vortex_utils::aliases::hash_map::Entry;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::execution::SegmentLocation;
@@ -127,6 +128,12 @@ impl IoSource for SegmentIoSource {
         let mut ready = self.ready.lock();
         let mut prefetched = self.prefetched.lock();
         let mut owners = self.owners.lock();
+        let mut to_prefetch = Vec::new();
+        let mut to_fetch = Vec::with_capacity(batch.len());
+
+        // Register every segment in the batch before polling any of them, so a coalescing
+        // segment source sees the whole batch together before its read driver wakes on the first
+        // polled request.
         for request in batch {
             let IoTarget::Range { offset, len, .. } = request.target else {
                 vortex_bail!(
@@ -147,7 +154,7 @@ impl IoSource for SegmentIoSource {
                 continue;
             }
             if request.intent == IoIntent::Prefetch {
-                prefetched.entry(segment).or_insert_with(|| {
+                if let Entry::Vacant(entry) = prefetched.entry(segment) {
                     let read = self
                         .announced
                         .lock()
@@ -157,19 +164,15 @@ impl IoSource for SegmentIoSource {
                         .map_err(Arc::new)
                         .boxed()
                         .shared();
-                    // Polling registers the read as wanted, so the source starts it now.
-                    drop(
-                        read.clone()
-                            .poll_unpin(&mut Context::from_waker(Waker::noop())),
-                    );
-                    read
-                });
+                    to_prefetch.push(read.clone());
+                    entry.insert(read);
+                }
                 continue;
             }
             // A segment stays with the session once read, so a later stage or morsel of the
             // split that reads it again shares the read instead of starting another once the
             // first has completed.
-            let mut bytes = prefetched
+            let shared = prefetched
                 .entry(segment)
                 .or_insert_with(|| {
                     self.announced
@@ -181,13 +184,22 @@ impl IoSource for SegmentIoSource {
                         .boxed()
                         .shared()
                 })
-                .clone()
+                .clone();
+            to_fetch.push((request.request, segment, shared));
+        }
+
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        for mut read in to_prefetch {
+            // Polling registers the read as wanted, so the source starts it now.
+            drop(read.poll_unpin(&mut noop_cx));
+        }
+        for (id, segment, shared) in to_fetch {
+            let mut bytes = shared
                 .map_err(move |err| vortex_err!("read of segment {segment} failed: {err}"))
                 .boxed();
-            let id = request.request;
             // In-memory and cached segments need no allocated asynchronous task. A pending
             // read is polled again by FuturesUnordered before the driver can go to sleep.
-            if let Poll::Ready(result) = bytes.poll_unpin(&mut Context::from_waker(Waker::noop())) {
+            if let Poll::Ready(result) = bytes.poll_unpin(&mut noop_cx) {
                 ready.push_back(Completion {
                     owner,
                     request: id,
@@ -616,6 +628,8 @@ mod tests {
             row_offset: 0,
             values,
             chunk_rows: 1,
+            partition_block_rows: 1,
+            reads_lists: false,
         });
 
         struct ParentPlanner(VecDeque<(WorkScope, Box<dyn Planner>)>);
@@ -756,6 +770,64 @@ mod tests {
         io.clear();
         assert!(io.owners.lock().is_empty());
         assert!(io.reads.lock().is_empty());
+        Ok(())
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum BatchOrderEvent {
+        Requested(u32),
+        Polled(u32),
+    }
+
+    #[derive(Default)]
+    struct OrderedEventSegments(Arc<Mutex<Vec<BatchOrderEvent>>>);
+
+    impl SegmentSource for OrderedEventSegments {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            let events = Arc::clone(&self.0);
+            events.lock().push(BatchOrderEvent::Requested(*id));
+            async move {
+                events.lock().push(BatchOrderEvent::Polled(*id));
+                Ok(BufferHandle::new_host(ByteBuffer::from(vec![0; 4])))
+            }
+            .boxed()
+        }
+    }
+
+    #[test]
+    fn submit_registers_whole_batch_before_polling_any_request() -> VortexResult<()> {
+        let segments = Arc::new(OrderedEventSegments::default());
+        let locations = [0, 4, 8].map(|offset| SegmentLocation {
+            offset,
+            length: 4,
+            alignment: Alignment::none(),
+        });
+        let io = SegmentIoSource::new(Arc::clone(&segments) as _, segment_ranges(&locations));
+        let batch = [
+            (IoIntent::Prefetch, 0, 0),
+            (IoIntent::Fetch, 1, 4),
+            (IoIntent::Fetch, 2, 8),
+        ]
+        .map(|(intent, id, offset)| IoRequest {
+            intent,
+            request: IoRequestId(id),
+            target: IoTarget::range(offset, 4),
+        })
+        .into();
+
+        io.submit(IoOwnerId(0), batch)?;
+
+        assert_eq!(
+            *segments.0.lock(),
+            vec![
+                BatchOrderEvent::Requested(0),
+                BatchOrderEvent::Requested(1),
+                BatchOrderEvent::Requested(2),
+                BatchOrderEvent::Polled(0),
+                BatchOrderEvent::Polled(1),
+                BatchOrderEvent::Polled(2),
+            ]
+        );
         Ok(())
     }
 }

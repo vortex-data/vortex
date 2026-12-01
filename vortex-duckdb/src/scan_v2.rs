@@ -41,12 +41,28 @@ use vortex::scan::prepare::ChunkPlanner;
 use vortex::scan::prepare::PreparedScan;
 use vortex::scan::prepare::PrunePlanner;
 use vortex::scan::selection::Selection;
+use vortex::utils::parallelism::get_available_parallelism;
 
 use crate::RUNTIME;
 
 /// The chunks a thread runs beside each other on its run, so one chunk's reads overlap another's
-/// compute.
-const CHUNKS_PER_THREAD: usize = 1;
+/// compute across two-round list reads.
+const CHUNKS_PER_THREAD: usize = 3;
+
+/// Per-thread planning state for a V2 scan, retaining completed batches while keeping lookahead
+/// chunks advancing onto their reads.
+#[derive(Default)]
+pub(crate) struct ThreadRun {
+    run: Run,
+    ready: VecDeque<ArrayRef>,
+}
+
+impl ThreadRun {
+    pub(crate) fn clear(&mut self) {
+        self.run = Run::new();
+        self.ready.clear();
+    }
+}
 
 /// One file's V2 scan, shared by the threads scanning it.
 pub(crate) struct FileScan {
@@ -58,6 +74,10 @@ pub(crate) struct FileScan {
     exhausted: AtomicBool,
     /// The rows of the chunks taken so far, for DuckDB's progress bar.
     rows_taken: AtomicU64,
+    /// Whether threads pipeline multiple chunks at once to overlap two-round list reads.
+    lookahead: bool,
+    /// Queued items kept for sibling threads before a thread takes additional lookahead chunks.
+    lookahead_reserve: usize,
 }
 
 /// What a thread takes from the file next.
@@ -108,12 +128,16 @@ impl FileScan {
                 }
             }
         }
+        let lookahead = scan.reads_lists() && !dynamic;
+        let lookahead_reserve = get_available_parallelism().unwrap_or(1);
         Ok(Self {
             scan,
             io,
             exhausted: AtomicBool::new(queue.is_empty()),
             queue: Mutex::new(queue),
             rows_taken: AtomicU64::new(0),
+            lookahead,
+            lookahead_reserve,
         })
     }
 
@@ -132,37 +156,70 @@ impl FileScan {
         100.0 * self.rows_taken.load(Ordering::Relaxed) as f64 / total as f64
     }
 
-    /// The next array of this file for the thread whose run is `run`, or `None` once the file has
-    /// no more work for the thread. Keeps the thread's run fed with chunks from the file, and
-    /// waits for reads on the calling thread.
-    pub(crate) fn next_array(&self, run: &mut Run) -> VortexResult<Option<ArrayRef>> {
-        loop {
-            while run.live_roots() < CHUNKS_PER_THREAD {
-                match self.next_work() {
-                    Some(Work::Chunk(scope, chunk)) => {
-                        run.admit(chunk, scope, self.io.session());
+    /// The next array of this file for the thread whose state is `state`, or `None` once the file
+    /// has no more work for the thread. Scans that read lists keep lookahead chunks fed and stepped
+    /// onto their reads when enough parts remain for sibling threads, waiting on the calling thread
+    /// only when no batch is ready.
+    pub(crate) fn next_array(&self, state: &mut ThreadRun) -> VortexResult<Option<ArrayRef>> {
+        if !self.lookahead {
+            loop {
+                match state.run.advance()? {
+                    Progress::Batch(batch) => return Ok(Some(batch.array)),
+                    Progress::Spawn(scope, child) => {
+                        state.run.admit(child, scope, self.io.session());
                     }
-                    Some(Work::Batch(array)) => return Ok(Some(array)),
+                    Progress::RootDone(_) => {}
+                    Progress::Waiting => {
+                        RUNTIME.block_on(future::poll_fn(|cx| state.run.poll_completion(cx)))?;
+                    }
+                    Progress::Idle => match self.next_work(false) {
+                        Some(Work::Chunk(scope, chunk)) => {
+                            state.run.admit(chunk, scope, self.io.session());
+                        }
+                        Some(Work::Batch(array)) => return Ok(Some(array)),
+                        None => return Ok(None),
+                    },
+                }
+            }
+        }
+        loop {
+            loop {
+                let in_flight = state.run.live_roots() + state.ready.len();
+                if in_flight >= CHUNKS_PER_THREAD {
+                    break;
+                }
+                match self.next_work(in_flight > 0) {
+                    Some(Work::Chunk(scope, chunk)) => {
+                        state.run.admit(chunk, scope, self.io.session());
+                    }
+                    Some(Work::Batch(array)) => state.ready.push_back(array),
                     None => break,
                 }
             }
-            match run.advance()? {
-                Progress::Batch(batch) => return Ok(Some(batch.array)),
+            match state.run.advance()? {
+                Progress::Batch(batch) => state.ready.push_back(batch.array),
                 Progress::Spawn(scope, child) => {
-                    run.admit(child, scope, self.io.session());
+                    state.run.admit(child, scope, self.io.session());
                 }
                 Progress::RootDone(_) => {}
-                Progress::Idle => return Ok(None),
+                Progress::Idle => return Ok(state.ready.pop_front()),
                 Progress::Waiting => {
-                    RUNTIME.block_on(future::poll_fn(|cx| run.poll_completion(cx)))?;
+                    if let Some(array) = state.ready.pop_front() {
+                        return Ok(Some(array));
+                    }
+                    RUNTIME.block_on(future::poll_fn(|cx| state.run.poll_completion(cx)))?;
                 }
             }
         }
     }
 
-    /// Takes the next chunk or batch of the file, or `None` once every one has been taken.
-    fn next_work(&self) -> Option<Work> {
+    /// Takes the next chunk or batch of the file, or `None` once every one has been taken or when
+    /// `lookahead` would dip into the parts reserved for sibling threads.
+    fn next_work(&self, lookahead: bool) -> Option<Work> {
         let mut queue = self.queue.lock();
+        if lookahead && queue.len() <= self.lookahead_reserve {
+            return None;
+        }
         let work = queue.pop_front()?;
         if queue.is_empty() {
             self.exhausted.store(true, Ordering::Release);

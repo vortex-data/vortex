@@ -268,19 +268,18 @@ impl FieldPathSet {
 
 /// Reduces field paths to their minimal covering set: any path that has another path in the set as
 /// a prefix is redundant and dropped.
-fn minimal_covering_set(paths: impl IntoIterator<Item = FieldPath>) -> Vec<FieldPath> {
-    let mut covering: Vec<FieldPath> = Vec::new();
-    for path in paths {
-        if covering
-            .iter()
-            .any(|existing| path.parts().starts_with(existing.parts()))
-        {
-            continue;
-        }
-        covering.retain(|existing| !existing.parts().starts_with(path.parts()));
-        covering.push(path);
-    }
-    covering
+///
+/// Each path looks its own prefixes up, so this is linear in the paths. Comparing every pair of
+/// them is quadratic, which a projection of a thousand fields pays on every scan it plans.
+fn minimal_covering_set(paths: HashSet<FieldPath>) -> Vec<FieldPath> {
+    let covered = |path: &FieldPath| {
+        (0..path.0.len()).any(|len| paths.contains(&FieldPath(path.0[..len].to_vec())))
+    };
+    paths
+        .iter()
+        .filter(|path| !covered(path))
+        .cloned()
+        .collect()
 }
 
 impl Extend<FieldPath> for FieldPathSet {
@@ -506,5 +505,33 @@ mod tests {
             paths.into_iter().collect::<HashSet<_>>(),
             HashSet::from_iter([field_path!(a), field_path!(x)])
         );
+    }
+
+    #[test]
+    fn covering_set_keeps_only_paths_without_an_ancestor() {
+        // An ancestor covers its descendants at any depth, whichever was inserted first.
+        let mut paths = FieldPathSet::default();
+        paths.extend([field_path!(a.b.c), field_path!(a.b), field_path!(x.y.z)]);
+        paths.insert(field_path!(x.y.w));
+        paths.insert(field_path!(ab));
+        assert_eq!(
+            paths.clone().into_iter().collect::<HashSet<_>>(),
+            HashSet::from_iter([
+                field_path!(a.b),
+                field_path!(x.y.z),
+                field_path!(x.y.w),
+                field_path!(ab),
+            ])
+        );
+
+        // The root covers every path.
+        paths.insert(FieldPath::root());
+        assert_eq!(paths.into_iter().collect_vec(), vec![FieldPath::root()]);
+
+        // A wide flat projection covers itself.
+        let wide: FieldPathSet = (0..1_000)
+            .map(|field| FieldPath::from_name(format!("f{field}")))
+            .collect();
+        assert_eq!(wide.into_iter().count(), 1_000);
     }
 }
