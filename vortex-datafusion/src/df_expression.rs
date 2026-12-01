@@ -344,6 +344,7 @@ mod tests {
     use vortex::dtype::extension::ExtId;
     use vortex::dtype::extension::ExtVTable;
     use vortex::dtype::session::DTypeSessionExt;
+    use vortex::expr::ArrayExprExt;
     use vortex::scalar::ScalarValue as VortexScalarValue;
 
     use super::*;
@@ -371,9 +372,11 @@ mod tests {
         let lookup: Arc<dyn PhysicalExpr> = Arc::new(HashTableLookupExpr::new(
             keys,
             state,
-            Arc::new(Map::HashMap(Box::new(map))),
+            None,
+            vec![Some(Arc::new(Map::HashMap(Box::new(map))))],
             "test_membership".into(),
-        ));
+            None,
+        )?);
         let batch = RecordBatch::try_from_iter(vec![
             (
                 "unused",
@@ -436,9 +439,13 @@ mod tests {
         let lookup: Arc<dyn PhysicalExpr> = Arc::new(HashTableLookupExpr::new(
             vec![key],
             SeededRandomState::with_seed(0),
-            Arc::new(Map::HashMap(Box::new(JoinHashMapU32::with_capacity(0)))),
+            None,
+            vec![Some(Arc::new(Map::HashMap(Box::new(
+                JoinHashMapU32::with_capacity(0),
+            ))))],
             "fallible_membership".into(),
-        ));
+            None,
+        )?);
         let batch = RecordBatch::try_from_iter(vec![(
             "id",
             Arc::new(Int64Array::from(vec![0])) as ArrowArrayRef,
@@ -470,9 +477,13 @@ mod tests {
         let lookup: Arc<dyn PhysicalExpr> = Arc::new(HashTableLookupExpr::new(
             vec![Arc::new(Column::new("id", 1))],
             SeededRandomState::with_seed(0),
-            Arc::new(Map::HashMap(Box::new(JoinHashMapU32::with_capacity(0)))),
+            None,
+            vec![Some(Arc::new(Map::HashMap(Box::new(
+                JoinHashMapU32::with_capacity(0),
+            ))))],
             "second_id".into(),
-        ));
+            None,
+        )?);
         assert!(df_expression(lookup, &schema, &VortexSession::default())?.is_none());
         Ok(())
     }
@@ -486,9 +497,13 @@ mod tests {
         let crossed: Arc<dyn PhysicalExpr> = Arc::new(HashTableLookupExpr::new(
             vec![Arc::new(Column::new("b", 0)), Arc::new(Column::new("a", 1))],
             SeededRandomState::with_seed(0),
-            Arc::new(Map::HashMap(Box::new(JoinHashMapU32::with_capacity(0)))),
+            None,
+            vec![Some(Arc::new(Map::HashMap(Box::new(
+                JoinHashMapU32::with_capacity(0),
+            ))))],
             "crossed_columns".into(),
-        ));
+            None,
+        )?);
         assert!(df_expression(crossed, &schema, &VortexSession::default()).is_err());
         Ok(())
     }
@@ -521,6 +536,7 @@ mod tests {
             Arc::clone(&dynamic) as Arc<dyn PhysicalExpr>,
             right,
         )?);
+        #[expect(deprecated, reason = "attach the filter directly to the test join")]
         let join = Arc::new(
             HashJoinExec::try_new(
                 left,
@@ -656,6 +672,7 @@ mod tests {
     struct TaggedBool;
     impl ExtVTable for TaggedBool {
         type Metadata = u8;
+        type StoredMetadata = u8;
         type NativeValue<'a> = &'a VortexScalarValue;
 
         fn id(&self) -> ExtId {
@@ -669,9 +686,11 @@ mod tests {
             vortex_ensure_eq!(bytes.len(), 1);
             Ok(bytes[0])
         }
-        fn validate_dtype(dtype: &ExtDType<Self>) -> VortexResult<()> {
-            vortex_ensure!(matches!(dtype.storage_dtype(), DType::Bool(_)));
-            Ok(())
+        fn metadata_from_storage(&self, metadata: u8, _storage_dtype: &DType) -> VortexResult<u8> {
+            Ok(metadata)
+        }
+        fn storage_dtype(_metadata: &u8) -> DType {
+            DType::Bool(Nullability::NonNullable)
         }
         fn unpack_native<'a>(
             _dtype: &'a ExtDType<Self>,
@@ -686,7 +705,7 @@ mod tests {
         let session = VortexSession::default();
         session.dtypes().register(TaggedBool);
         let dtype = DType::Extension(
-            ExtDType::try_with_vtable(TaggedBool, 7, DType::Bool(Nullability::Nullable))?.erased(),
+            ExtDType::try_with_vtable(TaggedBool, 7, Nullability::Nullable)?.erased(),
         );
         let field = session.arrow().to_arrow_field("flag", &dtype)?;
         assert_eq!(field.data_type(), &DataType::Boolean);
