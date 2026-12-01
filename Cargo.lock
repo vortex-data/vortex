@@ -11593,6 +11593,7 @@ dependencies = [
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
+ "vortex-sparse",
 ]
 
 [[package]]
@@ -11678,6 +11679,7 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-fastlanes",
  "vortex-session",
 ]
 
@@ -12171,6 +12173,7 @@ dependencies = [
  "mimalloc",
  "pco",
  "prost 0.14.6",
+ "rand 0.10.4",
  "rstest",
  "vortex-array",
  "vortex-arrow",
@@ -12178,6 +12181,7 @@ dependencies = [
  "vortex-error",
  "vortex-mask",
  "vortex-session",
+ "vortex-zigzag",
 ]
 
 [[package]]
@@ -12324,6 +12328,7 @@ dependencies = [
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
+ "vortex-compute",
  "vortex-error",
  "vortex-functions",
  "vortex-mask",
@@ -12510,6 +12515,7 @@ name = "vortex-web-wasm"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
  "arrow-ipc 60.2.0",
  "arrow-schema 60.2.0",
  "console_error_panic_hook",

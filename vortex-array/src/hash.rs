@@ -81,7 +81,7 @@ mod private {
     pub trait SealedHash {}
     impl<T: ArrayHash + ?Sized> SealedHash for T {}
     pub trait SealedEq {}
-    impl<T: ArrayEq + ?Sized> SealedEq for T {}
+    impl<T: ArrayEq + 'static> SealedEq for T {}
 }
 
 impl<T: Hash> ArrayHash for Buffer<T> {

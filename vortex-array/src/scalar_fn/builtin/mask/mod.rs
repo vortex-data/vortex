@@ -96,6 +96,10 @@ impl ScalarFnVTable for Mask {
         Ok(arg_dtypes[0].as_nullable())
     }
 
+    fn supports(&self, _options: &Self::Options, args: &[DType]) -> bool {
+        matches!(args, [_, DType::Bool(Nullability::NonNullable)])
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,

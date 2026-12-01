@@ -87,6 +87,10 @@ impl ScalarFnVTable for Not {
         Ok(child_dtype.clone())
     }
 
+    fn supports(&self, _options: &Self::Options, args: &[DType]) -> bool {
+        matches!(args, [DType::Bool(_)])
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,

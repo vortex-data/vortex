@@ -35,7 +35,9 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::UnionVariants;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
@@ -243,6 +245,73 @@ fn variant_get_rejects_non_variant_input() {
         .unwrap_err();
 
     assert!(err.to_string().contains("VariantGet input must be Variant"));
+}
+
+fn union_dtype() -> DType {
+    let variants = UnionVariants::new(
+        ["int", "str"].into(),
+        vec![
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            DType::Utf8(Nullability::NonNullable),
+        ],
+    )
+    .unwrap();
+    DType::Union(variants, Nullability::Nullable)
+}
+
+// Requested dtypes with FixedSizeBinary or Union anywhere are unsupported because the row-wise
+// builder in `execute` panics on them; only `supports` is checked here.
+#[rstest]
+#[case::variant(vec![DType::Variant(Nullability::NonNullable)], None, true)]
+#[case::utf8(
+    vec![DType::Variant(Nullability::Nullable)],
+    Some(DType::Utf8(Nullability::Nullable)),
+    true
+)]
+#[case::struct_(
+    vec![DType::Variant(Nullability::NonNullable)],
+    Some(DType::struct_([("a", PType::I64)], Nullability::Nullable)),
+    true
+)]
+#[case::fixed_size_binary(
+    vec![DType::Variant(Nullability::NonNullable)],
+    Some(DType::FixedSizeBinary(4, Nullability::Nullable)),
+    false
+)]
+#[case::union(vec![DType::Variant(Nullability::NonNullable)], Some(union_dtype()), false)]
+#[case::struct_of_union(
+    vec![DType::Variant(Nullability::NonNullable)],
+    Some(DType::struct_([("u", union_dtype())], Nullability::Nullable)),
+    false
+)]
+#[case::list_of_fixed_size_binary(
+    vec![DType::Variant(Nullability::NonNullable)],
+    Some(DType::List(
+        Arc::new(DType::FixedSizeBinary(4, Nullability::Nullable)),
+        Nullability::Nullable,
+    )),
+    false
+)]
+#[case::non_variant(vec![DType::Utf8(Nullability::NonNullable)], None, false)]
+#[case::no_args(vec![], None, false)]
+#[case::two_args(
+    vec![
+        DType::Variant(Nullability::NonNullable),
+        DType::Variant(Nullability::NonNullable),
+    ],
+    None,
+    false
+)]
+fn variant_get_supports(
+    #[case] args: Vec<DType>,
+    #[case] requested: Option<DType>,
+    #[case] supported: bool,
+) {
+    let options = VariantGetOptions::new(VariantPath::field("data"), requested);
+    assert_eq!(
+        SESSION.kernels().supports(&VariantGet.bind(options), &args),
+        supported
+    );
 }
 
 #[test]
