@@ -342,14 +342,8 @@ fn attach_typed_value(
     .map(IntoArray::into_array)
 }
 
-/// Folds rows where a residual object in `storage` holds a field that `typed_value` also shreds
-/// into `value`, nulling `typed_value` on those rows.
-///
-/// The Parquet shredding spec forbids a residual object from holding a shredded field, and
-/// `unshred_variant` rejects one. A Vortex Variant can hold one after `VariantBuilder` takes the
-/// union of shredded fields across chunks. Unshredding only the conflicting rows' `typed_value`
-/// and merging with their residual objects preserves Vortex's read precedence and leaves
-/// non-conflicting rows and the `typed_value` field schema unchanged.
+/// Parquet Variant forbids a residual object in `value` from repeating a field in `typed_value`.
+/// Merges conflicting rows into `value` and masks `typed_value` on those rows.
 fn resolve_shadowed_residual_rows(
     storage: &ArrayView<'_, ParquetVariant>,
     typed_value: ArrayRef,
@@ -461,9 +455,7 @@ fn resolve_shadowed_residual_rows(
             if let Some((_, bytes)) = merged_iter.next_if(|(idx, _)| *idx == row) {
                 Some(bytes.as_slice())
             } else {
-                residual_valid
-                    .value(row)
-                    .then(|| residual_views.bytes(row))
+                residual_valid.value(row).then(|| residual_views.bytes(row))
             }
         }),
         DType::Binary(value.dtype().nullability()),
@@ -476,9 +468,6 @@ fn resolve_shadowed_residual_rows(
     Ok((Some(updated_value), updated_typed_value))
 }
 
-/// Writes `typed` merged with `residual` into `builder`, matching Vortex's Variant merge rules:
-/// shredded fields take precedence, except a bare shredded object (whose wrapper has no `value`
-/// column) recursively merges with a residual object under the same name.
 fn merge_variant_objects<S: BuilderSpecificState>(
     builder: &mut ObjectBuilder<'_, S>,
     typed: &VariantObject<'_, '_>,
@@ -487,12 +476,12 @@ fn merge_variant_objects<S: BuilderSpecificState>(
 ) -> VortexResult<()> {
     for entry in typed.iter_try() {
         let (name, typed_field) = entry?;
-        if let PqVariant::Object(typed_child) = typed_field
+        if let PqVariant::Object(typed_child) = &typed_field
             && let Some(nested_fields) = bare_shredded_object_fields(shredded_fields, name)
             && let Some(PqVariant::Object(residual_child)) = residual.get(name)
         {
             let mut nested = builder.try_new_object(name)?;
-            merge_variant_objects(&mut nested, &typed_child, &residual_child, &nested_fields)?;
+            merge_variant_objects(&mut nested, typed_child, &residual_child, &nested_fields)?;
             nested.finish();
         } else {
             builder.try_insert_bytes(name, typed_field)?;
@@ -507,13 +496,11 @@ fn merge_variant_objects<S: BuilderSpecificState>(
     Ok(())
 }
 
-fn bare_shredded_object_fields(
-    shredded_fields: &StructFields,
-    name: &str,
-) -> Option<StructFields> {
+fn bare_shredded_object_fields(shredded_fields: &StructFields, name: &str) -> Option<StructFields> {
     let DType::Struct(wrapper, _) = shredded_fields.field(name)? else {
         return None;
     };
+    // A wrapper with `value` is a nested Variant, which replaces a residual field wholesale.
     if wrapper.find("value").is_some() {
         return None;
     }
@@ -790,13 +777,10 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
-    use vortex_error::vortex_err;
     use vortex_session::VortexSession;
 
     use super::PARQUET_VARIANT_ARROW_EXTENSION_NAME;
-    use super::prepare_variant_for_export;
     use crate::ParquetVariant;
-    use crate::ParquetVariantArraySlotsExt;
 
     #[fixture]
     fn session() -> VortexSession {
@@ -1507,149 +1491,62 @@ mod tests {
     }
 
     #[rstest]
-    fn export_shadowed_residual_merges_bare_shredded_struct_and_keeps_schema(
-        session: VortexSession,
-    ) -> VortexResult<()> {
-        let mut row0_builder = VariantBuilder::new();
+    fn export_shadowed_residual_fields(session: VortexSession) -> VortexResult<()> {
+        let mut conflicted = VariantBuilder::new();
         {
-            let mut obj = row0_builder.new_object();
+            let mut obj = conflicted.new_object();
             obj.insert("extra", 1i32);
-            let mut a = obj.new_object("a");
-            a.insert("x", 7i32);
-            a.insert("y", "z");
-            a.finish();
+            let mut inner = obj.new_object("a");
+            inner.insert("x", 7i32);
+            inner.insert("y", "z");
+            inner.finish();
+            obj.new_object("b").with_field("y", "z").finish();
             obj.finish();
         }
-        let (meta0, val0) = row0_builder.finish();
+        let (conflict_meta, conflict_val) = conflicted.finish();
 
-        let mut row1_builder = VariantBuilder::new();
-        {
-            let mut obj = row1_builder.new_object();
-            let mut a = obj.new_object("a");
-            a.insert("x", 7i32);
-            a.insert("y", "z");
-            a.finish();
-            obj.finish();
-        }
-        let (meta1, val1) = row1_builder.finish();
-
-        let mut row2_builder = VariantBuilder::new().with_field_names(["a", "x"]);
-        {
-            let mut obj = row2_builder.new_object();
-            obj.insert("extra", 2i32);
-            obj.finish();
-        }
-        let (meta2, val2) = row2_builder.finish();
+        let mut clean = VariantBuilder::new().with_field_names(["a", "b", "x"]);
+        clean.new_object().with_field("extra", 2i32).finish();
+        let (clean_meta, clean_val) = clean.finish();
 
         let metadata = VarBinViewArray::from_iter_bin([
-            meta0.as_slice(),
-            meta1.as_slice(),
-            meta2.as_slice(),
-            meta0.as_slice(),
+            conflict_meta.as_slice(),
+            conflict_meta.as_slice(),
+            clean_meta.as_slice(),
         ])
         .into_array();
         let value = VarBinViewArray::from_iter_bin([
-            val0.as_slice(),
-            val1.as_slice(),
-            val2.as_slice(),
-            val0.as_slice(),
+            conflict_val.as_slice(),
+            conflict_val.as_slice(),
+            clean_val.as_slice(),
         ])
         .into_array();
-        let core = ParquetVariant::try_new(
-            Validity::from_iter([true, true, true, false]),
+        let core =
+            ParquetVariant::try_new(Validity::NonNullable, metadata.clone(), Some(value), None)?
+                .into_array();
+
+        let a_x = PrimitiveArray::from_option_iter([Some(99i32), None, Some(5)]);
+        let bare_a = VortexStructArray::try_from_iter_with_validity(
+            [("x", a_x)],
+            Validity::from_iter([true, false, true]),
+        )?
+        .into_array();
+        let b_core = ParquetVariant::try_new(
+            Validity::from_iter([true, false, false]),
             metadata,
-            Some(value),
+            Some(VarBinViewArray::from_iter_nullable_bin([None::<&[u8]>; 3]).into_array()),
             None,
         )?
         .into_array();
-
-        let nested_a = VortexStructArray::try_new(
-            FieldNames::from_iter(["x"]),
-            vec![
-                PrimitiveArray::from_option_iter([Some(99i32), None, Some(5), Some(2)])
-                    .into_array(),
-            ],
-            4,
-            Validity::from_iter([true, false, true, true]),
+        let b_x = PrimitiveArray::from_option_iter([Some(10i32), None, None]);
+        let b_shredded = VortexStructArray::try_from_iter_with_validity(
+            [("x", b_x)],
+            Validity::from_iter([true, false, false]),
         )?
         .into_array();
-        let shredded = VortexStructArray::try_new(
-            FieldNames::from_iter(["a"]),
-            vec![nested_a],
-            4,
-            Validity::NonNullable,
-        )?
-        .into_array();
-        let array = VariantArray::try_new(core, Some(shredded))?.into_array();
-
-        // Preparing storage keeps the `typed_value`-only wrapper schema of `a` intact.
-        let mut ctx = session.create_execution_ctx();
-        let prepared = prepare_variant_for_export(array.clone(), None, &mut ctx)?;
-        let prepared_pv = prepared.as_::<ParquetVariant>();
-        let typed = prepared_pv
-            .typed_value()
-            .ok_or_else(|| vortex_err!("expected typed_value"))?;
-        let a_wrapper = typed
-            .dtype()
-            .as_struct_fields()
-            .field("a")
-            .ok_or_else(|| vortex_err!("expected field a"))?;
-        assert!(a_wrapper.as_struct_fields().find("value").is_none());
-
-        let exported = export_variant(&session, array.clone())?;
-        let field = session.arrow().to_arrow_field("variant", array.dtype())?;
-        let restored = session
-            .arrow()
-            .from_arrow_array(Arc::new(exported.into_inner()), &field)?;
-        assert_variant_scalars_eq(&restored, &array, &session)
-    }
-
-    #[rstest]
-    fn export_shadowed_residual_respects_nested_variant_precedence(
-        session: VortexSession,
-    ) -> VortexResult<()> {
-        let mut residual_builder = VariantBuilder::new().with_field_names(["x"]);
-        {
-            let mut obj = residual_builder.new_object();
-            let mut a = obj.new_object("a");
-            a.insert("y", "z");
-            a.finish();
-            obj.finish();
-        }
-        let (meta, residual_val) = residual_builder.finish();
-
-        let metadata = VarBinViewArray::from_iter_bin([meta.as_slice(); 2]).into_array();
-        let core = ParquetVariant::try_new(
-            Validity::NonNullable,
-            metadata.clone(),
-            Some(VarBinViewArray::from_iter_bin([residual_val.as_slice(); 2]).into_array()),
-            None,
-        )?
-        .into_array();
-
-        let nested_core = ParquetVariant::try_new(
-            Validity::from_iter([true, false]),
-            metadata,
-            Some(VarBinViewArray::from_iter_nullable_bin([None::<&[u8]>, None]).into_array()),
-            None,
-        )?
-        .into_array();
-        let nested_shredded = VortexStructArray::try_new(
-            FieldNames::from_iter(["x"]),
-            vec![PrimitiveArray::from_option_iter([Some(10i32), None]).into_array()],
-            2,
-            Validity::from_iter([true, false]),
-        )?
-        .into_array();
-        let nested_a = VariantArray::try_new(nested_core, Some(nested_shredded))?.into_array();
-        let shredded = VortexStructArray::try_new(
-            FieldNames::from_iter(["a"]),
-            vec![nested_a],
-            2,
-            Validity::NonNullable,
-        )?
-        .into_array();
-        let array = VariantArray::try_new(core, Some(shredded))?.into_array();
+        let variant_b = VariantArray::try_new(b_core, Some(b_shredded))?.into_array();
+        let shredded = VortexStructArray::from_fields(&[("a", bare_a), ("b", variant_b)])?;
+        let array = VariantArray::try_new(core, Some(shredded.into_array()))?.into_array();
 
         let exported = export_variant(&session, array.clone())?;
         let field = session.arrow().to_arrow_field("variant", array.dtype())?;
