@@ -87,8 +87,8 @@ impl ScanBuilder {
     }
 
     /// Allows the scan to switch off a filter conjunct containing dynamic expressions once it has
-    /// kept almost every row on several consecutive chunks, skipping its zone pruning and its
-    /// evaluation until its dynamic values change.
+    /// kept almost every row it evaluated for long enough, skipping its row-level evaluation until
+    /// its dynamic values change. Zone pruning still proves the conjunct's current values.
     ///
     /// The scan may then return rows the conjunct would reject, so only enable this when the
     /// dynamic expressions are hints whose producer applies them again, such as DataFusion's

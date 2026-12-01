@@ -61,9 +61,9 @@ pub struct FilterPlans {
 impl FilterPlans {
     /// Plans `expression`'s conjuncts over `root`.
     ///
-    /// With `skip_unselective_dynamic`, a dynamic conjunct that kept almost every row on its last
-    /// chunks is switched off, skipping both its zone pruning and its evaluation, until its dynamic
-    /// values change. Only enable it when the producer of the dynamic expressions applies them
+    /// With `skip_unselective_dynamic`, a dynamic conjunct that kept almost every row it evaluated
+    /// is switched off, skipping its row-level evaluation, until its dynamic values change. Zone
+    /// pruning always proves the current values of every dynamic conjunct, switched off or not. Only enable it when the producer of the dynamic expressions applies them
     /// again. [`find_between`] only merges comparisons against literals, so a switched-off
     /// conjunct never carries a static restriction with it.
     pub(crate) fn new(
@@ -153,7 +153,6 @@ impl FilterPlans {
             .iter()
             .enumerate()
             .filter(move |(idx, _)| !small || self.expression.dynamic_updates(*idx).is_none())
-            .filter(|(idx, _)| !self.expression.is_switched_off(*idx))
             .filter_map(|(_, plan)| plan.as_ref())
     }
 }
@@ -359,9 +358,12 @@ impl Step for FilterStep {
                 .expression
                 .report_selectivity(*index, selectivity);
             if let Some(version) = version {
-                self.filter
-                    .expression
-                    .report_dynamic_selectivity(*index, *version, selectivity);
+                self.filter.expression.report_dynamic_selectivity(
+                    *index,
+                    *version,
+                    input as u64,
+                    selectivity,
+                );
             }
             self.active = None;
             self.pieces.clear();

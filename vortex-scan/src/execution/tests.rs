@@ -764,9 +764,10 @@ async fn strings_scan(
     Ok((scan, rows, counted.requests() - before))
 }
 
-/// A dynamic conjunct that keeps every row on enough chunks is switched off: later scans neither
-/// prune its zones nor read its column, so they read no more than an unfiltered scan. A new dynamic
-/// value switches it back on. Without the opt-in it keeps being evaluated.
+/// A dynamic conjunct that keeps every row it evaluates for long enough is switched off: later
+/// scans still prove its zones but no longer read its column, so they read no more than an
+/// unfiltered scan. A new dynamic value switches it back on. Without the opt-in it keeps being
+/// evaluated.
 #[rstest]
 #[case::opted_in(true)]
 #[case::default(false)]
@@ -774,7 +775,7 @@ async fn strings_scan(
 async fn unselective_dynamic_conjuncts_switch_off_until_their_value_changes(
     #[case] skip: bool,
 ) -> VortexResult<()> {
-    // Five filtered chunks per scan.
+    // 600,000 rows, more than the unselective run, in 1,000-row column chunks.
     const TABLE_CHUNKS: usize = 600;
     let session = new_session().with_tokio();
     let (segments, layout) = source_chunks(&session, Strategy::ZonedTable, TABLE_CHUNKS).await?;
@@ -837,12 +838,86 @@ async fn unselective_dynamic_conjuncts_switch_off_until_their_value_changes(
         assert!(reads > unfiltered_reads);
     }
 
-    // A tightened bound is a new dynamic value, so the conjunct is evaluated again and rejects
-    // half the rows. A part claimed once it keeps every row of enough later chunks may skip it.
+    // A tightened bound is a new dynamic value, so the conjunct is evaluated again. It now
+    // rejects half the rows, so it stays switched on: its zones prune the first half, and the
+    // 300,000 rows it then keeps fall short of the unselective run, although the fixture's
+    // 1,000-row column chunks cut them into dozens of small parts, each evaluated on its own.
     bound.store(299_999, Ordering::Relaxed);
-    let (_, rows, _) =
+    let (scan, rows, _) =
         strings_scan(&session, &counted, &layout, shared, Some(&filter), skip).await?;
     assert_eq!(rows, all - 300_000);
+    let plans = scan.filter().expect("the scan has a filter");
+    assert!(!plans.is_switched_off(0));
+    Ok(())
+}
+
+/// Zone pruning ignores the row-level switch-off: parts claimed while a dynamic conjunct is
+/// switched off still prove its zones, so a bound that tightens before their zone maps return
+/// prunes them without reading their data.
+#[tokio::test]
+async fn tightened_dynamic_conjunct_prunes_parts_claimed_while_switched_off() -> VortexResult<()> {
+    const TABLE_CHUNKS: usize = 1200;
+    const HALF: u64 = (TABLE_CHUNKS * CHUNK_ROWS / 2) as u64;
+    let session = new_session().with_tokio();
+    let (segments, layout) = source_chunks(&session, Strategy::ZonedTable, TABLE_CHUNKS).await?;
+    let mut file = scan_input(&segments, &layout)?;
+    file.cache = Some(ScanCache::with_retained_bytes(0));
+    let bound = Arc::new(AtomicI32::new(-1));
+    let ints = get_item("ints", root());
+    let filter = {
+        let bound = Arc::clone(&bound);
+        dynamic(
+            CompareOperator::Gt,
+            move || Some(bound.load(Ordering::Relaxed).into()),
+            ints.return_dtype(layout.dtype())?,
+            true,
+            ints,
+        )
+    };
+    let scan = Arc::new(
+        ScanBuilder::new(session.clone(), file)
+            .with_projection(get_item("strings", root()).bind(layout.dtype())?)
+            .with_some_filter(Some(filter.bind(layout.dtype())?))
+            .with_skip_unselective_dynamic(true)
+            .prepare()?,
+    );
+    let plans = scan.filter().expect("the scan has a filter");
+
+    // The first half keeps every row, which switches the conjunct's row-level evaluation off.
+    let rows: usize = run_rows(&scan, 0..HALF)
+        .await?
+        .iter()
+        .map(|array| array.len())
+        .sum();
+    assert_eq!(rows, usize::try_from(HALF)?);
+    assert!(plans.is_switched_off(0));
+
+    // Claim every part of the second half while the conjunct is switched off, then tighten it
+    // past every remaining row before any of those parts runs.
+    let second = parts_over(Arc::clone(&scan), HALF..2 * HALF)?;
+    let steps: Vec<_> = second
+        .units
+        .clone()
+        .filter_map(|unit| second.plan.step(unit).map(|(_, step)| step))
+        .collect();
+    let parts = u32::try_from(steps.len())?;
+    bound.store(i32::try_from(2 * HALF)?, Ordering::Relaxed);
+    assert!(!plans.is_switched_off(0));
+
+    let before = segments.requests();
+    let rows = drive(
+        &scan,
+        WorkRange::new(
+            Some(scan.object()),
+            Arc::new(ScriptedUnits::new(steps)),
+            0..parts,
+        ),
+    )
+    .await?;
+    assert!(rows.iter().all(|array| array.is_empty()));
+    // Only zone maps are read: no part reads its filtered or projected column.
+    let reads = segments.requests() - before;
+    assert!(reads <= 1, "{reads} reads over {parts} parts");
     Ok(())
 }
 
@@ -887,7 +962,9 @@ async fn shared_cache_prunes_zones_once() -> VortexResult<()> {
 #[tokio::test]
 async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexResult<()> {
     let session = new_session().with_tokio();
-    let (segments, layout) = source(&session, Strategy::ZonedTable).await?;
+    // More rows than the unselective run, so one permissive scan switches the conjunct off.
+    const TABLE_CHUNKS: usize = 600;
+    let (segments, layout) = source_chunks(&session, Strategy::ZonedTable, TABLE_CHUNKS).await?;
     let cache = ScanCache::default();
     let mut file = scan_input(&segments, &layout)?;
     file.cache = Some(cache.clone());
@@ -908,9 +985,7 @@ async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexRes
             .with_skip_unselective_dynamic(true)
             .prepare()?,
     );
-    for _ in 0..5 {
-        drop(run_rows(&hint, hint.rows().clone()).await?);
-    }
+    drop(run_rows(&hint, hint.rows().clone()).await?);
     assert!(hint.filter().expect("hint filter").is_switched_off(0));
 
     // A cold strict lookup must initialize its own plan even when the permissive plan is warm.
@@ -930,7 +1005,7 @@ async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexRes
         .iter()
         .map(|array| array.len())
         .sum();
-    assert_eq!(rows, CHUNK_ROWS * CHUNKS - 1);
+    assert_eq!(rows, CHUNK_ROWS * TABLE_CHUNKS - 1);
 
     // Preparing another permissive scan after both entries exist still hits the warm permissive
     // plan rather than the strict one.

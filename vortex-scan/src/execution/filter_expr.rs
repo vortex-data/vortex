@@ -18,15 +18,18 @@ use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_functions::dynamic::DynamicExprUpdates;
 
+use super::FILTERED_ROWS_PER_CHUNK;
+
 /// The selectivity histogram quantile to use for reordering conjuncts. Where 0 == no rows match.
 const DEFAULT_SELECTIVITY_QUANTILE: f64 = 0.1;
 
 /// A dynamic conjunct keeping at least this fraction of its input rows is considered unselective.
 const UNSELECTIVE_DYNAMIC_SELECTIVITY: f64 = 0.99;
 
-/// Consecutive unselective evaluations, at one dynamic version, after which a skippable dynamic
-/// conjunct stops being evaluated until its dynamic values change.
-pub(crate) const UNSELECTIVE_DYNAMIC_SPLITS: u32 = 4;
+/// Input rows of consecutive unselective evaluations, at one dynamic version, after which a
+/// skippable dynamic conjunct stops being evaluated until its dynamic values change. Counted in
+/// rows, so how a scan cuts its rows into batches does not change when a conjunct switches off.
+pub(crate) const UNSELECTIVE_DYNAMIC_ROWS: u64 = 4 * FILTERED_ROWS_PER_CHUNK as u64;
 
 /// A [`FilterExpr`] splits boolean expressions into individual conjunctions, tracks
 /// statistics about selectivity, and uses this information to reorder the evaluation of the
@@ -42,9 +45,9 @@ pub struct FilterExpr {
     ordering: RwLock<Vec<usize>>,
     /// The quantile to use from the selectivity histogram of each conjunct.
     selectivity_quantile: f64,
-    /// For each conjunct, the dynamic version and how many consecutive evaluations at that version
-    /// kept almost every row. `None` unless unselective dynamic conjuncts may be skipped.
-    unselective_dynamic: Option<Vec<Mutex<(u64, u32)>>>,
+    /// For each conjunct, the dynamic version and how many rows the conjunct has consecutively
+    /// evaluated at that version while keeping almost all of them. `None` unless unselective dynamic conjuncts may be skipped.
+    unselective_dynamic: Option<Vec<Mutex<(u64, u64)>>>,
 }
 
 fn bound_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
@@ -117,11 +120,11 @@ impl FilterExpr {
     }
 
     /// Whether the dynamic conjunct can be skipped at dynamic `version`, because it kept almost
-    /// every row for its last evaluations at that version.
+    /// every row of its last [`UNSELECTIVE_DYNAMIC_ROWS`] input rows at that version.
     pub fn skips_dynamic_conjunct(&self, conjunct_idx: usize, version: u64) -> bool {
         self.unselective_dynamic.as_ref().is_some_and(|states| {
-            let (state_version, streak) = *states[conjunct_idx].lock();
-            state_version == version && streak >= UNSELECTIVE_DYNAMIC_SPLITS
+            let (state_version, unselective_rows) = *states[conjunct_idx].lock();
+            state_version == version && unselective_rows >= UNSELECTIVE_DYNAMIC_ROWS
         })
     }
 
@@ -133,8 +136,15 @@ impl FilterExpr {
                 .is_some_and(|version| self.skips_dynamic_conjunct(conjunct_idx, version))
     }
 
-    /// Records the selectivity of a dynamic conjunct evaluated at dynamic `version`.
-    pub fn report_dynamic_selectivity(&self, conjunct_idx: usize, version: u64, selectivity: f64) {
+    /// Records the selectivity of a dynamic conjunct evaluated over `rows` input rows at dynamic
+    /// `version`. A selective evaluation resets the conjunct's run of unselective rows.
+    pub fn report_dynamic_selectivity(
+        &self,
+        conjunct_idx: usize,
+        version: u64,
+        rows: u64,
+        selectivity: f64,
+    ) {
         let Some(states) = &self.unselective_dynamic else {
             return;
         };
@@ -143,7 +153,7 @@ impl FilterExpr {
             *state = (version, 0);
         }
         if selectivity >= UNSELECTIVE_DYNAMIC_SELECTIVITY {
-            state.1 = state.1.saturating_add(1);
+            state.1 = state.1.saturating_add(rows);
         } else {
             state.1 = 0;
         }
@@ -244,7 +254,10 @@ mod tests {
     use vortex_expr::root;
 
     use super::FilterExpr;
-    use super::UNSELECTIVE_DYNAMIC_SPLITS;
+    use super::UNSELECTIVE_DYNAMIC_ROWS;
+
+    /// Rows of one evaluation in these tests: a quarter of the threshold.
+    const BATCH: u64 = UNSELECTIVE_DYNAMIC_ROWS / 4;
 
     #[test]
     fn bound_conjuncts_preserve_order_and_types() -> VortexResult<()> {
@@ -294,15 +307,15 @@ mod tests {
         let filter = FilterExpr::new(and(root(), not(root())).bind(&dtype)?)
             .with_skip_unselective_dynamic(true);
 
-        for _ in 0..UNSELECTIVE_DYNAMIC_SPLITS {
+        for _ in 0..4 {
             assert!(!filter.skips_dynamic_conjunct(0, 1));
-            filter.report_dynamic_selectivity(0, 1, 1.0);
+            filter.report_dynamic_selectivity(0, 1, BATCH, 1.0);
         }
         assert!(filter.skips_dynamic_conjunct(0, 1));
         assert!(!filter.skips_dynamic_conjunct(1, 1));
         // New dynamic values must be evaluated again.
         assert!(!filter.skips_dynamic_conjunct(0, 2));
-        filter.report_dynamic_selectivity(0, 2, 1.0);
+        filter.report_dynamic_selectivity(0, 2, BATCH, 1.0);
         assert!(!filter.skips_dynamic_conjunct(0, 2));
         Ok(())
     }
@@ -312,12 +325,28 @@ mod tests {
         let dtype = DType::Bool(Nullability::Nullable);
         let filter = FilterExpr::new(root().bind(&dtype)?).with_skip_unselective_dynamic(true);
 
-        for _ in 1..UNSELECTIVE_DYNAMIC_SPLITS {
-            filter.report_dynamic_selectivity(0, 1, 1.0);
+        for _ in 1..4 {
+            filter.report_dynamic_selectivity(0, 1, BATCH, 1.0);
         }
-        filter.report_dynamic_selectivity(0, 1, 0.5);
-        filter.report_dynamic_selectivity(0, 1, 1.0);
+        filter.report_dynamic_selectivity(0, 1, BATCH, 0.5);
+        filter.report_dynamic_selectivity(0, 1, BATCH, 1.0);
         assert!(!filter.skips_dynamic_conjunct(0, 1));
+        Ok(())
+    }
+
+    /// Many small evaluations switch a conjunct off only once their rows reach the threshold.
+    #[test]
+    fn small_evaluations_count_their_rows() -> VortexResult<()> {
+        let dtype = DType::Bool(Nullability::Nullable);
+        let filter = FilterExpr::new(root().bind(&dtype)?).with_skip_unselective_dynamic(true);
+        let small = 1_000;
+        for _ in 0..UNSELECTIVE_DYNAMIC_ROWS / small {
+            assert!(!filter.skips_dynamic_conjunct(0, 1));
+            filter.report_dynamic_selectivity(0, 1, small, 1.0);
+        }
+        assert!(!filter.skips_dynamic_conjunct(0, 1));
+        filter.report_dynamic_selectivity(0, 1, small, 1.0);
+        assert!(filter.skips_dynamic_conjunct(0, 1));
         Ok(())
     }
 
@@ -325,8 +354,8 @@ mod tests {
     fn never_skips_without_opt_in() -> VortexResult<()> {
         let dtype = DType::Bool(Nullability::Nullable);
         let filter = FilterExpr::new(root().bind(&dtype)?);
-        for _ in 0..=UNSELECTIVE_DYNAMIC_SPLITS {
-            filter.report_dynamic_selectivity(0, 1, 1.0);
+        for _ in 0..=4 {
+            filter.report_dynamic_selectivity(0, 1, BATCH, 1.0);
         }
         assert!(!filter.skips_dynamic_conjunct(0, 1));
         assert!(!filter.is_switched_off(0));
