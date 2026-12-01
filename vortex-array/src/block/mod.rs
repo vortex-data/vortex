@@ -352,6 +352,10 @@ pub trait BlockSource: Send {
     /// Incorporate a same-type op into this source's fills. Returning false leaves the source
     /// unchanged. After accepting an op, every path that emits values must include its effect,
     /// including direct output and any buffer returned by `take_buffer`.
+    ///
+    /// The program offers each op above the source in turn until the source declines one, so a
+    /// source that has absorbed an op is offered the next. It must apply each op it accepts after
+    /// those it accepted before, or decline it.
     fn try_absorb(&mut self, _op: &dyn BlockOp) -> bool {
         false
     }
