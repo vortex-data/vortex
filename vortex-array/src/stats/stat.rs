@@ -15,6 +15,7 @@ use vortex_session::registry::CachedId;
 
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnRef;
+use crate::aggregate_fn::EmptyOptions;
 use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::dtype::DType;
@@ -214,12 +215,16 @@ impl Stat {
     /// Min/max/sum statistics skip NaN values, and `vortex.is_sorted` encodes `strict` as a single
     /// `0`/`1` byte.
     pub fn aggregate_fn_options(&self) -> Vec<u8> {
+        self.aggregate_fn_options_slice().to_vec()
+    }
+
+    fn aggregate_fn_options_slice(&self) -> &'static [u8] {
         match self {
-            Self::Max | Self::Min | Self::Sum => NumericalAggregateOpts::skip_nans().serialize(),
-            Self::IsSorted => vec![0],
-            Self::IsStrictSorted => vec![1],
+            Self::Max | Self::Min | Self::Sum => NumericalAggregateOpts::skip_nans_bytes(),
+            Self::IsSorted => &[0],
+            Self::IsStrictSorted => &[1],
             Self::IsConstant | Self::NullCount | Self::NaNCount | Self::UncompressedSizeInBytes => {
-                vec![]
+                &[]
             }
         }
     }
@@ -231,12 +236,11 @@ impl Stat {
         &self,
         session: &VortexSession,
     ) -> VortexResult<Option<AggregateFnRef>> {
-        let Some(plugin) = session.aggregate_fns().find_plugin(&self.aggregate_fn_id()) else {
-            return Ok(None);
-        };
-        plugin
-            .deserialize(&self.aggregate_fn_options(), session)
-            .map(Some)
+        session.aggregate_fns().resolve_bound(
+            self.aggregate_fn_id(),
+            self.aggregate_fn_options_slice(),
+            session,
+        )
     }
 
     /// Return the statistic represented by `aggregate_fn`, if it has a legacy stat slot.
@@ -256,8 +260,26 @@ impl Stat {
         ]
         .into_iter()
         .find(|stat| stat.aggregate_fn_id() == id)?;
-        let options = aggregate_fn.options().serialize().ok()??;
-        (options == stat.aggregate_fn_options()).then_some(stat)
+        let options = aggregate_fn.options();
+        let matches_options = match stat {
+            Self::Min | Self::Max | Self::Sum => {
+                match options.as_any().downcast_ref::<NumericalAggregateOpts>() {
+                    Some(opts) => opts.skip_nans,
+                    None => {
+                        options.serialize().ok()??.as_slice() == stat.aggregate_fn_options_slice()
+                    }
+                }
+            }
+            Self::NullCount | Self::NaNCount | Self::UncompressedSizeInBytes => {
+                if options.as_any().is::<EmptyOptions>() {
+                    true
+                } else {
+                    options.serialize().ok()??.as_slice() == stat.aggregate_fn_options_slice()
+                }
+            }
+            Self::IsConstant | Self::IsSorted | Self::IsStrictSorted => unreachable!(),
+        };
+        matches_options.then_some(stat)
     }
 
     pub fn name(&self) -> &str {

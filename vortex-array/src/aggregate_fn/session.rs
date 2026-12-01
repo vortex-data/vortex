@@ -4,14 +4,17 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use vortex_error::VortexResult;
 use vortex_session::ArcSwapMap;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
+use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnPluginRef;
+use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::AggregateFnVTable;
 use crate::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
 use crate::aggregate_fn::kernels::DynAggregateKernel;
@@ -29,6 +32,7 @@ use crate::arrays::chunked::compute::aggregate::ChunkedArrayAggregate;
 #[derive(Clone, Debug)]
 pub struct AggregateFnSession {
     registry: AggregateFnRegistry,
+    bound_fns: BoundAggregateFnCache,
 
     kernels: AggregateKernelRegistry,
     grouped_kernels: GroupedKernelRegistry,
@@ -47,9 +51,14 @@ impl SessionVar for AggregateFnSession {
 
 type AggregateKernelKey = (ArrayId, Option<AggregateFnId>);
 type GroupedEncodingKernelKey = (ArrayId, AggregateFnId);
+type BoundAggregateFnKey = (AggregateFnId, &'static [u8]);
 
 /// Registry of aggregate function plugins, keyed by aggregate function id.
 type AggregateFnRegistry = ArcSwapMap<AggregateFnId, AggregateFnPluginRef>;
+/// Cache of bound aggregate functions resolved from static option bytes, paired with the plugin
+/// instance they were deserialized from so re-registering an ID invalidates the entry.
+type BoundAggregateFnCache =
+    ArcSwapMap<BoundAggregateFnKey, (AggregateFnPluginRef, AggregateFnRef)>;
 /// Registry of aggregate kernels, keyed by encoding and optional aggregate function.
 type AggregateKernelRegistry = ArcSwapMap<AggregateKernelKey, &'static dyn DynAggregateKernel>;
 /// Registry of encoding-agnostic grouped aggregate kernels, keyed by aggregate function id.
@@ -62,6 +71,7 @@ impl Default for AggregateFnSession {
     fn default() -> Self {
         let this = Self {
             registry: AggregateFnRegistry::default(),
+            bound_fns: BoundAggregateFnCache::default(),
             kernels: AggregateKernelRegistry::default(),
             grouped_kernels: GroupedKernelRegistry::default(),
             grouped_encoding_kernels: GroupedEncodingKernelRegistry::default(),
@@ -81,6 +91,34 @@ impl AggregateFnSession {
     /// Returns the aggregate function plugin registered for `id`, if any.
     pub fn find_plugin(&self, id: &AggregateFnId) -> Option<AggregateFnPluginRef> {
         self.registry.get(id)
+    }
+
+    /// Resolves and caches the bound [`AggregateFnRef`] for `(id, options)` from the currently
+    /// registered plugin.
+    pub(crate) fn resolve_bound(
+        &self,
+        id: AggregateFnId,
+        options: &'static [u8],
+        session: &VortexSession,
+    ) -> VortexResult<Option<AggregateFnRef>> {
+        let key = (id, options);
+        if let Some((cached, bound_fn)) = self.bound_fns.get(&key)
+            && self.is_current_plugin(id, &cached)
+        {
+            return Ok(Some(bound_fn));
+        }
+
+        let Some(plugin) = self.find_plugin(&id) else {
+            return Ok(None);
+        };
+        let bound_fn = plugin.deserialize(options, session)?;
+        self.bound_fns.insert(key, (plugin, bound_fn.clone()));
+        Ok(Some(bound_fn))
+    }
+
+    fn is_current_plugin(&self, id: AggregateFnId, cur: &AggregateFnPluginRef) -> bool {
+        self.registry
+            .read(|r| r.get(&id).is_some_and(|p| Arc::ptr_eq(p, cur)))
     }
 
     /// Register an aggregate function vtable in the session, replacing any existing vtable with

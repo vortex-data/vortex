@@ -22,8 +22,11 @@ use vortex_array::dtype::PType;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProviderExt;
 use vortex_array::validity::Validity;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -130,5 +133,31 @@ fn merge_sortedness_computed_chunks(
     let right_stats = right.statistics().compute_all(&requested, &mut ctx)?;
     let merged = left_stats.merge_ordered(&right_stats, left.dtype());
     assert_eq!(merged.get(Stat::IsSorted), expected);
+    Ok(())
+}
+
+#[test]
+fn valid_count_caches_sum_on_bool_validity() -> VortexResult<()> {
+    let array = PrimitiveArray::from_option_iter([Some(10i32), None, Some(20), Some(30), None])
+        .into_array();
+    let mut ctx = VortexSession::empty().create_execution_ctx();
+    assert_eq!(array.valid_count(&mut ctx)?, 3);
+    assert_eq!(array.invalid_count(&mut ctx)?, 2);
+
+    let Validity::Array(validity) = array.validity()? else {
+        vortex_bail!("expected array-backed validity");
+    };
+    assert_eq!(
+        validity.statistics().get_as::<u64>(Stat::Sum),
+        Precision::exact(3u64)
+    );
+
+    let first = Stat::Sum
+        .resolve_aggregate_fn(&SESSION)?
+        .vortex_expect("Sum registered");
+    let second = Stat::Sum
+        .resolve_aggregate_fn(&SESSION)?
+        .vortex_expect("Sum registered");
+    assert_eq!(first, second);
     Ok(())
 }

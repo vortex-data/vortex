@@ -290,9 +290,7 @@ impl StatsSetRef<'_> {
         if aggregate_fn.return_dtype(array.dtype()).is_none() {
             return Ok(None);
         }
-        let mut accumulator = aggregate_fn.accumulator(array.dtype())?;
-        accumulator.accumulate(array, ctx)?;
-        let result = accumulator.finish()?;
+        let result = aggregate_fn.aggregate(array, ctx)?;
         if result.is_null() {
             return Ok(None);
         }

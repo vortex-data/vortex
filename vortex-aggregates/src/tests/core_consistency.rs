@@ -16,8 +16,12 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::WidenArray;
+use vortex_array::arrays::runend::RunEnd;
 use vortex_array::compute::conformance::consistency::test_slice_aggregate_consistency;
+use vortex_array::dtype::PType;
 use vortex_buffer::buffer;
+use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -48,6 +52,22 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     ])
     .into_array()
 )]
-fn core_encodings_aggregate_consistency(#[case] array: ArrayRef) {
+#[case::runend(
+    RunEnd::try_new(
+        buffer![2u32, 5, 7].into_array(),
+        buffer![10i32, -3, 42].into_array(),
+        &mut SESSION.create_execution_ctx(),
+    )?
+    .into_array()
+)]
+#[case::widen(
+    WidenArray::try_new(
+        buffer![10i8, -3, 42, 7, -1, 0, 15].into_array(),
+        PType::I32.into(),
+    )?
+    .into_array()
+)]
+fn core_encodings_aggregate_consistency(#[case] array: ArrayRef) -> VortexResult<()> {
     test_slice_aggregate_consistency(&array, &mut SESSION.create_execution_ctx());
+    Ok(())
 }

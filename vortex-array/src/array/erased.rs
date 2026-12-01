@@ -37,6 +37,7 @@ use crate::array::ArraySlots;
 use crate::array::DynArrayData;
 use crate::array::probe::ArrayProbe;
 use crate::array::probe::RepeatedArrayProbe;
+use crate::arrays::Bool;
 use crate::arrays::BoolArray;
 use crate::arrays::Constant;
 use crate::arrays::DictArray;
@@ -385,15 +386,30 @@ impl ArrayRef {
             Validity::NonNullable | Validity::AllValid => len,
             Validity::AllInvalid => 0,
             // The number of valid rows is the number of `true` values in the validity array, which
-            // its `Sum` statistic gives. Count the bitmap if the session has no `Sum` aggregate.
-            Validity::Array(a) => match a
-                .statistics()
-                .compute_stat(Stat::Sum, ctx)?
-                .and_then(|sum| sum.as_primitive().as_::<usize>())
-            {
-                Some(count) => count,
-                None => a.execute::<BoolArray>(ctx)?.to_bit_buffer().true_count(),
-            },
+            // its `Sum` statistic gives. Count canonical host bitmaps directly and fall back to
+            // decoding if the session has no `Sum` aggregate.
+            Validity::Array(a) => {
+                if let Precision::Exact(count) = a.statistics().get_as::<usize>(Stat::Sum) {
+                    count
+                } else if let Some(bools) = a.as_opt::<Bool>()
+                    && a.is_host()
+                    && !a.dtype().is_nullable()
+                {
+                    let count = bools.to_bit_buffer().true_count();
+                    a.statistics()
+                        .set(Stat::Sum, Precision::exact(count as u64));
+                    count
+                } else {
+                    match a
+                        .statistics()
+                        .compute_stat(Stat::Sum, ctx)?
+                        .and_then(|sum| sum.as_primitive().as_::<usize>())
+                    {
+                        Some(count) => count,
+                        None => a.execute::<BoolArray>(ctx)?.to_bit_buffer().true_count(),
+                    }
+                }
+            }
         };
         vortex_ensure!(count <= len, "Valid count exceeds array length");
 

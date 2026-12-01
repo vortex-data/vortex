@@ -53,7 +53,16 @@ impl<V: AggregateFnVTable> Accumulator<V> {
     /// them again for every batch.
     pub fn from_dtypes(vtable: V, options: V::Options, dtypes: AggregateDTypes) -> Self {
         let aggregate_fn = AggregateFn::new(vtable.clone(), options.clone()).erased();
+        Self::from_bound(vtable, options, aggregate_fn, dtypes)
+    }
 
+    /// Build an accumulator reusing an already-bound [`AggregateFnRef`].
+    pub(super) fn from_bound(
+        vtable: V,
+        options: V::Options,
+        aggregate_fn: AggregateFnRef,
+        dtypes: AggregateDTypes,
+    ) -> Self {
         Self {
             vtable,
             options,

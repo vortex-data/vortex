@@ -62,9 +62,7 @@ pub fn integer_bounds(
     if let Some(min_max) = resolve_min_max(ctx)?
         && min_max.return_dtype(array.dtype()).is_some()
     {
-        let mut accumulator = min_max.accumulator(array.dtype())?;
-        accumulator.accumulate(array, ctx)?;
-        let result = accumulator.finish()?;
+        let result = min_max.aggregate(array, ctx)?;
         if result.is_null() {
             return Ok(None);
         }
@@ -145,12 +143,11 @@ fn ensure_int(array: &ArrayRef) -> VortexResult<()> {
 fn resolve_min_max(ctx: &ExecutionCtx) -> VortexResult<Option<AggregateFnRef>> {
     static MIN_MAX_ID: CachedId = CachedId::new("vortex.min_max");
     let session = ctx.session();
-    let Some(plugin) = session.aggregate_fns().find_plugin(&MIN_MAX_ID) else {
-        return Ok(None);
-    };
-    plugin
-        .deserialize(&NumericalAggregateOpts::skip_nans().serialize(), session)
-        .map(Some)
+    session.aggregate_fns().resolve_bound(
+        *MIN_MAX_ID,
+        NumericalAggregateOpts::skip_nans_bytes(),
+        session,
+    )
 }
 
 fn bounds_from(array: &ArrayRef, min: &Scalar, max: &Scalar) -> Option<IntegerBounds> {
