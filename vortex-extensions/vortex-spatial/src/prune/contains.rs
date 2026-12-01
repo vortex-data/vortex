@@ -90,14 +90,11 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions as AggregateOptions;
     use vortex_array::arrays::StructArray;
+    use vortex_array::dtype::FieldPath;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::EmptyOptions;
     use vortex_buffer::ByteBuffer;
     use vortex_buffer::ByteBufferMut;
-    use vortex_edition::EDITION_DECLARATIONS;
-    use vortex_edition::EDITION_FAMILIES;
-    use vortex_edition::EditionSessionExt;
-    use vortex_edition::declarations::core::CORE_2026_08_3;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
@@ -112,9 +109,7 @@ mod tests {
     use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
     use vortex_file::OpenOptionsSessionExt;
     use vortex_file::WriteOptionsSessionExt;
-    use vortex_io::runtime::Handle;
     use vortex_io::runtime::single::block_on;
-    use vortex_io::session::RuntimeSessionExt;
     use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::repartition::RepartitionStrategy;
@@ -123,7 +118,6 @@ mod tests {
     use vortex_layout::layouts::zoned::writer::ZonedStrategy;
     use vortex_layout::layouts::zoned::zone_map::ZoneMap;
     use vortex_mask::Mask;
-    use vortex_session::VortexSession;
 
     use crate::aggregate_fn::GeometryAabb;
     use crate::prune::test_harness::aabb_zone_map;
@@ -137,6 +131,7 @@ mod tests {
     use crate::test_harness::polygon_column;
     use crate::test_harness::rect_column;
     use crate::test_harness::spatial_session;
+    use crate::tests::spatial_file_session;
 
     fn contains(column: Expression, constant: Scalar, column_contains: bool) -> Expression {
         let operands = if column_contains {
@@ -271,20 +266,6 @@ mod tests {
         Ok(())
     }
 
-    fn file_session(handle: Handle) -> VortexResult<VortexSession> {
-        let session = VortexSession::empty().with_handle(handle);
-        for family in EDITION_FAMILIES {
-            session.editions().declare_family(family)?;
-        }
-        for declaration in EDITION_DECLARATIONS {
-            session.register_edition(declaration)?;
-        }
-        session.enable_edition(CORE_2026_08_3)?;
-        vortex_file::register_default_encodings(&session);
-        crate::initialize(&session);
-        Ok(session)
-    }
-
     #[rstest]
     fn prunes_files_without_zone_maps(
         #[values(false, true)] nested: bool,
@@ -292,34 +273,45 @@ mod tests {
         #[values(false, true)] column_contains: bool,
     ) -> VortexResult<()> {
         block_on(|handle| async move {
-            let session = file_session(handle)?;
+            let session = spatial_file_session(handle)?;
             let points = nullable_point_column(vec![Some((0.0, 0.0)), None, Some((1.0, 1.0))])?;
             let batch = StructArray::from_fields(&[("geom", points)])?.into_array();
-            let (batch, column) = if nested {
+            let (batch, column, path) = if nested {
                 (
                     StructArray::from_fields(&[("location", batch)])?.into_array(),
                     get_item("geom", get_item("location", root())),
+                    FieldPath::from_name("location").push("geom"),
                 )
             } else {
-                (batch, get_item("geom", root()))
+                (
+                    batch,
+                    get_item("geom", root()),
+                    FieldPath::from_name("geom"),
+                )
             };
-            let mut buffer = ByteBufferMut::empty();
-            session
+            let bounds = GeometryAabb.bind(AggregateOptions);
+            let options = session
                 .write_options()
                 .with_strategy(Arc::new(ChunkedLayoutStrategy::new(
                     FlatLayoutStrategy::default(),
                 )))
-                .include_nested_statistics()
-                .with_file_statistics(if record_bounds {
-                    vec![GeometryAabb.bind(AggregateOptions)]
-                } else {
-                    vec![]
-                })
-                .write(&mut buffer, batch.to_array_stream())
-                .await?;
+                .include_nested_statistics();
+            let options = if record_bounds {
+                options.with_file_statistics(vec![bounds.clone()])
+            } else {
+                options
+            };
+            let mut buffer = ByteBufferMut::empty();
+            options.write(&mut buffer, batch.to_array_stream()).await?;
             let file = session
                 .open_options()
                 .open_buffer(ByteBuffer::from(buffer))?;
+            let (stats, _) = file
+                .file_stats()
+                .and_then(|stats| stats.get_by_path(&path))
+                .ok_or_else(|| vortex_err!("missing geometry file statistics"))?;
+            assert_eq!(stats.get(&bounds).is_absent(), !record_bounds);
+
             let mut ctx = session.create_execution_ctx();
             let far =
                 nullable_point_column(vec![Some((10.0, 10.0))])?.execute_scalar(0, &mut ctx)?;
@@ -358,25 +350,21 @@ mod tests {
         #[values(false, true)] column_contains: bool,
     ) -> VortexResult<()> {
         block_on(|handle| async move {
-            let session = file_session(handle)?;
+            let session = spatial_file_session(handle)?;
             let array = nullable_point_column(vec![
                 Some((0.0, 0.0)),
                 Some((1.0, 1.0)),
                 Some((10.0, 10.0)),
                 Some((11.0, 11.0)),
             ])?;
-            let aggregates = if record_bounds {
-                vec![GeometryAabb.bind(AggregateOptions)]
-            } else {
-                vec![]
-            };
             let strategy = RepartitionStrategy::new(
                 ZonedStrategy::new(
                     ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                     FlatLayoutStrategy::default(),
                     ZonedLayoutOptions {
                         block_size: NonZeroUsize::new(2).vortex_expect("non-zero zone size"),
-                        aggregate_fns: Some(aggregates.into()),
+                        aggregate_fns: record_bounds
+                            .then(|| Arc::from([GeometryAabb.bind(AggregateOptions)])),
                         ..Default::default()
                     },
                 ),
@@ -426,16 +414,24 @@ mod tests {
     #[test]
     fn signed_zero_rect_edge_is_not_pruned() -> VortexResult<()> {
         block_on(|handle| async move {
-            let session = file_session(handle)?;
+            let session = spatial_file_session(handle)?;
             let rects = rect_column(vec![(0.0, 0.0, 2.0, 2.0)])?;
+            let bounds = GeometryAabb.bind(AggregateOptions);
             let mut buffer = ByteBufferMut::empty();
             session
                 .write_options()
+                .include_nested_statistics()
+                .with_file_statistics(vec![bounds.clone()])
                 .write(&mut buffer, rects.to_array_stream())
                 .await?;
             let file = session
                 .open_options()
                 .open_buffer(ByteBuffer::from(buffer))?;
+            let (stats, _) = file
+                .file_stats()
+                .and_then(|stats| stats.get_by_path(&FieldPath::root()))
+                .ok_or_else(|| vortex_err!("missing geometry file statistics"))?;
+            assert!(!stats.get(&bounds).is_absent());
 
             let mut ctx = session.create_execution_ctx();
             let poly = polygon_column(vec![vec![vec![
