@@ -93,6 +93,9 @@ pub fn initialize(session: &VortexSession) {
     session
         .kernels()
         .register_scalar_fn_supports(timestamp_to_time::TimestampToTime);
+    session
+        .kernels()
+        .register_scalar_fn_supports(replace_time_zone::ReplaceTimeZone);
 }
 
 /// A scalar function has a negative cost if applying it to an array and
