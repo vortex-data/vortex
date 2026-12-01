@@ -28,13 +28,10 @@ use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use crate::Layout;
 use crate::LazyReaderChildren;
-use crate::VTable;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::SharedFutureSlot;
 use crate::layouts::is_shared_future_usable;
-use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::zone_map::ZoneMap;
 
 type SharedZoneMap = Shared<BoxFuture<'static, SharedVortexResult<ZoneMap>>>;
@@ -42,7 +39,16 @@ pub(super) type SharedPruningResult =
     Shared<BoxFuture<'static, SharedVortexResult<Arc<PruningResult>>>>;
 type PredicateCache = Arc<OnceLock<Option<BoundExpression>>>;
 
+/// Where a zone table sits among a reader's children, and how its zones lie over the data.
+pub(super) struct ZoneTable {
+    /// The index of the zone table among the reader's children.
+    pub(super) child: usize,
+    pub(super) zone_count: usize,
+    pub(super) zone_len: u64,
+}
+
 pub(super) struct PruningState {
+    zones_child: usize,
     zone_count: usize,
     row_count: u64,
     zone_len: u64,
@@ -56,21 +62,21 @@ pub(super) struct PruningState {
 }
 
 impl PruningState {
-    pub(super) fn new<V>(
-        layout: Layout<V>,
-        zone_count: usize,
+    /// Creates the pruning state of one zone table of a reader over `row_count` rows of `dtype`.
+    pub(super) fn for_zone_table(
+        zone_table: ZoneTable,
+        row_count: u64,
+        dtype: DType,
         aggregate_fns: Arc<[AggregateFnRef]>,
         lazy_children: Arc<LazyReaderChildren>,
         session: VortexSession,
-    ) -> Self
-    where
-        V: VTable<LayoutData = ZonedData>,
-    {
+    ) -> Self {
         Self {
-            zone_count,
-            row_count: layout.row_count(),
-            zone_len: layout.data().zone_len() as u64,
-            dtype: layout.dtype().clone(),
+            zones_child: zone_table.child,
+            zone_count: zone_table.zone_count,
+            row_count,
+            zone_len: zone_table.zone_len,
+            dtype,
             aggregate_fns,
             lazy_children,
             session,
@@ -152,7 +158,7 @@ impl PruningState {
             let zone_count = self.zone_count;
             let zones_reader = self
                 .lazy_children
-                .get(1)
+                .get(self.zones_child)
                 .vortex_expect("failed to get zone child");
             let root = root()
                 .bind(zones_reader.dtype())

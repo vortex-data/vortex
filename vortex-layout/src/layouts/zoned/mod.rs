@@ -366,7 +366,6 @@ impl LegacyStatsLayout {
 
         Ok(Arc::new(ZonedReader::try_new(
             self.clone(),
-            self.nzones(),
             name,
             segment_source,
             session.clone(),
@@ -452,9 +451,8 @@ impl ZonedLayout {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        // The reader prunes with the first zone map only, so without one that the session can
-        // read there is nothing to prune with.
-        if !self.first_zone_map().is_readable() {
+        // Without a zone map that the session can read, there is nothing to prune with.
+        if !self.zone_maps().iter().any(ZoneMapSpec::is_readable) {
             return self
                 .slot(0)?
                 .vortex_expect("ZonedLayout always has a data child")
@@ -463,7 +461,6 @@ impl ZonedLayout {
 
         Ok(Arc::new(ZonedReader::try_new(
             self.clone(),
-            self.nzones(),
             name,
             segment_source,
             session.clone(),

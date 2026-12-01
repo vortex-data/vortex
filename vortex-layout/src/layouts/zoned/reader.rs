@@ -6,14 +6,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use itertools::Itertools;
 use tracing::trace;
 use vortex_array::ArrayRef;
 use vortex_array::MaskFuture;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_buffer::BitBufferMut;
-use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -30,21 +28,26 @@ use crate::SplitRange;
 use crate::VTable;
 use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::pruning::PruningState;
+use crate::layouts::zoned::pruning::ZoneTable;
 use crate::segments::SegmentSource;
 
 pub struct ZonedReader {
     dtype: DType,
     row_count: u64,
-    zone_len: usize,
     name: Arc<str>,
     lazy_children: Arc<LazyReaderChildren>,
-    pruning: PruningState,
+    /// The zone maps that the session can read, in evaluation order.
+    zone_maps: Vec<ZoneMapPruning>,
+}
+
+struct ZoneMapPruning {
+    zone_len: u64,
+    pruning: Arc<PruningState>,
 }
 
 impl ZonedReader {
     pub(super) fn try_new<V>(
         layout: Layout<V>,
-        zone_count: usize,
         name: Arc<str>,
         segment_source: Arc<dyn SegmentSource>,
         session: VortexSession,
@@ -53,9 +56,32 @@ impl ZonedReader {
     where
         V: VTable<LayoutData = ZonedData>,
     {
-        let aggregate_fns = layout.aggregate_fns();
-        let dtypes = vec![layout.dtype().clone(), layout.stats_table_dtype().clone()];
-        let names = vec![Arc::clone(&name), format!("{}.zones", name).into()];
+        let dtype = layout.dtype().clone();
+        let row_count = layout.row_count();
+
+        // Zone map `i` is child `i + 1`. One that the session cannot read is left out.
+        let mut dtypes = vec![dtype.clone()];
+        let mut names = vec![Arc::clone(&name)];
+        let mut zone_tables = Vec::new();
+        for (index, zone_map) in layout.zone_maps().iter().enumerate() {
+            dtypes.push(zone_map.table_dtype().clone());
+            names.push(match index {
+                0 => format!("{name}.zones").into(),
+                _ => format!("{name}.zones.{index}").into(),
+            });
+            if zone_map.is_readable() {
+                zone_tables.push((
+                    index + 1,
+                    zone_map.zone_len(),
+                    zone_map.schema.aggregate_fns(),
+                ));
+            }
+        }
+        vortex_ensure!(
+            !zone_tables.is_empty(),
+            "zoned layout reader requires a non-zero zone length"
+        );
+
         let lazy_children = Arc::new(LazyReaderChildren::new(
             Arc::clone(layout.children()),
             dtypes,
@@ -64,59 +90,48 @@ impl ZonedReader {
             session.clone(),
             ctx,
         ));
-        let dtype = layout.dtype().clone();
-        let row_count = layout.row_count();
-        let zone_len = layout.data().zone_len();
 
-        // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
-        vortex_ensure!(
-            zone_len > 0,
-            "zoned layout reader requires a non-zero zone length"
-        );
-        let expected_zones = row_count.div_ceil(zone_len as u64);
-        vortex_ensure_eq!(
-            zone_count as u64,
-            expected_zones,
-            "zoned layout zone count must cover {row_count} rows of {zone_len}-row zones"
-        );
+        let zone_maps = zone_tables
+            .into_iter()
+            .map(|(child, zone_len, aggregate_fns)| {
+                // A zone count that disagrees with `row_count` / `zone_len` would index past
+                // the mask.
+                let zone_count = layout.children().child_row_count(child);
+                let expected_zones = row_count.div_ceil(zone_len as u64);
+                vortex_ensure_eq!(
+                    zone_count,
+                    expected_zones,
+                    "zoned layout zone count must cover {row_count} rows of {zone_len}-row zones"
+                );
+                Ok(ZoneMapPruning {
+                    zone_len: zone_len as u64,
+                    pruning: Arc::new(PruningState::for_zone_table(
+                        ZoneTable {
+                            child,
+                            zone_count: usize::try_from(zone_count)?,
+                            zone_len: zone_len as u64,
+                        },
+                        row_count,
+                        dtype.clone(),
+                        aggregate_fns,
+                        Arc::clone(&lazy_children),
+                        session.clone(),
+                    )),
+                })
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
 
         Ok(Self {
-            pruning: PruningState::new(
-                layout,
-                zone_count,
-                aggregate_fns,
-                Arc::clone(&lazy_children),
-                session,
-            ),
             dtype,
             row_count,
-            zone_len,
             name,
             lazy_children,
+            zone_maps,
         })
     }
 
     fn data_child(&self) -> VortexResult<&LayoutReaderRef> {
         self.lazy_children.get(0)
-    }
-
-    /// Get the range of zone IDs containing a row range.
-    pub(crate) fn zone_range(&self, row_range: &Range<u64>) -> Range<u64> {
-        // Callers rely on `zone_len > 0`. `new_reader` never constructs a `ZonedReader` for a
-        // zero-length zone map (it reads the data child directly), so this holds by construction.
-        debug_assert!(self.zone_len > 0, "zone_len must be > 0");
-
-        let zone_len_u64 = self.zone_len as u64;
-        let zone_start = row_range.start / zone_len_u64;
-        let zone_end = row_range.end.div_ceil(zone_len_u64);
-        zone_start..zone_end
-    }
-
-    /// Get the row index for the first row in a zone with the given `zone_index`.
-    pub(crate) fn first_row_offset(&self, zone_idx: u64) -> u64 {
-        zone_idx
-            .saturating_mul(self.zone_len as u64)
-            .min(self.row_count)
     }
 }
 
@@ -158,49 +173,40 @@ impl LayoutReader for ZonedReader {
             .data_child()?
             .pruning_evaluation(row_range, expr, mask.clone())?;
 
-        let Some(pruning_mask_future) = self.pruning.pruning_mask_future(expr) else {
+        let zone_maps = self
+            .zone_maps
+            .iter()
+            .map(|zone_map| {
+                Ok((
+                    Arc::clone(&zone_map.pruning),
+                    ZoneRows::try_new(zone_map.zone_len, row_range)?,
+                ))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        if zone_maps.is_empty() {
             trace!("Stats pruning evaluation: not prune-able {expr}");
             return Ok(data_eval);
-        };
-
-        let row_count = row_range.end - row_range.start;
-        let zone_range = self.zone_range(row_range);
-        let zone_lengths: Vec<_> = zone_range
-            .clone()
-            .map(|zone_idx| {
-                // Figure out the range in the mask that corresponds to the zone
-                let start = usize::try_from(
-                    self.first_row_offset(zone_idx)
-                        .saturating_sub(row_range.start),
-                )?;
-                let end = usize::try_from(
-                    self.first_row_offset(zone_idx + 1)
-                        .saturating_sub(row_range.start)
-                        .min(row_count),
-                )?;
-                Ok::<_, VortexError>(end - start)
-            })
-            .try_collect()?;
+        }
 
         let name = Arc::clone(&self.name);
         let expr = expr.clone();
-
         Ok(MaskFuture::new(mask.len(), async move {
             trace!("Invoking stats pruning evaluation {}: {}", name, expr);
-
-            let pruning_mask = pruning_mask_future.await?.mask()?;
-
-            let mut builder = BitBufferMut::with_capacity(mask.len());
-            for (zone_idx, &zone_length) in zone_range.clone().zip_eq(&zone_lengths) {
-                builder.append_n(!pruning_mask.value(usize::try_from(zone_idx)?), zone_length);
-            }
-
-            let stats_mask = Mask::from(builder.freeze());
-            assert_eq!(stats_mask.len(), mask.len(), "Mask length mismatch");
-
-            // Intersect the masks.
             let mask_density = mask.density();
-            let mut stats_mask = mask.bitand(&stats_mask);
+
+            let mut stats_mask = mask;
+            for (pruning, zone_rows) in zone_maps {
+                if stats_mask.all_false() {
+                    break;
+                }
+                // Reading the zone map starts here, so a zone map that follows one which pruned
+                // every row is never read.
+                let Some(pruned_zones) = pruning.pruning_mask_future(&expr) else {
+                    continue;
+                };
+                let pruned_zones = pruned_zones.await?.mask()?;
+                stats_mask = stats_mask.bitand(&zone_rows.kept_rows(&pruned_zones));
+            }
 
             // Forward to data child for further pruning.
             if !stats_mask.all_false() {
@@ -239,6 +245,42 @@ impl LayoutReader for ZonedReader {
         //  short-circuit with statistics.
         self.data_child()?
             .projection_evaluation(row_range, expr, mask)
+    }
+}
+
+/// The zones of one zone map that overlap a row range, and how many rows of the range lie in
+/// each.
+struct ZoneRows {
+    first_zone: usize,
+    /// The number of rows of the range in each overlapping zone, in zone order.
+    row_counts: Vec<usize>,
+}
+
+impl ZoneRows {
+    fn try_new(zone_len: u64, row_range: &Range<u64>) -> VortexResult<Self> {
+        let first_zone = row_range.start / zone_len;
+        let end_zone = row_range.end.div_ceil(zone_len);
+        let row_counts = (first_zone..end_zone)
+            .map(|zone| {
+                let start = (zone * zone_len).max(row_range.start);
+                let end = ((zone + 1) * zone_len).min(row_range.end);
+                Ok(usize::try_from(end - start)?)
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(Self {
+            first_zone: usize::try_from(first_zone)?,
+            row_counts,
+        })
+    }
+
+    /// Returns the rows of the range that lie in zones which `pruned_zones` does not prune.
+    /// `pruned_zones` has one value for each zone of the zone map.
+    fn kept_rows(&self, pruned_zones: &Mask) -> Mask {
+        let mut kept = BitBufferMut::with_capacity(self.row_counts.iter().sum());
+        for (offset, &row_count) in self.row_counts.iter().enumerate() {
+            kept.append_n(!pruned_zones.value(self.first_zone + offset), row_count);
+        }
+        Mask::from(kept.freeze())
     }
 }
 
