@@ -131,6 +131,11 @@ impl ScalarFnVTable for Pack {
         ))
     }
 
+    fn supports(&self, options: &Self::Options, args: &[DType]) -> bool {
+        // `execute` wraps the fields in a struct without executing them, whatever their dtypes.
+        args.len() == options.names.len()
+    }
+
     fn validity<T: ReduceNode>(
         &self,
         _options: &Self::Options,
