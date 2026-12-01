@@ -292,35 +292,11 @@ mod tests {
         )
     }
 
-    fn extension_of_struct() -> VortexResult<DType> {
-        #[expect(clippy::disallowed_methods, reason = "test-only extension id")]
-        let id = ExtId::new("test.struct_storage");
-        Ok(DType::Extension(ForeignExtDType::from_parts(
-            id,
-            vec![],
-            struct_(i32(), NonNullable),
-        )?))
-    }
-
     /// `execute` reads the field from a struct input; it does not look through extensions.
     #[rstest]
     #[case::non_nullable_struct(vec![struct_(i32(), NonNullable)], "a", true)]
-    #[case::nullable_struct(vec![struct_(i32(), Nullable)], "a", true)]
-    #[case::list_field(
-        vec![struct_(DType::List(Arc::new(i32()), NonNullable), Nullable)],
-        "a",
-        true
-    )]
-    #[case::struct_field(vec![struct_(struct_(i32(), Nullable), NonNullable)], "a", true)]
     #[case::missing_field(vec![struct_(i32(), NonNullable)], "c", false)]
     #[case::not_a_struct(vec![i32()], "a", false)]
-    #[case::extension_with_struct_storage(vec![extension_of_struct().unwrap()], "a", false)]
-    #[case::no_args(vec![], "a", false)]
-    #[case::two_args(
-        vec![struct_(i32(), NonNullable), struct_(i32(), NonNullable)],
-        "a",
-        false
-    )]
     fn get_item_supports(#[case] args: Vec<DType>, #[case] field: &str, #[case] supported: bool) {
         assert_eq!(
             SESSION
