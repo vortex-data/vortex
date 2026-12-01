@@ -59,10 +59,12 @@ const BENCH_ARGS: &[(usize, usize, f64)] = &[
 ];
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    VortexSession::empty()
+    let session = VortexSession::empty()
         .with::<ArraySession>()
         .with::<KernelSession>()
-        .with::<AggregateFnSession>()
+        .with::<AggregateFnSession>();
+    vortex_aggregates::initialize(&session);
+    session
 });
 
 #[divan::bench(args = BENCH_ARGS)]

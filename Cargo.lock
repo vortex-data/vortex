@@ -12392,6 +12392,7 @@ dependencies = [
  "mimalloc",
  "prost 0.14.6",
  "rstest",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",

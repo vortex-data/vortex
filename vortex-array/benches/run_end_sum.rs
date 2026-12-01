@@ -23,10 +23,12 @@ const LEN: usize = 65_536;
 const RUN_LENGTH: usize = 64;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    VortexSession::empty()
+    let session = VortexSession::empty()
         .with::<ArraySession>()
         .with::<KernelSession>()
-        .with::<AggregateFnSession>()
+        .with::<AggregateFnSession>();
+    vortex_aggregates::initialize(&session);
+    session
 });
 
 #[global_allocator]
