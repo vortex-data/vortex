@@ -4,10 +4,14 @@
 //! Checks expression type inference against binding, optimization, serialization and execution.
 //!
 //! Synthesizes a well-typed expression of a target dtype over an arbitrary array, then asserts
-//! that every stage agrees on that dtype and that the optimized expression evaluates to the same
-//! values as the original.
+//! that every stage agrees on that dtype, and that the expression evaluates to the same values
+//! when optimized, on a compressed copy of the array, and on a slice of it. A compressed copy runs
+//! each function's encoding-specific kernels on the same values, so it checks those kernels
+//! against the canonical ones.
 
 #![no_main]
+
+use std::ops::Range;
 
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
@@ -17,6 +21,7 @@ use vortex::expr::Expression;
 use vortex::expr::proto::ExprSerializeProtoExt;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::arbitrary::ArbitraryArray;
@@ -24,6 +29,9 @@ use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
 use vortex_array::arrays::arbitrary::ArbitraryWith;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
+use vortex_btrblocks::BtrBlocksCompressorBuilder;
+use vortex_btrblocks::CompressionSessionExt;
+use vortex_btrblocks::SchemeExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
@@ -40,6 +48,10 @@ struct TypecheckInput {
     expr: Expression,
     /// Whether the expression may use functions that legitimately error at runtime.
     fallible: bool,
+    /// Bit `i % 32` excludes the session's `i`th compression scheme from the compressed copy.
+    scheme_mask: u32,
+    /// The rows of the sliced copy.
+    slice: Range<usize>,
 }
 
 impl<'a> Arbitrary<'a> for TypecheckInput {
@@ -63,11 +75,16 @@ impl<'a> Arbitrary<'a> for TypecheckInput {
             _ => u.choose(synthesizer.paths())?.1.clone(),
         };
         let expr = synthesizer.synthesize(u, &target)?;
+        let scheme_mask = u.arbitrary()?;
+        let start = u.int_in_range(0..=array.len())?;
+        let end = u.int_in_range(start..=array.len())?;
         Ok(Self {
             array,
             target,
             expr,
             fallible,
+            scheme_mask,
+            slice: start..end,
         })
     }
 }
@@ -83,6 +100,23 @@ fn is_serializable(expr: &Expression) -> bool {
     own && expr.children().iter().all(is_serializable)
 }
 
+/// Compresses `array` with BtrBlocks, excluding the schemes that `scheme_mask` selects.
+fn compress(array: &ArrayRef, scheme_mask: u32, ctx: &mut ExecutionCtx) -> ArrayRef {
+    let excluded = SESSION
+        .compression()
+        .schemes()
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| scheme_mask >> (index % 32) & 1 != 0)
+        .map(|(_, scheme)| scheme.id())
+        .collect::<Vec<_>>();
+    BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .exclude_schemes(excluded)
+        .build()
+        .compress(array, ctx)
+        .vortex_expect("compress")
+}
+
 fn execute(array: VortexResult<ArrayRef>) -> VortexResult<ArrayRef> {
     let mut ctx = SESSION.create_execution_ctx();
     Ok(array?.execute::<Canonical>(&mut ctx)?.into_array())
@@ -94,6 +128,8 @@ fuzz_target!(|input: TypecheckInput| -> Corpus {
         target,
         expr,
         fallible,
+        scheme_mask,
+        slice,
     } = input;
     let scope = array.dtype();
     if has_duplicate_field_names(scope) {
@@ -135,10 +171,24 @@ fuzz_target!(|input: TypecheckInput| -> Corpus {
     };
     assert_eq!(baseline.dtype(), &target, "executed dtype of {expr}");
     assert_eq!(baseline.len(), array.len(), "executed len of {expr}");
-    let from_optimized = execute(array.apply_bound(&optimized))
+    let from_optimized = execute(array.clone().apply_bound(&optimized))
         .unwrap_or_else(|err| vortex_panic!("optimized {optimized} failed: {err}"));
     let mut ctx = SESSION.create_execution_ctx();
     assert_arrays_eq!(from_optimized, baseline, &mut ctx);
+
+    // Encoded input runs each function's encoding-specific kernels on the same values.
+    let compressed = compress(&array, scheme_mask, &mut ctx);
+    let from_compressed = execute(compressed.clone().apply(&expr)).unwrap_or_else(|err| {
+        vortex_panic!("{expr} failed on compressed input {compressed}: {err}")
+    });
+    assert_arrays_eq!(from_compressed, baseline, &mut ctx);
+
+    // A slice evaluates to the same slice of the result.
+    let sliced = array.slice(slice.clone()).vortex_expect("slice input");
+    let from_sliced = execute(sliced.apply(&expr))
+        .unwrap_or_else(|err| vortex_panic!("{expr} failed on rows {slice:?}: {err}"));
+    let expected = baseline.slice(slice).vortex_expect("slice result");
+    assert_arrays_eq!(from_sliced, expected, &mut ctx);
 
     Corpus::Keep
 });
