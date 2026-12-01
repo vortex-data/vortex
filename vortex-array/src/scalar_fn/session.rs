@@ -104,6 +104,7 @@ impl<S: SessionExt> ScalarFnSessionExt for S {}
 mod tests {
     use vortex_session::VortexSession;
 
+    use super::ScalarFnRegistry;
     use super::ScalarFnSession;
     use super::ScalarFnSessionExt;
     use crate::dtype::DType;
@@ -116,17 +117,28 @@ mod tests {
     use crate::scalar_fn::builtin::not::Not;
 
     #[test]
-    fn register_scalar_fn_registers_vtable_and_supports() {
+    fn test_register_scalar_fn_registers_vtable_and_supports() {
         let session = VortexSession::empty()
-            .with::<ScalarFnSession>()
-            .with::<KernelSession>();
+            .with_some(ScalarFnSession {
+                registry: ScalarFnRegistry::default(),
+            })
+            .with_some(KernelSession::empty());
+
+        let bool_dtype = DType::Bool(Nullability::NonNullable);
+        assert!(session.scalar_fns().registry().get(&Not.id()).is_none());
+        assert!(
+            !session
+                .kernels()
+                .supports(&Not.bind(EmptyOptions), std::slice::from_ref(&bool_dtype))
+        );
 
         session.register_scalar_fn(Not);
 
         assert!(session.scalar_fns().registry().get(&Not.id()).is_some());
-        assert!(session.kernels().supports(
-            &Not.bind(EmptyOptions),
-            &[DType::Bool(Nullability::NonNullable)],
-        ));
+        assert!(
+            session
+                .kernels()
+                .supports(&Not.bind(EmptyOptions), &[bool_dtype])
+        );
     }
 }
