@@ -371,12 +371,20 @@ fn fixed_row_chunks(#[case] rows: Range<u64>, #[case] expected: Vec<Range<u64>>)
 #[case::interior_kept(60_000..270_000, 65_536, vec![60_000..131_072, 131_072..196_608, 196_608..270_000])]
 #[case::single(5..100, 65_536, vec![5..100])]
 #[case::empty(5..5, 65_536, vec![])]
+#[case::near_max(
+    u64::MAX - 100_000..u64::MAX,
+    65_536,
+    vec![u64::MAX - 100_000..u64::MAX - 65_535, u64::MAX - 65_535..u64::MAX],
+)]
 fn scans_join_short_edge_chunks(
     #[case] rows: Range<u64>,
     #[case] rows_per_chunk: usize,
     #[case] expected: Vec<Range<u64>>,
 ) {
-    assert_eq!(scan_chunks(rows, rows_per_chunk), expected);
+    assert_eq!(
+        scan_chunks(rows, rows_per_chunk).collect::<Vec<_>>(),
+        expected
+    );
 }
 
 #[rstest]

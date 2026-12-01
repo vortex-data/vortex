@@ -3,11 +3,10 @@
 
 //! Cuts a scan's rows into chunks and plans each one.
 
+use std::iter::StepBy;
 use std::ops::Range;
 use std::sync::Arc;
-use std::vec::IntoIter;
 
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_io::request::IoConsumer;
 use vortex_io::request::IoRequestId;
@@ -46,6 +45,7 @@ pub(crate) fn rows_per_chunk(row_count: u64, locations: &[SegmentLocation]) -> u
 }
 
 /// Fixed boundaries in the file's row domain, clipped to the requested range.
+#[cfg(test)]
 pub(crate) fn row_chunks(rows: Range<u64>, rows_per_chunk: usize) -> Vec<Range<u64>> {
     if rows.is_empty() {
         return Vec::new();
@@ -59,22 +59,67 @@ pub(crate) fn row_chunks(rows: Range<u64>, rows_per_chunk: usize) -> Vec<Range<u
         .collect()
 }
 
-/// The chunks a scan of `rows` plans: [`row_chunks`], with a chunk at either edge of `rows` that
-/// is under half of `rows_per_chunk` joined to its neighbour. An engine cuts a file into
-/// partitions whose edges fall off the chunk grid, and a short edge chunk would cost a whole
-/// chunk's planning and conjunct setup for a few rows.
-pub(crate) fn scan_chunks(rows: Range<u64>, rows_per_chunk: usize) -> Vec<Range<u64>> {
-    let mut chunks = row_chunks(rows, rows_per_chunk);
-    let short = |chunk: &Range<u64>| chunk.end - chunk.start < rows_per_chunk as u64 / 2;
-    if chunks.len() > 1 && chunks.last().is_some_and(short) {
-        let last = chunks.pop().vortex_expect("more than one chunk");
-        chunks.last_mut().vortex_expect("more than one chunk").end = last.end;
+/// The chunks a scan of `rows` plans: the file's fixed chunk boundaries clipped to `rows`, with a
+/// chunk at either edge of `rows` that is under half of `rows_per_chunk` joined to its neighbour.
+/// An engine cuts a file into partitions whose edges fall off the chunk grid, and a short edge
+/// chunk would cost a whole chunk's planning and conjunct setup for a few rows.
+///
+/// The chunks are produced as they are planned: the row count comes from the file, and a corrupt
+/// one can declare more chunks than memory holds.
+pub(crate) fn scan_chunks(rows: Range<u64>, rows_per_chunk: usize) -> ScanChunks {
+    let step = rows_per_chunk as u64;
+    let half = step / 2;
+    // The grid boundaries strictly inside `rows`, from the first past `rows.start` to the last
+    // before `rows.end`. Dropping the outer ones joins the short edge chunks to their neighbours.
+    let mut first = (rows.start / step)
+        .checked_add(1)
+        .and_then(|block| block.checked_mul(step))
+        .unwrap_or(u64::MAX);
+    let mut last = rows.end.saturating_sub(1) / step * step;
+    if first <= last && rows.end - last < half {
+        last -= step;
     }
-    if chunks.len() > 1 && short(&chunks[0]) {
-        let first = chunks.remove(0);
-        chunks[0].start = first.start;
+    if first <= last && first - rows.start < half {
+        first = first.saturating_add(step);
     }
-    chunks
+    // `last` lies before `rows.end`, so it is below `u64::MAX`.
+    let cuts = if first <= last { first..last + 1 } else { 0..0 };
+    ScanChunks {
+        next: rows.start,
+        end: rows.end,
+        cuts: cuts.step_by(rows_per_chunk),
+    }
+}
+
+/// The chunks of [`scan_chunks`], in row order.
+pub(crate) struct ScanChunks {
+    /// The first row of the next chunk.
+    next: u64,
+    /// The end of the scan's rows.
+    end: u64,
+    /// The boundaries between the remaining chunks.
+    cuts: StepBy<Range<u64>>,
+}
+
+impl ScanChunks {
+    /// Whether every chunk has been produced.
+    fn is_empty(&self) -> bool {
+        self.next >= self.end
+    }
+}
+
+impl Iterator for ScanChunks {
+    type Item = Range<u64>;
+
+    fn next(&mut self) -> Option<Range<u64>> {
+        if self.is_empty() {
+            return None;
+        }
+        let end = self.cuts.next().unwrap_or(self.end);
+        let chunk = self.next..end;
+        self.next = end;
+        Some(chunk)
+    }
 }
 
 /// Emits one planner per chunk of a scan's rows, in row order, each spawned as independent so
@@ -83,7 +128,7 @@ pub(crate) fn scan_chunks(rows: Range<u64>, rows_per_chunk: usize) -> Vec<Range<
 pub struct ChunkPlanner {
     scan: Arc<PreparedScan>,
     rows: Range<u64>,
-    chunks: IntoIter<Range<u64>>,
+    chunks: ScanChunks,
     selection: Selection,
     /// The rows zone pruning kept, over `rows`, or `None` when nothing was pruned.
     kept: Option<Mask>,
@@ -98,7 +143,7 @@ impl ChunkPlanner {
         selection: Selection,
         kept: Option<Mask>,
     ) -> Self {
-        let chunks = scan_chunks(rows.clone(), scan.chunk_rows).into_iter();
+        let chunks = scan_chunks(rows.clone(), scan.chunk_rows);
         Self {
             scan,
             rows,
@@ -115,7 +160,7 @@ impl IoConsumer for ChunkPlanner {
 
 impl Planner for ChunkPlanner {
     fn state(&self) -> State {
-        if self.chunks.as_slice().is_empty() {
+        if self.chunks.is_empty() {
             State::Done
         } else {
             State::NeedsCompute

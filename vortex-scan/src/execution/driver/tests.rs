@@ -53,6 +53,7 @@ use crate::source::SegmentFuture;
 use crate::source::SegmentId;
 use crate::source::SegmentSource;
 use crate::test::NoSegments;
+use crate::test::flat;
 
 fn builder() -> ScanBuilder {
     let plan = RowSource::plan(20, vec![4, 7, 9], None, false);
@@ -567,5 +568,37 @@ async fn run_reports_preparation_error_as_first_stream_item() -> VortexResult<()
         .ok_or_else(|| vortex_err!("expected Err"))?;
     assert!(err.to_string().contains("prepare boom"), "{err}");
     assert!(stream.next().await.is_none());
+    Ok(())
+}
+
+/// A corrupt file can declare almost `u64::MAX` rows for a layout that holds one. The scan plans
+/// its chunks as it goes, so it reports the failed read of the first chunk instead of allocating a
+/// range for each of the declared rows' 145 trillion chunks up front.
+#[tokio::test]
+async fn huge_declared_row_count_reports_the_failed_read() -> VortexResult<()> {
+    let session = VortexSession::empty().with_tokio();
+    let dtype = vortex_array::dtype::DType::Binary(vortex_array::dtype::Nullability::NonNullable);
+    let plan = flat(9_511_602_413_006_487_553, dtype.clone(), 0);
+    let builder = ScanBuilder::new(
+        session.clone(),
+        ScanInput {
+            dtype,
+            root: LazyPlanRef::ready(plan),
+            locations: Arc::new([SegmentLocation {
+                offset: 0,
+                length: 0,
+                alignment: Alignment::none(),
+            }]),
+            segments: Arc::new(NoSegments),
+            cache: None,
+        },
+    );
+    let err = ScanDriver::new(session.handle(), 1, true)
+        .run(builder)
+        .try_collect::<Vec<_>>()
+        .await
+        .err()
+        .ok_or_else(|| vortex_err!("a scan of a missing segment succeeded"))?;
+    assert!(err.to_string().contains("must not request bytes"), "{err}");
     Ok(())
 }
