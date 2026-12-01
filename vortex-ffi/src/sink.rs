@@ -115,7 +115,7 @@ pub struct vx_write_options {
 /// To close the stream close the sink with `vx_array_sink_close`.
 /// "path" is copied.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_sink_open_file(
+pub unsafe extern "C" fn vx_array_sink_open_file(
     session: *const vx_session,
     path: vx_view,
     dtype: *const vx_dtype,
@@ -130,7 +130,7 @@ pub unsafe extern "C-unwind" fn vx_array_sink_open_file(
 /// `options` may be NULL, which selects the default write options. To close the stream close the
 /// sink with `vx_array_sink_close`. "path" is copied.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_sink_open_file_opts(
+pub unsafe extern "C" fn vx_array_sink_open_file_opts(
     session: *const vx_session,
     path: vx_view,
     dtype: *const vx_dtype,
@@ -138,8 +138,7 @@ pub unsafe extern "C-unwind" fn vx_array_sink_open_file_opts(
     error_out: *mut *mut vx_error,
 ) -> *mut vx_array_sink {
     try_or_default(error_out, || {
-        vortex_ensure!(!session.is_null(), "null session");
-        let session_ref = vx_session::as_ref(session);
+        let session_ref = vx_session::try_as_ref(session)?;
         let opts = if options.is_null() {
             vx_write_options::default()
         } else {
@@ -169,16 +168,14 @@ pub unsafe extern "C-unwind" fn vx_array_sink_open_file_opts(
 ///
 /// Errors if array's DType doesn't match sink's DType.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_sink_push(
+pub unsafe extern "C" fn vx_array_sink_push(
     sink: *mut vx_array_sink,
     array: *const vx_array,
     error_out: *mut *mut vx_error,
 ) {
     try_or_default(error_out, || {
-        vortex_ensure!(!array.is_null());
-        vortex_ensure!(!sink.is_null());
-
-        let array = vx_array::as_ref(array);
+        vortex_ensure!(!sink.is_null(), "null sink");
+        let array = vx_array::try_as_ref(array)?;
         let sink = unsafe { &mut *sink };
 
         vortex_ensure_eq!(*array.dtype(), sink.dtype);
@@ -191,7 +188,7 @@ pub unsafe extern "C-unwind" fn vx_array_sink_push(
 /// Closes an array sink, must be called to ensure all the values pushed to the sink are written
 /// to the external resource.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_sink_close(
+pub unsafe extern "C" fn vx_array_sink_close(
     sink: *mut vx_array_sink,
     error_out: *mut *mut vx_error,
 ) {
@@ -216,7 +213,7 @@ pub unsafe extern "C-unwind" fn vx_array_sink_close(
 /// Abort an array sink. File footer is not written, and file is left invalid.
 /// Don't use sink after this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_sink_abort(sink: *mut vx_array_sink) {
+pub unsafe extern "C" fn vx_array_sink_abort(sink: *mut vx_array_sink) {
     if sink.is_null() {
         return;
     }

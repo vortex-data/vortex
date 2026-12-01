@@ -12,7 +12,6 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
-use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListView;
@@ -39,20 +38,16 @@ use vortex_array::builders::VarBinBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::IntegerPType;
-use vortex_array::dtype::NativeDecimalType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::OffsetBuilderPType;
 use vortex_array::dtype::StructFields;
-use vortex_array::match_each_decimal_value_type;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_native_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::match_smallest_list_offset_type;
 use vortex_array::patches::Patches;
-use vortex_array::scalar::DecimalScalar;
 use vortex_array::scalar::ListScalar;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::StructScalar;
@@ -299,7 +294,6 @@ pub(super) fn execute_sparse(parts: SparseParts, ctx: &mut ExecutionCtx) -> Vort
 
     // The primitive decoder subtracts the logical offset as it writes. Other decoders receive slice-relative indices.
     Ok(match &dtype {
-        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         DType::Null => {
             assert!(fill_value.is_null());
             NullArray::new(len).into_array()
@@ -310,19 +304,14 @@ pub(super) fn execute_sparse(parts: SparseParts, ctx: &mut ExecutionCtx) -> Vort
                 execute_sparse_primitives::<P>(&patches, &fill_value, ctx)?
             })
         }
-        DType::Decimal(decimal_dtype, nullability) => {
-            let canonical_decimal_value_type = decimal_dtype.canonical_values_type();
-            let fill_decimal = fill_value.as_decimal();
-            match_each_decimal_value_type!(canonical_decimal_value_type, |D| {
-                execute_sparse_decimal::<D>(
-                    *decimal_dtype,
-                    *nullability,
-                    fill_decimal,
-                    &patches,
-                    len,
-                    ctx,
-                )?
-            })
+        DType::Decimal(..) | DType::FixedSizeBinary(..) => {
+            // TODO(connor): Reuse PatchedArray for sparse decoding once it supports Decimal
+            // and FixedSizeBinary.
+            ConstantArray::new(fill_value, len)
+                .into_array()
+                .execute::<Canonical>(ctx)?
+                .patch_fixed_width(&patches, ctx)?
+                .into_array()
         }
         dtype @ DType::Utf8(..) => {
             let fill = fill_value.as_utf8().value().cloned();
@@ -807,34 +796,6 @@ fn sparse_field(patches: &Patches, values: ArrayRef, fill_value: Scalar) -> Arra
     unsafe { Sparse::new_unchecked(patches, fill_value) }.into_array()
 }
 
-fn execute_sparse_decimal<D: NativeDecimalType>(
-    decimal_dtype: DecimalDType,
-    nullability: Nullability,
-    fill_value: DecimalScalar,
-    patches: &Patches,
-    len: usize,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    // Fill the buffer in one go rather than a value at a time, as the other fills do.
-    let (values, validity) = match fill_value.decimal_value() {
-        Some(fill_value) => (
-            Buffer::full(
-                fill_value
-                    .cast::<D>()
-                    .vortex_expect("unexpected value type"),
-                len,
-            ),
-            Validity::from(nullability),
-        ),
-        None => (Buffer::<D>::zeroed(len), Validity::AllInvalid),
-    };
-
-    // SAFETY: the buffer holds `len` values of the dtype's value type, and the validity carries no
-    // length of its own.
-    let filled_array = unsafe { DecimalArray::new_unchecked(values, decimal_dtype, validity) };
-    Ok(filled_array.patch(patches, ctx)?.into_array())
-}
-
 fn execute_varbin(
     resolved: &Patches,
     fill_scalar: &Scalar,
@@ -907,6 +868,7 @@ mod test {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Chunked;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
@@ -1228,6 +1190,30 @@ mod test {
         );
         assert_arrays_eq!(sparse, expected, &mut ctx);
 
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::value_fill(
+        Scalar::fixed_size_binary(b"ff".to_vec(), Nullable),
+        [Some(b"ab"), Some(b"ff"), None, Some(b"ff"), Some(b"cd")],
+    )]
+    #[case::null_fill(
+        Scalar::null(DType::FixedSizeBinary(2, Nullable)),
+        [Some(b"ab"), None, None, None, Some(b"cd")],
+    )]
+    fn test_sparse_fixed_size_binary(
+        #[case] fill_scalar: Scalar,
+        #[case] expected: [Option<&[u8; 2]>; 5],
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let indices = buffer![0u32, 2, 4].into_array();
+        let patch_values =
+            FixedSizeBinaryArray::from_option_iter([Some(b"ab"), None, Some(b"cd")], 2)
+                .into_array();
+        let sparse = Sparse::try_new(indices, patch_values, 5, fill_scalar, &mut ctx)?;
+        let expected = FixedSizeBinaryArray::from_option_iter(expected, 2);
+        assert_arrays_eq!(sparse, expected, &mut ctx);
         Ok(())
     }
 

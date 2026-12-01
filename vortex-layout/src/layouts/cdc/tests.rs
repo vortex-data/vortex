@@ -15,6 +15,7 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::MapArray;
@@ -34,6 +35,7 @@ use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::extension::datetime::Timestamp;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
+use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -261,6 +263,12 @@ fn sample_rows(kind: &str, ctx: &mut ExecutionCtx) -> VortexResult<Canonical> {
             [10i128, 20, 30, 40],
             DecimalDType::new(10, 2),
         )),
+        "fixed_size_binary" => Canonical::FixedSizeBinary(FixedSizeBinaryArray::try_new(
+            ByteBuffer::copy_from(b"abcdefghijkl"),
+            3,
+            Validity::NonNullable,
+            4,
+        )?),
         "varbinview" => {
             Canonical::VarBinView(VarBinViewArray::from_iter_str(["a", "bb", "ccc", "dddd"]))
         }
@@ -350,6 +358,7 @@ fn digests_distinguish_rows_of_every_value_type(
         "bool",
         "primitive",
         "decimal",
+        "fixed_size_binary",
         "varbinview",
         "list",
         "map",

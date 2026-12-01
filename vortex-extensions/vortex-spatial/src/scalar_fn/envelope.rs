@@ -18,6 +18,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::extension::ExtDType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -236,6 +237,13 @@ impl ScalarFnVTable for SpatialEnvelope {
         // Always nullable: an empty geometry has no box, so nulls can appear even over a
         // non-nullable operand.
         Ok(DType::Extension(output_box_dtype()?.erased()))
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, _: &Self::Options, args: &[DType]) -> bool {
+        match args {
+            [geometry] => is_native_geometry(geometry),
+            _ => false,
+        }
     }
 
     /// Compute each row's box directly over the native coordinate storage — no decode to

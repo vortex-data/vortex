@@ -34,10 +34,12 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::decimal::DecimalArrayExt;
 use vortex_array::arrays::extension::ExtensionArraySlotsExt;
+use vortex_array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
+use vortex_array::arrays::listview::ListViewRebuildMode;
 use vortex_array::arrays::map::MapArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -132,20 +134,20 @@ pub(super) fn row_digests(
             array.values_type().byte_width(),
         ),
 
+        Canonical::FixedSizeBinary(array) => fixed_width_digests(
+            len,
+            &FixedSizeBinaryArrayExt::validity(array),
+            ctx,
+            &array.values(),
+            array.byte_width() as usize,
+        ),
+
         Canonical::VarBinView(array) => {
+            let views = array.resolved_views();
             leaf_digests(len, &array.varbinview_validity(), ctx, |row, seed| {
-                let view = &array.views()[row];
-                let seed = mix64(seed ^ u64::from(view.len()));
-                let digest = if view.is_inlined() {
-                    fold_bytes(seed, view.as_inlined().value())
-                } else {
-                    let region = view.as_view();
-                    fold_bytes(
-                        seed,
-                        &array.buffer(region.buffer_index as usize).as_slice()[region.as_range()],
-                    )
-                };
-                (digest, 4 + u64::from(view.len()))
+                let bytes = views.bytes(row);
+                let width = bytes.len() as u64;
+                (fold_bytes(mix64(seed ^ width), bytes), 4 + width)
             })
         }
 
@@ -180,6 +182,9 @@ pub(super) fn row_digests(
         }
 
         Canonical::List(array) => {
+            // Sliced list views retain the original elements. Restrict this pass to the
+            // referenced window so successive row blocks do not rescan the whole column.
+            let array = array.rebuild(ListViewRebuildMode::TrimElements, ctx)?;
             let elements = child_digests(array.elements(), ctx)?;
             // List views may overlap and need not ascend, so each row's range comes from its own
             // offset and size rather than from a cumulative scan of the offsets.
@@ -229,18 +234,25 @@ pub(super) fn row_digests(
         // `execute_scalar` merges, so there is no flat buffer to walk: digest the scalars
         // themselves, at the cost of materializing one per row.
         Canonical::Variant(array) => {
-            let validity = array.validity()?;
-            let array = array.clone().into_array();
-            let scalars = (0..len)
+            let mut probe = array.clone().into_array().repeated_probe();
+            let marker_width = u64::from(array.dtype().is_nullable());
+            (0..len)
                 .map(|row| {
+                    let scalar = probe.execute_scalar(row, ctx)?;
+                    if scalar.is_null() {
+                        return Ok(RowDigest {
+                            hash: mix64(0),
+                            width: 1,
+                        });
+                    }
                     let mut hasher = DigestHasher::default();
-                    array.execute_scalar(row, ctx)?.hash(&mut hasher);
-                    Ok(hasher)
+                    scalar.hash(&mut hasher);
+                    Ok(RowDigest {
+                        hash: mix64(mix64(1) ^ hasher.digest),
+                        width: hasher.width + marker_width,
+                    })
                 })
-                .collect::<VortexResult<Vec<_>>>()?;
-            leaf_digests(len, &validity, ctx, |row, seed| {
-                (mix64(seed ^ scalars[row].digest), scalars[row].width)
-            })
+                .collect()
         }
     }
 }
