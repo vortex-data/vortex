@@ -336,7 +336,7 @@ impl Synthesizer {
         }
     }
 
-    /// A scope path of `target`'s dtype with the other nullability, adjusted to `target`: cast
+    /// A scope path of `target`'s dtype with the other top-level nullability, adjusted to `target`: cast
     /// to widen it to nullable, or with nulls filled to narrow it.
     fn adjusted_path(
         &self,
@@ -346,7 +346,9 @@ impl Synthesizer {
         let paths: Vec<&Expression> = self
             .paths
             .iter()
-            .filter(|(_, dtype)| dtype.eq_ignore_nullability(target))
+            // Only the top-level nullability may differ: nested nullability is part of the dtype
+            // that neither the cast nor the fill changes.
+            .filter(|(_, dtype)| dtype.with_nullability(target.nullability()) == *target)
             .map(|(expr, _)| expr)
             .collect();
         if paths.is_empty() {
