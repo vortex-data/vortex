@@ -126,6 +126,10 @@ pub fn initialize(session: &VortexSession) {
     session
         .kernels()
         .register_scalar_fn_supports(ext_storage::ExtStorage);
+    // Pruning builds `LowerBound` against this session, though it is not serializable.
+    session
+        .kernels()
+        .register_scalar_fn_supports(lower_bound::LowerBound);
 }
 
 /// A scalar function has a negative cost if applying it to an array and
