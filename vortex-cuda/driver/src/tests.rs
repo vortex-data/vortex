@@ -320,7 +320,7 @@ fn empty_allocations() -> Result<(), DriverError> {
 }
 
 #[test]
-fn borrowed_host_slice_binds_context() -> Result<(), DriverError> {
+fn finishing_host_slice_guard_binds_context() -> Result<(), DriverError> {
     let Some((context, stream, _)) = streams() else {
         return Ok(());
     };
@@ -328,13 +328,14 @@ fn borrowed_host_slice_binds_context() -> Result<(), DriverError> {
     unsafe { sys::cuCtxSetCurrent(std::ptr::null_mut()) }.result()?;
 
     let host = [1u8; 16];
-    // SAFETY: No work uses the slice; the guard is dropped below.
+    // SAFETY: The test finishes the guard without enqueueing a copy.
     let (_, guard) = unsafe { host.stream_synced_slice(&stream) }?;
+    guard.finish()?;
     let mut current = std::ptr::null_mut();
     // SAFETY: The driver writes the calling thread's current context.
     unsafe { sys::cuCtxGetCurrent(&raw mut current) }.result()?;
     assert_eq!(current, context.cu_ctx());
-    guard.finish()
+    Ok(())
 }
 
 /// A copy from a borrowed page-locked slice no longer reads it once the copy returns, so the

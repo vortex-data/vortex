@@ -75,20 +75,12 @@ impl VortexCudaStream {
 
     /// Copies host data to the device.
     ///
-    /// Allocates device memory, enqueues the H2D copy on the stream, and
-    /// returns immediately. Later work on this stream runs after the copy, and
-    /// so does work on other streams that accesses the buffer through views,
-    /// launch arguments, or [`CudaReadGuard`](crate::CudaReadGuard)s. Raw
-    /// addresses from `cuda_device_address` are not tracked, so other streams
-    /// must track reads around launch before dereferencing them.
-    ///
-    /// The copy no longer reads `data` once this returns: the driver stages
-    /// **pageable** host memory, and copies of **pinned** host memory are
-    /// waited for.
+    /// Waits for the copy on this stream before returning, so callers can reuse or free `data`.
     ///
     /// The returned [`BufferHandle`] keeps the source byte length, while its
     /// CUDA allocation may include zeroed tail padding for consumers such as cuDF
     /// that read validity masks through padded extents.
+    /// Other streams must track reads of raw addresses from `cuda_device_address`.
     pub(crate) fn copy_to_device<T>(&self, data: &[T]) -> VortexResult<BufferHandle>
     where
         T: DeviceRepr + ValidAsZeroBits + Debug + Send + Sync + 'static,
