@@ -112,6 +112,11 @@ harness = false
 test = false
 
 [[bench]]
+name = "compressed_column_decode"
+harness = false
+test = false
+
+[[bench]]
 name = "take_union"
 harness = false
 test = false
