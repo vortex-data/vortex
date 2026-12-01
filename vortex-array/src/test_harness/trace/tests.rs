@@ -716,7 +716,7 @@ fn trace_compare_on_dict() -> VortexResult<()> {
       iter 0 current=vortex.dict(bool, len=5) builder_active=false
         ExecuteSlot slot=1 parent=vortex.dict(bool, len=5) child=vortex.compare(bool, len=3)
       iter 1 current=vortex.compare(bool, len=3) stack_parent=vortex.dict(bool, len=5) slot=1 builder_active=false
-        Done array=vortex.bool(bool, len=3)
+        child_execute_parent session[0]:execute_parent_fn slot=0 parent=vortex.compare(bool, len=3) child=vortex.primitive(i32, len=3) -> vortex.bool(bool, len=3)
       iter 2 current=vortex.bool(bool, len=3) stack_parent=vortex.dict(bool, len=5) slot=1 builder_active=false
         pop_frame slot=1 output=vortex.dict(bool, len=5)
       iter 3 current=vortex.dict(bool, len=5) builder_active=false

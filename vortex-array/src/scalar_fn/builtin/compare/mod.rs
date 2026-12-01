@@ -70,9 +70,11 @@ use crate::validity::Validity;
 
 mod boolean;
 mod bytes;
+mod canonical;
 mod decimal;
 
 mod nested;
+pub(crate) use canonical::initialize as initialize_canonical;
 pub use nested::RowComparator;
 pub use nested::build_comparator as build_row_comparator;
 
