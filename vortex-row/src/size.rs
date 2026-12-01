@@ -67,6 +67,16 @@ pub(crate) struct SizePassResult {
     pub columns: Vec<PreparedField>,
 }
 
+/// Returns whether [`RowSize`] and [`RowEncode`](super::encode::RowEncode) execute these column
+/// dtypes: at least one column, one sort field per column, and a dtype the row codec encodes.
+pub(crate) fn supports_row_encoding(options: &RowEncodingOptions, args: &[DType]) -> bool {
+    !args.is_empty()
+        && options.len() == args.len()
+        && args
+            .iter()
+            .all(|dtype| codec::row_width_for_dtype(dtype).is_ok())
+}
+
 /// Walk N input columns once, classifying each as fixed-width or variable-length and
 /// accumulating per-row size contributions.
 ///
@@ -215,6 +225,10 @@ impl ScalarFnVTable for RowSize {
 
     fn return_dtype(&self, _options: &Self::Options, _args: &[DType]) -> VortexResult<DType> {
         Ok(row_size_struct_dtype())
+    }
+
+    fn supports(&self, options: &Self::Options, args: &[DType]) -> bool {
+        supports_row_encoding(options, args)
     }
 
     fn execute(

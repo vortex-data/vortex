@@ -67,6 +67,12 @@ impl<F: RowFn> ScalarFnVTable for F {
         row_fn_return_dtype(self, options, args)
     }
 
+    // Planning checks the arity and validates every argument dtype against the element types the
+    // dispatch selects, which are the types execute decodes.
+    fn supports(&self, options: &Self::Options, args: &[DType]) -> bool {
+        row_fn_return_dtype(self, options, args).is_ok()
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
