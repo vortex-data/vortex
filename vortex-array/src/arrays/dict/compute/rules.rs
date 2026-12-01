@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use num_traits::AsPrimitive;
+use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
+use vortex_mask::AllOr;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::ArrayEq;
 use crate::ArrayRef;
+use crate::Canonical;
+use crate::Columnar;
 use crate::EqMode;
+use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::array::VTable;
@@ -17,6 +25,7 @@ use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
 use crate::arrays::DictArray;
 use crate::arrays::Filter;
+use crate::arrays::PrimitiveArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::Slice;
@@ -30,10 +39,14 @@ use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::slice::SliceReduceAdaptor;
 use crate::builtins::ArrayBuiltins;
+use crate::dtype::NativePType;
+use crate::kernel::ExecuteParentKernel;
+use crate::match_each_integer_ptype;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::optimizer::rules::ArrayReduceRule;
 use crate::optimizer::rules::ReduceRuleSet;
+use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::cast::CastReduceAdaptor;
 use crate::scalar_fn::builtin::mask::Mask as MaskFn;
@@ -152,20 +165,7 @@ impl ArrayParentReduceRule<Dict> for DictionaryScalarFnValuesPushDownRule {
         let scalar_fn = parent.scalar_fn();
         let signature = scalar_fn.signature();
 
-        // Preserve pack expressions so exporters can unpack them later.
-        if scalar_fn.is::<Pack>() {
-            return Ok(None);
-        }
-
-        // CastReduceAdaptor handles casts eagerly. If it declines the rewrite, leave the cast on
-        // the dictionary instead of creating a lazy cast over its values.
-        if scalar_fn.is::<Cast>() {
-            return Ok(None);
-        }
-
-        // A sliced dictionary can have more values than code rows. Do not increase the work in
-        // that case.
-        if array.values().len() > array.codes().len() {
+        if !can_push_down_scalar_fn(array, parent, child_idx) {
             return Ok(None);
         }
 
@@ -177,15 +177,6 @@ impl ArrayParentReduceRule<Dict> for DictionaryScalarFnValuesPushDownRule {
                 scalar_fn,
                 Dict.id(),
             );
-            return Ok(None);
-        }
-
-        // TODO(ngates): Support dictionary siblings when their values match.
-        let other_children_are_constant = parent
-            .iter_children()
-            .enumerate()
-            .all(|(idx, child)| idx == child_idx || child.is::<Constant>());
-        if !other_children_are_constant {
             return Ok(None);
         }
 
@@ -206,47 +197,284 @@ impl ArrayParentReduceRule<Dict> for DictionaryScalarFnValuesPushDownRule {
             return Ok(None);
         }
 
+        build_pushed_down_dict(
+            array.codes().clone(),
+            array.values().clone(),
+            array.has_all_values_referenced(),
+            parent,
+            child_idx,
+        )
+        .map(Some)
+    }
+}
+
+/// Compact a sparse dictionary at execution time and push a fallible scalar function down to the
+/// referenced values.
+///
+/// [`DictionaryScalarFnValuesPushDownRule`] skips fallible functions when
+/// `has_all_values_referenced()` is false because reduce rules cannot inspect codes to avoid
+/// evaluating unreferenced entries. At execution time, scanning the codes lets us drop
+/// unreferenced values and evaluate the scalar function once per distinct referenced value.
+#[derive(Debug)]
+pub(crate) struct DictSparseScalarFnKernel;
+
+impl ExecuteParentKernel<Dict> for DictSparseScalarFnKernel {
+    type Parent = AnyScalarFn;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, Dict>,
+        parent: ArrayView<'_, ScalarFn>,
+        child_idx: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let signature = parent.scalar_fn().signature();
+
+        // Infallible functions and dictionaries with all values referenced are already handled by
+        // `DictionaryScalarFnValuesPushDownRule`.
+        if array.has_all_values_referenced() || signature.is_infallible() {
+            return Ok(None);
+        }
+
+        if !can_push_down_scalar_fn(array, parent, child_idx) {
+            return Ok(None);
+        }
+
+        if array.is_empty() {
+            return Ok(Some(Canonical::empty(parent.dtype()).into_array()));
+        }
+
+        let codes = array.codes().clone().execute::<PrimitiveArray>(ctx)?;
+        let codes_validity = codes.validity()?;
+        let codes_mask = codes_validity.execute_mask(codes.len(), ctx)?;
+
+        if !codes_mask.all_true() && !signature.is_strict() {
+            return Ok(None);
+        }
+
+        if codes_mask.all_false() {
+            return Ok(Some(
+                ConstantArray::new(Scalar::null(parent.dtype().clone()), array.len()).into_array(),
+            ));
+        }
+
         let values_len = array.values().len();
-        let mut value_children = Vec::with_capacity(parent.nchildren());
-        for (idx, child) in parent.iter_children().enumerate() {
-            if idx == child_idx {
-                value_children.push(array.values().clone());
-            } else {
-                let scalar = child.as_::<Constant>().scalar().clone();
-                value_children.push(ConstantArray::new(scalar, values_len).into_array());
-            }
-        }
+        let compacted = match_each_integer_ptype!(codes.ptype(), |P| {
+            compact_codes(codes.as_slice::<P>(), &codes_mask, values_len).map(|compacted| {
+                compacted.map_remapped(|remapped| {
+                    PrimitiveArray::new(remapped, codes_validity.clone()).into_array()
+                })
+            })
+        });
 
-        let transformed_values =
-            ScalarFnArray::try_new(scalar_fn.clone(), value_children)?.into_array();
-
-        // A non-strict function reaches this point only when the codes are all valid, but their
-        // dtype may still be nullable. Remove that declared nullability while rebuilding the
-        // dictionary, then cast its output to the function's declared dtype.
-        if !signature.is_strict() && array.codes().dtype().is_nullable() {
-            let non_nullable_codes = array.codes().cast(array.codes().dtype().as_nonnullable())?;
-
-            // SAFETY: The validity guard proves that the codes contain no nulls. Removing their
-            // declared nullability preserves every code, and `transformed_values` has one entry
-            // for each original dictionary value.
-            let transformed_dict = unsafe {
-                DictArray::new_unchecked(non_nullable_codes, transformed_values)
-                    .set_all_values_referenced(array.has_all_values_referenced())
-            }
-            .into_array();
-
-            return Ok(Some(transformed_dict.cast(parent.dtype().clone())?));
-        }
-
-        // SAFETY: The codes are unchanged and `transformed_values` has one entry for each original
-        // dictionary value, so code bounds and `all_values_referenced` remain unchanged.
-        let transformed_dict = unsafe {
-            DictArray::new_unchecked(array.codes().clone(), transformed_values)
-                .set_all_values_referenced(array.has_all_values_referenced())
+        let Some(compacted) = compacted else {
+            return Ok(None);
         };
 
-        Ok(Some(transformed_dict.into_array()))
+        let (new_codes, new_values) = match compacted {
+            CompactedCodes::AllReferenced => (codes.into_array(), array.values().clone()),
+            CompactedCodes::Compacted {
+                referenced_indices,
+                remapped_codes,
+            } => {
+                // Execute the gathered values to canonical so `ScalarFnArray` sees non-`Dict`
+                // values and only referenced entries are passed to the fallible function.
+                let values = array
+                    .values()
+                    .take(referenced_indices.into_array())?
+                    .execute::<Canonical>(ctx)?
+                    .into_array();
+                (remapped_codes, values)
+            }
+        };
+
+        let transformed_values = build_value_scalar_fn(new_values, parent, child_idx)?
+            .execute::<Columnar>(ctx)?
+            .into_array();
+
+        wrap_pushed_down_dict(new_codes, transformed_values, true, parent).map(Some)
     }
+}
+
+fn can_push_down_scalar_fn(
+    array: ArrayView<'_, Dict>,
+    parent: ArrayView<'_, ScalarFn>,
+    child_idx: usize,
+) -> bool {
+    let scalar_fn = parent.scalar_fn();
+
+    // Preserve pack expressions so exporters can unpack them later.
+    if scalar_fn.is::<Pack>() {
+        return false;
+    }
+
+    // CastReduceAdaptor handles casts eagerly. If it declines the rewrite, leave the cast on
+    // the dictionary instead of creating a lazy cast over its values.
+    if scalar_fn.is::<Cast>() {
+        return false;
+    }
+
+    // A sliced dictionary can have more values than code rows. Do not increase the work in
+    // that case.
+    if array.values().len() > array.codes().len() {
+        return false;
+    }
+
+    // TODO(ngates): Support dictionary siblings when their values match.
+    parent
+        .iter_children()
+        .enumerate()
+        .all(|(idx, child)| idx == child_idx || child.is::<Constant>())
+}
+
+fn build_value_scalar_fn(
+    values: ArrayRef,
+    parent: ArrayView<'_, ScalarFn>,
+    child_idx: usize,
+) -> VortexResult<ArrayRef> {
+    let scalar_fn = parent.scalar_fn();
+    let values_len = values.len();
+    let mut value_children = Vec::with_capacity(parent.nchildren());
+    for (idx, child) in parent.iter_children().enumerate() {
+        if idx == child_idx {
+            value_children.push(values.clone());
+        } else {
+            let scalar = child.as_::<Constant>().scalar().clone();
+            value_children.push(ConstantArray::new(scalar, values_len).into_array());
+        }
+    }
+
+    Ok(ScalarFnArray::try_new(scalar_fn.clone(), value_children)?.into_array())
+}
+
+fn wrap_pushed_down_dict(
+    codes: ArrayRef,
+    transformed_values: ArrayRef,
+    all_values_referenced: bool,
+    parent: ArrayView<'_, ScalarFn>,
+) -> VortexResult<ArrayRef> {
+    // A non-strict function reaches this point only when the codes are all valid, but their
+    // dtype may still be nullable. Remove that declared nullability while rebuilding the
+    // dictionary, then cast its output to the function's declared dtype.
+    if !parent.scalar_fn().signature().is_strict() && codes.dtype().is_nullable() {
+        let non_nullable_codes = codes.cast(codes.dtype().as_nonnullable())?;
+
+        // SAFETY: The caller verified that `codes` contains no nulls. Removing its declared
+        // nullability preserves every code, and `transformed_values` has one entry for each
+        // dictionary value.
+        let transformed_dict = unsafe {
+            DictArray::new_unchecked(non_nullable_codes, transformed_values)
+                .set_all_values_referenced(all_values_referenced)
+        }
+        .into_array();
+
+        return transformed_dict.cast(parent.dtype().clone());
+    }
+
+    // SAFETY: `codes` are in bounds for `transformed_values` (which has the same length as
+    // `values`), and `all_values_referenced` reflects the caller's invariant.
+    let transformed_dict = unsafe {
+        DictArray::new_unchecked(codes, transformed_values)
+            .set_all_values_referenced(all_values_referenced)
+    };
+
+    Ok(transformed_dict.into_array())
+}
+
+fn build_pushed_down_dict(
+    codes: ArrayRef,
+    values: ArrayRef,
+    all_values_referenced: bool,
+    parent: ArrayView<'_, ScalarFn>,
+    child_idx: usize,
+) -> VortexResult<ArrayRef> {
+    let transformed_values = build_value_scalar_fn(values, parent, child_idx)?;
+    wrap_pushed_down_dict(codes, transformed_values, all_values_referenced, parent)
+}
+
+enum CompactedCodes<T> {
+    AllReferenced,
+    Compacted {
+        referenced_indices: Buffer<u32>,
+        remapped_codes: T,
+    },
+}
+
+impl<T> CompactedCodes<T> {
+    fn map_remapped<U>(self, f: impl FnOnce(T) -> U) -> CompactedCodes<U> {
+        match self {
+            Self::AllReferenced => CompactedCodes::AllReferenced,
+            Self::Compacted {
+                referenced_indices,
+                remapped_codes,
+            } => CompactedCodes::Compacted {
+                referenced_indices,
+                remapped_codes: f(remapped_codes),
+            },
+        }
+    }
+}
+
+fn compact_codes<P>(
+    codes: &[P],
+    validity: &Mask,
+    values_len: usize,
+) -> Option<CompactedCodes<Buffer<P>>>
+where
+    P: NativePType + AsPrimitive<usize>,
+    u32: AsPrimitive<P>,
+{
+    if u32::try_from(values_len).is_err() {
+        return None;
+    }
+
+    let mut words = vec![0u64; values_len.div_ceil(64)];
+    let mut mark = |code: P| -> Option<()> {
+        let idx = code.as_();
+        if idx >= values_len {
+            return None;
+        }
+        words[idx / 64] |= 1u64 << (idx % 64);
+        Some(())
+    };
+
+    match validity.bit_buffer() {
+        AllOr::All => codes.iter().copied().try_for_each(&mut mark)?,
+        AllOr::None => return None,
+        AllOr::Some(bits) => {
+            bits.try_for_each_set_index(|i| mark(codes[i]).ok_or(()))
+                .ok()?;
+        }
+    }
+
+    let referenced_count: usize = words.iter().map(|w| w.count_ones() as usize).sum();
+    if referenced_count == values_len {
+        return Some(CompactedCodes::AllReferenced);
+    }
+
+    let mut referenced_indices = BufferMut::with_capacity(referenced_count);
+    let mut ranks = vec![0u32; values_len];
+    for (block, mut word) in words.into_iter().enumerate() {
+        while word != 0 {
+            let idx = block * 64 + word.trailing_zeros() as usize;
+            let rank = u32::try_from(referenced_indices.len()).ok()?;
+            ranks[idx] = rank;
+            referenced_indices.push(u32::try_from(idx).ok()?);
+            word &= word - 1;
+        }
+    }
+
+    // Payloads at null positions can be out of bounds; validity masks their remapped codes.
+    let remapped_codes = Buffer::from_trusted_len_iter(
+        codes
+            .iter()
+            .map(|code| ranks.get(code.as_()).copied().unwrap_or(0).as_()),
+    );
+
+    Some(CompactedCodes::Compacted {
+        referenced_indices: referenced_indices.freeze(),
+        remapped_codes,
+    })
 }
 
 #[derive(Debug)]
@@ -341,6 +569,7 @@ mod tests {
     use crate::arrays::BoolArray;
     use crate::arrays::Chunked;
     use crate::arrays::ChunkedArray;
+    use crate::arrays::Constant;
     use crate::arrays::ConstantArray;
     use crate::arrays::Dict;
     use crate::arrays::DictArray;
@@ -551,6 +780,118 @@ mod tests {
             .optimize_ctx(&SESSION)?
             .execute::<Canonical>(&mut SESSION.create_execution_ctx())
             .unwrap_err();
+        assert!(error.to_string().contains("division by zero"));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_dict_scalar_fn_compacts_referenced_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let divisor = DictArray::try_new(
+            buffer![1u8, 2, 1, 2, 1].into_array(),
+            buffer![0i32, 2, 4].into_array(),
+        )?
+        .into_array();
+        let dividend = ConstantArray::new(Scalar::from(16i32), 5).into_array();
+        let expr = Numeric::try_new(dividend, divisor, NumericOperator::Div)?.into_array();
+
+        let stepped = expr.execute::<ArrayRef>(&mut ctx)?;
+        let dict = stepped
+            .as_opt::<Dict>()
+            .expect("sparse dict fallible scalar fn should stay Dict");
+        assert!(dict.has_all_values_referenced());
+        assert_eq!(dict.values().len(), 2);
+
+        assert_arrays_eq!(
+            stepped,
+            PrimitiveArray::from_iter([8i32, 4, 8, 4, 8]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_dict_scalar_fn_handles_null_codes() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let codes = PrimitiveArray::from_option_iter([None, Some(1u8), None, Some(1)]).into_array();
+        let divisor = DictArray::try_new(codes, buffer![0i32, 2].into_array())?.into_array();
+        let dividend = ConstantArray::new(Scalar::from(16i32), 4).into_array();
+        let expr = Numeric::try_new(dividend, divisor, NumericOperator::Div)?.into_array();
+
+        let stepped = expr.execute::<ArrayRef>(&mut ctx)?;
+        let dict = stepped
+            .as_opt::<Dict>()
+            .expect("sparse dict with null codes should stay Dict");
+        assert!(dict.has_all_values_referenced());
+        assert_eq!(dict.values().len(), 1);
+
+        assert_arrays_eq!(
+            stepped,
+            PrimitiveArray::from_option_iter([None, Some(8i32), None, Some(8)]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_dict_scalar_fn_all_null_codes_returns_null_constant() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let codes = PrimitiveArray::from_option_iter([None::<u8>, None, None]).into_array();
+        let divisor = DictArray::try_new(codes, buffer![0i32, 2].into_array())?.into_array();
+        let dividend = ConstantArray::new(Scalar::from(16i32), 3).into_array();
+        let expr = Numeric::try_new(dividend, divisor, NumericOperator::Div)?.into_array();
+
+        let stepped = expr.execute::<ArrayRef>(&mut ctx)?;
+        assert!(
+            stepped.is::<Constant>(),
+            "all-null sparse dict should collapse to Constant"
+        );
+        assert_arrays_eq!(
+            stepped,
+            PrimitiveArray::from_option_iter([None::<i32>, None, None]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_dict_scalar_fn_marks_all_referenced_without_compacting() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let divisor = DictArray::try_new(
+            buffer![0u8, 1, 0, 1].into_array(),
+            buffer![2i32, 4].into_array(),
+        )?
+        .into_array();
+        let dividend = ConstantArray::new(Scalar::from(16i32), 4).into_array();
+        let expr = Numeric::try_new(dividend, divisor, NumericOperator::Div)?.into_array();
+
+        let stepped = expr.execute::<ArrayRef>(&mut ctx)?;
+        let dict = stepped
+            .as_opt::<Dict>()
+            .expect("fully referenced dict without flag should stay Dict");
+        assert!(dict.has_all_values_referenced());
+        assert_eq!(dict.values().len(), 2);
+
+        assert_arrays_eq!(
+            stepped,
+            PrimitiveArray::from_iter([8i32, 4, 8, 4]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_dict_scalar_fn_still_errors_on_referenced_invalid_value() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let divisor = DictArray::try_new(
+            buffer![0u8, 1, 0, 1].into_array(),
+            buffer![0i32, 2].into_array(),
+        )?
+        .into_array();
+        let dividend = ConstantArray::new(Scalar::from(16i32), 4).into_array();
+        let expr = Numeric::try_new(dividend, divisor, NumericOperator::Div)?.into_array();
+
+        let error = expr.execute::<Canonical>(&mut ctx).unwrap_err();
         assert!(error.to_string().contains("division by zero"));
         Ok(())
     }

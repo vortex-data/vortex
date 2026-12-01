@@ -10,8 +10,10 @@ use crate::arrays::Dict;
 use crate::arrays::Filter;
 use crate::arrays::Slice;
 use crate::arrays::dict::TakeExecuteAdaptor;
+use crate::arrays::dict::compute::rules::DictSparseScalarFnKernel;
 use crate::arrays::dict::take::DictConstantCodesKernel;
 use crate::arrays::filter::FilterExecuteAdaptor;
+use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::arrays::slice::SliceExecuteAdaptor;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::scalar_fn::ScalarFnVTable;
@@ -24,6 +26,7 @@ use crate::scalar_fn::builtin::mask::MaskExecuteAdaptor;
 
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
+    kernels.register_execute_parent_kernel(AnyScalarFn.id(), Dict, DictSparseScalarFnKernel);
     kernels.register_execute_parent_kernel(Compare.id(), Dict, CompareExecuteAdaptor(Dict));
     kernels.register_execute_parent_kernel(Dict.id(), Chunked, TakeExecuteAdaptor(Chunked));
     kernels.register_execute_parent_kernel(Dict.id(), Constant, DictConstantCodesKernel);
