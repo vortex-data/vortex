@@ -244,6 +244,7 @@ impl LayoutReader for ZonedReader {
 
 #[cfg(test)]
 mod test {
+    use std::num::NonZeroU32;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::LazyLock;
@@ -298,6 +299,7 @@ mod test {
     use crate::layouts::zoned::ZoneMapSchema;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::ZonedLayout;
+    use crate::layouts::zoned::writer::ZoneMapOptions;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::scan::metrics::ScanUsage;
@@ -327,7 +329,9 @@ mod test {
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
             ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
+                zone_maps: vec![ZoneMapOptions::new(
+                    NonZeroU32::new(3).vortex_expect("non zero"),
+                )],
                 ..Default::default()
             },
         );
@@ -416,7 +420,9 @@ mod test {
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
             ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
+                zone_maps: vec![ZoneMapOptions::new(
+                    NonZeroU32::new(3).vortex_expect("non zero"),
+                )],
                 ..Default::default()
             },
         );

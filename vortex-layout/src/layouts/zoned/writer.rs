@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
+use itertools::Itertools;
 use parking_lot::Mutex;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -24,11 +26,14 @@ use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::FieldPath;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
+use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutRef;
@@ -50,23 +55,32 @@ use crate::sequence::SequentialArrayStreamExt;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-/// Configuration for building zoned layouts.
+/// Configuration for building zoned layouts: the zone maps written for each column.
 ///
 /// The input chunks need not line up with the zones: the writer cuts each chunk at the zone
 /// boundaries and merges the partials of zones that span chunks.
 ///
 /// The legacy `vortex.stats` writer is the exception. It writes one zone per input chunk, so
-/// its input must be partitioned into non-empty chunks of `block_size` rows, with at most one
-/// final partial chunk of fewer than `block_size` rows, and writing fails if a chunk violates
-/// these bounds.
+/// its input must be partitioned into non-empty chunks of the zone length, with at most one
+/// final partial chunk, and writing fails if a chunk violates these bounds.
+#[derive(Clone, Debug)]
 pub struct ZonedLayoutOptions {
-    /// The number of rows in each zone. Only the final zone may be shorter.
-    pub block_size: NonZeroUsize,
-    /// The aggregate partials to collect for each zone.
+    /// The zone maps of every column that `field_overrides` does not cover. An empty list
+    /// writes no zone maps.
     ///
-    /// If set, this list replaces the defaults. Otherwise, the writer uses min, max, NaN
-    /// count, and null count where the input dtype supports them.
-    pub aggregate_fns: Option<Arc<[AggregateFnRef]>>,
+    /// **Note**: a column holds at most one zone map for now, so a write fails for a column
+    /// with more.
+    pub zone_maps: Vec<ZoneMapOptions>,
+    /// Zone maps for the column at exactly this path, instead of `zone_maps`. An empty list
+    /// writes no zone maps.
+    ///
+    /// A path does not apply to the columns nested under it: a zone length counts the rows of
+    /// the column it is set for. A struct has no zone maps of its own, so a path to a struct
+    /// matches nothing.
+    ///
+    /// **Note**: only struct fields extend the path for now, so the elements and offsets of a
+    /// list column are written under the list's own path and take its override.
+    pub field_overrides: HashMap<FieldPath, Vec<ZoneMapOptions>>,
     /// Number of chunks to compute aggregate partials in parallel.
     pub concurrency: NonZeroUsize,
 }
@@ -74,8 +88,8 @@ pub struct ZonedLayoutOptions {
 impl Default for ZonedLayoutOptions {
     fn default() -> Self {
         Self {
-            block_size: unsafe { NonZeroUsize::new_unchecked(8192) },
-            aggregate_fns: None,
+            zone_maps: vec![ZoneMapOptions::default()],
+            field_overrides: HashMap::new(),
             concurrency: unsafe {
                 NonZeroUsize::new_unchecked(get_available_parallelism().unwrap_or(1))
             },
@@ -83,6 +97,79 @@ impl Default for ZonedLayoutOptions {
     }
 }
 
+impl ZonedLayoutOptions {
+    /// The zone maps of the column at `field_path`: its override, or else the default.
+    fn zone_maps(&self, field_path: &FieldPath) -> &[ZoneMapOptions] {
+        self.field_overrides
+            .get(field_path)
+            .unwrap_or(&self.zone_maps)
+    }
+}
+
+/// One zone map: a table holding one row of aggregate partials per `zone_len` rows.
+#[derive(Clone, Debug)]
+pub struct ZoneMapOptions {
+    /// The number of rows in each zone. Only the final zone may be shorter.
+    pub zone_len: NonZeroU32,
+    /// The aggregate partials to store for each zone.
+    pub aggregates: ZoneMapAggregates,
+}
+
+impl ZoneMapOptions {
+    /// A zone map of `zone_len`-row zones holding the pruning aggregates inferred from the
+    /// column's dtype.
+    pub fn new(zone_len: NonZeroU32) -> Self {
+        Self {
+            zone_len,
+            aggregates: ZoneMapAggregates::Inferred,
+        }
+    }
+}
+
+impl Default for ZoneMapOptions {
+    /// A zone map of 8,192-row zones holding the inferred pruning aggregates.
+    fn default() -> Self {
+        Self::new(unsafe { NonZeroU32::new_unchecked(8192) })
+    }
+}
+
+/// The aggregates that a zone map stores for each zone.
+///
+/// An aggregate that has no state for a column's dtype is left out for that column. The legacy
+/// `vortex.stats` layout stores a fixed set of statistics, so a write that falls back to it
+/// ignores this choice.
+#[derive(Clone, Debug, Default)]
+pub enum ZoneMapAggregates {
+    /// The pruning aggregates that the writer infers from the column's dtype.
+    #[default]
+    Inferred,
+    /// Exactly these aggregates.
+    Set(Arc<[AggregateFnRef]>),
+    /// The inferred aggregates, followed by those of these that are not among them.
+    InferredWith(Arc<[AggregateFnRef]>),
+}
+
+impl ZoneMapAggregates {
+    /// The aggregates for a column of `dtype`.
+    fn resolve(&self, dtype: &DType) -> Arc<[AggregateFnRef]> {
+        match self {
+            Self::Inferred => default_zoned_aggregate_fns(dtype),
+            Self::Set(aggregate_fns) => Arc::clone(aggregate_fns),
+            Self::InferredWith(aggregate_fns) => {
+                let mut resolved = default_zoned_aggregate_fns(dtype).to_vec();
+                for aggregate_fn in aggregate_fns.iter() {
+                    if !resolved.contains(aggregate_fn) {
+                        resolved.push(aggregate_fn.clone());
+                    }
+                }
+                resolved.into()
+            }
+        }
+    }
+}
+
+/// Writes a data child plus an auxiliary per-zone stats child, choosing the zone map of each
+/// column by its field path.
 pub struct ZonedStrategy {
     child: Arc<dyn LayoutStrategy>,
     stats: Arc<dyn LayoutStrategy>,
@@ -114,11 +201,13 @@ impl LayoutStrategy for ZonedStrategy {
         mut eof: SequencePointer,
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
-        let aggregate_fns = self
-            .options
-            .aggregate_fns
-            .clone()
-            .unwrap_or_else(|| default_zoned_aggregate_fns(stream.dtype()));
+        let zone_map_options = self.options.zone_maps(ctx.field_path());
+        let Some(first_zone_map) = zone_map_options.first() else {
+            return self
+                .child
+                .write_stream(ctx, segment_sink, stream, eof, session)
+                .await;
+        };
         // Fields of a nullable struct are written unmasked, so every aggregate over them sees
         // values the logical column does not contain: counts come out wrong and min/max come out
         // wider than the truth. Zone maps hold exact values only, so until the aggregates are
@@ -135,12 +224,26 @@ impl LayoutStrategy for ZonedStrategy {
                 .await;
         }
 
+        // Neither the zoned layout nor the legacy layout holds more than one zone table.
+        vortex_ensure!(
+            zone_map_options.len() == 1,
+            "A column holds at most one zone map, got {}",
+            zone_map_options.len()
+        );
+
         // Readers before `vortex.zoned` only know the legacy `vortex.stats` layout. If the write
         // does not permit either layout, the column gets no zone map.
         if !ctx.allows_layout(&Zoned.id()) {
             if ctx.allows_layout(&LegacyStats.id()) {
                 return self
-                    .write_legacy_stream(ctx, segment_sink, stream, eof, session)
+                    .write_legacy_stream(
+                        ctx,
+                        segment_sink,
+                        stream,
+                        eof,
+                        NonZeroUsize::try_from(first_zone_map.zone_len)?,
+                        session,
+                    )
                     .await;
             }
 
@@ -150,14 +253,23 @@ impl LayoutStrategy for ZonedStrategy {
                 .await;
         }
 
-        let block_size = self.options.block_size;
         let dtype = stream.dtype().clone();
-        let zone_map = AggregateStatsAccumulator::try_new(&dtype, block_size, &aggregate_fns)?;
-        // The accumulator has dropped the aggregates this dtype cannot hold, leaving the ones
+        let zone_maps = zone_map_options
+            .iter()
+            .map(|zone| {
+                let aggregate_fns = zone.aggregates.resolve(&dtype);
+                let zone_len = NonZeroUsize::try_from(zone.zone_len)?;
+                AggregateStatsAccumulator::try_new(&dtype, zone_len, &aggregate_fns)
+            })
+            .collect::<VortexResult<Arc<[_]>>>()?;
+        // Each accumulator has dropped the aggregates this dtype cannot hold, leaving the ones
         // this write would record. An aggregate the context forbids fails the write, like a
         // forbidden array or layout: dropping it silently would leave a file that prunes worse
         // than the caller asked for, with nothing in the output saying so.
-        for aggregate_fn in zone_map.aggregate_fns().iter() {
+        for aggregate_fn in zone_maps
+            .iter()
+            .flat_map(|zone_map| zone_map.aggregate_fns().to_vec())
+        {
             if !ctx.allows_aggregate(&aggregate_fn.id()) {
                 vortex_bail!("Aggregate {} not permitted by ctx", aggregate_fn.id());
             }
@@ -168,7 +280,7 @@ impl LayoutStrategy for ZonedStrategy {
         // passed on only once its pieces are aggregated, so a chunk that is one piece has the
         // statistics that the aggregates cache on it before the data child reads it.
         let compute_session = session.clone();
-        let chunk_zone_map = zone_map.clone();
+        let chunk_zone_maps = Arc::clone(&zone_maps);
         let mut chunk_start = 0;
         let stream = stream
             .map(move |item| {
@@ -177,28 +289,30 @@ impl LayoutStrategy for ZonedStrategy {
                 if let Ok((_, chunk)) = &item {
                     chunk_start += chunk.len();
                 }
-                let zone_map = chunk_zone_map.clone();
+                let zone_maps = Arc::clone(&chunk_zone_maps);
                 let session = compute_session.clone();
                 session.handle().spawn_cpu(move || {
                     let (sequence_id, chunk) = item?;
-                    let aggregates = zone_map.aggregate_chunk(
-                        &chunk,
-                        start,
-                        &mut session.create_execution_ctx(),
-                    )?;
+                    let mut exec_ctx = session.create_execution_ctx();
+                    let aggregates = zone_maps
+                        .iter()
+                        .map(|zone_map| zone_map.aggregate_chunk(&chunk, start, &mut exec_ctx))
+                        .collect::<VortexResult<Vec<_>>>()?;
                     Ok::<_, VortexError>((sequence_id, chunk, aggregates))
                 })
             })
             .buffered(self.options.concurrency.get());
 
-        // Accumulate zone stats in stream order so the auxiliary table stays aligned with the
-        // data child.
-        let merge_zone_map = zone_map.clone();
+        // Accumulate zone stats in stream order so each zone table stays aligned with the data
+        // child.
+        let merge_zone_maps = Arc::clone(&zone_maps);
         let stream = SequentialStreamAdapter::new(
-            dtype,
+            dtype.clone(),
             stream.map(move |item| {
                 let (sequence_id, chunk, aggregates) = item?;
-                merge_zone_map.merge(aggregates)?;
+                for (zone_map, aggregates) in merge_zone_maps.iter().zip_eq(aggregates) {
+                    zone_map.merge(aggregates)?;
+                }
                 Ok((sequence_id, chunk))
             }),
         )
@@ -217,28 +331,42 @@ impl LayoutStrategy for ZonedStrategy {
             )
             .await?;
 
+        // We must defer creating the stats table LayoutWriters until now, because the DType of
+        // a table depends on which stats were successfully computed. A zone map with no stats
+        // (e.g. the DType doesn't support them) is left out.
         let mut exec_ctx = session.create_execution_ctx();
-        let Some((zone_table, aggregate_fns)) = zone_map.as_array(&mut exec_ctx)? else {
-            // If we have no stats (e.g. the DType doesn't support them), then we just return the
-            // child layout.
+        let finished = zone_maps
+            .iter()
+            .map(|zone_map| {
+                let table = zone_map.as_array(&mut exec_ctx)?;
+                Ok(table.map(|(table, aggregate_fns)| (zone_map.zone_len(), table, aggregate_fns)))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let mut written = Vec::new();
+        for (zone_len, table, aggregate_fns) in finished.into_iter().flatten() {
+            let stats_stream = table
+                .into_array()
+                .to_array_stream()
+                .sequenced(eof.split_off());
+            let zones_layout = self
+                .stats
+                .write_stream(
+                    ctx.clone(),
+                    Arc::clone(&segment_sink),
+                    stats_stream,
+                    eof.split_off(),
+                    session,
+                )
+                .await?;
+            written.push((zone_len, aggregate_fns, zones_layout));
+        }
+
+        // The builder allows at most one zone map for a column. Without any stats, we just
+        // return the child layout.
+        let Some((zone_len, aggregate_fns, zones_layout)) = written.pop() else {
             return Ok(data_layout);
         };
-
-        // We must defer creating the stats table LayoutWriter until now, because the DType of
-        // the table depends on which stats were successfully computed.
-        let stats_stream = zone_table
-            .into_array()
-            .to_array_stream()
-            .sequenced(eof.split_off());
-        let zones_layout = self
-            .stats
-            .write_stream(ctx, Arc::clone(&segment_sink), stats_stream, eof, session)
-            .await?;
-
-        Ok(
-            ZonedLayout::try_new(data_layout, zones_layout, block_size, aggregate_fns)?
-                .into_layout(),
-        )
+        Ok(ZonedLayout::try_new(data_layout, zones_layout, zone_len, aggregate_fns)?.into_layout())
     }
 }
 
@@ -251,12 +379,12 @@ impl ZonedStrategy {
         segment_sink: SegmentSinkRef,
         stream: SendableSequentialStream,
         mut eof: SequencePointer,
+        block_size: NonZeroUsize,
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
         let stats_accumulator = Arc::new(Mutex::new(LegacyStatsAccumulator::new(stream.dtype())));
         let stats = stats_accumulator.lock().stats();
 
-        let block_size = self.options.block_size;
         let compute_session = session.clone();
         let stream_dtype = stream.dtype().clone();
         let concurrency = self.options.concurrency.get();
@@ -443,6 +571,7 @@ mod tests {
     use vortex_array::extension::datetime::Timestamp;
     use vortex_array::validity::Validity;
     use vortex_buffer::BufferAllocatorRef;
+    use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_expr::root;
     use vortex_io::runtime::Handle;
@@ -455,6 +584,7 @@ mod tests {
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::file_stats::contains_variant;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::LegacyStats;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::schema::aggregate_state_dtype;
@@ -505,10 +635,7 @@ mod tests {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
-                ..Default::default()
-            },
+            zoned(3),
         );
         let (mut ptr, eof) = SequenceId::root().split();
         let mut next_val = 0i32;
@@ -648,10 +775,14 @@ mod tests {
         }
     }
 
-    /// Options that write one zone map of `zone_len`-row zones.
-    fn zoned(zone_len: usize) -> ZonedLayoutOptions {
+    fn zone_map(zone_len: u32) -> ZoneMapOptions {
+        ZoneMapOptions::new(NonZeroU32::new(zone_len).vortex_expect("non zero"))
+    }
+
+    /// Options that write one zone map of `zone_len`-row zones for every column.
+    fn zoned(zone_len: u32) -> ZonedLayoutOptions {
         ZonedLayoutOptions {
-            block_size: NonZeroUsize::new(zone_len).vortex_expect("non zero"),
+            zone_maps: vec![zone_map(zone_len)],
             ..Default::default()
         }
     }
@@ -671,6 +802,14 @@ mod tests {
         strategy: impl LayoutStrategy,
         array: ArrayRef,
     ) -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
+        write_with(ArrayContext::empty().into(), strategy, array)
+    }
+
+    fn write_with(
+        ctx: LayoutWriterContext,
+        strategy: impl LayoutStrategy,
+        array: ArrayRef,
+    ) -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
         let segments = Arc::new(TestSegments::default());
         let (ptr, eof) = SequenceId::root().split();
         let stream = array.to_array_stream().sequenced(ptr);
@@ -681,7 +820,7 @@ mod tests {
                 .with::<RuntimeSession>()
                 .with_handle(handle);
             strategy
-                .write_stream(ArrayContext::empty().into(), sink, stream, eof, &session)
+                .write_stream(ctx, sink, stream, eof, &session)
                 .await
         })?;
         Ok((segments, layout))
@@ -819,5 +958,105 @@ mod tests {
         assert_eq!(layout.row_count(), 0);
         assert!(!layout.is::<Zoned>());
         Ok(())
+    }
+
+    /// A column takes the zone maps set for exactly its path. A path to a struct sets none for
+    /// the fields nested under it.
+    #[test]
+    fn field_overrides_choose_each_column_zone_map() -> VortexResult<()> {
+        let column = || buffer![1i32, 2, 3, 4, 5, 6].into_array();
+        let array = StructArray::from_fields(&[
+            ("a", column()),
+            ("b", column()),
+            (
+                "c",
+                StructArray::from_fields(&[("d", column()), ("e", column())])?.into_array(),
+            ),
+        ])?
+        .into_array();
+        let max_only: Arc<[AggregateFnRef]> =
+            [Max.bind(NumericalAggregateOpts::skip_nans())].into();
+        let zoned = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions {
+                field_overrides: HashMap::from_iter([
+                    (
+                        FieldPath::from_name("b"),
+                        vec![ZoneMapOptions {
+                            aggregates: ZoneMapAggregates::Set(max_only),
+                            ..zone_map(2)
+                        }],
+                    ),
+                    (FieldPath::from_name("c"), vec![]),
+                    (FieldPath::from_name("c").push("d"), vec![zone_map(6)]),
+                ]),
+                ..zoned(3)
+            },
+        );
+        let (_, layout) = write(
+            TableStrategy::new(Arc::new(FlatLayoutStrategy::default()), Arc::new(zoned)),
+            array,
+        )?;
+
+        let columns = layout.children()?;
+        let nested = columns[2].children()?;
+        let zone_len = |column: &LayoutRef| column.as_opt::<Zoned>().map(|zoned| zoned.zone_len());
+        assert_eq!(zone_len(&columns[0]), Some(3));
+        assert_eq!(zone_len(&columns[1]), Some(2));
+        assert_eq!(zone_len(&nested[0]), Some(6));
+        assert_eq!(zone_len(&nested[1]), Some(3));
+        assert_eq!(
+            columns[1]
+                .as_::<Zoned>()
+                .aggregate_fns()
+                .iter()
+                .map(|aggregate_fn| aggregate_fn.id())
+                .collect::<Vec<_>>(),
+            [Max.id()]
+        );
+        Ok(())
+    }
+
+    /// Neither `vortex.zoned` nor the legacy `vortex.stats` holds more than one zone table.
+    #[rstest]
+    #[case::zoned(LayoutWriterContext::new(ArrayContext::empty()))]
+    #[case::legacy(
+        LayoutWriterContext::new(ArrayContext::empty())
+            .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]))
+    )]
+    fn several_zone_maps_per_column_are_rejected(#[case] ctx: LayoutWriterContext) {
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions {
+                zone_maps: vec![zone_map(3), zone_map(5)],
+                ..Default::default()
+            },
+        );
+
+        let error = write_with(ctx, strategy, buffer![1i32, 2, 3].into_array())
+            .err()
+            .vortex_expect("several zone maps must fail the write");
+
+        assert!(
+            error.to_string().contains("at most one zone map"),
+            "{error}"
+        );
+    }
+
+    /// `InferredWith` writes the inferred aggregates and those it names that are not among them.
+    #[test]
+    fn inferred_with_adds_to_the_inferred_aggregates() {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let inferred = default_zoned_aggregate_fns(&dtype);
+        let sum = Sum.bind(NumericalAggregateOpts::default());
+
+        let resolved = ZoneMapAggregates::InferredWith([inferred[0].clone(), sum.clone()].into())
+            .resolve(&dtype);
+
+        let mut expected = inferred.to_vec();
+        expected.push(sum);
+        assert_eq!(resolved.to_vec(), expected);
     }
 }

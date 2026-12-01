@@ -687,7 +687,7 @@ impl LayoutReader for StructReader {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::NonZeroU32;
     use std::sync::Arc;
     use std::sync::OnceLock;
 
@@ -760,6 +760,7 @@ mod tests {
     use crate::layouts::repartition::RepartitionWriterOptions;
     use crate::layouts::struct_::StructLayout;
     use crate::layouts::table::TableStrategy;
+    use crate::layouts::zoned::writer::ZoneMapOptions;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::scan::split_by::SplitBy;
@@ -2408,7 +2409,7 @@ mod tests {
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
             ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(3).unwrap(),
+                zone_maps: vec![ZoneMapOptions::new(NonZeroU32::new(3).unwrap())],
                 ..Default::default()
             },
         );
