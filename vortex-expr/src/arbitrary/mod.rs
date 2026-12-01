@@ -224,6 +224,36 @@ impl Synthesizer {
         self.hooks.iter().map(|hook| hook.fn_id())
     }
 
+    /// Generates a projection packing synthesized fields, or `None` to scan with the identity
+    /// projection.
+    pub fn projection_expr(&self, u: &mut Unstructured<'_>) -> AResult<Option<Expression>> {
+        if self.scope.as_struct_fields_opt().is_none() || u.ratio(1, 8)? {
+            return Ok(None);
+        }
+        let fields = (0..u.int_in_range(0..=4usize)?)
+            .map(|i| {
+                let dtype = if u.ratio(2, 3)? {
+                    u.choose(&self.paths)?.1.clone()
+                } else {
+                    random_scalar_dtype(u)?
+                };
+                Ok((FieldName::from(format!("f{i}")), dtype))
+            })
+            .collect::<AResult<Vec<_>>>()?;
+        let (names, dtypes): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+        let target = DType::Struct(StructFields::new(names.into(), dtypes), u.arbitrary()?);
+        self.synthesize(u, &target).map(Some)
+    }
+
+    /// Generates a boolean filter, or `None` to scan unfiltered.
+    pub fn filter_expr(&self, u: &mut Unstructured<'_>) -> AResult<Option<Expression>> {
+        if self.scope.as_struct_fields_opt().is_none() || u.ratio(1, 8)? {
+            return Ok(None);
+        }
+        let target = DType::Bool(u.arbitrary()?);
+        self.synthesize(u, &target).map(Some)
+    }
+
     /// Field paths of the scope with their dtypes.
     pub fn paths(&self) -> &[(Expression, DType)] {
         &self.paths
@@ -451,37 +481,6 @@ pub(crate) fn has_unique_names(fields: &StructFields) -> bool {
         .iter()
         .enumerate()
         .all(|(i, name)| !names.iter().skip(i + 1).any(|other| other == name))
-}
-
-/// Generates a projection packing synthesized fields, or `None` to scan with the identity
-/// projection. Uses only infallible functions.
-pub fn projection_expr(u: &mut Unstructured<'_>, scope: &DType) -> AResult<Option<Expression>> {
-    if scope.as_struct_fields_opt().is_none() || u.ratio(1, 8)? {
-        return Ok(None);
-    }
-    let synthesizer = Synthesizer::new(scope);
-    let fields = (0..u.int_in_range(0..=4usize)?)
-        .map(|i| {
-            let dtype = if u.ratio(2, 3)? {
-                u.choose(synthesizer.paths())?.1.clone()
-            } else {
-                random_scalar_dtype(u)?
-            };
-            Ok((FieldName::from(format!("f{i}")), dtype))
-        })
-        .collect::<AResult<Vec<_>>>()?;
-    let (names, dtypes): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
-    let target = DType::Struct(StructFields::new(names.into(), dtypes), u.arbitrary()?);
-    synthesizer.synthesize(u, &target).map(Some)
-}
-
-/// Generates a boolean filter, or `None` to scan unfiltered. Uses only infallible functions.
-pub fn filter_expr(u: &mut Unstructured<'_>, scope: &DType) -> AResult<Option<Expression>> {
-    if scope.as_struct_fields_opt().is_none() || u.ratio(1, 8)? {
-        return Ok(None);
-    }
-    let target = DType::Bool(u.arbitrary()?);
-    Synthesizer::new(scope).synthesize(u, &target).map(Some)
 }
 
 #[cfg(test)]

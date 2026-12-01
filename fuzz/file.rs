@@ -19,8 +19,6 @@ use vortex_array::dtype::StructFields;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::CompressionSessionExt;
 use vortex_btrblocks::SchemeExt;
-use vortex_expr::arbitrary::filter_expr;
-use vortex_expr::arbitrary::projection_expr;
 use vortex_file::VortexWriteOptions;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
@@ -29,6 +27,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::FUZZ_FILE_ARRAY_MAX_LEN;
 use crate::SESSION;
+use crate::expr::synthesizer;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WriteSettings {
@@ -129,10 +128,13 @@ impl<'a> Arbitrary<'a> for FuzzFileAction {
         let mut write_settings = WriteSettings::arbitrary(u)?;
         write_settings.disable_editions = false;
         write_settings.unrestricted = false;
+        // Infallible expressions over every registered function: the harness requires their
+        // evaluation to succeed.
+        let synthesizer = synthesizer(&dtype);
         Ok(FuzzFileAction {
             array,
-            projection_expr: projection_expr(u, &dtype)?,
-            filter_expr: filter_expr(u, &dtype)?,
+            projection_expr: synthesizer.projection_expr(u)?,
+            filter_expr: synthesizer.filter_expr(u)?,
             write_settings,
         })
     }
