@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Multi-zone float ordering and zone-map pruning tests (#11401).
+# Default Vortex zone-map block size is 8192 rows, so 32768 rows span 4 zones:
+#   Zone 0 (0..8192):     -0.0 (10 rows), -5.0 (8182 rows)
+#   Zone 1 (8192..16384): +0.0 (10 rows), +5.0 (8182 rows)
+#   Zone 2 (16384..24576): 100.0 (8182 rows), NaN (10 rows)
+#   Zone 3 (24576..32768): NaN (8182 rows), NULL (10 rows)
+
+statement ok
+COPY (
+    SELECT
+        i,
+        CASE
+            WHEN i < 10 THEN CAST('-0.0' AS DOUBLE)
+            WHEN i < 8192 THEN CAST(-5.0 AS DOUBLE)
+            WHEN i < 8202 THEN CAST(0.0 AS DOUBLE)
+            WHEN i < 16384 THEN CAST(5.0 AS DOUBLE)
+            WHEN i < 16394 THEN CAST('NaN' AS DOUBLE)
+            WHEN i < 24576 THEN CAST(100.0 AS DOUBLE)
+            WHEN i < 24586 THEN CAST(NULL AS DOUBLE)
+            ELSE CAST('NaN' AS DOUBLE)
+        END AS d,
+        CASE
+            WHEN i < 10 THEN CAST('-0.0' AS FLOAT)
+            WHEN i < 8192 THEN CAST(-5.0 AS FLOAT)
+            WHEN i < 8202 THEN CAST(0.0 AS FLOAT)
+            WHEN i < 16384 THEN CAST(5.0 AS FLOAT)
+            WHEN i < 16394 THEN CAST('NaN' AS FLOAT)
+            WHEN i < 24576 THEN CAST(100.0 AS FLOAT)
+            WHEN i < 24586 THEN CAST(NULL AS FLOAT)
+            ELSE CAST('NaN' AS FLOAT)
+        END AS f
+    FROM range(0, 32768) AS t(i)
+) TO '${WORK_DIR}/float_order_zones.vortex';
+
+# Equality with +0.0 and -0.0 must match both -0.0 (zone 0) and +0.0 (zone 1).
+query II
+SELECT COUNT(*), SUM(CASE WHEN i < 8192 THEN 1 ELSE 0 END)
+FROM '${WORK_DIR}/float_order_zones.vortex'
+WHERE d = 0.0;
+----
+20 10
+
+query II
+SELECT COUNT(*), SUM(CASE WHEN i < 8192 THEN 1 ELSE 0 END)
+FROM '${WORK_DIR}/float_order_zones.vortex'
+WHERE d = CAST('-0.0' AS DOUBLE);
+----
+20 10
+
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/float_order_zones.vortex' WHERE f = 0.0;
+----
+20
+
+# Strict inequalities around zero: neither -0.0 nor +0.0 satisfies < 0.0 or > 0.0.
+# Both DuckDB and DataFusion order NaN greater than all finite floats.
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/float_order_zones.vortex' WHERE d < 0.0;
+----
+8182
+
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/float_order_zones.vortex' WHERE d <= 0.0;
+----
+8202
+
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/float_order_zones.vortex' WHERE d > 0.0;
+----
+24556
+
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/float_order_zones.vortex' WHERE d >= 0.0;
+----
+24576
+
+# Zone-map pruning across zones 0..3 with high finite threshold (hits zone 2 + NaN zones 2 & 3).
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/float_order_zones.vortex' WHERE d > 50.0;
+----
+16374
+
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/float_order_zones.vortex' WHERE f > 50.0;
+----
+16374
+
+# NaN equality and inequality across mixed-NaN (zone 2) and all-NaN (zone 3) zones.
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/float_order_zones.vortex' WHERE d = CAST('NaN' AS DOUBLE);
+----
+8192
+
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/float_order_zones.vortex' WHERE d != CAST('NaN' AS DOUBLE);
+----
+24566
+
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/float_order_zones.vortex' WHERE d IS NULL;
+----
+10

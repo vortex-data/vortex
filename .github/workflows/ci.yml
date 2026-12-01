@@ -553,8 +553,15 @@ jobs:
             env:
               VORTEX_SLT_PROFILE: ci
               VORTEX_SLT_SKIP_PARITY: "1"
+      # Skip Parquet-only benchmark suites on PRs (Vortex suites still run; full Parquet suites
+      # run on `develop` and locally).
       - name: Run sqllogictest tests
-        run: cargo nextest run --cargo-profile ci --locked -p vortex-sqllogictest
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            cargo nextest run --cargo-profile ci --locked -p vortex-sqllogictest -E 'not test(/\/parquet\.slt$/)'
+          else
+            cargo nextest run --cargo-profile ci --locked -p vortex-sqllogictest
+          fi
       - uses: ./.github/actions/check-rebuild
         with:
           command: "cargo nextest run --cargo-profile ci -p vortex-sqllogictest --no-run"
