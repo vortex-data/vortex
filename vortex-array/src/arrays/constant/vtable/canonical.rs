@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use itertools::Itertools;
+use vortex_buffer::Alignment;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
@@ -13,6 +14,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
 use crate::ArrayRef;
@@ -518,15 +520,24 @@ fn constant_canonical_fixed_size_binary(
     validity: Validity,
     allocator: &BufferAllocatorRef,
 ) -> VortexResult<FixedSizeBinaryArray> {
-    let total = len * byte_width as usize;
-    let mut values = ByteBufferMut::with_capacity_in(total, allocator.clone());
+    // BufferMut reserves extra bytes to align the allocation.
+    let max_bytes = isize::MAX as usize - Alignment::DEFAULT_ALIGNMENT.as_usize();
+    let total_bytes = len
+        .checked_mul(byte_width as usize)
+        .filter(|&total| total <= max_bytes)
+        .ok_or_else(|| {
+            vortex_err!(
+                "fixed-size binary buffer is too large to allocate, got {len} rows of {byte_width} bytes"
+            )
+        })?;
+    let mut values = ByteBufferMut::with_capacity_in(total_bytes, allocator.clone());
     match value {
         Some(value) => {
             for _ in 0..len {
                 values.extend_from_slice(value.as_slice());
             }
         }
-        None => values.push_n(0, total),
+        None => values.push_n(0, total_bytes),
     }
     FixedSizeBinaryArray::try_new(values.freeze(), byte_width, validity, len)
 }

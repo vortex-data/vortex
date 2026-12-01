@@ -39,6 +39,15 @@ fn nullable_array() -> FixedSizeBinaryArray {
     FixedSizeBinaryArray::try_new(ByteBuffer::copy_from(b"abcd"), 2, Validity::NonNullable, 3),
     "FixedSizeBinary values must contain 2 bytes per row"
 )]
+#[case::byte_count_overflow(
+    FixedSizeBinaryArray::try_new(
+        ByteBuffer::empty(),
+        2,
+        Validity::NonNullable,
+        usize::MAX / 2 + 1,
+    ),
+    "fixed-size binary byte count must fit in usize",
+)]
 #[case::validity_of_another_length(
     FixedSizeBinaryArray::try_new(
         ByteBuffer::copy_from(b"abcd"),
@@ -106,6 +115,22 @@ fn constant_canonicalizes(
     Ok(())
 }
 
+#[rstest]
+#[case::byte_count_overflow(2, usize::MAX / 2 + 1)]
+#[case::allocation_size_overflow(1, isize::MAX as usize)]
+fn constant_rejects_oversized_values(#[case] byte_width: u32, #[case] len: usize) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let scalar = Scalar::null(DType::FixedSizeBinary(byte_width, Nullability::Nullable));
+    let error = ConstantArray::new(scalar, len)
+        .into_array()
+        .execute::<FixedSizeBinaryArray>(&mut ctx)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("too large to allocate"),
+        "{error}"
+    );
+}
+
 #[test]
 fn patch() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
@@ -123,6 +148,25 @@ fn patch() -> VortexResult<()> {
         3,
     );
     assert_arrays_eq!(patched, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn patch_rejects_row_outside_array() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let index = usize::MAX / 2 + 1;
+    let patches = Patches::new(
+        index + 1,
+        0,
+        buffer![index as u64].into_array(),
+        FixedSizeBinaryArray::from_iter([b"cd"], 2).into_array(),
+        None,
+        &mut ctx,
+    )?;
+    let error = FixedSizeBinaryArray::from_iter([b"ab"], 2)
+        .patch(&patches, &mut ctx)
+        .unwrap_err();
+    assert!(error.to_string().contains("is out of bounds"), "{error}");
     Ok(())
 }
 

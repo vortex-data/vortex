@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use arbitrary::Arbitrary;
 use arbitrary::Error::IncorrectFormat;
+use arbitrary::Error::NotEnoughData;
 use arbitrary::Result;
 use arbitrary::Unstructured;
 use vortex_buffer::BitBuffer;
@@ -419,7 +420,8 @@ fn random_fixed_size_binary(
     len: Option<usize>,
 ) -> Result<ArrayRef> {
     let len = len.map(Ok).unwrap_or_else(|| u.int_in_range(0..=100))?;
-    let values = u.bytes(len * byte_width as usize)?.to_vec();
+    let values_len = len.checked_mul(byte_width as usize).ok_or(NotEnoughData)?;
+    let values = u.bytes(values_len)?.to_vec();
     let validity = random_validity(u, nullability, len)?;
     Ok(
         FixedSizeBinaryArray::try_new(ByteBuffer::from(values), byte_width, validity, len)

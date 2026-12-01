@@ -13,6 +13,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -27,7 +28,6 @@ use crate::array::ArrayView;
 use crate::array::VTable;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryData;
 use crate::arrays::fixed_size_binary::FixedSizeBinarySlots;
-use crate::arrays::fixed_size_binary::array::values_len;
 use crate::arrays::fixed_width::vtable as fixed_width;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
@@ -104,9 +104,14 @@ impl VTable for FixedSizeBinary {
         let DType::FixedSizeBinary(byte_width, nullability) = dtype else {
             vortex_bail!("Expected fixed-size binary dtype, got {dtype}");
         };
+        let values_len = len.checked_mul(*byte_width as usize).ok_or_else(|| {
+            vortex_err!(
+                "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
+            )
+        })?;
         vortex_ensure_eq!(
             data.values.len(),
-            values_len(len, *byte_width)?,
+            values_len,
             "FixedSizeBinary values must contain {byte_width} bytes per row",
         );
 

@@ -334,7 +334,8 @@ pub(super) fn execute_sparse(parts: SparseParts, ctx: &mut ExecutionCtx) -> Vort
             execute_varbin(&patches, &fill_value, dtype.clone(), fill, len, ctx)?
         }
         DType::FixedSizeBinary(..) => {
-            // Materialize the fill value for every row, then copy the patches over it.
+            // TODO(connor): Share sparse materialization across fixed-width encodings once
+            // PatchedArray supports Decimal and FixedSizeBinary.
             ConstantArray::new(fill_value.cast(&dtype)?, len)
                 .into_array()
                 .execute::<FixedSizeBinaryArray>(ctx)?

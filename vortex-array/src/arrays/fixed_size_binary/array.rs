@@ -28,8 +28,8 @@ use crate::arrays::PrimitiveArray;
 use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
-use crate::dtype::IntegerPType;
 use crate::dtype::Nullability;
+use crate::dtype::UnsignedPType;
 use crate::match_each_unsigned_integer_ptype;
 use crate::patches::Patches;
 use crate::validity::Validity;
@@ -215,7 +215,8 @@ impl Array<FixedSizeBinary> {
     ///
     /// # Panics
     ///
-    /// Panics if any value does not have exactly `byte_width` bytes.
+    /// Panics if any value does not have exactly `byte_width` bytes or the iterator's minimum
+    /// byte count overflows.
     #[expect(
         clippy::same_name_method,
         reason = "intentionally named from_iter like Iterator::from_iter"
@@ -234,7 +235,8 @@ impl Array<FixedSizeBinary> {
     ///
     /// # Panics
     ///
-    /// Panics if any present value does not have exactly `byte_width` bytes.
+    /// Panics if any present value does not have exactly `byte_width` bytes or the iterator's
+    /// minimum byte count overflows.
     pub fn from_option_iter<V: AsRef<[u8]>, I: IntoIterator<Item = Option<V>>>(
         iter: I,
         byte_width: u32,
@@ -242,7 +244,10 @@ impl Array<FixedSizeBinary> {
         let width = byte_width as usize;
         let iter = iter.into_iter();
         let (min_rows, _) = iter.size_hint();
-        let mut values = ByteBufferMut::with_capacity(min_rows * width);
+        let min_bytes = min_rows
+            .checked_mul(width)
+            .vortex_expect("fixed-size binary iterator byte count overflows usize");
+        let mut values = ByteBufferMut::with_capacity(min_bytes);
         let mut validity = BitBufferMut::with_capacity(min_rows);
 
         for value in iter {
@@ -288,7 +293,8 @@ impl Array<FixedSizeBinary> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the patch values have another dtype, ignoring nullability.
+    /// Returns an error if the patch values have another dtype, ignoring nullability, or if
+    /// a patch index is out of bounds.
     pub fn patch(self, patches: &Patches, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
         vortex_ensure!(
             self.dtype().eq_ignore_nullability(patches.values().dtype()),
@@ -322,11 +328,12 @@ impl Array<FixedSizeBinary> {
             patch_records(
                 values.as_mut_slice(),
                 byte_width as usize,
+                len,
                 indices.as_slice::<I>(),
                 offset,
                 patch_bytes.as_slice(),
             )
-        });
+        })?;
 
         Self::try_new(values.freeze(), byte_width, validity, len)
     }
@@ -346,31 +353,29 @@ impl Array<FixedSizeBinary> {
     }
 }
 
-/// Returns the number of bytes that `len` rows of `byte_width` bytes occupy.
-///
-/// # Errors
-///
-/// Returns an error if the number of bytes does not fit in `usize`.
-pub(super) fn values_len(len: usize, byte_width: u32) -> VortexResult<usize> {
-    len.checked_mul(byte_width as usize).ok_or_else(|| {
-        vortex_err!(
-            "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
-        )
-    })
-}
-
 /// Copies record `i` of `patch_values` over the record at `indices[i] - offset` of `values`.
-fn patch_records<I: IntegerPType>(
+fn patch_records<I: UnsignedPType>(
     values: &mut [u8],
     byte_width: usize,
+    len: usize,
     indices: &[I],
     offset: usize,
     patch_values: &[u8],
-) {
+) -> VortexResult<()> {
     for (i, index) in indices.iter().enumerate() {
-        let target = (index.as_() - offset) * byte_width;
+        let row = index
+            .to_usize()
+            .and_then(|index| index.checked_sub(offset))
+            .filter(|&row| row < len)
+            .ok_or_else(|| {
+                vortex_err!(
+                    "FixedSizeBinary patch index {index} is out of bounds for length {len} at offset {offset}"
+                )
+            })?;
+        let target = row * byte_width;
         let source = i * byte_width;
         values[target..target + byte_width]
             .copy_from_slice(&patch_values[source..source + byte_width]);
     }
+    Ok(())
 }
