@@ -161,7 +161,7 @@ impl TableScan {
         open: impl Fn(&ManifestEntry) -> VortexResult<Arc<dyn Openable>>,
     ) -> VortexResult<BoxStream<'static, VortexResult<ArrayRef>>> {
         let plan = self.plan(manifest, open)?;
-        let workers = if self.ordered { 1 } else { self.concurrency };
+        let workers = if self.ordered { 1 } else { self.concurrency.max(1) };
         Ok(
             ScanRunner::new(self.session.handle(), workers, self.ordered).run_open(
                 plan,
