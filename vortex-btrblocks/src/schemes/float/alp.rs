@@ -13,7 +13,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
-use vortex_array::arrays::Patched;
+use vortex_array::arrays::patched::float_patches_id;
 use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
@@ -46,7 +46,7 @@ impl Scheme for ALPScheme {
         // `compress_patches` stores constant patch values as a Constant array.
         let mut encodings = vec![ALP.id(), Constant.id()];
         if use_experimental_patches() {
-            encodings.push(Patched.id());
+            encodings.push(float_patches_id());
         }
         encodings
     }

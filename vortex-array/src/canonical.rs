@@ -19,6 +19,7 @@ use crate::ArraySlots;
 use crate::Executable;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::array::ArrayId;
 use crate::array::ArrayView;
 use crate::array::VTable;
 use crate::array::child_to_validity;
@@ -69,6 +70,26 @@ use crate::match_each_decimal_value_type;
 use crate::match_each_native_ptype;
 use crate::matcher::Matcher;
 use crate::validity::Validity;
+
+/// Returns the id of the canonical encoding for arrays of `dtype`, or `None` for a dtype that has
+/// no canonical form yet ([`DType::FixedSizeBinary`]).
+pub fn canonical_encoding_id(dtype: &DType) -> Option<ArrayId> {
+    Some(match dtype {
+        DType::Null => Null.id(),
+        DType::Bool(_) => Bool.id(),
+        DType::Primitive(..) => Primitive.id(),
+        DType::Decimal(..) => Decimal.id(),
+        DType::Utf8(_) | DType::Binary(_) => VarBinView.id(),
+        DType::FixedSizeBinary(..) => return None,
+        DType::List(..) => ListView.id(),
+        DType::FixedSizeList(..) => FixedSizeList.id(),
+        DType::Map(..) => Map.id(),
+        DType::Struct(..) => Struct.id(),
+        DType::Union(..) => Union.id(),
+        DType::Variant(_) => Variant.id(),
+        DType::Extension(_) => Extension.id(),
+    })
+}
 
 /// An enum capturing the default uncompressed encodings for each [Vortex type](DType).
 ///

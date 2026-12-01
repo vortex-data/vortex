@@ -8,11 +8,8 @@ use std::sync::Arc;
 use std::thread;
 use std::thread::ThreadId;
 
-use arrow_array::RecordBatch;
 use arrow_array::RecordBatchIterator;
 use arrow_array::RecordBatchReader;
-use arrow_array::cast::AsArray;
-use arrow_schema::ArrowError;
 use arrow_schema::Field;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
@@ -20,6 +17,7 @@ use pyo3::Bound;
 use pyo3::PyResult;
 use pyo3::Python;
 use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::PyStopIteration;
 use pyo3::prelude::*;
 use pyo3::types::PyIterator;
 use vortex::array::ArrayRef;
@@ -30,8 +28,9 @@ use vortex::array::iter::ArrayIterator;
 use vortex::array::iter::ArrayIteratorAdapter;
 use vortex::array::iter::ArrayIteratorExt;
 use vortex::dtype::DType;
+use vortex::layout::scan::arrow::to_record_batch;
+use vortex::layout::scan::arrow::vortex_err_to_arrow;
 use vortex_arrow::ArrowSessionExt;
-use vortex_arrow::ExecuteArrowExt;
 
 use crate::arrays::ArrowExport;
 use crate::arrays::PyArrayRef;
@@ -134,8 +133,8 @@ impl PyArrayIterator {
     }
 
     /// Returns the next chunk from the iterator.
-    fn __next__(&self, py: Python) -> PyVortexResult<Option<PyArrayRef>> {
-        py.detach(|| {
+    fn __next__(&self, py: Python) -> PyResult<Option<PyArrayRef>> {
+        let result: PyVortexResult<Option<PyArrayRef>> = py.detach(|| {
             let mut guard = self.lock_iter()?;
             Ok(guard
                 .guard
@@ -143,6 +142,18 @@ impl PyArrayIterator {
                 .and_then(|iter| iter.next())
                 .transpose()?
                 .map(PyArrayRef::from))
+        });
+        result.map_err(|err| {
+            let py_err = PyErr::from(err);
+            if py_err.is_instance_of::<PyStopIteration>(py) {
+                let wrapped = PyRuntimeError::new_err(format!(
+                    "ArrayIterator callback raised StopIteration: {py_err}"
+                ));
+                wrapped.set_cause(py, Some(py_err));
+                wrapped
+            } else {
+                py_err
+            }
         })
     }
 
@@ -206,11 +217,9 @@ impl PyArrayIterator {
         let record_batch_reader: Box<dyn RecordBatchReader + Send> =
             Box::new(RecordBatchIterator::new(
                 iter.map(move |chunk| {
-                    let target = target.clone();
-                    chunk?.execute_arrow(Some(&target), &mut session().create_execution_ctx())
+                    to_record_batch(chunk?, &target, &mut session().create_execution_ctx())
                 })
-                .map(|chunk| chunk.map_err(|e| ArrowError::ExternalError(Box::new(e))))
-                .map(|array| array.map(|a| RecordBatch::from(a.as_struct().clone()))),
+                .map(|batch| batch.map_err(vortex_err_to_arrow)),
                 schema,
             ));
 
