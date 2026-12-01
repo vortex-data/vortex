@@ -225,6 +225,7 @@ mod tests {
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::TemporalArray;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::match_each_integer_ptype;
@@ -294,20 +295,33 @@ mod tests {
         Ok(FoR::try_new(bp, Scalar::from(min))?.into_array())
     }
 
+    /// One day's millisecond timestamps, with one time part bit-packed and the other constant,
+    /// fuse from the packed part and decode to the timestamps their parts make.
     #[rstest]
-    #[case(false)]
-    #[case(true)]
-    fn constant_day_streams_time(#[case] pack_seconds: bool) -> VortexResult<()> {
+    #[case::packed_subseconds(false, 20_000, false)]
+    #[case::packed_seconds(true, 20_000, false)]
+    #[case::narrow_subseconds_before_epoch(false, -3, true)]
+    #[case::narrow_seconds_before_epoch(true, -3, true)]
+    fn constant_day_streams_time(
+        #[case] pack_seconds: bool,
+        #[case] day: i32,
+        #[case] narrow: bool,
+    ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
+        let tz: Option<Arc<str>> = Some(Arc::from("UTC"));
         let dtype = TemporalArray::new_timestamp(
             PrimitiveArray::from_iter([0i64]).into_array(),
             TimeUnit::Milliseconds,
-            Some(Arc::from("UTC")),
+            tz.clone(),
         )
         .dtype()
         .clone();
-        let days = ConstantArray::new(Scalar::from(20_000i32), LEN).into_array();
-        let values = PrimitiveArray::from_iter((0..LEN).map(|i| i32::try_from(i % 1000).unwrap()));
+        let days = ConstantArray::new(Scalar::from(day), LEN).into_array();
+        let values = if narrow {
+            PrimitiveArray::from_iter((0..LEN).map(|i| i16::try_from(i % 1000).unwrap()))
+        } else {
+            PrimitiveArray::from_iter((0..LEN).map(|i| i32::try_from(i % 1000).unwrap()))
+        };
         let packed = bitpack_encode(&values, 10, None, &mut ctx)?.into_array();
         let (seconds, subseconds) = if pack_seconds {
             (
@@ -320,12 +334,31 @@ mod tests {
                 packed,
             )
         };
-        let array = DateTimeParts::try_new(dtype, days, seconds, subseconds)?.into_array();
-        let trace = fusion_trace(array.slice(51..2249)?, &SESSION)?;
+        let rows = 51..2249;
+        let array = DateTimeParts::try_new(dtype, days, seconds, subseconds)?
+            .into_array()
+            .slice(rows.clone())?;
+        let trace = fusion_trace(array.clone(), &SESSION)?;
         assert!(
             trace.contains("fuse start array=fastlanes.bitpacked"),
             "{trace}"
         );
+
+        let expected = rows.map(|i| {
+            let value = i64::try_from(i % 1000).unwrap();
+            let (seconds, subseconds) = if pack_seconds {
+                (value, 123)
+            } else {
+                (47, value)
+            };
+            i64::from(day) * 86_400_000 + seconds * 1_000 + subseconds
+        });
+        let expected = TemporalArray::new_timestamp(
+            PrimitiveArray::from_iter(expected).into_array(),
+            TimeUnit::Milliseconds,
+            tz,
+        );
+        assert_arrays_eq!(array, expected, &mut ctx);
         Ok(())
     }
 
