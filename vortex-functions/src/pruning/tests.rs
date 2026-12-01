@@ -714,7 +714,7 @@ fn stat_expr_for(e: Expression, s: Stat) -> Expression {
     vortex_expr::stats::stat(e, s.aggregate_fn().expect("stat agg"))
 }
 
-/// Chained float -> i32 -> i64 cast guards NaN on [1.0, NaN] and prunes [1.0, 2.0].
+/// Chained f32 -> f64 -> f64? cast guards NaN on [1.0, NaN] and prunes [1.0, 2.0].
 #[rstest]
 #[case::with_nan([1.0_f32, f32::NAN], false)]
 #[case::finite([1.0_f32, 2.0_f32], true)]
@@ -724,11 +724,19 @@ fn test_chained_float_cast_nan_guard(
 ) -> VortexResult<()> {
     let full = StatMask::FULL;
     let chained = cast(
-        cast(col("f"), prim(PType::I32, NonNullable)),
-        prim(PType::I64, NonNullable),
+        cast(col("f"), prim(PType::F64, NonNullable)),
+        prim(PType::F64, Nullable),
     );
-    let f_chain = total_cmp(CompareOperator::Gt, chained.clone(), lit(5i64));
-    let s_chain = total_cmp(CompareOperator::Gte, chained, lit(1i64));
+    let f_chain = total_cmp(
+        CompareOperator::Gt,
+        chained.clone(),
+        lit(Scalar::primitive(5.0f64, Nullable)),
+    );
+    let s_chain = total_cmp(
+        CompareOperator::Gte,
+        chained,
+        lit(Scalar::primitive(1.0f64, Nullable)),
+    );
     let cols = vec![arrays::PrimitiveArray::from_iter(vals).into_array()];
     let zone =
         arrays::StructArray::try_new(FieldNames::from(["f"]), cols, 2, Validity::NonNullable)?
@@ -742,10 +750,8 @@ fn test_chained_float_cast_nan_guard(
         eval_proof(bs.satisfy(&SESSION)?.expect("satisfier"), &zone, full)?,
         finite
     );
-    if finite {
-        check_soundness(&bf, &zone, full)?;
-        check_soundness(&bs, &zone, full)?;
-    }
+    check_soundness(&bf, &zone, full)?;
+    check_soundness(&bs, &zone, full)?;
     Ok(())
 }
 

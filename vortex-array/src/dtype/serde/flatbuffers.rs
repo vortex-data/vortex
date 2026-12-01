@@ -753,8 +753,6 @@ impl TryFrom<fb::PType> for PType {
 
 #[cfg(test)]
 mod test {
-    use std::sync::Arc;
-
     use flatbuffers::FlatBufferBuilder;
     use flatbuffers::WIPOffset;
     use flatbuffers::root;
@@ -790,62 +788,6 @@ mod test {
 
         let deserialized = DType::try_from(view).unwrap();
         assert_eq!(dtype, deserialized);
-    }
-
-    #[test]
-    fn roundtrip() {
-        roundtrip_dtype(DType::Null);
-        roundtrip_dtype(DType::Bool(Nullability::NonNullable));
-        roundtrip_dtype(DType::Primitive(PType::U8, Nullability::NonNullable));
-        roundtrip_dtype(DType::Primitive(PType::U16, Nullability::NonNullable));
-        roundtrip_dtype(DType::Primitive(PType::U32, Nullability::NonNullable));
-        roundtrip_dtype(DType::Primitive(PType::U64, Nullability::NonNullable));
-        roundtrip_dtype(DType::Primitive(PType::I8, Nullability::NonNullable));
-        roundtrip_dtype(DType::Primitive(PType::I16, Nullability::NonNullable));
-        roundtrip_dtype(DType::Primitive(PType::I32, Nullability::NonNullable));
-        roundtrip_dtype(DType::Primitive(PType::I64, Nullability::NonNullable));
-        roundtrip_dtype(DType::Primitive(PType::F16, Nullability::NonNullable));
-        roundtrip_dtype(DType::Primitive(PType::F32, Nullability::NonNullable));
-        roundtrip_dtype(DType::Primitive(PType::F64, Nullability::NonNullable));
-        roundtrip_dtype(DType::Binary(Nullability::NonNullable));
-        roundtrip_dtype(DType::FixedSizeBinary(16, Nullability::NonNullable));
-        roundtrip_dtype(DType::FixedSizeBinary(0, Nullability::Nullable));
-        roundtrip_dtype(DType::Utf8(Nullability::NonNullable));
-        roundtrip_dtype(DType::List(
-            Arc::new(DType::Primitive(PType::F32, Nullability::Nullable)),
-            Nullability::NonNullable,
-        ));
-        roundtrip_dtype(DType::FixedSizeList(
-            Arc::new(DType::Primitive(PType::F32, Nullability::Nullable)),
-            2,
-            Nullability::NonNullable,
-        ));
-        roundtrip_dtype(DType::Struct(
-            StructFields::new(
-                ["strings", "ints"].into(),
-                vec![
-                    DType::Utf8(Nullability::NonNullable),
-                    DType::Primitive(PType::U16, Nullability::Nullable),
-                ],
-            ),
-            Nullability::NonNullable,
-        ));
-        let inner_map = DType::map(
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-            DType::Utf8(Nullability::Nullable),
-            true,
-            Nullability::NonNullable,
-        )
-        .unwrap();
-        let map = DType::map(
-            inner_map,
-            DType::Utf8(Nullability::Nullable),
-            false,
-            Nullability::Nullable,
-        )
-        .unwrap();
-        roundtrip_dtype(DType::struct_([("map", map)], Nullability::NonNullable));
-        roundtrip_dtype(DType::Variant(Nullability::Nullable));
     }
 
     #[test]

@@ -6,7 +6,6 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_mask::MaskValuesRef;
 
-use super::cast::casts_non_null_values_losslessly;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
@@ -24,6 +23,7 @@ use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use crate::validity::Validity;
 
 /// Returns the rows of `array` that `codes` select.
@@ -31,7 +31,7 @@ use crate::validity::Validity;
 /// Fallible scalar functions in the values run only on the selected rows, so that unreferenced
 /// values cannot fail.
 /// During reduction, defer nullable codes to the execution kernel so it can read their validity.
-pub(super) fn select_codes(
+pub(crate) fn select_codes(
     array: ArrayView<'_, Dict>,
     codes: ArrayRef,
     ctx: Option<&mut ExecutionCtx>,
@@ -79,18 +79,35 @@ pub(super) fn select_codes(
             }
             let indices =
                 PrimitiveArray::new(positions.freeze(), Validity::Array(mask.into_array()));
-            selected.take(indices.into_array()).map(Some)
+            // SAFETY: `positions` maps every set bit of `mask` to `0..selected.len()`, so every
+            // index is in bounds and every entry of `selected` is referenced.
+            Ok(Some(
+                unsafe {
+                    DictArray::new_unchecked(indices.into_array(), selected)
+                        .set_all_values_referenced(true)
+                }
+                .into_array(),
+            ))
         }
     }
 }
 
 /// Returns whether the scalar function tree of `array` contains a fallible function.
-fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
+pub(crate) fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
     let Some(scalar_fn) = array.as_opt::<ScalarFn>() else {
         return false;
     };
 
     !is_infallible(&scalar_fn) || scalar_fn.iter_children().any(has_fallible_scalar_fn)
+}
+
+/// Returns whether `array` or any nested child (including array-backed validity) contains a
+/// fallible scalar function.
+pub(in crate::arrays::dict) fn contains_fallible_scalar_fn(array: &ArrayRef) -> bool {
+    array
+        .as_opt::<ScalarFn>()
+        .is_some_and(|scalar_fn| !is_infallible(&scalar_fn))
+        || array.children_iter().any(contains_fallible_scalar_fn)
 }
 
 /// Like the signature's `is_infallible`, but also accepts lossless casts.
@@ -104,11 +121,16 @@ fn is_infallible(array: &ArrayView<'_, ScalarFn>) -> bool {
         return false;
     }
 
-    let from = array.get_child(0).dtype();
+    let child = array.get_child(0);
+    let from = child.dtype();
     let to = array.dtype();
-    let null_safe = to.is_nullable() || !from.is_nullable();
+    let null_safe = to.is_nullable()
+        || !from.is_nullable()
+        || child
+            .validity()
+            .is_ok_and(|validity| validity.definitely_no_nulls());
 
-    null_safe && casts_non_null_values_losslessly(from, to)
+    null_safe && cast_is_infallible_for_values(from, to)
 }
 
 /// Applies the scalar functions of `array` to the rows of their inputs that `codes` select.
@@ -145,8 +167,10 @@ mod tests {
     use vortex_session::VortexSession;
 
     use crate::ArrayRef;
+    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
     use crate::arrays::ConstantArray;
     use crate::arrays::Dict;
     use crate::arrays::DictArray;
@@ -161,6 +185,8 @@ mod tests {
     use crate::dtype::PType;
     use crate::optimizer::ArrayOptimizer;
     use crate::scalar::NumericOperator;
+    use crate::scalar_fn::builtin::boolean::Boolean;
+    use crate::scalar_fn::builtin::operators::BooleanOperator;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -198,6 +224,26 @@ mod tests {
     #[case::take_null_index(
         |array: &ArrayRef| array.take(PrimitiveArray::from_option_iter([Some(2u32), None]).into_array()),
         PrimitiveArray::from_option_iter([Some(12i32), None]),
+    )]
+    #[case::mask(
+        |array: &ArrayRef| array.clone().mask(BoolArray::from_iter([false, false, true, true, false, true]).into_array()),
+        PrimitiveArray::from_option_iter([None, None, Some(12i32), Some(6), None, Some(12)]),
+    )]
+    #[case::mask_all_false(
+        |array: &ArrayRef| array.clone().mask(BoolArray::from_iter([false; 6]).into_array()),
+        PrimitiveArray::from_option_iter([None::<i32>; 6]),
+    )]
+    #[case::mask_lazy(
+        |array: &ArrayRef| {
+            let lazy_mask = Boolean::try_new(
+                BoolArray::from_iter([false, true, true, true, false, true]).into_array(),
+                BoolArray::from_iter([true, false, true, true, true, true]).into_array(),
+                BooleanOperator::And,
+            )?
+            .into_array();
+            array.clone().mask(lazy_mask)
+        },
+        PrimitiveArray::from_option_iter([None, None, Some(12i32), Some(6), None, Some(12)]),
     )]
     fn selection_skips_fallible_values_of_unselected_rows(
         #[case] select: fn(&ArrayRef) -> VortexResult<ArrayRef>,
@@ -283,6 +329,124 @@ mod tests {
             PrimitiveArray::from_option_iter([Some(12i32), None, Some(6)]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::partial_mask(BoolArray::from_iter([false, true, true]).into_array(), true)]
+    #[case::all_false_bool_mask(BoolArray::from_iter([false, false, false]).into_array(), true)]
+    #[case::constant_false_mask(ConstantArray::new(false, 3).into_array(), false)]
+    fn test_mask_with_fallible_codes_matches_mask_execute(
+        #[case] mask: ArrayRef,
+        #[case] should_err: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let codes = buffer![256u32, 0, 1]
+            .into_array()
+            .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+        let fallible_values = ConstantArray::new(12i32, 2)
+            .into_array()
+            .numeric(buffer![1i32, 2].into_array(), NumericOperator::Div)?;
+        let fallible_dict = DictArray::try_new(codes.clone(), fallible_values)?.into_array();
+
+        let fallible_res = fallible_dict
+            .mask(mask.clone())?
+            .optimize_ctx(&SESSION)?
+            .execute::<Canonical>(&mut ctx);
+        let direct_mask_res = codes
+            .mask(mask)?
+            .optimize_ctx(&SESSION)?
+            .execute::<Canonical>(&mut ctx);
+
+        assert_eq!(fallible_res.is_err(), should_err);
+        assert_eq!(direct_mask_res.is_err(), should_err);
+        if !should_err {
+            assert_arrays_eq!(
+                fallible_res?.into_array(),
+                PrimitiveArray::from_option_iter([None::<i32>; 3]),
+                &mut ctx
+            );
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::all_true_bitmap([true; 6])]
+    #[case::partial_bitmap([false, true, true, true, false, true])]
+    fn test_mask_then_take_skips_fallible_values(#[case] mask_bits: [bool; 6]) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let division = division_over_values(buffer![0u8, 0, 1, 2, 0, 1].into_array())?;
+
+        let selected = division
+            .mask(BoolArray::from_iter(mask_bits).into_array())?
+            .take(buffer![2u32, 3].into_array())?
+            .optimize_ctx(&SESSION)?;
+
+        assert_arrays_eq!(
+            selected,
+            PrimitiveArray::from_option_iter([Some(12i32), Some(6)]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_mask_with_dict_predicate_skips_fallible_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let codes = buffer![0u8, 0, 1, 2, 0, 1].into_array();
+        let division = division_over_values(codes.clone())?;
+        let predicate = DictArray::try_new(
+            codes,
+            BoolArray::from_iter([false, true, true]).into_array(),
+        )?
+        .into_array();
+
+        let selected = division.mask(predicate)?.optimize_ctx(&SESSION)?;
+
+        assert_arrays_eq!(
+            selected,
+            PrimitiveArray::from_option_iter([None, None, Some(12i32), Some(6), None, Some(12)]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_mask_then_fill_null_skips_fallible_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let division = division_over_values(buffer![0u8, 0, 1, 2, 0, 1].into_array())?;
+
+        let filled = division
+            .mask(BoolArray::from_iter([false, false, true, true, false, true]).into_array())?
+            .fill_null(0i32)?
+            .optimize_ctx(&SESSION)?;
+
+        assert_arrays_eq!(
+            filled,
+            PrimitiveArray::from_iter([0i32, 0, 12, 6, 0, 12]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_mask_then_filter_preserves_fallible_code_error() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let codes = buffer![256u32, 0, 1, 1]
+            .into_array()
+            .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+        let fallible_values = ConstantArray::new(12i32, 2)
+            .into_array()
+            .numeric(buffer![1i32, 2].into_array(), NumericOperator::Div)?;
+        let dict = DictArray::try_new(codes, fallible_values)?.into_array();
+
+        let res = dict
+            .mask(BoolArray::from_iter([false, true, false, true]).into_array())?
+            .filter(Mask::from_iter([true, false, true, false]))?
+            .optimize_ctx(&SESSION)?
+            .execute::<Canonical>(&mut ctx);
+
+        assert!(res.is_err());
         Ok(())
     }
 }
