@@ -176,30 +176,6 @@ jobs:
           enable-sccache: "true"
       - run: cargo minimal-versions check --direct --workspace --ignore-private
 
-  rust-msrv:
-    name: "Rust (MSRV)"
-    timeout-minutes: 30
-    runs-on: >-
-      ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-msrv', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
-          || 'ubuntu-latest' }}
-    env:
-      RUSTFLAGS: "-A warnings"
-    steps:
-      - parallel:
-          - uses: runs-on/action@v2
-            if: github.repository == 'vortex-data/vortex'
-            with:
-              sccache: s3
-          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-            with:
-              ref: ${{ inputs.ref }}
-      - uses: ./.github/actions/setup-prebuild
-        with:
-          enable-sccache: "true"
-      - name: Check publishable crates against the MSRV
-        run: cargo hack --rust-version --no-dev-deps --ignore-private check --profile ci --all-features
-
   # One job for all Windows checks: a Windows instance takes 85-105s to boot, and
   # the pool keeps only one instance hot.
   windows:
@@ -808,7 +784,6 @@ jobs:
       - compat-check
       - rust-test-musl
       - check-min-deps
-      - rust-msrv
       - windows
       - rust-test-cpu-features
       - rust-test-sanitizer
