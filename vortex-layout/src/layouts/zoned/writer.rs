@@ -153,6 +153,7 @@ impl LayoutStrategy for ZonedStrategy {
         let block_size = self.options.block_size;
         let dtype = stream.dtype().clone();
         let zone_map = AggregateStatsAccumulator::try_new(&dtype, block_size, &aggregate_fns)?;
+
         // The accumulator has dropped the aggregates this dtype cannot hold, leaving the ones
         // this write would record. An aggregate the context forbids fails the write, like a
         // forbidden array or layout: dropping it silently would leave a file that prunes worse
@@ -163,10 +164,7 @@ impl LayoutStrategy for ZonedStrategy {
             }
         }
 
-        // The chunks need not line up with the zones: each chunk is aggregated in pieces that
-        // end at the zone boundaries inside it, and the pieces of a zone are merged. A chunk is
-        // passed on only once its pieces are aggregated, so a chunk that is one piece has the
-        // statistics that the aggregates cache on it before the data child reads it.
+        // Aggregate before forwarding chunks so the data child can reuse cached statistics.
         let compute_session = session.clone();
         let chunk_zone_map = zone_map.clone();
         let mut chunk_start = 0;
@@ -177,8 +175,10 @@ impl LayoutStrategy for ZonedStrategy {
                 if let Ok((_, chunk)) = &item {
                     chunk_start += chunk.len();
                 }
+
                 let zone_map = chunk_zone_map.clone();
                 let session = compute_session.clone();
+
                 session.handle().spawn_cpu(move || {
                     let (sequence_id, chunk) = item?;
                     let aggregates = zone_map.aggregate_chunk(
@@ -198,7 +198,8 @@ impl LayoutStrategy for ZonedStrategy {
             dtype,
             stream.map(move |item| {
                 let (sequence_id, chunk, aggregates) = item?;
-                merge_zone_map.merge(aggregates)?;
+                merge_zone_map.merge_chunk(aggregates)?;
+
                 Ok((sequence_id, chunk))
             }),
         )
@@ -218,7 +219,7 @@ impl LayoutStrategy for ZonedStrategy {
             .await?;
 
         let mut exec_ctx = session.create_execution_ctx();
-        let Some((zone_table, aggregate_fns)) = zone_map.as_array(&mut exec_ctx)? else {
+        let Some((zone_table, aggregate_fns)) = zone_map.finish(&mut exec_ctx)? else {
             // If we have no stats (e.g. the DType doesn't support them), then we just return the
             // child layout.
             return Ok(data_layout);
