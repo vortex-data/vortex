@@ -1902,8 +1902,9 @@ fn comparable_fixed_size_binary() -> VortexResult<()> {
     assert!(supports_is_constant(&map_fsb));
 
     let opts = CompareOptions::from(CompareOperator::Lt);
-    assert!(Compare.supports(&opts, &[fsb.clone(), fsb.as_nullable()]));
+    assert!(Compare.supports(&|_, _| false, &opts, &[fsb.clone(), fsb.as_nullable()]));
     assert!(!Compare.supports(
+        &|_, _| false,
         &opts,
         &[fsb, DType::FixedSizeBinary(8, Nullability::NonNullable)]
     ));
