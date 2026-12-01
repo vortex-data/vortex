@@ -204,7 +204,7 @@ impl ScalarFnVTable for Zip {
 
         let mask = mask_array
             .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx);
+            .to_mask_fill_null_false(ctx)?;
 
         let return_dtype = zip_return_dtype(if_true.dtype(), if_false.dtype())?;
 
@@ -439,6 +439,7 @@ pub(crate) fn zip_validity(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::LazyLock;
 
     use rstest::rstest;
@@ -449,6 +450,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::Struct;
     use vortex_array::arrays::StructArray;
@@ -467,13 +469,17 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
+    use vortex_expr::cast;
     use vortex_expr::lit;
+    use vortex_expr::mask;
     use vortex_expr::root;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use crate::builtins::ArrayFunctions;
+    use crate::expr::list_contains;
     use crate::expr::zip_expr;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -783,6 +789,41 @@ mod tests {
             .execute::<Canonical>(&mut ctx)
             .unwrap_err();
         assert!(error.to_string().contains("is not supported"), "{error}");
+        Ok(())
+    }
+
+    /// A mask whose lazy validity fails to execute, here because it casts a null list to a
+    /// non-nullable list, makes zip return that error instead of panicking.
+    #[test]
+    fn test_zip_mask_validity_error() -> VortexResult<()> {
+        let element = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let list = DType::List(Arc::new(element.clone()), Nullability::NonNullable);
+        let null_list = cast(lit(Scalar::null(list.as_nullable())), list);
+        let expr = zip_expr(
+            mask(lit(true), list_contains(null_list, root())),
+            root(),
+            root(),
+        );
+        let bound = expr.bind(&element)?.optimize_recursive()?;
+
+        // Dict has no zip kernel, so the generic `Zip::execute` reads the mask, as it did for
+        // the encoded file chunk in the scan that crashed.
+        let array = DictArray::try_new(
+            buffer![0u8, 1, 0].into_array(),
+            buffer![1i32, 2].into_array(),
+        )?;
+        let mut ctx = SESSION.create_execution_ctx();
+        let error = array
+            .into_array()
+            .apply_bound(&bound)?
+            .execute::<Canonical>(&mut ctx)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot cast AllInvalid to NonNullable"),
+            "{error}"
+        );
         Ok(())
     }
 }

@@ -243,7 +243,7 @@ impl ScalarFnVTable for CaseWhen {
 
             let condition = args.get(i * 2)?.filter(remaining.clone())?;
             let cond_bool = condition.execute::<BoolArray>(ctx)?;
-            let cond_mask = cond_bool.to_mask_fill_null_false(ctx);
+            let cond_mask = cond_bool.to_mask_fill_null_false(ctx)?;
             let effective_mask = remaining.intersect_by_rank(&cond_mask);
 
             if effective_mask.all_false() {

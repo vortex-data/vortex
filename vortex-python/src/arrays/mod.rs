@@ -840,7 +840,7 @@ impl PyArray {
             let mut ctx = session().create_execution_ctx();
             let mask = mask
                 .execute::<BoolArray>(&mut ctx)?
-                .to_mask_fill_null_false(&mut ctx);
+                .to_mask_fill_null_false(&mut ctx)?;
             Ok(slf
                 .filter(mask)?
                 .execute::<Canonical>(&mut ctx)?
