@@ -5,6 +5,7 @@
 
 mod kernel;
 mod operations;
+mod plugin;
 mod validity;
 
 use std::hash::Hasher;
@@ -105,14 +106,9 @@ impl VTable for FixedSizeBinary {
         let DType::FixedSizeBinary(byte_width, nullability) = dtype else {
             vortex_bail!("Expected fixed-size binary dtype, got {dtype}");
         };
-        let values_len = len.checked_mul(*byte_width as usize).ok_or_else(|| {
-            vortex_err!(
-                "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
-            )
-        })?;
         vortex_ensure_eq!(
             data.values.len(),
-            values_len,
+            values_len(len, *byte_width)?,
             "FixedSizeBinary values must contain {byte_width} bytes per row",
         );
 
@@ -163,6 +159,15 @@ impl VTable for FixedSizeBinary {
         };
         builder.append_fixed_size_binary_array(array, ctx)
     }
+}
+
+/// Returns the number of bytes that `len` rows of `byte_width` bytes occupy.
+fn values_len(len: usize, byte_width: u32) -> VortexResult<usize> {
+    len.checked_mul(byte_width as usize).ok_or_else(|| {
+        vortex_err!(
+            "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
+        )
+    })
 }
 
 /// The vtable of [`FixedSizeBinaryArray`].
