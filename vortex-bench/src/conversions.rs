@@ -68,9 +68,12 @@ use wkb::reader::read_wkb;
 use wkb::writer::WriteOptions;
 use wkb::writer::write_geometry;
 
+use crate::BenchmarkDataset;
 use crate::CompactionStrategy;
 use crate::Format;
 use crate::SESSION;
+use crate::jsonbench::Shredding;
+use crate::jsonbench::inferred::InferredWriter;
 use crate::utils::file::idempotent_async;
 use crate::utils::parquet::LOCAL_ROW_GROUP_ROWS;
 use crate::utils::parquet::has_current_layout;
@@ -254,6 +257,15 @@ pub async fn convert_parquet_file_to_vortex(
     output_path: &Path,
     compaction: CompactionStrategy,
 ) -> anyhow::Result<()> {
+    convert_file(parquet_path, output_path, compaction, false).await
+}
+
+async fn convert_file(
+    parquet_path: &Path,
+    output_path: &Path,
+    compaction: CompactionStrategy,
+    infer_variants: bool,
+) -> anyhow::Result<()> {
     let mut file = File::open(parquet_path).await?;
     let metadata = ArrowReaderMetadata::load_async(&mut file, ArrowReaderOptions::new()).await?;
 
@@ -285,12 +297,17 @@ pub async fn convert_parquet_file_to_vortex(
         .open(output_path)
         .await?;
 
-    write_options_for(compaction, &dtype, is_spatialbench(parquet_path))
-        .write(
-            &mut output_file,
-            ArrayStreamExt::boxed(ArrayStreamAdapter::new(dtype, stream)),
-        )
-        .await?;
+    write_options_for(
+        compaction,
+        &dtype,
+        is_spatialbench(parquet_path),
+        infer_variants,
+    )
+    .write(
+        &mut output_file,
+        ArrayStreamExt::boxed(ArrayStreamAdapter::new(dtype, stream)),
+    )
+    .await?;
 
     Ok(())
 }
@@ -309,6 +326,7 @@ fn write_options_for(
     compaction: CompactionStrategy,
     dtype: &DType,
     skip_binary_dict: bool,
+    infer_variants: bool,
 ) -> VortexWriteOptions {
     let binary_fields: Vec<_> = match dtype {
         DType::Struct(fields, _) if skip_binary_dict => fields
@@ -320,7 +338,7 @@ fn write_options_for(
             .collect(),
         _ => Vec::new(),
     };
-    if binary_fields.is_empty() {
+    if binary_fields.is_empty() && !infer_variants {
         return compaction.apply_options(SESSION.write_options());
     }
 
@@ -333,7 +351,12 @@ fn write_options_for(
     for name in binary_fields {
         builder = builder.with_field_writer(FieldPath::from_name(name), no_dict_layout());
     }
-    SESSION.write_options().with_strategy(builder.build())
+    let strategy = builder.build();
+    SESSION.write_options().with_strategy(if infer_variants {
+        Arc::new(InferredWriter(strategy))
+    } else {
+        strategy
+    })
 }
 
 /// A chunked + compressed layout that skips dictionary encoding for opaque `Binary` blobs.
@@ -354,6 +377,30 @@ fn no_dict_layout() -> Arc<dyn LayoutStrategy> {
 pub async fn convert_parquet_directory_to_vortex(
     input_path: &Path,
     compaction: CompactionStrategy,
+) -> anyhow::Result<()> {
+    convert_directory(input_path, compaction, false).await
+}
+
+/// Converts a benchmark's Parquet files using its dataset-specific Vortex settings.
+pub async fn convert_benchmark_to_vortex(
+    input_path: &Path,
+    compaction: CompactionStrategy,
+    dataset: &BenchmarkDataset,
+) -> anyhow::Result<()> {
+    let infer_variants = matches!(
+        dataset,
+        BenchmarkDataset::JsonBench {
+            shredding: Shredding::Inferred,
+            ..
+        }
+    );
+    convert_directory(input_path, compaction, infer_variants).await
+}
+
+async fn convert_directory(
+    input_path: &Path,
+    compaction: CompactionStrategy,
+    infer_variants: bool,
 ) -> anyhow::Result<()> {
     let (format, dir_name) = match compaction {
         CompactionStrategy::Compact => (Format::VortexCompact, Format::VortexCompact.name()),
@@ -393,7 +440,7 @@ pub async fn convert_parquet_directory_to_vortex(
                             "Processing file '{filename}' with {:?} strategy",
                             compaction
                         );
-                        convert_parquet_file_to_vortex(&parquet_file_path, &vtx_file, compaction)
+                        convert_file(&parquet_file_path, &vtx_file, compaction, infer_variants)
                             .await
                     })
                     .await
