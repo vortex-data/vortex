@@ -15,7 +15,6 @@ use rustc_hash::FxHashMap;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
 
-use super::io::SegmentRanges;
 use super::retain::RetainedSegments;
 use super::retain::RetainingSegmentSource;
 use crate::execution::FilterPlans;
@@ -49,7 +48,6 @@ struct Inner {
     /// Optimized plans of non-identity projections. Values are cached by the plan that produced
     /// them, so a projection must reuse its plan for its values to be found again.
     projections: PlanCache<PlanRef>,
-    ranges: OnceCell<SegmentRanges>,
     /// Pruning decisions and learned dynamic-filter state are shared only within the same policy.
     strict_filters: PlanCache<Arc<FilterPlans>>,
     skippable_filters: PlanCache<Arc<FilterPlans>>,
@@ -83,11 +81,6 @@ impl ScanCache {
         init: impl FnOnce() -> VortexResult<PlanRef>,
     ) -> VortexResult<PlanRef> {
         self.0.projections.get_or_try_init(projection, init)
-    }
-
-    /// Reuses the segment byte-range index, initializing it once across concurrent scans.
-    pub(crate) fn ranges(&self, init: impl FnOnce() -> SegmentRanges) -> SegmentRanges {
-        Arc::clone(self.0.ranges.get_or_init(init))
     }
 
     /// Reuses filter plans across scans with the same dynamic-skipping policy.
