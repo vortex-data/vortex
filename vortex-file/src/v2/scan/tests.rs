@@ -256,9 +256,12 @@ mod parity {
             read_bytes: Arc::default(),
         };
         let file = SESSION.open_options().open_read(reader.clone()).await?;
+        let scan_file = file.scan_file();
+        // The scheduler coalesces the file's reads itself, not a segment source behind it.
+        assert!(scan_file.source.object.coalesce.is_some());
         reader.reads.store(0, Ordering::Relaxed);
         reader.read_bytes.store(0, Ordering::Relaxed);
-        let scan = ScanBuilder::new(SESSION.clone(), file.scan_file())
+        let scan = ScanBuilder::new(SESSION.clone(), scan_file)
             .with_projection(projection.bind(file.dtype())?)
             .with_some_filter(filter.map(|f| f.bind(file.dtype())).transpose()?);
         let arrays: Vec<ArrayRef> = driver().run(scan).try_collect().await?;
@@ -277,11 +280,10 @@ mod parity {
         )
     }
 
-    /// A scan through the session's I/O scheduler issues no more reads than develop's driver
-    /// (`5d812f0811`) did for the same bytes. The expected counts were measured there with this
-    /// file, reader and coalescing.
+    /// A scan through the session's I/O scheduler issues at most the given reads for exactly the
+    /// given bytes, for this file, reader and coalescing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn reads_no_more_than_develop() -> VortexResult<()> {
+    async fn reads_coalesce_within_bounds() -> VortexResult<()> {
         let bytes = file_bytes().await?;
         let cases: Vec<(Expression, Option<Expression>, u64, u64)> = vec![
             (root(), None, 8, 8_389_984),
@@ -295,14 +297,14 @@ mod parity {
                 6_292_488,
             ),
         ];
-        for (projection, filter, develop_reads, develop_bytes) in cases {
+        for (projection, filter, max_reads, expected_bytes) in cases {
             let (reads, read_bytes, rows) =
                 scan_reads(&bytes, projection.clone(), filter.clone()).await?;
             assert!(rows > 0);
-            assert_eq!(read_bytes, develop_bytes, "{projection} where {filter:?}");
+            assert_eq!(read_bytes, expected_bytes, "{projection} where {filter:?}");
             assert!(
-                reads <= develop_reads,
-                "{projection} where {filter:?}: {reads} reads, develop issued {develop_reads}"
+                reads <= max_reads,
+                "{projection} where {filter:?}: {reads} reads, more than {max_reads}"
             );
         }
         Ok(())

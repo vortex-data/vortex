@@ -342,3 +342,40 @@ fn a_pending_poll_is_woken_by_the_completion() -> VortexResult<()> {
     assert_eq!(ready.len(), 1);
     Ok(())
 }
+
+/// A read whose object is unregistered and whose demand is gone while it is in flight still
+/// completes, and its bytes reach no one.
+#[test]
+fn a_read_outliving_its_object_and_demand_is_dropped() -> VortexResult<()> {
+    let scheduler = IoScheduler::new();
+    let object = scheduler.register(spec(1, None));
+    let scope = scheduler.scope();
+    let mut session = scheduler.session();
+    session.submit(
+        &scope,
+        object,
+        IoOwnerId(0),
+        &mut vec![request(IoIntent::Fetch, 0, 0)],
+    )?;
+    let reads = take(&scheduler);
+    assert_eq!(reads.len(), 1);
+
+    let wakes = Arc::new(CountingWaker::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut ready = Vec::new();
+    assert!(
+        session
+            .poll_completions(&mut Context::from_waker(&waker), &mut ready)
+            .is_pending()
+    );
+    session.release(IoOwnerId(0));
+    drop(scope);
+    scheduler.unregister(object);
+    scheduler.complete(reads[0].id, answer(&reads[0]));
+
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    assert!(drain(&mut session).is_empty());
+    assert_eq!(session.bytes_held(), 0);
+    assert!(take(&scheduler).is_empty());
+    Ok(())
+}
