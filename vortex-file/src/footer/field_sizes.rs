@@ -42,9 +42,20 @@ impl CompressedFieldSizes {
         let mut sizes = HashMap::<FieldPath, u64>::default();
         sizes.insert(FieldPath::root(), 0);
 
-        let mut stack = vec![(LayoutRef::clone(root), FieldPath::root())];
-        while let Some((layout, path)) = stack.pop() {
-            for segment_id in layout.segment_ids() {
+        // The walk leaves no layout behind, so a cached footer holds no more after it.
+        root.visit_layouts(|child_types, segment_ids| {
+            // Only field children extend the path. Chunks, zone maps and dictionaries stay in the
+            // field of their parent.
+            let path = child_types
+                .iter()
+                .filter_map(|child_type| match child_type {
+                    LayoutChildType::Field(name) => Some(Field::from(name.clone())),
+                    _ => None,
+                })
+                .collect::<FieldPath>();
+            sizes.entry(path.clone()).or_insert(0);
+
+            for &segment_id in segment_ids {
                 match attribution.entry(segment_id) {
                     Entry::Occupied(mut entry) => {
                         let ancestor = common_prefix(entry.get(), &path);
@@ -55,19 +66,7 @@ impl CompressedFieldSizes {
                     }
                 }
             }
-
-            for (child, child_type) in layout.children()?.into_iter().zip(layout.child_types()) {
-                let child_path = match child_type {
-                    LayoutChildType::Field(name) => {
-                        let child_path = path.clone().push(name);
-                        sizes.entry(child_path.clone()).or_insert(0);
-                        child_path
-                    }
-                    _ => path.clone(),
-                };
-                stack.push((child, child_path));
-            }
-        }
+        })?;
 
         for (segment_id, path) in attribution {
             let segment = segments.get(*segment_id as usize).ok_or_else(|| {
@@ -119,19 +118,27 @@ fn common_prefix(left: &FieldPath, right: &FieldPath) -> FieldPath {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::LazyLock;
 
     use vortex_array::IntoArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::dtype::FieldPath;
     use vortex_array::field_path;
+    use vortex_buffer::ByteBuffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_bail;
+    use vortex_error::vortex_err;
     use vortex_io::session::RuntimeSession;
+    use vortex_layout::LayoutChildType;
+    use vortex_layout::LayoutRef;
+    use vortex_layout::segments::SegmentId;
     use vortex_layout::session::LayoutSession;
     use vortex_session::VortexSession;
 
+    use crate::OpenOptionsSessionExt;
     use crate::WriteOptionsSessionExt;
     use crate::writer::WriteSummary;
 
@@ -145,6 +152,11 @@ mod tests {
     });
 
     async fn write_nested() -> VortexResult<WriteSummary> {
+        Ok(write_nested_file().await?.0)
+    }
+
+    /// Writes the nested file, and returns its bytes with the summary of the write.
+    async fn write_nested_file() -> VortexResult<(WriteSummary, ByteBuffer)> {
         let inner = StructArray::from_fields(&[
             ("c", buffer![10i64, 20, 30, 40].into_array()),
             (
@@ -159,10 +171,11 @@ mod tests {
         ])?;
 
         let mut buf = ByteBufferMut::empty();
-        SESSION
+        let summary = SESSION
             .write_options()
             .write(&mut buf, root.into_array().to_array_stream())
-            .await
+            .await?;
+        Ok((summary, ByteBuffer::from(buf)))
     }
 
     #[tokio::test]
@@ -205,6 +218,84 @@ mod tests {
             .sum();
         assert_eq!(sizes.total(), segment_total);
 
+        Ok(())
+    }
+
+    /// One visit: the child types on the way to a layout, and the segments it references.
+    type Visit = (Vec<LayoutChildType>, Vec<SegmentId>);
+
+    /// The visits below `layout` from a walk that builds every child, as `children` does.
+    fn built_visits(
+        layout: &LayoutRef,
+        path: &mut Vec<LayoutChildType>,
+        visits: &mut Vec<Visit>,
+    ) -> VortexResult<()> {
+        for slot in 0..layout.nslots() {
+            let (Some(child_type), Some(child)) = (layout.slot_type(slot), layout.slot(slot)?)
+            else {
+                continue;
+            };
+            path.push(child_type);
+            visits.push((path.clone(), child.segment_ids()));
+            built_visits(&child, path, visits)?;
+            path.pop();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn visit_layouts_matches_a_walk_that_builds_every_layout() -> VortexResult<()> {
+        let (summary, bytes) = write_nested_file().await?;
+        let reopened = SESSION.open_options().open_buffer(bytes)?;
+
+        // The writer holds its layouts in memory. A reopened file views them in its footer, and
+        // the walk reads the segments of its leaves from the flatbuffer.
+        for footer in [summary.footer(), reopened.footer()] {
+            let root = footer.layout();
+            let mut visits = Vec::new();
+            root.visit_layouts(|path, segment_ids| {
+                visits.push((path.to_vec(), segment_ids.to_vec()));
+            })?;
+
+            let mut expected = vec![(Vec::new(), root.segment_ids())];
+            built_visits(root, &mut Vec::new(), &mut expected)?;
+            assert!(
+                expected
+                    .iter()
+                    .any(|(_, segment_ids)| !segment_ids.is_empty())
+            );
+            assert_eq!(visits, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn visit_layouts_leaves_no_layout_in_the_footer() -> VortexResult<()> {
+        let (_, bytes) = write_nested_file().await?;
+        let reopened = SESSION.open_options().open_buffer(bytes)?;
+        let root = reopened.footer().layout();
+        let slot = (0..root.nslots())
+            .find(|slot| root.slot_type(*slot).is_some())
+            .ok_or_else(|| vortex_err!("the root has a child"))?;
+        // A layout returns the child it holds from each call, and builds a new one otherwise.
+        // Every layout below the root is reached through the root's children, so a root that
+        // holds no child means the footer holds nothing below it.
+        let holds_child = || -> VortexResult<bool> {
+            let first = root.dyn_slot_uncached(slot)?;
+            let second = root.dyn_slot_uncached(slot)?;
+            let (Some(first), Some(second)) = (first, second) else {
+                vortex_bail!("slot {slot} is present");
+            };
+            Ok(Arc::ptr_eq(&first, &second))
+        };
+
+        assert!(!holds_child()?, "a reopened footer holds no child");
+        root.visit_layouts(|_, _| {})?;
+        assert!(!holds_child()?, "the walk left a child in the footer");
+
+        // The check sees the child that `children` leaves behind.
+        root.children()?;
+        assert!(holds_child()?);
         Ok(())
     }
 

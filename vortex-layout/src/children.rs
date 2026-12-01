@@ -33,6 +33,15 @@ pub trait LayoutChildren: 'static + Send + Sync {
 
     fn child(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef>;
 
+    /// Returns the child at `idx` like [`Self::child`], without retaining a child that this
+    /// adapter does not hold yet, so that dropping the result frees it.
+    ///
+    /// The default calls [`Self::child`], which is right for an adapter that holds all of its
+    /// children already. An adapter that builds children on demand overrides it.
+    fn child_uncached(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
+        self.child(idx, dtype)
+    }
+
     fn child_row_count(&self, idx: usize) -> u64;
 
     fn nchildren(&self) -> usize;
@@ -45,6 +54,15 @@ pub trait LayoutChildren: 'static + Send + Sync {
     /// materializing the child.
     fn child_is_indivisible(&self, _idx: usize) -> bool {
         false
+    }
+
+    /// Returns the segments of the child at `idx` if it is a leaf, without materializing it. A
+    /// leaf has no children of its own, so these are all the segments beneath it.
+    ///
+    /// Implementations must conservatively return `None` when the child has children, or when
+    /// answering would require materializing it.
+    fn leaf_child_segment_ids(&self, _idx: usize) -> Option<Vec<SegmentId>> {
+        None
     }
 }
 
@@ -65,6 +83,10 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
         self.as_ref().child(idx, dtype)
     }
 
+    fn child_uncached(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
+        self.as_ref().child_uncached(idx, dtype)
+    }
+
     fn child_row_count(&self, idx: usize) -> u64 {
         self.as_ref().child_row_count(idx)
     }
@@ -75,6 +97,10 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.as_ref().child_is_indivisible(idx)
+    }
+
+    fn leaf_child_segment_ids(&self, idx: usize) -> Option<Vec<SegmentId>> {
+        self.as_ref().leaf_child_segment_ids(idx)
     }
 }
 
@@ -120,6 +146,11 @@ impl LayoutChildren for OwnedLayoutChildren {
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.0[idx].dyn_is_indivisible()
+    }
+
+    fn leaf_child_segment_ids(&self, idx: usize) -> Option<Vec<SegmentId>> {
+        let child = self.0.get(idx)?;
+        (child.nchildren() == 0).then(|| child.segment_ids())
     }
 }
 
@@ -192,6 +223,60 @@ impl ViewedLayoutChildren {
         unsafe { fbl::Layout::follow(self.flatbuffer.as_ref(), self.flatbuffer_loc) }
     }
 
+    /// Deserialize the child at `idx`, which must be in bounds, from the flatbuffer.
+    fn deserialize_child(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
+        let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
+
+        // SAFETY: same validated flatbuffer; fb_child._tab.loc() is a valid offset
+        // We need this to avoid re-initializing cache here
+        let viewed_children = unsafe {
+            ViewedLayoutChildren::new_unchecked(
+                self.flatbuffer.clone(),
+                fb_child._tab.loc(),
+                self.array_read_ctx.clone(),
+                self.layout_read_ctx.clone(),
+                self.layouts.clone(),
+                self.allow_unknown,
+                self.session.clone(),
+            )
+        };
+
+        let encoding_id = self
+            .layout_read_ctx
+            .resolve(fb_child.encoding())
+            .ok_or_else(|| vortex_err!("Unknown layout encoding index: {}", fb_child.encoding()))?;
+        let Some(encoding) = self.layouts.get(&encoding_id) else {
+            if self.allow_unknown {
+                return viewed_children.foreign_layout_from_fb(fb_child, dtype);
+            }
+            vortex_bail!("Unknown layout encoding: {encoding_id}");
+        };
+
+        let build_ctx = LayoutBuildContext {
+            session: &self.session,
+            array_read_ctx: &self.array_read_ctx,
+        };
+        encoding.deserialize(
+            LayoutDeserialization {
+                serialized_id: encoding_id,
+                dtype,
+                row_count: fb_child.row_count(),
+                metadata: fb_child
+                    .metadata()
+                    .map(|m| m.bytes())
+                    .unwrap_or_else(|| &[]),
+                segment_ids: fb_child
+                    .segments()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(SegmentId::from)
+                    .collect_vec(),
+                children: &viewed_children,
+            },
+            &build_ctx,
+        )
+    }
+
     fn foreign_layout_from_fb(
         &self,
         fb_layout: fbl::Layout<'_>,
@@ -238,61 +323,19 @@ impl LayoutChildren for ViewedLayoutChildren {
             vortex_bail!("Child index out of bounds: {} of {}", idx, self.nchildren());
         }
 
-        let layout_ref = self.cache[idx].get_or_try_init(|| {
-            let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
-
-            // SAFETY: same validated flatbuffer; fb_child._tab.loc() is a valid offset
-            // We need this to avoid re-initializing cache here
-            let viewed_children = unsafe {
-                ViewedLayoutChildren::new_unchecked(
-                    self.flatbuffer.clone(),
-                    fb_child._tab.loc(),
-                    self.array_read_ctx.clone(),
-                    self.layout_read_ctx.clone(),
-                    self.layouts.clone(),
-                    self.allow_unknown,
-                    self.session.clone(),
-                )
-            };
-
-            let encoding_id = self
-                .layout_read_ctx
-                .resolve(fb_child.encoding())
-                .ok_or_else(|| {
-                    vortex_err!("Unknown layout encoding index: {}", fb_child.encoding())
-                })?;
-            let Some(encoding) = self.layouts.get(&encoding_id) else {
-                if self.allow_unknown {
-                    return viewed_children.foreign_layout_from_fb(fb_child, dtype);
-                }
-                vortex_bail!("Unknown layout encoding: {encoding_id}");
-            };
-
-            let build_ctx = LayoutBuildContext {
-                session: &self.session,
-                array_read_ctx: &self.array_read_ctx,
-            };
-            encoding.deserialize(
-                LayoutDeserialization {
-                    serialized_id: encoding_id,
-                    dtype,
-                    row_count: fb_child.row_count(),
-                    metadata: fb_child
-                        .metadata()
-                        .map(|m| m.bytes())
-                        .unwrap_or_else(|| &[]),
-                    segment_ids: fb_child
-                        .segments()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(SegmentId::from)
-                        .collect_vec(),
-                    children: &viewed_children,
-                },
-                &build_ctx,
-            )
-        })?;
+        let layout_ref = self.cache[idx].get_or_try_init(|| self.deserialize_child(idx, dtype))?;
         Ok(Arc::clone(layout_ref))
+    }
+
+    fn child_uncached(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
+        if idx >= self.nchildren() {
+            vortex_bail!("Child index out of bounds: {} of {}", idx, self.nchildren());
+        }
+
+        match self.cache[idx].get() {
+            Some(layout_ref) => Ok(Arc::clone(layout_ref)),
+            None => self.deserialize_child(idx, dtype),
+        }
     }
 
     fn child_row_count(&self, idx: usize) -> u64 {
@@ -311,5 +354,17 @@ impl LayoutChildren for ViewedLayoutChildren {
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.indivisible.get(idx).copied().unwrap_or(false)
+    }
+
+    fn leaf_child_segment_ids(&self, idx: usize) -> Option<Vec<SegmentId>> {
+        if idx >= self.nchildren() {
+            return None;
+        }
+        let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
+        if !fb_child.children().unwrap_or_default().is_empty() {
+            return None;
+        }
+        let segments = fb_child.segments().unwrap_or_default();
+        Some(segments.iter().map(SegmentId::from).collect())
     }
 }

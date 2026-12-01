@@ -159,6 +159,19 @@ impl<V: VTable> Layout<V> {
         }
     }
 
+    /// Materialize the child in logical `slot` like [`Self::slot`], without retaining a child
+    /// that this layout does not hold yet.
+    pub(crate) fn slot_uncached(&self, slot: usize) -> VortexResult<Option<LayoutRef>> {
+        match V::slot_to_child(self, slot) {
+            Some(idx) => self
+                .inner
+                .children
+                .child_uncached(idx, &V::child_dtype(self, slot)?)
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Returns the relationship of the child in logical `slot` to this layout, or `None` if the
     /// slot is absent.
     pub fn slot_type(&self, slot: usize) -> Option<LayoutChildType> {
@@ -168,6 +181,13 @@ impl<V: VTable> Layout<V> {
     /// Returns a child's serialized row count without materializing it.
     pub fn child_row_count(&self, idx: usize) -> u64 {
         self.inner.children.child_row_count(idx)
+    }
+
+    /// Returns the segments of the child in logical `slot` if it is a leaf, without materializing
+    /// it, or `None` if the slot is absent or its child has children of its own.
+    pub(crate) fn leaf_slot_segment_ids(&self, slot: usize) -> Option<Vec<SegmentId>> {
+        let idx = V::slot_to_child(self, slot)?;
+        self.inner.children.leaf_child_segment_ids(idx)
     }
 
     /// Erase this typed layout into a shared layout reference.
@@ -257,6 +277,15 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     /// Materializes the child in logical `slot`, or `None` if the slot is absent.
     fn dyn_slot(&self, slot: usize) -> VortexResult<Option<LayoutRef>>;
 
+    /// Materializes the child in logical `slot` like [`Self::dyn_slot`], without retaining a
+    /// child that this layout does not hold yet. The walk of `visit_layouts` uses it.
+    ///
+    /// The default calls [`Self::dyn_slot`], which is right for a layout that holds all of its
+    /// children already.
+    fn dyn_slot_uncached(&self, slot: usize) -> VortexResult<Option<LayoutRef>> {
+        self.dyn_slot(slot)
+    }
+
     /// Returns the relationship of the child in logical `slot`, or `None` if the slot is absent.
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType>;
 
@@ -289,6 +318,13 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     /// boundaries strictly inside their row range (see [`crate::VTable::is_indivisible`]).
     fn dyn_is_indivisible(&self) -> bool {
         false
+    }
+
+    /// Returns the segments of the child in logical `slot` if it is a leaf, without materializing
+    /// it, or `None` if [`Self::dyn_slot`] must answer instead. The walk of `visit_layouts` uses
+    /// it.
+    fn dyn_leaf_slot_segment_ids(&self, _slot: usize) -> Option<Vec<SegmentId>> {
+        None
     }
 }
 
@@ -325,6 +361,10 @@ impl<V: VTable> DynLayout for Layout<V> {
         Layout::slot(self, slot)
     }
 
+    fn dyn_slot_uncached(&self, slot: usize) -> VortexResult<Option<LayoutRef>> {
+        Layout::slot_uncached(self, slot)
+    }
+
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType> {
         Layout::slot_type(self, slot)
     }
@@ -353,6 +393,10 @@ impl<V: VTable> DynLayout for Layout<V> {
 
     fn dyn_is_indivisible(&self) -> bool {
         self.vtable().is_indivisible()
+    }
+
+    fn dyn_leaf_slot_segment_ids(&self, slot: usize) -> Option<Vec<SegmentId>> {
+        Layout::leaf_slot_segment_ids(self, slot)
     }
 }
 
@@ -438,6 +482,49 @@ impl dyn DynLayout + '_ {
     /// Returns directly referenced segment IDs.
     pub fn segment_ids(&self) -> Vec<SegmentId> {
         self.dyn_segment_ids()
+    }
+
+    /// Visits this layout and every layout below it, depth first in slot order.
+    ///
+    /// `visit` receives the child types on the way from this layout to the visited one, e.g.
+    /// `[Field("a"), Auxiliary("zones")]`, and the segments that the visited layout references
+    /// directly. The path is empty for this layout itself.
+    ///
+    /// Unlike [`Self::children`] and [`Self::depth_first_traversal`], the walk leaves no child
+    /// behind in this layout. So a walk over the layout of a cached footer does not grow it.
+    pub fn visit_layouts(
+        &self,
+        mut visit: impl FnMut(&[LayoutChildType], &[SegmentId]),
+    ) -> VortexResult<()> {
+        visit(&[], &self.segment_ids());
+        self.visit_children(&mut Vec::new(), &mut visit)
+    }
+
+    /// Visits the layouts below this one for [`Self::visit_layouts`]. `path` holds the child
+    /// types from the layout that the walk started at to this one.
+    fn visit_children(
+        &self,
+        path: &mut Vec<LayoutChildType>,
+        visit: &mut dyn FnMut(&[LayoutChildType], &[SegmentId]),
+    ) -> VortexResult<()> {
+        for slot in 0..self.nslots() {
+            // An absent slot, such as the validity of a non-nullable struct, has no type.
+            let Some(child_type) = self.slot_type(slot) else {
+                continue;
+            };
+            path.push(child_type);
+            // A layout read from a file names a leaf's segments in its flatbuffer, so the walk
+            // builds no leaf: a column holds one for each chunk. It builds any other child only
+            // for its visit, and drops it after the child's subtree.
+            if let Some(segment_ids) = self.dyn_leaf_slot_segment_ids(slot) {
+                visit(path, &segment_ids);
+            } else if let Some(child) = self.dyn_slot_uncached(slot)? {
+                visit(path, &child.segment_ids());
+                child.visit_children(path, visit)?;
+            }
+            path.pop();
+        }
+        Ok(())
     }
 
     /// Constructs a reader for this layout.
