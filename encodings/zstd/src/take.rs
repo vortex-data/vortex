@@ -114,6 +114,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::slice::SliceReduce;
     use vortex_array::assert_arrays_eq;
     use vortex_array::compute::conformance::take::test_take_conformance;
     use vortex_array::dtype::DType;
@@ -146,16 +147,18 @@ mod tests {
         } else {
             PrimitiveArray::from_iter(0i32..60)
         };
-        let compressed = Zstd::from_primitive(&values, 3, 5, &mut ctx)?;
-        let encoded = compressed.into_array().slice(3..48)?;
+        let compressed = Zstd::from_primitive(&values, 3, 5, &mut ctx)?.into_array();
+        let sliced_zstd = <Zstd as SliceReduce>::slice(compressed.as_::<Zstd>(), 3..48)?
+            .expect("Zstd slice reduces");
+        let encoded = compressed.slice(3..48)?;
         let plain = values.into_array().slice(3..48)?;
         for rows in [vec![9], vec![1, 5, 8, 41, 42]] {
             let indices = index_array(rows.into_iter().map(|row| row as u64).collect());
-            assert_arrays_eq!(
-                encoded.clone().take(indices.clone())?,
-                plain.clone().take(indices)?,
-                &mut ctx
-            );
+            let expected = plain.clone().take(indices.clone())?;
+            let pruned = <Zstd as TakeExecute>::take(sliced_zstd.as_::<Zstd>(), &indices, &mut ctx)?
+                .expect("sparse primitive take should prune frames");
+            assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
+            assert_arrays_eq!(encoded.clone().take(indices)?, expected, &mut ctx);
         }
         Ok(())
     }
@@ -190,57 +193,75 @@ mod tests {
     /// fires or is declined: the frames a take skips must be exactly those holding none of its rows.
     #[rstest]
     // Prunes: the rows cluster into the leading frames.
-    #[case::leading_cluster(vec![0, 1, 2, 3])]
+    #[case::leading_cluster(vec![0, 1, 2, 3], true)]
     // Prunes: the rows cluster into two separate frames.
-    #[case::two_clusters(vec![1, 2, 40, 41])]
+    #[case::two_clusters(vec![1, 2, 40, 41], true)]
     // Prunes: a lone row.
-    #[case::single_row(vec![37])]
+    #[case::single_row(vec![37], true)]
     // Declines the mask route (every frame holds a row) but must still be correct.
-    #[case::every_frame(vec![0, 7, 13, 19, 25, 31, 37, 43, 49, 55])]
+    #[case::every_frame(vec![0, 7, 13, 19, 25, 31, 37, 43, 49, 55], false)]
     // Declines: out of order.
-    #[case::out_of_order(vec![40, 2, 17])]
+    #[case::out_of_order(vec![40, 2, 17], false)]
     // Declines: repeated rows, which no mask can name.
-    #[case::repeated(vec![3, 3, 3, 41])]
+    #[case::repeated(vec![3, 3, 3, 41], false)]
     // Declines: dense, ruled out on the index count alone.
-    #[case::dense((0..58).collect())]
-    fn test_take_matches_uncompressed(#[case] indices: Vec<u64>) -> VortexResult<()> {
+    #[case::dense((0..58).collect(), false)]
+    fn test_take_matches_uncompressed(
+        #[case] indices: Vec<u64>,
+        #[case] should_prune: bool,
+    ) -> VortexResult<()> {
         let session = session();
         let mut ctx = session.create_execution_ctx();
 
         let values = strings(60);
         let borrowed = values.iter().map(|v| Some(v.as_str())).collect::<Vec<_>>();
         let (vbv, compressed) = compressed(&borrowed, &mut ctx)?;
+        let compressed = compressed.into_array();
+        let indices = index_array(indices);
+        let expected = vbv.into_array().take(indices.clone())?;
 
-        assert_arrays_eq!(
-            compressed.into_array().take(index_array(indices.clone()))?,
-            vbv.into_array().take(index_array(indices))?,
-            &mut ctx
-        );
+        let direct = <Zstd as TakeExecute>::take(compressed.as_::<Zstd>(), &indices, &mut ctx)?;
+        if should_prune {
+            let pruned = direct.expect("expected TakeExecute to prune frames");
+            assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
+        } else {
+            assert!(direct.is_none(), "expected TakeExecute to decline pruning");
+        }
+        assert_arrays_eq!(compressed.take(indices)?, expected, &mut ctx);
         Ok(())
     }
 
     /// The indices are read in their own width, so every integer type has to prune the same way.
     #[rstest]
-    #[case::nullable(PrimitiveArray::from_option_iter([Some(1u32), Some(40)]))]
-    #[case::u8(PrimitiveArray::from_iter([1u8, 2, 40, 41]))]
-    #[case::u16(PrimitiveArray::from_iter([1u16, 2, 40, 41]))]
-    #[case::u32(PrimitiveArray::from_iter([1u32, 2, 40, 41]))]
-    #[case::i32(PrimitiveArray::from_iter([1i32, 2, 40, 41]))]
-    #[case::i64(PrimitiveArray::from_iter([1i64, 2, 40, 41]))]
-    fn test_take_index_widths(#[case] indices: PrimitiveArray) -> VortexResult<()> {
+    #[case::nullable(PrimitiveArray::from_option_iter([Some(1u32), Some(40)]), true)]
+    #[case::with_null_index(PrimitiveArray::from_option_iter([Some(1u32), None]), false)]
+    #[case::u8(PrimitiveArray::from_iter([1u8, 2, 40, 41]), true)]
+    #[case::u16(PrimitiveArray::from_iter([1u16, 2, 40, 41]), true)]
+    #[case::u32(PrimitiveArray::from_iter([1u32, 2, 40, 41]), true)]
+    #[case::i32(PrimitiveArray::from_iter([1i32, 2, 40, 41]), true)]
+    #[case::i64(PrimitiveArray::from_iter([1i64, 2, 40, 41]), true)]
+    fn test_take_index_widths(
+        #[case] indices: PrimitiveArray,
+        #[case] should_prune: bool,
+    ) -> VortexResult<()> {
         let session = session();
         let mut ctx = session.create_execution_ctx();
 
         let values = strings(60);
         let borrowed = values.iter().map(|v| Some(v.as_str())).collect::<Vec<_>>();
         let (vbv, compressed) = compressed(&borrowed, &mut ctx)?;
+        let compressed = compressed.into_array();
 
         let indices = indices.into_array();
-        assert_arrays_eq!(
-            compressed.into_array().take(indices.clone())?,
-            vbv.into_array().take(indices)?,
-            &mut ctx
-        );
+        let expected = vbv.into_array().take(indices.clone())?;
+        let direct = <Zstd as TakeExecute>::take(compressed.as_::<Zstd>(), &indices, &mut ctx)?;
+        if should_prune {
+            let pruned = direct.expect("expected TakeExecute to prune frames");
+            assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
+        } else {
+            assert!(direct.is_none(), "expected TakeExecute to decline pruning");
+        }
+        assert_arrays_eq!(compressed.take(indices)?, expected, &mut ctx);
         Ok(())
     }
 
@@ -270,43 +291,55 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let (vbv, compressed) = compressed(&borrowed, &mut ctx)?;
+        let compressed = compressed.into_array();
 
-        // The null run plus one distant row, so pruning has a gap to skip.
-        let indices: Vec<u64> = (null_start..null_start + 6)
+        // The null run plus one distant row, sorted so pruning skips the gap between them.
+        let mut indices: Vec<u64> = (null_start..null_start + 6)
             .chain(std::iter::once((null_start + 30) % 60))
             .map(|row| row as u64)
             .collect();
-        assert_arrays_eq!(
-            compressed.into_array().take(index_array(indices.clone()))?,
-            vbv.into_array().take(index_array(indices))?,
-            &mut ctx
-        );
+        indices.sort_unstable();
+        let indices = index_array(indices);
+        let expected = vbv.into_array().take(indices.clone())?;
+
+        let pruned = <Zstd as TakeExecute>::take(compressed.as_::<Zstd>(), &indices, &mut ctx)?
+            .expect("nullable sparse take should prune frames");
+        assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
+        assert_arrays_eq!(compressed.take(indices)?, expected, &mut ctx);
         Ok(())
     }
 
     /// Pruning has to compose with an already-sliced array, whose rows are offset from the frames'.
     #[rstest]
-    #[case::within_one_frame(9..15)]
-    #[case::across_frames(5..40)]
-    #[case::to_the_end(33..60)]
-    fn test_take_of_slice_matches_uncompressed(#[case] slice: Range<usize>) -> VortexResult<()> {
+    #[case::within_one_frame(9..15, false)]
+    #[case::across_frames(5..40, true)]
+    #[case::to_the_end(33..60, true)]
+    fn test_take_of_slice_matches_uncompressed(
+        #[case] slice: Range<usize>,
+        #[case] should_prune: bool,
+    ) -> VortexResult<()> {
         let session = session();
         let mut ctx = session.create_execution_ctx();
 
         let values = strings(60);
         let borrowed = values.iter().map(|v| Some(v.as_str())).collect::<Vec<_>>();
         let (vbv, compressed) = compressed(&borrowed, &mut ctx)?;
+        let compressed = compressed.into_array();
 
         let sliced_len = slice.end - slice.start;
         let indices = index_array(vec![0, 1, (sliced_len - 1) as u64]);
-        assert_arrays_eq!(
-            compressed
-                .into_array()
-                .slice(slice.clone())?
-                .take(indices.clone())?,
-            vbv.into_array().slice(slice)?.take(indices)?,
-            &mut ctx
-        );
+        let expected = vbv.into_array().slice(slice.clone())?.take(indices.clone())?;
+        let sliced_zstd = <Zstd as SliceReduce>::slice(compressed.as_::<Zstd>(), slice.clone())?
+            .expect("Zstd slice reduces");
+
+        let direct = <Zstd as TakeExecute>::take(sliced_zstd.as_::<Zstd>(), &indices, &mut ctx)?;
+        if should_prune {
+            let pruned = direct.expect("expected sliced TakeExecute to prune frames");
+            assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
+        } else {
+            assert!(direct.is_none(), "expected sliced TakeExecute to decline");
+        }
+        assert_arrays_eq!(compressed.slice(slice)?.take(indices)?, expected, &mut ctx);
         Ok(())
     }
 
