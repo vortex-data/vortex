@@ -32,7 +32,7 @@ class Status(StrEnum):
     DELETED = "deleted"
     # A teammate answered the external comment on a team item.
     ANSWERED = "answered"
-    # The item is open but no longer qualifies, for example after its `fuzzer` label was removed.
+    # The item is open but no longer qualifies, for example after gaining `fuzzer` or losing `bug`.
     UNTRACKED = "untracked"
 
     @property
