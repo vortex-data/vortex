@@ -100,7 +100,7 @@
     "lane_kernels": 7
   },
   "vortex-datetime-parts": {
-    "date_time_parts_decode": 1,
+    "date_time_parts_decode": 2,
     "split_temporal": 6
   },
   "vortex-decimal-byte-parts": {
@@ -181,6 +181,7 @@
     "parquet_variant_probe": 12
   },
   "vortex-pco": {
+    "pco_decode": 1,
     "scalar": 4
   },
   "vortex-row": {
