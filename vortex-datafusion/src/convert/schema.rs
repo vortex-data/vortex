@@ -14,6 +14,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Schema;
+use datafusion_common::HashMap;
 use datafusion_common::Result as DFResult;
 use datafusion_common::exec_datafusion_err;
 use vortex::dtype::DType;
@@ -163,12 +164,21 @@ fn calculate_physical_field_type(
 
         DataType::Struct(logical_fields) => {
             if let DType::Struct(struct_dtype, _) = storage_dtype {
+                let mut children_by_name = HashMap::<_, _>::with_capacity_and_hasher(
+                    logical_fields.len(),
+                    Default::default(),
+                );
+                for field in logical_fields {
+                    children_by_name
+                        .entry(field.name().as_str())
+                        .or_insert(field.as_ref());
+                }
                 let physical_fields: Vec<Field> = struct_dtype
                     .names()
                     .iter()
                     .zip(struct_dtype.fields())
                     .map(|(name, field_dtype)| {
-                        match logical_fields.iter().find(|f| f.name() == name.as_ref()) {
+                        match children_by_name.get::<str>(name.as_ref()).copied() {
                             Some(logical_child) => {
                                 let arrow_type = calculate_physical_field_type(
                                     &field_dtype,
