@@ -28,3 +28,6 @@ pub use timestamp::*;
 
 mod unit;
 pub use unit::*;
+
+#[cfg(test)]
+mod tests;
