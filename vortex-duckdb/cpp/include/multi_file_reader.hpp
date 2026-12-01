@@ -27,8 +27,7 @@ struct VortexBindData final : TableFunctionData {
 
     // The statistics of the columns of a scan over several files, merged from the footers of the
     // files, once DuckDB first asks for them. Null when not every footer is cached.
-    mutable std::mutex merged_statistics_lock;
-    mutable bool merged_statistics_loaded = false;
+    mutable std::once_flag merged_statistics_once;
     mutable unique_ptr<CData> merged_statistics;
 };
 

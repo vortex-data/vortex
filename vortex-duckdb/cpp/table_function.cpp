@@ -352,19 +352,18 @@ static unique_ptr<BaseStatistics> scan_statistics(ClientContext &context,
     }
     const idx_t primary_index = column_index.GetPrimaryIndex();
     const optional_idx file_row_number_idx = bind_data.reader_bind.file_row_number_idx;
-    if (file_row_number_idx.IsValid() && file_row_number_idx.GetIndex() == primary_index) {
+    if ((file_row_number_idx.IsValid() && file_row_number_idx.GetIndex() == primary_index) ||
+        SkipMultiFileReaderColumn(primary_index,
+                                  bind_data.reader_bind.filename_idx,
+                                  bind_data.reader_bind.hive_partitioning_indexes)) {
         return nullptr;
-    }
-    // A hive partitioning column overrides the file column of the same name.
-    for (const auto &hive_partitioning_index : bind_data.reader_bind.hive_partitioning_indexes) {
-        if (hive_partitioning_index.index == primary_index) {
-            return nullptr;
-        }
     }
 
     const VortexBindData &bind = bind_data.bind_data->Cast<VortexBindData>();
-    const std::lock_guard<std::mutex> guard(bind.merged_statistics_lock);
-    if (!bind.merged_statistics_loaded) {
+    if (!bind.ffi_bind_data || duckdb_reader_is_aggregate(bind.ffi_bind_data->DataPtr())) {
+        return nullptr;
+    }
+    std::call_once(bind.merged_statistics_once, [&] {
         const vector<OpenFileInfo> files = bind_data.file_list->GetAllFiles();
         vector<const char *> paths;
         vector<size_t> path_lens;
@@ -376,8 +375,7 @@ static unique_ptr<BaseStatistics> scan_statistics(ClientContext &context,
         }
         duckdb_vx_data raw = duckdb_scan_merged_statistics(paths.data(), path_lens.data(), files.size());
         bind.merged_statistics.reset(reinterpret_cast<CData *>(raw));
-        bind.merged_statistics_loaded = true;
-    }
+    });
     if (!bind.merged_statistics) {
         return nullptr;
     }

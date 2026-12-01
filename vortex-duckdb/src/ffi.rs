@@ -12,6 +12,9 @@ use vortex::error::VortexExpect;
 use vortex::error::vortex_err;
 use vortex::file::Footer;
 
+use crate::column_statistics::ColumnStatistics;
+use crate::column_statistics::MergedStatistics;
+use crate::column_statistics::merged_statistics;
 use crate::convert::can_push_expression;
 use crate::copy::CopyFunctionBind;
 use crate::copy::CopyFunctionGlobal;
@@ -50,8 +53,6 @@ use crate::file_reader::reader_initialize;
 use crate::file_reader::reader_open;
 use crate::file_reader::reader_scan;
 use crate::file_reader::reader_try_initialize_scan;
-use crate::scan_statistics::MergedStatistics;
-use crate::scan_statistics::merged_statistics;
 use crate::table_function::BindState;
 use crate::table_function::Cardinality;
 use crate::table_function::GlobalState;
@@ -249,6 +250,20 @@ pub unsafe extern "C-unwind" fn duckdb_reader_open(
     })
 }
 
+unsafe fn write_column_statistics(
+    stats: ColumnStatistics,
+    row_count: u64,
+    stats_out: *mut cpp::duckdb_column_statistics,
+) {
+    let stats_out = unsafe { &mut *stats_out };
+    stats_out.min = stats.min.map_or(ptr::null_mut(), |v| v.into_ptr());
+    stats_out.max = stats.max.map_or(ptr::null_mut(), |v| v.into_ptr());
+    stats_out.max_string_length = stats.max_string_length;
+    stats_out.has_null = stats.has_null;
+    stats_out.row_count = row_count;
+    stats_out.type_ = stats.logical_type.into_ptr();
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_reader_get_statistics(
     file: *const c_void,
@@ -266,13 +281,7 @@ pub unsafe extern "C-unwind" fn duckdb_reader_get_statistics(
     let Some(stats) = reader_get_statistics(file, bind, &name) else {
         return false;
     };
-    let stats_out = unsafe { &mut *stats_out };
-    stats_out.row_count = file.reader().row_count();
-    stats_out.min = stats.min.map_or(ptr::null_mut(), |v| v.into_ptr());
-    stats_out.max = stats.max.map_or(ptr::null_mut(), |v| v.into_ptr());
-    stats_out.max_string_length = stats.max_string_length;
-    stats_out.has_null = stats.has_null;
-    stats_out.type_ = stats.logical_type.into_ptr();
+    unsafe { write_column_statistics(stats, file.reader().row_count(), stats_out) };
     true
 }
 
@@ -320,12 +329,7 @@ pub unsafe extern "C-unwind" fn duckdb_footer_get_statistics(
     let Some(stats) = footer_get_statistics(footer, &name) else {
         return false;
     };
-    let stats_out = unsafe { &mut *stats_out };
-    stats_out.min = stats.min.map_or(ptr::null_mut(), |v| v.into_ptr());
-    stats_out.max = stats.max.map_or(ptr::null_mut(), |v| v.into_ptr());
-    stats_out.max_string_length = stats.max_string_length;
-    stats_out.has_null = stats.has_null;
-    stats_out.type_ = stats.logical_type.into_ptr();
+    unsafe { write_column_statistics(stats, 0, stats_out) };
     true
 }
 
@@ -374,15 +378,9 @@ pub unsafe extern "C-unwind" fn duckdb_merged_statistics_get(
     else {
         return false;
     };
-    let stats_out = unsafe { &mut *stats_out };
-    stats_out.min = stats.min.map_or(ptr::null_mut(), |v| v.into_ptr());
-    stats_out.max = stats.max.map_or(ptr::null_mut(), |v| v.into_ptr());
-    stats_out.max_string_length = stats.max_string_length;
-    stats_out.has_null = stats.has_null;
     // The distinct count of each file says little about the count of all files, so the row
     // count DuckDB estimates it from is left unknown.
-    stats_out.row_count = 0;
-    stats_out.type_ = stats.logical_type.into_ptr();
+    unsafe { write_column_statistics(stats, 0, stats_out) };
     true
 }
 
