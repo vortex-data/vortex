@@ -21,6 +21,7 @@ use crate::dtype::FieldName;
 use crate::dtype::FieldNames;
 use crate::dtype::Nullability;
 use crate::dtype::StructFields;
+use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -131,7 +132,7 @@ impl ScalarFnVTable for Pack {
         ))
     }
 
-    fn supports(&self, options: &Self::Options, args: &[DType]) -> bool {
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
         // `execute` wraps the fields in a struct without executing them, whatever their dtypes.
         args.len() == options.names.len()
     }

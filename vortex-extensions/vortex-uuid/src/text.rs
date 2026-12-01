@@ -20,6 +20,7 @@ use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtVTable;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -102,7 +103,7 @@ impl ScalarFnVTable for ParseUuid {
         ))
     }
 
-    fn supports(&self, _: &Self::Options, args: &[DType]) -> bool {
+    fn supports(&self, _supports: SupportsFn<'_>, _: &Self::Options, args: &[DType]) -> bool {
         matches!(args, [DType::Utf8(_)])
     }
 
@@ -202,7 +203,7 @@ impl ScalarFnVTable for FormatUuid {
         Ok(DType::Utf8(input.nullability()))
     }
 
-    fn supports(&self, _: &Self::Options, args: &[DType]) -> bool {
+    fn supports(&self, _supports: SupportsFn<'_>, _: &Self::Options, args: &[DType]) -> bool {
         match args {
             [input] => input.as_extension_opt().is_some_and(|ext| ext.is::<Uuid>()),
             _ => false,

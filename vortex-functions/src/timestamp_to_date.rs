@@ -15,6 +15,7 @@ use vortex_array::extension::datetime::Timestamp;
 use vortex_array::extension::datetime::local_count;
 use vortex_array::extension::datetime::map_counts;
 use vortex_array::extension::datetime::resolve_time_zone;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -75,7 +76,12 @@ impl ScalarFnVTable for TimestampToDate {
         ))
     }
 
-    fn supports(&self, _options: &Self::Options, args: &[DType]) -> bool {
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
         match args {
             [input] => input
                 .as_extension_opt()

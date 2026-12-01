@@ -40,6 +40,7 @@ use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::PType;
 use crate::dtype::StructFields;
+use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -229,7 +230,7 @@ impl ScalarFnVTable for Cast {
         Ok(dtype.clone())
     }
 
-    fn supports(&self, target: &DType, args: &[DType]) -> bool {
+    fn supports(&self, _supports: SupportsFn<'_>, target: &DType, args: &[DType]) -> bool {
         // What `execute` handles itself; the canonical encodings' cast kernels declare the rest.
         match args {
             [source] => source == target || TemporalCast::classify(source, target).is_some(),

@@ -12,6 +12,7 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::require_input;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
@@ -74,7 +75,12 @@ impl ScalarFnVTable for Strpos {
         ))
     }
 
-    fn supports(&self, _options: &Self::Options, args: &[DType]) -> bool {
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
         matches!(args, [DType::Utf8(_), DType::Utf8(_)])
     }
 

@@ -15,6 +15,7 @@ use crate::ExecutionCtx;
 use crate::arrays::ScalarFnArray;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
+use crate::kernel::SupportsFn;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::EmptyOptions;
@@ -171,7 +172,12 @@ impl ScalarFnVTable for IsNotNull {
         Ok(DType::Bool(Nullability::NonNullable))
     }
 
-    fn supports(&self, _options: &Self::Options, args: &[DType]) -> bool {
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
         matches!(args, [_])
     }
 
