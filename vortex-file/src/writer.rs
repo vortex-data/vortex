@@ -290,6 +290,20 @@ impl VortexWriteOptions {
         validate_metadata_segments(&self.metadata)
     }
 
+    /// Check the configured [`FileEncryption`] before any bytes are written.
+    pub fn validate_encryption(&self) -> VortexResult<()> {
+        if let Some(encryption) = &self.encryption {
+            if !encryption.field_keys().is_empty() && self.strategy.is_some() {
+                vortex_bail!(
+                    "FileEncryption::with_field_key applies to the default strategy only; \
+                     configure field encryption on the custom strategy instead"
+                );
+            }
+            encryption.validate()?;
+        }
+        Ok(())
+    }
+
     /// Returns a handle that adds metadata segments while the write runs.
     ///
     /// The write reads the handle after the input stream ends, immediately before the footer.
@@ -368,15 +382,7 @@ impl VortexWriteOptions {
         stream: SendableArrayStream,
     ) -> VortexResult<WriteSummary> {
         validate_metadata_segments(&self.metadata)?;
-        if let Some(encryption) = &self.encryption {
-            if !encryption.field_keys().is_empty() && self.strategy.is_some() {
-                vortex_bail!(
-                    "FileEncryption::with_field_key applies to the default strategy only; \
-                     configure field encryption on the custom strategy instead"
-                );
-            }
-            encryption.validate()?;
-        }
+        self.validate_encryption()?;
 
         let enforce_editions = !self.disable_editions;
         // The array context is built here, rather than when the options were constructed, so that
