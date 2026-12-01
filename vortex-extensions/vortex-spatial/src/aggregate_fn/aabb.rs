@@ -10,9 +10,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateArgs;
 use vortex_array::aggregate_fn::AggregateFnId;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
-use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;
@@ -42,14 +40,16 @@ use crate::extension::coordinate::box_corners;
 use crate::extension::coordinate::ordinates;
 use crate::extension::is_native_geometry;
 
-/// Aggregates a native geometry column's 2D axis-aligned bounding box (AABB) as a native
-/// `geoarrow.box`, the spatial analogue of min/max. Also the default zone statistic for such
-/// columns (via `zone_stat_default`).
+/// Computes the 2D axis-aligned bounding box (AABB) of a native geometry column.
+///
+/// Writers can select this aggregate for file statistics and zone maps. The result is a native
+/// `geoarrow.box`.
 #[derive(Clone, Debug)]
 pub struct GeometryAabb;
 
-/// Running union of geometry AABBs, or `None` until the first row. A transient
-/// `geo::Rect` value - the persisted stat is the native box (see `to_scalar`).
+/// Running union of the bounds contributed by geometry rows.
+///
+/// An empty partial has no bounds and serializes as a null box.
 pub struct AabbPartial {
     rect: Option<SpatialRect<f64>>,
 }
@@ -272,7 +272,6 @@ impl AggregateFnVTable for GeometryAabb {
         *ID
     }
 
-    // Serializable so the zoned writer can persist this as a per-chunk stat. No options to encode.
     fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
         Ok(Some(vec![]))
     }
@@ -287,10 +286,6 @@ impl AggregateFnVTable for GeometryAabb {
 
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
         is_native_geometry(input_dtype).then(aabb_dtype)
-    }
-
-    fn zone_stat_default(&self, input_dtype: &DType) -> Option<AggregateFnRef> {
-        is_native_geometry(input_dtype).then(|| self.bind(EmptyOptions))
     }
 
     fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
@@ -401,15 +396,12 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::DynAccumulator;
     use vortex_array::aggregate_fn::EmptyOptions;
-    use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::ListViewArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
-    use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
@@ -433,7 +425,6 @@ mod tests {
     use crate::test_harness::point_column;
     use crate::test_harness::polygon_column;
     use crate::test_harness::rect_column;
-    use crate::test_harness::spatial_session;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -451,13 +442,12 @@ mod tests {
         ])
     }
 
-    /// The aggregate must be serializable so the zoned writer can persist its zone-stat descriptor.
     #[test]
-    fn serializes_for_zone_storage() -> VortexResult<()> {
+    fn serializes_for_statistics() -> VortexResult<()> {
         let session = VortexSession::empty();
         let metadata = GeometryAabb
             .serialize(&EmptyOptions)?
-            .expect("GeometryAabb must be serializable to be stored as a zone statistic");
+            .expect("GeometryAabb must be serializable to be stored as a statistic");
         GeometryAabb.deserialize(&metadata, &session)?;
         Ok(())
     }
@@ -518,8 +508,7 @@ mod tests {
         Ok(())
     }
 
-    /// Every native geometry type over the same vertex set yields the same AABB - the zone stat
-    /// covers the whole type family.
+    /// Every native geometry type over the same vertex set yields the same AABB.
     #[test]
     fn aabb_covers_every_native_geometry_type() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
@@ -835,36 +824,6 @@ mod tests {
                 f64::INFINITY,
                 f64::INFINITY
             )
-        );
-        Ok(())
-    }
-
-    /// After `initialize`, the registry yields a default zone statistic for every native geometry
-    /// type (so the zoned writer stores it) but none for ordinary numeric columns.
-    #[test]
-    fn registered_as_geometry_zone_default() -> VortexResult<()> {
-        let session = spatial_session();
-
-        for column in every_native_column(&[(0.0, 0.0), (1.0, 1.0)])?
-            .into_iter()
-            .chain(std::iter::once(rect_column(vec![(0.0, 0.0, 1.0, 1.0)])?))
-        {
-            assert!(
-                !session
-                    .aggregate_fns()
-                    .zone_stat_defaults(column.dtype())
-                    .is_empty(),
-                "a geometry zone-stat default should be discovered for {}",
-                column.dtype()
-            );
-        }
-        let i32_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        assert!(
-            session
-                .aggregate_fns()
-                .zone_stat_defaults(&i32_dtype)
-                .is_empty(),
-            "no geometry zone-stat default should apply to numeric columns"
         );
         Ok(())
     }

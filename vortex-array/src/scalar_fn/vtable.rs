@@ -156,6 +156,16 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     /// violated.
     fn return_dtype(&self, options: &Self::Options, args: &[DType]) -> VortexResult<DType>;
 
+    /// Returns whether this function's own [`execute`](Self::execute) handles arguments of these
+    /// dtypes, beside what its execute-parent kernels declare.
+    ///
+    /// Register it with
+    /// [`ArrayKernels::register_scalar_fn_supports`](crate::optimizer::kernels::ArrayKernels::register_scalar_fn_supports),
+    /// which puts it in the session's one map of support declarations.
+    fn supports(&self, _options: &Self::Options, _args: &[DType]) -> bool {
+        false
+    }
+
     /// Bind whatever in the options depends on the argument dtypes, such as the body of a
     /// `Lambda`, returning the bound options.
     ///
