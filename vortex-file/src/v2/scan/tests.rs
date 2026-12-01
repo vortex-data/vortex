@@ -5,12 +5,15 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::task::Poll;
+use std::thread;
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_schema::Field;
 use futures::StreamExt;
 use futures::TryStreamExt;
+use parking_lot::Mutex;
+use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -19,6 +22,8 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
@@ -29,6 +34,8 @@ use vortex_arrow::record_batch_fn;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_err;
 use vortex_expr::Expression;
 use vortex_expr::col;
 use vortex_expr::root;
@@ -388,5 +395,64 @@ async fn streams_of_one_file_share_its_work() -> VortexResult<()> {
     let mut all: Vec<u64> = rows.into_iter().flatten().collect();
     all.sort_unstable();
     assert_eq!(all, (0..CHUNKS * CHUNK_ROWS).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// Per-batch mapping runs on the runner's worker tasks, not on the task polling its stream.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_are_mapped_off_the_polling_thread(
+    #[values(true, false)] ordered: bool,
+) -> VortexResult<()> {
+    let file = file().await?;
+    let polling = thread::current().id();
+    let mapped_on = Arc::new(Mutex::new(Vec::new()));
+    let map_fn = {
+        let mapped_on = Arc::clone(&mapped_on);
+        move |batch: ArrayRef| {
+            mapped_on.lock().push(thread::current().id());
+            Ok(batch)
+        }
+    };
+    let batches: Vec<ArrayRef> = ScanRunner::new(TokioRuntime::current(), 2, ordered)
+        .run_mapped(ScanBuilder::new(SESSION.clone(), file.scan_file()), map_fn)
+        .try_collect()
+        .await?;
+    let mapped_on = mapped_on.lock();
+    assert!(!batches.is_empty());
+    assert_eq!(mapped_on.len(), batches.len());
+    assert!(mapped_on.iter().all(|thread| *thread != polling));
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn map_fn_errors_end_the_stream(#[values(true, false)] ordered: bool) -> VortexResult<()> {
+    let file = file().await?;
+    let error = ScanRunner::new(TokioRuntime::current(), 2, ordered)
+        .run_mapped(
+            ScanBuilder::new(SESSION.clone(), file.scan_file()),
+            |_| -> VortexResult<ArrayRef> { vortex_bail!("mapping failed") },
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .err()
+        .ok_or_else(|| vortex_err!("the mapping error was lost"))?;
+    assert!(error.to_string().contains("mapping failed"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn preparation_errors_are_the_first_item() -> VortexResult<()> {
+    let file = file().await?;
+    let other = DType::struct_(
+        [("missing", DType::Bool(Nullability::NonNullable))],
+        Nullability::NonNullable,
+    );
+    let scan = ScanBuilder::new(SESSION.clone(), file.scan_file())
+        .with_projection(col("missing").bind(&other)?);
+    let mut stream = ScanRunner::new(TokioRuntime::current(), 2, true).run(scan);
+    assert!(stream.next().await.is_some_and(|item| item.is_err()));
+    assert!(stream.next().await.is_none());
     Ok(())
 }

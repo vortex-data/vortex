@@ -3,9 +3,7 @@
 
 //! Cuts a part's rows into chunks.
 
-use std::iter::StepBy;
 use std::ops::Range;
-use std::ops::RangeInclusive;
 
 use super::SegmentLocation;
 
@@ -48,50 +46,84 @@ pub(crate) fn row_chunks(rows: Range<u64>, rows_per_chunk: usize) -> Vec<Range<u
 
 /// Fixed chunk boundaries clipped to `rows`, joining edge chunks under half of `rows_per_chunk`
 /// to their neighbour. Produced lazily so a huge declared row count does not allocate up front.
-pub(crate) fn scan_chunks(rows: Range<u64>, rows_per_chunk: usize) -> ScanChunks {
-    let step = rows_per_chunk as u64;
-    let half = step / 2;
-    // Interior grid cuts strictly inside `rows`; dropping outer ones joins short edge chunks.
-    let mut first = (rows.start / step)
-        .checked_add(1)
-        .and_then(|block| block.checked_mul(step))
-        .unwrap_or(u64::MAX);
-    let mut last = rows.end.saturating_sub(1) / step * step;
-    if first <= last && rows.end - last < half {
-        last -= step;
-    }
-    if first <= last && first - rows.start < half {
-        first = first.saturating_add(step);
-    }
-    ScanChunks {
-        next: rows.start,
-        end: rows.end,
-        cuts: (first..=last).step_by(rows_per_chunk),
-    }
+#[cfg(test)]
+pub(crate) fn scan_chunks(
+    rows: Range<u64>,
+    rows_per_chunk: usize,
+) -> impl Iterator<Item = Range<u64>> {
+    let grid = ChunkGrid::new(rows, rows_per_chunk);
+    (0..grid.len()).map(move |chunk| grid.chunk(chunk))
 }
 
-pub(crate) struct ScanChunks {
-    next: u64,
-    end: u64,
-    cuts: StepBy<RangeInclusive<u64>>,
+/// The chunks of a range of rows, by index: cut on a fixed grid, with edge chunks under half a
+/// grid step joined to their neighbour. Holds no per-chunk state.
+#[derive(Clone, Debug)]
+pub(crate) struct ChunkGrid {
+    rows: Range<u64>,
+    step: u64,
+    /// The first interior cut.
+    first: u64,
+    /// The interior cuts.
+    cuts: u64,
 }
 
-impl ScanChunks {
-    fn is_empty(&self) -> bool {
-        self.next >= self.end
-    }
-}
-
-impl Iterator for ScanChunks {
-    type Item = Range<u64>;
-
-    fn next(&mut self) -> Option<Range<u64>> {
-        if self.is_empty() {
-            return None;
+impl ChunkGrid {
+    /// The chunks of `rows` on a grid of `rows_per_chunk`.
+    pub(crate) fn new(rows: Range<u64>, rows_per_chunk: usize) -> Self {
+        let step = rows_per_chunk as u64;
+        let half = step / 2;
+        // Interior grid cuts strictly inside `rows`; dropping outer ones joins short edge chunks.
+        let mut first = (rows.start / step)
+            .checked_add(1)
+            .and_then(|block| block.checked_mul(step))
+            .unwrap_or(u64::MAX);
+        let mut last = rows.end.saturating_sub(1) / step * step;
+        if first <= last && rows.end - last < half {
+            last -= step;
         }
-        let end = self.cuts.next().unwrap_or(self.end);
-        let chunk = self.next..end;
-        self.next = end;
-        Some(chunk)
+        if first <= last && first - rows.start < half {
+            first = first.saturating_add(step);
+        }
+        let cuts = if rows.is_empty() || first > last {
+            0
+        } else {
+            (last - first) / step + 1
+        };
+        Self {
+            rows,
+            step,
+            first,
+            cuts,
+        }
+    }
+
+    /// The number of chunks.
+    pub(crate) fn len(&self) -> u64 {
+        if self.rows.is_empty() {
+            0
+        } else {
+            self.cuts + 1
+        }
+    }
+
+    /// The rows of chunk `index`, which is less than [`len`](Self::len).
+    pub(crate) fn chunk(&self, index: u64) -> Range<u64> {
+        let cut = |cut: u64| self.first + cut * self.step;
+        let start = if index == 0 {
+            self.rows.start
+        } else {
+            cut(index - 1)
+        };
+        let end = if index == self.cuts {
+            self.rows.end
+        } else {
+            cut(index)
+        };
+        start..end
+    }
+
+    /// The rows of chunks `chunks`, which is not empty.
+    pub(crate) fn span(&self, chunks: Range<u64>) -> Range<u64> {
+        self.chunk(chunks.start).start..self.chunk(chunks.end - 1).end
     }
 }

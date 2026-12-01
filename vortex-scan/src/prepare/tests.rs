@@ -30,6 +30,8 @@ use vortex_io::session::RuntimeSessionExt;
 use super::*;
 use crate::DataSourceScan;
 use crate::PlanScan;
+use crate::execution::MAX_ROWS_PER_CHUNK;
+use crate::execution::pipeline::synthetic::RowSource;
 use crate::plan::LazyPlanRef;
 use crate::row_idx::row_idx;
 use crate::source::ScanSource;
@@ -209,5 +211,32 @@ fn unfiltered_chunk_rows_scales_only_for_identity_projection() -> VortexResult<(
         .with_projection(get_item("ints", root()).bind(&dtype)?)
         .prepare()?;
     assert_eq!(projected.chunk_rows, MAX_ROWS_PER_CHUNK);
+    Ok(())
+}
+
+/// A scan's parts and chunks are numbered, not listed, so a huge declared row count opens and
+/// returns its first chunk without allocating per-chunk state.
+#[tokio::test]
+async fn huge_row_count_plans_chunks_lazily() -> VortexResult<()> {
+    let plan = RowSource::plan(u64::MAX, Vec::new(), None, false);
+    let session = SESSION.clone().with_tokio();
+    let scan = ScanBuilder::new(
+        session.clone(),
+        ScanInput {
+            dtype: plan.dtype().clone(),
+            root: LazyPlanRef::ready(plan),
+            source: ScanSource::segments(Arc::new(NoSegments), &[]),
+            locations: Arc::new([]),
+            cache: None,
+        },
+    )
+    .prepare()?;
+    let scheduler = Arc::clone(scan.scheduler());
+    let stream = Box::new(PlanScan::prepared(scan)?).open()?.stream();
+    let first = IoStream::new(stream, scheduler, session.handle())
+        .try_next()
+        .await?
+        .ok_or_else(|| vortex_err!("expected a first chunk"))?;
+    assert_eq!(first.len(), MAX_ROWS_PER_CHUNK);
     Ok(())
 }

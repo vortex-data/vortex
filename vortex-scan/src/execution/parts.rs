@@ -20,7 +20,7 @@ use vortex_io::request::IoRequestId;
 use vortex_mask::Mask;
 
 use super::PreparedScan;
-use super::chunk::scan_chunks;
+use super::chunk::ChunkGrid;
 use super::prune::PruneStep;
 use super::selection::plan_selection;
 use super::units::at_least_units;
@@ -109,10 +109,19 @@ struct PartsPlan {
 }
 
 impl PartsPlan {
-    /// The range of every part of `parts` that the scan's selection selects rows of.
+    /// The range of every part of `parts` that the scan's selection selects rows of. A part with
+    /// more chunks than a plan can number is cut on the chunk grid.
     fn range(scan: Arc<PreparedScan>, parts: Vec<Range<u64>>) -> WorkRange {
+        let max_rows = u64::from(u32::MAX).saturating_mul(scan.chunk_rows as u64);
         let selected: Vec<(Range<u64>, u64)> = parts
             .into_iter()
+            .flat_map(|part| {
+                let pieces = (part.end - part.start).div_ceil(max_rows);
+                (0..pieces).map(move |piece| {
+                    let start = part.start + piece * max_rows;
+                    start..start.saturating_add(max_rows).min(part.end)
+                })
+            })
             .map(|part| {
                 let rows = scan.selection().row_count_in_range(&part);
                 (part, rows)
@@ -204,10 +213,9 @@ pub(super) struct ChunksPlan {
     scan: Arc<PreparedScan>,
     /// The part's first row, where `kept` starts.
     first_row: u64,
-    chunks: Vec<Range<u64>>,
+    chunks: ChunkGrid,
     /// The rows of the part that zone pruning kept, or `None` when nothing was pruned.
     kept: Option<Mask>,
-    weights: Weights,
 }
 
 impl ChunksPlan {
@@ -217,17 +225,7 @@ impl ChunksPlan {
         part: Range<u64>,
         kept: Option<Mask>,
     ) -> WorkRange {
-        let chunks: Vec<Range<u64>> = scan_chunks(part.clone(), scan.chunk_rows).collect();
-        let offset =
-            |row: u64| usize::try_from(row - part.start).vortex_expect("a part fits usize");
-        let weights = Weights::new(chunks.iter().map(|chunk| {
-            match &kept {
-                Some(kept) => kept
-                    .slice(offset(chunk.start)..offset(chunk.end))
-                    .true_count() as u64,
-                None => scan.selection().row_count_in_range(chunk),
-            }
-        }));
+        let chunks = ChunkGrid::new(part.clone(), scan.chunk_rows);
         let units = u32::try_from(chunks.len()).vortex_expect("a part has fewer than 2^32 chunks");
         let object = Some(scan.object());
         WorkRange::new(
@@ -237,7 +235,6 @@ impl ChunksPlan {
                 first_row: part.start,
                 chunks,
                 kept,
-                weights,
             }),
             0..units,
         )
@@ -246,17 +243,31 @@ impl ChunksPlan {
 
 impl UnitPlan for ChunksPlan {
     fn step(&self, unit: u32) -> Option<(WorkScope, Box<dyn Step>)> {
-        let chunk = self.chunks.get(unit as usize)?.clone();
         let scope = WorkScope {
             file_ordinal: 0,
-            rows: chunk,
+            rows: self.chunks.chunk(u64::from(unit)),
         };
         let kept = self.kept.as_ref().map(|kept| (kept, self.first_row));
         plan_selection(&self.scan, scope, self.scan.selection(), kept)
     }
 
     fn weight(&self, units: Range<u32>) -> u64 {
-        self.weights.of(units)
+        if units.is_empty() {
+            return 0;
+        }
+        let rows = self
+            .chunks
+            .span(u64::from(units.start)..u64::from(units.end));
+        match &self.kept {
+            Some(kept) => {
+                let offset = |row: u64| {
+                    usize::try_from(row - self.first_row).vortex_expect("a pruned part fits usize")
+                };
+                kept.slice(offset(rows.start)..offset(rows.end))
+                    .true_count() as u64
+            }
+            None => self.scan.selection().row_count_in_range(&rows),
+        }
     }
 
     fn expands(&self) -> bool {
