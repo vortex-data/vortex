@@ -21,6 +21,7 @@ use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType::I32;
 use vortex_array::memory::MemorySession;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::scalar::Scalar;
 use vortex_array::session::ArraySession;
@@ -182,5 +183,33 @@ fn canonicalize_sparse_fixed_size_list(
                     .execute::<Canonical>(&mut ctx)
                     .vortex_expect("sparse fixed-size-list canonicalization"),
             )
+        });
+}
+
+/// Sparse counters with 10% observations and the rows between them missing.
+#[divan::bench]
+fn primitive_patches(bencher: Bencher) {
+    let len = 65_536u32;
+    let mut ctx = SESSION.create_execution_ctx();
+    let indices = PrimitiveArray::from_iter((0..len).step_by(10));
+    let values =
+        PrimitiveArray::from_option_iter((0..indices.len()).map(|i| Some((i as i64) * 7 + 12)));
+    let array = Sparse::try_new(
+        indices.into_array(),
+        values.into_array(),
+        len as usize,
+        Scalar::null_native::<i64>(),
+        &mut ctx,
+    )
+    .vortex_expect("valid sparse counters")
+    .into_array()
+    .optimize_ctx(&SESSION)
+    .vortex_expect("optimize sparse counters");
+    bencher
+        .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
+        .bench_values(|(array, mut ctx)| {
+            array
+                .execute::<PrimitiveArray>(&mut ctx)
+                .vortex_expect("decode sparse counters")
         });
 }
