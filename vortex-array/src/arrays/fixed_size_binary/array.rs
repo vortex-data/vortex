@@ -34,7 +34,7 @@ pub struct FixedSizeBinarySlots {
     pub validity_child: Option<ArrayRef>,
 }
 
-/// The values buffer of a [`FixedSizeBinaryArray`].
+/// The values buffer of a [`FixedSizeBinaryArray`](crate::arrays::FixedSizeBinaryArray).
 ///
 /// Values are stored back to back: row `i` occupies bytes `i * byte_width..(i + 1) * byte_width`
 /// of the buffer, where `byte_width` comes from [`DType::FixedSizeBinary`]. Null rows still
@@ -92,7 +92,7 @@ pub struct FixedSizeBinaryDataParts {
     pub validity: Validity,
 }
 
-/// Accessors for a [`FixedSizeBinaryArray`] or a view of one.
+/// Accessors for a [`FixedSizeBinaryArray`](crate::arrays::FixedSizeBinaryArray) or a view of one.
 pub trait FixedSizeBinaryArrayExt: TypedArrayRef<FixedSizeBinary> {
     /// Returns the number of bytes in each value.
     fn byte_width(&self) -> u32 {

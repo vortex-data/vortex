@@ -45,7 +45,7 @@ pub struct DecimalSlots {
     pub validity_child: Option<ArrayRef>,
 }
 
-/// The decimal dtype and values buffer of a [`DecimalArray`].
+/// The decimal dtype and values buffer of a [`DecimalArray`](crate::arrays::DecimalArray).
 ///
 /// A valid row stores a signed integer whose logical value is `integer / 10^scale`. The
 /// precision determines the integer type through [`DecimalDType::canonical_values_type`].
@@ -100,7 +100,7 @@ impl Display for DecimalData {
     }
 }
 
-/// Decimal storage and validity, as returned by [`DecimalArray::into_data_parts`].
+/// Decimal storage and validity, as returned by [`DecimalArray::into_data_parts`](crate::arrays::DecimalArray::into_data_parts).
 pub struct DecimalDataParts {
     /// The precision and scale of the values.
     pub decimal_dtype: DecimalDType,
