@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Float arithmetic and f32 -> f64 casts with signed zeros (verified via 1.0 / x), NaN, Infinity, and DBL_MAX.
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT
+        id,
+        CAST(d AS DOUBLE) AS d,
+        CAST(f AS FLOAT) AS f,
+        CAST(rhs AS DOUBLE) AS rhs
+    FROM (VALUES
+        (0, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT), 0.0),
+        (1, 0.0, 0.0, 2.0),
+        (2, CAST('NaN' AS DOUBLE), CAST('NaN' AS FLOAT), 0.0),
+        (3, CAST('Infinity' AS DOUBLE), CAST('Infinity' AS FLOAT), CAST('-Infinity' AS DOUBLE)),
+        (4, 1.0, 1.0, 2.0),
+        (5, NULL, NULL, 0.0),
+        (6, CAST('1.7976931348623157e308' AS DOUBLE), CAST(1.0 AS FLOAT), CAST('1.7976931348623157e308' AS DOUBLE))
+    ) AS t(id, d, f, rhs)
+) TO '${TMP_FILE}';
+
+query TT
+EXPLAIN SELECT id, d + rhs AS add_r, d - rhs AS sub_r, d * rhs AS mul_r, d / rhs AS div_r
+FROM '${TMP_FILE}';
+----
+logical_plan
+01)Projection: ${TMP_FILE}.id, ${TMP_FILE}.d + ${TMP_FILE}.rhs AS add_r, ${TMP_FILE}.d - ${TMP_FILE}.rhs AS sub_r, ${TMP_FILE}.d * ${TMP_FILE}.rhs AS mul_r, ${TMP_FILE}.d / ${TMP_FILE}.rhs AS div_r
+02)--TableScan: ${TMP_FILE} projection=[id, d, rhs]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id, d@1 + rhs@3 as add_r, d@1 - rhs@3 as sub_r, d@1 * rhs@3 as mul_r, d@1 / rhs@3 as div_r], file_type=vortex
+
+query IRRRR rowsort
+SELECT id, d + rhs, d - rhs, d * rhs, d / rhs FROM '${TMP_FILE}';
+----
+0 0 0 0 NaN
+1 2 -2 0 0
+2 NaN NaN NaN NaN
+3 NaN Infinity -Infinity NaN
+4 3 -1 2 0.5
+5 NULL NULL NULL NULL
+6 Infinity 0 Infinity 1
+
+# Verify signed zero is preserved in both multiplication (-0.0 * 0.0 = -0.0) and f32 -> f64 cast.
+query IRRR rowsort
+SELECT id, 1.0 / (d * rhs), CAST(f AS DOUBLE), 1.0 / CAST(f AS DOUBLE)
+FROM '${TMP_FILE}'
+WHERE id IN (0, 1);
+----
+0 -Infinity 0 -Infinity
+1 Infinity 0 Infinity
+
+query IR rowsort
+SELECT id, CAST(f AS DOUBLE) FROM '${TMP_FILE}';
+----
+0 0
+1 0
+2 NaN
+3 Infinity
+4 1
+5 NULL
+6 1

@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Distinct Utf8 vs Utf8View projection aliases in one scan and filter-pinned literal folding.
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET vortex.predicate_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.sql_parser.map_string_types_to_utf8view = false;
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, CAST(s AS VARCHAR) AS s
+    FROM (VALUES (0, 'alpha'), (1, NULL), (2, 'beta')) AS t(id, s)
+) TO '${WORK_DIR}/utf8_alias.vortex';
+
+statement ok
+CREATE EXTERNAL TABLE utf8_alias (id INT NOT NULL, s VARCHAR)
+STORED AS vortex
+LOCATION '${WORK_DIR}/utf8_alias.vortex';
+
+query TT
+EXPLAIN SELECT id, s AS plain, arrow_cast(s, 'Utf8View') AS view FROM utf8_alias;
+----
+logical_plan
+01)Projection: utf8_alias.id, utf8_alias.s AS plain, CAST(utf8_alias.s AS Utf8View) AS view
+02)--TableScan: utf8_alias projection=[id, s]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/utf8_alias.vortex]]}, projection=[id, s@1 as plain, CAST(s@1 AS Utf8View) as view], file_type=vortex
+
+query ITTTT rowsort
+SELECT
+    id,
+    s AS plain,
+    arrow_cast(s, 'Utf8View') AS view,
+    arrow_typeof(s),
+    arrow_typeof(arrow_cast(s, 'Utf8View'))
+FROM utf8_alias;
+----
+0 alpha alpha Utf8 Utf8View
+1 NULL NULL Utf8 Utf8View
+2 beta beta Utf8 Utf8View
+
+statement ok
+SET datafusion.sql_parser.map_string_types_to_utf8view = true;
+
+# Filter-pinned projection folded to literal retains filtered row count.
+statement ok
+COPY (
+    SELECT s FROM (VALUES ('A'), ('b'), (NULL), ('a'), ('B'), ('a')) AS t(s)
+) TO '${WORK_DIR}/fold_lit.vortex';
+
+query TT
+EXPLAIN SELECT lower(s) AS out FROM '${WORK_DIR}/fold_lit.vortex' WHERE lower(s) = 'a';
+----
+logical_plan
+01)Projection: lower(${WORK_DIR}/fold_lit.vortex.s) AS out
+02)--Filter: lower(${WORK_DIR}/fold_lit.vortex.s) = Utf8View("a")
+03)----TableScan: ${WORK_DIR}/fold_lit.vortex projection=[s], partial_filters=[lower(${WORK_DIR}/fold_lit.vortex.s) = Utf8View("a")]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/fold_lit.vortex]]}, projection=[lower(s@0) as out], file_type=vortex, predicate: lower(s@0) = a
+
+query T
+SELECT lower(s) AS out FROM '${WORK_DIR}/fold_lit.vortex' WHERE lower(s) = 'a';
+----
+a
+a
+a

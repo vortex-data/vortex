@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# List casts to Float64 and array_sum (Int64, Float64, LargeList, NaN, empty/null).
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT
+        id,
+        xs,
+        arrow_cast(xs, 'List(Float64)') AS xs_f64,
+        arrow_cast(xs, 'LargeList(Int64)') AS xs_large
+    FROM (VALUES
+        (0, [1, NULL, 2]),
+        (1, []),
+        (2, [NULL, NULL]),
+        (3, NULL),
+        (4, [0, 3]),
+        (5, [9223372036854775807, 9223372036854775807]),
+        (6, [9007199254740992, 1, 1])
+    ) AS t(id, xs)
+) TO '${WORK_DIR}/list_sum.vortex';
+
+query TT
+EXPLAIN SELECT id, array_sum(xs) AS s1, array_sum(arrow_cast(xs_large, 'LargeList(Float64)')) AS s2
+FROM '${WORK_DIR}/list_sum.vortex';
+----
+logical_plan
+01)Projection: ${WORK_DIR}/list_sum.vortex.id, array_sum(CAST(${WORK_DIR}/list_sum.vortex.xs AS List(Float64))) AS s1, array_sum(CAST(${WORK_DIR}/list_sum.vortex.xs_large AS LargeList(Float64))) AS s2
+02)--TableScan: ${WORK_DIR}/list_sum.vortex projection=[id, xs, xs_large]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/list_sum.vortex]]}, projection=[id, array_sum(CAST(xs@1 AS List(Float64))) as s1, array_sum(CAST(xs_large@3 AS LargeList(Float64))) as s2], file_type=vortex
+
+query IRRR rowsort
+SELECT id, array_sum(xs), array_sum(xs_f64), array_sum(arrow_cast(xs_large, 'LargeList(Float64)'))
+FROM '${WORK_DIR}/list_sum.vortex';
+----
+0 3 3 3
+1 NULL NULL NULL
+2 NULL NULL NULL
+3 NULL NULL NULL
+4 3 3 3
+5 18446744073709552000 18446744073709552000 18446744073709552000
+6 9007199254740992 9007199254740992 9007199254740992
+
+statement ok
+COPY (
+    SELECT [1.0, CAST('NaN' AS DOUBLE)] AS xs
+) TO '${WORK_DIR}/list_sum_nan.vortex';
+
+query R
+SELECT array_sum(xs) FROM '${WORK_DIR}/list_sum_nan.vortex';
+----
+NaN

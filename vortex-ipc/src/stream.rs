@@ -244,6 +244,8 @@ mod test {
     use std::task::Poll;
 
     use futures::io::Cursor;
+    use rstest::rstest;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray as _;
     use vortex_array::VortexSessionExecute;
     use vortex_array::assert_arrays_eq;
@@ -300,9 +302,11 @@ mod test {
         }
     }
 
+    #[rstest]
+    #[case::three_byte_chunks(buffer![1i32, 2, 3, 4, 5, 6, 7, 8, 9, 10].into_array(), 3)]
+    #[case::single_byte_chunks(buffer![42i64, -1, 0, i64::MAX, i64::MIN].into_array(), 1)]
     #[tokio::test]
-    async fn test_async_stream_chunked() {
-        let array = buffer![1i32, 2, 3, 4, 5, 6, 7, 8, 9, 10].into_array();
+    async fn test_async_stream_chunked(#[case] array: ArrayRef, #[case] chunk_size: usize) {
         let ipc_buffer = array
             .to_array_stream()
             .into_ipc(&SESSION)
@@ -312,37 +316,11 @@ mod test {
 
         let chunked = ChunkedReader {
             inner: Cursor::new(ipc_buffer),
-            chunk_size: 3,
+            chunk_size,
         };
-
         let reader = AsyncIPCReader::try_new(chunked, &SESSION).await.unwrap();
-
         let result = reader.read_all().await.unwrap();
-        let expected = buffer![1i32, 2, 3, 4, 5, 6, 7, 8, 9, 10].into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
-    }
-
-    /// Test with 1-byte chunks to stress-test partial read handling.
-    #[tokio::test]
-    async fn test_async_stream_single_byte_chunks() {
-        let array = buffer![42i64, -1, 0, i64::MAX, i64::MIN].into_array();
-        let ipc_buffer = array
-            .to_array_stream()
-            .into_ipc(&SESSION)
-            .collect_to_buffer()
-            .await
-            .unwrap();
-
-        let chunked = ChunkedReader {
-            inner: Cursor::new(ipc_buffer),
-            chunk_size: 1,
-        };
-
-        let reader = AsyncIPCReader::try_new(chunked, &SESSION).await.unwrap();
-
-        let result = reader.read_all().await.unwrap();
-        let expected = buffer![42i64, -1, 0, i64::MAX, i64::MIN].into_array();
-        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        assert_arrays_eq!(result, array, &mut SESSION.create_execution_ctx());
     }
 
     #[tokio::test]

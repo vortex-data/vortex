@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# CASE WHEN short-circuiting avoids division by zero in untaken branches and errors on taken branches.
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, CAST(a AS INT) AS a, CAST(b AS INT) AS b
+    FROM (VALUES (0, 2147483647, 0), (1, -2147483648, 0), (2, 1, 1), (3, 2, 2), (4, NULL, 0), (5, 4, 2)) AS t(id, a, b)
+) TO '${TMP_FILE}';
+
+statement ok
+CREATE EXTERNAL TABLE pred_pushdown (id INT NOT NULL, a INT, b INT NOT NULL)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(projection_pushdown 'true', predicate_pushdown 'true');
+
+statement ok
+CREATE EXTERNAL TABLE pred_no_pushdown (id INT NOT NULL, a INT, b INT NOT NULL)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(projection_pushdown 'false', predicate_pushdown 'false');
+
+query TT
+EXPLAIN SELECT id, CASE WHEN b <> 0 THEN 12 / b ELSE 0 END AS n FROM pred_pushdown;
+----
+logical_plan
+01)Projection: pred_pushdown.id, CASE WHEN pred_pushdown.b != Int32(0) THEN Int64(12) / CAST(pred_pushdown.b AS Int64) ELSE Int64(0) END AS n
+02)--TableScan: pred_pushdown projection=[id, b]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id, CASE WHEN b@2 != 0 THEN 12 / CAST(b@2 AS Int64) ELSE 0 END as n], file_type=vortex
+
+query TT
+EXPLAIN SELECT id FROM pred_pushdown WHERE CASE WHEN b <> 0 THEN 12 / b ELSE 0 END = 6;
+----
+logical_plan
+01)Projection: pred_pushdown.id
+02)--Filter: CASE WHEN pred_pushdown.b != Int32(0) THEN Int64(12) / CAST(pred_pushdown.b AS Int64) ELSE Int64(0) END = Int64(6)
+03)----TableScan: pred_pushdown projection=[id, b], partial_filters=[CASE WHEN pred_pushdown.b != Int32(0) THEN Int64(12) / CAST(pred_pushdown.b AS Int64) ELSE Int64(0) END = Int64(6)]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id], file_type=vortex, predicate: CASE WHEN b@2 != 0 THEN 12 / CAST(b@2 AS Int64) ELSE 0 END = 6
+
+query IIIIII rowsort
+SELECT
+    id,
+    CASE WHEN b <> 0 THEN 12 / b ELSE 0 END,
+    CASE WHEN b = 0 THEN 0 ELSE 12 / b END,
+    CASE WHEN b = 0 THEN 0 WHEN 12 / b > 1 THEN 12 / b ELSE 1 END,
+    CASE WHEN b <> 0 THEN 12 / b END,
+    CASE WHEN a > 2 THEN a END
+FROM pred_pushdown;
+----
+0 0 0 0 NULL 2147483647
+1 0 0 0 NULL NULL
+2 12 12 12 12 NULL
+3 6 6 6 6 NULL
+4 0 0 0 NULL NULL
+5 6 6 6 6 4
+
+query II rowsort
+SELECT id, CASE WHEN b <> 0 THEN 12 / b ELSE 0 END AS n FROM pred_no_pushdown;
+----
+0 0
+1 0
+2 12
+3 6
+4 0
+5 6
+
+query I rowsort
+SELECT id FROM pred_pushdown WHERE CASE WHEN b <> 0 THEN 12 / b ELSE 0 END = 6;
+----
+3
+5
+
+statement error (?i)divi(de|sion) by zero
+SELECT id, CASE WHEN b = 0 THEN 12 / b ELSE 0 END AS n FROM pred_pushdown;
+
+statement error (?i)divi(de|sion) by zero
+SELECT id, CASE WHEN b = 0 THEN 12 / b ELSE 0 END AS n FROM pred_no_pushdown;

@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# contains() and strpos() filter pushdown (including escaped wildcards and empty needle).
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, s, needle
+    FROM (VALUES
+        (0, 'GrEaT-LaKeS', 'great'), (1, 'ΟΣ', 'ς'), (2, 'İÉx%_\\', '%_\\'),
+        (3, 'aXb', '_'), (4, '', ''), (5, NULL, ''),
+        (6, 'prefix', NULL), (7, 'suffix', 'fix'), (8, '%_\\HEAD', '%_\\'),
+        (9, 'XX\\head', '%_\\'), (10, '', 'x')
+    ) AS t(id, s, needle)
+) TO '${WORK_DIR}/str_contains.vortex';
+
+statement ok
+CREATE EXTERNAL TABLE str_pushdown (id INT NOT NULL, s VARCHAR, needle VARCHAR)
+STORED AS vortex
+LOCATION '${WORK_DIR}/str_contains.vortex'
+OPTIONS(predicate_pushdown 'true');
+
+query TT
+EXPLAIN SELECT id FROM str_pushdown WHERE contains(lower(s), 'great');
+----
+logical_plan
+01)Projection: str_pushdown.id
+02)--Filter: contains(lower(str_pushdown.s), Utf8("great"))
+03)----TableScan: str_pushdown projection=[id, s], partial_filters=[contains(lower(str_pushdown.s), Utf8("great"))]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/str_contains.vortex]]}, projection=[id], file_type=vortex, predicate: contains(lower(s@1), great)
+
+query TT
+EXPLAIN SELECT id FROM str_pushdown WHERE strpos(lower(s), '%_\\') > 0;
+----
+logical_plan
+01)Projection: str_pushdown.id
+02)--Filter: strpos(lower(str_pushdown.s), Utf8("%_\")) > Int32(0)
+03)----TableScan: str_pushdown projection=[id, s], partial_filters=[strpos(lower(str_pushdown.s), Utf8("%_\")) > Int32(0)]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/str_contains.vortex]]}, projection=[id], file_type=vortex, predicate: strpos(lower(s@1), %_\) > 0
+
+query II rowsort
+SELECT id, strpos(lower(s), needle) FROM str_pushdown;
+----
+0 1
+1 2
+10 0
+2 5
+3 0
+4 1
+5 NULL
+6 NULL
+7 4
+8 1
+9 0
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE strpos(lower(s), '%_\\') > 0;
+----
+2
+8
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE contains(s, 'X');
+----
+3
+9
+
+query I
+SELECT id FROM str_pushdown WHERE contains(lower(s), 'great');
+----
+0
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE contains(lower(s), '%_\\');
+----
+2
+8
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE contains(s, '');
+----
+0
+1
+10
+2
+3
+4
+6
+7
+8
+9
+
+# Greek final sigma: lower('ΟΣ') is 'ος', so it does not match medial 'σ' but does match 'ς'.
+query I rowsort
+SELECT id FROM str_pushdown WHERE NOT contains(lower(s), 'σ');
+----
+0
+1
+10
+2
+3
+4
+6
+7
+8
+9
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE NOT contains(lower(s), 'ς');
+----
+0
+10
+2
+3
+4
+6
+7
+8
+9

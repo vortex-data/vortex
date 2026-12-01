@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Deeply nested struct projection pushdown (non-null and nullable outer/inner/leaf parents).
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT
+        id,
+        named_struct('inner', named_struct('leaf', leaf, 'value', val), 'extra', extra) AS outer
+    FROM (VALUES (1, 'a', 10, 100), (2, 'b', 20, 200), (3, 'c', 30, 300)) AS t(id, leaf, val, extra)
+) TO '${WORK_DIR}/nested_non_null.vortex';
+
+query TT
+EXPLAIN SELECT id, outer['inner']['leaf'] AS leaf FROM '${WORK_DIR}/nested_non_null.vortex';
+----
+logical_plan
+01)Projection: ${WORK_DIR}/nested_non_null.vortex.id, get_field(${WORK_DIR}/nested_non_null.vortex.outer, Utf8("inner"), Utf8("leaf")) AS leaf
+02)--TableScan: ${WORK_DIR}/nested_non_null.vortex projection=[id, outer]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/nested_non_null.vortex]]}, projection=[id, get_field(outer@1, inner, leaf) as leaf], file_type=vortex
+
+query IT? rowsort
+SELECT id, outer['inner']['leaf'] AS leaf, outer['inner'] AS inner_s
+FROM '${WORK_DIR}/nested_non_null.vortex';
+----
+1 a {leaf: a, value: 10}
+2 b {leaf: b, value: 20}
+3 c {leaf: c, value: 30}
+
+statement ok
+SET vortex.projection_pushdown = false;
+
+query IT rowsort
+SELECT id, outer['inner']['leaf'] AS leaf FROM '${WORK_DIR}/nested_non_null.vortex';
+----
+1 a
+2 b
+3 c
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+COPY (
+    SELECT
+        id,
+        CASE
+            WHEN id = 2 THEN NULL
+            WHEN id = 3 THEN named_struct('inner', NULL, 'extra', 300)
+            WHEN id = 4 THEN named_struct('inner', named_struct('leaf', CAST(NULL AS VARCHAR), 'value', CAST(NULL AS BIGINT)), 'extra', 400)
+            ELSE named_struct('inner', named_struct('leaf', 'a', 'value', 10), 'extra', 100)
+        END AS outer
+    FROM (VALUES (1), (2), (3), (4)) AS t(id)
+) TO '${WORK_DIR}/nested_nulls.vortex';
+
+query ITI? rowsort
+SELECT id, outer['inner']['leaf'] AS leaf, outer['inner']['value'] AS val, outer['inner'] AS inner_s
+FROM '${WORK_DIR}/nested_nulls.vortex';
+----
+1 a 10 {leaf: a, value: 10}
+2 NULL NULL NULL
+3 NULL NULL NULL
+4 NULL NULL {leaf: NULL, value: NULL}

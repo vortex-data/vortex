@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# starts_with() and ends_with() filter pushdown (with wildcard characters and pushdown on/off).
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT CAST(id AS INT) AS id, s
+    FROM (VALUES
+        (0, 'GrEaT-LaKeS'), (2, 'İÉx%_\\'), (5, NULL),
+        (6, 'prefix'), (7, 'suffix'), (8, '%_\\HEAD'), (9, 'XX\\head')
+    ) AS t(id, s)
+) TO '${TMP_FILE}';
+
+statement ok
+CREATE EXTERNAL TABLE str_pushdown (id INT NOT NULL, s VARCHAR)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(predicate_pushdown 'true');
+
+statement ok
+CREATE EXTERNAL TABLE str_no_pushdown (id INT NOT NULL, s VARCHAR)
+STORED AS vortex
+LOCATION '${TMP_FILE}'
+OPTIONS(predicate_pushdown 'false');
+
+query TT
+EXPLAIN SELECT id FROM str_pushdown WHERE starts_with(lower(s), '%_\\');
+----
+logical_plan
+01)Projection: str_pushdown.id
+02)--Filter: lower(str_pushdown.s) LIKE Utf8View("\%\_\\%")
+03)----TableScan: str_pushdown projection=[id, s], partial_filters=[lower(str_pushdown.s) LIKE Utf8View("\%\_\\%")]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id], file_type=vortex, predicate: lower(s@1) LIKE \%\_\\%
+
+query TT
+EXPLAIN SELECT id FROM str_pushdown WHERE ends_with(lower(s), 'fix');
+----
+logical_plan
+01)Projection: str_pushdown.id
+02)--Filter: ends_with(lower(str_pushdown.s), Utf8("fix"))
+03)----TableScan: str_pushdown projection=[id, s], partial_filters=[ends_with(lower(str_pushdown.s), Utf8("fix"))]
+physical_plan DataSourceExec: file_groups={1 group: [[${TMP_FILE}]]}, projection=[id], file_type=vortex, predicate: ends_with(lower(s@1), fix)
+
+query I
+SELECT id FROM str_pushdown WHERE starts_with(lower(s), '%_\\');
+----
+8
+
+query I rowsort
+SELECT id FROM str_pushdown WHERE ends_with(lower(s), 'fix');
+----
+6
+7
+
+query I
+SELECT id FROM str_pushdown WHERE ends_with(lower(s), '%_\\');
+----
+2
+
+query I
+SELECT id FROM str_no_pushdown WHERE ends_with(lower(s), '%_\\');
+----
+2

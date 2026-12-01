@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# octet_length projection and filter pushdown.
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+statement ok
+SET vortex.predicate_pushdown = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE EXTERNAL TABLE strings_octet (s VARCHAR NOT NULL)
+STORED AS vortex
+LOCATION '${WORK_DIR}/strings_octet/';
+
+statement ok
+INSERT INTO strings_octet VALUES ('a'), ('é'), ('abcd'), ('');
+
+query TT
+EXPLAIN SELECT s, octet_length(s) AS len FROM strings_octet WHERE octet_length(s) > 1;
+----
+logical_plan
+01)Projection: strings_octet.s, octet_length(strings_octet.s) AS len
+02)--Filter: octet_length(strings_octet.s) > Int32(1)
+03)----TableScan: strings_octet projection=[s], partial_filters=[octet_length(strings_octet.s) > Int32(1)]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/strings_octet/<slt:ignore>_0.vortex]]}, projection=[s, octet_length(s@0) as len], file_type=vortex, predicate: octet_length(s@0) > 1
+
+query TIT rowsort
+SELECT s, octet_length(s) AS len, arrow_typeof(octet_length(s))
+FROM strings_octet
+WHERE octet_length(s) > 1;
+----
+abcd 4 Int32
+é 2 Int32

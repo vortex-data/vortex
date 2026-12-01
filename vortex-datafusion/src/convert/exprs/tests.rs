@@ -5,11 +5,9 @@ use std::sync::Arc;
 
 use arrow_array::Array;
 use arrow_array::ArrayRef as ArrowArrayRef;
-use arrow_array::BooleanArray;
 use arrow_array::DictionaryArray;
 use arrow_array::FixedSizeBinaryArray;
 use arrow_array::Float64Array;
-use arrow_array::Int8Array;
 use arrow_array::Int32Array;
 use arrow_array::Int64Array;
 use arrow_array::ListArray;
@@ -17,10 +15,7 @@ use arrow_array::RecordBatch;
 use arrow_array::RunArray;
 use arrow_array::StringArray;
 use arrow_array::StructArray;
-use arrow_array::UInt8Array;
 use arrow_array::UInt32Array;
-use arrow_array::UInt64Array;
-use arrow_array::types::Float64Type;
 use arrow_array::types::Int32Type;
 use arrow_array::types::Int64Type;
 use arrow_array::types::UInt32Type;
@@ -100,7 +95,6 @@ use vortex_arrow::ArrowSession;
 use super::*;
 use crate::common_tests::ANY_STORAGE_ID;
 use crate::common_tests::AnyStorage;
-use crate::common_tests::TestSessionContext;
 use crate::convert::TryToDataFusion;
 
 #[test]
@@ -205,27 +199,6 @@ fn array_length_expr(args: Vec<Arc<dyn PhysicalExpr>>, schema: &Schema) -> Arc<d
         )
         .unwrap(),
     )
-}
-
-/// Plans `array_sum(list)` as DataFusion does, casting the list to the `Float64` list type that
-/// `array_sum` coerces it to.
-fn array_sum_expr(list: Arc<dyn PhysicalExpr>, schema: &Schema) -> DFResult<Arc<dyn PhysicalExpr>> {
-    let function = ScalarUDF::from(ArraySum::new());
-    let list_type = list.data_type(schema)?;
-    let coerced = function
-        .coerce_types(std::slice::from_ref(&list_type))?
-        .remove(0);
-    let list = if coerced == list_type {
-        list
-    } else {
-        Arc::new(df_expr::CastExpr::new(list, coerced, None))
-    };
-    Ok(Arc::new(ScalarFunctionExpr::try_new(
-        Arc::new(function),
-        vec![list],
-        schema,
-        Arc::new(ConfigOptions::new()),
-    )?))
 }
 
 /// Plans `array_transform(list, (param) -> body)` as DataFusion does: the parameter is the list's
@@ -385,25 +358,6 @@ fn test_predicate_rejects_unsupported_in_list(
     )?);
     assert!(!converts(&expr, &test_schema)?);
     Ok(())
-}
-
-#[rstest]
-#[case::values(vec![Some(1), Some(3)])]
-#[case::with_null(vec![Some(1), None])]
-#[case::null_only(vec![None])]
-#[case::singleton(vec![Some(1)])]
-#[case::duplicates(vec![Some(1), Some(1), None, None])]
-fn test_native_in_list(
-    #[case] list: Vec<Option<i32>>,
-    #[values(false, true)] negated: bool,
-) -> anyhow::Result<()> {
-    let batch = arrow_array::record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3), None]))?;
-    assert_in_list_matches(
-        Arc::new(df_expr::Column::new("a", 0)),
-        int_literals(list),
-        negated,
-        batch,
-    )
 }
 
 #[rstest]
@@ -1783,55 +1737,6 @@ fn test_length_function_invalid_arity(#[case] function: ScalarUDF, #[case] arity
     );
 }
 
-// https://github.com/vortex-data/vortex/issues/6211
-#[tokio::test]
-async fn test_cast_int_to_string() -> anyhow::Result<()> {
-    let ctx = TestSessionContext::default();
-
-    ctx.session
-        .sql(r#"copy (select 1 as id) to 'example.vortex'"#)
-        .await?
-        .show()
-        .await?;
-
-    let batches = ctx
-        .session
-        .sql(r#"select cast(id as string) as sid from 'example.vortex' where id > 0"#)
-        .await?
-        .collect()
-        .await?;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    let actual = ScalarValue::try_from_array(batches[0].column(0).as_ref(), 0)?;
-    assert!(
-        matches!(&actual, ScalarValue::Utf8(Some(value)) | ScalarValue::Utf8View(Some(value)) if value == "1")
-    );
-
-    let batches = ctx
-        .session
-        .sql(r#"select id from 'example.vortex' where cast (id as string) == '1'"#)
-        .await?
-        .collect()
-        .await?;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    let actual = ScalarValue::try_from_array(batches[0].column(0).as_ref(), 0)?;
-    assert_eq!(actual, ScalarValue::Int64(Some(1)));
-
-    // This fails as it pushes string cast to the scan
-    let batches = ctx
-        .session
-        .sql(r#"select cast(id as string) from 'example.vortex'"#)
-        .await?
-        .collect()
-        .await?;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    let actual = ScalarValue::try_from_array(batches[0].column(0).as_ref(), 0)?;
-    assert!(
-        matches!(&actual, ScalarValue::Utf8(Some(value)) | ScalarValue::Utf8View(Some(value)) if value == "1")
-    );
-
-    Ok(())
-}
-
 /// A cast whose target is a UUID-tagged `FixedSizeBinary(16)` must resolve
 /// through the dtype extension registry (UUID is registered on the default
 /// session) instead of the static, non-plugin-aware `DType::from_arrow`,
@@ -1852,38 +1757,6 @@ fn test_cast_to_uuid_resolves_via_registry() -> anyhow::Result<()> {
     // Must convert without panicking — the static path would `unimplemented!()`.
     assert!(converts(&cast, &schema)?);
     Ok(())
-}
-
-/// Test that applying a CASE expression to an Arrow RecordBatch using DataFusion
-/// matches the result of applying the converted Vortex expression.
-#[test]
-fn test_case_when_datafusion_vortex_equivalence() -> anyhow::Result<()> {
-    let batch = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![Field::new(
-            "value",
-            DataType::Int32,
-            false,
-        )])),
-        vec![Arc::new(Int32Array::from(vec![1, 5, 10, 15, 20]))],
-    )?;
-    let value: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("value", 0));
-    let int32 =
-        |v| Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(v)))) as Arc<dyn PhysicalExpr>;
-    let greater_than = |threshold| {
-        Arc::new(df_expr::BinaryExpr::new(
-            Arc::clone(&value),
-            DFOperator::Gt,
-            int32(threshold),
-        )) as Arc<dyn PhysicalExpr>
-    };
-
-    // CASE WHEN value > 10 THEN 100 WHEN value > 5 THEN 50 ELSE 0 END
-    let case_expr = df_expr::CaseExpr::try_new(
-        None,
-        vec![(greater_than(10), int32(100)), (greater_than(5), int32(50))],
-        Some(int32(0)),
-    )?;
-    assert_native_matches(Arc::new(case_expr), batch)
 }
 
 fn assert_native_matches(expr: Arc<dyn PhysicalExpr>, batch: RecordBatch) -> anyhow::Result<()> {
@@ -1951,118 +1824,6 @@ fn test_native_integer_division(
             Arc::new(df_expr::Column::new("a", 0)),
             DFOperator::Divide,
             Arc::new(df_expr::Column::new("b", 1)),
-        )),
-        batch,
-    )
-}
-
-#[rstest]
-#[case::add(DFOperator::Plus)]
-#[case::sub(DFOperator::Minus)]
-#[case::mul(DFOperator::Multiply)]
-#[case::div(DFOperator::Divide)]
-fn test_native_float_arithmetic(#[case] operator: DFOperator) -> anyhow::Result<()> {
-    let batch = arrow_array::record_batch!(
-        (
-            "a",
-            Float64,
-            vec![
-                Some(f64::NAN),
-                Some(f64::INFINITY),
-                Some(-0.0),
-                Some(f64::MAX),
-                None
-            ]
-        ),
-        ("b", Float64, vec![0.0, f64::NEG_INFINITY, 0.0, 2.0, 0.0])
-    )?;
-    assert_native_matches(
-        Arc::new(df_expr::BinaryExpr::new(
-            Arc::new(df_expr::Column::new("a", 0)),
-            operator,
-            Arc::new(df_expr::Column::new("b", 1)),
-        )),
-        batch,
-    )
-}
-
-#[rstest]
-#[case::identity(DataType::Int32)]
-#[case::widen(DataType::Int64)]
-fn test_native_integer_cast(#[case] target: DataType) -> anyhow::Result<()> {
-    let batch = arrow_array::record_batch!((
-        "a",
-        Int32,
-        vec![Some(i32::MIN), Some(i32::MAX), Some(0), None]
-    ))?;
-    assert_native_matches(
-        Arc::new(df_expr::CastExpr::new(
-            Arc::new(df_expr::Column::new("a", 0)),
-            target,
-            None,
-        )),
-        batch,
-    )
-}
-
-#[test]
-fn test_native_float_cast() -> anyhow::Result<()> {
-    let batch = arrow_array::record_batch!((
-        "a",
-        Float32,
-        vec![
-            Some(f32::NAN),
-            Some(f32::INFINITY),
-            Some(-0.0),
-            Some(f32::MAX),
-            None
-        ]
-    ))?;
-    assert_native_matches(
-        Arc::new(df_expr::CastExpr::new(
-            Arc::new(df_expr::Column::new("a", 0)),
-            DataType::Float64,
-            None,
-        )),
-        batch,
-    )
-}
-
-#[rstest]
-#[case::bool_to_f64(
-    Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
-    DataType::Float64
-)]
-#[case::i8_to_f64(
-    Arc::new(Int8Array::from(vec![Some(i8::MIN), Some(i8::MAX), None])),
-    DataType::Float64
-)]
-#[case::i64_to_f64(
-    Arc::new(Int64Array::from(vec![Some(i64::MIN), Some(i64::MAX), Some((1 << 53) + 1), None])),
-    DataType::Float64
-)]
-#[case::u64_to_f64(
-    Arc::new(UInt64Array::from(vec![Some(u64::MAX), Some((1 << 53) + 1), None])),
-    DataType::Float64
-)]
-#[case::u8_to_i16(
-    Arc::new(UInt8Array::from(vec![Some(u8::MAX), Some(0), None])),
-    DataType::Int16
-)]
-#[case::u32_to_i64(
-    Arc::new(UInt32Array::from(vec![Some(u32::MAX), Some(0), None])),
-    DataType::Int64
-)]
-fn test_native_numeric_cast(
-    #[case] values: arrow_array::ArrayRef,
-    #[case] target: DataType,
-) -> anyhow::Result<()> {
-    let batch = RecordBatch::try_from_iter([("a", values)])?;
-    assert_native_matches(
-        Arc::new(df_expr::CastExpr::new(
-            Arc::new(df_expr::Column::new("a", 0)),
-            target,
-            None,
         )),
         batch,
     )
@@ -2245,10 +2006,13 @@ fn string_function_values() -> StringArray {
     ])
 }
 
-/// Checks both natural coercion and an explicit supported `Utf8View` cast across encodings.
-/// The explicit cast exercises native dictionary evaluation even when natural coercion would
-/// decode to `Utf8` and conversion must decline it. Actual SQL filter placement is tested in
-/// `persistent::tests::test_string_function_filter_pushdown`.
+/// Checks both natural coercion and an explicit supported `Utf8View` cast across plain `Utf8`,
+/// dictionary, and REE-dictionary encodings, plus expression proto round-tripping. SQL string
+/// pushdown (`Utf8View`, plus plain `Utf8` in 31/32) is covered in
+/// `28_string_lower_pushdown.slt` through `32_string_utf8_view_alias_and_folding.slt`.
+///
+/// Justified >20 cases (18 expressions x 2 cast modes = 36): each case exercises a distinct
+/// string-function conversion and dictionary/REE-dictionary evaluation path.
 #[rstest]
 #[case::lower("lower({input})", true)]
 #[case::equality("lower({input}) = 'great-lakes'", true)]
@@ -2283,7 +2047,6 @@ fn test_string_functions_match_datafusion(
     let dictionary = DictionaryArray::<UInt32Type>::from_iter(strings.iter());
     let runs = cast(&dictionary, &ree_dict_utf8(DataType::Int32))?;
     for values in [
-        cast(&strings, &DataType::Utf8View)?,
         Arc::new(strings) as arrow_array::ArrayRef,
         Arc::new(dictionary),
         runs,
@@ -2371,7 +2134,12 @@ fn test_large_string_position_matches_datafusion() -> anyhow::Result<()> {
         ("s", LargeUtf8, vec![Some("é📊hello"), None, Some("")]),
         ("needle", LargeUtf8, vec![Some("h"), Some(""), Some("x")])
     )?;
-    assert_native_matches(plan_predicate("strpos(s, needle)", &batch.schema())?, batch)
+    let expr = plan_predicate("strpos(s, needle)", &batch.schema())?;
+    assert_eq!(
+        expr.return_field(&batch.schema())?.data_type(),
+        &DataType::Int64
+    );
+    assert_native_matches(expr, batch)
 }
 
 /// Regression test for #10634: coercion casts `REE<Dict<Utf8>>` columns to `Dict<Utf8>` before
@@ -2471,42 +2239,7 @@ fn test_ree_dict_comparison_matches_datafusion(#[case] predicate: &str) -> anyho
     assert_native_matches(plan_predicate(predicate, &schema)?, batch)
 }
 
-/// Filters on plain, dictionary and run-end encoded columns of these value types evaluate the same
-/// in Vortex as in DataFusion. Add a value type here when `supported_data_types` starts to accept
-/// it.
-#[rstest]
-fn test_encoded_comparison_matches_datafusion(
-    #[values(
-        DataType::Int8,
-        DataType::Int16,
-        DataType::Int32,
-        DataType::Int64,
-        DataType::UInt8,
-        DataType::UInt16,
-        DataType::UInt32,
-        DataType::UInt64,
-        DataType::Float16,
-        DataType::Float32,
-        DataType::Float64,
-        DataType::Decimal128(10, 2),
-        DataType::Decimal256(20, 2),
-        DataType::Boolean,
-        DataType::Date32,
-        DataType::Date64,
-        DataType::Timestamp(ArrowTimeUnit::Nanosecond, None),
-        DataType::Timestamp(ArrowTimeUnit::Millisecond, Some("UTC".into())),
-        DataType::Time32(ArrowTimeUnit::Second),
-        DataType::Time64(ArrowTimeUnit::Nanosecond),
-        DataType::Utf8,
-        DataType::LargeUtf8,
-        DataType::Utf8View,
-        DataType::Binary,
-        DataType::LargeBinary,
-        DataType::BinaryView
-    )]
-    value_type: DataType,
-    #[values("plain", "dictionary", "ree_int16", "ree_int32", "ree_int64")] encoding: &str,
-) -> anyhow::Result<()> {
+fn assert_encoded_comparison_matches(value_type: DataType, encoding: &str) -> anyhow::Result<()> {
     // DataFusion casts the literal to the column's dictionary type, which Arrow cannot build for
     // Boolean values, so it cannot plan the comparison.
     if value_type == DataType::Boolean && encoding == "dictionary" {
@@ -2602,6 +2335,69 @@ fn test_encoded_comparison_matches_datafusion(
     Ok(())
 }
 
+/// Filters on plain, dictionary, and run-end encoded columns of these value types evaluate the
+/// same in Vortex as in DataFusion.
+///
+/// Justified >20 cases (18 types x 3 encodings = 54): each type exercises a distinct Vortex
+/// comparison/cast kernel path across plain, dictionary, and REE physical encodings.
+#[rstest]
+fn test_encoded_comparison_matches_datafusion(
+    #[values(
+        DataType::Int8,
+        DataType::Int32,
+        DataType::UInt64,
+        DataType::Float16,
+        DataType::Float64,
+        DataType::Decimal128(10, 2),
+        DataType::Decimal256(20, 2),
+        DataType::Boolean,
+        DataType::Date32,
+        DataType::Timestamp(ArrowTimeUnit::Nanosecond, None),
+        DataType::Timestamp(ArrowTimeUnit::Millisecond, Some("UTC".into())),
+        DataType::Time32(ArrowTimeUnit::Second),
+        DataType::Time64(ArrowTimeUnit::Nanosecond),
+        DataType::Utf8,
+        DataType::LargeUtf8,
+        DataType::Utf8View,
+        DataType::Binary,
+        DataType::BinaryView
+    )]
+    value_type: DataType,
+    #[values("plain", "dictionary", "ree_int32")] encoding: &str,
+) -> anyhow::Result<()> {
+    assert_encoded_comparison_matches(value_type, encoding)
+}
+
+/// Exercises the remaining integer, float, temporal, and binary value types across plain and
+/// dictionary encodings.
+#[rstest]
+fn test_encoded_comparison_additional_types(
+    #[values(
+        DataType::Int16,
+        DataType::Int64,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::Float32,
+        DataType::Date64,
+        DataType::LargeBinary
+    )]
+    value_type: DataType,
+    #[values("plain", "dictionary")] encoding: &str,
+) -> anyhow::Result<()> {
+    assert_encoded_comparison_matches(value_type, encoding)
+}
+
+/// Exercises the remaining REE run-end integer widths (`Int16` and `Int64`) without repeating
+/// every value type across all three widths.
+#[rstest]
+fn test_ree_run_end_widths_match_datafusion(
+    #[values(DataType::Int32, DataType::Utf8, DataType::Boolean)] value_type: DataType,
+    #[values("ree_int16", "ree_int64")] encoding: &str,
+) -> anyhow::Result<()> {
+    assert_encoded_comparison_matches(value_type, encoding)
+}
+
 #[rstest]
 #[case::add(DFOperator::Plus)]
 #[case::sub(DFOperator::Minus)]
@@ -2610,9 +2406,9 @@ fn test_encoded_comparison_matches_datafusion(
 fn test_integer_arithmetic_pushdown_ignores_overflow_mode(
     #[case] op: DFOperator,
     #[values(false, true)] checked: bool,
-) -> DFResult<()> {
+) -> anyhow::Result<()> {
     let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
-    let expr: Arc<dyn PhysicalExpr> = Arc::new(
+    let pushdown_expr: Arc<dyn PhysicalExpr> = Arc::new(
         df_expr::BinaryExpr::new(
             Arc::new(df_expr::Column::new("a", 0)),
             op,
@@ -2620,19 +2416,8 @@ fn test_integer_arithmetic_pushdown_ignores_overflow_mode(
         )
         .with_fail_on_overflow(checked),
     );
-    assert!(converts(&expr, &schema)?);
-    Ok(())
-}
+    assert!(converts(&pushdown_expr, &schema)?);
 
-#[rstest]
-#[case::add(DFOperator::Plus)]
-#[case::sub(DFOperator::Minus)]
-#[case::mul(DFOperator::Multiply)]
-#[case::div(DFOperator::Divide)]
-fn test_native_integer_arithmetic(
-    #[case] op: DFOperator,
-    #[values(false, true)] checked: bool,
-) -> anyhow::Result<()> {
     let batch = arrow_array::record_batch!(
         ("a", Int32, vec![Some(-12), Some(0), Some(12), None]),
         ("b", Int32, vec![-2, 2, 2, 0])
@@ -2648,87 +2433,6 @@ fn test_native_integer_arithmetic(
         ),
         batch,
     )
-}
-
-#[rstest]
-#[case::add(DFOperator::Plus)]
-#[case::sub(DFOperator::Minus)]
-#[case::mul(DFOperator::Multiply)]
-#[case::div(DFOperator::Divide)]
-fn test_native_decimal_arithmetic(#[case] op: DFOperator) -> anyhow::Result<()> {
-    let batch = RecordBatch::try_from_iter([
-        (
-            "a",
-            Arc::new(
-                arrow_array::Decimal128Array::from(vec![Some(-1200), Some(0), Some(1200), None])
-                    .with_precision_and_scale(12, 2)?,
-            ) as arrow_array::ArrayRef,
-        ),
-        (
-            "b",
-            Arc::new(
-                arrow_array::Decimal128Array::from(vec![-200, 200, 200, 0])
-                    .with_precision_and_scale(12, 2)?,
-            ) as arrow_array::ArrayRef,
-        ),
-    ])?;
-    assert_native_matches(
-        Arc::new(df_expr::BinaryExpr::new(
-            Arc::new(df_expr::Column::new("a", 0)),
-            op,
-            Arc::new(df_expr::Column::new("b", 1)),
-        )),
-        batch,
-    )
-}
-
-#[rstest]
-#[case::then_branch("then")]
-#[case::else_branch("else")]
-#[case::later_condition("when")]
-#[case::no_else("no_else")]
-#[case::selected_error("error")]
-fn test_native_case_short_circuit(
-    #[case] branch: &str,
-    #[values(8, 512)] len: usize,
-    #[values(false, true)] contiguous: bool,
-) -> anyhow::Result<()> {
-    let values = [Some(0), Some(2), None, Some(-2)];
-    let values = (0..len)
-        .map(|i| values[if contiguous { i / (len / 4) } else { i % 4 }])
-        .collect::<Vec<_>>();
-    let batch = arrow_array::record_batch!(("a", Int32, values))?;
-    let a: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 0));
-    let literal = |value| {
-        Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(value)))) as Arc<dyn PhysicalExpr>
-    };
-    let binary = |left, op, right| {
-        Arc::new(df_expr::BinaryExpr::new(left, op, right)) as Arc<dyn PhysicalExpr>
-    };
-    let division = binary(literal(12), DFOperator::Divide, Arc::clone(&a));
-    let is_zero = binary(Arc::clone(&a), DFOperator::Eq, literal(0));
-    let (pairs, otherwise) = match branch {
-        "then" | "no_else" => (
-            vec![(binary(a, DFOperator::NotEq, literal(0)), division)],
-            (branch == "then").then(|| literal(0)),
-        ),
-        "else" => (vec![(is_zero, literal(0))], Some(division)),
-        "when" => (
-            vec![
-                (is_zero, literal(7)),
-                (
-                    binary(Arc::clone(&division), DFOperator::Gt, literal(0)),
-                    division,
-                ),
-            ],
-            Some(literal(0)),
-        ),
-        "error" => (vec![(is_zero, division)], Some(literal(0))),
-        _ => unreachable!(),
-    };
-    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::CaseExpr::try_new(None, pairs, otherwise)?);
-    assert_eq!(expr.evaluate(&batch).is_err(), branch == "error");
-    assert_native_matches(expr, batch)
 }
 
 #[rstest]
@@ -3150,159 +2854,6 @@ fn test_column_identity_validation_skips_dynamic_filters() -> DFResult<()> {
     Ok(())
 }
 
-#[rstest]
-fn test_native_nested_list_length(
-    #[values(false, true)] nullable_parent: bool,
-) -> anyhow::Result<()> {
-    let mut lists =
-        arrow_array::builder::ListBuilder::new(arrow_array::builder::Int32Builder::new());
-    lists.values().append_value(1);
-    lists.append(true);
-    lists.append(true);
-    lists.append(false);
-    let lists = Arc::new(lists.finish());
-    let field = Arc::new(Field::new("items", lists.data_type().clone(), true));
-    let payload = Arc::new(StructArray::new(
-        vec![field].into(),
-        vec![lists],
-        nullable_parent.then(|| NullBuffer::from(vec![true, false, true])),
-    ));
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "payload",
-        payload.data_type().clone(),
-        nullable_parent,
-    )]));
-    let batch = RecordBatch::try_new(schema, vec![payload])?;
-    let get_field: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
-        Arc::new(ScalarUDF::from(GetFieldFunc::new())),
-        vec![
-            Arc::new(df_expr::Column::new("payload", 0)),
-            Arc::new(df_expr::Literal::new(ScalarValue::Utf8(Some(
-                "items".into(),
-            )))),
-        ],
-        &batch.schema(),
-        Arc::new(ConfigOptions::new()),
-    )?);
-    let length = array_length_expr(vec![get_field], &batch.schema());
-    if nullable_parent {
-        let converted = convert(length, &batch.schema())?;
-        let session = VortexSession::default();
-        let input = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())?;
-        assert_arrays_eq!(
-            input.apply(&converted)?,
-            PrimitiveArray::from_option_iter([Some(1u64), None, None]),
-            &mut session.create_execution_ctx()
-        );
-        Ok(())
-    } else {
-        assert_native_matches(length, batch)
-    }
-}
-
-#[rstest]
-fn test_native_array_sum(
-    #[values(DataType::Int64, DataType::Float64)] element: DataType,
-) -> anyhow::Result<()> {
-    let lists = ListArray::from_iter_primitive::<Int64Type, _, _>([
-        Some(vec![Some(1), None, Some(2)]),
-        Some(vec![]),
-        Some(vec![None, None]),
-        None,
-        Some(vec![Some(0), Some(3)]),
-        Some(vec![Some(i64::MAX), Some(i64::MAX)]),
-        Some(vec![Some(1 << 53), Some(1), Some(1)]),
-    ]);
-    let data_type = DataType::new_list(element, true);
-    let batch = RecordBatch::try_from_iter([("xs", cast(&lists, &data_type)?)])?;
-    let expr = array_sum_expr(Arc::new(df_expr::Column::new("xs", 0)), &batch.schema())?;
-    assert_native_matches(expr, batch)
-}
-
-#[test]
-fn test_native_array_sum_nan() -> anyhow::Result<()> {
-    let lists = ListArray::from_iter_primitive::<Float64Type, _, _>([Some(vec![
-        Some(1.0),
-        Some(f64::NAN),
-    ])]);
-    let batch = RecordBatch::try_from_iter([("xs", Arc::new(lists) as arrow_array::ArrayRef)])?;
-    let schema = batch.schema();
-    let converted = convert(
-        array_sum_expr(Arc::new(df_expr::Column::new("xs", 0)), &schema)?,
-        &schema,
-    )?;
-    let session = VortexSession::default();
-    let sum = session
-        .arrow()
-        .from_arrow_record_batch(batch, &schema)?
-        .apply(&converted)?
-        .execute_scalar(0, &mut session.create_execution_ctx())?;
-    assert!(
-        sum.as_primitive()
-            .typed_value::<f64>()
-            .is_some_and(f64::is_nan)
-    );
-    Ok(())
-}
-
-/// `[[1, null, 2], [], [null, null], null, [0, 3]]` as the `xs` column.
-fn int_lists() -> anyhow::Result<RecordBatch> {
-    let lists = ListArray::from_iter_primitive::<Int64Type, _, _>([
-        Some(vec![Some(1), None, Some(2)]),
-        Some(vec![]),
-        Some(vec![None, None]),
-        None,
-        Some(vec![Some(0), Some(3)]),
-    ]);
-    Ok(RecordBatch::try_from_iter([(
-        "xs",
-        Arc::new(lists) as arrow_array::ArrayRef,
-    )])?)
-}
-
-fn is_not_null_body(x: Arc<dyn PhysicalExpr>) -> DFResult<Arc<dyn PhysicalExpr>> {
-    Ok(Arc::new(df_expr::IsNotNullExpr::new(x)))
-}
-
-fn eq_zero_body(x: Arc<dyn PhysicalExpr>) -> DFResult<Arc<dyn PhysicalExpr>> {
-    Ok(Arc::new(df_expr::BinaryExpr::new(
-        x,
-        DFOperator::Eq,
-        Arc::new(df_expr::Literal::new(ScalarValue::Int64(Some(0)))),
-    )))
-}
-
-fn plus_one_body(x: Arc<dyn PhysicalExpr>) -> DFResult<Arc<dyn PhysicalExpr>> {
-    Ok(Arc::new(df_expr::BinaryExpr::new(
-        x,
-        DFOperator::Plus,
-        Arc::new(df_expr::Literal::new(ScalarValue::Int64(Some(1)))),
-    )))
-}
-
-/// Builds a lambda body from its parameter.
-type LambdaBody = fn(Arc<dyn PhysicalExpr>) -> DFResult<Arc<dyn PhysicalExpr>>;
-
-#[rstest]
-#[case::is_not_null(is_not_null_body)]
-#[case::eq(eq_zero_body)]
-#[case::plus(plus_one_body)]
-fn test_native_array_transform(
-    #[case] body: LambdaBody,
-    #[values(false, true)] summed: bool,
-) -> anyhow::Result<()> {
-    let batch = int_lists()?;
-    let schema = batch.schema();
-    let xs = Arc::new(df_expr::Column::new("xs", 0));
-    let mut expr = array_transform_expr(xs, "x", 1, body, &schema)?;
-    if summed {
-        expr = array_sum_expr(expr, &schema)?;
-    }
-    assert_native_matches(expr, batch)
-}
-
 /// `100 / x` never sees the zero under a null list, as DataFusion drops the values under nulls.
 #[test]
 fn test_native_array_transform_skips_values_under_null_lists() -> anyhow::Result<()> {
@@ -3328,36 +2879,6 @@ fn test_native_array_transform_skips_values_under_null_lists() -> anyhow::Result
         &schema,
     )?;
     expr.evaluate(&batch)?;
-    assert_native_matches(expr, batch)
-}
-
-/// `array_transform(xss, (x) -> array_transform(x, (y) -> y IS NOT NULL))`, and the same with the
-/// inner parameter also named `x`, shadowing the outer one.
-#[rstest]
-#[case::distinct("y")]
-#[case::shadowed("x")]
-fn test_native_nested_array_transform(#[case] inner_param: &str) -> anyhow::Result<()> {
-    let inner = ListArray::from_iter_primitive::<Int64Type, _, _>([
-        Some(vec![Some(1), None]),
-        Some(vec![]),
-        None,
-        Some(vec![Some(2)]),
-    ]);
-    let lists = ListArray::try_new(
-        Arc::new(Field::new("item", inner.data_type().clone(), true)),
-        OffsetBuffer::from_lengths([2, 0, 2]),
-        Arc::new(inner),
-        Some(NullBuffer::from(vec![true, true, false])),
-    )?;
-    let batch = RecordBatch::try_from_iter([("xss", Arc::new(lists) as arrow_array::ArrayRef)])?;
-    let schema = batch.schema();
-    let expr = array_transform_expr(
-        Arc::new(df_expr::Column::new("xss", 0)),
-        "x",
-        1,
-        |x| array_transform_expr(x, inner_param, 2, is_not_null_body, &schema),
-        &schema,
-    )?;
     assert_native_matches(expr, batch)
 }
 
@@ -3422,16 +2943,6 @@ fn test_native_case_null_conditions() -> anyhow::Result<()> {
         None,
     )?);
     assert_native_matches(expr, batch)
-}
-
-#[rstest]
-fn test_native_not(#[values(false, true)] nested: bool) -> anyhow::Result<()> {
-    let batch = arrow_array::record_batch!(("a", Boolean, vec![Some(true), Some(false), None]))?;
-    let mut expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("a", 0));
-    if nested {
-        expr = Arc::new(df_expr::NotExpr::new(expr));
-    }
-    assert_native_matches(Arc::new(df_expr::NotExpr::new(expr)), batch)
 }
 
 #[test]
