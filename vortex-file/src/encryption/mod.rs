@@ -136,6 +136,11 @@ impl Debug for EncryptionKey {
 pub trait KeyRetriever: Send + Sync {
     /// Return the key identified by `key_metadata`.
     async fn retrieve_key(&self, key_metadata: &[u8]) -> VortexResult<EncryptionKey>;
+
+    #[doc(hidden)]
+    fn static_key(&self) -> Option<&EncryptionKey> {
+        None
+    }
 }
 
 /// A [`KeyRetriever`] from a function that resolves keys without blocking.
@@ -154,6 +159,10 @@ where
 impl KeyRetriever for EncryptionKey {
     async fn retrieve_key(&self, _key_metadata: &[u8]) -> VortexResult<EncryptionKey> {
         Ok(self.clone())
+    }
+
+    fn static_key(&self) -> Option<&EncryptionKey> {
+        Some(self)
     }
 }
 
@@ -182,7 +191,7 @@ impl KeyConfig {
     }
 
     /// The key.
-    pub(crate) fn key(&self) -> &EncryptionKey {
+    pub fn key(&self) -> &EncryptionKey {
         &self.key
     }
 
@@ -332,6 +341,9 @@ impl FileEncryption {
 
     /// Validate the field keys and key metadata before a file is written.
     pub(crate) fn validate(&self) -> VortexResult<()> {
+        if self.algorithm == EncryptionAlgorithm::None {
+            vortex_bail!("EncryptionAlgorithm::None cannot be used to encrypt a file");
+        }
         for (index, (path, _)) in self.field_keys.iter().enumerate() {
             if path.is_root() {
                 vortex_bail!("Cannot encrypt the root field with a field key");
@@ -383,7 +395,6 @@ impl FileEncryption {
     pub(crate) fn field_keys(&self) -> &[(FieldPath, EncryptionKeyName)] {
         &self.field_keys
     }
-
     /// Create the cipher of `key` for one file.
     pub(crate) fn file_cipher(&self, key: &KeyConfig) -> VortexResult<SegmentCipher> {
         key.file_cipher(self.algorithm, self.aad_prefix.as_deref())
@@ -429,6 +440,10 @@ impl FileDecryption {
             cache_plaintext: false,
             field_key_statistics: true,
         }
+    }
+
+    pub(crate) fn static_key(&self) -> Option<&EncryptionKey> {
+        self.keys.static_key()
     }
 
     /// Supply the AAD prefix the file was bound to, such as its path.

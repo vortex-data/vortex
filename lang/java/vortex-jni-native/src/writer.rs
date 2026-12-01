@@ -70,6 +70,8 @@ use vortex_arrow::ArrowSessionExt;
 use crate::RUNTIME;
 use crate::buffer::exported_buffer_addresses;
 use crate::buffer::import_buffers;
+use crate::encryption::ExtractedFileEncryption;
+use crate::encryption::extract_file_encryption;
 use crate::errors::JNIError;
 use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
@@ -130,17 +132,39 @@ fn write_queue(
 
 /// Write options for `session`: its defaults, or the compact strategy, which trades read throughput
 /// for file size as Python's `VortexWriteOptions.compact()` does.
-fn session_write_options(session: &VortexSession, compact: bool) -> VortexWriteOptions {
-    let options = session.write_options();
-    if !compact {
-        return options;
+fn session_write_options(
+    session: &VortexSession,
+    compact: bool,
+    metadata: HashMap<String, ByteBuffer>,
+    encryption: Option<ExtractedFileEncryption>,
+) -> VortexResult<VortexWriteOptions> {
+    if let Some(extracted) = &encryption
+        && let Some(validation) = &extracted.validation_encryption
+    {
+        session
+            .write_options()
+            .with_encryption(validation.clone())
+            .validate_encryption()?;
     }
-    let compressor = BtrBlocksCompressorBuilder::from_session(session).with_compact();
-    options.with_strategy(
-        WriteStrategyBuilder::from_session(session)
-            .with_btrblocks_builder(compressor)
-            .build(),
-    )
+
+    let mut options = session.write_options().with_metadata_segments(metadata);
+    if compact {
+        let compressor = BtrBlocksCompressorBuilder::from_session(session).with_compact();
+        let mut builder =
+            WriteStrategyBuilder::from_session(session).with_btrblocks_builder(compressor);
+        if let Some(extracted) = &encryption {
+            for (field, key_name) in &extracted.compact_field_keys {
+                builder = builder.with_field_encryption(field.clone(), key_name.clone());
+            }
+        }
+        options = options.with_strategy(builder.build());
+    }
+    if let Some(extracted) = encryption {
+        options = options.with_encryption(extracted.encryption);
+    }
+    options.validate_metadata()?;
+    options.validate_encryption()?;
+    Ok(options)
 }
 
 /// Native writer holding a write-task handle and a sender that Java pushes batches into.
@@ -306,6 +330,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
     options: JObject,
     metadata: JObject,
     compact: jboolean,
+    encryption: JObject,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
@@ -322,12 +347,9 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
         let file_path: String = uri.try_to_string(env)?;
         let properties: HashMap<String, String> = extract_properties(env, &options)?;
         let metadata = extract_metadata(env, &metadata)?;
+        let encryption = extract_file_encryption(env, &encryption, compact)?;
         let resolved = resolve_store(&file_path, &properties)?;
-        let write_options =
-            session_write_options(session, compact).with_metadata_segments(metadata);
-        // The same check runs inside `write`, but only once the write task is under way, where
-        // it would surface as an opaque send failure on the first batch.
-        write_options.validate_metadata()?;
+        let write_options = session_write_options(session, compact, metadata, encryption)?;
 
         let writer = match resolved {
             ResolvedStore::Path(path) => {
@@ -371,6 +393,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
     arrow_schema_addr: jlong,
     metadata: JObject,
     compact: jboolean,
+    encryption: JObject,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
@@ -388,12 +411,10 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
         let write_schema = session.arrow().from_arrow_schema(arrow_schema.as_ref())?;
 
         let metadata = extract_metadata(env, &metadata)?;
+        let encryption = extract_file_encryption(env, &encryption, compact)?;
         let vm = env.get_java_vm()?;
         let writable = Arc::new(env.new_global_ref(&writable)?);
-        let write_options =
-            session_write_options(session, compact).with_metadata_segments(metadata);
-        // See the note in `create`: validate before the write task can start.
-        write_options.validate_metadata()?;
+        let write_options = session_write_options(session, compact, metadata, encryption)?;
 
         let writer = NativeWriter::start(
             session,
