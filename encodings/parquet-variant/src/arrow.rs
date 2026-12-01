@@ -32,14 +32,14 @@ use vortex_array::VTable;
 use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::arrays::Dict;
 use vortex_array::arrays::List;
 use vortex_array::arrays::Masked;
+use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
+use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
-use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::masked::MaskedArrayExt;
 use vortex_array::arrays::masked::MaskedArraySlotsExt;
@@ -63,7 +63,7 @@ use vortex_arrow::ArrowSession;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_arrow::to_arrow_null_buffer;
-use vortex_error::VortexExpect;
+use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -76,11 +76,9 @@ use vortex_session::registry::Id;
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
 use crate::ParquetVariantArraySlotsExt;
-use crate::array::try_parquet_typed_value_from_logical_shredded;
+use crate::array::parquet_typed_value_from_logical_shredded_with_mode;
 use crate::builder::StorageBuilder;
 use crate::extract::find_object_field_conflicts;
-use crate::extract::is_non_empty_object;
-use crate::extract::metadata_contains_any;
 
 /// Arrow canonical extension name for Parquet Variant storage.
 const PARQUET_VARIANT_ARROW_EXTENSION_NAME: &str = "arrow.parquet.variant";
@@ -141,6 +139,46 @@ pub(crate) fn export_storage_to_target<T: ParquetVariantArrayExt>(
     )?))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrepareMode {
+    /// Export to unshredded `(metadata, value)`: `unshred_variant` validates residual rows.
+    ExportUnshredded,
+    /// Export to shredded storage or `variant_get`: probe residual headers for shadowed fields.
+    ExportShredded,
+    /// Explicitly unify mixed chunk schemas, conflicting types, and shadowed residual fields.
+    Unify,
+}
+
+/// Unifies the shredding of `array` into a single [`ParquetVariant`] storage array, unioning
+/// compatible shredded object fields, folding conflicting types into `value`, and merging any
+/// residual object fields that overlap with `typed_value`.
+pub fn unify_variant_shredding(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    vortex_ensure!(
+        array.dtype().is_variant(),
+        "unify_variant_shredding requires a Variant array, found {}",
+        array.dtype()
+    );
+    let array = array.execute_until::<ParquetVariantExportable>(ctx)?;
+    if array.is::<ParquetVariant>() || array.is_empty() {
+        return Ok(array);
+    }
+    let array = if is_non_empty_chunked(&array) {
+        array.execute::<VariantArray>(ctx)?.into_array()
+    } else if let Some(masked) = array.as_opt::<Masked>()
+        && is_non_empty_chunked(masked.child())
+    {
+        let child = masked
+            .child()
+            .clone()
+            .execute::<VariantArray>(ctx)?
+            .into_array();
+        MaskedArray::try_new(child, masked.masked_validity(), ctx)?.into_array()
+    } else {
+        array
+    };
+    prepare_variant_for_export_with_mode(array, None, PrepareMode::Unify, ctx)
+}
+
 fn export_unshredded_storage_to_target<T: ParquetVariantArrayExt>(
     parquet_array: &T,
     target_fields: &Fields,
@@ -148,7 +186,17 @@ fn export_unshredded_storage_to_target<T: ParquetVariantArrayExt>(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
     let arrow_variant = parquet_array.to_arrow(options, ctx)?;
-    let unshredded = unshred_variant(&arrow_variant)?;
+    let unshredded = unshred_variant(&arrow_variant).map_err(|err| {
+        let shadowed = is_shadowed_residual_error(&err);
+        let err = VortexError::from(err);
+        if shadowed {
+            err.with_context(
+                "cannot export Variant with shadowed residual fields to Arrow; call unify_variant_shredding first",
+            )
+        } else {
+            err
+        }
+    })?;
     export_arrow_variant_to_target(&unshredded, target_fields)
 }
 
@@ -185,29 +233,6 @@ fn is_shadowed_residual_error(err: &ArrowError) -> bool {
     )
 }
 
-/// Optimistically exports `array` to unshredded `target_fields` without pre-scanning rows,
-/// returning `Ok(None)` if `unshred_variant` detects a shadowed residual field.
-fn try_export_unshredded(
-    array: ArrayRef,
-    target_fields: &Fields,
-    options: &ArrowExportOptions,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrowArrayRef>> {
-    let Some(parquet_array) = try_prepare_variant_for_export(array, None, false, ctx)? else {
-        return Ok(None);
-    };
-    let parquet_array = parquet_array.as_::<ParquetVariant>();
-    if parquet_array.typed_value().is_none() {
-        return export_storage_to_target(&parquet_array, target_fields, options, ctx).map(Some);
-    }
-    let arrow_variant = parquet_array.to_arrow(options, ctx)?;
-    match unshred_variant(&arrow_variant) {
-        Ok(unshredded) => export_arrow_variant_to_target(&unshredded, target_fields).map(Some),
-        Err(err) if is_shadowed_residual_error(&err) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
 /// Merges the `typed_value` of Parquet Variant storage into its `value`, giving storage with the
 /// same rows and no `typed_value`.
 fn unshred_storage<T: ParquetVariantArrayExt>(
@@ -215,28 +240,13 @@ fn unshred_storage<T: ParquetVariantArrayExt>(
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    Ok(try_unshred_storage(parquet_array, options, true, ctx)?
-        .vortex_expect("resolving shadowed residuals cannot request a retry"))
-}
-
-fn try_unshred_storage<T: ParquetVariantArrayExt>(
-    parquet_array: &T,
-    options: &ArrowExportOptions,
-    resolve_shadowed: bool,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
     let arrow_variant = parquet_array.to_arrow(options, ctx)?;
-    let unshredded = match unshred_variant(&arrow_variant) {
-        Ok(unshredded) => unshredded,
-        Err(err) if !resolve_shadowed && is_shadowed_residual_error(&err) => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
-    let imported = if parquet_array.as_ref().dtype().is_nullable() {
-        ParquetVariant::from_arrow_variant_nullable(&unshredded, &ctx.session().arrow())?
+    let unshredded = unshred_variant(&arrow_variant)?;
+    if parquet_array.as_ref().dtype().is_nullable() {
+        ParquetVariant::from_arrow_variant_nullable(&unshredded, &ctx.session().arrow())
     } else {
-        ParquetVariant::from_arrow_variant(&unshredded, &ctx.session().arrow())?
-    };
-    Ok(Some(imported))
+        ParquetVariant::from_arrow_variant(&unshredded, &ctx.session().arrow())
+    }
 }
 
 /// Stop before canonicalization hides constant, masked, and chunked storage behind a Variant
@@ -265,68 +275,43 @@ fn is_non_empty_chunked(array: &ArrayRef) -> bool {
 
 /// Executes the Variant `array` down to one Parquet Variant storage array, attaching
 /// `typed_value` as its shredded child.
-pub(crate) fn prepare_variant_for_export(
+pub(crate) fn prepare_variant_for_export_with_mode(
     array: ArrayRef,
     typed_value: Option<ArrayRef>,
+    mode: PrepareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    Ok(
-        try_prepare_variant_for_export(array, typed_value, true, ctx)?
-            .vortex_expect("resolving shadowed residuals cannot request a retry"),
-    )
-}
-
-pub(crate) fn try_prepare_variant_for_export(
-    array: ArrayRef,
-    typed_value: Option<ArrayRef>,
-    resolve_shadowed: bool,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
     let array = array.execute_until::<ParquetVariantExportable>(ctx)?;
 
     if let Some(variant) = array.as_opt::<Variant>() {
         let core = variant.core_storage().clone();
         let Some(shredded) = variant.shredded() else {
-            return try_prepare_variant_for_export(core, typed_value, resolve_shadowed, ctx);
+            return prepare_variant_for_export_with_mode(core, typed_value, mode, ctx);
         };
-        let Some(inner) =
-            try_parquet_typed_value_from_logical_shredded(shredded.clone(), resolve_shadowed, ctx)?
-        else {
-            return Ok(None);
-        };
-        let Some(storage) =
-            try_prepare_variant_for_export(core, Some(inner), resolve_shadowed, ctx)?
-        else {
-            return Ok(None);
-        };
-        return try_attach_typed_value(storage, typed_value, resolve_shadowed, ctx);
+        let inner =
+            parquet_typed_value_from_logical_shredded_with_mode(shredded.clone(), mode, ctx)?;
+        let storage = prepare_variant_for_export_with_mode(core, Some(inner), mode, ctx)?;
+        return attach_typed_value(storage, typed_value, mode, ctx);
     }
 
     if array.is::<ParquetVariant>() {
-        return try_attach_typed_value(array, typed_value, resolve_shadowed, ctx);
+        return attach_typed_value(array, typed_value, mode, ctx);
     }
 
     // Empty storage, such as the empty chunked storage of an empty canonical Variant, has no
     // chunk to take Parquet Variant children from.
     if array.is_empty() {
-        return empty_variant_storage(array.dtype(), typed_value).map(Some);
+        return empty_variant_storage(array.dtype(), typed_value);
     }
 
     if is_non_empty_chunked(&array) {
-        return try_prepare_chunked_variant_for_export(&array, typed_value, resolve_shadowed, ctx);
+        return prepare_chunked_variant_for_export(&array, typed_value, mode, ctx);
     }
 
     // `MaskedArray` children have no nulls, so the mask alone is the validity of the result.
     if let Some(masked) = array.as_opt::<Masked>() {
-        let Some(child) = try_prepare_variant_for_export(
-            masked.child().clone(),
-            typed_value,
-            resolve_shadowed,
-            ctx,
-        )?
-        else {
-            return Ok(None);
-        };
+        let child =
+            prepare_variant_for_export_with_mode(masked.child().clone(), typed_value, mode, ctx)?;
         let storage = child.as_::<ParquetVariant>();
 
         return ParquetVariant::try_new(
@@ -335,13 +320,13 @@ pub(crate) fn try_prepare_variant_for_export(
             storage.value().cloned(),
             storage.typed_value().cloned(),
         )
-        .map(|pv| Some(pv.into_array()));
+        .map(IntoArray::into_array);
     }
 
     if let Some(constant) = array.as_opt::<Constant>() {
         let scalar = constant.scalar();
         if scalar.is_null() || scalar.as_variant().is_variant_null() == Some(true) {
-            return constant_null_variant_storage(scalar, array.len(), typed_value).map(Some);
+            return constant_null_variant_storage(scalar, array.len(), typed_value);
         }
 
         vortex_bail!("cannot export non-null constant Variant to Arrow");
@@ -352,21 +337,12 @@ pub(crate) fn try_prepare_variant_for_export(
 
 /// Prepares every chunk of the `ChunkedArray` `array`, then concatenates their storage into one
 /// Parquet Variant array.
-///
-/// A chunked Variant whose chunks are not all plain Parquet Variant storage, such as a constant
-/// run beside stored values, canonicalizes to a Variant over chunked storage again, so executing
-/// it never reaches Parquet Variant storage.
-///
-/// A chunk can keep a shredding of its own that the other chunks do not share: `VariantBuilder`
-/// leaves a Variant whose typed value conflicts with the shared shredding in core storage. Storage
-/// concatenates only if every chunk has the same children, so when they differ, each chunk with a
-/// `typed_value` is unshredded into its `value`.
-fn try_prepare_chunked_variant_for_export(
+fn prepare_chunked_variant_for_export(
     array: &ArrayRef,
     typed_value: Option<ArrayRef>,
-    resolve_shadowed: bool,
+    mode: PrepareMode,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
+) -> VortexResult<ArrayRef> {
     let chunked = array.as_::<Chunked>();
 
     let mut offset = 0;
@@ -377,17 +353,15 @@ fn try_prepare_chunked_variant_for_export(
             .as_ref()
             .map(|typed_value| typed_value.slice(offset..end))
             .transpose()?;
-        let Some(prepared) =
-            try_prepare_variant_for_export(chunk.clone(), typed_value, resolve_shadowed, ctx)?
-        else {
-            return Ok(None);
-        };
-        chunks.push(prepared);
+        chunks.push(prepare_variant_for_export_with_mode(
+            chunk.clone(),
+            typed_value,
+            mode,
+            ctx,
+        )?);
         offset = end;
     }
 
-    // Storage without `value` has a `typed_value`, so unshredding leaves every chunk with only
-    // `metadata` and `value`.
     let children = |chunk: &ArrayRef| {
         let storage = chunk.as_::<ParquetVariant>();
         (
@@ -402,63 +376,66 @@ fn try_prepare_chunked_variant_for_export(
         let first = children(first);
         non_empty.any(|chunk| children(chunk) != first)
     });
+    if unshred {
+        vortex_ensure!(
+            mode == PrepareMode::Unify,
+            "cannot export chunked Variant with mixed shredding schemas to Arrow; call unify_variant_shredding first"
+        );
+    }
 
     let mut storage = StorageBuilder::new(array.dtype());
     for chunk in chunks {
         let chunk = if unshred && chunk.as_::<ParquetVariant>().typed_value().is_some() {
-            let Some(unshredded) = try_unshred_storage(
+            unshred_storage(
                 &chunk.as_::<ParquetVariant>(),
                 &ArrowExportOptions::default(),
-                resolve_shadowed,
                 ctx,
             )?
-            else {
-                return Ok(None);
-            };
-            unshredded
         } else {
             chunk
         };
         storage.append(chunk.as_::<ParquetVariant>())?;
     }
-    storage.finish_storage().map(Some)
+    storage.finish_storage()
 }
 
-fn try_attach_typed_value(
+fn attach_typed_value(
     storage: ArrayRef,
     typed_value: Option<ArrayRef>,
-    resolve_shadowed: bool,
+    mode: PrepareMode,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
+) -> VortexResult<ArrayRef> {
     let Some(typed_value) = typed_value else {
-        return Ok(Some(storage));
+        return Ok(storage);
     };
 
     // An incompatible chunk keeps its own typed values and has all-null padding in the
-    // shared shredded column. Fold its values into the residual before attaching that padding.
+    // shared shredded column. Unification folds those values into the residual before attaching.
     let storage = if storage.as_::<ParquetVariant>().typed_value().is_some() {
         vortex_ensure!(
             typed_value.all_invalid(ctx)?,
             "multiple levels of Variant shredding are unsupported during Arrow export"
         );
-        let Some(unshredded) = try_unshred_storage(
+        vortex_ensure!(
+            mode == PrepareMode::Unify,
+            "cannot export Variant with conflicting chunk shredding to Arrow; call unify_variant_shredding first"
+        );
+        unshred_storage(
             &storage.as_::<ParquetVariant>(),
             &ArrowExportOptions::default(),
-            resolve_shadowed,
             ctx,
         )?
-        else {
-            return Ok(None);
-        };
-        unshredded
     } else {
         storage
     };
     let storage = storage.as_::<ParquetVariant>();
-    let (value, typed_value) = if resolve_shadowed {
-        resolve_shadowed_residual_rows(&storage, typed_value, ctx)?
-    } else {
-        (storage.value().cloned(), typed_value)
+    let (value, typed_value) = match mode {
+        PrepareMode::ExportUnshredded => (storage.value().cloned(), typed_value),
+        PrepareMode::ExportShredded => {
+            ensure_no_shadowed_residual_rows(&storage, &typed_value, ctx)?;
+            (storage.value().cloned(), typed_value)
+        }
+        PrepareMode::Unify => resolve_shadowed_residual_rows(&storage, typed_value, ctx)?,
     };
     ParquetVariant::try_new(
         ParquetVariantArrayExt::parquet_variant_validity(&storage),
@@ -466,7 +443,23 @@ fn try_attach_typed_value(
         value,
         Some(typed_value),
     )
-    .map(|pv| Some(pv.into_array()))
+    .map(IntoArray::into_array)
+}
+
+fn ensure_no_shadowed_residual_rows(
+    storage: &ArrayView<'_, ParquetVariant>,
+    typed_value: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    if let Some((_, _, _, _, conflict_rows)) =
+        shadowed_residual_conflicts(storage, typed_value, ctx)?
+    {
+        vortex_ensure!(
+            conflict_rows.is_empty(),
+            "cannot export Variant with shadowed residual fields to Arrow; call unify_variant_shredding first"
+        );
+    }
+    Ok(())
 }
 
 /// Parquet Variant forbids a residual object in `value` from repeating a field in `typed_value`.
@@ -479,55 +472,18 @@ fn resolve_shadowed_residual_rows(
     let Some(value) = storage.value().cloned() else {
         return Ok((None, typed_value));
     };
-    let DType::Struct(shredded_fields, _) = typed_value.dtype().clone() else {
+    let Some((shredded_fields, residual_valid, residual, row_metadata, conflict_rows)) =
+        shadowed_residual_conflicts(storage, &typed_value, ctx)?
+    else {
         return Ok((Some(value), typed_value));
     };
-    if shredded_fields.nfields() == 0 {
-        return Ok((Some(value), typed_value));
-    }
-
-    let len = value.len();
-    let residual_valid = value.validity()?.execute_mask(len, ctx)?;
-    if residual_valid.all_false() {
-        return Ok((Some(value), typed_value));
-    }
-    let object_valid = typed_value.validity()?.execute_mask(len, ctx)?;
-    let outer_valid =
-        ParquetVariantArrayExt::parquet_variant_validity(storage).execute_mask(len, ctx)?;
-    let active = &(&residual_valid & &object_valid) & &outer_valid;
-    if active.all_false()
-        || !value_may_hold_shadowed_object(storage.metadata(), &value, &shredded_fields, ctx)?
-        || !metadata_may_contain_shredded(
-            storage.metadata(),
-            shredded_fields.names().as_ref(),
-            ctx,
-        )?
-    {
-        return Ok((Some(value), typed_value));
-    }
-
-    let residual = value.clone().execute::<VarBinViewArray>(ctx)?;
-    let row_metadata = storage.metadata().clone().execute::<VarBinViewArray>(ctx)?;
-    let residual_views = residual.resolved_views();
-    let metadata_views = row_metadata.resolved_views();
-
-    let conflict_rows = find_object_field_conflicts(
-        &metadata_views,
-        &residual_views,
-        &active,
-        shredded_fields.names().as_ref(),
-        |row| {
-            row_has_shadowed_field(
-                metadata_views.bytes(row),
-                residual_views.bytes(row),
-                &shredded_fields,
-            )
-        },
-    )?;
     if conflict_rows.is_empty() {
         return Ok((Some(residual.into_array()), typed_value));
     }
 
+    let len = value.len();
+    let residual_views = residual.resolved_views();
+    let metadata_views = row_metadata.resolved_views();
     let conflict_mask = Mask::from_indices(len, conflict_rows.iter().copied());
     let typed_only = ParquetVariant::try_new(
         Validity::NonNullable,
@@ -577,96 +533,69 @@ fn resolve_shadowed_residual_rows(
     Ok((Some(updated_value), updated_typed_value))
 }
 
-fn value_may_hold_shadowed_object(
-    metadata: &ArrayRef,
-    value: &ArrayRef,
-    shredded_fields: &StructFields,
+#[expect(clippy::type_complexity)]
+fn shadowed_residual_conflicts(
+    storage: &ArrayView<'_, ParquetVariant>,
+    typed_value: &ArrayRef,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<bool> {
-    if let Some(scalar) = value.as_constant() {
-        let Some(val_bytes) = scalar.as_binary().value() else {
-            return Ok(false);
-        };
-        if is_non_empty_object(val_bytes.as_slice()) == Some(false) {
-            return Ok(false);
-        }
-        if let Some(meta_scalar) = metadata.as_constant()
-            && let Some(meta_bytes) = meta_scalar.as_binary().value()
-        {
-            return row_has_shadowed_field(
-                meta_bytes.as_slice(),
-                val_bytes.as_slice(),
-                shredded_fields,
-            );
-        }
-        return Ok(true);
+) -> VortexResult<
+    Option<(
+        StructFields,
+        Mask,
+        VarBinViewArray,
+        VarBinViewArray,
+        Vec<usize>,
+    )>,
+> {
+    let Some(value) = storage.value() else {
+        return Ok(None);
+    };
+    let DType::Struct(shredded_fields, _) = typed_value.dtype().clone() else {
+        return Ok(None);
+    };
+    if shredded_fields.nfields() == 0 {
+        return Ok(None);
     }
 
-    if let Some(dict) = value.as_opt::<Dict>() {
-        return dict_values_may_shadow(metadata, dict.values(), shredded_fields, ctx);
+    let len = value.len();
+    let residual_valid = value.validity()?.execute_mask(len, ctx)?;
+    if residual_valid.all_false() {
+        return Ok(None);
+    }
+    let object_valid = typed_value.validity()?.execute_mask(len, ctx)?;
+    let outer_valid =
+        ParquetVariantArrayExt::parquet_variant_validity(storage).execute_mask(len, ctx)?;
+    let active = &(&residual_valid & &object_valid) & &outer_valid;
+    if active.all_false() {
+        return Ok(None);
     }
 
-    Ok(true)
-}
-
-fn dict_values_may_shadow(
-    metadata: &ArrayRef,
-    values: &ArrayRef,
-    shredded_fields: &StructFields,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<bool> {
-    let valid = values.validity()?.execute_mask(values.len(), ctx)?;
-    if valid.all_false() {
-        return Ok(false);
-    }
-    let bin = values.clone().execute::<VarBinViewArray>(ctx)?;
-    let views = bin.resolved_views();
-    let const_meta = metadata
-        .as_constant()
-        .and_then(|scalar| scalar.as_binary().value());
-    for idx in 0..bin.len() {
-        if !valid.value(idx) {
-            continue;
-        }
-        let val_bytes = views.bytes(idx);
-        if is_non_empty_object(val_bytes) == Some(false) {
-            continue;
-        }
-        match const_meta {
-            Some(meta_bytes)
-                if !row_has_shadowed_field(meta_bytes.as_slice(), val_bytes, shredded_fields)? => {}
-            _ => return Ok(true),
-        }
-    }
-    Ok(false)
-}
-
-fn metadata_may_contain_shredded(
-    metadata: &ArrayRef,
-    names: &[FieldName],
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<bool> {
-    if let Some(scalar) = metadata.as_constant() {
-        let Some(bytes) = scalar.as_binary().value() else {
-            return Ok(false);
-        };
-        return Ok(metadata_contains_any(bytes.as_slice(), names) != Some(false));
-    }
-
-    if let Some(dict) = metadata.as_opt::<Dict>() {
-        let values = dict.values();
-        let valid = values.validity()?.execute_mask(values.len(), ctx)?;
-        if valid.all_false() {
-            return Ok(false);
-        }
-        let bin = values.clone().execute::<VarBinViewArray>(ctx)?;
-        let views = bin.resolved_views();
-        return Ok((0..bin.len()).any(|idx| {
-            valid.value(idx) && metadata_contains_any(views.bytes(idx), names) != Some(false)
-        }));
-    }
-
-    Ok(true)
+    let residual = value.clone().execute::<VarBinViewArray>(ctx)?;
+    let row_metadata = storage.metadata().clone().execute::<VarBinViewArray>(ctx)?;
+    let conflict_rows = {
+        let residual_views = residual.resolved_views();
+        let metadata_views = row_metadata.resolved_views();
+        find_object_field_conflicts(
+            &metadata_views,
+            &residual_views,
+            &active,
+            shredded_fields.names().as_ref(),
+            |row| {
+                row_has_shadowed_field(
+                    metadata_views.bytes(row),
+                    residual_views.bytes(row),
+                    &shredded_fields,
+                )
+            },
+        )?
+    };
+    Ok(Some((
+        shredded_fields,
+        residual_valid,
+        residual,
+        row_metadata,
+        conflict_rows,
+    )))
 }
 
 fn row_has_shadowed_field(
@@ -891,14 +820,12 @@ impl ArrowExportVTable for ParquetVariant {
             && let Some((request_has_value, request_has_typed_value)) =
                 parquet_variant_storage_request(fields)
         {
-            if request_has_value
-                && !request_has_typed_value
-                && let Some(exported) = try_export_unshredded(array.clone(), fields, options, ctx)?
-            {
-                return Ok(ArrowExport::Exported(exported));
-            }
-
-            let parquet_array = prepare_variant_for_export(array, None, ctx)?;
+            let mode = if request_has_value && !request_has_typed_value {
+                PrepareMode::ExportUnshredded
+            } else {
+                PrepareMode::ExportShredded
+            };
+            let parquet_array = prepare_variant_for_export_with_mode(array, None, mode, ctx)?;
             let parquet_array = parquet_array.as_::<ParquetVariant>();
             let has_value = parquet_array.value().is_some();
             let has_typed_value = parquet_array.typed_value().is_some();
@@ -928,7 +855,8 @@ impl ArrowExportVTable for ParquetVariant {
             )?));
         }
 
-        let parquet_array = prepare_variant_for_export(array, None, ctx)?;
+        let parquet_array =
+            prepare_variant_for_export_with_mode(array, None, PrepareMode::ExportShredded, ctx)?;
         let parquet_array = parquet_array.as_::<ParquetVariant>();
 
         let arrow_variant =
@@ -1018,7 +946,6 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
-    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::MaskedArray;
     use vortex_array::arrays::PrimitiveArray;
@@ -1040,6 +967,7 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::PARQUET_VARIANT_ARROW_EXTENSION_NAME;
+    use super::unify_variant_shredding;
     use crate::ParquetVariant;
 
     #[fixture]
@@ -1322,22 +1250,28 @@ mod tests {
         let array = VariantArray::try_new(masked, Some(outer_shredded.into_array()))?.into_array();
 
         if !outer_has_values {
-            let result = export_variant(&session, array)?;
+            let Err(err) = export_variant(&session, array.clone()) else {
+                vortex_bail!("export must reject conflicting shredding without unification");
+            };
+            assert!(err.to_string().contains("unify_variant_shredding"), "{err}");
+
+            let unified = unify_variant_shredding(array, &mut ctx)?;
+            let result = export_variant(&session, unified)?;
             assert_eq!(result.try_value(0)?, PqVariant::Int32(1));
             assert_eq!(result.try_value(1)?, PqVariant::Int32(2));
             assert_eq!(result.try_value(2)?, PqVariant::from("residual"));
             return Ok(());
         }
-        let Err(error) = export_variant(&session, array) else {
+        let Err(error) = export_variant(&session, array.clone()) else {
             vortex_bail!("export must reject two levels of Variant shredding");
         };
-
         assert!(
             error
                 .to_string()
                 .contains("multiple levels of Variant shredding are unsupported"),
             "{error}"
         );
+        assert!(unify_variant_shredding(array, &mut ctx).is_err());
         Ok(())
     }
 
@@ -1751,10 +1685,7 @@ mod tests {
     }
 
     #[rstest]
-    fn export_shadowed_residual_fields(
-        session: VortexSession,
-        #[values(false, true)] dict_encoded: bool,
-    ) -> VortexResult<()> {
+    fn unify_and_export_shadowed_residual_fields(session: VortexSession) -> VortexResult<()> {
         let mut conflicted = VariantBuilder::new();
         {
             let mut obj = conflicted.new_object();
@@ -1772,35 +1703,21 @@ mod tests {
         clean.new_object().with_field("extra", 2i32).finish();
         let (clean_meta, clean_val) = clean.finish();
 
-        let flat_metadata = VarBinViewArray::from_iter_bin([
+        let metadata = VarBinViewArray::from_iter_bin([
             conflict_meta.as_slice(),
             conflict_meta.as_slice(),
             clean_meta.as_slice(),
         ])
         .into_array();
-        let (metadata, value) = if dict_encoded {
-            let codes = buffer![0u32, 0, 1].into_array();
-            let dict_meta =
-                VarBinViewArray::from_iter_bin([conflict_meta.as_slice(), clean_meta.as_slice()])
-                    .into_array();
-            let dict_val =
-                VarBinViewArray::from_iter_bin([conflict_val.as_slice(), clean_val.as_slice()])
-                    .into_array();
-            (
-                DictArray::try_new(codes.clone(), dict_meta)?.into_array(),
-                DictArray::try_new(codes, dict_val)?.into_array(),
-            )
-        } else {
-            let flat_value = VarBinViewArray::from_iter_bin([
-                conflict_val.as_slice(),
-                conflict_val.as_slice(),
-                clean_val.as_slice(),
-            ])
-            .into_array();
-            (flat_metadata.clone(), flat_value)
-        };
-        let core = ParquetVariant::try_new(Validity::NonNullable, metadata, Some(value), None)?
-            .into_array();
+        let value = VarBinViewArray::from_iter_bin([
+            conflict_val.as_slice(),
+            conflict_val.as_slice(),
+            clean_val.as_slice(),
+        ])
+        .into_array();
+        let core =
+            ParquetVariant::try_new(Validity::NonNullable, metadata.clone(), Some(value), None)?
+                .into_array();
 
         let a_x = PrimitiveArray::from_option_iter([Some(99i32), None, Some(5)]);
         let bare_a = VortexStructArray::try_from_iter_with_validity(
@@ -1810,7 +1727,7 @@ mod tests {
         .into_array();
         let b_core = ParquetVariant::try_new(
             Validity::from_iter([true, false, false]),
-            flat_metadata,
+            metadata,
             Some(VarBinViewArray::from_iter_nullable_bin([None::<&[u8]>; 3]).into_array()),
             None,
         )?
@@ -1825,15 +1742,6 @@ mod tests {
         let shredded = VortexStructArray::from_fields(&[("a", bare_a), ("b", variant_b)])?;
         let array = VariantArray::try_new(core, Some(shredded.into_array()))?.into_array();
 
-        // Exercises the optimistic unshredded path and its fallback on conflict.
-        let exported = export_variant(&session, array.clone())?;
-        let field = session.arrow().to_arrow_field("variant", array.dtype())?;
-        let restored = session
-            .arrow()
-            .from_arrow_array(Arc::new(exported.into_inner()), &field)?;
-        assert_variant_scalars_eq(&restored, &array, &session)?;
-
-        // Exercises `prepare_variant_for_export(..., resolve_shadowed = true)` via `variant_get`.
         let projected_field = Field::new(
             "variant",
             DataType::Struct(vec![Field::new("extra", DataType::Int32, true)].into()),
@@ -1844,74 +1752,36 @@ mod tests {
             PARQUET_VARIANT_ARROW_EXTENSION_NAME.to_string(),
         )]);
         let mut ctx = session.create_execution_ctx();
-        let projected = array.execute_arrow(Some(&projected_field), &mut ctx)?;
+
+        let unshredded_err = export_variant(&session, array.clone()).unwrap_err();
+        assert!(
+            unshredded_err
+                .to_string()
+                .contains("unify_variant_shredding"),
+            "{unshredded_err}"
+        );
+        let projected_err = array
+            .clone()
+            .execute_arrow(Some(&projected_field), &mut ctx)
+            .unwrap_err();
+        assert!(
+            projected_err
+                .to_string()
+                .contains("unify_variant_shredding"),
+            "{projected_err}"
+        );
+
+        let unified = unify_variant_shredding(array.clone(), &mut ctx)?;
+        let exported = export_variant(&session, unified.clone())?;
+        let field = session.arrow().to_arrow_field("variant", array.dtype())?;
+        let restored = session
+            .arrow()
+            .from_arrow_array(Arc::new(exported.into_inner()), &field)?;
+        assert_variant_scalars_eq(&restored, &array, &session)?;
+
+        let projected = unified.execute_arrow(Some(&projected_field), &mut ctx)?;
         let extra = projected.as_struct().column(0).as_primitive::<Int32Type>();
         assert_eq!(extra.values(), &[1, 1, 2]);
         Ok(())
-    }
-
-    #[rstest]
-    fn export_shredded_disjoint_constant_and_dict_fast_paths(
-        session: VortexSession,
-        #[values(false, true)] empty_object: bool,
-    ) -> VortexResult<()> {
-        let mut builder = VariantBuilder::new();
-        let mut obj = builder.new_object();
-        if !empty_object {
-            obj.insert("extra", 7i32);
-        }
-        obj.finish();
-        let (meta, val) = builder.finish();
-
-        let metadata = DictArray::try_new(
-            buffer![0u32, 0].into_array(),
-            VarBinViewArray::from_iter_bin([meta.as_slice()]).into_array(),
-        )?
-        .into_array();
-        let value =
-            ConstantArray::new(Scalar::binary(val, Nullability::NonNullable), 2).into_array();
-        let core = ParquetVariant::try_new(Validity::NonNullable, metadata, Some(value), None)?
-            .into_array();
-        let shredded = VortexStructArray::from_fields(&[(
-            "a",
-            PrimitiveArray::from_option_iter([None::<i32>, None]).into_array(),
-        )])?
-        .into_array();
-        let array = VariantArray::try_new(core, Some(shredded))?.into_array();
-
-        let target = Field::new(
-            "variant",
-            DataType::Struct(
-                vec![
-                    Field::new("metadata", DataType::BinaryView, false),
-                    Field::new("value", DataType::BinaryView, false),
-                    Field::new(
-                        "typed_value",
-                        DataType::Struct(
-                            vec![Field::new(
-                                "a",
-                                DataType::Struct(
-                                    vec![Field::new("typed_value", DataType::Int32, true)].into(),
-                                ),
-                                false,
-                            )]
-                            .into(),
-                        ),
-                        false,
-                    ),
-                ]
-                .into(),
-            ),
-            false,
-        )
-        .with_metadata([(
-            EXTENSION_TYPE_NAME_KEY.to_string(),
-            PARQUET_VARIANT_ARROW_EXTENSION_NAME.to_string(),
-        )]);
-
-        let mut ctx = session.create_execution_ctx();
-        let exported = array.clone().execute_arrow(Some(&target), &mut ctx)?;
-        let restored = session.arrow().from_arrow_array(exported, &target)?;
-        assert_variant_scalars_eq(&restored, &array, &session)
     }
 }

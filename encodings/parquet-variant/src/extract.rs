@@ -609,33 +609,6 @@ impl<'a, 'm> FieldCache<'a, 'm> {
     }
 }
 
-/// Returns whether `value` encodes an object with at least one field, or `None` if its header is
-/// truncated.
-pub(crate) fn is_non_empty_object(value: &[u8]) -> Option<bool> {
-    Object::new(value).map(|object| object.is_some_and(|obj| obj.len > 0))
-}
-
-/// Returns whether the Variant dictionary `metadata` holds any field name in `names`, or `None` if
-/// `metadata` does not decode.
-pub(crate) fn metadata_contains_any(metadata: &[u8], names: &[FieldName]) -> Option<bool> {
-    let dictionary = Metadata::new(metadata)?;
-    let mut offsets = dictionary.offsets.chunks_exact(dictionary.offset_size);
-    let mut start = read_uint(offsets.next()?, dictionary.offset_size)?;
-    for end in offsets.take(dictionary.len) {
-        let end = read_uint(end, dictionary.offset_size)?;
-        let len = end.checked_sub(start)?;
-        let entry = dictionary.names.get(start..end)?;
-        if names
-            .iter()
-            .any(|field| field.as_ref().len() == len && field.as_ref().as_bytes() == entry)
-        {
-            return Some(true);
-        }
-        start = end;
-    }
-    Some(false)
-}
-
 /// Returns the indices in `active` whose `value` is an object holding a field in `names`, calling
 /// `fallback` only when a row's bytes cannot be probed in place.
 pub(crate) fn find_object_field_conflicts(
