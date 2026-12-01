@@ -279,10 +279,8 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
-      # The CI images include the nightly toolchain.
-      - name: Install nightly for fmt
-        if: github.repository != 'vortex-data/vortex'
-        run: rustup toolchain install $NIGHTLY_TOOLCHAIN --component rustfmt
+          extra-toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          extra-components: rustfmt
       # Default-features clippy uses its own target dir so it doesn't wait on the other's lock.
       - name: Create target directories
         run: mkdir -p target/clippy-default
@@ -586,16 +584,13 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
-      # The CI images include flatc, the nightly toolchain and Ninja.
+          extra-toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          extra-components: "rust-src, rustfmt, clippy, llvm-tools"
+      # The CI images include flatc and Ninja.
       - parallel:
           # The only job that needs flatc: builds use the checked-in bindings.
           - uses: ./.github/actions/setup-flatc
             if: github.repository != 'vortex-data/vortex'
-          - name: Install nightly for cbindgen macro expansion
-            if: github.repository != 'vortex-data/vortex'
-            run: |
-              rustup toolchain install $NIGHTLY_TOOLCHAIN \
-                --component rust-src,rustfmt,clippy,llvm-tools-preview
           - name: Install Ninja for CMake integration tests
             if: github.repository != 'vortex-data/vortex'
             run: |
