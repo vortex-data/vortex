@@ -33,12 +33,13 @@ pub trait LayoutChildren: 'static + Send + Sync {
 
     fn child(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef>;
 
-    /// Returns the child at `idx` like [`Self::child`], without retaining a child that this
-    /// adapter does not hold yet, so that dropping the result frees it.
+    /// Returns the child at `idx` like [`Self::child`], but does not cache a child that it
+    /// materializes. The caller frees that child when it drops the result.
     ///
     /// The default calls [`Self::child`], which is right for an adapter that holds all of its
-    /// children already. An adapter that builds children on demand overrides it.
-    fn child_uncached(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
+    /// children. An adapter that materializes children on demand overrides it, and an adapter that
+    /// wraps another forwards it.
+    fn child_without_caching(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
         self.child(idx, dtype)
     }
 
@@ -56,11 +57,11 @@ pub trait LayoutChildren: 'static + Send + Sync {
         false
     }
 
-    /// Returns the segments of the child at `idx` if it is a leaf, without materializing it. A
-    /// leaf has no children of its own, so these are all the segments beneath it.
+    /// Returns the segment IDs of the child at `idx` if that child is a leaf, without
+    /// materializing it.
     ///
-    /// Implementations must conservatively return `None` when the child has children, or when
-    /// answering would require materializing it.
+    /// Returns `None` if the child has children, or if only the materialized child can answer.
+    /// The default returns `None`. An adapter that wraps another forwards it.
     fn leaf_child_segment_ids(&self, _idx: usize) -> Option<Vec<SegmentId>> {
         None
     }
@@ -83,8 +84,8 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
         self.as_ref().child(idx, dtype)
     }
 
-    fn child_uncached(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
-        self.as_ref().child_uncached(idx, dtype)
+    fn child_without_caching(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
+        self.as_ref().child_without_caching(idx, dtype)
     }
 
     fn child_row_count(&self, idx: usize) -> u64 {
@@ -146,11 +147,6 @@ impl LayoutChildren for OwnedLayoutChildren {
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.0[idx].dyn_is_indivisible()
-    }
-
-    fn leaf_child_segment_ids(&self, idx: usize) -> Option<Vec<SegmentId>> {
-        let child = self.0.get(idx)?;
-        (child.nchildren() == 0).then(|| child.segment_ids())
     }
 }
 
@@ -327,7 +323,7 @@ impl LayoutChildren for ViewedLayoutChildren {
         Ok(Arc::clone(layout_ref))
     }
 
-    fn child_uncached(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
+    fn child_without_caching(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
         if idx >= self.nchildren() {
             vortex_bail!("Child index out of bounds: {} of {}", idx, self.nchildren());
         }
@@ -362,6 +358,11 @@ impl LayoutChildren for ViewedLayoutChildren {
         }
         let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
         if !fb_child.children().unwrap_or_default().is_empty() {
+            return None;
+        }
+        // An unknown leaf must fail as it does when it is materialized, so return `None` for it.
+        let encoding_id = self.layout_read_ctx.resolve(fb_child.encoding())?;
+        if !self.allow_unknown && !self.layouts.contains_key(&encoding_id) {
             return None;
         }
         let segments = fb_child.segments().unwrap_or_default();
