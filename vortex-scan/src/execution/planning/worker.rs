@@ -8,8 +8,8 @@
 //! its parent, so a parent's continuation follows its emitted child's entire subtree. Waiting work
 //! is skipped and regains its priority when a read it waits for completes.
 //!
-//! A worker claims a unit when none of its steps can compute and the bytes it holds are below
-//! [`READ_AHEAD_BYTES`], so its reads run ahead of its compute by a bounded amount, and the units
+//! A worker claims a unit when none of its steps can compute and the bytes it holds are below its
+//! read-ahead, [`DEFAULT_READ_AHEAD_BYTES`] unless the scan sets one, so its reads run ahead of its compute by a bounded amount, and the units
 //! it has not claimed stay where other workers can take them. It returns `Pending` only in a pass
 //! where nothing could compute and the session's completions, or the work's claims when nothing
 //! is live, were `Pending`, so its waker is registered wherever it waits.
@@ -56,8 +56,9 @@ use crate::planning::step::Step;
 use crate::planning::step::StepOutput;
 use crate::planning::step::WorkScope;
 
-/// The bytes a worker's reads may hold, in flight or delivered, before it stops claiming units.
-pub(crate) const READ_AHEAD_BYTES: u64 = 32 << 20;
+/// The bytes a worker's reads may hold, in flight or delivered, before it stops claiming units,
+/// unless its scan sets its own read-ahead.
+pub(crate) const DEFAULT_READ_AHEAD_BYTES: u64 = 32 << 20;
 
 /// Visits between polls of the session's completions while work stays runnable.
 const IO_POLL_INTERVAL: usize = 64;
@@ -184,6 +185,8 @@ pub(crate) struct Worker {
     completions: Vec<Completion>,
     outbox: Outbox,
     limit: RowLimit,
+    /// The bytes this worker's reads may hold before it stops claiming units.
+    read_ahead: u64,
     next_owner: u64,
     visits_until_poll: usize,
     finished: bool,
@@ -211,10 +214,17 @@ impl Worker {
                 Outbox::Unordered(VecDeque::new())
             },
             limit,
+            read_ahead: DEFAULT_READ_AHEAD_BYTES,
             next_owner: 0,
             visits_until_poll: 0,
             finished: false,
         }
+    }
+
+    /// Stops claiming units once this worker's reads hold `bytes`.
+    pub(crate) fn with_read_ahead(mut self, bytes: u64) -> Self {
+        self.read_ahead = bytes;
+        self
     }
 
     fn is_live(&self) -> bool {
@@ -251,7 +261,7 @@ impl Worker {
                 continue;
             }
             let live = self.is_live();
-            if !live || self.io.bytes_held() < READ_AHEAD_BYTES {
+            if !live || self.io.bytes_held() < self.read_ahead {
                 match self.work.poll_claim(self.id, cx) {
                     Poll::Ready(Some(claim)) => {
                         self.start(claim);

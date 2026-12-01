@@ -52,7 +52,6 @@ use vortex::expr::and_collect;
 use vortex::expr::lit;
 use vortex::expr::transform::replace;
 use vortex::file::OpenOptionsSessionExt;
-use vortex::file::v2::ScanRunner;
 use vortex::io::InstrumentedReadAt;
 use vortex::io::runtime::IoStream;
 use vortex::io::session::RuntimeSessionExt;
@@ -72,7 +71,6 @@ use vortex::scan::PlanScan;
 use vortex::scan::prepare::ScanCache;
 use vortex::scan::prepare::WeakScanCache;
 use vortex::session::VortexSession;
-use vortex::utils::parallelism::get_available_parallelism;
 use vortex_arrow::ArrowSessionExt;
 use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::dash_map::Entry;
@@ -143,7 +141,8 @@ pub(crate) struct VortexOpener {
     pub file_metadata_cache: Option<Arc<FileMetadataCache>>,
     /// Whether to enable expression pushdown into the underlying Vortex scan.
     pub projection_pushdown: bool,
-    /// The workers of an ordered V2 scan of one file, each reading one contiguous piece of it.
+    /// The V1 scan's concurrent row splits per file. The V2 scan ignores it: each DataFusion
+    /// partition is one scan worker.
     pub scan_concurrency: Option<usize>,
     pub scan_v2: bool,
 }
@@ -575,24 +574,24 @@ impl FileOpener for VortexOpener {
                     .await
                     .map_err(|e| exec_datafusion_err!("Failed to plan Vortex scan: {e}"))?;
                 let scan_limit = native_limit.as_ref().map(|(limit, _)| *limit);
-                if has_output_ordering {
-                    // An ordered partition is one stream of the file's rows in order, so its
-                    // pieces run on workers of their own and are returned one after another.
-                    let pieces = scan_concurrency
-                        .unwrap_or_else(|| get_available_parallelism().unwrap_or(1));
-                    Ok(ScanRunner::new(handle, pieces, true).run_prepared(scan, map_batch))
-                } else {
-                    // The partition's task is the worker: DataFusion's partitions are the scan's
-                    // parallelism, and partitions of one file each scan their own rows.
-                    let scheduler = Arc::clone(scan.scheduler());
-                    PlanScan::prepared(scan)
-                        .and_then(|plan| Box::new(plan.with_limit(scan_limit)).open())
-                        .map(|exec| {
-                            IoStream::new(exec.stream(), scheduler, handle)
-                                .map(move |batch| batch.and_then(&map_batch))
-                                .boxed()
-                        })
-                }
+                // A DataFusion partition is one scan worker, polled on the partition's own task:
+                // DataFusion's partitions are the scan's parallelism, and partitions of one file
+                // each scan their own rows. An ordered partition's worker returns its rows in
+                // order.
+                let scheduler = Arc::clone(scan.scheduler());
+                PlanScan::prepared(scan)
+                    .and_then(|plan| {
+                        Box::new(
+                            plan.with_ordered(has_output_ordering)
+                                .with_limit(scan_limit),
+                        )
+                        .open()
+                    })
+                    .map(|exec| {
+                        IoStream::new(exec.stream(), scheduler, handle)
+                            .map(move |batch| batch.and_then(&map_batch))
+                            .boxed()
+                    })
             } else {
                 // Share V1 layout readers across partitions of the file.
                 let layout_reader = match layout_readers.entry(file.object_meta.location.clone()) {

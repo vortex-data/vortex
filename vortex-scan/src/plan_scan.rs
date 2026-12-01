@@ -24,6 +24,7 @@ use crate::exec::ScanExec;
 use crate::execution::parts_range;
 use crate::planning::unit::WorkRange;
 use crate::planning::work::Work;
+use crate::planning::worker::DEFAULT_READ_AHEAD_BYTES;
 use crate::planning::worker::Worker;
 use crate::prepare::PreparedScan;
 
@@ -41,6 +42,7 @@ pub struct PlanScan {
     /// The rows the scan's limit allows, for pieces that each apply it.
     limit_rows: Option<u64>,
     limit: RowLimit,
+    read_ahead: u64,
 }
 
 impl PlanScan {
@@ -53,6 +55,7 @@ impl PlanScan {
             ordered: false,
             limit_rows: None,
             limit: RowLimit::new(None),
+            read_ahead: DEFAULT_READ_AHEAD_BYTES,
         }
     }
 
@@ -79,6 +82,14 @@ impl PlanScan {
         self
     }
 
+    /// The bytes each stream's reads may hold, in flight or delivered, before it stops claiming
+    /// units: how far one stream's reads run ahead of its compute. Each stream has its own budget,
+    /// so a scan opened as `n` streams may hold `n` times this. Defaults to 32 MiB.
+    pub fn with_read_ahead(mut self, bytes: u64) -> Self {
+        self.read_ahead = bytes;
+        self
+    }
+
     fn piece(&self, units: Range<u32>, root: &WorkRange) -> Self {
         Self {
             dtype: self.dtype.clone(),
@@ -91,6 +102,7 @@ impl PlanScan {
             } else {
                 self.limit.clone()
             },
+            read_ahead: self.read_ahead,
         }
     }
 }
@@ -117,12 +129,15 @@ impl DataSourceScan for PlanScan {
         let exhausted = ExhaustedFlag::new();
         let work = Work::new(self.root, exhausted.clone());
         let progress = Arc::clone(&work);
-        let (scheduler, limit, ordered) = (self.scheduler, self.limit, self.ordered);
+        let (scheduler, limit, ordered, read_ahead) =
+            (self.scheduler, self.limit, self.ordered, self.read_ahead);
         Ok(ScanExec::new(
             self.dtype,
             exhausted,
             Arc::new(move || {
-                Worker::new(Arc::clone(&work), &scheduler, limit.clone(), ordered).boxed()
+                Worker::new(Arc::clone(&work), &scheduler, limit.clone(), ordered)
+                    .with_read_ahead(read_ahead)
+                    .boxed()
             }),
         )
         .with_progress(Arc::new(move || progress.progress())))
