@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -183,6 +185,48 @@ impl ZoneMap {
         let binder = ZoneMapStatsBinder { zone_map: self };
         bind_stats(predicate, &binder)
     }
+
+    /// Whether `predicate` reads a statistic that a zone table of `table_dtype`, holding
+    /// `aggregate_fns` over a column of `column_dtype`, stores.
+    ///
+    /// A predicate that reads none lowers to one over missing statistics only, which prunes
+    /// nothing, so the caller need not read the table. Only the table's schema decides this.
+    pub(crate) fn stores_stat_of(
+        column_dtype: &DType,
+        table_dtype: &DType,
+        aggregate_fns: &Arc<[AggregateFnRef]>,
+        predicate: &BoundExpression,
+    ) -> VortexResult<bool> {
+        let Some(fields) = table_dtype.as_struct_fields_opt() else {
+            return Ok(false);
+        };
+        let schema = StructArray::try_new(
+            fields.names().clone(),
+            fields
+                .fields()
+                .map(|field_dtype| Canonical::empty(&field_dtype).into_array()),
+            0,
+            Validity::NonNullable,
+        )?;
+        // SAFETY: the array has the dtype of the zone table, which holds these aggregates.
+        let zone_map = unsafe {
+            Self::new_unchecked(
+                column_dtype.clone(),
+                schema,
+                Arc::clone(aggregate_fns),
+                1,
+                0,
+            )
+        };
+        let binder = ProbeBinder {
+            binder: ZoneMapStatsBinder {
+                zone_map: &zone_map,
+            },
+            bound: Cell::new(false),
+        };
+        bind_stats(predicate.clone(), &binder)?;
+        Ok(binder.bound.get())
+    }
 }
 
 /// This is equivalent to `fill_null(false)?.execute::<Mask>(ctx)`.
@@ -277,6 +321,29 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
         }
 
         Ok(None)
+    }
+}
+
+/// Records whether a [`ZoneMapStatsBinder`] found any statistic that a predicate reads.
+struct ProbeBinder<'a> {
+    binder: ZoneMapStatsBinder<'a>,
+    bound: Cell<bool>,
+}
+
+impl StatBinder for ProbeBinder<'_> {
+    fn bind_aggregate(
+        &self,
+        input: &BoundExpression,
+        aggregate_fn: &AggregateFnRef,
+        stat_dtype: &DType,
+    ) -> VortexResult<Option<BoundExpression>> {
+        let bound = self
+            .binder
+            .bind_aggregate(input, aggregate_fn, stat_dtype)?;
+        if bound.is_some() {
+            self.bound.set(true);
+        }
+        Ok(bound)
     }
 }
 
