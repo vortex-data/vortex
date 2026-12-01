@@ -355,6 +355,7 @@ mod fusion_tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::test_harness::fusion::fusion_trace;
     use vortex_error::VortexResult;
     use vortex_fastlanes::bitpack_compress::bitpack_encode;
@@ -367,17 +368,27 @@ mod fusion_tests {
         let session = VortexSession::empty();
         crate::initialize(&session);
         vortex_fastlanes::initialize(&session);
-        let values = PrimitiveArray::from_option_iter(
-            (0..3000u32)
-                .map(|i| (i % 7 != 0).then_some(if i == 1023 { u32::MAX } else { i % 512 })),
-        );
+        // Every seventh row is null, and row 1023 overflows the 9-bit width, so it is a patch.
+        let encoded = (0..3000u32)
+            .map(|i| (i % 7 != 0).then_some(if i == 1023 { u32::MAX } else { i % 512 }))
+            .collect::<Vec<_>>();
+        let values = PrimitiveArray::from_option_iter(encoded.iter().copied());
         let packed = bitpack_encode(&values, 9, None, &mut session.create_execution_ctx())?;
         let array = ZigZag::try_new(packed.into_array())?.into_array();
-        let trace = fusion_trace(array.slice(17..2801)?, &session)?;
+        let sliced = array.slice(17..2801)?;
+
+        let trace = fusion_trace(sliced.clone(), &session)?;
         assert!(
             trace.contains("fuse extend parent=vortex.zigzag"),
             "{trace}"
         );
+
+        let expected = PrimitiveArray::from_option_iter(
+            encoded[17..2801]
+                .iter()
+                .map(|v| v.map(|v| (v >> 1).cast_signed() ^ -(v & 1).cast_signed())),
+        );
+        assert_arrays_eq!(sliced, expected, &mut session.create_execution_ctx());
         Ok(())
     }
 }
