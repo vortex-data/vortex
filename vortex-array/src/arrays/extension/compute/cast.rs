@@ -62,6 +62,7 @@ mod tests {
     use crate::dtype::extension::ExtDTypeRef;
     use crate::executor::VortexSessionExecute;
     use crate::extension::tests::extension_dtype as make_extension_dtype;
+    use crate::extension::tests::extension_dtype_with_id as make_extension_dtype_with_id;
     use crate::scalar::Scalar;
     use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::cast::Cast;
@@ -187,7 +188,7 @@ mod tests {
     )]
     #[case::extension_type_change(
         create_second_extension_array(0, false).into_array(),
-        first_extension_dtype(0, Nullability::NonNullable),
+        first_extension_dtype_with_id("test.first", 0, Nullability::NonNullable),
     )]
     fn cast_never_reinterprets_storage(#[case] input: ArrayRef, #[case] target: DType) {
         assert!(
@@ -342,6 +343,21 @@ mod tests {
 
     fn first_extension_dtype(metadata_byte: u8, nullability: Nullability) -> DType {
         DType::Extension(first_extension_ext_dtype(metadata_byte, nullability))
+    }
+
+    fn first_extension_dtype_with_id(
+        id: &str,
+        metadata_byte: u8,
+        nullability: Nullability,
+    ) -> DType {
+        DType::Extension(
+            make_extension_dtype_with_id(
+                id,
+                vec![metadata_byte, 0],
+                DType::Primitive(PType::I64, nullability),
+            )
+            .expect("build foreign extension dtype"),
+        )
     }
 
     fn create_second_extension_array(metadata_byte: u8, nullable: bool) -> ExtensionArray {
