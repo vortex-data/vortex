@@ -73,10 +73,4 @@ pub fn initialize(session: &VortexSession) {
 }
 
 #[cfg(test)]
-mod scalar_display_tests;
-
-#[cfg(test)]
-mod aggregate_tests;
-
-#[cfg(test)]
-mod compare_tests;
+mod tests;

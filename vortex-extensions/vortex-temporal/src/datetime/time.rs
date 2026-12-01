@@ -200,6 +200,16 @@ mod tests {
     }
 
     #[test]
+    fn test_unsupported_time_unit_returns_error() {
+        let result = Time::try_new(TimeUnit::Days, Nullable);
+        assert!(result.is_err_and(|error| {
+            error
+                .to_string()
+                .contains("Time time unit must be finer than days, got days")
+        }));
+    }
+
+    #[test]
     fn validate_time_scalar() -> VortexResult<()> {
         // 3661 seconds = 1 hour, 1 minute, 1 second.
         let dtype = DType::Extension(Time::new(TimeUnit::Seconds, Nullable).erased());

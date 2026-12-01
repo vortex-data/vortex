@@ -205,6 +205,10 @@ impl ScalarFnVTable for ChangeTimeUnit {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
@@ -221,6 +225,7 @@ mod tests {
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
@@ -237,8 +242,303 @@ mod tests {
     use crate::datetime::TimeUnit;
     use crate::datetime::Timestamp;
     use crate::expr::change_time_unit;
+    use crate::tests::common::SESSION;
+    use crate::tests::common::primitive_array;
 
     const NON_NULLABLE: Nullability = Nullability::NonNullable;
+    const NANOS_PER_DAY: i128 = 86_400_000_000_000;
+
+    #[derive(Clone, Copy)]
+    enum TemporalKind {
+        Date,
+        Duration,
+        Time,
+        Timestamp,
+    }
+
+    fn reference_nanos_per_unit(unit: TimeUnit) -> i128 {
+        match unit {
+            TimeUnit::Days => NANOS_PER_DAY,
+            TimeUnit::Nanoseconds => 1,
+            TimeUnit::Microseconds => 1_000,
+            TimeUnit::Milliseconds => 1_000_000,
+            TimeUnit::Seconds => 1_000_000_000,
+        }
+    }
+
+    fn reference_units_per_day(unit: TimeUnit) -> i64 {
+        i64::try_from(NANOS_PER_DAY / reference_nanos_per_unit(unit))
+            .expect("supported units per day fit in i64")
+    }
+
+    fn reference_conversion(
+        value: i64,
+        source_unit: TimeUnit,
+        target_unit: TimeUnit,
+        rounding: TemporalRounding,
+    ) -> Option<i64> {
+        let numerator = i128::from(value) * reference_nanos_per_unit(source_unit);
+        let divisor = reference_nanos_per_unit(target_unit);
+        let quotient = numerator / divisor;
+        let remainder = numerator % divisor;
+        let converted = match rounding {
+            TemporalRounding::Exact if remainder != 0 => return None,
+            TemporalRounding::Exact | TemporalRounding::TowardZero => quotient,
+            TemporalRounding::Floor => numerator.div_euclid(divisor),
+            TemporalRounding::NearestTiesAwayFromZero if remainder.abs() * 2 >= divisor => {
+                quotient + numerator.signum()
+            }
+            TemporalRounding::NearestTiesAwayFromZero => quotient,
+        };
+        i64::try_from(converted).ok()
+    }
+
+    fn temporal_dtype(
+        kind: TemporalKind,
+        unit: TimeUnit,
+        timezone: Option<&str>,
+        nullability: Nullability,
+    ) -> ExtDTypeRef {
+        match kind {
+            TemporalKind::Date => Date::new(unit, nullability).erased(),
+            TemporalKind::Duration => Duration::new(unit, nullability).erased(),
+            TemporalKind::Time => Time::new(unit, nullability).erased(),
+            TemporalKind::Timestamp => {
+                Timestamp::new_with_tz(unit, timezone.map(Arc::<str>::from), nullability).erased()
+            }
+        }
+    }
+
+    fn temporal_array(
+        kind: TemporalKind,
+        unit: TimeUnit,
+        timezone: Option<&str>,
+        counts: &[Option<i64>],
+        nullability: Nullability,
+    ) -> VortexResult<ArrayRef> {
+        let storage = match (kind, unit) {
+            (TemporalKind::Date, TimeUnit::Days)
+            | (TemporalKind::Time, TimeUnit::Milliseconds | TimeUnit::Seconds) => {
+                let values = counts
+                    .iter()
+                    .copied()
+                    .map(|value| {
+                        value.map(|value| {
+                            i32::try_from(value)
+                                .vortex_expect("generated temporal count fits in i32")
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                primitive_array(&values, nullability)
+            }
+            _ => primitive_array(counts, nullability),
+        };
+
+        Ok(
+            ExtensionArray::try_new(temporal_dtype(kind, unit, timezone, nullability), storage)?
+                .into_array(),
+        )
+    }
+
+    fn check_supported_unit_changes_roundtrip(tc: &TestCase) -> VortexResult<()> {
+        const DATE_UNITS: [TimeUnit; 2] = [TimeUnit::Days, TimeUnit::Milliseconds];
+        const TIME_UNITS: [TimeUnit; 4] = [
+            TimeUnit::Nanoseconds,
+            TimeUnit::Microseconds,
+            TimeUnit::Milliseconds,
+            TimeUnit::Seconds,
+        ];
+
+        let kind = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => TemporalKind::Date,
+            1 => TemporalKind::Duration,
+            2 => TemporalKind::Time,
+            _ => TemporalKind::Timestamp,
+        };
+        let units = match kind {
+            TemporalKind::Date => &DATE_UNITS[..],
+            _ => &TIME_UNITS[..],
+        };
+        let source_index = tc.draw(gs::integers::<usize>().max_value(units.len() - 1));
+        let target_offset = tc.draw(gs::integers::<usize>().max_value(units.len() - 2)) + 1;
+        let target_index = (source_index + target_offset) % units.len();
+        let source_unit = units[source_index];
+        let target_unit = units[target_index];
+        let target_is_coarser =
+            reference_nanos_per_unit(target_unit) > reference_nanos_per_unit(source_unit);
+        let factor = if target_is_coarser {
+            reference_nanos_per_unit(target_unit) / reference_nanos_per_unit(source_unit)
+        } else {
+            reference_nanos_per_unit(source_unit) / reference_nanos_per_unit(target_unit)
+        };
+        let coarser_unit = if target_is_coarser {
+            target_unit
+        } else {
+            source_unit
+        };
+        let nullable = tc.draw(gs::booleans());
+        let has_nulls = nullable && tc.draw(gs::booleans());
+        let nullability = if nullable {
+            Nullability::Nullable
+        } else {
+            Nullability::NonNullable
+        };
+        let len = tc.draw(gs::integers::<usize>().max_value(4));
+        let timezone = match kind {
+            TemporalKind::Timestamp => match tc.draw(gs::integers::<u8>().max_value(2)) {
+                0 => None,
+                1 => Some("UTC"),
+                _ => Some("America/New_York"),
+            },
+            _ => None,
+        };
+        let mut source_counts = Vec::with_capacity(len);
+        for _ in 0..len {
+            if has_nulls && tc.draw(gs::booleans()) {
+                source_counts.push(None);
+                continue;
+            }
+            let base = match kind {
+                TemporalKind::Date => tc.draw(
+                    gs::integers::<i64>()
+                        .min_value(i64::from(i32::MIN))
+                        .max_value(i64::from(i32::MAX)),
+                ),
+                TemporalKind::Time => tc.draw(
+                    gs::integers::<i64>()
+                        .min_value(0)
+                        .max_value(reference_units_per_day(coarser_unit) - 1),
+                ),
+                TemporalKind::Duration | TemporalKind::Timestamp => {
+                    let limit = i64::try_from(i128::from(i64::MAX) / factor)
+                        .expect("generated conversion limit fits in i64");
+                    tc.draw(gs::integers::<i64>().min_value(-limit).max_value(limit))
+                }
+            };
+            let source_count = if target_is_coarser {
+                i64::try_from(i128::from(base) * factor)
+                    .vortex_expect("aligned temporal count must fit in i64")
+            } else {
+                base
+            };
+            source_counts.push(Some(source_count));
+        }
+        if has_nulls && !source_counts.is_empty() && !source_counts.iter().any(Option::is_none) {
+            *source_counts.last_mut().expect("nonempty generated array") = None;
+        }
+        let target_counts = source_counts
+            .iter()
+            .map(|value| {
+                value.map(|value| {
+                    reference_conversion(value, source_unit, target_unit, TemporalRounding::Exact)
+                        .expect("generated values are exactly representable")
+                })
+            })
+            .collect::<Vec<_>>();
+        let input = temporal_array(kind, source_unit, timezone, &source_counts, nullability)?;
+        let intermediate =
+            temporal_array(kind, target_unit, timezone, &target_counts, nullability)?;
+        let expected = temporal_array(kind, source_unit, timezone, &source_counts, nullability)?;
+        let to_target = change_time_unit(root(), target_unit, TemporalRounding::Exact);
+        let to_source = change_time_unit(root(), source_unit, TemporalRounding::Exact);
+        let mut ctx = SESSION.create_execution_ctx();
+        let to_target = Expression::from_proto(&to_target.serialize_proto()?, &SESSION)?;
+        let to_source = Expression::from_proto(&to_source.serialize_proto()?, &SESSION)?;
+
+        assert_execution_paths(
+            &[input.clone()],
+            |inputs| inputs[0].clone().apply(&to_target),
+            ExpectedOutcome::Array(intermediate),
+            &mut ctx,
+        );
+        assert_execution_paths(
+            &[input],
+            |inputs| inputs[0].clone().apply(&to_target)?.apply(&to_source),
+            ExpectedOutcome::Array(expected),
+            &mut ctx,
+        );
+
+        Ok(())
+    }
+
+    #[hegel::test(test_cases = 100, print_blob = true)]
+    fn test_change_time_unit_roundtrips_supported_values(tc: TestCase) {
+        check_supported_unit_changes_roundtrip(&tc)
+            .vortex_expect("exact temporal unit changes must roundtrip representable counts");
+    }
+
+    fn check_rounding_matches_reference(tc: &TestCase) -> VortexResult<()> {
+        const UNITS: [TimeUnit; 4] = [
+            TimeUnit::Nanoseconds,
+            TimeUnit::Microseconds,
+            TimeUnit::Milliseconds,
+            TimeUnit::Seconds,
+        ];
+        let source_index = tc.draw(gs::integers::<usize>().max_value(2));
+        let target_index = tc.draw(
+            gs::integers::<usize>()
+                .min_value(source_index + 1)
+                .max_value(3),
+        );
+        let source_unit = UNITS[source_index];
+        let target_unit = UNITS[target_index];
+        let factor = reference_nanos_per_unit(target_unit) / reference_nanos_per_unit(source_unit);
+        let quotient = i128::from(tc.draw(gs::integers::<i64>().min_value(0).max_value(1_000_000)));
+        let remainder = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => 0,
+            1 => 1,
+            2 => factor / 2,
+            _ => factor / 2 + 1,
+        };
+        let magnitude = quotient * factor + remainder;
+        let negative = tc.draw(gs::booleans());
+        let value = i64::try_from(if negative { -magnitude } else { magnitude })?;
+        let rounding = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => TemporalRounding::Exact,
+            1 => TemporalRounding::TowardZero,
+            2 => TemporalRounding::Floor,
+            _ => TemporalRounding::NearestTiesAwayFromZero,
+        };
+        let timezone = match tc.draw(gs::integers::<u8>().max_value(2)) {
+            0 => None,
+            1 => Some("UTC"),
+            _ => Some("America/New_York"),
+        };
+        let input = temporal_array(
+            TemporalKind::Timestamp,
+            source_unit,
+            timezone,
+            &[Some(value)],
+            Nullability::NonNullable,
+        )?;
+        let expected = match reference_conversion(value, source_unit, target_unit, rounding) {
+            Some(value) => ExpectedOutcome::Array(temporal_array(
+                TemporalKind::Timestamp,
+                target_unit,
+                timezone,
+                &[Some(value)],
+                Nullability::NonNullable,
+            )?),
+            None => ExpectedOutcome::Error,
+        };
+        let operation = change_time_unit(root(), target_unit, rounding);
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        let operation = Expression::from_proto(&operation.serialize_proto()?, &session)?;
+        assert_execution_paths(
+            &[input],
+            |inputs| inputs[0].clone().apply(&operation),
+            expected,
+            &mut session.create_execution_ctx(),
+        );
+        Ok(())
+    }
+
+    #[hegel::test(test_cases = 100, print_blob = true)]
+    fn test_change_time_unit_matches_rounding_reference(tc: TestCase) {
+        check_rounding_matches_reference(&tc)
+            .vortex_expect("temporal rounding must match wide-integer reference arithmetic");
+    }
 
     #[rstest]
     #[case::timestamp_coarser(
@@ -285,7 +585,7 @@ mod tests {
         TimeUnit::Milliseconds,
         false
     )]
-    fn supports_temporal_unit_changes(
+    fn test_change_time_unit_supports_temporal_dtypes(
         #[case] args: Vec<DType>,
         #[case] unit: TimeUnit,
         #[case] supported: bool,
@@ -305,67 +605,8 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::toward_zero(TemporalRounding::TowardZero, [Some(0), Some(0), None])]
-    #[case::floor(TemporalRounding::Floor, [Some(-1), Some(0), None])]
-    #[case::nearest(TemporalRounding::NearestTiesAwayFromZero, [Some(-1), Some(1), None])]
-    fn test_change_timestamp_unit_rounding(
-        #[case] mode: TemporalRounding,
-        #[case] values: [Option<i64>; 3],
-    ) -> VortexResult<()> {
-        let source = Timestamp::new(TimeUnit::Nanoseconds, Nullability::Nullable).erased();
-        let target = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
-        let input = ExtensionArray::try_new(
-            source,
-            PrimitiveArray::from_option_iter([Some(-750_000i64), Some(500_000), None]).into_array(),
-        )?
-        .into_array();
-        let expected = ExtensionArray::try_new(
-            target,
-            PrimitiveArray::from_option_iter(values).into_array(),
-        )?;
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
-        let operation = change_time_unit(root(), TimeUnit::Milliseconds, mode);
-        let restored = Expression::from_proto(&operation.serialize_proto()?, &session)?;
-        assert_execution_paths(
-            &[input],
-            |inputs| inputs[0].clone().apply(&restored),
-            ExpectedOutcome::Array(expected.into_array()),
-            &mut ctx,
-        );
-        Ok(())
-    }
-
     #[test]
-    fn finer_unit_uses_checked_multiplication_and_preserves_nulls() -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let source = Timestamp::new(TimeUnit::Seconds, Nullability::Nullable).erased();
-        let target = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
-        let input = ExtensionArray::try_new(
-            source,
-            PrimitiveArray::from_option_iter([Some(2i64), None, Some(-3)]).into_array(),
-        )?
-        .into_array();
-        let expected = ExtensionArray::try_new(
-            target,
-            PrimitiveArray::from_option_iter([Some(2_000i64), None, Some(-3_000)]).into_array(),
-        )?;
-        let operation = change_time_unit(root(), TimeUnit::Milliseconds, TemporalRounding::Exact);
-        let restored = Expression::from_proto(&operation.serialize_proto()?, &session)?;
-        assert_execution_paths(
-            &[input],
-            |inputs| inputs[0].clone().apply(&restored),
-            ExpectedOutcome::Array(expected.into_array()),
-            &mut session.create_execution_ctx(),
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn finer_unit_overflow_errors() -> VortexResult<()> {
+    fn test_change_time_unit_finer_overflow_errors() -> VortexResult<()> {
         let session = VortexSession::empty();
         crate::initialize(&session);
         let source = Timestamp::new(TimeUnit::Seconds, NON_NULLABLE).erased();
@@ -380,74 +621,12 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn time_unit_change_preserves_storage_widths() -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-
-        let seconds = ExtensionArray::try_new(
-            Time::new(TimeUnit::Seconds, NON_NULLABLE).erased(),
-            buffer![0i32, 86_399].into_array(),
-        )?
-        .into_array();
-        let nanoseconds = ExtensionArray::try_new(
-            Time::new(TimeUnit::Nanoseconds, NON_NULLABLE).erased(),
-            buffer![0i64, 86_399_000_000_000].into_array(),
-        )?;
-        let widen = change_time_unit(root(), TimeUnit::Nanoseconds, TemporalRounding::Exact);
-        assert_execution_paths(
-            &[seconds],
-            |inputs| inputs[0].clone().apply(&widen),
-            ExpectedOutcome::Array(nanoseconds.into_array()),
-            &mut session.create_execution_ctx(),
-        );
-
-        let nanoseconds = ExtensionArray::try_new(
-            Time::new(TimeUnit::Nanoseconds, NON_NULLABLE).erased(),
-            buffer![0i64, 86_399_000_000_000].into_array(),
-        )?
-        .into_array();
-        let seconds = ExtensionArray::try_new(
-            Time::new(TimeUnit::Seconds, NON_NULLABLE).erased(),
-            buffer![0i32, 86_399].into_array(),
-        )?;
-        let narrow = change_time_unit(root(), TimeUnit::Seconds, TemporalRounding::Exact);
-        assert_execution_paths(
-            &[nanoseconds],
-            |inputs| inputs[0].clone().apply(&narrow),
-            ExpectedOutcome::Array(seconds.into_array()),
-            &mut session.create_execution_ctx(),
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn change_time_unit_rejects_rounding_time_to_midnight() -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let input = ExtensionArray::try_new(
-            Time::new(TimeUnit::Milliseconds, NON_NULLABLE).erased(),
-            buffer![86_399_999i32].into_array(),
-        )?
-        .into_array();
-        let operation = change_time_unit(
-            root(),
-            TimeUnit::Seconds,
-            TemporalRounding::NearestTiesAwayFromZero,
-        );
-        assert_execution_paths(
-            &[input],
-            |inputs| inputs[0].clone().apply(&operation),
-            ExpectedOutcome::Error,
-            &mut session.create_execution_ctx(),
-        );
-        Ok(())
-    }
-
     #[rstest]
     #[case::minimum(i64::MIN)]
     #[case::maximum(i64::MAX)]
-    fn duration_extremes_overflow_when_scaled(#[case] value: i64) -> VortexResult<()> {
+    fn test_change_time_unit_duration_extremes_overflow_when_scaled(
+        #[case] value: i64,
+    ) -> VortexResult<()> {
         let session = VortexSession::empty();
         crate::initialize(&session);
         let input = ExtensionArray::try_new(
@@ -466,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn finer_unit_ignores_overflowing_null_payload() -> VortexResult<()> {
+    fn test_change_time_unit_ignores_overflowing_null_payload() -> VortexResult<()> {
         let session = VortexSession::empty();
         crate::initialize(&session);
         let input = ExtensionArray::try_new(
@@ -490,49 +669,16 @@ mod tests {
     }
 
     #[test]
-    fn date_unit_change_converts_storage_width() -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
+    fn test_change_time_unit_rejects_rounding_time_to_midnight() -> VortexResult<()> {
         let input = ExtensionArray::try_new(
-            Date::new(TimeUnit::Days, NON_NULLABLE).erased(),
-            buffer![-1i32, 2].into_array(),
-        )?
-        .into_array();
-        let expected = ExtensionArray::try_new(
-            Date::new(TimeUnit::Milliseconds, NON_NULLABLE).erased(),
-            buffer![-86_400_000i64, 172_800_000].into_array(),
+            Time::new(TimeUnit::Milliseconds, NON_NULLABLE).erased(),
+            buffer![86_399_500i32].into_array(),
         )?;
-        let operation = change_time_unit(root(), TimeUnit::Milliseconds, TemporalRounding::Exact);
-        assert_execution_paths(
-            &[input],
-            |inputs| inputs[0].clone().apply(&operation),
-            ExpectedOutcome::Array(expected.into_array()),
-            &mut session.create_execution_ctx(),
+        let operation = change_time_unit(
+            root(),
+            TimeUnit::Seconds,
+            TemporalRounding::NearestTiesAwayFromZero,
         );
-        Ok(())
-    }
-
-    #[rstest]
-    #[case::time_rounds_up_to_midnight(
-        Time::new(TimeUnit::Milliseconds, NON_NULLABLE).erased(),
-        buffer![86_399_500i32].into_array(),
-        TimeUnit::Seconds,
-        TemporalRounding::NearestTiesAwayFromZero,
-    )]
-    #[case::exact_with_remainder(
-        Timestamp::new(TimeUnit::Nanoseconds, NON_NULLABLE).erased(),
-        buffer![1_500_000i64].into_array(),
-        TimeUnit::Milliseconds,
-        TemporalRounding::Exact,
-    )]
-    fn test_change_time_unit_errors(
-        #[case] source: ExtDTypeRef,
-        #[case] storage: ArrayRef,
-        #[case] unit: TimeUnit,
-        #[case] rounding: TemporalRounding,
-    ) -> VortexResult<()> {
-        let input = ExtensionArray::try_new(source, storage)?;
-        let operation = change_time_unit(root(), unit, rounding);
         let session = VortexSession::empty();
         crate::initialize(&session);
         assert_execution_paths(

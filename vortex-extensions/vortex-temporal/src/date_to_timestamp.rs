@@ -146,11 +146,12 @@ impl ScalarFnVTable for DateToTimestamp {
 
 #[cfg(test)]
 mod tests {
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ExtensionArray;
-    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -159,6 +160,7 @@ mod tests {
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
@@ -172,6 +174,132 @@ mod tests {
     use crate::datetime::TimeUnit;
     use crate::datetime::Timestamp;
     use crate::expr::date_to_timestamp;
+    use crate::expr::timestamp_to_date;
+    use crate::tests::common::SESSION;
+    use crate::tests::common::primitive_array;
+
+    const NANOS_PER_DAY: i128 = 86_400_000_000_000;
+
+    fn reference_nanos_per_unit(unit: TimeUnit) -> i128 {
+        match unit {
+            TimeUnit::Days => NANOS_PER_DAY,
+            TimeUnit::Nanoseconds => 1,
+            TimeUnit::Microseconds => 1_000,
+            TimeUnit::Milliseconds => 1_000_000,
+            TimeUnit::Seconds => 1_000_000_000,
+        }
+    }
+
+    fn check_date_to_timestamp_roundtrip(tc: &TestCase) -> VortexResult<()> {
+        const TARGET_UNITS: [TimeUnit; 4] = [
+            TimeUnit::Nanoseconds,
+            TimeUnit::Microseconds,
+            TimeUnit::Milliseconds,
+            TimeUnit::Seconds,
+        ];
+
+        let unit = TARGET_UNITS[tc.draw(gs::integers::<usize>().max_value(TARGET_UNITS.len() - 1))];
+        let units_per_day = NANOS_PER_DAY / reference_nanos_per_unit(unit);
+        let max_days = (i64::MAX / i64::try_from(units_per_day)?).min(i64::from(i32::MAX));
+        let len = tc.draw(gs::integers::<usize>().max_value(4));
+        let nullable = tc.draw(gs::booleans());
+        let has_nulls = nullable && tc.draw(gs::booleans());
+        let nullability = if nullable {
+            Nullability::Nullable
+        } else {
+            Nullability::NonNullable
+        };
+        let source_unit = if tc.draw(gs::booleans()) {
+            TimeUnit::Days
+        } else {
+            TimeUnit::Milliseconds
+        };
+        let mut days = Vec::with_capacity(len);
+        for _ in 0..len {
+            if has_nulls && tc.draw(gs::booleans()) {
+                days.push(None);
+            } else {
+                days.push(Some(
+                    tc.draw(
+                        gs::integers::<i64>()
+                            .min_value(-max_days)
+                            .max_value(max_days),
+                    ),
+                ));
+            }
+        }
+        if has_nulls && !days.is_empty() && !days.iter().any(Option::is_none) {
+            *days.last_mut().expect("nonempty generated array") = None;
+        }
+        let day_counts = days
+            .iter()
+            .copied()
+            .map(|day| {
+                day.map(|day| {
+                    i32::try_from(day).vortex_expect("generated Date::Days count fits in i32")
+                })
+            })
+            .collect::<Vec<_>>();
+        let date_storage = match source_unit {
+            TimeUnit::Days => primitive_array(&day_counts, nullability),
+            TimeUnit::Milliseconds => {
+                let millisecond_counts = days
+                    .iter()
+                    .map(|day| day.map(|day| day * 86_400_000))
+                    .collect::<Vec<_>>();
+                primitive_array(&millisecond_counts, nullability)
+            }
+            _ => unreachable!("date storage only supports days or milliseconds"),
+        };
+        let input =
+            ExtensionArray::try_new(Date::new(source_unit, nullability).erased(), date_storage)?
+                .into_array();
+        let timestamp_counts = days
+            .iter()
+            .map(|day| {
+                day.map(|day| {
+                    i64::try_from(i128::from(day) * NANOS_PER_DAY / reference_nanos_per_unit(unit))
+                        .expect("generated timestamp value fits in i64")
+                })
+            })
+            .collect::<Vec<_>>();
+        let expected_timestamp = ExtensionArray::try_new(
+            Timestamp::new(unit, nullability).erased(),
+            primitive_array(&timestamp_counts, nullability),
+        )?;
+        let expected_date = ExtensionArray::try_new(
+            Date::new(TimeUnit::Days, nullability).erased(),
+            primitive_array(&day_counts, nullability),
+        )?;
+        let operation = date_to_timestamp(root(), unit);
+        let operation = Expression::from_proto(&operation.serialize_proto()?, &SESSION)?;
+        let to_date =
+            Expression::from_proto(&timestamp_to_date(root()).serialize_proto()?, &SESSION)?;
+
+        let mut forward_ctx = SESSION.create_execution_ctx();
+
+        assert_execution_paths(
+            &[input.clone()],
+            |inputs| inputs[0].clone().apply(&operation),
+            ExpectedOutcome::Array(expected_timestamp.into_array()),
+            &mut forward_ctx,
+        );
+        let mut roundtrip_ctx = SESSION.create_execution_ctx();
+        assert_execution_paths(
+            &[input],
+            |inputs| inputs[0].clone().apply(&operation)?.apply(&to_date),
+            ExpectedOutcome::Array(expected_date.into_array()),
+            &mut roundtrip_ctx,
+        );
+
+        Ok(())
+    }
+
+    #[hegel::test(test_cases = 100, print_blob = true)]
+    fn test_date_to_timestamp_roundtrips_normalized_days(tc: TestCase) {
+        check_date_to_timestamp_roundtrip(&tc)
+            .vortex_expect("date conversion must preserve normalized whole-day counts");
+    }
 
     #[rstest]
     #[case::date(
@@ -197,7 +325,7 @@ mod tests {
         false
     )]
     #[case::wrong_arity(vec![], TimeUnit::Milliseconds, false)]
-    fn date_to_timestamp_supports(
+    fn test_date_to_timestamp_supports(
         #[case] args: Vec<DType>,
         #[case] unit: TimeUnit,
         #[case] supported: bool,
@@ -216,74 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn date_to_timestamp_serializes_target_unit_and_preserves_nulls() -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let input = ExtensionArray::try_new(
-            Date::new(TimeUnit::Days, Nullability::Nullable).erased(),
-            PrimitiveArray::from_option_iter([Some(0i32), Some(1), None, Some(-2)]).into_array(),
-        )?
-        .into_array();
-        let expected = ExtensionArray::try_new(
-            Timestamp::new(TimeUnit::Seconds, Nullability::Nullable).erased(),
-            PrimitiveArray::from_option_iter([Some(0i64), Some(86_400), None, Some(-172_800)])
-                .into_array(),
-        )?;
-        let operation = date_to_timestamp(root(), TimeUnit::Seconds);
-        let restored = Expression::from_proto(&operation.serialize_proto()?, &session)?;
-
-        assert_execution_paths(
-            &[input],
-            |inputs| inputs[0].clone().apply(&restored),
-            ExpectedOutcome::Array(expected.into_array()),
-            &mut session.create_execution_ctx(),
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn date_to_timestamp_converts_date_units_and_storage_widths() -> VortexResult<()> {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-
-        let days = ExtensionArray::try_new(
-            Date::new(TimeUnit::Days, Nullability::NonNullable).erased(),
-            buffer![-1i32, 2].into_array(),
-        )?
-        .into_array();
-        let milliseconds = ExtensionArray::try_new(
-            Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
-            buffer![-86_400_000i64, 172_800_000].into_array(),
-        )?;
-        let operation = date_to_timestamp(root(), TimeUnit::Milliseconds);
-        assert_execution_paths(
-            &[days],
-            |inputs| inputs[0].clone().apply(&operation),
-            ExpectedOutcome::Array(milliseconds.into_array()),
-            &mut session.create_execution_ctx(),
-        );
-
-        let milliseconds = ExtensionArray::try_new(
-            Date::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
-            buffer![-86_400_000i64, 172_800_000].into_array(),
-        )?
-        .into_array();
-        let seconds = ExtensionArray::try_new(
-            Timestamp::new(TimeUnit::Seconds, Nullability::NonNullable).erased(),
-            buffer![-86_400i64, 172_800].into_array(),
-        )?;
-        let operation = date_to_timestamp(root(), TimeUnit::Seconds);
-        assert_execution_paths(
-            &[milliseconds],
-            |inputs| inputs[0].clone().apply(&operation),
-            ExpectedOutcome::Array(seconds.into_array()),
-            &mut session.create_execution_ctx(),
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn date_to_timestamp_scales_directly_to_target_unit() -> VortexResult<()> {
+    fn test_date_to_timestamp_scales_directly_to_target_unit() -> VortexResult<()> {
         let session = VortexSession::empty();
         crate::initialize(&session);
         let input = ExtensionArray::try_new(
@@ -307,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn date_to_timestamp_rejects_fractional_millisecond_days() -> VortexResult<()> {
+    fn test_date_to_timestamp_rejects_fractional_millisecond_days() -> VortexResult<()> {
         let session = VortexSession::empty();
         crate::initialize(&session);
         let input = ExtensionArray::try_new(
@@ -327,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn date_to_timestamp_rejects_target_unit_overflow() -> VortexResult<()> {
+    fn test_date_to_timestamp_rejects_target_unit_overflow() -> VortexResult<()> {
         let session = VortexSession::empty();
         crate::initialize(&session);
         let input = ExtensionArray::try_new(

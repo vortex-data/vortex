@@ -142,7 +142,10 @@ impl ExtVTable for Date {
 mod tests {
     use rstest::rstest;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability::NonNullable;
     use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::dtype::PType;
+    use vortex_array::dtype::extension::ExtDType;
     use vortex_array::dtype::extension::ExtDTypePlugin;
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::Scalar;
@@ -161,6 +164,31 @@ mod tests {
                 .to_string()
                 .contains("vortex.date storage must be i32?, got utf8?")
         }));
+    }
+
+    #[rstest]
+    #[case::seconds(TimeUnit::Seconds, "got s")]
+    #[case::microseconds(TimeUnit::Microseconds, "got µs")]
+    #[case::nanoseconds(TimeUnit::Nanoseconds, "got ns")]
+    fn test_unsupported_time_unit_returns_error(#[case] unit: TimeUnit, #[case] expected: &str) {
+        let result = Date::try_new(unit, NonNullable);
+        assert!(result.is_err_and(|error| {
+            error.to_string().contains(&format!(
+                "Date time unit must be days or milliseconds, {expected}"
+            ))
+        }));
+    }
+
+    #[test]
+    fn test_storage_construction_validates_before_declaration() {
+        let storage = DType::Primitive(PType::I32, NonNullable);
+        let error = ExtDType::<Date>::try_from_storage(TimeUnit::Seconds, storage)
+            .expect_err("Date rejects seconds before requesting its storage declaration");
+        assert!(
+            error
+                .to_string()
+                .contains("Date time unit must be days or milliseconds")
+        );
     }
 
     #[test]

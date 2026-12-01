@@ -29,8 +29,9 @@ use crate::datetime::Timestamp;
 
 /// An array wrapper for primitive values that have an associated temporal meaning.
 ///
-/// This is a wrapper around ExtensionArrays containing numeric types, each of which corresponds to
-/// either a timestamp or julian date (both referenced to UNIX epoch), OR a time since midnight.
+/// This is a wrapper around extension arrays with numeric storage. The extension dtype records the
+/// unit and metadata for timestamps, dates, durations, and times of day. Date values are counts
+/// relative to the Unix epoch; time values are counts since midnight.
 ///
 /// ## Arrow compatibility
 ///
@@ -53,8 +54,12 @@ pub struct TemporalData {
 pub type TemporalArray = TemporalData;
 
 impl TemporalData {
-    /// Create a new `TemporalData` holding either i32 day offsets, or i64 millisecond offsets
-    /// that are evenly divisible by the number of 86,400,000.
+    /// Create a new `TemporalData` holding i32 day offsets or i64 millisecond offsets relative to
+    /// the Unix epoch.
+    ///
+    /// Millisecond date values must represent whole days when used as dates. This constructor
+    /// validates the unit and storage type, but does not validate day alignment; callers must
+    /// ensure millisecond values are divisible by 86,400,000.
     ///
     /// This is equivalent to the data described by either of the `Date32` or `Date64` data types
     /// from Arrow.

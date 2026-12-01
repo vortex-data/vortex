@@ -414,6 +414,32 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::compact(false)]
+    #[case::pretty(true)]
+    fn test_debug_preserves_metadata(#[case] pretty: bool) -> VortexResult<()> {
+        let dtype =
+            Timestamp::try_new_with_tz(TimeUnit::Milliseconds, Some("UTC".into()), Nullable)?
+                .erased();
+        let output = if pretty {
+            format!("{dtype:#?}")
+        } else {
+            format!("{dtype:?}")
+        };
+
+        assert!(output.starts_with("ExtDType {"), "{output}");
+        assert!(output.contains("metadata: TimestampOptions {"), "{output}");
+        assert!(output.contains("unit: Milliseconds"), "{output}");
+        assert_eq!(
+            output.contains("metadata: TimestampOptions {\n"),
+            pretty,
+            "{output}"
+        );
+        assert_eq!(output.matches("UTC").count(), 1, "{output}");
+
+        Ok(())
+    }
+
     #[test]
     fn deserialize_empty_metadata_returns_error() {
         use vortex_array::dtype::extension::ExtVTable;

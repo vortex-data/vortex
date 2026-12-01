@@ -14,6 +14,7 @@ use vortex_session::registry::Id;
 
 use crate::dtype::extension::ExtDTypePluginRef;
 use crate::dtype::extension::ExtVTable;
+
 /// Registry for extension dtypes.
 pub type ExtDTypeRegistry = ArcSwapMap<Id, ExtDTypePluginRef>;
 

@@ -150,8 +150,8 @@ impl ScalarFnVTable for ConvertTimeZone {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::LazyLock;
-
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -168,6 +168,7 @@ mod tests {
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
@@ -181,13 +182,8 @@ mod tests {
     use crate::datetime::TimeUnit;
     use crate::datetime::Timestamp;
     use crate::expr::convert_time_zone;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = VortexSession::empty();
-        vortex_array::initialize(&session);
-        crate::initialize(&session);
-        session
-    });
+    use crate::tests::common::SESSION;
+    use crate::tests::common::timestamp_array;
 
     fn zoned(zone: &str, nullability: Nullability) -> ExtDTypeRef {
         Timestamp::new_with_tz(TimeUnit::Seconds, Some(zone.into()), nullability).erased()
@@ -217,7 +213,7 @@ mod tests {
         false
     )]
     #[case::no_args(vec![], "UTC", false)]
-    fn supports_zoned_timestamps(
+    fn test_convert_time_zone_supports_zoned_timestamps(
         #[case] args: Vec<DType>,
         #[case] time_zone: &str,
         #[case] supported: bool,
@@ -233,28 +229,73 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_convert_time_zone_keeps_instants() -> VortexResult<()> {
-        let input = ExtensionArray::try_new(
-            zoned("America/New_York", Nullability::Nullable),
-            PrimitiveArray::from_option_iter([Some(0i64), None, Some(1_710_054_000)]).into_array(),
+    fn check_convert_time_zone_roundtrip(tc: &TestCase) -> VortexResult<()> {
+        const ZONES: [&str; 3] = ["UTC", "America/New_York", "Asia/Tokyo"];
+        const UNITS: [TimeUnit; 4] = [
+            TimeUnit::Nanoseconds,
+            TimeUnit::Microseconds,
+            TimeUnit::Milliseconds,
+            TimeUnit::Seconds,
+        ];
+
+        let source_index = tc.draw(gs::integers::<usize>().max_value(ZONES.len() - 1));
+        let target_offset = tc.draw(gs::integers::<usize>().max_value(ZONES.len() - 2)) + 1;
+        let target_index = (source_index + target_offset) % ZONES.len();
+        let source_zone = ZONES[source_index];
+        let target_zone = ZONES[target_index];
+        let unit = UNITS[tc.draw(gs::integers::<usize>().max_value(UNITS.len() - 1))];
+        let len = tc.draw(gs::integers::<usize>().max_value(4));
+        let nullable = tc.draw(gs::booleans());
+        let has_nulls = nullable && tc.draw(gs::booleans());
+        let nullability = if nullable {
+            Nullability::Nullable
+        } else {
+            Nullability::NonNullable
+        };
+        let mut counts = Vec::with_capacity(len);
+        for _ in 0..len {
+            if has_nulls && tc.draw(gs::booleans()) {
+                counts.push(None);
+            } else {
+                counts.push(Some(tc.draw(gs::integers::<i64>())));
+            }
+        }
+        if has_nulls && !counts.is_empty() && !counts.iter().any(Option::is_none) {
+            *counts.last_mut().expect("nonempty generated array") = None;
+        }
+
+        let input = timestamp_array(source_zone, unit, &counts, nullability)?;
+        let expected_target = timestamp_array(target_zone, unit, &counts, nullability)?;
+        let expected_source = timestamp_array(source_zone, unit, &counts, nullability)?;
+        let to_target = Expression::from_proto(
+            &convert_time_zone(root(), target_zone).serialize_proto()?,
+            &SESSION,
         )?;
-        let expected = ExtensionArray::try_new(
-            zoned("UTC", Nullability::Nullable),
-            PrimitiveArray::from_option_iter([Some(0i64), None, Some(1_710_054_000)]).into_array(),
+        let to_source = Expression::from_proto(
+            &convert_time_zone(root(), source_zone).serialize_proto()?,
+            &SESSION,
         )?;
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let operation = convert_time_zone(root(), "UTC");
-        let restored = Expression::from_proto(&operation.serialize_proto()?, &session)?;
+        let mut ctx = SESSION.create_execution_ctx();
 
         assert_execution_paths(
-            &[input.into_array()],
-            |inputs| inputs[0].clone().apply(&restored),
-            ExpectedOutcome::Array(expected.into_array()),
-            &mut session.create_execution_ctx(),
+            &[input.clone()],
+            |inputs| inputs[0].clone().apply(&to_target),
+            ExpectedOutcome::Array(expected_target),
+            &mut ctx,
+        );
+        assert_execution_paths(
+            &[input],
+            |inputs| inputs[0].clone().apply(&to_target)?.apply(&to_source),
+            ExpectedOutcome::Array(expected_source),
+            &mut ctx,
         );
         Ok(())
+    }
+
+    #[hegel::test(test_cases = 100, print_blob = true)]
+    fn test_convert_time_zone_roundtrips_preserved_instants(tc: TestCase) {
+        check_convert_time_zone_roundtrip(&tc)
+            .vortex_expect("converting timestamp zones must preserve stored instants");
     }
 
     #[test]

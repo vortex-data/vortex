@@ -27,6 +27,7 @@ mod coherence_tests {
 
     use crate::dtype::DType;
     use crate::dtype::Nullability;
+    use crate::dtype::generate::draw_dtype;
     use crate::dtype::proto::dtype as pb;
     #[cfg(feature = "serde")]
     use crate::dtype::serde::DTypeSerde;
@@ -40,16 +41,16 @@ mod coherence_tests {
         session
     });
 
-    fn draw_extended_dtype(tc: &TestCase) -> DType {
-        let nullability = Nullability::from(tc.draw(gs::booleans()));
-        let metadata = vec![tc.draw(gs::integers::<u8>())];
-        DType::Extension(
-            extension_dtype(
-                metadata,
-                DType::Primitive(crate::dtype::PType::I64, nullability),
+    fn draw_roundtrip_dtype(tc: &TestCase) -> DType {
+        if tc.draw(gs::booleans()) {
+            let metadata = vec![tc.draw(gs::integers::<u8>())];
+            DType::Extension(
+                extension_dtype(metadata, draw_dtype(tc, 2))
+                    .vortex_expect("build foreign extension dtype"),
             )
-            .vortex_expect("build foreign extension dtype"),
-        )
+        } else {
+            draw_dtype(tc, 2)
+        }
     }
 
     fn assert_roundtrip_coherence(dtype: &DType) {
@@ -80,7 +81,7 @@ mod coherence_tests {
     /// Every generated DType must roundtrip identically across FlatBuffers, Proto, and JSON.
     #[hegel::test(test_cases = 200)]
     fn dtype_serde_roundtrip_coherence(tc: TestCase) {
-        let dtype = draw_extended_dtype(&tc);
+        let dtype = draw_roundtrip_dtype(&tc);
         assert_roundtrip_coherence(&dtype);
     }
 
