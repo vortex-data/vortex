@@ -124,6 +124,8 @@ pub(crate) fn raw_expression(
     let Ok(dtype) = session.arrow().from_arrow_field(&output) else {
         return Ok(None);
     };
+    // An Arrow extension type can have `Boolean` storage.
+    // The fallback array has type `DType::Bool`.
     if advisory && !matches!(dtype, DType::Bool(_)) {
         return Ok(None);
     }
@@ -168,8 +170,8 @@ pub(crate) fn eligible(expression: &Arc<dyn PhysicalExpr>) -> bool {
 }
 
 fn has_explicit_column_dependencies(expression: &Arc<dyn PhysicalExpr>) -> bool {
-    // These nodes read column data through their declared children. Arbitrary
-    // PhysicalExpr implementations can also access the batch directly.
+    // `collect_columns` uses `children()` to find the input columns.
+    // After each DataFusion upgrade, make sure that these nodes use only those columns.
     (expression.is::<df_expr::Column>()
         || expression.is::<df_expr::Literal>()
         || expression.is::<df_expr::BinaryExpr>()
@@ -251,7 +253,9 @@ impl PartialEq for Options {
             && self.advisory == other.advisory
     }
 }
+
 impl Eq for Options {}
+
 impl Hash for Options {
     fn hash<H: Hasher>(&self, state: &mut H) {
         (Arc::as_ptr(&self.expression) as *const ()).hash(state);
@@ -262,6 +266,7 @@ impl Hash for Options {
         self.advisory.hash(state);
     }
 }
+
 impl Display for Options {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         self.expression.fmt(f)
@@ -270,6 +275,7 @@ impl Display for Options {
 
 #[derive(Clone)]
 struct DataFusionExpression;
+
 impl ScalarFnVTable for DataFusionExpression {
     type Options = Options;
 
@@ -315,7 +321,12 @@ impl ScalarFnVTable for DataFusionExpression {
         )?;
         let result = match options.expression.evaluate(&batch) {
             Ok(result) => result,
-            Err(_) if options.advisory => {
+            Err(error) if options.advisory => {
+                tracing::debug!(
+                    %error,
+                    expression = %options.expression,
+                    "The advisory filter keeps all rows."
+                );
                 return Ok(ConstantArray::new(
                     Scalar::bool(true, options.dtype.nullability()),
                     args.row_count(),
@@ -360,6 +371,7 @@ mod tests {
     use datafusion_expr::Operator;
     use datafusion_expr::Volatility;
     use datafusion_expr::create_udf;
+    use datafusion_functions::math::abs;
     use datafusion_functions_nested::array_transform::ArrayTransform;
     use datafusion_physical_expr::expressions::BinaryExpr;
     use datafusion_physical_expr::expressions::Column;
@@ -557,6 +569,60 @@ mod tests {
             &mut session.create_execution_ctx(),
         )?;
         assert_eq!(&actual, &id);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_mode_uses_only_referenced_columns() -> Result<()> {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "unused",
+                Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrowArrayRef,
+            ),
+            (
+                "id",
+                Arc::new(Int64Array::from(vec![Some(-2), None, Some(3)])) as ArrowArrayRef,
+            ),
+        ])?;
+        let schema = batch.schema();
+        let id: Arc<dyn PhysicalExpr> = Arc::new(Column::new("id", 1));
+        let expressions: [Arc<dyn PhysicalExpr>; 3] = [
+            Arc::new(df_expr::CaseExpr::try_new(
+                None,
+                vec![(Arc::new(IsNullExpr::new(Arc::clone(&id))), lit(0_i64))],
+                Some(Arc::clone(&id)),
+            )?),
+            Arc::new(df_expr::InListExpr::try_new(
+                Arc::clone(&id),
+                vec![lit(-2_i64), lit(7_i64)],
+                false,
+                &schema,
+            )?),
+            Arc::new(ScalarFunctionExpr::try_new(
+                abs(),
+                vec![id],
+                &schema,
+                Arc::new(ConfigOptions::new()),
+            )?),
+        ];
+
+        let session = VortexSession::default();
+        let input_batch = batch.project(&[1])?;
+        let input_schema = input_batch.schema();
+        let input = session
+            .arrow()
+            .from_arrow_record_batch(input_batch, &input_schema)?;
+        for expression in expressions {
+            let output = expression.return_field(&schema)?;
+            let expected = expression
+                .evaluate(&batch)?
+                .into_array_of_size(batch.num_rows())?;
+            let wrapped = df_expression(expression, &schema, &session)?.unwrap();
+            let actual = input
+                .apply(&wrapped)?
+                .execute_arrow(Some(&output), &mut session.create_execution_ctx())?;
+            assert_eq!(&actual, &expected);
+        }
         Ok(())
     }
 
