@@ -81,6 +81,10 @@ impl ScalarFnVTable for Literal {
         Ok(options.dtype().clone())
     }
 
+    fn supports(&self, _options: &Self::Options, args: &[DType]) -> bool {
+        args.is_empty()
+    }
+
     fn execute(
         &self,
         scalar: &Scalar,

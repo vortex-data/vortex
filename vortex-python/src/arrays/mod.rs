@@ -15,7 +15,6 @@ use std::ptr::NonNull;
 
 use arrow_array::Array as ArrowArray;
 use arrow_array::ArrayRef as ArrowArrayRef;
-use arrow_schema::DataType;
 use arrow_schema::Field;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyIndexError;
@@ -70,6 +69,7 @@ use crate::arrays::py::PythonArray;
 use crate::arrays::py::PythonVTable;
 use crate::arrow::FromPyArrow;
 use crate::arrow::ToPyArrow;
+use crate::arrow::array_data_with_field_to_pyarrow;
 use crate::classes::chunked_array_fn;
 use crate::dtype::PyDType;
 use crate::error::PyVortexError;
@@ -198,9 +198,9 @@ pub(crate) fn arrow_target_field(
     dtype: &DType,
 ) -> PyResult<Option<Field>> {
     Ok(arrow_type
-        .map(|arrow_type| DataType::from_pyarrow(&arrow_type.as_borrowed()))
+        .map(|arrow_type| Field::from_pyarrow(&arrow_type.as_borrowed()))
         .transpose()?
-        .map(|data_type| Field::new("", data_type, dtype.is_nullable())))
+        .map(|field| field.with_name("").with_nullable(dtype.is_nullable())))
 }
 
 /// An array executed into Arrow, but not yet given to pyarrow.
@@ -211,7 +211,9 @@ pub(crate) fn arrow_target_field(
 pub(crate) enum ArrowExport {
     /// One Arrow array per chunk, all converted to the type of the field.
     Chunked(Vec<ArrowArrayRef>, Field),
-    Single(ArrowArrayRef),
+    /// A single Arrow array, plus its export field when field metadata (e.g. extension type)
+    /// must be preserved across the C Data Interface.
+    Single(ArrowArrayRef, Option<Field>),
 }
 
 impl ArrowExport {
@@ -247,21 +249,37 @@ impl ArrowExport {
             return Ok(Self::Chunked(chunks, arrow_field));
         }
 
+        let export_field = match target_field {
+            Some(field) => Some(field),
+            None if array.dtype().is_extension() || array.dtype().is_variant() => {
+                let default_field = session()
+                    .arrow()
+                    .default_arrow_export_field(array.dtype())?;
+                default_field
+                    .extension_type_name()
+                    .is_some()
+                    .then_some(default_field)
+            }
+            None => None,
+        };
         let arrow_array =
-            array.execute_arrow(target_field.as_ref(), &mut session().create_execution_ctx())?;
-        Ok(Self::Single(arrow_array))
+            array.execute_arrow(export_field.as_ref(), &mut session().create_execution_ctx())?;
+        Ok(Self::Single(arrow_array, export_field))
     }
 
     /// Give the Arrow data to pyarrow, as a ``pyarrow.ChunkedArray`` for chunks.
     pub(crate) fn into_pyarrow(self, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         match self {
             Self::Chunked(chunks, arrow_field) => {
-                // NOTE(aduffy): pyarrow.chunked_array() constructor only takes DataType and not
-                //  Field, which probably loses the extension information?
-                let pa_data_type = arrow_field.data_type().clone().to_pyarrow(py)?;
+                // Export through `Field` so pyarrow preserves `ARROW:extension:name` and
+                // `ARROW:extension:metadata` on both the chunked array type and each chunk.
+                let pa_field = arrow_field.to_pyarrow(py)?;
+                let pa_data_type = pa_field.getattr(py, intern!(py, "type"))?;
                 let chunks = chunks
                     .iter()
-                    .map(|arrow_array| arrow_array.into_data().to_pyarrow(py))
+                    .map(|arrow_array| {
+                        array_data_with_field_to_pyarrow(&arrow_array.into_data(), &arrow_field, py)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
 
                 let kwargs = [(intern!(py, "type"), pa_data_type)].into_py_dict(py)?;
@@ -269,7 +287,15 @@ impl ArrowExport {
                 // Combine into a chunked array
                 chunked_array_fn(py)?.call((PyList::new(py, chunks)?,), Some(&kwargs))
             }
-            Self::Single(arrow_array) => Ok(arrow_array.into_data().to_pyarrow(py)?.into_bound(py)),
+            Self::Single(arrow_array, Some(arrow_field)) => {
+                Ok(
+                    array_data_with_field_to_pyarrow(&arrow_array.into_data(), &arrow_field, py)?
+                        .into_bound(py),
+                )
+            }
+            Self::Single(arrow_array, None) => {
+                Ok(arrow_array.into_data().to_pyarrow(py)?.into_bound(py))
+            }
         }
     }
 }

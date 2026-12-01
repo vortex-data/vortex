@@ -134,6 +134,10 @@ impl ScalarFnVTable for Boolean {
         Ok(DType::Bool((lhs.is_nullable() || rhs.is_nullable()).into()))
     }
 
+    fn supports(&self, _operator: &BooleanOperator, args: &[DType]) -> bool {
+        matches!(args, [DType::Bool(_), DType::Bool(_)])
+    }
+
     fn execute(
         &self,
         operator: &BooleanOperator,

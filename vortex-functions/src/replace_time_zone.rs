@@ -145,6 +145,13 @@ impl ScalarFnVTable for ReplaceTimeZone {
         ))
     }
 
+    fn supports(&self, options: &Self::Options, args: &[DType]) -> bool {
+        match args {
+            [_, _] => self.return_dtype(options, args).is_ok(),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
@@ -330,11 +337,15 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::extension::datetime::Date;
     use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::extension::datetime::Timestamp;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::ScalarFnVTable;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::scalar_fn::builtin::literal::Literal;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
@@ -359,6 +370,49 @@ mod tests {
 
         session
     });
+
+    fn timestamp() -> DType {
+        DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullability::NonNullable).erased())
+    }
+
+    fn utf8() -> DType {
+        DType::Utf8(Nullability::NonNullable)
+    }
+
+    #[rstest]
+    #[case::utf8_policy(vec![timestamp(), utf8()], Some("America/New_York"), true)]
+    #[case::null_policy(vec![timestamp(), DType::Null], None, true)]
+    #[case::invalid_zone(vec![timestamp(), utf8()], Some("Not/A/Timezone"), false)]
+    #[case::i32_policy(
+        vec![timestamp(), DType::Primitive(PType::I32, Nullability::NonNullable)],
+        None,
+        false
+    )]
+    #[case::date(
+        vec![
+            DType::Extension(Date::new(TimeUnit::Days, Nullability::NonNullable).erased()),
+            utf8(),
+        ],
+        None,
+        false
+    )]
+    #[case::one_arg(vec![timestamp()], None, false)]
+    fn supports_timestamp_and_policy(
+        #[case] args: Vec<DType>,
+        #[case] time_zone: Option<&str>,
+        #[case] supported: bool,
+    ) {
+        let options = ReplaceTimeZoneOptions {
+            time_zone: time_zone.map(Into::into),
+            null_on_non_existent: false,
+        };
+        assert_eq!(
+            SESSION
+                .kernels()
+                .supports(&ReplaceTimeZone.bind(options), &args),
+            supported
+        );
+    }
 
     #[rstest]
     #[case(TimeUnit::Seconds, 1)]

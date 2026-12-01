@@ -4,6 +4,7 @@
 use std::hash::Hasher;
 
 use num_traits::AsPrimitive;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -42,7 +43,10 @@ use crate::arrays::dict::compute::rules::RULES;
 use crate::arrays::dict::compute::select::has_fallible_scalar_fn;
 use crate::arrays::dict::compute::select::select_codes;
 use crate::arrays::dict::execute::take_canonical;
+use crate::arrays::dict::take::TakeExecute;
 use crate::arrays::varbinview::BinaryView;
+use crate::block::BlockProgram;
+use crate::block::BlockSource;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
 use crate::builders::VarBinBuilder;
@@ -139,12 +143,41 @@ impl VTable for Dict {
         DictSlots::NAMES[idx].to_string()
     }
 
+    fn block_source(
+        array: ArrayView<'_, Self>,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        Ok(super::block::source(array))
+    }
+
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         if array.is_empty() {
             let result_dtype = array
                 .dtype()
                 .union_nullability(array.codes().dtype().nullability());
             return Ok(ExecutionResult::done(Canonical::empty(&result_dtype)));
+        }
+
+        // The take kernel of primitive values declines these lookups, so a waiting spine parent
+        // can fuse them. At the root, gather directly: the codes are non-nullable, so none of the
+        // validity handling below applies.
+        if super::block::can_source(array.codes(), array.values()) {
+            let result = if array.codes().is::<Primitive>() {
+                <Primitive as TakeExecute>::take(
+                    array.values().as_::<Primitive>(),
+                    array.codes(),
+                    ctx,
+                )?
+                .vortex_expect("take primitive should not return None")
+            } else {
+                let source = super::block::source(array.as_view())
+                    .vortex_expect("can_source admits these codes");
+                BlockProgram::new(source, array.dtype().as_ptype(), array.len())
+                    .run(array.dtype().nullability(), ctx)?
+                    .into_array()
+            };
+            super::take::propagate_take_stats(array.values(), &result, array.codes())?;
+            return Ok(ExecutionResult::done(result));
         }
 
         let array = require_child!(array, array.codes(), DictSlots::CODES => Primitive);
