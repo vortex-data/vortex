@@ -57,6 +57,12 @@ impl BlockProgram {
         }
     }
 
+    /// Let the source perform `op` in its own decoding loop. Offered while the program has no op of
+    /// its own, so the source sees each op above it in turn until it declines one.
+    pub(crate) fn try_absorb(&mut self, op: &dyn BlockOp, ty: BlockType) -> bool {
+        self.ops.is_empty() && ty == self.types[0] && self.source.try_absorb(op)
+    }
+
     /// Transform the program's values with `op`, which writes values of type `ty`.
     pub fn push(&mut self, op: Box<dyn BlockOp>, ty: impl Into<BlockType>) {
         self.ops.push(op);
@@ -131,9 +137,72 @@ impl BlockProgram {
         let mut output = BufferMut::<T>::with_capacity_in(len, ctx.allocator().clone());
         let mut changed = OutputValidity::new();
         let dst = cast::uninit_bytes_mut(&mut output.spare_capacity_mut()[..len]);
-        self.run_blocks(Target::Output(dst), validity, &mut changed)?;
-        // SAFETY: `run_blocks` succeeded, so the last op of every block, or the copy when there are
-        // no ops, wrote that block's rows of the output.
+        let offset = self.source.block_offset() % BLOCK_LEN;
+        // The source writes its own type into the output's bytes, and a lone op overwrites them
+        // with the output type, which has the same width.
+        let source_type = self.types[0];
+        let direct = match self.ops.len() {
+            0 => true,
+            1 => self.in_place(0),
+            _ => false,
+        };
+        if direct
+            && source_type.byte_width() == size_of::<T>()
+            && let Some(source) = self.source.output_source()
+        {
+            let mut start = 0;
+            while start < len {
+                let rows = block_rows(start, len, offset);
+                let n = rows.len();
+                let bytes = &mut dst[start * size_of::<T>()..rows.end * size_of::<T>()];
+                let address = bytes.as_ptr().cast::<u8>();
+                let out = BlockOut {
+                    bytes,
+                    len: n,
+                    ty: source_type,
+                    filled: 0,
+                };
+                let mut window = None;
+                let mut block_validity = BlockValidity::new(validity, start, n, &mut window);
+                let written = source.fill_output(rows.clone(), out, &mut block_validity)?;
+                vortex_ensure!(
+                    written.bytes.as_ptr() == address
+                        && written.bytes.len() == n * size_of::<T>()
+                        && written.ty == source_type,
+                    "source must initialize the supplied output block"
+                );
+                if let [op] = self.ops.as_mut_slice() {
+                    if start == 0 {
+                        trace_op!(record_block_op(
+                            0,
+                            "in_place",
+                            "output",
+                            "output",
+                            source_type,
+                            T::BLOCK_TYPE
+                        ));
+                    }
+                    let span = BlockInOut {
+                        bytes: written.bytes,
+                        len: n,
+                        in_type: source_type,
+                        out_type: T::BLOCK_TYPE,
+                    };
+                    let patched = op.process(Block {
+                        values: Values::InPlace(span),
+                        validity: block_validity,
+                        start,
+                    })?;
+                    vortex_ensure_eq!(patched.len, n);
+                    vortex_ensure_eq!(patched.ty, T::BLOCK_TYPE);
+                }
+                changed.push(validity, start, n, &window);
+                start = rows.end;
+            }
+        } else {
+            self.run_blocks(Target::Output(dst), validity, &mut changed)?;
+        }
+        // SAFETY: both schedules initialize every row in the supplied output on success.
         unsafe { output.set_len(len) };
         Ok(PrimitiveArray::new(
             output.freeze(),
@@ -143,8 +212,7 @@ impl BlockProgram {
 
     /// Whether `ops[i]` may overwrite its input: it supports it and keeps the width.
     fn in_place(&self, i: usize) -> bool {
-        self.ops[i].supports_in_place()
-            && self.types[i].byte_width() == self.types[i + 1].byte_width()
+        overwrites_in_place(self.ops[i].as_ref(), self.types[i], self.types[i + 1])
     }
 
     /// Run the source through every op, block by block, into `target`, starting each block's
@@ -311,6 +379,12 @@ impl BlockProgram {
         scratch.into_iter().flatten().for_each(BlockBuf::give_back);
         Ok(())
     }
+}
+
+/// Whether `op`, reading `from` and writing `to`, may overwrite its input: it supports it and
+/// keeps the width.
+pub(crate) fn overwrites_in_place(op: &dyn BlockOp, from: BlockType, to: BlockType) -> bool {
+    op.supports_in_place() && from.byte_width() == to.byte_width()
 }
 
 /// The bytes of a scratch block the program allocated.

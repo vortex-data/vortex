@@ -206,6 +206,14 @@ impl ScalarFnVTable for Cast {
         Ok(dtype.clone())
     }
 
+    fn supports(&self, target: &DType, args: &[DType]) -> bool {
+        // What `execute` handles itself; the canonical encodings' cast kernels declare the rest.
+        match args {
+            [source] => source == target || TemporalCast::classify(source, target).is_some(),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         target_dtype: &DType,
