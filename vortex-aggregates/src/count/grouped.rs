@@ -42,7 +42,7 @@ impl DynGroupedAggregateKernel for CountGroupedKernel {
 /// Count each valid group from the element validity mask.
 ///
 /// The [`Count`] partial dtype is non-nullable `U64`. If any outer group is invalid, this returns
-/// `Ok(None)` so [`GroupedAccumulator`](crate::aggregate_fn::GroupedAccumulator) falls back to
+/// `Ok(None)` so [`GroupedAccumulator`](vortex_array::aggregate_fn::GroupedAccumulator) falls back to
 /// flushing the empty accumulator state (`0`) for null groups.
 pub(super) fn try_grouped_count(
     groups: &GroupedArray,

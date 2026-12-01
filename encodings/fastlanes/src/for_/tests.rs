@@ -50,6 +50,7 @@ use crate::FoRReferences;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     crate::initialize(&session);
+    vortex_aggregates::initialize(&session);
     session
 });
 

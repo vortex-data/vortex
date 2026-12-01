@@ -1300,7 +1300,8 @@ pub(crate) fn test_scalar_probe_consistency(array: &ArrayRef, ctx: &mut Executio
 /// - **Symmetry**: Ensures proper ordering relationships when operands are swapped
 ///
 /// ## Aggregate Operations
-/// - **Slice/Aggregate**: Verifies aggregates on sliced arrays match canonical
+/// - **Slice/Aggregate**: Verifies aggregates on sliced arrays match canonical (when the session
+///   registers aggregates via `vortex_aggregates::initialize`)
 ///
 /// ## Identity Operations
 /// - **Filter Identity**: All-true mask preserves the array

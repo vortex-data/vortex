@@ -77,6 +77,13 @@ fn is_sorted_impl(array: &ArrayRef, strict: bool, ctx: &mut ExecutionCtx) -> Vor
         return Ok(value);
     }
 
+    // Null-dtype arrays are all null, so they are sorted (strictly only when len <= 1, handled above).
+    if matches!(array.dtype(), DType::Null) {
+        let result = !strict;
+        cache_is_sorted(array, strict, result);
+        return Ok(result);
+    }
+
     // Unsupported dtypes, such as structs and lists, are reported as unsorted.
     if IsSorted
         .return_dtype(&IsSortedOptions { strict }, array.dtype())
@@ -631,6 +638,7 @@ mod tests {
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::ListViewArray;
+    use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::runend::RunEnd;
@@ -1024,6 +1032,44 @@ mod tests {
 
         assert!(!is_sorted(&flat, &mut ctx)?);
         assert!(!is_sorted(&chunked, &mut ctx)?);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty(0, None, true, true)]
+    #[case::single(1, Some(true), true, true)]
+    #[case::multiple(3, Some(true), true, false)]
+    fn null_array_sorted_and_constant_stats(
+        #[case] len: usize,
+        #[case] expected_constant: Option<bool>,
+        #[case] expected_sorted: bool,
+        #[case] expected_strict_sorted: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = NullArray::new(len).into_array();
+
+        assert_eq!(is_sorted(&array, &mut ctx)?, expected_sorted);
+        assert_eq!(is_strict_sorted(&array, &mut ctx)?, expected_strict_sorted);
+
+        let fresh = NullArray::new(len).into_array();
+        assert_eq!(
+            fresh
+                .statistics()
+                .compute_as::<bool>(Stat::IsConstant, &mut ctx),
+            expected_constant
+        );
+        assert_eq!(
+            fresh
+                .statistics()
+                .compute_as::<bool>(Stat::IsSorted, &mut ctx),
+            Some(expected_sorted)
+        );
+        assert_eq!(
+            fresh
+                .statistics()
+                .compute_as::<bool>(Stat::IsStrictSorted, &mut ctx),
+            Some(expected_strict_sorted)
+        );
         Ok(())
     }
 }

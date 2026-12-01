@@ -17,6 +17,7 @@ use super::StatsSetIntoIter;
 use super::TypedStatsSetRef;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::dtype::DType;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
 use crate::stats::Precision;
@@ -257,6 +258,24 @@ impl StatsSetRef<'_> {
             // Null counts come from validity, which every array exposes directly.
             Stat::NullCount => return Ok(array.invalid_count(ctx).ok().map(Into::into)),
             Stat::IsConstant if array.is_empty() => return Ok(None),
+            // Null-dtype arrays are all null, so constancy and sortedness follow from length alone.
+            Stat::IsConstant if matches!(array.dtype(), DType::Null) => {
+                self.set(Stat::IsConstant, Precision::exact(true));
+                return Ok(Some(true.into()));
+            }
+            Stat::IsSorted if matches!(array.dtype(), DType::Null) => {
+                self.set(Stat::IsSorted, Precision::exact(true));
+                if array.len() <= 1 {
+                    self.set(Stat::IsStrictSorted, Precision::exact(true));
+                }
+                return Ok(Some(true.into()));
+            }
+            Stat::IsStrictSorted if matches!(array.dtype(), DType::Null) => {
+                let value = array.len() <= 1;
+                self.set(Stat::IsSorted, Precision::exact(true));
+                self.set(Stat::IsStrictSorted, Precision::exact(value));
+                return Ok(Some(value.into()));
+            }
             _ => {}
         }
         if stat.dtype(array.dtype()).is_none() {
