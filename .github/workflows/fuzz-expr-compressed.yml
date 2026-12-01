@@ -1,4 +1,4 @@
-name: Fuzz expr_typecheck
+name: Fuzz expr_compressed
 
 on:
   workflow_run:
@@ -8,7 +8,7 @@ on:
 
 jobs:
   fuzz:
-    name: "Expression Typecheck Fuzz"
+    name: "Expression Compressed Fuzz"
     if: >-
       github.event_name == 'workflow_dispatch'
       || github.event.workflow_run.conclusion == 'success'
@@ -20,7 +20,7 @@ jobs:
       id-token: write
     uses: ./.github/workflows/run-fuzzer.yml
     with:
-      fuzz_target: expr_typecheck
+      fuzz_target: expr_compressed
       jobs: 4
       max_time: 9000
       cycle_hours: 3

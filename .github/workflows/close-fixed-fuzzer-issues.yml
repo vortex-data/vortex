@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [expr_typecheck, file_io, file_corruption, file_session, array_ops, compress_roundtrip, row_encode, arrow_roundtrip, variant_file, wire_safety]
+        target: [expr_compressed, file_io, file_corruption, file_session, array_ops, compress_roundtrip, row_encode, arrow_roundtrip, variant_file, wire_safety]
         include:
           - target: compress_gpu
             runner: gpu
