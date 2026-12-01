@@ -40,6 +40,7 @@ use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
@@ -718,6 +719,47 @@ fn selected_rows_do_not_execute_erroring_branches_or_later_conditions() -> Vorte
     )?
     .into_array();
     assert!(selected_error.execute::<Canonical>(&mut ctx).is_err());
+    Ok(())
+}
+
+/// A condition's validity may be a lazy array whose execution fails, here a division by zero.
+/// CASE WHEN returns that error instead of panicking (fuzzer crash #12548).
+#[test]
+fn condition_with_erroring_validity_returns_error() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let validity = buffer![20i32, 30]
+        .into_array()
+        .numeric(buffer![2i32, 0].into_array(), NumericOperator::Div)?
+        .compare(
+            ConstantArray::new(0i32, 2).into_array(),
+            CompareOperator::Gt,
+            CompareMode::TOTAL_ORDER,
+        )?;
+    let condition = BoolArray::try_new(
+        BitBuffer::from_iter([true, false]),
+        Validity::Array(validity),
+    )?
+    .into_array();
+
+    let result = CaseWhen.execute(
+        &CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: true,
+        },
+        &VecExecutionArgs::new(
+            vec![
+                condition,
+                ConstantArray::new(1i32, 2).into_array(),
+                ConstantArray::new(2i32, 2).into_array(),
+            ],
+            2,
+        ),
+        &mut ctx,
+    );
+    let Err(err) = result else {
+        vortex_bail!("CASE WHEN should fail when its condition's validity fails");
+    };
+    assert!(err.to_string().contains("division by zero"), "{err}");
     Ok(())
 }
 
