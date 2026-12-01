@@ -38,6 +38,7 @@ use crate::patches::Patches;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
+use crate::stats::Stat;
 
 /// Validity information for an array.
 #[derive(Clone)]
@@ -413,28 +414,34 @@ impl Validity {
     /// either because it is [`Validity::AllInvalid`] or because the validity array's minimum is
     /// `false`.
     ///
+    /// Returns `Err` when the validity array fails to execute, which a lazy validity array, such
+    /// as a mask attached by the `mask` expression, can do.
+    ///
     /// The result depends on the statistics of the validity array, which can come from untrusted
     /// input. An encoding must not depend on this result for memory safety. An encoding that does
     /// not validate the values at null rows, such as `VarBin`, must read the validity values
     /// itself before it makes those rows valid.
     #[inline]
-    pub fn into_non_nullable(self, len: usize, ctx: &mut ExecutionCtx) -> Option<Validity> {
-        match self {
+    pub fn into_non_nullable(
+        self,
+        len: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Validity>> {
+        Ok(match self {
             _ if len == 0 => Some(Validity::NonNullable),
             Self::NonNullable => Some(Self::NonNullable),
             Self::AllValid => Some(Self::NonNullable),
             Self::AllInvalid => None,
             Self::Array(is_valid) => {
-                is_valid
+                // Not `compute_min`, which discards an error from executing the validity array.
+                let min = is_valid
                     .statistics()
-                    .compute_min::<bool>(ctx)
-                    .vortex_expect("validity array must support min")
-                    .then(|| {
-                        // min true => all true
-                        Self::NonNullable
-                    })
+                    .compute_stat(Stat::Min, ctx)?
+                    .vortex_expect("validity array must support min");
+                // min true => all true
+                bool::try_from(&min)?.then_some(Self::NonNullable)
             }
-        }
+        })
     }
 
     /// Convert into a non-nullable variant without running execution.
@@ -476,7 +483,7 @@ impl Validity {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Validity> {
         match nullability {
-            Nullability::NonNullable => self.into_non_nullable(len, ctx).ok_or_else(|| {
+            Nullability::NonNullable => self.into_non_nullable(len, ctx)?.ok_or_else(|| {
                 vortex_err!("Cannot cast array with invalid values to non-nullable type.")
             }),
             Nullability::Nullable => Ok(self.into_nullable()),
@@ -684,16 +691,23 @@ mod tests {
     use vortex_buffer::BitBuffer;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use crate::ArrayRef;
+    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::Bool;
+    use crate::arrays::ConstantArray;
+    use crate::arrays::FixedSizeListArray;
     use crate::arrays::PrimitiveArray;
+    use crate::builtins::ArrayBuiltins;
+    use crate::dtype::DType;
     use crate::dtype::Nullability;
+    use crate::scalar::Scalar;
     use crate::validity::BoolArray;
     use crate::validity::Validity;
 
@@ -963,5 +977,29 @@ mod tests {
         let lhs = Validity::Array(BoolArray::from_iter([true, false]).into_array());
         let rhs = Validity::Array(BoolArray::from_iter([true, false, true]).into_array());
         assert!(lhs.and(rhs).is_err());
+    }
+
+    /// A cast to non-nullable reports the error of a lazy validity that fails to execute, here a
+    /// mask that casts a null to a non-nullable bool (fuzzer crash #12511).
+    #[test]
+    fn cast_to_non_nullable_reports_failing_lazy_validity() -> VortexResult<()> {
+        let fsl = FixedSizeListArray::new(buffer![1i32].into_array(), 1, Validity::AllValid, 1)
+            .into_array();
+        let mask = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1)
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let non_nullable = fsl.dtype().as_nonnullable();
+        let cast = fsl.mask(mask)?.cast(non_nullable)?;
+
+        let err = cast
+            .execute::<Canonical>(&mut SESSION.create_execution_ctx())
+            .err()
+            .vortex_expect("casting a null to a non-nullable bool must fail");
+        assert!(
+            err.to_string()
+                .contains("Cannot cast AllInvalid to NonNullable"),
+            "{err}"
+        );
+        Ok(())
     }
 }
