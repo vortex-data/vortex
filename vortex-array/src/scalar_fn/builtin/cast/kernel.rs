@@ -5,12 +5,15 @@ use vortex_error::VortexResult;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayView;
 use crate::array::VTable;
+use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::matcher::Matcher;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar_fn::builtin::cast::Cast;
@@ -58,6 +61,16 @@ pub trait CastKernel: VTable {
         dtype: &DType,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>>;
+
+    /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`, when `Self`
+    /// is the canonical encoding of `source`.
+    ///
+    /// [`CastExecuteAdaptor`] answers [`ExecuteParentKernel::supports`] with it, so registering
+    /// the adaptor registers the cast's support. [`Cast`] declares the identity and temporal
+    /// casts itself. `supports` answers for nested casts, such as a list's elements.
+    fn supports(_supports: SupportsFn<'_>, _source: &DType, _target: &DType) -> bool {
+        false
+    }
 }
 
 /// Adapts a [`CastReduce`] impl into an [`ArrayParentReduceRule`] for `ScalarFnArray(Cast, ...)`.
@@ -107,4 +120,21 @@ where
         }
         <V as CastKernel>::cast(array, dtype, ctx)
     }
+
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        match (cast_target(parent), children) {
+            (Some(target), [source]) => <V as CastKernel>::supports(supports, source, target),
+            _ => false,
+        }
+    }
+}
+
+/// The target dtype of a cast parent: the options of the `Cast` bound to the `ScalarFn` encoding.
+fn cast_target(parent: &ArrayDataRef) -> Option<&DType> {
+    parent.as_opt::<ScalarFn>()?.scalar_fn().as_opt::<Cast>()
 }
