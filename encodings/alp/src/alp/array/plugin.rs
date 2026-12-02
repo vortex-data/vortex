@@ -3,10 +3,10 @@
 
 //! [`ArrayPlugin`] implementations for [`ALP`].
 //!
-//! [`ALP`] itself reads and writes the current `vortex.alp` form. [`ALPPatchedPlugin`] reads an
-//! ALP node with interior patches as a `PatchedArray` wrapping a patchless ALP array, which keeps
-//! previously written datasets readable at no cost. [`ALPPlugin`] is the one a session registers:
-//! it picks between the two according to [`use_experimental_patches`].
+//! [`ALP`] itself reads and writes the current `vortex.alp` form. [`ALPPlugin`] is the one a session
+//! registers: when [`use_experimental_patches`] is set, it reads an ALP node with interior patches
+//! as a `PatchedArray` wrapping a patchless ALP array, which keeps previously written datasets
+//! readable at no cost.
 
 use prost::Message;
 use vortex_array::Array;
@@ -135,71 +135,11 @@ impl ArrayPlugin for ALP {
     }
 }
 
-/// Custom deserialization plugin that converts an ALP array with interior
-/// patches into a PatchedArray holding an ALP array.
-#[derive(Debug, Clone)]
-pub(crate) struct ALPPatchedPlugin;
-
-impl ArrayPlugin for ALPPatchedPlugin {
-    fn id(&self) -> ArrayId {
-        // We reuse the existing `ALP` ID so that we can take over its
-        // deserialization pathway.
-        // TODO(joe): dedup method name
-        VTable::id(&ALP)
-    }
-
-    fn serialize(
-        &self,
-        array: &ArrayRef,
-        session: &VortexSession,
-    ) -> VortexResult<Option<ArraySerialization>> {
-        // Delegate to ALP's metadata serde
-        ArrayPlugin::serialize(&ALP, array, session)
-    }
-
-    fn deserialize(
-        &self,
-        parts: ArrayDeserialization<'_>,
-        session: &VortexSession,
-    ) -> VortexResult<ArrayRef> {
-        vortex_ensure_eq!(
-            parts.serialized_id,
-            self.id(),
-            "ALP plugin does not recognize serialized ID"
-        );
-        let alp_array = ArrayPlugin::deserialize(&ALP, parts, session)?
-            .try_downcast::<ALP>()
-            .map_err(|_| vortex_err!("ALP plugin returned an array that is not vortex.alp"))?;
-
-        // Check if there are interior patches to externalize.
-        let Some(patches) = alp_array.patches() else {
-            return Ok(alp_array.into_array());
-        };
-
-        // Extract components and create a new ALP array without patches.
-        let (encoded, exponents, _) = alp_array.into_parts();
-
-        let alp_without_patches = ALP::try_new(encoded, exponents, None)?.into_array();
-
-        let patched = Patched::from_array_and_patches(
-            alp_without_patches,
-            &patches,
-            &mut session.create_execution_ctx(),
-        )?;
-
-        Ok(patched.into_array())
-    }
-
-    fn is_supported_encoding(&self, id: &ArrayId) -> bool {
-        // TODO(joe): dedup method name
-        id == VTable::id(&Patched) || id == VTable::id(&ALP)
-    }
-}
-
 /// The plugin that reads and writes [`ALP`] arrays in a session.
 ///
-/// When [`use_experimental_patches`] is set, it reads ALP arrays with interior patches as a
-/// `PatchedArray` through [`ALPPatchedPlugin`]. Otherwise, it reads and writes them as [`ALP`].
+/// It writes the `vortex.alp` form through [`ALP`]. When [`use_experimental_patches`] is set, it
+/// reads an ALP node with interior patches as a `PatchedArray` wrapping a patchless ALP array.
+/// Otherwise, it reads the node as [`ALP`].
 #[derive(Debug, Clone)]
 pub(crate) struct ALPPlugin;
 
@@ -222,19 +162,44 @@ impl ArrayPlugin for ALPPlugin {
         session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
         if use_experimental_patches() {
-            ALPPatchedPlugin.deserialize(parts, session)
+            deserialize_with_external_patches(parts, session)
         } else {
             ArrayPlugin::deserialize(&ALP, parts, session)
         }
     }
 
     fn is_supported_encoding(&self, id: &ArrayId) -> bool {
-        if use_experimental_patches() {
-            ALPPatchedPlugin.is_supported_encoding(id)
-        } else {
-            ArrayPlugin::is_supported_encoding(&ALP, id)
-        }
+        *id == VTable::id(&ALP) || (use_experimental_patches() && *id == VTable::id(&Patched))
     }
+}
+
+/// Deserializes an ALP node, moving any interior patches into a `PatchedArray` that wraps a
+/// patchless ALP array.
+fn deserialize_with_external_patches(
+    parts: ArrayDeserialization<'_>,
+    session: &VortexSession,
+) -> VortexResult<ArrayRef> {
+    let alp_array = ArrayPlugin::deserialize(&ALP, parts, session)?
+        .try_downcast::<ALP>()
+        .map_err(|_| vortex_err!("ALP plugin returned an array that is not vortex.alp"))?;
+
+    // Check if there are interior patches to externalize.
+    let Some(patches) = alp_array.patches() else {
+        return Ok(alp_array.into_array());
+    };
+
+    // Extract components and create a new ALP array without patches.
+    let (encoded, exponents, _) = alp_array.into_parts();
+
+    let alp_without_patches = ALP::try_new(encoded, exponents, None)?.into_array();
+
+    let patched = Patched::from_array_and_patches(
+        alp_without_patches,
+        &patches,
+        &mut session.create_execution_ctx(),
+    )?;
+
+    Ok(patched.into_array())
 }
 
 #[cfg(test)]
@@ -256,7 +221,8 @@ mod tests {
     use vortex_error::vortex_err;
     use vortex_session::VortexSession;
 
-    use super::ALPPatchedPlugin;
+    use super::ALPPlugin;
+    use super::deserialize_with_external_patches;
     use crate::ALP;
     use crate::ALPArray;
     use crate::ALPArrayExt;
@@ -264,7 +230,7 @@ mod tests {
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
-        session.arrays().register(ALPPatchedPlugin);
+        session.arrays().register(ALPPlugin);
         session
     });
 
@@ -294,9 +260,9 @@ mod tests {
             .map(BufferHandle::new_host)
             .collect::<Vec<_>>();
 
-        let deserialized = ALPPatchedPlugin.deserialize(
+        let deserialized = deserialize_with_external_patches(
             ArrayDeserialization::new(
-                ALPPatchedPlugin.id(),
+                ALPPlugin.id(),
                 array.dtype(),
                 array.len(),
                 &serialization.metadata,
@@ -348,9 +314,9 @@ mod tests {
             .map(BufferHandle::new_host)
             .collect::<Vec<_>>();
 
-        let deserialized = ALPPatchedPlugin.deserialize(
+        let deserialized = deserialize_with_external_patches(
             ArrayDeserialization::new(
-                ALPPatchedPlugin.id(),
+                ALPPlugin.id(),
                 array.dtype(),
                 array.len(),
                 &serialization.metadata,
@@ -385,9 +351,9 @@ mod tests {
             .collect::<Vec<_>>();
 
         // This panics because PrimitiveArray has no children and ALP requires encoded child.
-        let _result = ALPPatchedPlugin.deserialize(
+        let _result = deserialize_with_external_patches(
             ArrayDeserialization::new(
-                ALPPatchedPlugin.id(),
+                ALPPlugin.id(),
                 array.dtype(),
                 array.len(),
                 &serialization.metadata,
