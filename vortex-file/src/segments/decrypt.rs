@@ -103,9 +103,7 @@ impl DecryptingSegmentSource {
         let index = *id as usize;
         let segment = self.segments.get(index)?;
         let role = match &self.scope {
-            Scope::Data => {
-                (index < self.num_data_segments).then_some(SegmentRole::Data(*id))?
-            }
+            Scope::Data => (index < self.num_data_segments).then_some(SegmentRole::Data(*id))?,
             Scope::Metadata(keys) => SegmentRole::Metadata(
                 index
                     .checked_sub(self.num_data_segments)
