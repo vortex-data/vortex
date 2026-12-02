@@ -39,9 +39,12 @@ use vortex_error::vortex_err;
 use vortex_expr::root;
 use vortex_functions::expr::select;
 use vortex_io::session::RuntimeSession;
+use vortex_layout::LayoutStrategy;
+use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex_layout::layouts::flat::FlatLayout;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::struct_::StructLayout;
+use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::segments::SegmentCache;
 use vortex_layout::segments::SegmentId;
 use vortex_layout::session::LayoutSession;
@@ -924,6 +927,30 @@ async fn custom_strategy_field_key() -> VortexResult<()> {
     let stats = file.footer().statistics().vortex_expect("file statistics");
     assert!(stats.aggregates().iter().all(|stats| !stats.is_empty()));
     assert_reads_all(&file).await
+}
+
+/// A strategy that writes the table once per chunk has a `vortex.encrypted` layout per chunk for
+/// each field with its own key.
+#[tokio::test]
+async fn field_key_in_every_chunk() -> VortexResult<()> {
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let strategy = ChunkedLayoutStrategy::new(TableStrategy::new(Arc::clone(&flat), flat));
+    let chunks = ChunkedArray::try_new(vec![array()?, array()?], array()?.dtype().clone())?;
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(Arc::new(strategy))
+        .with_encryption(with_column_key(FileEncryption::new(footer_key())))
+        .write(&mut buf, chunks.into_array().to_array_stream())
+        .await?;
+    let bytes = buf.freeze();
+    assert!(!contains(&bytes, SECRET.as_bytes()));
+
+    let file = open(bytes, Some(FileDecryption::new(keys(false))))?;
+    read_field(&file, "numbers").await?;
+    expect_err(read_field(&file, SECRET_COLUMN).await, "access denied");
+    Ok(())
 }
 
 /// A strategy that does not write the fields through a struct writer cannot encrypt them with
