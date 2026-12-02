@@ -247,11 +247,15 @@ mod tests {
     use std::sync::LazyLock;
 
     use flatbuffers::FlatBufferBuilder;
+    use rstest::rstest;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::flatbuffers::FlatBuffer;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
+    use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
     use vortex_session::VortexSession;
     use vortex_session::registry::CachedId;
     use vortex_session::registry::ReadContext;
@@ -261,6 +265,7 @@ mod tests {
     use super::layout_from_flatbuffer_with_options;
     use crate::DynLayout;
     use crate::LayoutBuildContext;
+    use crate::LayoutChildType;
     use crate::LayoutContext;
     use crate::LayoutDeserialization;
     use crate::LayoutId;
@@ -270,6 +275,7 @@ mod tests {
     use crate::LayoutSerialization;
     use crate::VTable;
     use crate::flatbuffers::layout as fbl;
+    use crate::layouts::chunked::Chunked;
     use crate::layouts::flat::Flat;
     use crate::layouts::flat::FlatLayout;
     use crate::segments::SegmentId;
@@ -429,9 +435,7 @@ mod tests {
         );
         fbb.finish_minimal(root);
         let (buf, start) = fbb.collapse();
-        let layout_buffer = vortex_array::flatbuffers::FlatBuffer::align_from(
-            vortex_buffer::ByteBuffer::from(buf).slice(start..),
-        );
+        let layout_buffer = FlatBuffer::align_from(ByteBuffer::from(buf).slice(start..));
 
         let layout_ctx = ReadContext::new([
             LayoutId::new("vortex.test.foreign_layout"),
@@ -462,5 +466,134 @@ mod tests {
             "vortex.test.foreign_child_layout"
         );
         assert_eq!(child.metadata(), vec![9]);
+    }
+
+    fn unknown_leaf_id() -> LayoutId {
+        static ID: CachedId = CachedId::new("vortex.test.unknown_leaf");
+        *ID
+    }
+
+    /// The index of `vortex.test.unknown_leaf` in the layout context of `chunked_layout`.
+    const UNKNOWN_LEAF: u16 = 1;
+    /// An index past the end of the layout context of `chunked_layout`.
+    const OUT_OF_RANGE: u16 = 2;
+
+    /// Reads a chunked layout with one leaf chunk for each index in `leaf_encodings`. An index
+    /// refers to the layout context `[vortex.chunked, vortex.test.unknown_leaf]`. Chunk `i` has
+    /// one row and references segment `i`.
+    fn chunked_layout(leaf_encodings: &[u16], allow_unknown: bool) -> VortexResult<LayoutRef> {
+        let mut fbb = FlatBufferBuilder::new();
+        let leaves = leaf_encodings
+            .iter()
+            .zip(0u32..)
+            .map(|(&encoding, segment)| {
+                let segments = fbb.create_vector(&[segment]);
+                fbl::Layout::create(
+                    &mut fbb,
+                    &fbl::LayoutArgs {
+                        encoding,
+                        row_count: 1,
+                        metadata: None,
+                        children: None,
+                        segments: Some(segments),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let children = fbb.create_vector(&leaves);
+        let root = fbl::Layout::create(
+            &mut fbb,
+            &fbl::LayoutArgs {
+                encoding: 0,
+                row_count: u64::try_from(leaves.len())?,
+                metadata: None,
+                children: Some(children),
+                segments: None,
+            },
+        );
+        fbb.finish_minimal(root);
+        let (buf, start) = fbb.collapse();
+        layout_from_flatbuffer_with_options(
+            FlatBuffer::align_from(ByteBuffer::from(buf).slice(start..)),
+            &DType::Primitive(PType::I32, Nullability::NonNullable),
+            &ReadContext::new([VTable::id(&Chunked), unknown_leaf_id()]),
+            &ReadContext::new([]),
+            &SESSION,
+            allow_unknown,
+        )
+    }
+
+    #[test]
+    fn visit_layouts_reads_an_allowed_unknown_leaf_as_slot_does() -> VortexResult<()> {
+        let layout = chunked_layout(&[UNKNOWN_LEAF], true)?;
+        let mut visits = Vec::new();
+        layout.visit_layouts(|visited| {
+            visits.push((visited.path().to_vec(), visited.segment_ids().to_vec()));
+            Ok(())
+        })?;
+
+        let leaf = layout.slot(0)?.expect("the chunk is present");
+        assert_eq!(leaf.encoding_id().as_ref(), "vortex.test.unknown_leaf");
+        assert_eq!(
+            visits,
+            [
+                (vec![], vec![]),
+                (vec![LayoutChildType::Chunk((0, 0))], leaf.segment_ids()),
+            ]
+        );
+        Ok(())
+    }
+
+    // `allow_unknown` admits an encoding that the session does not know, but not an index that
+    // names no encoding.
+    #[rstest]
+    #[case::unknown_leaf(
+        UNKNOWN_LEAF,
+        false,
+        "Unknown layout encoding: vortex.test.unknown_leaf"
+    )]
+    #[case::out_of_range_leaf(OUT_OF_RANGE, true, "Unknown layout encoding index: 2")]
+    fn visit_layouts_rejects_a_leaf_that_slot_rejects(
+        #[case] leaf_encoding: u16,
+        #[case] allow_unknown: bool,
+        #[case] message: &str,
+    ) -> VortexResult<()> {
+        let layout = chunked_layout(&[leaf_encoding], allow_unknown)?;
+        let Err(walk_error) = layout.visit_layouts(|_| Ok(())) else {
+            panic!("the walk accepts the leaf");
+        };
+        let Err(slot_error) = layout.slot(0) else {
+            panic!("`slot` accepts the leaf");
+        };
+        for error in [walk_error, slot_error] {
+            assert!(
+                error.to_string().contains(message),
+                "unexpected error: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn visit_layouts_stops_at_the_first_error_from_the_visitor() -> VortexResult<()> {
+        let layout = chunked_layout(&[UNKNOWN_LEAF, UNKNOWN_LEAF], true)?;
+        let mut paths = Vec::new();
+        let Err(error) = layout.visit_layouts(|visited| {
+            paths.push(visited.path().to_vec());
+            if visited.path().is_empty() {
+                Ok(())
+            } else {
+                Err(vortex_err!("stop at the first chunk"))
+            }
+        }) else {
+            panic!("the walk ignores the error from the visitor");
+        };
+        assert!(
+            error.to_string().contains("stop at the first chunk"),
+            "unexpected error: {error}"
+        );
+        // The walk visits the root and the first chunk, but not the second chunk.
+        assert_eq!(paths, [vec![], vec![LayoutChildType::Chunk((0, 0))]]);
+        Ok(())
     }
 }
