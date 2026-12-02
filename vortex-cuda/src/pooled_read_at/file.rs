@@ -634,7 +634,8 @@ impl VortexReadAt for PooledFileReadAt {
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
-        Some(CoalesceConfig::file())
+        // A read stages a GPU transfer in a pinned buffer, so use the pooled reader's own limits.
+        Some(CoalesceConfig::new(1 << 20, 4 << 20))
     }
 
     fn concurrency(&self) -> usize {
