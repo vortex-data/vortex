@@ -1,0 +1,68 @@
+name: Mutants
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch: { }
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+
+env:
+  RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C force-frame-pointers=yes"
+  CARGO_INCREMENTAL: "1"
+  CARGO_MUTANTS_JOBS: 2
+  NEXTEST_TEST_THREADS: 2
+
+jobs:
+  mutants:
+    name: "cargo mutants ${{ matrix.shard }}/16"
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    timeout-minutes: 350
+    runs-on: >-
+      ${{ github.repository == 'vortex-data/vortex'
+          && format('runs-on={0}/runner=amd64-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=mutants-{1}', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), matrix.shard)
+          || 'ubuntu-latest' }}
+    steps:
+      - uses: runs-on/action@v2
+        if: github.repository == 'vortex-data/vortex'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-prebuild
+      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91  # v2
+        with:
+          tool: cargo-mutants,nextest
+      - name: Last day changes
+        run: git diff "$(git rev-list -1 --before='24 hours ago' HEAD)" HEAD > day.diff
+      - name: Run tests
+        run: cargo mutants --cap-lints=true --jobserver-tasks 2 --in-diff day.diff --shard ${{ matrix.shard }}/16
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        if: failure()
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: |
+            mutants.out
+            !mutants.out/log
+            !mutants.out/debug.log
+
+  report:
+    name: "Report missed mutants"
+    needs: mutants
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: mutants-*
+          path: artifacts
+      - run: .github/scripts/report_mutants.py issues artifacts/* >> "$GITHUB_STEP_SUMMARY"
+        env:
+          GH_TOKEN: ${{ github.token }}

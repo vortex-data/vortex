@@ -16,6 +16,7 @@ use crate::arrays::FixedSizeBinary;
 use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::dtype::DType;
+use crate::kernel::SupportsFn;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
 use crate::validity::Validity;
@@ -53,6 +54,10 @@ impl CastReduce for FixedSizeBinary {
 }
 
 impl CastKernel for FixedSizeBinary {
+    fn supports(_supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
+        matches!(source, DType::FixedSizeBinary(..)) && source.eq_ignore_nullability(target)
+    }
+
     fn cast(
         array: ArrayView<'_, FixedSizeBinary>,
         dtype: &DType,

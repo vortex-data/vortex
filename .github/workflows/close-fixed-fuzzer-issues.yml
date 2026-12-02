@@ -42,6 +42,9 @@ jobs:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
+      - run: source .github/scripts/cuda-pixi-env.sh
+        if: github.repository == 'vortex-data/vortex' && matrix.runner == 'gpu'
+
       - uses: ./.github/actions/setup-prebuild
         if: matrix.runner != 'gpu'
         with:
@@ -59,7 +62,9 @@ jobs:
 
       - uses: ./.github/actions/setup-fuzz-linker
 
+      # The CI images include cargo-fuzz; the GPU image does not.
       - name: Install cargo-fuzz
+        if: github.repository != 'vortex-data/vortex' || matrix.runner == 'gpu'
         uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
         with:
           tool: cargo-fuzz

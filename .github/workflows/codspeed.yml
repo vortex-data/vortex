@@ -98,7 +98,7 @@ jobs:
               - "uv.lock"
             cuda:
               - "vortex-cuda/**"
-              # Only this workflow defines the CUDA benchmark jobs.
+              - ".github/scripts/cuda-pixi-env.sh"
               - ".github/workflows/codspeed.yml"
 
   # CodSpeed rejects an upload with too many benchmarks, so the simulation benchmarks run in
@@ -363,24 +363,7 @@ jobs:
           - name: Select tagged benchmark targets
             if: needs.changes.outputs.run-codspeed-walltime == 'true'
             id: select
-            run: |
-              python3 - <<'EOF' >> "$GITHUB_OUTPUT"
-              import json, pathlib, subprocess
-
-              meta = json.loads(subprocess.check_output(
-                  ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
-              tagged = sorted(
-                  (package["name"], target["name"])
-                  for package in meta["packages"]
-                  for target in package["targets"]
-                  if "bench" in target["kind"]
-                  and "#[vortex_bench_support::cpu_features" in pathlib.Path(target["src_path"]).read_text()
-              )
-              if not tagged:
-                  raise SystemExit("no benchmark carries `#[cpu_features]`; this job has nothing to measure")
-              print("packages=" + " ".join(f"-p {name}" for name in sorted({package for package, _ in tagged})))
-              print("benches=" + " ".join(f"--bench {name}" for name in sorted({bench for _, bench in tagged})))
-              EOF
+            run: python3 scripts/codspeed_shards.py cpu-features >> "$GITHUB_OUTPUT"
       - name: Build benchmarks
         if: needs.changes.outputs.run-codspeed-walltime == 'true'
         env:
@@ -512,6 +495,7 @@ jobs:
           enable-sccache: "true"
       - name: Install Codspeed
         uses: ./.github/actions/setup-codspeed
+      - run: source .github/scripts/cuda-pixi-env.sh
       - name: Build benchmarks
         # cargo-codspeed forces -Cdebuginfo=2 -Cstrip=none
         # https://github.com/CodSpeedHQ/codspeed-rust/issues/190
@@ -582,6 +566,7 @@ jobs:
             run: |
               mkdir -p target
               tar -C target --zstd -xf codspeed-cuda-benchmarks.tar.zst
+      - run: source .github/scripts/cuda-pixi-env.sh
       - name: Restore executable permissions
         run: find target/codspeed -type f -exec chmod +x {} +
       - name: Run benchmarks

@@ -12,6 +12,7 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListView;
@@ -23,6 +24,7 @@ use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
@@ -348,10 +350,43 @@ pub(super) fn execute_sparse(parts: SparseParts, ctx: &mut ExecutionCtx) -> Vort
         DType::Variant(_) => {
             vortex_bail!("Sparse canonicalization does not support Variant")
         }
-        DType::Extension(..) => {
-            vortex_bail!("Sparse canonicalization does not support Extension arrays yet")
-        }
+        DType::Extension(..) => execute_sparse_extension(patches, &fill_value, len, ctx)?,
     })
+}
+
+/// Executes a sparse extension array into an extension array over flat, canonical storage.
+///
+/// The patch values and fill scalar are unwrapped to their storage, the storage is executed as a
+/// sparse array of the storage dtype, and the extension dtype is restored around the result.
+fn execute_sparse_extension(
+    patches: Patches,
+    fill_value: &Scalar,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let fill = fill_value.as_extension();
+    let ext_dtype = fill.ext_dtype().clone();
+    let storage_fill = fill.to_storage_scalar();
+    // The storage sparse decoders expect canonical patch values, but a canonical extension array
+    // may still hold non-canonical storage.
+    let patches = patches.map_values(|values| {
+        Ok(values
+            .execute::<ExtensionArray>(ctx)?
+            .storage_array()
+            .clone()
+            .execute::<Canonical>(ctx)?
+            .into_array())
+    })?;
+    let storage = execute_sparse(
+        SparseParts {
+            patches,
+            dtype: storage_fill.dtype().clone(),
+            fill_value: storage_fill,
+            len,
+        },
+        ctx,
+    )?;
+    Ok(ExtensionArray::try_new(ext_dtype, storage)?.into_array())
 }
 
 fn execute_sparse_lists(
@@ -868,6 +903,7 @@ mod test {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Chunked;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
@@ -877,6 +913,7 @@ mod test {
     use vortex_array::arrays::VarBinArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::chunked::ChunkedArrayExt;
+    use vortex_array::arrays::extension::ExtensionArrayExt;
     use vortex_array::arrays::listview::ListViewArrayExt;
     use vortex_array::arrays::listview::ListViewArraySlotsExt;
     use vortex_array::assert_arrays_eq;
@@ -901,6 +938,8 @@ mod test {
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use crate::Sparse;
 
@@ -966,6 +1005,31 @@ mod test {
             .slice(1..9)?
             .execute::<PrimitiveArray>(&mut ctx)?;
         assert_arrays_eq!(sliced, expected.slice(1..9)?, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some(42))]
+    fn test_sparse_extension(#[case] fill: Option<i64>) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ext = Timestamp::new(TimeUnit::Milliseconds, Nullable).erased();
+        let patch_indices = buffer![0u64, 2, 3, 5].into_array();
+        let storage = PrimitiveArray::from_option_iter([Some(1i64), Some(-7), None, Some(9)]);
+        let patches = ExtensionArray::try_new(ext.clone(), storage.into_array())?.into_array();
+        let fill_value = Scalar::try_new(
+            DType::Extension(ext.clone()),
+            Scalar::from(fill).into_value(),
+        )?;
+        let sparse = Sparse::try_new(patch_indices, patches, 7, fill_value, &mut ctx)?;
+
+        let expected_storage =
+            PrimitiveArray::from_option_iter([fill, Some(-7), None, fill, Some(9)]);
+        let expected = ExtensionArray::try_new(ext, expected_storage.into_array())?;
+        let sliced = sparse.slice(1..6)?;
+        let canonical = sliced.clone().execute::<ExtensionArray>(&mut ctx)?;
+        assert!(canonical.storage_array().is_canonical());
+        assert_arrays_eq!(sliced, expected, &mut ctx);
         Ok(())
     }
 

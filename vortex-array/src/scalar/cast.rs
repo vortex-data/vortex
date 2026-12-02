@@ -16,21 +16,54 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::match_each_native_ptype;
 use crate::scalar::Scalar;
-use crate::scalar_fn::builtin::cast::TemporalCast;
-use crate::scalar_fn::builtin::cast::check_extension_cast;
+use crate::scalar::check_struct_cast_dtypes;
+use crate::scalar_fn::builtin::cast::check_extension_cast_with_mode;
+
+/// How struct fields are matched when casting a [`Scalar`] between struct types.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StructCastMode {
+    /// Match struct fields by position (default).
+    ///
+    /// Source and target structs must have the same number of fields; each source field is cast
+    /// to the target field at the same index regardless of field name.
+    #[default]
+    ByPosition,
+    /// Match struct fields by name (occurrence order for duplicate names).
+    ///
+    /// Matching fields are reordered to the target layout, unmatched source fields are dropped,
+    /// and unmatched target fields are filled with null if nullable (or rejected if non-nullable).
+    ByName,
+}
 
 impl Scalar {
     /// Cast this scalar to another data type.
     ///
-    /// A cast can change the top-level nullability of an extension dtype, or perform an exact
-    /// conversion between two temporal dtypes. A scalar of dtype [`DType::Null`] can also become a
-    /// typed null of any nullable dtype.
+    /// Struct fields are matched by position (see [`StructCastMode::ByPosition`]). Use
+    /// [`Self::cast_with_mode`] with [`StructCastMode::ByName`] for name-based struct casting.
+    ///
+    /// A cast can change the top-level nullability of an extension dtype. A scalar of dtype
+    /// [`DType::Null`] can also become a typed null of any nullable dtype.
     ///
     /// # Errors
     ///
     /// Returns an error if the cast is not supported or if a null value is cast to a non-nullable
     /// type.
     pub fn cast(&self, target_dtype: &DType) -> VortexResult<Scalar> {
+        self.cast_with_mode(target_dtype, StructCastMode::ByPosition)
+    }
+
+    /// Cast this scalar to another data type using the given [`StructCastMode`] for struct types
+    /// (including structs nested inside lists, fixed-size lists, maps, and other structs).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cast is not supported, if a null value is cast to a non-nullable
+    /// type, or if struct fields cannot be matched under `mode`.
+    pub fn cast_with_mode(
+        &self,
+        target_dtype: &DType,
+        mode: StructCastMode,
+    ) -> VortexResult<Scalar> {
         // If the types are the same, return a clone.
         if self.dtype() == target_dtype {
             return Ok(self.clone());
@@ -43,10 +76,7 @@ impl Scalar {
             return Scalar::try_new(target_dtype.clone(), self.value().cloned());
         }
 
-        if let Some(cast) = TemporalCast::classify(self.dtype(), target_dtype) {
-            return cast.cast_scalar(self, target_dtype);
-        }
-        check_extension_cast(self.dtype(), target_dtype)?;
+        check_extension_cast_with_mode(self.dtype(), target_dtype, mode)?;
 
         if let (Some(source), Some(target)) = (self.dtype().as_map_opt(), target_dtype.as_map_opt())
             && target.keys_sorted()
@@ -60,6 +90,7 @@ impl Scalar {
 
         // Cast nulls after checking the extension dtype restrictions.
         if self.value().is_none() || matches!(self.dtype(), DType::Null) {
+            check_struct_cast_dtypes(self.dtype(), target_dtype, mode)?;
             vortex_ensure!(
                 target_dtype.is_nullable(),
                 "Cannot cast null to {target_dtype}: target type is non-nullable"
@@ -88,9 +119,11 @@ impl Scalar {
                 "Cannot cast utf8 to {target_dtype}: UTF-8 scalars can only be cast to UTF-8 types with different nullability"
             ),
             DType::Binary(_) | DType::FixedSizeBinary(..) => cast_binary(self, target_dtype),
-            DType::List(..) | DType::FixedSizeList(..) => self.as_list().cast(target_dtype),
-            DType::Map(..) => self.as_map().cast(target_dtype),
-            DType::Struct(..) => self.as_struct().cast(target_dtype),
+            DType::List(..) | DType::FixedSizeList(..) => {
+                self.as_list().cast_with_mode(target_dtype, mode)
+            }
+            DType::Map(..) => self.as_map().cast_with_mode(target_dtype, mode),
+            DType::Struct(..) => self.as_struct().cast_with_mode(target_dtype, mode),
             DType::Union(..) => vortex_bail!(
                 "union scalar cast from {} to {target_dtype} is not supported (yet)",
                 self.dtype()

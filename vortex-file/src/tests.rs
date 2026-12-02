@@ -41,10 +41,10 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::FixedSizeBinaryArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Widen;
@@ -65,9 +65,6 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::PType::I32;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::i256;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
-use vortex_array::extension::datetime::TimestampOptions;
 use vortex_array::field_path;
 use vortex_array::flatbuffers::WriteFlatBufferExt;
 use vortex_array::match_each_decimal_value_type;
@@ -135,6 +132,10 @@ use vortex_layout::scan::split_by::SplitBy;
 use vortex_layout::session::LayoutSession;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
+use vortex_temporal::datetime::TimestampOptions;
 use vortex_zigzag::ZigZag;
 
 use crate::MAX_METADATA_SEGMENTS;
@@ -151,6 +152,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .with::<LayoutSession>()
         .with::<RuntimeSession>();
 
+    vortex_temporal::initialize(&session);
     crate::register_default_encodings(&session);
     vortex_functions::initialize(&session);
     crate::enable_all_registered_array_encodings(&session);
@@ -196,13 +198,13 @@ async fn test_eof_values() {
 #[rstest]
 #[case::default(
     BtrBlocksCompressorBuilder::from_session(&SESSION),
-    if cfg!(feature = "zstd") { 70_068 } else { 70_004 }
+    if cfg!(feature = "zstd") { 70_108 } else { 70_044 }
 )]
 #[cfg_attr(
     feature = "zstd",
     case::compact(
         BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        55_164
+        55_204
     )
 )]
 #[tokio::test]
@@ -343,6 +345,34 @@ async fn test_decimal_widen_default_writer_roundtrip(
 
     assert_arrays_eq!(actual, expected, &mut ctx);
 
+    Ok(())
+}
+
+#[rstest]
+#[case::constant(FixedSizeBinaryArray::from_iter([[1, 2, 3, 4]; 100], 4))]
+#[case::non_nullable(FixedSizeBinaryArray::from_iter(
+    (0u8..100).map(|i| [i, i.wrapping_mul(7), 3, 255 - i]),
+    4,
+))]
+#[case::nullable(FixedSizeBinaryArray::from_option_iter(
+    (0u8..100).map(|i| (i % 3 != 0).then_some([i; 5])),
+    5,
+))]
+#[case::zero_width(FixedSizeBinaryArray::from_option_iter(
+    (0..10).map(|i| (i % 2 == 0).then_some([0u8; 0])),
+    0,
+))]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_fixed_size_binary_file_round_trip(
+    #[case] values: FixedSizeBinaryArray,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let expected = StructArray::from_fields(&[("fsb", values.into_array())])?;
+
+    let actual = write_read_roundtrip(expected.clone().into_array()).await?;
+
+    assert_arrays_eq!(actual, expected, &mut ctx);
     Ok(())
 }
 

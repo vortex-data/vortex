@@ -12,11 +12,14 @@
 use crate::dtype::DType;
 use crate::scalar_fn::builtin::compare::comparable;
 
-/// Whether [`is_constant`](super::is_constant) can examine arrays of `dtype` without an error.
+/// Whether [`is_constant`] can examine arrays of `dtype` without an error.
 ///
 /// Struct and extension checks call `is_constant` on their children. List, fixed-size list, and
-/// map checks instead compare their elements with the compare function, which supports fewer
-/// dtypes. Union and variant arrays have no constant check.
+/// map checks instead compare their elements with [`Compare`], so they require [`comparable`]
+/// elements, keys, and values. Union and variant arrays have no constant check.
+///
+/// [`Compare`]: crate::scalar_fn::builtin::compare::Compare
+/// [`is_constant`]: super::is_constant
 pub fn supports_is_constant(dtype: &DType) -> bool {
     match dtype {
         DType::Null

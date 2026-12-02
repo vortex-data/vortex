@@ -79,8 +79,7 @@ use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::dtype::extension::ExtDTypeRef;
 use crate::dtype::half::f16;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
+use crate::extension::tests::extension_dtype;
 use crate::match_each_decimal_value_type;
 use crate::scalar::DecimalValue;
 use crate::scalar::Scalar;
@@ -88,6 +87,15 @@ use crate::scalar::ScalarValue;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+fn extension_i64_with_nullability(nullability: Nullability) -> ExtDTypeRef {
+    extension_dtype(vec![0], DType::Primitive(PType::I64, nullability))
+        .vortex_expect("build foreign extension dtype")
+}
+
+fn extension_i64() -> ExtDTypeRef {
+    extension_i64_with_nullability(Nullability::NonNullable)
+}
 
 // --- Hegel differential state-machine models for core, VarBinView, List/ListView, and Dict builders ---
 
@@ -385,7 +393,7 @@ fn hegel_decimal_and_scalar_builders_state_machine(tc: TestCase) {
         7 => DType::Binary(nullable),
         8 => DType::FixedSizeBinary(4, nullable),
         9 => DType::Null,
-        _ => DType::Extension(Timestamp::new(TimeUnit::Milliseconds, nullable).erased()),
+        _ => DType::Extension(extension_i64_with_nullability(nullable)),
     };
     run_builder_state_machine(&tc, dtype, &mut ctx);
 }
@@ -1300,9 +1308,7 @@ fn builder_reuses_its_allocator_after_finish() {
     StructFields::from_iter([("a", DType::Primitive(PType::I32, Nullability::NonNullable))]),
     Nullability::NonNullable
 ))]
-#[case::extension(DType::Extension(
-    Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()
-))]
+#[case::extension(DType::Extension(extension_i64()))]
 #[should_panic(expected = "non-nullable")]
 fn test_append_nulls_panics_on_non_nullable(#[case] dtype: DType, #[values(1, 3)] count: usize) {
     let mut builder = builder_with_capacity_in(&dtype, count, BufferAllocatorRef::static_ref());
@@ -1350,10 +1356,7 @@ fn test_append_nulls_panics_on_non_nullable(#[case] dtype: DType, #[values(1, 3)
     ),
     Scalar::from(42i32)
 )]
-#[case::extension(
-    DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()),
-    Scalar::from(true)
-)]
+#[case::extension(DType::Extension(extension_i64()), Scalar::from(true))]
 fn test_append_scalar_wrong_dtype_rejection(#[case] dtype: DType, #[case] wrong: Scalar) {
     let mut builder = builder_with_capacity_in(&dtype, 1, BufferAllocatorRef::static_ref());
     assert!(
@@ -1398,7 +1401,7 @@ fn test_append_scalar_wrong_dtype_rejection(#[case] dtype: DType, #[case] wrong:
 )]
 #[case::extension_storage(
     ExtensionArray::new(
-        Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
+        extension_i64(),
         ConstantArray::new(
             Scalar::primitive(0i64, Nullability::NonNullable),
             CHUNK_LEN,

@@ -64,8 +64,8 @@ impl FillNullKernel for Primitive {
         }))
     }
 
-    fn supports(_supports: SupportsFn<'_>, _input: &DType, _fill: &DType) -> bool {
-        true
+    fn supports(_supports: SupportsFn<'_>, input: &DType, _fill: &DType) -> bool {
+        input.is_primitive()
     }
 }
 

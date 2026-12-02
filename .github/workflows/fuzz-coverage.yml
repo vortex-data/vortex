@@ -54,12 +54,13 @@ jobs:
                 echo "No corpus found for ${{ matrix.fuzz_target }}, creating empty directory"
                 mkdir -p "$CORPUS_DIR"
               fi
+              [ "${{ matrix.fuzz_target }}" != file_corruption ] ||
+                curl -fsSL https://ci.vortex.dev/file_corruption_files.tar.zst |
+                tar --zstd -x
 
+      # setup-prebuild installs llvm-tools.
       - name: Ensure llvm-tools are installed
         run: |
-          rustup component add llvm-tools --toolchain $NIGHTLY_TOOLCHAIN || \
-            rustup component add llvm-tools-preview --toolchain $NIGHTLY_TOOLCHAIN
-
           # Verify llvm-profdata is accessible (cargo-fuzz needs it for coverage merging)
           RUST_SYSROOT="$(rustc +$NIGHTLY_TOOLCHAIN --print sysroot)"
           RUST_HOST="$(rustc +$NIGHTLY_TOOLCHAIN --print host-tuple)"
@@ -75,7 +76,9 @@ jobs:
 
       - uses: ./.github/actions/setup-fuzz-linker
 
+      # The CI images include cargo-fuzz.
       - name: Install cargo-fuzz
+        if: github.repository != 'vortex-data/vortex'
         uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
         with:
           tool: cargo-fuzz
@@ -84,7 +87,7 @@ jobs:
         run: |
           cargo +$NIGHTLY_TOOLCHAIN fuzz coverage --release --debug-assertions \
             ${{ matrix.fuzz_target }} \
-            -- -rss_limit_mb=4096
+            -- -rss_limit_mb=4096 --corruption-files=fuzz/corruption_files
 
       - name: Generate coverage report
         run: |

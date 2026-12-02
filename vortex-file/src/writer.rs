@@ -1131,9 +1131,9 @@ mod tests {
     #[test]
     fn dtype_filter_checks_nested_extension_dtypes() -> VortexResult<()> {
         use vortex_array::dtype::Nullability;
-        use vortex_array::extension::datetime::Date;
-        use vortex_array::extension::datetime::Time;
-        use vortex_array::extension::datetime::TimeUnit;
+        use vortex_temporal::datetime::Date;
+        use vortex_temporal::datetime::Time;
+        use vortex_temporal::datetime::TimeUnit;
 
         const EDITION: EditionId = EditionId::new("test", 2026, 8, 0);
         static DECLARATION: EditionDeclaration = EditionDeclaration {
@@ -1146,6 +1146,7 @@ mod tests {
         };
 
         let session = VortexSession::empty().with::<EditionSession>();
+        vortex_temporal::initialize(&session);
         session.register_edition(&DECLARATION)?;
         session.enable_edition(EDITION)?;
 
