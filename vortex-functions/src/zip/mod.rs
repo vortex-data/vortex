@@ -204,7 +204,7 @@ impl ScalarFnVTable for Zip {
 
         let mask = mask_array
             .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx);
+            .to_mask_fill_null_false(ctx)?;
 
         let return_dtype = zip_return_dtype(if_true.dtype(), if_false.dtype())?;
 
@@ -447,6 +447,7 @@ mod tests {
     use vortex_array::Columnar;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
@@ -468,8 +469,12 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
+    use vortex_expr::cast;
+    use vortex_expr::fill_null;
     use vortex_expr::lit;
+    use vortex_expr::mask;
     use vortex_expr::root;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
@@ -802,6 +807,32 @@ mod tests {
             .execute::<Canonical>(&mut ctx)
             .unwrap_err();
         assert!(error.to_string().contains("is not supported"), "{error}");
+        Ok(())
+    }
+
+    /// A mask whose validity fails to execute, here through a fill_null with a null fill, returns
+    /// that error instead of panicking.
+    #[test]
+    fn test_zip_mask_validity_error() -> VortexResult<()> {
+        let array = BoolArray::from_iter([Some(true); 7]).into_array();
+        let null_fill = lit(Scalar::null(DType::Bool(Nullability::Nullable)));
+        let failing = cast(
+            fill_null(zip_expr(root(), root(), root()), null_fill),
+            DType::Bool(Nullability::NonNullable),
+        );
+        let expr = zip_expr(mask(root(), failing), lit(true), lit(false));
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let error = array
+            .apply(&expr)?
+            .execute::<Canonical>(&mut ctx)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fill_null requires a non-null fill value"),
+            "{error}"
+        );
         Ok(())
     }
 }
