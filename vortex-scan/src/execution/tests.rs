@@ -497,6 +497,31 @@ async fn chunks_sharing_a_segment_read_it_once(
     Ok(())
 }
 
+/// Retained segments belong to one scan: a second scan through the same cache reads every
+/// segment again.
+#[tokio::test]
+async fn scans_sharing_a_cache_do_not_share_segments() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Flat).await?;
+    let counted = Arc::clone(&segments);
+    let cache = ScanCache::default();
+    let projection = get_item("ints", root()).bind(layout.dtype())?;
+    for scans in 1..=2 {
+        let mut file = scan_input(&segments, &layout)?;
+        file.cache = Some(cache.clone());
+        let scan = Arc::new(
+            ScanBuilder::new(session.clone(), file)
+                .with_projection(projection.clone())
+                .prepare()?,
+        );
+        for rows in row_chunks(scan.rows().clone(), scan.chunk_rows) {
+            run_rows(&scan, rows).await?;
+        }
+        assert_eq!(counted.requests(), CHUNKS * scans);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn every_row_is_returned() -> VortexResult<()> {
     let session = new_session().with_tokio();

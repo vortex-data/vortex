@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Keeps recently read segments so the chunks of a scan that share a segment read it once.
+//! Keeps recently read segments so the chunks of one scan that share a segment read it once.
+//!
+//! Each scan owns its retained segments, so a later scan of the file reads them again.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -42,10 +44,10 @@ pub(super) struct RetainedSegments {
     shards: Box<[RwLock<State>]>,
 }
 
-/// The shards a file's retained segments are spread over.
+/// The shards a scan's retained segments are spread over.
 const SHARDS: usize = 16;
 
-/// The bytes a file's scans retain by default.
+/// The bytes a scan retains by default.
 const DEFAULT_RETAINED_BYTES: u64 = 64 << 20;
 
 impl Default for RetainedSegments {
