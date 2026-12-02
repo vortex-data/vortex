@@ -34,6 +34,8 @@ use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
 use crate::VortexOpenOptions;
 
+type PathOpenOptionsFn = dyn Fn(&str, VortexOpenOptions) -> VortexOpenOptions + Send + Sync;
+
 /// A builder that discovers multiple Vortex files from glob patterns and constructs a
 /// [`MultiLayoutDataSource`] to scan them as a single data source.
 ///
@@ -64,8 +66,6 @@ use crate::VortexOpenOptions;
 ///     .build()
 ///     .await?;
 /// ```
-type PathOpenOptionsFn = dyn Fn(&str, VortexOpenOptions) -> VortexOpenOptions + Send + Sync;
-
 pub struct MultiFileDataSource {
     session: VortexSession,
     /// List of (glob, optional filesystem) pairs to resolve.

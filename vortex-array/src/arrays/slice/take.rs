@@ -149,13 +149,16 @@ mod tests {
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::ChunkedArray;
-    use crate::arrays::MaskedArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::Slice;
     use crate::arrays::SliceArray;
     use crate::arrays::dict::TakeExecute;
     use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
     use crate::compute::conformance::take::test_take_conformance;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
+    use crate::dtype::PType;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -221,12 +224,9 @@ mod tests {
     #[test]
     fn test_take_slice_checks_chunk_take_support() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let no_take_chunk = MaskedArray::try_new(
-            PrimitiveArray::from_iter(0i32..32).into_array(),
-            Validity::AllValid,
-            &mut ctx,
-        )?
-        .into_array();
+        let no_take_chunk = PrimitiveArray::from_iter(0i32..32)
+            .into_array()
+            .cast(DType::Primitive(PType::I32, Nullability::Nullable))?;
         let primitive_chunk =
             PrimitiveArray::new(Buffer::from_iter(32i32..64), Validity::AllValid).into_array();
         let dtype = no_take_chunk.dtype().clone();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::ArrayVTable;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::Filter;
 use vortex_array::arrays::Slice;
@@ -42,5 +43,10 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
         Dict,
         DecimalByteParts,
         const { &TakeReduceAdaptor(DecimalByteParts) },
+    );
+    kernels.register_execute_parent_kernel(
+        Dict.id(),
+        DecimalByteParts,
+        TakeReduceAdaptor(DecimalByteParts),
     );
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::AnyColumnar;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -8,11 +9,14 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
+use vortex_array::require_input;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_error::VortexResult;
@@ -63,6 +67,15 @@ impl ScalarFnVTable for ExtStorage {
         Ok(ext_dtype.storage_dtype().clone())
     }
 
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        matches!(args, [DType::Extension(_)])
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,
@@ -82,6 +95,18 @@ impl ScalarFnVTable for ExtStorage {
 
         let input = input.execute::<ExtensionArray>(ctx)?;
         Ok(input.storage_array().clone())
+    }
+
+    fn execute_step(
+        &self,
+        options: &Self::Options,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ScalarFnExecutionResult> {
+        // A lazy extension can evaluate to a constant, so stop before expanding its storage.
+        require_input!(args, 0 => AnyColumnar);
+        self.execute(options, args, ctx)
+            .map(ScalarFnExecutionResult::done)
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
@@ -105,6 +130,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_array::Columnar;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::Constant;
@@ -197,6 +223,7 @@ mod tests {
             ConstantArray::new(storage_scalar, 3),
             &mut SESSION.create_execution_ctx()
         );
+
         Ok(())
     }
 
@@ -254,6 +281,30 @@ mod tests {
         let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
         let err = ext_storage(root()).return_dtype(&dtype).unwrap_err();
         assert!(err.to_string().contains("requires Extension"));
+    }
+
+    #[test]
+    fn lazy_constant_extension_stays_constant() -> VortexResult<()> {
+        let storage_scalar = Scalar::primitive(4i64, Nullability::Nullable);
+        let scalar = Scalar::extension_ref(ext_dtype(Nullability::Nullable), storage_scalar);
+        let constant = ConstantArray::new(scalar, 3).into_array();
+        let non_nullable_dtype = DType::Extension(ext_dtype(Nullability::NonNullable));
+        let expr = ext_storage(vortex_expr::cast(root(), non_nullable_dtype));
+
+        let result = constant.apply(&expr)?;
+        let mut ctx = SESSION.create_execution_ctx();
+        let columnar = result.clone().execute::<Columnar>(&mut ctx)?.into_array();
+
+        assert!(
+            columnar.is::<Constant>(),
+            "expected lazy constant extension storage to stay constant, got {columnar}"
+        );
+        assert_arrays_eq!(
+            result,
+            ConstantArray::new(Scalar::primitive(4i64, Nullability::NonNullable), 3),
+            &mut ctx
+        );
+        Ok(())
     }
 
     #[test]

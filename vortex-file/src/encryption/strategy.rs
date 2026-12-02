@@ -4,9 +4,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldPath;
+use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -16,6 +18,7 @@ use vortex_layout::LayoutRef;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::LayoutWriterContext;
 use vortex_layout::segments::SegmentId;
+use vortex_layout::segments::SegmentSeal;
 use vortex_layout::segments::SegmentSink;
 use vortex_layout::segments::SegmentSinkRef;
 use vortex_layout::sequence::SendableSequentialStream;
@@ -30,34 +33,54 @@ use crate::encryption::EncryptionSpec;
 use crate::encryption::FileEncryption;
 use crate::encryption::KeyConfig;
 use crate::encryption::SegmentCipher;
-use crate::segments::writer::BufferedSegmentSink;
+use crate::encryption::SegmentRole;
+
+/// The index of the encryption spec that sealed each segment, by segment id, or `None` for a
+/// segment that no `vortex.encrypted` layout sealed.
+///
+/// The writer checks it against the `vortex.encrypted` layouts of the file.
+#[derive(Clone, Default)]
+struct SegmentKeys(Arc<Mutex<Vec<Option<u16>>>>);
+
+impl SegmentKeys {
+    fn record(&self, segment_id: SegmentId, spec: u16) {
+        let index = *segment_id as usize;
+
+        let mut keys = self.0.lock();
+        if keys.len() <= index {
+            keys.resize(index + 1, None);
+        }
+        keys[index] = Some(spec);
+    }
+}
 
 /// The strategy that the file writer wraps around a layout strategy, so that every data segment
 /// it writes is encrypted with one key, and its layout is wrapped in a `vortex.encrypted` layout.
 ///
-/// It writes to the file's segment sink directly, whichever sink it is given, because only that
-/// sink knows the segment ids that the ciphertext is bound to.
-pub(crate) struct EncryptingStrategy {
+/// It seals the segments of its child through the segment sink that it is given. The sink
+/// assigns the segment id that the ciphertext is bound to.
+struct EncryptingStrategy {
     child: Arc<dyn LayoutStrategy>,
-    file: Arc<BufferedSegmentSink>,
-    cipher: SegmentCipher,
+    seal: SegmentSeal,
     /// The index of the cipher's spec in the footer's encryption specs.
     spec: u16,
 }
 
 impl EncryptingStrategy {
-    pub(crate) fn new(
+    fn new(
         child: Arc<dyn LayoutStrategy>,
-        file: Arc<BufferedSegmentSink>,
         cipher: SegmentCipher,
         spec: u16,
+        segment_keys: SegmentKeys,
     ) -> Self {
-        Self {
-            child,
-            file,
-            cipher,
-            spec,
-        }
+        let seal: SegmentSeal = Arc::new(move |segment_id, buffers| {
+            let sealed =
+                cipher.encrypt(SegmentRole::Data(*segment_id), &buffers, Alignment::none())?;
+            segment_keys.record(segment_id, spec);
+            Ok(sealed)
+        });
+
+        Self { child, seal, spec }
     }
 }
 
@@ -66,41 +89,50 @@ impl LayoutStrategy for EncryptingStrategy {
     async fn write_stream(
         &self,
         ctx: LayoutWriterContext,
-        _segment_sink: SegmentSinkRef,
+        segment_sink: SegmentSinkRef,
         stream: SendableSequentialStream,
         eof: SequencePointer,
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
-        let sink = Arc::new(EncryptingSegmentSink {
-            file: Arc::clone(&self.file),
-            cipher: self.cipher.clone(),
-            spec: self.spec,
+        let sink = Arc::new(SealingSegmentSink {
+            inner: segment_sink,
+            seal: Arc::clone(&self.seal),
         });
         let child = self
             .child
             .write_stream(ctx, sink, stream, eof, session)
             .await?;
+
         Ok(Encrypted::wrap(child, self.spec))
     }
 }
 
-/// A segment sink that encrypts every segment with one cipher.
-struct EncryptingSegmentSink {
-    file: Arc<BufferedSegmentSink>,
-    cipher: SegmentCipher,
-    spec: u16,
+/// A segment sink that seals every segment with one seal.
+struct SealingSegmentSink {
+    inner: SegmentSinkRef,
+    seal: SegmentSeal,
 }
 
 #[async_trait]
-impl SegmentSink for EncryptingSegmentSink {
+impl SegmentSink for SealingSegmentSink {
     async fn write(
         &self,
         sequence_id: SequenceId,
         buffers: Vec<ByteBuffer>,
     ) -> VortexResult<SegmentId> {
-        self.file
-            .write_segment(sequence_id, buffers, Some((&self.cipher, self.spec)))
+        self.inner
+            .write_sealed(sequence_id, buffers, Arc::clone(&self.seal))
             .await
+    }
+
+    /// A segment that a nested node seals keeps that seal, so the nearest node wins.
+    async fn write_sealed(
+        &self,
+        sequence_id: SequenceId,
+        buffers: Vec<ByteBuffer>,
+        seal: SegmentSeal,
+    ) -> VortexResult<SegmentId> {
+        self.inner.write_sealed(sequence_id, buffers, seal).await
     }
 }
 
@@ -119,6 +151,8 @@ pub(crate) struct DataEncryption {
     plaintext_footer: bool,
     /// Whether data without a field key is stored in plaintext.
     plaintext_fields: bool,
+    /// The key that sealed each segment, as the layouts write them.
+    segment_keys: SegmentKeys,
 }
 
 impl DataEncryption {
@@ -157,6 +191,7 @@ impl DataEncryption {
             fields,
             plaintext_footer: encryption.is_plaintext_footer(),
             plaintext_fields: encryption.is_plaintext_fields(),
+            segment_keys: SegmentKeys::default(),
         })
     }
 
@@ -182,7 +217,7 @@ impl DataEncryption {
             .collect()
     }
 
-    /// Wrap `strategy`, so that it encrypts the data that it writes to `file`.
+    /// Wrap `strategy`, so that it encrypts the data that it writes.
     ///
     /// The root of the data is encrypted with the footer key, unless data without a field key is
     /// stored in plaintext. When there are field keys, `ctx` gets a hook that encrypts the data of
@@ -191,16 +226,15 @@ impl DataEncryption {
         &self,
         strategy: Arc<dyn LayoutStrategy>,
         ctx: LayoutWriterContext,
-        file: &Arc<BufferedSegmentSink>,
     ) -> (Arc<dyn LayoutStrategy>, LayoutWriterContext) {
         let strategy: Arc<dyn LayoutStrategy> = if self.plaintext_fields {
             strategy
         } else {
             Arc::new(EncryptingStrategy::new(
                 strategy,
-                Arc::clone(file),
                 self.footer_cipher().clone(),
                 0,
+                self.segment_keys.clone(),
             ))
         };
 
@@ -217,7 +251,7 @@ impl DataEncryption {
                     (path.clone(), cipher, *index)
                 })
                 .collect(),
-            file: Arc::clone(file),
+            segment_keys: self.segment_keys.clone(),
         };
         (strategy, ctx.with_field_hook(Arc::new(hook)))
     }
@@ -226,6 +260,12 @@ impl DataEncryption {
     /// spec index, 0, otherwise.
     pub(crate) fn footer_key(&self) -> Option<u16> {
         (!self.plaintext_footer).then_some(0)
+    }
+
+    /// The index of the spec that sealed each segment, by segment id, or `None` for a segment
+    /// that no `vortex.encrypted` layout sealed.
+    pub(crate) fn segment_keys(&self) -> Vec<Option<u16>> {
+        self.segment_keys.0.lock().clone()
     }
 
     /// Check that `layout` encrypts every data segment with the key of its nearest enclosing
@@ -290,7 +330,7 @@ fn check_field_path(dtype: &DType, path: &FieldPath) -> VortexResult<()> {
 /// the writer of each field.
 struct FieldKeys {
     fields: Vec<(FieldPath, SegmentCipher, u16)>,
-    file: Arc<BufferedSegmentSink>,
+    segment_keys: SegmentKeys,
 }
 
 impl FieldWriterHook for FieldKeys {
@@ -302,9 +342,9 @@ impl FieldWriterHook for FieldKeys {
         match self.fields.iter().find(|(field, ..)| field == path) {
             Some((_, cipher, spec)) => Arc::new(EncryptingStrategy::new(
                 writer,
-                Arc::clone(&self.file),
                 cipher.clone(),
                 *spec,
+                self.segment_keys.clone(),
             )),
             None => writer,
         }

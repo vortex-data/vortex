@@ -19,6 +19,8 @@ use vortex::expr::ScalarFnExprExt;
 use vortex::expr::binary;
 use vortex::expr::lit;
 use vortex::expr::proto::ExprSerializeProtoExt;
+use vortex::extension::datetime::TemporalRounding;
+use vortex::extension::datetime::TimeUnit;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::list_contains::ListContainsOptions;
@@ -98,6 +100,8 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(list_sum, &m)?)?;
 
     // Temporal
+    m.add_function(wrap_pyfunction!(change_time_unit, &m)?)?;
+    m.add_function(wrap_pyfunction!(date_to_timestamp, &m)?)?;
     m.add_function(wrap_pyfunction!(replace_time_zone, &m)?)?;
 
     // Conditionals and misc
@@ -1535,4 +1539,59 @@ pub fn replace_time_zone(
             },
         ),
     })
+}
+
+/// Change a temporal expression's unit.
+///
+/// The unit accepts "ns", "us", "ms", "s", or "days". Rounding defaults to "exact" and also
+/// accepts "toward_zero", "floor", and "nearest_ties_away_from_zero".
+#[pyfunction]
+#[pyo3(signature = (child, unit, rounding = "exact"))]
+pub fn change_time_unit(child: PyIntoExpr, unit: &str, rounding: &str) -> PyResult<PyExpr> {
+    let unit = parse_temporal_time_unit(unit)?;
+    let rounding = match rounding {
+        "exact" => TemporalRounding::Exact,
+        "toward_zero" => TemporalRounding::TowardZero,
+        "floor" => TemporalRounding::Floor,
+        "nearest_ties_away_from_zero" => TemporalRounding::NearestTiesAwayFromZero,
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "Expected rounding 'exact', 'toward_zero', 'floor', or 'nearest_ties_away_from_zero', got '{rounding}'"
+            )));
+        }
+    };
+
+    Ok(PyExpr {
+        inner: expr::change_time_unit(child.into_inner(), unit, rounding),
+    })
+}
+
+/// Convert a date expression to an unzoned timestamp at the start of each day.
+///
+/// The unit accepts "ns", "us", "ms", or "s".
+#[pyfunction]
+pub fn date_to_timestamp(child: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
+    let unit = parse_temporal_time_unit(unit)?;
+    if unit == TimeUnit::Days {
+        return Err(PyValueError::new_err(
+            "Expected date_to_timestamp unit 'ns', 'us', 'ms', or 's', got 'days'",
+        ));
+    }
+
+    Ok(PyExpr {
+        inner: expr::date_to_timestamp(child.into_inner(), unit),
+    })
+}
+
+fn parse_temporal_time_unit(unit: &str) -> PyResult<TimeUnit> {
+    match unit {
+        "ns" => Ok(TimeUnit::Nanoseconds),
+        "us" => Ok(TimeUnit::Microseconds),
+        "ms" => Ok(TimeUnit::Milliseconds),
+        "s" => Ok(TimeUnit::Seconds),
+        "days" => Ok(TimeUnit::Days),
+        _ => Err(PyValueError::new_err(format!(
+            "Expected unit 'ns', 'us', 'ms', 's', or 'days', got '{unit}'"
+        ))),
+    }
 }
