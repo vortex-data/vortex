@@ -194,19 +194,29 @@ impl Array<FixedSizeBinary> {
     /// Creates a fixed-size binary array of `len` rows from `values`, which hold `byte_width`
     /// bytes per row.
     ///
+    /// If `values` is not already aligned to [`Self::required_alignment`], it is copied into an
+    /// aligned buffer; when its pointer already satisfies the alignment, no copy is made. Use
+    /// [`Self::try_new_handle`] to reject misaligned buffers without copying.
+    ///
     /// The length is explicit because a zero `byte_width` has no bytes to count rows by, as with
     /// a [`FixedSizeListArray`](crate::arrays::FixedSizeListArray) whose list size is zero.
     ///
     /// # Errors
     ///
-    /// Returns an error if `values` does not hold `len * byte_width` bytes, is not aligned to
-    /// [`Self::required_alignment`], or the validity has the wrong length.
+    /// Returns an error if `values` does not hold `len * byte_width` bytes, or the validity has
+    /// the wrong length.
     pub fn try_new(
         values: ByteBuffer,
         byte_width: u32,
         validity: Validity,
         len: usize,
     ) -> VortexResult<Self> {
+        let required = Self::required_alignment(byte_width);
+        let values = if values.alignment() >= required {
+            values
+        } else {
+            values.aligned(required)
+        };
         Self::try_new_handle(BufferHandle::new_host(values), byte_width, validity, len)
     }
 

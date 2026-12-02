@@ -16,7 +16,9 @@ use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::ConstantArray;
 use crate::arrays::FixedSizeBinaryArray;
+use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::assert_arrays_eq;
+use crate::buffer::BufferHandle;
 use crate::compute::conformance::filter::test_filter_conformance;
 use crate::compute::conformance::mask::test_mask_conformance;
 use crate::compute::conformance::take::test_take_conformance;
@@ -40,9 +42,9 @@ fn nullable_array() -> FixedSizeBinaryArray {
     FixedSizeBinaryArray::try_new(ByteBuffer::copy_from(b"abcd"), 2, Validity::NonNullable, 3),
     "FixedSizeBinary values must contain 2 bytes per row"
 )]
-#[case::misaligned_buffer(
-    FixedSizeBinaryArray::try_new(
-        ByteBuffer::copy_from(b"abcdef").slice_unaligned(1..5),
+#[case::misaligned_buffer_handle(
+    FixedSizeBinaryArray::try_new_handle(
+        BufferHandle::new_host(ByteBuffer::copy_from(b"abcdef").slice_unaligned(1..5)),
         2,
         Validity::NonNullable,
         2,
@@ -97,6 +99,17 @@ fn required_alignment_matches_width(#[case] byte_width: u32, #[case] expected: A
         FixedSizeBinaryArray::required_alignment(byte_width),
         expected
     );
+}
+
+#[test]
+fn try_new_aligns_misaligned_host_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let misaligned = ByteBuffer::copy_from(b"abcdef").slice_unaligned(1..5);
+    let array = FixedSizeBinaryArray::try_new(misaligned, 2, Validity::NonNullable, 2)?;
+    assert!(array.buffer_handle().is_aligned_to(Alignment::new(2)));
+    let expected = FixedSizeBinaryArray::from_iter([b"bc", b"de"], 2);
+    assert_arrays_eq!(array, expected, &mut ctx);
+    Ok(())
 }
 
 #[test]
