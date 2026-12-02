@@ -204,7 +204,7 @@ impl ScalarFnVTable for Zip {
 
         let mask = mask_array
             .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx);
+            .to_mask_fill_null_false(ctx)?;
 
         let return_dtype = zip_return_dtype(if_true.dtype(), if_false.dtype())?;
 
@@ -447,6 +447,7 @@ mod tests {
     use vortex_array::Columnar;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
@@ -461,6 +462,7 @@ mod tests {
     use vortex_array::builders::ArrayBuilder;
     use vortex_array::builders::BufferGrowthStrategy;
     use vortex_array::builders::VarBinViewBuilder;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -515,6 +517,26 @@ mod tests {
         let expected = buffer![10, 2, 3, 40, 5].into_array();
 
         assert_arrays_eq!(result, expected, &mut ctx);
+    }
+
+    #[test]
+    fn test_zip_reports_failing_lazy_condition_validity() -> VortexResult<()> {
+        let null_to_non_nullable = BoolArray::from_iter([Some(true), None])
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let condition = BoolArray::from_iter([true, true])
+            .into_array()
+            .mask(null_to_non_nullable)?;
+        let if_true = ConstantArray::new(1i32, 2).into_array();
+        let if_false = ConstantArray::new(2i32, 2).into_array();
+        let result = condition.zip(if_true, if_false)?;
+
+        assert!(
+            result
+                .execute::<Canonical>(&mut SESSION.create_execution_ctx())
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]
