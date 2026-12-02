@@ -530,8 +530,6 @@ mod tests {
     use vortex_array::dtype::UnionVariants;
     use vortex_array::dtype::extension::ExtDTypeRef;
     use vortex_array::dtype::extension::ForeignExtDType;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::EmptyOptions;
     use vortex_array::scalar_fn::ScalarFnId;
@@ -576,6 +574,7 @@ mod tests {
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
     static F64_EXT_ID: CachedId = CachedId::new("test.f64_ext");
     static NESTED_EXT_ID: CachedId = CachedId::new("test.nested_f64_ext");
+    static I32_EXT_ID: CachedId = CachedId::new("test.i32_ext");
 
     fn f64_ext(n: Nullability) -> ExtDTypeRef {
         ForeignExtDType::from_parts(*F64_EXT_ID, vec![], DType::Primitive(PType::F64, n))
@@ -585,6 +584,11 @@ mod tests {
     fn nested_ext(n: Nullability) -> ExtDTypeRef {
         ForeignExtDType::from_parts(*NESTED_EXT_ID, vec![], DType::Extension(f64_ext(n)))
             .vortex_expect("valid nested f64 ext dtype")
+    }
+
+    fn i32_ext(n: Nullability) -> ExtDTypeRef {
+        ForeignExtDType::from_parts(*I32_EXT_ID, vec![], DType::Primitive(PType::I32, n))
+            .vortex_expect("valid i32 ext dtype")
     }
 
     fn ext_f64(v: f64, n: Nullability) -> Scalar {
@@ -627,10 +631,7 @@ mod tests {
                 ("d", DType::Decimal(DecimalDType::new(10, 2), NonNullable)),
                 ("e_f", DType::Extension(f64_ext(NonNullable))),
                 ("e_nested", DType::Extension(nested_ext(NonNullable))),
-                (
-                    "e_d",
-                    DType::Extension(Date::new(TimeUnit::Days, NonNullable).erased()),
-                ),
+                ("e_d", DType::Extension(i32_ext(NonNullable))),
                 ("n", nested_struct_dtype()),
             ]),
             NonNullable,
@@ -1064,14 +1065,11 @@ mod tests {
             None
         );
 
-        // Integer-backed extensions (Date) cannot hold NaNs and still rewrite unguarded.
-        let date_lit = Scalar::try_extension_ref(
-            Date::new(TimeUnit::Days, NonNullable).erased(),
-            Scalar::from(10i32),
-        )?;
+        // Integer-backed extensions cannot hold NaNs and still rewrite unguarded.
+        let int_ext_lit = Scalar::try_extension_ref(i32_ext(NonNullable), Scalar::from(10i32))?;
         assert_eq!(
-            falsify(&gt(col("e_d"), lit(date_lit.clone())))?,
-            bind_opt(Some(lt_eq(stat(col("e_d"), Stat::Max), lit(date_lit))))?
+            falsify(&gt(col("e_d"), lit(int_ext_lit.clone())))?,
+            bind_opt(Some(lt_eq(stat(col("e_d"), Stat::Max), lit(int_ext_lit))))?
         );
         // Casting an integer to float has a float target dtype, but its source cannot contain NaN.
         let int_expr = gt(cast(col("a"), f64_dtype.clone()), lit(5.0f64));

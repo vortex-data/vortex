@@ -34,8 +34,6 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::extension::ExtDTypeRef;
 use vortex_array::dtype::extension::ForeignExtDType;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -64,6 +62,8 @@ use vortex_expr::stats::bind::bind_stats;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::between::BetweenOptions;
 use crate::between::StrictComparison;
@@ -79,6 +79,7 @@ use crate::list_contains::PreparedSetData;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     crate::initialize(&session);
+    vortex_temporal::initialize(&session);
     session
 });
 static F64_EXT_ID: CachedId = CachedId::new("test.f64_ext");
