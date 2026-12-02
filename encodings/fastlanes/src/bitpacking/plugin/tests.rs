@@ -7,6 +7,7 @@ use prost::Message;
 use rstest::rstest;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayDeserialization;
+use vortex_array::ArrayId;
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
@@ -39,10 +40,11 @@ use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
-use super::BitPackedPatchedPlugin;
 use super::BitPackedPlugin;
 use super::bitpacked_v1_id;
 use super::bitpacked_v2_id;
+use super::deserialize_bitpacked;
+use super::deserialize_with_external_patches;
 use super::v1::BitPackedMetadata;
 use super::v2::BitPackedV2Metadata;
 use crate::BitPacked;
@@ -56,7 +58,7 @@ use crate::bitpack_compress::bitpack_encode_blocked;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
-    session.arrays().register(BitPackedPatchedPlugin);
+    session.arrays().register(BitPackedPlugin);
     session
 });
 
@@ -84,7 +86,7 @@ fn test_decode_bitpacked_patches() -> VortexResult<()> {
         .map(BufferHandle::new_host)
         .collect::<Vec<_>>();
 
-    let deserialized = BitPackedPatchedPlugin.deserialize(
+    let deserialized = deserialize_with_external_patches(
         ArrayDeserialization::new(
             bitpacked_v1_id(),
             array.dtype(),
@@ -139,7 +141,7 @@ fn bitpacked_without_patches_stays_bitpacked() -> VortexResult<()> {
         .map(BufferHandle::new_host)
         .collect::<Vec<_>>();
 
-    let deserialized = BitPackedPatchedPlugin.deserialize(
+    let deserialized = deserialize_with_external_patches(
         ArrayDeserialization::new(
             bitpacked_v1_id(),
             array.dtype(),
@@ -174,7 +176,7 @@ fn primitive_array_returns_error() -> VortexResult<()> {
         .map(BufferHandle::new_host)
         .collect::<Vec<_>>();
 
-    let result = BitPackedPatchedPlugin.deserialize(
+    let result = deserialize_with_external_patches(
         ArrayDeserialization::new(
             bitpacked_v1_id(),
             array.dtype(),
@@ -188,16 +190,52 @@ fn primitive_array_returns_error() -> VortexResult<()> {
 
     assert!(
         result.is_err(),
-        "Expected error when deserializing PrimitiveArray with BitPackedPatchedPlugin"
+        "Expected error when deserializing PrimitiveArray with external patches"
     );
 
     Ok(())
 }
 
+/// Reads and writes the BitPacked wire format without externalizing patches, whatever
+/// [`use_experimental_patches`](vortex_array::arrays::patched::use_experimental_patches) says, so
+/// the format tests check the format alone.
+#[derive(Debug)]
+struct PlainBitPackedPlugin;
+
+impl ArrayPlugin for PlainBitPackedPlugin {
+    fn id(&self) -> ArrayId {
+        BitPackedPlugin.id()
+    }
+
+    fn read_ids(&self) -> Vec<ArrayId> {
+        BitPackedPlugin.read_ids()
+    }
+
+    fn write_ids(&self) -> Vec<ArrayId> {
+        BitPackedPlugin.write_ids()
+    }
+
+    fn serialize(
+        &self,
+        array: &ArrayRef,
+        session: &VortexSession,
+    ) -> VortexResult<Option<ArraySerialization>> {
+        BitPackedPlugin.serialize(array, session)
+    }
+
+    fn deserialize(
+        &self,
+        parts: ArrayDeserialization<'_>,
+        session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
+        deserialize_bitpacked(parts, session)
+    }
+}
+
 static PLUGIN_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     crate::initialize(&session);
-    session.arrays().register(BitPackedPlugin);
+    session.arrays().register(PlainBitPackedPlugin);
     session
 });
 
@@ -662,7 +700,7 @@ fn test_decode_blocked_bitpacked_patches() -> VortexResult<()> {
     assert_eq!(serialization.serialized_id, bitpacked_v2_id());
     let buffers = buffer_handles(&serialization);
 
-    let deserialized = BitPackedPatchedPlugin.deserialize(
+    let deserialized = deserialize_with_external_patches(
         ArrayDeserialization::new(
             bitpacked_v2_id(),
             array.dtype(),
