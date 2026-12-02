@@ -774,17 +774,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ inputs.ref }}
-      - *activate-cuda-pixi
       - name: Build and run cuDF dictionary header tests
+        # The GPU image bakes the vortex-cuda Pixi environment into /opt/cudf.
         run: |
           nvidia-smi
-          cmake -S vortex-cuda/ffi/tests -B build/cudf-header -G Ninja \
-            -DVORTEX_CUDF_BUILD_TESTS=ON \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$CUDA_HOME" \
-            -DCMAKE_CUDA_ARCHITECTURES=native
-          cmake --build build/cudf-header --parallel 4
-          ctest --test-dir build/cudf-header --output-on-failure --no-tests=error --verbose
+          pixi run --no-install --manifest-path /opt/cudf/pixi.toml bash -euo pipefail -c '
+            cmake -S vortex-cuda/ffi/tests -B build/cudf-header -G Ninja \
+              -DVORTEX_CUDF_BUILD_TESTS=ON \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_PREFIX_PATH="$CONDA_PREFIX" \
+              -DCMAKE_CUDA_ARCHITECTURES=native
+            cmake --build build/cudf-header --parallel 4
+            ctest --test-dir build/cudf-header --output-on-failure --no-tests=error --verbose
+          '
 
   # Keep `needs` in sync with every job above so any nightly failure opens or updates the issue.
   notify-nightly-failure:

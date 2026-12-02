@@ -2,34 +2,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-source_cuda_pixi_env() {
-  local activation exports tool cudart key delimiter
-  activation=$(pixi shell-hook --as-is --json --manifest-path /opt/cudf/pixi.toml) || return
-  # The CUDA prefix has no Python. Preserve the runner's Python environment for PyO3 and uv.
-  activation=$(jq -ce '.environment_variables | .CUDA_HOME = .CONDA_PREFIX | .CUDA_PATH = .CUDA_HOME
-    | del(.CONDA_PREFIX, .CONDA_DEFAULT_ENV, .CONDA_SHLVL)' <<< "$activation") || return
-  exports=$(jq -er 'to_entries[] | "export \(.key)=\(.value | @sh)"' <<< "$activation") || return
-  eval "$exports" || return
+export CUDA_HOME=/opt/cudf/.pixi/envs/default
+export CUDA_PATH="$CUDA_HOME"
+if [[ ! -x "$CUDA_HOME/bin/nvcc" || ! -x "$CUDA_HOME/bin/compute-sanitizer" ]]; then
+  echo "Missing nvcc or compute-sanitizer in $CUDA_HOME/bin" >&2
+  return 1
+fi
 
-  for tool in nvcc compute-sanitizer; do
-    if [[ ! -x "$CUDA_HOME/bin/$tool" ]]; then
-      echo "GPU runner image is missing $CUDA_HOME/bin/$tool" >&2
-      return 1
-    fi
-  done
+# Don't put Pixi's cc on Cargo's PATH: host Python must link with the host libc.
+# nvcc locates nvcc.profile relative to its invocation path, so it needs an exec, not a symlink.
+cuda_bin=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vortex-cuda.XXXXXXXX") || return
+printf '%s\n' '#!/bin/sh' 'exec "$CUDA_HOME/bin/nvcc" "$@"' > "$cuda_bin/nvcc"
+chmod +x "$cuda_bin/nvcc"
+ln -s "$CUDA_HOME/bin/compute-sanitizer" "$cuda_bin/compute-sanitizer"
+export PATH="$cuda_bin:$PATH"
 
-  # Expose CUDA runtime libraries, not Pixi's libcudf or Arrow in place of a Python wheel's.
-  cudart=$(realpath -e "$CUDA_HOME/lib/libcudart.so") || return
-  export LD_LIBRARY_PATH="${cudart%/*}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Use CUDA's runtime directory without overriding a Python wheel's libcudf or Arrow.
+cudart=$(realpath -e "$CUDA_HOME/lib/libcudart.so") || return
+export LD_LIBRARY_PATH="${cudart%/*}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-  # Actions starts a new process for each step, including steps inside composite actions.
-  if [[ -n ${GITHUB_ENV:-} ]]; then
-    echo "$CUDA_HOME/bin" >> "$GITHUB_PATH"
-    delimiter=$(cat /proc/sys/kernel/random/uuid)
-    while IFS= read -r key; do
-      printf '%s<<%s\n%s\n%s\n' "$key" "$delimiter" "${!key}" "$delimiter"
-    done < <(jq -r 'del(.PATH) | keys[]' <<< "$activation"; echo LD_LIBRARY_PATH) >> "$GITHUB_ENV"
-  fi
-}
-
-source_cuda_pixi_env
+if [[ -n ${GITHUB_ENV:-} ]]; then
+  echo "$cuda_bin" >> "$GITHUB_PATH"
+  printf '%s\n' "CUDA_HOME=$CUDA_HOME" "CUDA_PATH=$CUDA_PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+fi
