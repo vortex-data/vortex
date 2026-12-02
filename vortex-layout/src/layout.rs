@@ -486,9 +486,9 @@ impl dyn DynLayout + '_ {
     /// from materializing a child, and returns it.
     ///
     /// Unlike [`Self::children`] and [`Self::depth_first_traversal`], the walk caches no layout, so
-    /// a walk over the layout of a cached footer does not grow the footer. It does not materialize
-    /// a leaf of a layout read from a file: it takes the leaf's segment IDs from the file and does
-    /// not validate the leaf's metadata.
+    /// a walk over the layout of a cached footer does not grow the footer. For a layout read from a
+    /// file, the walk takes the segment IDs of each leaf without deserializing or validating the
+    /// leaf, so it does not detect a corrupt leaf.
     pub fn visit_layouts(
         &self,
         mut visit: impl FnMut(&[LayoutChildType], &[SegmentId]) -> VortexResult<()>,
