@@ -18,8 +18,8 @@ use crate::change_time_unit::ChangeTimeUnit;
 use crate::change_time_unit::ChangeTimeUnitOptions;
 use crate::convert_time_zone::ConvertTimeZone;
 use crate::convert_time_zone::ConvertTimeZoneOptions;
-use crate::date_to_timestamp::DateToTimestamp;
-use crate::date_to_timestamp::DateToTimestampOptions;
+use crate::date_at_midnight::DateAtMidnight;
+use crate::date_at_midnight::DateAtMidnightOptions;
 use crate::datetime::TemporalRounding;
 use crate::datetime::TimeUnit;
 use crate::replace_time_zone::ReplaceTimeZone;
@@ -33,7 +33,7 @@ use crate::timestamp_to_time::TimestampToTime;
 /// [`TemporalRounding`]. For example, `change_time_unit(ts, TimeUnit::Milliseconds,
 /// TemporalRounding::Floor)` converts a `Timestamp(Nanoseconds)` into a
 /// `Timestamp(Milliseconds)` in the same time zone. A [`Time`] fails if rounding reaches midnight;
-/// use [`date_to_timestamp`] to change a [`Date`] into a [`Timestamp`].
+/// use [`date_at_midnight`] to change a [`Date`] into a [`Timestamp`].
 ///
 /// [`Date`]: crate::datetime::Date
 /// [`Time`]: crate::datetime::Time
@@ -49,14 +49,14 @@ pub fn change_time_unit(
 /// Convert a [`Date`] to an unzoned [`Timestamp`] at midnight in the requested unit.
 ///
 /// Unlike [`change_time_unit`], this changes the logical type from [`Date`] to [`Timestamp`]. For
-/// example, `date_to_timestamp(date, TimeUnit::Milliseconds)` maps `Date(Days)` value `1` to
+/// example, `date_at_midnight(date, TimeUnit::Milliseconds)` maps `Date(Days)` value `1` to
 /// `Timestamp(Milliseconds)` value `86_400_000`. Date values in milliseconds **must** represent
 /// whole days, and counts that overflow `i64` fail at execution.
 ///
 /// [`Date`]: crate::datetime::Date
 /// [`Timestamp`]: crate::datetime::Timestamp
-pub fn date_to_timestamp(input: Expression, unit: TimeUnit) -> Expression {
-    DateToTimestamp.new_expr(DateToTimestampOptions { unit }, [input])
+pub fn date_at_midnight(input: Expression, unit: TimeUnit) -> Expression {
+    DateAtMidnight.new_expr(DateAtMidnightOptions { unit }, [input])
 }
 
 /// Change the time zone of a zoned [`Timestamp`] while keeping its instant unchanged.

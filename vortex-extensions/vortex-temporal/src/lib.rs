@@ -12,7 +12,7 @@
 pub mod arrays;
 pub mod change_time_unit;
 pub mod convert_time_zone;
-pub mod date_to_timestamp;
+pub mod date_at_midnight;
 pub mod datetime;
 pub mod expr;
 pub mod replace_time_zone;
@@ -45,7 +45,7 @@ pub fn initialize(session: &VortexSession) {
 
     session.register_scalar_fn(change_time_unit::ChangeTimeUnit);
     session.register_scalar_fn(convert_time_zone::ConvertTimeZone);
-    session.register_scalar_fn(date_to_timestamp::DateToTimestamp);
+    session.register_scalar_fn(date_at_midnight::DateAtMidnight);
     session.register_scalar_fn(replace_time_zone::ReplaceTimeZone);
     session.register_scalar_fn(timestamp_to_date::TimestampToDate);
     session.register_scalar_fn(timestamp_to_time::TimestampToTime);

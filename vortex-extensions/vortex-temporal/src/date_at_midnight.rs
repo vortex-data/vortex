@@ -31,30 +31,30 @@ use crate::datetime::TimeUnit;
 use crate::datetime::Timestamp;
 use crate::datetime::map_counts;
 
-/// Options for [`DateToTimestamp`].
+/// Options for [`DateAtMidnight`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DateToTimestampOptions {
+pub struct DateAtMidnightOptions {
     /// The unit of the target timestamp.
     pub unit: TimeUnit,
 }
 
-impl fmt::Display for DateToTimestampOptions {
+impl fmt::Display for DateAtMidnightOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "unit={}", self.unit)
     }
 }
 
-/// Convert a [`Date`](crate::datetime::Date) to an unzoned [`Timestamp`] at the start of the day.
+/// Convert a [`Date`](crate::datetime::Date) to an unzoned [`Timestamp`] at midnight.
 ///
-/// See [`date_to_timestamp`](crate::expr::date_to_timestamp) for the contract.
+/// See [`date_at_midnight`](crate::expr::date_at_midnight) for the contract.
 #[derive(Clone)]
-pub struct DateToTimestamp;
+pub struct DateAtMidnight;
 
-impl ScalarFnVTable for DateToTimestamp {
-    type Options = DateToTimestampOptions;
+impl ScalarFnVTable for DateAtMidnight {
+    type Options = DateAtMidnightOptions;
 
     fn id(&self) -> ScalarFnId {
-        static ID: CachedId = CachedId::new("vortex.date_to_timestamp");
+        static ID: CachedId = CachedId::new("vortex.date_at_midnight");
         *ID
     }
 
@@ -69,7 +69,7 @@ impl ScalarFnVTable for DateToTimestamp {
     ) -> VortexResult<Self::Options> {
         vortex_ensure_eq!(metadata.len(), 1, "Expected one target-unit byte");
 
-        Ok(DateToTimestampOptions {
+        Ok(DateAtMidnightOptions {
             unit: TimeUnit::try_from(metadata[0])?,
         })
     }
@@ -176,12 +176,12 @@ mod tests {
     use vortex_expr::proto::ExprSerializeProtoExt;
     use vortex_expr::root;
 
-    use super::DateToTimestamp;
-    use super::DateToTimestampOptions;
+    use super::DateAtMidnight;
+    use super::DateAtMidnightOptions;
     use crate::datetime::Date;
     use crate::datetime::TimeUnit;
     use crate::datetime::Timestamp;
-    use crate::expr::date_to_timestamp;
+    use crate::expr::date_at_midnight;
     use crate::expr::timestamp_to_date;
     use crate::tests::common::SESSION;
     use crate::tests::common::primitive_array;
@@ -198,7 +198,7 @@ mod tests {
         }
     }
 
-    fn check_date_to_timestamp_roundtrip(tc: &TestCase) -> VortexResult<()> {
+    fn check_date_at_midnight_roundtrip(tc: &TestCase) -> VortexResult<()> {
         const TARGET_UNITS: [TimeUnit; 4] = [
             TimeUnit::Nanoseconds,
             TimeUnit::Microseconds,
@@ -279,7 +279,7 @@ mod tests {
             Date::new(TimeUnit::Days, nullability).erased(),
             primitive_array(&day_counts, nullability),
         )?;
-        let operation = date_to_timestamp(root(), unit);
+        let operation = date_at_midnight(root(), unit);
         let operation = Expression::from_proto(&operation.serialize_proto()?, &SESSION)?;
         let to_date =
             Expression::from_proto(&timestamp_to_date(root()).serialize_proto()?, &SESSION)?;
@@ -303,8 +303,8 @@ mod tests {
     }
 
     #[hegel::test(test_cases = 100, print_blob = true)]
-    fn test_date_to_timestamp_roundtrips_normalized_days(tc: TestCase) {
-        check_date_to_timestamp_roundtrip(&tc)
+    fn test_date_at_midnight_roundtrips_normalized_days(tc: TestCase) {
+        check_date_at_midnight_roundtrip(&tc)
             .vortex_expect("date conversion must preserve normalized whole-day counts");
     }
 
@@ -332,14 +332,14 @@ mod tests {
         false
     )]
     #[case::wrong_arity(vec![], TimeUnit::Milliseconds, false)]
-    fn test_date_to_timestamp_supports(
+    fn test_date_at_midnight_supports(
         #[case] args: Vec<DType>,
         #[case] unit: TimeUnit,
         #[case] supported: bool,
     ) {
         assert_eq!(
             SESSION.kernels().supports(
-                &DateToTimestamp.bind(DateToTimestampOptions { unit }),
+                &DateAtMidnight.bind(DateAtMidnightOptions { unit }),
                 &args,
             ),
             supported
@@ -347,13 +347,13 @@ mod tests {
     }
 
     #[test]
-    fn test_date_to_timestamp_rejects_fractional_millisecond_days() -> VortexResult<()> {
+    fn test_date_at_midnight_rejects_fractional_millisecond_days() -> VortexResult<()> {
         let input = ExtensionArray::try_new(
             Date::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
             buffer![1i64].into_array(),
         )?
         .into_array();
-        let operation = date_to_timestamp(root(), TimeUnit::Seconds);
+        let operation = date_at_midnight(root(), TimeUnit::Seconds);
 
         assert_execution_paths(
             &[input],
@@ -366,13 +366,13 @@ mod tests {
     }
 
     #[test]
-    fn test_date_to_timestamp_rejects_target_unit_overflow() -> VortexResult<()> {
+    fn test_date_at_midnight_rejects_target_unit_overflow() -> VortexResult<()> {
         let input = ExtensionArray::try_new(
             Date::new(TimeUnit::Days, Nullability::NonNullable).erased(),
             buffer![i32::MAX].into_array(),
         )?
         .into_array();
-        let operation = date_to_timestamp(root(), TimeUnit::Nanoseconds);
+        let operation = date_at_midnight(root(), TimeUnit::Nanoseconds);
 
         assert_execution_paths(
             &[input],

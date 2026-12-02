@@ -90,7 +90,7 @@ BUILDERS: dict[str, Callable[[], Expr]] = {
     "list_length": lambda: ve.list_length(ve.column("scores")),
     "list_sum": lambda: ve.list_sum(ve.column("scores")),
     "change_time_unit": lambda: ve.change_time_unit(ve.column("ts"), "ms"),
-    "date_to_timestamp": lambda: ve.date_to_timestamp(ve.column("date"), "ms"),
+    "date_at_midnight": lambda: ve.date_at_midnight(ve.column("date"), "ms"),
     "list_sum_nans": lambda: ve.list_sum(ve.column("scores"), skip_nans=False),
     "case_when": lambda: ve.case_when([(ve.gt(ve.column("age"), 30), "old")], else_value="young"),
     "case_when_no_else": lambda: ve.case_when([(ve.gt(ve.column("age"), 30), "old")]),
@@ -128,16 +128,16 @@ def test_variant_get_rejects_bad_path() -> None:
 
 def test_temporal_expressions_reject_unknown_options() -> None:
     with pytest.raises(ValueError, match="unit"):
-        ve.date_to_timestamp(ve.column("date"), "fortnight")  # ty: ignore[invalid-argument-type]
+        ve.date_at_midnight(ve.column("date"), "fortnight")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="unit"):
-        ve.date_to_timestamp(ve.column("date"), "days")  # ty: ignore[invalid-argument-type]
+        ve.date_at_midnight(ve.column("date"), "days")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="rounding"):
         ve.change_time_unit(ve.column("ts"), "ms", rounding="nearest")  # ty: ignore[invalid-argument-type]
 
 
 def test_temporal_expression_execution() -> None:
     dates = vx.array(pa.array([0, 1, None], type=pa.date32()))
-    timestamps = dates.apply(ve.date_to_timestamp(ve.root(), "ms")).to_arrow_array()
+    timestamps = dates.apply(ve.date_at_midnight(ve.root(), "ms")).to_arrow_array()
     assert timestamps.type == pa.timestamp("ms")
     assert timestamps.cast(pa.int64()).to_pylist() == [0, 86_400_000, None]
 

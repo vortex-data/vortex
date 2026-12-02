@@ -101,7 +101,7 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
 
     // Temporal
     m.add_function(wrap_pyfunction!(change_time_unit, &m)?)?;
-    m.add_function(wrap_pyfunction!(date_to_timestamp, &m)?)?;
+    m.add_function(wrap_pyfunction!(date_at_midnight, &m)?)?;
     m.add_function(wrap_pyfunction!(replace_time_zone, &m)?)?;
 
     // Conditionals and misc
@@ -1566,20 +1566,20 @@ pub fn change_time_unit(child: PyIntoExpr, unit: &str, rounding: &str) -> PyResu
     })
 }
 
-/// Convert a date expression to an unzoned timestamp at the start of each day.
+/// Convert a date expression to an unzoned timestamp at midnight on each date.
 ///
 /// The unit accepts "ns", "us", "ms", or "s".
 #[pyfunction]
-pub fn date_to_timestamp(child: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
+pub fn date_at_midnight(child: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
     let unit = parse_temporal_time_unit(unit)?;
     if unit == TimeUnit::Days {
         return Err(PyValueError::new_err(
-            "Expected date_to_timestamp unit 'ns', 'us', 'ms', or 's', got 'days'",
+            "Expected date_at_midnight unit 'ns', 'us', 'ms', or 's', got 'days'",
         ));
     }
 
     Ok(PyExpr {
-        inner: expr::date_to_timestamp(child.into_inner(), unit),
+        inner: expr::date_at_midnight(child.into_inner(), unit),
     })
 }
 
