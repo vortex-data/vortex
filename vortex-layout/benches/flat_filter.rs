@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 use divan::Bencher;
-use mimalloc::MiMalloc;
 use futures::executor::block_on;
+use mimalloc::MiMalloc;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
