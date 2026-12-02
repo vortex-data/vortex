@@ -96,9 +96,6 @@ impl VTable for Dict {
         );
         let codes_dtype = DType::Primitive(codes_ptype, codes_nullable);
         args.children.child(0, args.dtype)?;
-        // A code is an index into the values, so codes of `codes_ptype` can address at most its
-        // maximum value plus one values. The reader decodes all values, so a larger row count
-        // would make it decode values that no code can reference.
         let values_row_count = args.children.child_row_count(0);
         vortex_ensure!(
             values_row_count <= codes_ptype.max_value_as_u64().saturating_add(1),
@@ -275,6 +272,20 @@ mod tests {
             dummy_child(DType::Primitive(PType::U32, Nullability::Nullable)),
         ],
         "DictLayout cannot have nullable codes when dtype is non-nullable",
+    )]
+    #[case::more_values_than_codes_can_address(
+        DictLayoutMetadata::new(PType::U8),
+        vec![
+            FlatLayout::new(
+                257,
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                SegmentId::from(0),
+                ReadContext::new([]),
+            )
+            .into_layout(),
+            dummy_child(DType::Primitive(PType::U8, Nullability::NonNullable)),
+        ],
+        "DictLayout has 257 values, more than u8 codes can address",
     )]
     fn test_build_rejects_invalid_metadata(
         #[case] metadata: DictLayoutMetadata,
