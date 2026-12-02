@@ -781,7 +781,7 @@ jobs:
           cmake -S vortex-cuda/ffi/tests -B build/cudf-header -G Ninja \
             -DVORTEX_CUDF_BUILD_TESTS=ON \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$CONDA_PREFIX" \
+            -DCMAKE_PREFIX_PATH="$CUDA_HOME" \
             -DCMAKE_CUDA_ARCHITECTURES=native
           cmake --build build/cudf-header --parallel 4
           ctest --test-dir build/cudf-header --output-on-failure --no-tests=error --verbose
