@@ -12070,6 +12070,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-file",
+ "vortex-fsst",
  "vortex-functions",
  "vortex-io",
  "vortex-mask",
@@ -12078,6 +12079,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-utils",
+ "vortex-zstd",
 ]
 
 [[package]]
