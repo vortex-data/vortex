@@ -3,7 +3,7 @@
 
 //! Benchmarks for filter evaluation on a flat layout that holds one block of strings.
 //!
-//! The predicate keeps null paths and the paths inside 16 subtrees, so it references the block
+//! The predicate keeps null paths and the paths inside four subtrees, so it references the block
 //! twice per subtree (`=` for the subtree root, `LIKE` for its descendants). The block is Zstd,
 //! which has no kernel for either function, so each reference needs the block decoded.
 
@@ -62,13 +62,13 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     session
 });
 
-const ROW_COUNT: usize = 1024;
+const ROW_COUNT: usize = 256;
 
 /// Paths in the block descend from this many roots.
 const ROOT_COUNT: usize = 32;
 
 /// One subtree is two references to the block.
-const SUBTREE_COUNT: usize = 16;
+const SUBTREE_COUNT: usize = 4;
 
 /// One path component: a timestamp and an identifier, 54 bytes.
 fn path_component(component_index: usize) -> String {
