@@ -426,6 +426,18 @@ impl SerializedArray {
 
         // Populate statistics from the serialized array.
         if let Some(stats) = self.flatbuffer().stats() {
+            // Callers compute `len - null_count`, so a count above the length means a corrupt
+            // file and must not reach the array.
+            for (stat, count) in [
+                (Stat::NullCount, stats.null_count()),
+                (Stat::NaNCount, stats.nan_count()),
+            ] {
+                if let Some(count) = count
+                    && !usize::try_from(count).is_ok_and(|count| count <= len)
+                {
+                    vortex_bail!("{stat} {count} exceeds array length {len}");
+                }
+            }
             let mut stats = StatsSet::from_flatbuffer(&stats, dtype, session)?;
             // Arrays with 0 or 1 elements are always (strict) sorted. Older writers could store
             // a sortedness hint that says otherwise, so the intrinsic fact takes precedence.
@@ -801,7 +813,9 @@ mod tests {
     use crate::VortexSessionExecute;
     use crate::arrays::Primitive;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::RunEnd;
     use crate::assert_arrays_eq;
+    use crate::scalar::ScalarValue;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -1129,6 +1143,39 @@ mod tests {
             "unexpected error: {err}"
         );
 
+        Ok(())
+    }
+
+    /// A corrupt file can store a null count larger than the array. Decoding must reject it
+    /// before a parent, here a `RunEnd` validating its ends, computes `len - null_count` (see
+    /// issue #12595).
+    #[test]
+    fn decode_rejects_null_count_exceeding_length() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ends = PrimitiveArray::from_iter([2u32, 5, 9]).into_array();
+        let values = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+        let array = RunEnd::try_new(ends.clone(), values, &mut ctx)?.into_array();
+        ends.statistics().clear(Stat::IsStrictSorted);
+        ends.statistics().set(
+            Stat::NullCount,
+            Precision::exact(ScalarValue::from(1000u64)),
+        );
+
+        let array_ctx = ArrayContext::empty();
+        let serialized = SerializedArray::try_from(serialize_blob(&array, &array_ctx, &SESSION)?)?;
+        let err = serialized
+            .decode(
+                array.dtype(),
+                array.len(),
+                &ReadContext::new(array_ctx.to_ids()),
+                &SESSION,
+            )
+            .expect_err("a null count above the array length must be rejected");
+        assert!(
+            err.to_string()
+                .contains("null_count 1000 exceeds array length 3"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 }
