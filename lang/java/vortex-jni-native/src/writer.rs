@@ -145,14 +145,10 @@ fn session_write_options(
         let compressor = BtrBlocksCompressorBuilder::from_session(session).with_compact();
         builder = builder.with_btrblocks_builder(compressor);
     }
-    let strategy = if content_defined_chunking {
-        builder
-            .with_data_strategy(ContentDefinedChunkingOptions::default())
-            .build()
-    } else {
-        builder.build()
-    };
-    options.with_strategy(strategy)
+    if content_defined_chunking {
+        builder = builder.with_content_defined_chunking(ContentDefinedChunkingOptions::default());
+    }
+    options.with_strategy(builder.build())
 }
 
 /// Native writer holding a write-task handle and a sender that Java pushes batches into.

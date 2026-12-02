@@ -632,7 +632,7 @@ mod test {
             .write_options()
             .with_strategy(
                 WriteStrategyBuilder::from_session(&session)
-                    .with_data_strategy(ContentDefinedChunkingOptions::default())
+                    .with_content_defined_chunking(ContentDefinedChunkingOptions::default())
                     .build(),
             )
             .write(

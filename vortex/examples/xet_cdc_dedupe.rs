@@ -113,17 +113,14 @@ async fn write_file(
     cdc: bool,
     rows: &[Row],
 ) -> VortexResult<(Vec<u8>, Vec<u64>)> {
-    let strategy = if cdc {
-        WriteStrategyBuilder::from_session(session)
-            .with_data_strategy(ContentDefinedChunkingOptions::default())
-            .build()
-    } else {
-        WriteStrategyBuilder::from_session(session).build()
-    };
+    let mut builder = WriteStrategyBuilder::from_session(session);
+    if cdc {
+        builder = builder.with_content_defined_chunking(ContentDefinedChunkingOptions::default());
+    }
     let mut buf = ByteBufferMut::empty();
     let summary = session
         .write_options()
-        .with_strategy(strategy)
+        .with_strategy(builder.build())
         .write(
             &mut buf,
             to_struct_array(rows)?.into_array().to_array_stream(),

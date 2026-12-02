@@ -32,6 +32,7 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::decimal::DecimalArrayExt;
 use vortex_array::arrays::extension::ExtensionArraySlotsExt;
 use vortex_array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
@@ -51,6 +52,7 @@ use vortex_array::match_each_integer_ptype;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_mask::Mask;
 
 /// One row's digest and the serialized width of its content in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,8 +114,8 @@ pub(super) fn row_digests(
         ]),
 
         Canonical::Bool(array) => {
-            let bits = array.clone().into_bit_buffer();
-            leaf_digests(len, &array.validity()?, ctx, |row, seed| {
+            let bits = array.to_bit_buffer();
+            leaf_digests(len, &BoolArrayExt::validity(array), ctx, |row, seed| {
                 (mix64(seed ^ u64::from(bits.value(row))), 1)
             })
         }
@@ -275,18 +277,39 @@ fn leaf_digests(
 ) -> VortexResult<Vec<RowDigest>> {
     // A non-nullable dtype serializes no validity marker at all.
     let marker_width = u64::from(validity.nullability() == Nullability::Nullable);
-    let mask = validity.execute_mask(len, ctx)?;
-    Ok((0..len)
-        .map(|row| {
-            let valid = mask.value(row);
-            let seed = mix64(u64::from(valid));
-            let (hash, width) = if valid { value(row, seed) } else { (seed, 0) };
-            RowDigest {
-                hash,
-                width: width + marker_width,
-            }
-        })
-        .collect())
+    let valid_seed = mix64(1);
+    let null_digest = RowDigest {
+        hash: mix64(0),
+        width: marker_width,
+    };
+    Ok(match validity.execute_mask(len, ctx)? {
+        Mask::AllTrue(_) => (0..len)
+            .map(|row| {
+                let (hash, width) = value(row, valid_seed);
+                RowDigest {
+                    hash,
+                    width: width + marker_width,
+                }
+            })
+            .collect(),
+        Mask::AllFalse(_) => vec![null_digest; len],
+        Mask::Values(mask) => mask
+            .bit_buffer()
+            .iter()
+            .enumerate()
+            .map(|(row, valid)| {
+                if valid {
+                    let (hash, width) = value(row, valid_seed);
+                    RowDigest {
+                        hash,
+                        width: width + marker_width,
+                    }
+                } else {
+                    null_digest
+                }
+            })
+            .collect(),
+    })
 }
 
 /// Digest fixed-width values stored back to back in `bytes`.

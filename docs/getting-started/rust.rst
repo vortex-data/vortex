@@ -49,8 +49,8 @@ VortexFileWriter knows how to write Vortex arrays to disk:
     :end-before: [write]
 
 To partition columns at content-defined chunk boundaries so edited dataset revisions deduplicate
-well on content-addressed stores (such as Hugging Face Xet), pass
-``ContentDefinedChunkingOptions`` to ``WriteStrategyBuilder::with_data_strategy``:
+well on content-addressed stores (such as Hugging Face Xet), configure the strategy builder with
+``WriteStrategyBuilder::with_content_defined_chunking``:
 
 .. literalinclude:: ../../vortex/src/lib.rs
     :language: rust

@@ -303,7 +303,11 @@ pub fn write<'py>(
     store: Option<AnyVortexStore>,
     edition: Option<&str>,
 ) -> PyVortexResult<()> {
-    write_inner(py, iter, path, store, edition, None)
+    PyVortexWriteOptions {
+        edition: edition.map(str::to_owned),
+        ..Default::default()
+    }
+    .write(py, iter, path, store)
 }
 
 /// Write a Vortex file to a caller-provided binary output stream.
@@ -329,9 +333,8 @@ fn write_to<'py>(
     edition: Option<String>,
 ) -> PyVortexResult<()> {
     PyVortexWriteOptions {
-        use_compact_encodings: false,
         edition,
-        content_defined_chunking: None,
+        ..Default::default()
     }
     .write_to(py, iter, output)
 }
@@ -343,6 +346,7 @@ fn write_to<'py>(
 ///
 /// :func:`vortex.io.write`.
 #[pyclass(name = "VortexWriteOptions", module = "io", frozen)]
+#[derive(Clone, Default)]
 pub(crate) struct PyVortexWriteOptions {
     use_compact_encodings: bool,
     edition: Option<String>,
@@ -354,11 +358,7 @@ impl PyVortexWriteOptions {
     /// Balance size, read-throughput, and read-latency.
     #[staticmethod]
     pub fn default() -> Self {
-        Self {
-            use_compact_encodings: false,
-            edition: None,
-            content_defined_chunking: None,
-        }
+        <Self as Default>::default()
     }
 
     /// Prioritize small size over read-throughput and read-latency.
@@ -392,8 +392,7 @@ impl PyVortexWriteOptions {
     pub fn compact() -> Self {
         Self {
             use_compact_encodings: true,
-            edition: None,
-            content_defined_chunking: None,
+            ..Default::default()
         }
     }
 
@@ -422,9 +421,8 @@ impl PyVortexWriteOptions {
         write_session(Some(&edition)).map_err(|error| PyValueError::new_err(error.to_string()))?;
 
         Ok(Self {
-            use_compact_encodings: self.use_compact_encodings,
             edition: Some(edition),
-            content_defined_chunking: self.content_defined_chunking.clone(),
+            ..self.clone()
         })
     }
 
@@ -479,9 +477,8 @@ impl PyVortexWriteOptions {
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
 
         Ok(Self {
-            use_compact_encodings: self.use_compact_encodings,
-            edition: self.edition.clone(),
             content_defined_chunking: Some(options),
+            ..self.clone()
         })
     }
 
@@ -528,7 +525,48 @@ impl PyVortexWriteOptions {
         path: &str,
         store: Option<AnyVortexStore>,
     ) -> PyVortexResult<()> {
-        write_inner(py, iter, path, store, self.edition.as_deref(), Some(self))
+        let session = write_session(self.edition.as_deref())?;
+        let resolved = resolve_store(path, store.map(|x| x.into_inner()))?;
+        let input = WriteInput::validate(iter)?;
+
+        let writer = py.detach(|| {
+            current_runtime().block_on(async move {
+                match resolved {
+                    ResolvedStore::ObjectStore(store, path) => VortexResult::Ok(
+                        OpenWriter::ObjectStore(ObjectStoreWrite::new(store, &path).await?),
+                    ),
+                    ResolvedStore::Path(path) => VortexResult::Ok(OpenWriter::File(
+                        FileWrite::create(path, current_runtime().handle()).await?,
+                    )),
+                }
+            })
+        })?;
+
+        let array_iter = input.into_array_iter(py)?;
+
+        py.detach(|| {
+            let write_options = self.write_options(&session);
+
+            current_runtime().block_on(async move {
+                match writer {
+                    OpenWriter::ObjectStore(mut store) => {
+                        write_options
+                            .write(&mut store, array_iter.into_array_stream())
+                            .await?;
+                        store.shutdown().await?;
+                    }
+                    OpenWriter::File(mut file) => {
+                        write_options
+                            .write(&mut file, array_iter.into_array_stream())
+                            .await?;
+                        file.shutdown().await?;
+                    }
+                }
+                VortexResult::Ok(())
+            })
+        })?;
+
+        Ok(())
     }
 
     /// Write a Vortex file to a binary output stream with these options.
@@ -565,78 +603,26 @@ impl PyVortexWriteOptions {
 
 impl PyVortexWriteOptions {
     fn write_options(&self, session: &VortexSession) -> VortexWriteOptions {
-        let mut compressor = BtrBlocksCompressorBuilder::from_session(session);
-        if self.use_compact_encodings {
-            compressor = compressor.with_compact();
+        let options = session.write_options();
+        if !self.use_compact_encodings && self.content_defined_chunking.is_none() {
+            return options;
         }
-        let builder =
-            WriteStrategyBuilder::from_session(session).with_btrblocks_builder(compressor);
-        let strategy = match &self.content_defined_chunking {
-            Some(cdc) => builder.with_data_strategy(cdc.clone()).build(),
-            None => builder.build(),
-        };
-        session.write_options().with_strategy(strategy)
+        let mut builder = WriteStrategyBuilder::from_session(session);
+        if self.use_compact_encodings {
+            builder = builder.with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(session).with_compact(),
+            );
+        }
+        if let Some(cdc) = self.content_defined_chunking {
+            builder = builder.with_content_defined_chunking(cdc);
+        }
+        options.with_strategy(builder.build())
     }
 }
 
 enum OpenWriter {
     ObjectStore(ObjectStoreWrite),
     File(FileWrite),
-}
-
-fn write_inner<'py>(
-    py: Python<'py>,
-    iter: &Bound<'py, PyAny>,
-    path: &str,
-    store: Option<AnyVortexStore>,
-    edition: Option<&str>,
-    options: Option<&PyVortexWriteOptions>,
-) -> PyVortexResult<()> {
-    let session = write_session(edition)?;
-    let resolved = resolve_store(path, store.map(|x| x.into_inner()))?;
-    let input = WriteInput::validate(iter)?;
-
-    let writer = py.detach(|| {
-        current_runtime().block_on(async move {
-            match resolved {
-                ResolvedStore::ObjectStore(store, path) => VortexResult::Ok(
-                    OpenWriter::ObjectStore(ObjectStoreWrite::new(store, &path).await?),
-                ),
-                ResolvedStore::Path(path) => VortexResult::Ok(OpenWriter::File(
-                    FileWrite::create(path, current_runtime().handle()).await?,
-                )),
-            }
-        })
-    })?;
-
-    let array_iter = input.into_array_iter(py)?;
-
-    py.detach(|| {
-        let write_options = match options {
-            Some(options) => options.write_options(&session),
-            None => session.write_options(),
-        };
-
-        current_runtime().block_on(async move {
-            match writer {
-                OpenWriter::ObjectStore(mut store) => {
-                    write_options
-                        .write(&mut store, array_iter.into_array_stream())
-                        .await?;
-                    store.shutdown().await?;
-                }
-                OpenWriter::File(mut file) => {
-                    write_options
-                        .write(&mut file, array_iter.into_array_stream())
-                        .await?;
-                    file.shutdown().await?;
-                }
-            }
-            VortexResult::Ok(())
-        })
-    })?;
-
-    Ok(())
 }
 
 /// Validated write input whose stream ownership is deferred until the output writer is open.

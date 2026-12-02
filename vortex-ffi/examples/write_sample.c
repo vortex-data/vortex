@@ -3,12 +3,11 @@
 #include "vortex.h"
 #include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 
 #define SAMPLE_ROWS 200
 
 const char *usage = "Write a sample 200 rows .vortex file\n"
-                    "Usage: write_sample <output file path> [--cdc]\n";
+                    "Usage: write_sample <output file path>\n";
 
 // StructArray { age=u8, height=u16? }
 const vx_dtype *sample_dtype(void) {
@@ -92,19 +91,11 @@ const vx_array *sample_array(void) {
 }
 
 int main(int argc, char *argv[]) {
-    if (argc < 2 || argc > 3) {
+    if (argc != 2) {
         fprintf(stderr, "%s", usage);
         return 1;
     }
     const char *output = argv[1];
-    vx_write_options write_options = {0};
-    if (argc == 3) {
-        if (strcmp(argv[2], "--cdc") != 0) {
-            fprintf(stderr, "%s", usage);
-            return 1;
-        }
-        write_options.content_defined_chunking = true;
-    }
 
     vx_session *const session = vx_session_new();
     if (session == NULL) {
@@ -115,8 +106,7 @@ int main(int argc, char *argv[]) {
     const vx_dtype *dtype = sample_dtype();
 
     vx_error *error = NULL;
-    vx_array_sink *sink =
-        vx_array_sink_open_file_opts(session, vx_view_from_cstr(output), dtype, &write_options, &error);
+    vx_array_sink *sink = vx_array_sink_open_file(session, vx_view_from_cstr(output), dtype, &error);
 
     vx_dtype_free(dtype);
     if (error != NULL) {

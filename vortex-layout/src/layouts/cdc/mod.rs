@@ -67,6 +67,7 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use self::digest::RowDigest;
@@ -82,7 +83,7 @@ use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
 /// Options controlling content-defined chunk boundary selection.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContentDefinedChunkingOptions {
     /// The minimum serialized size of a chunk in bytes. Boundary candidates closer than this to
     /// the previous boundary are ignored.
@@ -249,13 +250,22 @@ fn take_block(
             VarBinViewBuilder::with_capacity_in(dtype.clone(), len, ctx.allocator().clone());
         for part in pending.drain(..) {
             let array = part.execute::<VarBinViewArray>(ctx)?;
-            let valid = array.validity()?.execute_mask(array.len(), ctx)?;
             let views = array.resolved_views();
-            for row in 0..array.len() {
-                if valid.value(row) {
-                    builder.append_value(views.bytes(row));
-                } else {
-                    builder.append_null();
+            match array.validity()?.execute_mask(array.len(), ctx)? {
+                Mask::AllTrue(_) => {
+                    for row in 0..array.len() {
+                        builder.append_value(views.bytes(row));
+                    }
+                }
+                Mask::AllFalse(len) => builder.append_nulls(len),
+                Mask::Values(mask) => {
+                    for (row, valid) in mask.bit_buffer().iter().enumerate() {
+                        if valid {
+                            builder.append_value(views.bytes(row));
+                        } else {
+                            builder.append_null();
+                        }
+                    }
                 }
             }
         }

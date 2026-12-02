@@ -4282,7 +4282,7 @@ async fn test_content_defined_chunking_roundtrip() -> VortexResult<()> {
     let expected = st.clone().into_array();
 
     let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-        .with_data_strategy(ContentDefinedChunkingOptions {
+        .with_content_defined_chunking(ContentDefinedChunkingOptions {
             min_chunk_bytes: 32 * 1024,
             max_chunk_bytes: 128 * 1024,
             boundary_mask_bits: 13,
@@ -4331,7 +4331,7 @@ async fn test_content_defined_chunking_with_list_layout() -> VortexResult<()> {
     let st = StructArray::from_fields(&[("lists", lists)])?.into_array();
 
     let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-        .with_data_strategy(ContentDefinedChunkingOptions {
+        .with_content_defined_chunking(ContentDefinedChunkingOptions {
             min_chunk_bytes: 16 * 1024,
             max_chunk_bytes: 64 * 1024,
             boundary_mask_bits: 10,
@@ -4365,7 +4365,7 @@ async fn test_content_defined_chunking_composes_with_compact_compressor() -> Vor
     .into_array();
 
     let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
-        .with_data_strategy(ContentDefinedChunkingOptions {
+        .with_content_defined_chunking(ContentDefinedChunkingOptions {
             min_chunk_bytes: 16 * 1024,
             max_chunk_bytes: 64 * 1024,
             boundary_mask_bits: 10,

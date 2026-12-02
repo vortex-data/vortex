@@ -54,9 +54,8 @@ pub struct vx_array_sink {
 
 /// Open a file sink with an explicit layout strategy.
 ///
-/// This is a Rust API for FFI crates layered on top of `vortex-ffi`; the base C API continues to
-/// use the default write strategy. File creation and write errors are reported when the returned
-/// sink is closed.
+/// This is a Rust API for FFI crates layered on top of `vortex-ffi`. File creation and write
+/// errors are reported when the returned sink is closed.
 ///
 /// # Safety
 ///
@@ -151,15 +150,12 @@ pub unsafe extern "C" fn vx_array_sink_open_file_opts(
                 BtrBlocksCompressorBuilder::from_session(session_ref).with_compact(),
             );
         }
-        let strategy = if opts.content_defined_chunking {
-            builder
-                .with_data_strategy(ContentDefinedChunkingOptions::default())
-                .build()
-        } else {
-            builder.build()
-        };
+        if opts.content_defined_chunking {
+            builder =
+                builder.with_content_defined_chunking(ContentDefinedChunkingOptions::default());
+        }
 
-        unsafe { vx_array_sink_open_file_with_strategy(session, path, dtype, strategy) }
+        unsafe { vx_array_sink_open_file_with_strategy(session, path, dtype, builder.build()) }
     })
 }
 

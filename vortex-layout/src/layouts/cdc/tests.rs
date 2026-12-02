@@ -205,6 +205,30 @@ fn retained_tail_counts_toward_the_write_estimate() -> VortexResult<()> {
     })
 }
 
+fn assert_cuts_resynchronize(
+    cuts1: &[usize],
+    len1: usize,
+    cuts2: &[usize],
+    len2: usize,
+    edit_at: usize,
+    options: &ContentDefinedChunkingOptions,
+) {
+    let resync_rows = 3 * (options.max_chunk_bytes as usize / 8);
+    let tail1: Vec<_> = cuts1
+        .iter()
+        .filter(|&&cut| cut > edit_at + resync_rows)
+        .map(|cut| len1 - cut)
+        .collect();
+    let tail2: HashSet<_> = cuts2.iter().map(|cut| len2 - cut).collect();
+    assert!(!tail1.is_empty());
+    for end_distance in tail1 {
+        assert!(
+            tail2.contains(&end_distance),
+            "cut at end-distance {end_distance} did not re-synchronize"
+        );
+    }
+}
+
 #[test]
 fn cuts_resynchronize_after_insert() -> VortexResult<()> {
     let options = test_options();
@@ -232,20 +256,7 @@ fn cuts_resynchronize_after_insert() -> VortexResult<()> {
     assert_eq!(before1, before2);
 
     // Cuts must re-align with the content within a few maximum-size chunks after the edit.
-    let resync_rows = 3 * (options.max_chunk_bytes as usize / 8);
-    let tail1: Vec<_> = cuts1
-        .iter()
-        .filter(|c| **c > insert_at + resync_rows)
-        .map(|c| v1.len() - c)
-        .collect();
-    let tail2: std::collections::BTreeSet<_> = cuts2.iter().map(|c| v2.len() - c).collect();
-    assert!(!tail1.is_empty());
-    for end_distance in tail1 {
-        assert!(
-            tail2.contains(&end_distance),
-            "cut at end-distance {end_distance} did not re-synchronize"
-        );
-    }
+    assert_cuts_resynchronize(&cuts1, v1.len(), &cuts2, v2.len(), insert_at, &options);
     Ok(())
 }
 
@@ -266,20 +277,7 @@ fn cuts_resynchronize_for_low_entropy_columns() -> VortexResult<()> {
 
     // Every cut sufficiently far past the edit must re-align with the content (identical
     // distance from the end of the data).
-    let resync_rows = 3 * (options.max_chunk_bytes as usize / 8);
-    let tail1: Vec<_> = cuts1
-        .iter()
-        .filter(|c| **c > delete_at + resync_rows)
-        .map(|c| v1.len() - c)
-        .collect();
-    let tail2: std::collections::BTreeSet<_> = cuts2.iter().map(|c| v2.len() - c).collect();
-    assert!(!tail1.is_empty());
-    for end_distance in tail1 {
-        assert!(
-            tail2.contains(&end_distance),
-            "cut at end-distance {end_distance} did not re-synchronize"
-        );
-    }
+    assert_cuts_resynchronize(&cuts1, v1.len(), &cuts2, v2.len(), delete_at, &options);
     Ok(())
 }
 
