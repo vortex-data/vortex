@@ -13,6 +13,7 @@ use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::compare::Compare;
+use crate::scalar_fn::builtin::fill_null::FillNull;
 use crate::scalar_fn::builtin::get_item::GetItem;
 use crate::scalar_fn::builtin::is_not_null::IsNotNull;
 use crate::scalar_fn::builtin::literal::Literal;
@@ -26,6 +27,7 @@ pub(crate) fn initialize(session: &vortex_session::VortexSession) {
     session.kernels().register_scalar_fn_supports(Boolean);
     session.kernels().register_scalar_fn_supports(Cast);
     session.kernels().register_scalar_fn_supports(Compare);
+    session.kernels().register_scalar_fn_supports(FillNull);
     session.kernels().register_scalar_fn_supports(GetItem);
     session.kernels().register_scalar_fn_supports(IsNotNull);
     session.kernels().register_scalar_fn_supports(Literal);

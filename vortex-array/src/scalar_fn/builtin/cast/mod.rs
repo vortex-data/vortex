@@ -328,6 +328,13 @@ impl ScalarFnVTable for Cast {
     }
 }
 
+/// Returns whether a non-nullable array of `dtype` can be cast to its nullable dtype.
+/// [`cast_canonical`] has no union or variant cast, so callers that only need to widen the
+/// nullability of those arrays mask them instead.
+pub(crate) fn has_nullable_cast(dtype: &DType) -> bool {
+    !matches!(dtype, DType::Union(..) | DType::Variant(_))
+}
+
 /// Cast a canonical array to the target dtype by dispatching to the appropriate
 /// [`CastKernel`] for each canonical encoding.
 ///

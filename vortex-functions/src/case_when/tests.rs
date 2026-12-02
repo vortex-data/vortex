@@ -36,6 +36,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::VecExecutionArgs;
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -495,9 +496,12 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
                 "nullable COALESCE must rewrite to fill_null, got {optimized}"
             );
         } else {
+            // fill_null of a non-nullable input reduces to the input, or to a cast of it to the
+            // nullability of the fill.
             assert!(
-                optimized.is::<FillNull>() || optimized == bound_root,
-                "non-nullable COALESCE must rewrite to fill_null or root, got {optimized}"
+                optimized == bound_root
+                    || (optimized.is::<Cast>() && optimized.child(0) == &bound_root),
+                "non-nullable COALESCE must rewrite to root or a cast of it, got {optimized}"
             );
         }
     } else {
