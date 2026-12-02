@@ -768,7 +768,12 @@ impl ArrayRef {
         // step runs and possibly drops the last reference. Moving `self` in without an extra
         // `Arc` clone preserves uniqueness, so execute-time metadata cursors can use
         // `Arc::get_mut`.
-        let execute = self.0.data.execute_fn();
+        // The session's registry of `execute` steps first.
+        let execute = ctx
+            .registered_execute(self.0.encoding_id)
+            // TODO(joe): temporary until every encoding and scalar function registers its
+            // `execute` with the session; then an unregistered id becomes an error.
+            .unwrap_or_else(|| self.0.data.execute_fn());
         execute(self, ctx)
     }
 

@@ -37,6 +37,7 @@ use crate::IntoArray;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::aggregate_fn::session::AggregateKernels;
 use crate::array::ArrayId;
+use crate::array::ExecuteFn;
 use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::block::BlockOp;
@@ -52,6 +53,7 @@ use crate::memory::BufferAllocatorRef;
 use crate::memory::MemorySessionExt;
 use crate::optimizer::Optimizer;
 use crate::optimizer::kernels::ArrayKernelsExt;
+use crate::optimizer::kernels::ExecuteKernels;
 use crate::optimizer::kernels::ParentExecutionKernels;
 use crate::optimizer::kernels::ParentReduceKernels;
 use crate::optimizer::kernels::execute_parent_key;
@@ -699,6 +701,7 @@ struct StackFrame {
 struct ContextKernels {
     execute_parent: Arc<ParentExecutionKernels>,
     reduce_parent: Arc<ParentReduceKernels>,
+    execute: Arc<ExecuteKernels>,
 }
 
 /// Execution context for batch CPU compute.
@@ -717,6 +720,12 @@ pub struct ExecutionCtx {
 }
 
 impl ExecutionCtx {
+    /// The `execute` registered for the encoding `id`, if any. See
+    /// [`ArrayKernels::register_execute`](crate::optimizer::kernels::ArrayKernels::register_execute).
+    pub(crate) fn registered_execute(&self, id: ArrayId) -> Option<ExecuteFn> {
+        self.kernels.execute.get(id.index()).copied().flatten()
+    }
+
     /// Create a new execution context with the given session.
     ///
     /// This captures a snapshot of the session's execute-parent and parent-reduce kernel
@@ -727,6 +736,7 @@ impl ExecutionCtx {
         let kernels = Arc::new(ContextKernels {
             execute_parent: session_kernels.execute_parent_snapshot(),
             reduce_parent: session_kernels.reduce_parent_snapshot(),
+            execute: session_kernels.execute_snapshot(),
         });
         drop(session_kernels);
         Self {

@@ -41,6 +41,8 @@ use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::kernels::ParentReduceKernels;
 use crate::trace_op;
 
+#[cfg(test)]
+mod execute_registry_tests;
 pub mod kernels;
 pub mod rules;
 

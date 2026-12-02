@@ -31,8 +31,7 @@ pub use metadata::UuidMetadata;
 pub use text::format_uuid;
 pub use text::parse_uuid;
 use vortex_array::dtype::session::DTypeSessionExt;
-use vortex_array::optimizer::kernels::ArrayKernelsExt;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
@@ -49,14 +48,8 @@ pub struct Uuid;
 /// pushed down into the storage.
 pub fn initialize(session: &VortexSession) {
     session.dtypes().register(Uuid);
-    session.scalar_fns().register(text::ParseUuid);
-    session
-        .kernels()
-        .register_scalar_fn_supports(text::ParseUuid);
-    session.scalar_fns().register(text::FormatUuid);
-    session
-        .kernels()
-        .register_scalar_fn_supports(text::FormatUuid);
+    session.register_scalar_fn(text::ParseUuid);
+    session.register_scalar_fn(text::FormatUuid);
     vortex_aggregates::register_storage_ordered(session, Uuid);
     session.arrow().register_extension(Uuid);
 }

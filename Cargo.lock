@@ -12047,6 +12047,7 @@ dependencies = [
  "arrow-schema 60.2.0",
  "hegeltest",
  "prost 0.14.6",
+ "serde",
  "serde_json",
  "vortex-array",
  "vortex-arrow",
