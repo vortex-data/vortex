@@ -53,7 +53,7 @@ use crate::layouts::zoned::aggregates::bloom_filter::BloomPartial;
 use crate::layouts::zoned::aggregates::bloom_filter::is_bloom_valid_dtype;
 
 #[derive(Clone, Debug)]
-struct BloomContains;
+pub(super) struct BloomContains;
 
 impl ScalarFnVTable for BloomContains {
     type Options = BloomOptions;

@@ -92,6 +92,16 @@ pub fn initialize(session: &VortexSession) {
     session
         .kernels()
         .register_scalar_fn(lower_bound::LowerBound);
+    // Built at runtime rather than deserialized, so registered only to execute.
+    session
+        .kernels()
+        .register_scalar_fn(list_transform::ListTransform);
+    session
+        .kernels()
+        .register_scalar_fn(dynamic::DynamicComparison);
+    session
+        .kernels()
+        .register_scalar_fn(dynamic_expression::DynamicExpression);
 }
 
 /// A scalar function has a negative cost if applying it to an array and
