@@ -15,6 +15,7 @@ use crate::array::ArrayView;
 use crate::array::VTable;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
+use crate::arrays::Extension;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::block::MAX_UNFUSED_LEN;
@@ -270,12 +271,16 @@ impl ExecuteParentKernel<Constant> for DictConstantCodesKernel {
             return Ok(None);
         }
         let value = match array.scalar().as_primitive().as_::<usize>() {
-            Some(code) => parent
-                .values()
-                .execute_scalar(code, ctx)?
-                .cast(parent.dtype())?,
+            Some(code) => match parent.values().execute_scalar(code, ctx) {
+                Ok(scalar) => scalar.cast(parent.dtype())?,
+                // Invalid extension values must not prevent storage access or structural
+                // operations.
+                Err(_) if parent.values().is::<Extension>() => return Ok(None),
+                Err(err) => return Err(err),
+            },
             None => Scalar::null(parent.dtype().as_nullable()),
         };
+
         Ok(Some(ConstantArray::new(value, parent.len()).into_array()))
     }
 }

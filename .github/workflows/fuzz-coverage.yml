@@ -54,6 +54,9 @@ jobs:
                 echo "No corpus found for ${{ matrix.fuzz_target }}, creating empty directory"
                 mkdir -p "$CORPUS_DIR"
               fi
+              [ "${{ matrix.fuzz_target }}" != file_corruption ] ||
+                curl -fsSL https://ci.vortex.dev/file_corruption_files.tar.zst |
+                tar --zstd -x
 
       # setup-prebuild installs llvm-tools.
       - name: Ensure llvm-tools are installed
@@ -84,7 +87,7 @@ jobs:
         run: |
           cargo +$NIGHTLY_TOOLCHAIN fuzz coverage --release --debug-assertions \
             ${{ matrix.fuzz_target }} \
-            -- -rss_limit_mb=4096
+            -- -rss_limit_mb=4096 --corruption-files=fuzz/corruption_files
 
       - name: Generate coverage report
         run: |

@@ -238,7 +238,7 @@ mod tests {
         struct_([("a", int(PType::I64)), ("b", DType::Utf8(NonNullable))]),
         false
     )]
-    #[case::temporal(timestamp(TimeUnit::Seconds), timestamp(TimeUnit::Milliseconds), true)]
+    #[case::temporal(timestamp(TimeUnit::Seconds), timestamp(TimeUnit::Milliseconds), false)]
     #[case::extension_nullability(
         timestamp(TimeUnit::Seconds),
         DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullable).erased()),

@@ -58,7 +58,7 @@ use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::display::ExprDisplay;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -73,7 +73,7 @@ use crate::builtins::ArrayFunctions;
 
 /// Registers [`Zip`] and its kernels for vortex-array's canonical encodings.
 pub(crate) fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(Zip);
+    session.register_scalar_fn(Zip);
     let kernels = session.kernels();
     kernels.register_execute_parent_kernel(Zip.id(), Bool, ZipExecuteAdaptor(Bool));
     kernels.register_execute_parent_kernel(Zip.id(), Chunked, ZipExecuteAdaptor(Chunked));
@@ -91,7 +91,6 @@ pub(crate) fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Zip.id(), Widen, ZipExecuteAdaptor(Widen));
     kernels.register_reduce_parent_rule(Zip, Extension, const { &ZipReduceAdaptor(Extension) });
     kernels.register_reduce_parent_rule(Zip, Null, const { &ZipReduceAdaptor(Null) });
-    kernels.register_scalar_fn_supports(Zip);
 }
 
 /// An expression that conditionally selects between two arrays based on a boolean mask.
