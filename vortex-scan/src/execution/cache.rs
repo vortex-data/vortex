@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Plans, decoded values, and retained bytes shared by repeated scans of one input.
+//! Plans and decoded values shared by repeated scans of one input, and the byte budget each scan
+//! retains segments within.
 
 use std::collections::hash_map::Entry;
 use std::hash::Hash;
