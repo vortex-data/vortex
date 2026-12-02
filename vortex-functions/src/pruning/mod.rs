@@ -9,18 +9,22 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::StringLike;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::scalar_fn::builtin::operators::FloatOrder;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
 use vortex_expr::ScalarFnExprExt;
 use vortex_expr::bound::and;
 use vortex_expr::bound::and_collect;
 use vortex_expr::bound::compare;
+use vortex_expr::bound::compare_with_mode;
 use vortex_expr::bound::eq;
 use vortex_expr::bound::gt;
 use vortex_expr::bound::gt_eq;
@@ -295,10 +299,32 @@ fn non_null_bounds(elements: &[Scalar]) -> Option<(&Scalar, &Scalar)> {
     })
 }
 
+/// Stat comparison mode for [`list_contains_falsify`], or `None` if total-order bounds are unsound.
+fn list_contains_stat_compare_mode(mode: CompareMode, needle_dtype: &DType) -> Option<CompareMode> {
+    let mode = mode.for_dtype(needle_dtype);
+    if mode.is_total_order() {
+        return Some(CompareMode::TOTAL_ORDER);
+    }
+    if !needle_dtype.is_float() {
+        // Total-order bounds on nested/extension float types do not refine coarser float orders.
+        return None;
+    }
+    match mode.float_order() {
+        FloatOrder::TotalOrder => Some(CompareMode::TOTAL_ORDER),
+        // Non-NaN guards exclude NaNs in `needle`, so `ZerosEqual` matches signed-zero equality
+        // while keeping bitwise NaN order for `non_null_bounds`.
+        FloatOrder::ZerosEqual | FloatOrder::Canonical | FloatOrder::Ieee754 => {
+            Some(CompareMode::new(FloatOrder::ZerosEqual))
+        }
+        _ => None,
+    }
+}
+
 fn list_contains_falsify<P: NonNanProof>(
     expr: &BoundExpression,
     session: &VortexSession,
 ) -> VortexResult<Option<BoundExpression>> {
+    let options = expr.as_::<ListContains>();
     let list = expr.child(0);
     let needle = expr.child(1);
 
@@ -315,6 +341,12 @@ fn list_contains_falsify<P: NonNanProof>(
         return Ok(P::EMIT_UNGUARDED_REWRITES.then(|| lit(true)));
     }
 
+    let Some(stat_compare_mode) =
+        list_contains_stat_compare_mode(options.compare_mode, needle.dtype())
+    else {
+        return Ok(None);
+    };
+
     let Some(value_max) = max(needle, session) else {
         return Ok(None);
     };
@@ -322,18 +354,19 @@ fn list_contains_falsify<P: NonNanProof>(
         return Ok(None);
     };
 
+    let cmp = |operator, a, b| compare_with_mode(operator, stat_compare_mode, a, b);
     let value_predicate = if elements.len() > MAX_LIST_ELEMENT_FALSIFICATIONS
         && let Some((low, high)) = non_null_bounds(&elements)
     {
         Some(or(
-            lt(value_max, lit(low.clone())),
-            gt(value_min, lit(high.clone())),
+            cmp(CompareOperator::Lt, value_max, lit(low.clone())),
+            cmp(CompareOperator::Gt, value_min, lit(high.clone())),
         ))
     } else {
         and_collect(elements.iter().map(|value| {
             or(
-                lt(value_max.clone(), lit(value.clone())),
-                gt(value_min.clone(), lit(value.clone())),
+                cmp(CompareOperator::Lt, value_max.clone(), lit(value.clone())),
+                cmp(CompareOperator::Gt, value_min.clone(), lit(value.clone())),
             )
         }))
     };
