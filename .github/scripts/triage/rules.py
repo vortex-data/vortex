@@ -208,7 +208,11 @@ ALWAYS_VORTEX = (Category.INTERNAL_BUG,)
 def verdict_context(item: Item) -> str:
     """Return the normalized PR/label context in which a verdict remains valid."""
     labels = tuple(sorted(" ".join(label.casefold().split()) for label in item.labels))
-    return repr((item.draft, labels))
+    # A body edit that adds a closing keyword creates no activity, so the fuzzer issues the item
+    # closes count as context: without them, Claude would never look again at a pull request that
+    # newly closes a fuzzer issue.
+    closing = tuple(ref.number for ref in item.closing if FUZZER_LABEL in ref.labels)
+    return repr((item.draft, labels, closing))
 
 
 def verdict_applies(verdict: Verdict | None, last_activity_at: str) -> bool:

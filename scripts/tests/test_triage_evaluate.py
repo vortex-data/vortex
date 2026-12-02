@@ -70,6 +70,21 @@ def test_draft_and_normalized_label_changes_invalidate_cached_verdict():
     changed = item(1, kind="pr", draft=True, labels=["security"])
 
     assert chosen_numbers([changed], channel) == [1]
+    # A pull request that newly closes a fuzzer issue counts as changed too, because adding the
+    # closing keyword is a body edit that produces no activity.
+    closing = item(
+        1,
+        kind="pr",
+        closing=[support.github.Closing(12173, frozenset({"bug", "fuzzer"}))],
+    )
+    assert chosen_numbers([closing], channel) == [1]
+    unchanged = item(
+        1,
+        kind="pr",
+        labels=["bug"],
+        closing=[support.github.Closing(11522, frozenset({"bug"}))],
+    )
+    assert chosen_numbers([unchanged], channel) == []
     assert evaluate.held([changed], channel, NOW, frozenset()) == set()
     assessment = rules.assess(changed, NOW, verdict, cached_context=channel.roots[1].state.verdict_context)
     assert assessment is not None
