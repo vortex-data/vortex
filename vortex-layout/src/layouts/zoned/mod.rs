@@ -71,6 +71,8 @@ use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
 use crate::layouts::zoned::schema::legacy_stats_table_dtype;
 use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
 use crate::lowering::LegacyStats as LegacyStatsPlanEncoding;
+use crate::lowering::ZoneMapPlan;
+use crate::lowering::ZoneMaps as ZoneMapsPlanEncoding;
 use crate::lowering::slots_from_layout_slots;
 use crate::plan::physical::PlanRef;
 use crate::plan::physical::ZonedPlan;
@@ -272,6 +274,62 @@ impl VTable for LegacyStats {
     }
 }
 
+/// Plans a zoned layout with several zone maps: its data with every zone table that the session
+/// can read and that holds a statistic.
+///
+/// With one such table it is the plan of a layout with one zone map, and with none it is the
+/// plan of the data child.
+fn zone_maps_plan<V: VTable<LayoutData = ZonedData>>(layout: &Layout<V>) -> VortexResult<PlanRef> {
+    let metadata = layout.data();
+    let has_stats = |table_dtype: &DType| {
+        table_dtype
+            .as_struct_fields_opt()
+            .is_some_and(|fields| fields.nfields() > 0)
+    };
+
+    let mut children = Vec::new();
+    let mut zone_maps = Vec::new();
+    for (index, zone_map) in metadata.zone_maps().iter().enumerate() {
+        if zone_map.is_readable() && has_stats(zone_map.table_dtype()) {
+            children.push(index + 1);
+            zone_maps.push(ZoneMapPlan {
+                zone_len: u64::try_from(zone_map.zone_len())?,
+                table_dtype: zone_map.table_dtype().clone(),
+                aggregate_fns: zone_map.schema.aggregate_fns(),
+            });
+        }
+    }
+
+    let slots = slots_from_layout_slots(
+        &layout.to_layout(),
+        [0].into_iter().chain(children.iter().copied()),
+    );
+    Ok(match zone_maps.len() {
+        0 => layout
+            .slot(0)?
+            .ok_or_else(|| vortex_err!("Zoned layout has no data child"))?
+            .new_plan()?,
+        1 => {
+            let zone_map = zone_maps.remove(0);
+            ZonedPlan::from_slots(
+                layout.dtype().clone(),
+                layout.row_count(),
+                slots,
+                zone_map.zone_len,
+                zone_map.aggregate_fns,
+            )
+            .into_plan()
+        }
+        _ => ZoneMapsPlanEncoding::from_slots(
+            layout.dtype().clone(),
+            layout.row_count(),
+            slots,
+            zone_maps.into(),
+        )
+        .into_plan(),
+    })
+}
+
 /// Plans a zoned or legacy stats layout. Both share a child shape: transparent data, auxiliary
 /// zones.
 ///
@@ -279,6 +337,9 @@ impl VTable for LegacyStats {
 /// it into a pruning plan. Without zones or statistics it plans the data child directly.
 fn zoned_plan<V: VTable<LayoutData = ZonedData>>(layout: &Layout<V>) -> VortexResult<PlanRef> {
     let metadata = layout.data();
+    if metadata.zone_maps().len() > 1 {
+        return zone_maps_plan(layout);
+    }
     // Without zones, or with a zone table holding no statistics, nothing can be pruned.
     let no_stats = metadata
         .stats_table_dtype()

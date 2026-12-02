@@ -41,6 +41,7 @@ use vortex_expr::and;
 use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::gt;
+use vortex_expr::gt_eq;
 use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
@@ -180,6 +181,22 @@ fn zoned_table() -> Arc<dyn LayoutStrategy> {
                     .and_then(NonZeroU32::new)
                     .unwrap_or(NonZeroU32::MIN),
             )],
+            ..Default::default()
+        },
+    );
+    Arc::new(TableStrategy::new(chunked_flat(), Arc::new(zoned)))
+}
+
+/// Every column is shredded into chunked leaves with two zone maps, whose zones line up neither
+/// with each other nor with the chunks.
+fn zone_maps_table() -> Arc<dyn LayoutStrategy> {
+    let zone_map =
+        |zone_len| ZoneMapOptions::new(NonZeroU32::new(zone_len).unwrap_or(NonZeroU32::MIN));
+    let zoned = ZonedStrategy::new(
+        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions {
+            zone_maps: vec![zone_map(300), zone_map(700)],
             ..Default::default()
         },
     );
@@ -329,6 +346,7 @@ enum Strategy {
     Flat,
     Table,
     ZonedTable,
+    ZoneMapsTable,
 }
 
 #[rstest]
@@ -374,7 +392,13 @@ async fn large_filtered_chunks_match_v1(#[case] cutoff: i32) -> VortexResult<()>
 #[case::row_index(gt(row_idx(), lit(1500u64)))]
 #[tokio::test]
 async fn filter_matches_v1(
-    #[values(Strategy::Flat, Strategy::Table, Strategy::ZonedTable)] strategy: Strategy,
+    #[values(
+        Strategy::Flat,
+        Strategy::Table,
+        Strategy::ZonedTable,
+        Strategy::ZoneMapsTable
+    )]
+    strategy: Strategy,
     #[case] filter: Expression,
     #[values(false, true)] sparse: bool,
 ) -> VortexResult<()> {
@@ -405,6 +429,7 @@ impl Strategy {
             Strategy::Flat => chunked_flat(),
             Strategy::Table => table(),
             Strategy::ZonedTable => zoned_table(),
+            Strategy::ZoneMapsTable => zone_maps_table(),
         }
     }
 }
@@ -417,7 +442,13 @@ impl Strategy {
 #[case::row_range_and_indices(Some(900..2600), Some(&[0, 999, 1000, 2500, 3999][..]))]
 #[tokio::test]
 async fn matches_v1(
-    #[values(Strategy::Flat, Strategy::Table, Strategy::ZonedTable)] strategy: Strategy,
+    #[values(
+        Strategy::Flat,
+        Strategy::Table,
+        Strategy::ZonedTable,
+        Strategy::ZoneMapsTable
+    )]
+    strategy: Strategy,
     #[case] row_range: Option<Range<u64>>,
     #[case] rows: Option<&'static [u64]>,
 ) -> VortexResult<()> {
@@ -440,7 +471,13 @@ async fn matches_v1(
 #[rstest]
 #[tokio::test]
 async fn projection_matches_v1(
-    #[values(Strategy::Flat, Strategy::Table, Strategy::ZonedTable)] strategy: Strategy,
+    #[values(
+        Strategy::Flat,
+        Strategy::Table,
+        Strategy::ZonedTable,
+        Strategy::ZoneMapsTable
+    )]
+    strategy: Strategy,
 ) -> VortexResult<()> {
     let session = new_session().with_tokio();
     let (segments, layout) = write(&session, strategy.get().as_ref()).await?;
@@ -520,6 +557,32 @@ async fn predicate_only_reads_selected_chunks(
         &mut session.create_execution_ctx()
     );
     assert_eq!(source.requests(), expected_reads);
+    Ok(())
+}
+
+/// The zone maps of a column with several prune the chunks that the filter cannot match: the scan
+/// reads the two zone tables of the filtered column and the one chunk they keep.
+#[tokio::test]
+async fn zone_maps_filter_reads_only_the_kept_chunk() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = write(&session, zone_maps_table().as_ref()).await?;
+    let source = Arc::new(CountingSegmentSource::new(segments));
+    let scan_source: Arc<dyn SegmentSource> = Arc::<CountingSegmentSource>::clone(&source);
+    let ints = get_item("ints", root());
+    let scan = builder(&session, &scan_source, &layout)?
+        .with_projection(ints.clone().bind(layout.dtype())?)
+        .with_some_filter(Some(
+            and(gt_eq(ints.clone(), lit(2400i32)), lt(ints, lit(2500i32))).bind(layout.dtype())?,
+        ));
+
+    let actual = collect_scan(scan.dtype().clone(), scan).await?;
+
+    assert_arrays_eq!(
+        actual,
+        Buffer::from_iter(2400i32..2500).into_array(),
+        &mut session.create_execution_ctx()
+    );
+    assert_eq!(source.requests(), 3);
     Ok(())
 }
 
