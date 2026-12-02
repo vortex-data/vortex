@@ -7,6 +7,7 @@
 use std::ops::Range;
 
 use rstest::rstest;
+use vortex_array::AnyCanonical;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -26,13 +27,13 @@ use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_expr::Expression;
 use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::lit;
 use vortex_expr::root;
 use vortex_mask::Mask;
 
-use crate::arrays::shared::Shared;
 use crate::execution::pipeline::*;
 use crate::plan::ConcatPlan;
 use crate::plan::EvalPlan;
@@ -675,19 +676,27 @@ fn take_waits_for_whole_values_and_keeps_them(
 }
 
 /// A predicate over a dictionary and the projection of the same dictionary share its values: once
-/// the predicate's scan has decoded them, the projection's scan reads only the codes.
-#[test]
-fn predicate_and_projection_share_dictionary_values() -> VortexResult<()> {
+/// the predicate's scan has read them, the projection's scan reads only the codes. A predicate
+/// with a kernel for the values' encoding runs it over the encoded values; one without
+/// canonicalizes them, and the projection reuses that canonical form.
+#[rstest]
+#[case::kernel(gt(root(), lit("a")), [false, true, true], false)]
+#[case::no_kernel(gt(root(), root()), [false, false, false], true)]
+fn predicate_and_projection_share_dictionary_values(
+    #[case] expression: Expression,
+    #[case] expected_by_value: [bool; 3],
+    #[case] predicate_canonicalizes: bool,
+) -> VortexResult<()> {
     let store = Store::default();
-    let values = VarBinViewArray::from_iter_str(["a", "b", "c"]).into_array();
+    let values = VarBinArray::from_iter(
+        ["a", "b", "c"].map(|value| Some(value.as_bytes())),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
     let codes = PrimitiveArray::from_iter((0..ROWS).map(|v| (v % 3) as u8)).into_array();
-    let projection = dict(
-        SharePlan::new(store.flat(&values)?).into_plan(),
-        store.flat(&codes)?,
-    );
-    let expression = gt(root(), lit("a"))
-        .bind(projection.dtype())?
-        .optimize_recursive()?;
+    let shared = SharePlan::new(store.flat(&values)?).into_plan();
+    let projection = dict(shared.clone(), store.flat(&codes)?);
+    let expression = expression.bind(projection.dtype())?.optimize_recursive()?;
     let predicate = optimize(
         EvalPlan::try_new(expression, projection.clone())?.into_plan(),
         &SESSION,
@@ -706,21 +715,41 @@ fn predicate_and_projection_share_dictionary_values() -> VortexResult<()> {
         delivery(Delivery::Fifo),
     )?;
     assert_eq!(reads(&filtered.events), 2);
-    let expected = BoolArray::from_iter((0..ROWS).map(|row| row % 3 != 0)).into_array();
+    let expected = BoolArray::from_iter((0..ROWS).map(|row| expected_by_value[(row % 3) as usize]))
+        .into_array();
     assert_view(&expected, &rows, &mask, filtered.arrays)?;
+    let whole = cache
+        .get(&shared)
+        .vortex_expect("the predicate keeps the values");
+    assert!(whole.is::<VarBin>());
+    let after_predicate = cache.canonical().get(&whole);
+    assert_eq!(after_predicate.is_some(), predicate_canonicalizes);
 
     let projected = run_with_values(
         &store,
         &projection,
         rows.clone(),
         mask.clone(),
-        cache,
+        cache.clone(),
         delivery(Delivery::Fifo),
     )?;
     assert_eq!(
         reads(&projected.events),
         1,
-        "the projection reuses the values the predicate decoded"
+        "the projection reuses the values the predicate read"
+    );
+    let canonical = cache
+        .canonical()
+        .get(&whole)
+        .vortex_expect("the projection canonicalizes the values");
+    if let Some(after_predicate) = after_predicate {
+        assert!(ArrayRef::ptr_eq(&after_predicate, &canonical));
+    }
+    assert!(
+        projected
+            .arrays
+            .iter()
+            .all(|array| ArrayRef::ptr_eq(array.as_::<Dict>().values(), &canonical))
     );
     let expected =
         VarBinViewArray::from_iter_str((0..ROWS).map(|row| ["a", "b", "c"][(row % 3) as usize]))
@@ -777,16 +806,16 @@ fn varbin_values(len: usize, dtype: DType) -> ArrayRef {
 #[test]
 fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
     let cases = [
-        // Below 1024 values threshold: stays Shared even with 1 code.
+        // Below 1024 values threshold: canonical even with 1 code.
         (1023, 1, DType::Utf8(Nullability::Nullable), false),
-        // At 1024 values, codes * 16 == 1024 (not strictly <): stays Shared.
+        // At 1024 values, codes * 16 == 1024 (not strictly <): canonical.
         (1024, 64, DType::Utf8(Nullability::Nullable), false),
-        // At 1024 values, codes * 16 == 1008 < 1024: unwraps Shared to raw encoded VarBin.
+        // At 1024 values, codes * 16 == 1008 < 1024: raw encoded VarBin.
         (1024, 63, DType::Utf8(Nullability::Nullable), true),
         (1024, 63, DType::Binary(Nullability::Nullable), true),
     ];
 
-    for (values_len, codes_len, dtype, expect_unwrapped) in cases {
+    for (values_len, codes_len, dtype, expect_encoded) in cases {
         let store = Store::default();
         let values = varbin_values(values_len, dtype.clone());
         let code_values = (0..codes_len)
@@ -808,11 +837,10 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
         assert_eq!(result.arrays.len(), 1);
 
         let dict_values = result.arrays[0].as_::<Dict>().values();
-        if expect_unwrapped {
+        if expect_encoded {
             assert!(dict_values.is::<VarBin>());
-            assert!(!dict_values.is::<Shared>());
         } else {
-            assert!(dict_values.is::<Shared>());
+            assert!(dict_values.is::<AnyCanonical>());
         }
 
         let expected = VarBinArray::from_iter(
@@ -826,7 +854,7 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
         assert_view(&expected, &(0..codes_len as u64), &mask, result.arrays)?;
     }
 
-    // Primitive dictionaries stay Shared even when sparse.
+    // Primitive dictionaries are canonical even when sparse.
     let store = Store::default();
     let prim_values = PrimitiveArray::from_iter(0..1024i32).into_array();
     let prim_codes = PrimitiveArray::from_option_iter([Some(1023u32), None, Some(5)]).into_array();
@@ -840,12 +868,17 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
         ValueCache::default(),
         delivery(Delivery::Fifo),
     )?;
-    assert!(prim_run.arrays[0].as_::<Dict>().values().is::<Shared>());
+    assert!(
+        prim_run.arrays[0]
+            .as_::<Dict>()
+            .values()
+            .is::<AnyCanonical>()
+    );
     let prim_expected =
         PrimitiveArray::from_option_iter([Some(1023i32), None, Some(5)]).into_array();
     assert_view(&prim_expected, &(0..3), &prim_mask, prim_run.arrays)?;
 
-    // Mixed sparse and dense chunks reuse cached values while choosing different wrappers.
+    // Mixed sparse and dense chunks reuse cached values, encoded and canonical.
     let store = Store::default();
     let dtype = DType::Utf8(Nullability::Nullable);
     let values = varbin_values(1024, dtype.clone());
@@ -874,7 +907,12 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
         delivery(Delivery::Fifo),
     )?;
     assert_eq!(reads(&dense_run.events), 1);
-    assert!(dense_run.arrays[0].as_::<Dict>().values().is::<Shared>());
+    assert!(
+        dense_run.arrays[0]
+            .as_::<Dict>()
+            .values()
+            .is::<AnyCanonical>()
+    );
 
     // Empty selection on a dictionary reads nothing and emits no batches.
     let empty_run = run_with_values(

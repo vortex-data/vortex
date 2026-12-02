@@ -20,6 +20,7 @@ use super::*;
 use crate::ArrayEq;
 use crate::ArrayHash;
 use crate::ArraySlots;
+use crate::Canonical;
 use crate::EqMode;
 use crate::VTable;
 use crate::VortexSessionExecute;
@@ -34,21 +35,31 @@ use crate::array::vtable::ValidityVTableFromChild;
 use crate::array::vtable::with_empty_buffers;
 use crate::arrays::Bool;
 use crate::arrays::BoolArray;
+use crate::arrays::ConstantArray;
+use crate::arrays::DictArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::assert_arrays_eq;
 use crate::buffer::BufferHandle;
+use crate::builtins::ArrayBuiltins;
 use crate::kernel::ExecuteParentKernel;
 use crate::memory::BufferAllocatorRef;
 use crate::memory::MemorySession;
 use crate::memory::MemorySessionExt;
+use crate::optimizer::ArrayOptimizer;
 use crate::optimizer::kernels::ExecuteParentFn;
 use crate::optimizer::kernels::KernelSession;
 use crate::optimizer::kernels::execute_parent_key;
+use crate::scalar_fn::builtin::operators::BooleanOperator;
+use crate::scalar_fn::builtin::operators::CompareMode;
+use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::session::ArraySession;
 use crate::stats::Precision;
 use crate::stats::Stat;
 use crate::stats::StatsProviderExt;
+use crate::test_harness::trace::TraceOptions;
+use crate::test_harness::trace::TraceResolution;
+use crate::test_harness::trace::trace_op_with;
 use crate::validity::Validity;
 
 assert_impl_all!(ExecutionCtx: Send, Sync);
@@ -537,5 +548,196 @@ fn test_stack_execute_parent_reattaches_slot_before_kernel(
         Precision::exact(1u64)
     );
     assert_arrays_eq!(output, expected, &mut ctx);
+    Ok(())
+}
+
+fn single_child_parent(child: ArrayRef) -> VortexResult<ArrayRef> {
+    Ok(Array::try_from_parts(ArrayParts::new(
+        TestParent,
+        child.dtype().clone(),
+        child.len(),
+        EmptyArrayData,
+        smallvec![Some(child)],
+    ))?
+    .into_array())
+}
+
+/// An optimized dictionary, which executes into a new primitive array each time.
+fn dictionary(session: &VortexSession) -> VortexResult<ArrayRef> {
+    DictArray::try_new(
+        PrimitiveArray::from_iter([0u8, 1, 0]).into_array(),
+        PrimitiveArray::from_iter([10i32, 20]).into_array(),
+    )?
+    .into_array()
+    .optimize_ctx(session)
+}
+
+#[test]
+fn canonical_cache_canonicalizes_a_shared_array_once() -> VortexResult<()> {
+    let session = VortexSession::empty().with::<ArraySession>();
+    // The test keeps `array`, so every execution of it reaches a shared array.
+    let array = dictionary(&session)?;
+    let cache = CanonicalCache::default();
+
+    // As the child a parent executes, then as the root of another context and the child of a
+    // third.
+    let mut ctx = session
+        .create_execution_ctx()
+        .with_canonical_cache(cache.clone());
+    let first = ArrayRef::from(single_child_parent(array.clone())?.execute::<Canonical>(&mut ctx)?);
+    let mut ctx = session
+        .create_execution_ctx()
+        .with_canonical_cache(cache.clone());
+    let second = ArrayRef::from(array.clone().execute::<Canonical>(&mut ctx)?);
+    let mut ctx = session
+        .create_execution_ctx()
+        .with_canonical_cache(cache.clone());
+    let third = ArrayRef::from(single_child_parent(array.clone())?.execute::<Canonical>(&mut ctx)?);
+
+    assert!(ArrayRef::ptr_eq(&first, &second));
+    assert!(ArrayRef::ptr_eq(&first, &third));
+    assert!(
+        cache
+            .get(&array)
+            .is_some_and(|cached| ArrayRef::ptr_eq(&cached, &first))
+    );
+    assert_arrays_eq!(first, PrimitiveArray::from_iter([10i32, 20, 10]), &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn canonical_cache_ignores_arrays_held_once() -> VortexResult<()> {
+    let session = VortexSession::empty().with::<ArraySession>();
+    let mut ctx = session.create_execution_ctx();
+
+    dictionary(&session)?.execute::<Canonical>(&mut ctx)?;
+
+    assert_eq!(ctx.canonical_cache().len(), 0);
+    Ok(())
+}
+
+/// The cache keeps only canonical forms of live arrays: once an array is dropped, inserting
+/// enough other entries prunes its entry.
+#[test]
+fn canonical_cache_prunes_dropped_arrays() -> VortexResult<()> {
+    let session = VortexSession::empty().with::<ArraySession>();
+    let mut ctx = session.create_execution_ctx();
+    for _ in 0..1000 {
+        // Shared while it executes, then dropped.
+        let array = dictionary(&session)?;
+        array.clone().execute::<Canonical>(&mut ctx)?;
+        drop(array);
+    }
+    assert!(
+        ctx.canonical_cache().len() <= 128,
+        "{:?}",
+        ctx.canonical_cache()
+    );
+    Ok(())
+}
+
+/// `x > 1 AND x < 3`, with both comparisons over the same `x`.
+fn in_range(x: &ArrayRef) -> VortexResult<ArrayRef> {
+    let len = x.len();
+    let lower = x.compare(
+        ConstantArray::new(1i32, len).into_array(),
+        CompareOperator::Gt,
+        CompareMode::TOTAL_ORDER,
+    )?;
+    let upper = x.compare(
+        ConstantArray::new(3i32, len).into_array(),
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+    )?;
+    lower.boolean(upper, BooleanOperator::And)
+}
+
+/// An array that several scalar functions of one expression reference, and that no kernel serves,
+/// executes once.
+#[test]
+fn array_under_several_references_executes_once() -> VortexResult<()> {
+    let session = VortexSession::empty().with::<ArraySession>();
+    let predicate = in_range(&test_child(PrimitiveArray::from_iter([1i32, 2, 3]))?)?;
+
+    let traced = trace_op_with(
+        TraceOptions {
+            resolution: TraceResolution::Attempts,
+        },
+        || predicate.execute::<BoolArray>(&mut session.create_execution_ctx()),
+    )?;
+
+    let trace = traced.trace.to_string();
+    let executions = trace
+        .lines()
+        .filter(|line| {
+            line.trim_start()
+                .starts_with("execute encoding=vortex.test.executor-test-child")
+        })
+        .count();
+    assert_eq!(executions, 1, "{trace}");
+    assert_arrays_eq!(
+        traced.output,
+        BoolArray::from_iter([false, true, false]),
+        &mut session.create_execution_ctx()
+    );
+    Ok(())
+}
+
+/// Detaching the slots of a tree the caller keeps copies its nodes, which does not make them
+/// shared between references: only the kept root and the array that several references hold are
+/// stored.
+#[test]
+fn canonical_cache_stores_only_arrays_shared_between_references() -> VortexResult<()> {
+    let session = VortexSession::empty().with::<ArraySession>();
+    let x = test_child(PrimitiveArray::from_iter([1i32, 2, 3]))?;
+    let predicate = in_range(&x)?.boolean(in_range(&x)?, BooleanOperator::Or)?;
+    drop(x);
+    let mut ctx = session.create_execution_ctx();
+
+    predicate.clone().execute::<BoolArray>(&mut ctx)?;
+
+    assert!(ctx.canonical_cache().get(&predicate).is_some());
+    assert_eq!(
+        ctx.canonical_cache().len(),
+        2,
+        "{:?}",
+        ctx.canonical_cache()
+    );
+    Ok(())
+}
+
+/// A parent's kernel for the encoding of a shared child runs instead of the cache, whether or not
+/// the child's canonical form is already stored.
+#[rstest]
+#[case::uncached(false)]
+#[case::cached(true)]
+fn canonical_cache_runs_parent_kernels_first(#[case] cached: bool) -> VortexResult<()> {
+    let called = Arc::new(AtomicBool::new(false));
+    let rewritten = PrimitiveArray::from_option_iter([Some(100i32), None, Some(300)]);
+    let session = VortexSession::empty().with::<ArraySession>();
+    session.kernels().register_execute_parent_kernel(
+        TestParent.id(),
+        TestChild,
+        InspectSlotParentKernel {
+            seen_once: AtomicBool::new(false),
+            called: Arc::clone(&called),
+            rewrite_to: Some(rewritten.clone()),
+        },
+    );
+    let child = test_child(PrimitiveArray::from_option_iter([
+        Some(1i32),
+        None,
+        Some(3),
+    ]))?;
+    let mut ctx = session.create_execution_ctx();
+    if cached {
+        child.clone().execute::<Canonical>(&mut ctx)?;
+    }
+
+    let output = single_child_parent(child.clone())?.execute::<PrimitiveArray>(&mut ctx)?;
+
+    assert!(called.load(Ordering::SeqCst));
+    assert_eq!(ctx.canonical_cache().get(&child).is_some(), cached);
+    assert_arrays_eq!(output, rewritten, &mut ctx);
     Ok(())
 }

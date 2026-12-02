@@ -6,14 +6,12 @@ use std::ops::Range;
 
 use vortex_array::ArrayRef;
 use vortex_array::EmptyMetadata;
-use vortex_array::IntoArray;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
 
-use crate::arrays::shared::Shared;
 use crate::execution::operators::OnceSource;
 use crate::execution::operators::UNBOUNDED;
 use crate::execution::operators::WholeSource;
@@ -26,13 +24,13 @@ use crate::plan::PlanRef;
 use crate::plan::PlanSlots;
 use crate::plan::PlanVTable;
 
-/// Produces its child's whole value once per split, as a
-/// [`SharedArray`](crate::arrays::shared::SharedArray) that the split's later scans reuse.
+/// Produces its child's whole value once per split, which the split's later scans reuse.
 ///
-/// Dictionary values sit under a share. An expression the optimizer pushes onto the values stays
-/// above it, so the expression runs over values canonicalized once, and the projection reading the
-/// same dictionary finds them already canonical, rather than each evaluating over the encoded
-/// values.
+/// The value is kept in the split's [`ValueCache`](crate::execution::pipeline::ValueCache), whose
+/// cache of canonical forms the split's execution contexts share. It stays in its own encoding, so a kernel over that encoding, such as a predicate pushed onto
+/// dictionary values, runs on it as it is, and everything that needs it canonical, such as the
+/// projection reading the same dictionary, canonicalizes it once between them. Rows of the whole
+/// value other than all of it are separate arrays and are not shared.
 #[derive(Clone, Debug)]
 pub struct Share;
 
@@ -124,16 +122,21 @@ impl PlanVTable for Share {
         let mask = mask.clone();
         let source = WholeSource::new(plan.dtype().clone(), move |whole, cx| {
             let whole = whole.optimize_ctx(cx.session())?;
-            let value = cache.insert(&shared, Shared::new(whole).into_array());
+            let value = cache.insert(&shared, whole);
             selected_rows(&value, &rows, &mask)
         });
         Ok(Some(compiler.join_with(vec![chain], |_| UNBOUNDED, source)))
     }
 }
 
-/// The rows of `rows` that `mask` selects, from a whole shared value.
+/// The rows of `rows` that `mask` selects, from a whole shared value. Selecting every row returns
+/// the shared value itself, so that its canonical form is shared too.
 fn selected_rows(value: &ArrayRef, rows: &Range<u64>, mask: &Mask) -> VortexResult<ArrayRef> {
-    let array = value.slice(usize::try_from(rows.start)?..usize::try_from(rows.end)?)?;
+    let rows = usize::try_from(rows.start)?..usize::try_from(rows.end)?;
+    if rows == (0..value.len()) && mask.all_true() {
+        return Ok(value.clone());
+    }
+    let array = value.slice(rows)?;
     if mask.all_true() {
         return Ok(array);
     }

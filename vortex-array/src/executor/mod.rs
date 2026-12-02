@@ -30,8 +30,6 @@ use vortex_error::vortex_ensure_eq;
 use vortex_session::SessionExt;
 use vortex_session::SessionVar;
 use vortex_session::VortexSession;
-use vortex_utils::aliases::hash_map::HashMap;
-use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::AnyCanonical;
 use crate::ArrayRef;
@@ -40,7 +38,6 @@ use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::aggregate_fn::session::AggregateKernels;
 use crate::array::ArrayId;
 use crate::array::ExecuteFn;
-use crate::arrays::Filter;
 use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::block::BlockOp;
@@ -54,7 +51,6 @@ use crate::dtype::DType;
 use crate::matcher::Matcher;
 use crate::memory::BufferAllocatorRef;
 use crate::memory::MemorySessionExt;
-use crate::optimizer::ArrayByPtr;
 use crate::optimizer::Optimizer;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::kernels::ExecuteKernels;
@@ -65,6 +61,10 @@ use crate::optimizer::kernels::execute_parent_marker_key;
 use crate::optimizer::optimize_with_kernels;
 use crate::stats::ArrayStats;
 use crate::trace_op;
+
+mod canonical_cache;
+
+pub use canonical_cache::CanonicalCache;
 
 /// Configuration for array and aggregate execution, stored in a [`VortexSession`].
 ///
@@ -230,10 +230,13 @@ impl ArrayRef {
         drop(self);
         let mut current_builder: Option<Box<dyn ArrayBuilder>> = None;
         let mut stack: Vec<StackFrame> = Vec::new();
-        // An expression applied to an array places the same array under every reference it
-        // makes, so a filter such as `x = 'a' OR x LIKE 'a.%'` reaches one encoded `x` from
-        // several parents. This reuses the result of executing it for the first of them.
-        let mut shared_results = SharedResults::default();
+        let canonical_cache = ctx.canonical_cache.clone();
+        // The shared array that the root is canonicalized from, once it missed the cache. A
+        // suspended child keeps its own in its frame.
+        let mut root_cache_key: Option<ArrayRef> = None;
+        // Whether another owner's tree holds the slots of `current_array`, as when it is, or lies
+        // below, a copy the executor made of a shared array to detach one of its slots.
+        let mut slots_inherited = false;
         // Whether `current_array` was rewritten since its parent was suspended, so its
         // parent-reduce rules have not yet seen it under that parent.
         let mut child_rewritten = false;
@@ -262,6 +265,15 @@ impl ArrayRef {
             trace_op!(record_execute_until_done_check(done_target, done_canonical));
 
             if done_target || done_canonical {
+                if done_canonical && current_builder.is_none() {
+                    let key = match stack.last_mut() {
+                        Some(frame) => frame.cache_key.take(),
+                        None => root_cache_key.take(),
+                    };
+                    if let Some(key) = key {
+                        canonical_cache.insert(&key, current_array.clone());
+                    }
+                }
                 // On the way up, a canonical child of a spine parent starts a block program
                 // instead of being put back, and the chain is driven in place of the parents
                 // that extend it.
@@ -290,6 +302,7 @@ impl ArrayRef {
                     }
                     Some(frame) => {
                         let _slot_idx = frame.slot_idx;
+                        slots_inherited = frame.slot_holds_inherited_reference;
                         (current_array, current_builder) = pop_frame(frame, current_array)?;
                         child_rewritten = false;
                         trace_op!(record_execute_until_pop_frame(_slot_idx, &current_array));
@@ -333,6 +346,7 @@ impl ArrayRef {
                     reduced.statistics().inherit_from(parent.statistics());
                     current_array = optimizer.optimize_array(&reduced)?;
                     current_builder = frame.parent_builder;
+                    slots_inherited = frame.slot_holds_inherited_reference;
                     // The rewrite replaced the parent, which is the child of the next frame.
                     child_rewritten = true;
                     continue;
@@ -405,6 +419,7 @@ impl ArrayRef {
                         trace_op!(record_execute_optimized(&result, &optimized));
                         current_array = optimized;
                         current_builder = frame.parent_builder;
+                        slots_inherited = frame.slot_holds_inherited_reference;
                         child_rewritten = !stack.is_empty();
                         continue;
                     }
@@ -420,6 +435,43 @@ impl ArrayRef {
                     "stack_execute_parent",
                     &current_array,
                 ));
+            }
+
+            // An array that several owners hold is canonicalized once for every execution sharing
+            // the cache, since another owner may reach it again: an expression places the same
+            // array under each of its references, so a filter such as `x = 'a' OR x LIKE 'a.%'`
+            // reaches one encoded `x` from several parents, and a caller may keep values for
+            // several executions. It reaches this point after Step 2a, so a kernel of its parent
+            // for its own encoding runs first. Only a stored array has a weak reference.
+            if current_builder.is_none() {
+                if current_array.has_weak_refs()
+                    && let Some(canonical) = canonical_cache.get(&current_array)
+                    && match stack.last() {
+                        Some(frame) => (frame.done)(&canonical),
+                        None => root_done_check::<M>(&canonical).0,
+                    }
+                {
+                    if let Some(frame) = stack.last() {
+                        trace_op!(record_execute_slot_cached(
+                            frame.slot_idx,
+                            &frame.parent_array,
+                            &canonical
+                        ));
+                    }
+                    current_array = canonical;
+                    child_rewritten = true;
+                    continue;
+                }
+                let inherited = stack
+                    .last()
+                    .is_some_and(|frame| frame.slot_holds_inherited_reference);
+                if current_array.strong_count() > 1 + usize::from(inherited) {
+                    let key = match stack.last_mut() {
+                        Some(frame) => &mut frame.cache_key,
+                        None => &mut root_cache_key,
+                    };
+                    key.get_or_insert_with(|| current_array.clone());
+                }
             }
 
             // Step 2b: execute_parent against current_array's own children.
@@ -455,28 +507,6 @@ impl ArrayRef {
                 }
             }
 
-            // Another parent of the tree may already have executed this array, or may reach it
-            // after this one.
-            let mut keep_result_of = None;
-            if current_builder.is_none()
-                && let Some(frame) = stack.last()
-                && shared_results.applies(&frame.parent_array, &current_array)
-            {
-                if let Some(result) = shared_results.get(&current_array) {
-                    trace_op!(record_execute_slot_cached(
-                        frame.slot_idx,
-                        &frame.parent_array,
-                        &result
-                    ));
-                    current_array = result;
-                    child_rewritten = true;
-                    continue;
-                }
-                if shared_results.other_parents(&stack, &current_array) > 0 {
-                    keep_result_of = Some(current_array.clone());
-                }
-            }
-
             let expected_len = current_array.len();
             // Only the debug postcondition compares dtypes, so skip the clone otherwise.
             let expected_dtype = cfg!(debug_assertions).then(|| current_array.dtype().clone());
@@ -492,12 +522,17 @@ impl ArrayRef {
                         &mut stack,
                         &mut optimizer,
                         array,
+                        slots_inherited,
                         current_builder.take(),
                         i,
                         done,
                         false,
                         false,
                     )?;
+                    slots_inherited = stack
+                        .last()
+                        .vortex_expect("just pushed")
+                        .slot_holds_inherited_reference;
                     child_rewritten = false;
                 }
                 ExecutionStep::ExecuteSpine(i, done) => {
@@ -510,12 +545,17 @@ impl ArrayRef {
                         &mut stack,
                         &mut optimizer,
                         array,
+                        slots_inherited,
                         current_builder.take(),
                         i,
                         done,
                         fuse,
                         true,
                     )?;
+                    slots_inherited = stack
+                        .last()
+                        .vortex_expect("just pushed")
+                        .slot_holds_inherited_reference;
                     child_rewritten = false;
                 }
                 ExecutionStep::AppendChild(i) => {
@@ -567,9 +607,6 @@ impl ArrayRef {
                     // Kernels build their results with lazy constructors, such as a cast that only
                     // changes nullability. Reduce them before execute-parent kernels see them.
                     current_array = optimizer.optimize_array(&current_array)?;
-                    if let Some(executed) = keep_result_of {
-                        shared_results.insert(executed, current_array.clone());
-                    }
                     child_rewritten = !stack.is_empty();
                 }
             }
@@ -688,105 +725,33 @@ fn push_frame(
     stack: &mut Vec<StackFrame>,
     optimizer: &mut Optimizer<'_>,
     array: ArrayRef,
+    slots_inherited: bool,
     parent_builder: Option<Box<dyn ArrayBuilder>>,
     slot_idx: usize,
     done: DonePredicate,
     fuse: bool,
     spine: bool,
 ) -> VortexResult<(ArrayRef, Option<Box<dyn ArrayBuilder>>)> {
+    // Detaching a slot of a shared array copies it, and the copy references each slot again, so
+    // the slot, and every array below it, carries one reference from the original's tree.
+    let slot_holds_inherited_reference = array.is_shared() || slots_inherited;
     // SAFETY: the slot is put back, or the parent driven to completion, before the parent
     // leaves the executor.
     let (parent, child) = unsafe { array.take_slot_unchecked(slot_idx) }?;
     trace_op!(record_execute_slot(slot_idx, &parent, &child, spine));
     stack.push(StackFrame {
+        slot_holds_inherited_reference,
         parent_array: parent,
         parent_builder,
         slot_idx,
         done,
         fuse,
         op: None,
+        cache_key: None,
         original_dtype: child.dtype().clone(),
         original_len: child.len(),
     });
     Ok((optimizer.optimize_array(&child)?, None))
-}
-
-/// The results of executing arrays that several parents of one execution's tree hold.
-#[derive(Default)]
-struct SharedResults {
-    /// The results, keyed by the executed array, which the key keeps alive so that no other
-    /// array can take its address.
-    executed: HashMap<ArrayByPtr, ArrayRef>,
-    /// For each array of the tree, by address, the parents that have not yet reached it.
-    ///
-    /// Counted once, when execution first meets a shared array. Addresses hold no reference, so
-    /// counting cannot make an array shared. An array built after the count has none, so its
-    /// result is not kept.
-    remaining_parents: Option<HashMap<usize, usize>>,
-}
-
-impl SharedResults {
-    /// Whether `array`, about to execute for `parent`, may have its result reused.
-    ///
-    /// An expression places the same array under each of its references, and a filter pushed
-    /// below it places the array under each pushed-down filter, so only those parents look for an
-    /// array that another parent also holds. Checking every parent would cost each execution of
-    /// an array that its caller keeps, where every array is shared.
-    fn applies(&self, parent: &ArrayRef, array: &ArrayRef) -> bool {
-        (parent.is::<ScalarFn>() || parent.is::<Filter>()) && array.is_shared()
-    }
-
-    fn get(&self, array: &ArrayRef) -> Option<ArrayRef> {
-        if self.executed.is_empty() {
-            return None;
-        }
-        self.executed.get(&ArrayByPtr(array.clone())).cloned()
-    }
-
-    fn insert(&mut self, executed: ArrayRef, result: ArrayRef) {
-        self.executed.insert(ArrayByPtr(executed), result);
-    }
-
-    /// The parents of the tree that still hold `array`, other than the suspended parent on top of
-    /// `stack`, from which `array` was detached.
-    ///
-    /// When the other owners are outside the tree, such as a caller that keeps the array, a kept
-    /// result would only be shared, and its parent could no longer decode into it in place.
-    fn other_parents(&mut self, stack: &[StackFrame], array: &ArrayRef) -> usize {
-        let addr = array.addr();
-        let Some(remaining) = &mut self.remaining_parents else {
-            // Every other array of the tree hangs below a suspended parent or `array` itself. The
-            // edge from the parent on top of `stack` to `array` was detached, so it is not
-            // counted.
-            let roots = stack.iter().map(|frame| &frame.parent_array).chain([array]);
-            let remaining = count_parents(roots);
-            let others = remaining.get(&addr).copied().unwrap_or(0);
-            self.remaining_parents = Some(remaining);
-            return others;
-        };
-        remaining.get_mut(&addr).map_or(0, |count| {
-            *count = count.saturating_sub(1);
-            *count
-        })
-    }
-}
-
-/// How many slots of the trees below `roots` hold each array, by address. Each array's own slots
-/// are counted once, however many parents hold it.
-fn count_parents<'a>(roots: impl Iterator<Item = &'a ArrayRef>) -> HashMap<usize, usize> {
-    let mut parents: HashMap<usize, usize> = HashMap::new();
-    let mut visited: HashSet<usize> = HashSet::new();
-    let mut unvisited: Vec<&ArrayRef> = roots.collect();
-    while let Some(array) = unvisited.pop() {
-        if !visited.insert(array.addr()) {
-            continue;
-        }
-        for child in array.slots().iter().flatten() {
-            *parents.entry(child.addr()).or_default() += 1;
-            unvisited.push(child);
-        }
-    }
-    parents
 }
 
 struct StackFrame {
@@ -799,6 +764,13 @@ struct StackFrame {
     fuse: bool,
     /// The parent's block op, once [`take_op`] built it while the slot was not yet a leaf.
     op: Option<Box<dyn BlockOp>>,
+    /// The shared array that the slot is canonicalized from, once it missed the
+    /// [`CanonicalCache`].
+    cache_key: Option<ArrayRef>,
+    /// Whether the slot lies below an array that another owner holds too, so that owner's tree
+    /// holds one more reference to the slot and the arrays below it, which does not make them
+    /// shared between references.
+    slot_holds_inherited_reference: bool,
     original_dtype: DType,
     original_len: usize,
 }
@@ -824,6 +796,7 @@ pub struct ExecutionCtx {
     kernels: Arc<ContextKernels>,
     // OnceLock avoids snapshotting the aggregate kernels when a context does not aggregate.
     aggregate_kernels: OnceLock<AggregateKernels>,
+    canonical_cache: CanonicalCache,
     #[cfg(debug_assertions)]
     id: usize,
     #[cfg(debug_assertions)]
@@ -855,6 +828,7 @@ impl ExecutionCtx {
             allocator: OnceLock::new(),
             kernels,
             aggregate_kernels: OnceLock::new(),
+            canonical_cache: CanonicalCache::default(),
             #[cfg(debug_assertions)]
             id: {
                 static EXEC_CTX_ID: AtomicUsize = AtomicUsize::new(0);
@@ -904,6 +878,18 @@ impl ExecutionCtx {
     pub fn with_allocator(mut self, allocator: BufferAllocatorRef) -> Self {
         self.allocator = OnceLock::from(allocator);
         self
+    }
+
+    /// Shares `cache` of canonical forms with the other contexts given it, in place of this
+    /// context's own.
+    pub fn with_canonical_cache(mut self, cache: CanonicalCache) -> Self {
+        self.canonical_cache = cache;
+        self
+    }
+
+    /// The canonical forms of shared arrays this context's executions computed.
+    pub fn canonical_cache(&self) -> &CanonicalCache {
+        &self.canonical_cache
     }
 
     /// Log an execution step at the current depth.

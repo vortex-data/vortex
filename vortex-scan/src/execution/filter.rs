@@ -422,9 +422,12 @@ pub(super) fn hint(
     }
 }
 
-/// Executes a scan's boolean piece to a mask, nulls as false.
-pub(super) fn piece_mask(session: &VortexSession, piece: Piece) -> VortexResult<Mask> {
-    let mut ctx = session.create_execution_ctx();
+/// Executes a boolean piece of a scan of `scan` to a mask, nulls as false.
+pub(super) fn piece_mask(scan: &PreparedScan, piece: Piece) -> VortexResult<Mask> {
+    let mut ctx = scan
+        .session
+        .create_execution_ctx()
+        .with_canonical_cache(scan.values.canonical().clone());
     piece.array.fill_null(false)?.execute::<Mask>(&mut ctx)
 }
 
@@ -500,7 +503,7 @@ impl Planner for FilterPlanner {
                     AdaptorStep::Yield => PlannerOutput::Continue,
                     AdaptorStep::NeedsIO(batch) => PlannerOutput::NeedsIO(batch),
                     AdaptorStep::Piece(piece) => {
-                        self.pieces.push(piece_mask(&self.scan.session, piece)?);
+                        self.pieces.push(piece_mask(&self.scan, piece)?);
                         PlannerOutput::Continue
                     }
                 });
