@@ -5,6 +5,7 @@
 
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::dtype::session::DTypeSessionExt;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::session::ScalarFnSessionExt;
 use vortex_arrow::ArrowSessionExt;
 use vortex_edition::EditionSessionExt;
@@ -70,14 +71,37 @@ pub fn initialize(session: &VortexSession) {
 
     // Register the geometry scalar functions.
     session.scalar_fns().register(SpatialArea);
+    session.kernels().register_scalar_fn_supports(SpatialArea);
     session.scalar_fns().register(SpatialCollect);
+    session
+        .kernels()
+        .register_scalar_fn_supports(SpatialCollect);
     session.scalar_fns().register(SpatialConvexHull);
+    session
+        .kernels()
+        .register_scalar_fn_supports(SpatialConvexHull);
     session.scalar_fns().register(SpatialEnvelope);
+    session
+        .kernels()
+        .register_scalar_fn_supports(SpatialEnvelope);
     session.scalar_fns().register(SpatialContains);
+    session
+        .kernels()
+        .register_scalar_fn_supports(SpatialContains);
     session.scalar_fns().register(SpatialDistance);
+    session
+        .kernels()
+        .register_scalar_fn_supports(SpatialDistance);
     session.scalar_fns().register(SpatialIntersects);
+    session
+        .kernels()
+        .register_scalar_fn_supports(SpatialIntersects);
     session.scalar_fns().register(SpatialMakeLine);
+    session
+        .kernels()
+        .register_scalar_fn_supports(SpatialMakeLine);
     session.scalar_fns().register(SpatialLength);
+    session.kernels().register_scalar_fn_supports(SpatialLength);
 
     session.aggregate_fns().register(GeometryAabb);
 

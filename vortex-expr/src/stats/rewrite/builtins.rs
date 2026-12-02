@@ -1139,7 +1139,6 @@ mod tests {
             StructFields::from_iter([
                 ("u", DType::Union(union_variants.clone(), NonNullable)),
                 ("v", DType::Variant(NonNullable)),
-                ("b", DType::FixedSizeBinary(16, NonNullable)),
             ]),
             NonNullable,
         );
@@ -1155,11 +1154,6 @@ mod tests {
             .bind(&union_scope)?;
         assert_eq!(variant_cast.falsify(&SESSION)?, None);
         assert_eq!(variant_cast.satisfy(&SESSION)?, None);
-
-        let fsb_dtype = DType::FixedSizeBinary(16, Nullability::Nullable);
-        let fsb_cast = is_not_null(cast(col("b"), fsb_dtype)).bind(&union_scope)?;
-        assert_eq!(fsb_cast.falsify(&SESSION)?, None);
-        assert_eq!(fsb_cast.satisfy(&SESSION)?, None);
         Ok(())
     }
 }

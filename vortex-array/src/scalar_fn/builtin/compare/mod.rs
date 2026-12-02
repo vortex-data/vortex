@@ -5,8 +5,9 @@
 //!
 //! `execute_compare` dispatches on the logical [`DType`] of its operands and evaluates every
 //! comparison directly over Vortex canonical arrays: bit buffers for booleans, [`RowFn`] for
-//! primitives, lane kernels from `vortex-compute` for decimals, binary views for strings/bytes, and
-//! a row-wise comparator for nested types. There is no Arrow fallback.
+//! primitives, lane kernels from `vortex-compute` for decimals, binary views for strings/bytes,
+//! fixed-width byte slices for fixed-size binary, and a row-wise comparator for nested types.
+//! There is no Arrow fallback.
 //!
 //! By default, floating-point values use the same total ordering as [`Scalar`]: `-0.0 < +0.0`,
 //! negative NaNs sort below negative infinity, positive NaNs sort above positive infinity, and
@@ -50,6 +51,7 @@ use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
@@ -71,6 +73,7 @@ use crate::validity::Validity;
 mod boolean;
 mod bytes;
 mod decimal;
+mod fixed_size_binary;
 
 mod nested;
 pub use nested::RowComparator;
@@ -215,7 +218,12 @@ impl ScalarFnVTable for Compare {
         Ok(DType::Bool((lhs.is_nullable() || rhs.is_nullable()).into()))
     }
 
-    fn supports(&self, _options: &CompareOptions, args: &[DType]) -> bool {
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &CompareOptions,
+        args: &[DType],
+    ) -> bool {
         match args {
             [lhs, rhs] => lhs.eq_ignore_nullability(rhs) && comparable(lhs),
             _ => false,
@@ -439,7 +447,6 @@ fn compare_arrays(
     validate_comparison_dtypes(lhs.dtype(), rhs.dtype())?;
 
     match lhs.dtype() {
-        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         // Every value of the null dtype is null, so every comparison result is null.
         DType::Null => Ok(ConstantArray::new(
             Scalar::null(DType::Bool(Nullability::Nullable)),
@@ -450,6 +457,9 @@ fn compare_arrays(
         DType::Primitive(..) => primitive::compare_primitive(lhs, rhs, op, mode, ctx),
         DType::Decimal(..) => decimal::compare_decimal(lhs, rhs, op, nullability, ctx),
         DType::Utf8(_) | DType::Binary(_) => bytes::compare_bytes(lhs, rhs, op, nullability, ctx),
+        DType::FixedSizeBinary(..) => {
+            fixed_size_binary::compare_fixed_size_binary(lhs, rhs, op, nullability, ctx)
+        }
         DType::Struct(..) | DType::List(..) | DType::FixedSizeList(..) | DType::Map(..) => {
             nested::compare_nested(lhs, rhs, op, mode, nullability, ctx)
         }
@@ -461,10 +471,10 @@ fn compare_arrays(
 
 /// Returns whether [`Compare`] can compare two values of `dtype`.
 ///
-/// Every value type is comparable except `FixedSizeBinary`, `Union` and `Variant`. A struct, list,
-/// fixed-size list or map is comparable when all of its fields, elements, keys and values are, and
-/// an extension type is comparable when its storage type is. Functions that execute through
-/// [`Compare`] can use this to declare the dtypes they support.
+/// Every value type is comparable except `Union` and `Variant`. A struct, list, fixed-size list,
+/// or map is comparable when all of its fields, elements, keys, and values are, and an extension
+/// type is comparable when its storage type is. Functions that execute through [`Compare`] can
+/// use this to declare the dtypes they support.
 pub fn comparable(dtype: &DType) -> bool {
     match dtype {
         DType::Null
@@ -472,12 +482,13 @@ pub fn comparable(dtype: &DType) -> bool {
         | DType::Primitive(..)
         | DType::Decimal(..)
         | DType::Utf8(_)
-        | DType::Binary(_) => true,
+        | DType::Binary(_)
+        | DType::FixedSizeBinary(..) => true,
         DType::Struct(fields, _) => fields.fields().all(|field| comparable(&field)),
         DType::List(element, _) | DType::FixedSizeList(element, ..) => comparable(element),
         DType::Map(map, _) => comparable(&map.key_dtype()) && comparable(&map.value_dtype()),
         DType::Extension(ext) => comparable(ext.storage_dtype()),
-        DType::FixedSizeBinary(..) | DType::Union(..) | DType::Variant(_) => false,
+        DType::Union(..) | DType::Variant(_) => false,
     }
 }
 

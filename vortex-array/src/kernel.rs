@@ -27,8 +27,9 @@ use crate::matcher::Matcher;
 
 /// Asks whether a parent supports children of these dtypes.
 ///
-/// [`ExecuteParentKernel::supports`] receives one to ask about the dtypes nested in its own, such
-/// as the elements of a list. It answers from the same snapshot of the session's support
+/// [`ExecuteParentKernel::supports`] and
+/// [`ScalarFnVTable::supports`](crate::scalar_fn::ScalarFnVTable::supports) receive one to ask
+/// about the dtypes nested in their own, such as the elements of a list. It answers from the same snapshot of the session's support
 /// declarations as the question that called it.
 pub type SupportsFn<'a> = &'a dyn Fn(&ArrayDataRef, &[DType]) -> bool;
 
@@ -58,9 +59,9 @@ pub trait ExecuteParentKernel<V: VTable>: Debug + Send + Sync + 'static {
     /// Returns whether this kernel executes `parent` for children of these dtypes, one per slot.
     ///
     /// Registering the kernel puts this in the session's one map of support declarations,
-    /// beside the scalar functions' own. It counts only when `V` is the canonical encoding of
-    /// `children[0]`: a kernel on any other encoding is a fast path, never changes what a parent
-    /// supports, and keeps the default.
+    /// beside the scalar functions' own. Implementations must check `children` themselves; a
+    /// kernel on a non-canonical encoding is a fast path, never changes what a parent supports,
+    /// and keeps the default.
     ///
     /// `supports` asks about nested dtypes. `parent` is the parent's vtable and data, without
     /// children. For a scalar function it is

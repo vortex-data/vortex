@@ -13,6 +13,7 @@ immutable = false
 # Components added by this edition.
 [added]
 arrays = [
+    "vortex.fixed_size_binary",
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
@@ -27,6 +28,7 @@ aggregates = []
 # editions of the family.
 [components]
 arrays = [
+    "vortex.fixed_size_binary",
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",

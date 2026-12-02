@@ -17,6 +17,7 @@ use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -200,6 +201,13 @@ impl ScalarFnVTable for VariantPack {
             );
         }
         Ok(arg_dtypes[0].clone())
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        match (options.shredded_validity, args) {
+            (false, [_, _]) | (true, [_, _, _]) => self.return_dtype(options, args).is_ok(),
+            _ => false,
+        }
     }
 
     fn execute(

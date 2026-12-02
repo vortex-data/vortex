@@ -24,6 +24,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtDTypeRef;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -277,6 +278,13 @@ impl ScalarFnVTable for SpatialCollect {
 
     fn return_dtype(&self, _: &Self::Options, dtypes: &[DType]) -> VortexResult<DType> {
         Ok(DType::Extension(collect_dtype(dtypes)?))
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, _: &Self::Options, args: &[DType]) -> bool {
+        match args {
+            [_] => collect_dtype(args).is_ok(),
+            _ => false,
+        }
     }
 
     fn execute(

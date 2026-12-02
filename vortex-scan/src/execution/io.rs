@@ -27,52 +27,34 @@ use vortex_io::request::IoBatch;
 use vortex_io::request::IoIntent;
 use vortex_io::request::IoOwnerId;
 use vortex_io::request::IoRequestId;
-use vortex_io::request::IoResult;
 use vortex_io::request::IoService;
 use vortex_io::request::IoSource;
-use vortex_io::request::IoTarget;
 use vortex_utils::aliases::hash_map::HashMap;
 
-use crate::execution::SegmentLocation;
 use crate::source::SegmentFuture;
 use crate::source::SegmentId;
 use crate::source::SegmentSource;
 
-/// Byte ranges of a file's segments, keyed by `(offset, length)`, back to their segment ids.
-pub(crate) type SegmentRanges = Arc<HashMap<(u64, usize), SegmentId>>;
-
-pub(crate) fn segment_ranges(locations: &[SegmentLocation]) -> SegmentRanges {
-    let ranges = locations.iter().enumerate().map(|(id, location)| {
-        let id = SegmentId::from(u32::try_from(id).unwrap_or(u32::MAX));
-        ((location.offset, location.length as usize), id)
-    });
-    Arc::new(ranges.collect())
-}
-
 /// Serves splits from any [`SegmentSource`], by segment id.
 pub(crate) struct SegmentScanIo {
     segments: Arc<dyn SegmentSource>,
-    ranges: SegmentRanges,
 }
 
 impl SegmentScanIo {
-    pub(crate) fn new(segments: Arc<dyn SegmentSource>, ranges: SegmentRanges) -> Self {
-        Self { segments, ranges }
+    pub(crate) fn new(segments: Arc<dyn SegmentSource>) -> Self {
+        Self { segments }
     }
 }
 
 impl IoService for SegmentScanIo {
     fn session(&self) -> Arc<dyn IoSource> {
-        Arc::new(SegmentIoSource::new(
-            Arc::clone(&self.segments),
-            Arc::clone(&self.ranges),
-        ))
+        Arc::new(SegmentIoSource::new(Arc::clone(&self.segments)))
     }
 }
 
-/// Serves a split's range requests from a segment source, without blocking.
+/// Serves a split's segment requests from a segment source, without blocking.
 ///
-/// Each requested range names one segment. [`submit`](IoSource::submit) starts its read at once,
+/// [`submit`](IoSource::submit) starts its read at once,
 /// [`poll`](IoSource::poll) takes a finished one if there is any, and the split's future awaits
 /// the next with [`poll_completion`](IoSource::poll_completion) when the driver has nothing else
 /// to run. [`wait`](IoSource::wait) is never called.
@@ -81,7 +63,6 @@ impl IoService for SegmentScanIo {
 /// fetch consumes it, so a source that coalesces requests can fold it into a nearby read.
 pub(super) struct SegmentIoSource {
     segments: Arc<dyn SegmentSource>,
-    ranges: SegmentRanges,
     reads: Mutex<FuturesUnordered<BoxFuture<'static, Result<Completion, Aborted>>>>,
     ready: Mutex<VecDeque<Completion>>,
     /// Per-owner abort handles for in-flight subscriptions; aborted on [`release`](IoSource::release)
@@ -98,10 +79,9 @@ pub(super) struct SegmentIoSource {
 type Prefetched = Shared<BoxFuture<'static, Result<BufferHandle, Arc<VortexError>>>>;
 
 impl SegmentIoSource {
-    pub(super) fn new(segments: Arc<dyn SegmentSource>, ranges: SegmentRanges) -> Self {
+    pub(super) fn new(segments: Arc<dyn SegmentSource>) -> Self {
         Self {
             segments,
-            ranges,
             reads: Mutex::new(FuturesUnordered::new()),
             ready: Mutex::default(),
             owners: Mutex::default(),
@@ -128,16 +108,7 @@ impl IoSource for SegmentIoSource {
         let mut prefetched = self.prefetched.lock();
         let mut owners = self.owners.lock();
         for request in batch {
-            let IoTarget::Range { offset, len, .. } = request.target else {
-                vortex_bail!(
-                    "SegmentIoSource only serves byte ranges, not {:?}",
-                    request.target
-                );
-            };
-            let segment = *self
-                .ranges
-                .get(&(offset, len))
-                .ok_or_else(|| vortex_err!("No segment at bytes {offset}+{len}"))?;
+            let segment = request.target.segment;
             if request.intent == IoIntent::Announce {
                 self.announced
                     .lock()
@@ -191,7 +162,7 @@ impl IoSource for SegmentIoSource {
                 ready.push_back(Completion {
                     owner,
                     request: id,
-                    result: result.map(IoResult::Bytes),
+                    result,
                 });
                 continue;
             }
@@ -199,7 +170,7 @@ impl IoSource for SegmentIoSource {
                 Completion {
                     owner,
                     request: id,
-                    result: bytes.await.map(IoResult::Bytes),
+                    result: bytes.await,
                 }
             });
             owners.entry(owner).or_default().insert(id, abort);
@@ -312,13 +283,11 @@ mod tests {
     use vortex_io::request::IoOwnerId;
     use vortex_io::request::IoRequest;
     use vortex_io::request::IoRequestId;
-    use vortex_io::request::IoResult;
     use vortex_io::request::IoSource;
     use vortex_io::request::IoTarget;
     use vortex_mask::Mask;
 
     use super::SegmentIoSource;
-    use super::segment_ranges;
     use crate::execution::PreparedScan;
     use crate::execution::SegmentLocation;
     use crate::execution::SelectedRows;
@@ -361,7 +330,7 @@ mod tests {
         IoRequest {
             intent,
             request: IoRequestId(id),
-            target: IoTarget::range(0, 4),
+            target: IoTarget::segment(SegmentId::from(0)),
         }
     }
 
@@ -388,14 +357,9 @@ mod tests {
     async fn pending_read_wakes_after_an_immediate_completion() -> VortexResult<()> {
         let (sender, receiver) = oneshot::channel();
         let segments = Arc::new(MixedSegments(Mutex::new(Some(receiver))));
-        let locations = [0, 4].map(|offset| SegmentLocation {
-            offset,
-            length: 4,
-            alignment: Alignment::none(),
-        });
-        let io = SegmentIoSource::new(segments, segment_ranges(&locations));
+        let io = SegmentIoSource::new(segments);
         let mut pending = request(IoIntent::Fetch, 1);
-        pending.target = IoTarget::range(4, 4);
+        pending.target = IoTarget::segment(SegmentId::from(1));
         io.submit(IoOwnerId(0), vec![pending, request(IoIntent::Fetch, 0)])?;
         let immediate = io.poll()?.expect("the in-memory read is already ready");
         assert_eq!(immediate.request, IoRequestId(0));
@@ -422,12 +386,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_reuses_a_prefetched_read() -> VortexResult<()> {
         let segments = Arc::new(CountingSegments::default());
-        let location = SegmentLocation {
-            offset: 0,
-            length: 4,
-            alignment: Alignment::none(),
-        };
-        let io = SegmentIoSource::new(Arc::clone(&segments) as _, segment_ranges(&[location]));
+        let io = SegmentIoSource::new(Arc::clone(&segments) as _);
 
         io.submit(IoOwnerId(0), vec![request(IoIntent::Prefetch, 0)])?;
         assert_eq!(segments.0.load(Ordering::Relaxed), 1);
@@ -460,12 +419,7 @@ mod tests {
     #[tokio::test]
     async fn announcements_keep_independent_consumers() -> VortexResult<()> {
         let segments = Arc::new(CountingSegments::default());
-        let location = SegmentLocation {
-            offset: 0,
-            length: 4,
-            alignment: Alignment::none(),
-        };
-        let io = SegmentIoSource::new(Arc::clone(&segments) as _, segment_ranges(&[location]));
+        let io = SegmentIoSource::new(Arc::clone(&segments) as _);
         io.submit(
             IoOwnerId(0),
             vec![
@@ -492,12 +446,7 @@ mod tests {
     #[test]
     fn release_drops_queued_ready_completions() -> VortexResult<()> {
         let segments = Arc::new(CountingSegments::default());
-        let location = SegmentLocation {
-            offset: 0,
-            length: 4,
-            alignment: Alignment::none(),
-        };
-        let io = SegmentIoSource::new(segments, segment_ranges(&[location]));
+        let io = SegmentIoSource::new(segments);
         io.submit(IoOwnerId(0), vec![request(IoIntent::Fetch, 0)])?;
         io.submit(IoOwnerId(1), vec![request(IoIntent::Fetch, 1)])?;
 
@@ -587,7 +536,6 @@ mod tests {
                 length: 4,
                 alignment: Alignment::none(),
             }));
-        let ranges = segment_ranges(&locations);
         let cache = ScanCache::with_retained_bytes(0);
         let values = cache.values();
         let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -608,7 +556,6 @@ mod tests {
             rows: 0..2,
             selection: Selection::All,
             segments,
-            ranges,
             cache,
             locations,
             projection,
@@ -621,7 +568,7 @@ mod tests {
         struct ParentPlanner(VecDeque<(WorkScope, Box<dyn Planner>)>);
 
         impl IoConsumer for ParentPlanner {
-            fn set_io_result(&mut self, _request: IoRequestId, _result: IoResult) {}
+            fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
         }
 
         impl Planner for ParentPlanner {
@@ -713,14 +660,9 @@ mod tests {
     fn release_drops_inflight_subscription_without_waiting_for_read() -> VortexResult<()> {
         let (_sender, receiver) = oneshot::channel();
         let segments = Arc::new(MixedSegments(Mutex::new(Some(receiver))));
-        let locations = [0, 4].map(|offset| SegmentLocation {
-            offset,
-            length: 4,
-            alignment: Alignment::none(),
-        });
-        let io = SegmentIoSource::new(segments, segment_ranges(&locations));
+        let io = SegmentIoSource::new(segments);
         let mut pending = request(IoIntent::Fetch, 1);
-        pending.target = IoTarget::range(4, 4);
+        pending.target = IoTarget::segment(SegmentId::from(1));
 
         io.submit(IoOwnerId(0), vec![pending])?;
         io.release(IoOwnerId(0));
@@ -741,14 +683,9 @@ mod tests {
     fn clear_drops_pending_owner_subscriptions() -> VortexResult<()> {
         let (_sender, receiver) = oneshot::channel();
         let segments = Arc::new(MixedSegments(Mutex::new(Some(receiver))));
-        let locations = [0, 4].map(|offset| SegmentLocation {
-            offset,
-            length: 4,
-            alignment: Alignment::none(),
-        });
-        let io = SegmentIoSource::new(segments, segment_ranges(&locations));
+        let io = SegmentIoSource::new(segments);
         let mut pending = request(IoIntent::Fetch, 1);
-        pending.target = IoTarget::range(4, 4);
+        pending.target = IoTarget::segment(SegmentId::from(1));
 
         io.submit(IoOwnerId(0), vec![pending])?;
         assert!(!io.owners.lock().is_empty());
