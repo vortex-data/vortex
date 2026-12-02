@@ -26,7 +26,7 @@ else:
     # See https://github.com/pandas-dev/pandas/issues/60068 for more details
     _old_ArrowDtype_type = cast(
         Callable[[pandas.ArrowDtype], type],
-        pandas.ArrowDtype.type.fget,  # ty: ignore[unresolved-attribute]
+        pandas.ArrowDtype.type.fget,  # ty: ignore[missing-attribute]
     )
 
     @property
