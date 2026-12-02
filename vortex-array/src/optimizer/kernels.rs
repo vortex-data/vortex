@@ -44,7 +44,6 @@ use crate::array::ArrayDataRef;
 use crate::array::VTable;
 use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::AnyScalarFn;
-use crate::canonical_encoding_id;
 use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
 use crate::kernel::SupportsFn;
@@ -221,7 +220,7 @@ impl DynExecuteParentKernel for ExecuteParentFnKernel {
 
 #[derive(Debug)]
 struct RegisteredExecuteParentKernel<V, K> {
-    _child: V,
+    _child: PhantomData<V>,
     kernel: K,
 }
 
@@ -259,10 +258,7 @@ where
         parent: &ArrayDataRef,
         children: &[DType],
     ) -> bool {
-        // Only a kernel on the canonical encoding of the first child declares support. Kernels
-        // on other encodings are fast paths.
-        children.first().and_then(canonical_encoding_id) == Some(self._child.id())
-            && self.kernel.supports(supports, parent, children)
+        self.kernel.supports(supports, parent, children)
     }
 }
 
@@ -479,7 +475,7 @@ impl ArrayKernels {
     {
         let child_id = child.id();
         let registered = Arc::new(RegisteredExecuteParentKernel {
-            _child: child,
+            _child: PhantomData::<V>,
             kernel,
         });
         self.push_supports(parent, Arc::clone(&registered) as Arc<dyn DynSupports>);
@@ -762,7 +758,7 @@ mod tests {
             &Cast.bind(timestamp(TimeUnit::Nanoseconds)),
             &[timestamp(TimeUnit::Milliseconds)]
         ));
-        // FixedSizeBinary has no canonical encoding, so no kernel answers for it.
+        // FixedSizeBinary only casts to the same width, not to i32.
         assert!(!kernels.supports(&Cast.bind(i32), &[DType::FixedSizeBinary(16, NonNullable)]));
         Ok(())
     }
