@@ -121,6 +121,17 @@ def test_a_team_bug_belongs_to_its_filer_until_assigned():
     assert MENTIONS.owners(bot_bug, Category.INTERNAL_BUG) == "<@UGATESN> (on call)"
 
 
+def test_a_reassignment_names_its_slack_users_as_owners():
+    bug = item(3, author=TEAMMATE, labels=["bug"])
+    override = state.ItemState(3, owners=("UALICE", "UNEW"), owners_by="UGATESN")
+    assert MENTIONS.owners(bug, Category.INTERNAL_BUG, override) == "<@UALICE>, <@UNEW>"
+    # Without a mention, a mapped user appears as their GitHub login, and an unmapped user as
+    # their Slack ID.
+    assert MENTIONS.plain().owners(bug, Category.INTERNAL_BUG, override) == "alice, UNEW"
+    # An empty override falls back to the filer.
+    assert MENTIONS.owners(bug, Category.INTERNAL_BUG, state.ItemState(3)) == "<@UGATESN>"
+
+
 def test_overview_hides_snoozed_items_and_counts_them():
     later = (NOW + timedelta(hours=5)).timestamp()
     rows = [row(1), row(2, snooze_until=later), row(3, owes=Owes.CONTRIBUTOR, snooze_until=later)]

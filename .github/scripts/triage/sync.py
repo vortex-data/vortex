@@ -17,7 +17,7 @@ from functools import partial
 from typing import Any, Protocol
 
 from . import render
-from .commands import Invalid, Priority, Snooze, SnoozeUntil, Unsnooze, parse, snooze_end
+from .commands import Invalid, Priority, Reassign, Snooze, SnoozeUntil, Unsnooze, parse, snooze_end
 from .github import Ended, Item
 from .hours import (
     in_window,
@@ -510,6 +510,14 @@ class Run:
         elif isinstance(command, Priority):
             reply = render.prioritized(command.tier, user, state.priority is not None)
             state = replace(state, priority=command.tier, priority_by=user if command.tier else "")
+        elif isinstance(command, Reassign):
+            if command.users is None:
+                reply = render.reassigned(None, user, bool(state.owners))
+                state = replace(state, owners=(), owners_by="")
+            else:
+                owners = tuple(command.users or (user,))
+                reply = render.reassigned(owners, user, bool(state.owners))
+                state = replace(state, owners=owners, owners_by=user)
         else:
             assert isinstance(command, Invalid)
             reply = render.invalid(command.error)
@@ -624,6 +632,8 @@ class Run:
         return replace(state, waiting=ts, waiting_card=card)
 
     def _owners(self, row: render.Row) -> list[str | None]:
+        if row.state is not None and row.state.owners:
+            return list(dict.fromkeys(row.state.owners))
         logins = owner_logins(row.item, row.assessment.category)
         users = [
             self.config.users[login.lower()]
@@ -755,7 +765,9 @@ class Run:
             return
         owners = self._owners(row)
         logins = owner_logins(row.item, row.assessment.category)
-        on_call = not any(login.lower() in self.config.users for login in logins)
+        on_call = not root.state.owners and not any(
+            login.lower() in self.config.users for login in logins
+        )
         ended = self._snooze_ended(root.state)
         reminder = render.item_reminder(row, owners, on_call, ended, self.now)
         # The end of a snooze has its own key, because the item may already have today's reminder.
