@@ -44,10 +44,11 @@ impl CompressedFieldSizes {
 
         // Unlike `children`, `visit_layouts` caches no layout, so this does not grow a cached
         // footer.
-        root.visit_layouts(|layout_path, segment_ids| {
+        root.visit_layouts(|layout| {
             // Only field children extend the path. Chunks, zone maps and dictionaries stay in the
             // field of their parent.
-            let path = layout_path
+            let path = layout
+                .path()
                 .iter()
                 .filter_map(|child_type| match child_type {
                     LayoutChildType::Field(name) => Some(Field::from(name.clone())),
@@ -56,11 +57,11 @@ impl CompressedFieldSizes {
                 .collect::<FieldPath>();
             // The walk visits a parent before its children, so only a field child can have a path
             // that is not seeded yet.
-            if matches!(layout_path.last(), Some(LayoutChildType::Field(_))) {
+            if matches!(layout.path().last(), Some(LayoutChildType::Field(_))) {
                 sizes.entry(path.clone()).or_insert(0);
             }
 
-            for &segment_id in segment_ids {
+            for &segment_id in layout.segment_ids() {
                 match attribution.entry(segment_id) {
                     Entry::Occupied(mut entry) => {
                         let ancestor = common_prefix(entry.get(), &path);
@@ -305,8 +306,8 @@ mod tests {
         for footer in [summary.footer(), reopened.footer()] {
             let root = footer.layout();
             let mut visits = Vec::new();
-            root.visit_layouts(|layout_path, segment_ids| {
-                visits.push((layout_path.to_vec(), segment_ids.to_vec()));
+            root.visit_layouts(|layout| {
+                visits.push((layout.path().to_vec(), layout.segment_ids().to_vec()));
                 Ok(())
             })?;
 

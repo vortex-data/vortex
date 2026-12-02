@@ -424,8 +424,30 @@ impl LayoutChildType {
     }
 }
 
+/// A layout that `visit_layouts` passes to its visitor.
+#[derive(Clone, Copy, Debug)]
+pub struct VisitedLayout<'a> {
+    // The fields are private, so a new field does not break callers.
+    path: &'a [LayoutChildType],
+    segment_ids: &'a [SegmentId],
+}
+
+impl<'a> VisitedLayout<'a> {
+    /// Returns the child types from the layout that the walk started at to this layout, one per
+    /// level (e.g. `[Field("a"), Auxiliary("zones")]`). Empty for the layout that the walk
+    /// started at.
+    pub fn path(&self) -> &'a [LayoutChildType] {
+        self.path
+    }
+
+    /// Returns the segment IDs that this layout references directly.
+    pub fn segment_ids(&self) -> &'a [SegmentId] {
+        self.segment_ids
+    }
+}
+
 /// The visitor that `visit_layouts` passes down its walk.
-type LayoutVisitor<'a> = dyn FnMut(&[LayoutChildType], &[SegmentId]) -> VortexResult<()> + 'a;
+type LayoutVisitor<'a> = dyn FnMut(VisitedLayout<'_>) -> VortexResult<()> + 'a;
 
 impl dyn DynLayout + '_ {
     /// Returns a cloned erased layout reference.
@@ -480,10 +502,9 @@ impl dyn DynLayout + '_ {
 
     /// Visits this layout and every layout below it, depth first in slot order.
     ///
-    /// For each layout, `visit` receives the path from this layout to it, one [`LayoutChildType`]
-    /// per level (e.g. `[Field("a"), Auxiliary("zones")]`, empty for this layout), and the segment
-    /// IDs that the layout references directly. The walk stops at the first error, from `visit` or
-    /// from materializing a child, and returns it.
+    /// For each layout, `visit` receives a [`VisitedLayout`] with the path from this layout to it
+    /// and the segment IDs that the layout references directly. The walk stops at the first error,
+    /// from `visit` or from materializing a child, and returns it.
     ///
     /// Unlike [`Self::children`] and [`Self::depth_first_traversal`], the walk caches no layout, so
     /// a walk over the layout of a cached footer does not grow the footer. For a layout read from a
@@ -491,9 +512,12 @@ impl dyn DynLayout + '_ {
     /// leaf, so it does not detect a corrupt leaf.
     pub fn visit_layouts(
         &self,
-        mut visit: impl FnMut(&[LayoutChildType], &[SegmentId]) -> VortexResult<()>,
+        mut visit: impl FnMut(VisitedLayout<'_>) -> VortexResult<()>,
     ) -> VortexResult<()> {
-        visit(&[], &self.segment_ids())?;
+        visit(VisitedLayout {
+            path: &[],
+            segment_ids: &self.segment_ids(),
+        })?;
         self.visit_children(&mut Vec::new(), &mut visit)
     }
 
@@ -515,9 +539,15 @@ impl dyn DynLayout + '_ {
             // from its parent when the parent can give them. It drops any other child after the
             // child's subtree.
             if let Some(segment_ids) = self.dyn_leaf_slot_segment_ids(slot) {
-                visit(path, &segment_ids)?;
+                visit(VisitedLayout {
+                    path,
+                    segment_ids: &segment_ids,
+                })?;
             } else if let Some(child) = self.dyn_slot_without_caching(slot)? {
-                visit(path, &child.segment_ids())?;
+                visit(VisitedLayout {
+                    path,
+                    segment_ids: &child.segment_ids(),
+                })?;
                 child.visit_children(path, visit)?;
             }
             path.pop();
