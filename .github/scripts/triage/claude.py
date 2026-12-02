@@ -66,6 +66,11 @@ low. Keep the rules' choice unless the item's content clearly calls for another,
 request that fixes one.
 - Lower an item that is a duplicate, already fixed, superseded by another pull request, or a \
 question that already has its answer.
+- A pull request with `closes_fuzzer_issues` closes those issues when it merges, and the fuzzer \
+never re-runs their crash, so a wrong or partial fix hides the crash for good. Double check that \
+the pull request really fixes each of them, and never lower its priority unless the thread shows \
+a teammate confirming the fix; if nobody has confirmed it, say in `priority_reason` that the \
+crash still needs verification.
 Age alone is never a reason to lower a bug report or a pull request, because the maintainers \
 snooze the ones that can wait.
 

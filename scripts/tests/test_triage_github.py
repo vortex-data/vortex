@@ -98,6 +98,26 @@ def test_parse_pull_request_fields_and_pushes():
     assert item.changed_lines == 15
 
 
+def test_parse_reads_the_issues_a_pull_request_closes():
+    item = github.parse(
+        "pr",
+        pr(
+            closingIssuesReferences={
+                "nodes": [
+                    {"number": 12173, "labels": {"nodes": [{"name": "fuzzer"}, {"name": "bug"}]}},
+                    {"number": 11522, "labels": {"nodes": []}},
+                ]
+            }
+        ),
+    )
+    assert item.closing == (
+        github.Closing(12173, frozenset({"fuzzer", "bug"})),
+        github.Closing(11522, frozenset()),
+    )
+    # Issues never fetch closing references, and older scans may lack the field entirely.
+    assert github.parse("issue", node()).closing == ()
+
+
 def test_team_pushes_are_not_replies():
     # "Update branch" by a teammate, a teammate's force-push, or a teammate's rebase of the
     # contributor's commits must not count as an answer.

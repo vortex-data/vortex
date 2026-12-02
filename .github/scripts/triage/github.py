@@ -43,6 +43,7 @@ query($owner: String!, $name: String!, $cursor: String) {
 """
 _PR_FIELDS = """
         isDraft additions deletions
+        closingIssuesReferences(first: 20) { nodes { number labels(first: 20) { nodes { name } } } }
         reviews(last: 100) { nodes { submittedAt state body author { login __typename } } }
         timelineItems(
           last: 100
@@ -82,6 +83,14 @@ class Event:
 
 
 @dataclass(frozen=True)
+class Closing:
+    """An issue that merging a pull request would close, through its closing keywords."""
+
+    number: int
+    labels: frozenset[str]
+
+
+@dataclass(frozen=True)
 class Item:
     """An open issue or pull request with the human activity on it, oldest first."""
 
@@ -99,6 +108,7 @@ class Item:
     draft: bool = False
     changed_lines: int = 0
     body: str = ""
+    closing: tuple[Closing, ...] = ()
 
 
 def gh_graphql(query: str, variables: dict[str, str | int]) -> dict[str, Any]:
@@ -205,6 +215,15 @@ def parse(kind: str, node: dict[str, Any]) -> Item:
             for r in node["reviews"]["nodes"]
         ]
         candidates += [_push(t, author) for t in node["timelineItems"]["nodes"]]
+    closing = ()
+    if kind == "pr":
+        closing = tuple(
+            Closing(
+                ref["number"],
+                frozenset(label["name"] for label in ref["labels"]["nodes"]),
+            )
+            for ref in (node.get("closingIssuesReferences") or {"nodes": []})["nodes"]
+        )
     events = sorted((e for e in candidates if e is not None), key=lambda e: e.at)
     login = _login(author)
     return Item(
@@ -222,6 +241,7 @@ def parse(kind: str, node: dict[str, Any]) -> Item:
         draft=bool(node.get("isDraft")),
         changed_lines=int(node.get("additions") or 0) + int(node.get("deletions") or 0),
         body=_trim(node.get("body"), _BODY_LIMIT),
+        closing=closing,
     )
 
 

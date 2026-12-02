@@ -61,6 +61,7 @@ def item(
     changed_lines: int = 1000,
     title: str = "A title",
     author_bot: bool = False,
+    closing: Iterable[Any] = (),
 ) -> Any:
     """Build an open item. Its opening event comes first, then `events`."""
     created = created or ago(days=1)
@@ -79,6 +80,7 @@ def item(
         events=(*opened, *events),
         draft=draft,
         changed_lines=changed_lines,
+        closing=tuple(closing),
     )
 
 

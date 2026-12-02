@@ -148,7 +148,22 @@ def test_payload_marks_roles_and_rule_answer():
         "priority_reason": "bug, active 3d ago",
     }
     assert entry["labels"] == ["bug"]
+    assert entry["closes_fuzzer_issues"] == []
     assert [e["role"] for e in entry["activity"]] == ["contributor", "team"]
+
+
+def test_payload_names_the_fuzzer_issues_a_pull_request_closes():
+    target = item(
+        1,
+        kind="pr",
+        created=ago(days=3),
+        closing=[
+            support.github.Closing(12173, frozenset({"bug", "fuzzer"})),
+            support.github.Closing(11522, frozenset({"bug"})),
+        ],
+    )
+    payload = evaluate.payload(evaluate.candidates([target], EMPTY, NOW), NOW)
+    assert payload["items"][0]["closes_fuzzer_issues"] == [12173]
 
 
 def test_load_verdicts_keeps_only_valid_entries_for_items_that_were_sent():

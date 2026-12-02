@@ -18,7 +18,16 @@ from typing import Any, NamedTuple
 
 from .github import Item
 from .hours import working_days_between
-from .rules import Assessment, Owes, Tier, Verdict, assess, verdict_applies, verdict_context
+from .rules import (
+    FUZZER_LABEL,
+    Assessment,
+    Owes,
+    Tier,
+    Verdict,
+    assess,
+    verdict_applies,
+    verdict_context,
+)
 from .state import ItemState
 from .sync import Channel, Judgment, new_root_numbers
 
@@ -154,6 +163,9 @@ def payload(chosen: list[tuple[Item, Assessment]], now: datetime) -> dict[str, A
                 "draft": item.draft,
                 "created_at": item.created_at,
                 "body": item.body,
+                "closes_fuzzer_issues": [
+                    ref.number for ref in item.closing if FUZZER_LABEL in ref.labels
+                ],
                 "rule_says": {
                     "owes": assessment.owes.value,
                     "reason": assessment.owes_reason,
