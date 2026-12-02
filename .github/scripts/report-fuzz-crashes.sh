@@ -7,6 +7,11 @@ set -euo pipefail
 shopt -s nullglob
 status=0
 fix_issue=""
+# GitHub's issue listing lags issue creation by several seconds, so a listing made
+# right after this run opens an issue misses it, and the parallel fuzzing jobs'
+# copies of one crash would each open their own issue. Issues this run opens are
+# kept here and always take part in the duplicate check.
+echo '[]' > created_issues.json
 for log in logs/fuzz_repro/*.log; do
   crash=$(basename "$log" .log)
   python3 -m fuzz_report extract "$log" \
@@ -14,7 +19,8 @@ for log in logs/fuzz_repro/*.log; do
   jq -e '.error_variant != "unknown" or .panic_message != "unknown"' crash_info.json \
     > /dev/null || continue
   gh issue list --repo "$REPO" --label fuzzer --state open \
-    --json number,title,body,url --limit 100 > fuzzer_issues.json
+    --json number,title,body,url --limit 100 > open_issues.json
+  jq -s 'add' open_issues.json created_issues.json > fuzzer_issues.json
   GITHUB_OUTPUT=/dev/null python3 -m fuzz_report check-duplicate \
     crash_info.json fuzzer_issues.json -o dedup_result.json
   : > report_output
@@ -23,9 +29,16 @@ for log in logs/fuzz_repro/*.log; do
     -v "FUZZ_TARGET=$FUZZ_TARGET" -v "FUZZ_NAME=$FUZZ_NAME" \
     -v "EXTRA_CARGO_ARGS=${EXTRA_CARGO_ARGS:-}" -v "CRASH_FILE=$crash" \
     -v "BRANCH=$BRANCH" -v "COMMIT=$COMMIT" -v "ARTIFACT_URL=$ARTIFACT_URL" || status=1
-  if [ ! -f new_crash_info.json ] && grep -q "^issue_created=true" report_output; then
-    cp crash_info.json new_crash_info.json
-    cat report_output >> "$GITHUB_OUTPUT"
+  if grep -q "^issue_created=true" report_output; then
+    jq --argjson number "$(sed -n 's/^issue_number=//p' report_output)" \
+      --rawfile body issue_body.md \
+      '. + [{number: $number, title: "", body: $body, url: ""}]' \
+      created_issues.json > created_issues.json.tmp
+    mv created_issues.json.tmp created_issues.json
+    if [ ! -f new_crash_info.json ]; then
+      cp crash_info.json new_crash_info.json
+      cat report_output >> "$GITHUB_OUTPUT"
+    fi
   fi
   if [ -z "$fix_issue" ] && grep -q "^needs_fix=true" report_output; then
     fix_issue=$(sed -n 's/^issue_number=//p' report_output)
