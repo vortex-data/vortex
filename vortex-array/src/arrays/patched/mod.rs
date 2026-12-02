@@ -47,7 +47,8 @@ pub fn integer_patches_id() -> ArrayId {
 /// When this is true, any arrays with interior `Patches` will be read as a `Patched`
 /// array, and eliminate the interior patches.
 ///
-/// The builtin compressor will also generate Patched arrays.
+/// This flag does not affect writing: the builtin compressor generates Patched arrays when the
+/// session's enabled editions allow their IDs, which the `unstable` edition does.
 pub fn use_experimental_patches() -> bool {
     static USE_EXPERIMENTAL_PATCHES: LazyLock<bool> =
         LazyLock::new(|| env::var("VORTEX_EXPERIMENTAL_PATCHED_ARRAY").is_ok_and(|v| v == "1"));

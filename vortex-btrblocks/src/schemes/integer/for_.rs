@@ -8,6 +8,7 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::patched::integer_patches_id;
 use vortex_compressor::builtins::BinaryDictScheme;
 use vortex_compressor::builtins::DecimalDictScheme;
 use vortex_compressor::builtins::FloatDictScheme;
@@ -50,19 +51,30 @@ enum FoRSchemeMode {
 pub(crate) static FOR_V1: FoRScheme = FoRScheme::v1();
 
 /// The FoR scheme that may produce one reference per 1024-element chunk.
+#[cfg(test)]
 pub(crate) static FOR_V2: FoRScheme = FoRScheme::v2();
 
-/// [`FOR_V1`] with a child that may give each 1024-element block its own bit width.
-static FOR_V1_BLOCKED: FoRScheme = FoRScheme {
-    mode: FoRSchemeMode::V1,
-    bitpacking: BitPackingScheme::v2(),
+/// The FoR variants [`refine`](Scheme::refine) picks from, indexed by [`for_variant_index`].
+static FOR_VARIANTS: [FoRScheme; 8] = {
+    let v1 = BitPackingScheme::v1();
+    let v2 = BitPackingScheme::v2();
+    [
+        FoRScheme::v1().with_bitpacking(v1),
+        FoRScheme::v1().with_bitpacking(v1.with_patched_array()),
+        FoRScheme::v1().with_bitpacking(v2),
+        FoRScheme::v1().with_bitpacking(v2.with_patched_array()),
+        FoRScheme::v2().with_bitpacking(v1),
+        FoRScheme::v2().with_bitpacking(v1.with_patched_array()),
+        FoRScheme::v2().with_bitpacking(v2),
+        FoRScheme::v2().with_bitpacking(v2.with_patched_array()),
+    ]
 };
 
-/// [`FOR_V2`] with a child that may give each 1024-element block its own bit width.
-static FOR_V2_BLOCKED: FoRScheme = FoRScheme {
-    mode: FoRSchemeMode::V2,
-    bitpacking: BitPackingScheme::v2(),
-};
+/// Returns the index into [`FOR_VARIANTS`] of the variant with v2 references, a v2 bit-packed
+/// child, and patches in a `Patched` array, as requested.
+const fn for_variant_index(v2: bool, bitpacking_v2: bool, patched: bool) -> usize {
+    (v2 as usize) << 2 | (bitpacking_v2 as usize) << 1 | patched as usize
+}
 
 /// Frame of Reference encoding.
 ///
@@ -76,7 +88,9 @@ static FOR_V2_BLOCKED: FoRScheme = FoRScheme {
 /// BitPacking scheme does not stop FoR from bit-packing; disallowing `fastlanes.bitpacked` does.
 ///
 /// The default uses v1 for both. [`refine`](Scheme::refine) picks v2 references when
-/// `fastlanes.for.v2` is allowed, and a v2 child when `fastlanes.bitpacked.v2` is allowed.
+/// `fastlanes.for.v2` is allowed, and refines the child as [`BitPackingScheme`] does: a v2 child
+/// when `fastlanes.bitpacked.v2` is allowed, and its patches in a `Patched` array when
+/// `vortex.patched.integer` is allowed.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct FoRScheme {
     mode: FoRSchemeMode,
@@ -98,6 +112,11 @@ impl FoRScheme {
             mode: FoRSchemeMode::V2,
             bitpacking: BitPackingScheme::v1(),
         }
+    }
+
+    /// Bit-packs the residuals with `bitpacking`.
+    const fn with_bitpacking(self, bitpacking: BitPackingScheme) -> Self {
+        Self { bitpacking, ..self }
     }
 }
 
@@ -126,12 +145,11 @@ impl Scheme for FoRScheme {
     }
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        match (allowed(&for_v2_id()), allowed(&bitpacked_v2_id())) {
-            (false, false) => &FOR_V1,
-            (false, true) => &FOR_V1_BLOCKED,
-            (true, false) => &FOR_V2,
-            (true, true) => &FOR_V2_BLOCKED,
-        }
+        &FOR_VARIANTS[for_variant_index(
+            allowed(&for_v2_id()),
+            allowed(&bitpacked_v2_id()),
+            allowed(&integer_patches_id()),
+        )]
     }
 
     /// Children: references=0 in v2 mode. The encoded child is always bit-packed.

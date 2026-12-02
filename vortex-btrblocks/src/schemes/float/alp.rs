@@ -14,7 +14,6 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::patched::float_patches_id;
-use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
 use vortex_compressor::scheme::CompressionEstimate;
@@ -30,8 +29,22 @@ use crate::Scheme;
 use crate::schemes::patches::KeptPatches;
 
 /// ALP (Adaptive Lossless floating-Point) encoding.
+///
+/// Values ALP cannot encode become patches. They are stored inside the ALP array, or in a
+/// `vortex.patched.float` array that wraps it, which [`refine`](Scheme::refine) picks when that ID
+/// is allowed.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct ALPScheme;
+pub struct ALPScheme {
+    patched: bool,
+}
+
+/// The ALP scheme with patches inside the ALP array, the default.
+// A constant named like the type keeps `ALPScheme` usable as a value, as for a unit struct.
+#[allow(non_upper_case_globals)]
+pub const ALPScheme: ALPScheme = ALPScheme { patched: false };
+
+/// The ALP scheme with patches in a `Patched` array around the ALP array.
+static ALP_PATCHED: ALPScheme = ALPScheme { patched: true };
 
 impl Scheme for ALPScheme {
     fn scheme_name(&self) -> &'static str {
@@ -43,12 +56,20 @@ impl Scheme for ALPScheme {
     }
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
-        // `compress_patches` stores constant patch values as a Constant array.
-        let mut encodings = vec![ALP.id(), Constant.id()];
-        if use_experimental_patches() {
-            encodings.push(float_patches_id());
+        if self.patched {
+            vec![ALP.id(), float_patches_id()]
+        } else {
+            // `compress_patches` stores constant patch values as a Constant array.
+            vec![ALP.id(), Constant.id()]
         }
-        encodings
+    }
+
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+        if allowed(&float_patches_id()) {
+            &ALP_PATCHED
+        } else {
+            &ALPScheme
+        }
     }
 
     /// Children: encoded_ints=0.
@@ -87,8 +108,14 @@ impl Scheme for ALPScheme {
         let alp_stats = alp_encoded.as_array().statistics().to_owned();
         let exponents = alp_encoded.exponents();
 
-        let (patches, keep) =
-            KeptPatches::new(self, 1, data.array(), alp_encoded.patches(), exec_ctx)?;
+        let (patches, keep) = KeptPatches::new(
+            self,
+            1,
+            data.array(),
+            alp_encoded.patches(),
+            self.patched,
+            exec_ctx,
+        )?;
         Ok(Encoded::new(
             vec![Child::new(self, 0, alp_encoded.encoded().clone())],
             keep,

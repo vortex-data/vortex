@@ -11,6 +11,7 @@ use vortex_array::VTable;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::patched::integer_patches_id;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::IntDictScheme;
@@ -32,10 +33,25 @@ use crate::Encoded;
 use crate::GenerateStatsOptions;
 use crate::Scheme;
 use crate::SchemeExt;
+use crate::schemes::patches::encode_patched_constant;
 
 /// Sparse encoding for single-value-dominated arrays.
+///
+/// The array is stored as its most frequent value with the other rows as patches: a Sparse array,
+/// or a `vortex.patched.integer` array around a constant, which [`refine`](Scheme::refine) picks
+/// when that ID is allowed.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct SparseScheme;
+pub struct SparseScheme {
+    patched: bool,
+}
+
+/// The Sparse scheme that produces Sparse arrays, the default.
+// A constant named like the type keeps `SparseScheme` usable as a value, as for a unit struct.
+#[allow(non_upper_case_globals)]
+pub const SparseScheme: SparseScheme = SparseScheme { patched: false };
+
+/// The Sparse scheme that produces `Patched` arrays around a constant.
+static SPARSE_PATCHED: SparseScheme = SparseScheme { patched: true };
 
 impl Scheme for SparseScheme {
     fn scheme_name(&self) -> &'static str {
@@ -47,7 +63,19 @@ impl Scheme for SparseScheme {
     }
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
-        vec![Sparse.id(), Constant.id()]
+        if self.patched {
+            vec![integer_patches_id(), Constant.id()]
+        } else {
+            vec![Sparse.id(), Constant.id()]
+        }
+    }
+
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+        if allowed(&integer_patches_id()) {
+            &SPARSE_PATCHED
+        } else {
+            &SparseScheme
+        }
     }
 
     fn stats_options(&self) -> GenerateStatsOptions {
@@ -162,6 +190,17 @@ impl Scheme for SparseScheme {
         let Some(sparse) = sparse_encoded.as_opt::<Sparse>() else {
             return Ok(Encoded::leaf(sparse_encoded));
         };
+
+        if self.patched {
+            return encode_patched_constant(
+                self,
+                sparse.fill_scalar().clone(),
+                len,
+                &sparse.patches(),
+                true,
+                exec_ctx,
+            );
+        }
 
         let values = sparse
             .patches()

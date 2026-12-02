@@ -30,6 +30,7 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::sum::sum;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::FixedSizeList;
@@ -45,7 +46,8 @@ use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::VarBin;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::patched::PatchedArraySlotsExt;
-use vortex_array::arrays::patched::use_experimental_patches;
+use vortex_array::arrays::patched::float_patches_id;
+use vortex_array::arrays::patched::integer_patches_id;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
@@ -95,12 +97,14 @@ use crate::schemes::boolean::BoolRunEndScheme;
 use crate::schemes::fixed_size_list::FixedSizeListSparseScheme;
 use crate::schemes::float::ALPRDScheme;
 use crate::schemes::float::ALPScheme;
+use crate::schemes::float::NullDominatedSparseScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::float::PcoScheme as FloatPcoScheme;
 use crate::schemes::integer::BitPackingScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::integer::PcoScheme as IntPcoScheme;
 use crate::schemes::integer::RunEndScheme;
+use crate::schemes::integer::SparseScheme as IntSparseScheme;
 #[cfg(feature = "zstd")]
 use crate::schemes::string;
 use crate::schemes::string::FSSTScheme;
@@ -680,9 +684,25 @@ fn test_float_scheme_compresses_its_validity(
     Ok(())
 }
 
-/// ALP stores the values it cannot encode as patches, which it keeps as they are.
-#[test]
-fn test_alp_keeps_its_patches() -> VortexResult<()> {
+/// Builds a compressor with `schemes` that produces `Patched` arrays only when `patched` is set.
+fn compressor_with_patched(schemes: &[&'static dyn Scheme], patched: bool) -> BtrBlocksCompressor {
+    let mut builder = BtrBlocksCompressorBuilder::empty();
+    for scheme in schemes {
+        builder = builder.with_new_scheme(*scheme);
+    }
+    if !patched {
+        builder
+            .allowed
+            .excluded
+            .extend([float_patches_id(), integer_patches_id()]);
+    }
+    builder.build()
+}
+
+/// ALP stores the values it cannot encode as patches, which it keeps as they are, inside ALP or in
+/// a `Patched` array around it when the Patched IDs are allowed.
+#[rstest]
+fn test_alp_keeps_its_patches(#[values(false, true)] patched: bool) -> VortexResult<()> {
     let input = PrimitiveArray::from_iter((0..100_000).map(|i| {
         if i % 1000 == 0 {
             PI
@@ -691,13 +711,10 @@ fn test_alp_keeps_its_patches() -> VortexResult<()> {
         }
     }))
     .into_array();
-    let compressor = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&ALPScheme)
-        .with_new_scheme(&BITPACKING_V1)
-        .build();
+    let compressor = compressor_with_patched(&[&ALPScheme, &BITPACKING_V1], patched);
     let compressed = assert_roundtrip(&compressor, &input)?;
 
-    let alp = if use_experimental_patches() {
+    let alp = if patched {
         compressed
             .as_opt::<Patched>()
             .ok_or_else(|| vortex_err!("expected Patched, got {}", compressed.encoding_id()))?
@@ -716,9 +733,44 @@ fn test_alp_keeps_its_patches() -> VortexResult<()> {
     );
     assert_eq!(
         alp.patches().is_some(),
-        !use_experimental_patches(),
+        !patched,
         "the patches are inside ALP unless a Patched array wraps it"
     );
+    Ok(())
+}
+
+/// Single-value-dominated integers and null-dominated floats are a Sparse array, or a `Patched`
+/// array around a constant when the Patched IDs are allowed.
+#[rstest]
+#[case::integer(
+    &IntSparseScheme,
+    PrimitiveArray::from_iter((0..10_000i32).map(|i| if i % 97 == 0 { i } else { 7 })).into_array(),
+)]
+#[case::null_dominated_float(
+    &NullDominatedSparseScheme,
+    PrimitiveArray::from_option_iter((0..10_000).map(|i| (i % 97 == 0).then(|| f64::from(i))))
+        .into_array(),
+)]
+fn test_sparse_patches_a_constant(
+    #[case] scheme: &'static dyn Scheme,
+    #[case] input: ArrayRef,
+    #[values(false, true)] patched: bool,
+) -> VortexResult<()> {
+    let compressor = compressor_with_patched(&[scheme], patched);
+    let compressed = assert_roundtrip(&compressor, &input)?;
+
+    if patched {
+        let patched = compressed
+            .as_opt::<Patched>()
+            .ok_or_else(|| vortex_err!("expected Patched, got {}", compressed.encoding_id()))?;
+        assert!(
+            patched.inner().is::<Constant>(),
+            "{}",
+            patched.inner().encoding_id()
+        );
+    } else {
+        assert!(compressed.is::<Sparse>(), "{}", compressed.encoding_id());
+    }
     Ok(())
 }
 
