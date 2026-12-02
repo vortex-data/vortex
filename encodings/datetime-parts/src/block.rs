@@ -18,13 +18,13 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
 use vortex_array::match_each_integer_ptype;
 use vortex_buffer::Buffer;
 use vortex_compute::lane_kernels::Repeat;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
 
 use crate::canonical::combine_parts;
 use crate::timestamp::SECONDS_PER_DAY;
@@ -224,10 +224,8 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::arrays::TemporalArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
-    use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::match_each_integer_ptype;
     use vortex_array::scalar::Scalar;
     use vortex_array::test_harness::fusion::fusion_trace;
@@ -236,6 +234,8 @@ mod tests {
     use vortex_fastlanes::FoR;
     use vortex_fastlanes::bitpack_compress::bitpack_encode;
     use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit;
 
     use crate::DateTimeParts;
     use crate::array::DateTimePartsArraySlotsExt;

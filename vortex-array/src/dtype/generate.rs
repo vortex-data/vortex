@@ -40,7 +40,7 @@ pub(crate) fn draw_ptype(tc: &TestCase) -> PType {
 /// Extension dtypes are not drawn, because they need a registered extension.
 pub(crate) fn draw_dtype(tc: &TestCase, depth: u8) -> DType {
     let kinds = if depth == 0 { 8 } else { 13 };
-    let nullability = Nullability::from(tc.draw(gs::booleans()));
+    let nullability = tc.draw(gs::default::<Nullability>());
     let child = || draw_dtype(tc, depth - 1);
     let width = || tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
 

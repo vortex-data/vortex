@@ -7,10 +7,10 @@
 //! narrow the days component when the values fit.
 
 use num_traits::AsPrimitive;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_temporal::datetime::TimeUnit;
 
 pub const SECONDS_PER_DAY: i64 = 86_400; // 24 * 60 * 60
 

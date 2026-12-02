@@ -9,16 +9,16 @@ use hegel::generators as gs;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
 use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::dtype::Nullability;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::DateTimeParts;
 

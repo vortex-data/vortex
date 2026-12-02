@@ -8,29 +8,30 @@
 
 use std::sync::Arc;
 
+use vortex_array::ArrayRef;
+use vortex_array::IntoArray;
+use vortex_array::arrays::Extension;
+use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::extension::ExtensionArrayExt;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::extension::ExtDTypeRef;
 use vortex_error::VortexError;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 
-use crate::ArrayRef;
-use crate::IntoArray;
-use crate::arrays::Extension;
-use crate::arrays::ExtensionArray;
-use crate::arrays::extension::ExtensionArrayExt;
-use crate::dtype::DType;
-use crate::dtype::extension::ExtDTypeRef;
-use crate::extension::datetime::AnyTemporal;
-use crate::extension::datetime::Date;
-use crate::extension::datetime::Duration;
-use crate::extension::datetime::TemporalMetadata;
-use crate::extension::datetime::Time;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
+use crate::datetime::AnyTemporal;
+use crate::datetime::Date;
+use crate::datetime::Duration;
+use crate::datetime::TemporalMetadata;
+use crate::datetime::Time;
+use crate::datetime::TimeUnit;
+use crate::datetime::Timestamp;
 
 /// An array wrapper for primitive values that have an associated temporal meaning.
 ///
-/// This is a wrapper around ExtensionArrays containing numeric types, each of which corresponds to
-/// either a timestamp or julian date (both referenced to UNIX epoch), OR a time since midnight.
+/// This is a wrapper around extension arrays with numeric storage. The extension dtype records the
+/// unit and metadata for timestamps, dates, durations, and times of day. Date values are counts
+/// relative to the Unix epoch; time values are counts since midnight.
 ///
 /// ## Arrow compatibility
 ///
@@ -53,8 +54,12 @@ pub struct TemporalData {
 pub type TemporalArray = TemporalData;
 
 impl TemporalData {
-    /// Create a new `TemporalData` holding either i32 day offsets, or i64 millisecond offsets
-    /// that are evenly divisible by the number of 86,400,000.
+    /// Create a new `TemporalData` holding i32 day offsets or i64 millisecond offsets relative to
+    /// the Unix epoch.
+    ///
+    /// Millisecond date values must represent whole days when used as dates. This constructor
+    /// validates the unit and storage type, but does not validate day alignment; callers must
+    /// ensure millisecond values are divisible by 86,400,000.
     ///
     /// This is equivalent to the data described by either of the `Date32` or `Date64` data types
     /// from Arrow.

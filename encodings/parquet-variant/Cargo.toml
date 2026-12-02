@@ -32,6 +32,7 @@ vortex-functions = { workspace = true }
 vortex-json = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }

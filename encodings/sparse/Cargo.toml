@@ -35,6 +35,7 @@ mimalloc = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness-hegel"] }
 vortex-arrow = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [[bench]]
 name = "sparse_canonical"
