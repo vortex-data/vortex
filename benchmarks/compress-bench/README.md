@@ -130,12 +130,12 @@ cargo run -p compress-bench --profile release_debug \
 ### cuDF
 
 cuDF has no Rust binding, so the benchmark drives it out of process: it spawns `python3` running
-`scripts/cudf-parquet-read.py`, which imports cuDF from the prebuilt `cudf-cu12` Python package,
+`scripts/cudf-parquet-read.py`, which imports cuDF from the prebuilt `cudf-cu13` Python package,
 reads the file, and prints its timings back as JSON on stdout. Nothing links against libcudf, so
 cuDF is a runtime requirement rather than a Rust build dependency:
 
 ```bash
-uv pip install --extra-index-url https://pypi.nvidia.com cudf-cu12 pandas pyarrow
+uv pip install --extra-index-url https://pypi.nvidia.com cudf-cu13 pandas pyarrow
 ```
 
 The clock lives inside that script rather than around the subprocess, so process spawn,

@@ -5,14 +5,18 @@ use vortex_error::VortexResult;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayView;
 use crate::array::VTable;
+use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::ExactScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
+use crate::kernel::SupportsFn;
 use crate::matcher::Matcher;
 use crate::optimizer::rules::ArrayParentReduceRule;
+use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::cast::Cast;
 
 /// Reduce rule for cast: restructure the array without reading buffers.
@@ -58,6 +62,16 @@ pub trait CastKernel: VTable {
         dtype: &DType,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>>;
+
+    /// Returns whether [`cast`](Self::cast) converts arrays of `source` to `target`.
+    /// Implementations must check that `source` matches this encoding's dtype.
+    ///
+    /// [`CastExecuteAdaptor`] answers [`ExecuteParentKernel::supports`] with it, so registering
+    /// the adaptor registers the cast's support. [`Cast`] declares the identity and temporal
+    /// casts itself. `supports` answers for nested casts, such as a list's elements.
+    fn supports(_supports: SupportsFn<'_>, _source: &DType, _target: &DType) -> bool {
+        false
+    }
 }
 
 /// Adapts a [`CastReduce`] impl into an [`ArrayParentReduceRule`] for `ScalarFnArray(Cast, ...)`.
@@ -106,5 +120,134 @@ where
             return Ok(Some(array.array().clone()));
         }
         <V as CastKernel>::cast(array, dtype, ctx)
+    }
+
+    fn supports(
+        &self,
+        supports: SupportsFn<'_>,
+        parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        match (cast_target(parent), children) {
+            (Some(target), [source]) => <V as CastKernel>::supports(supports, source, target),
+            _ => false,
+        }
+    }
+}
+
+/// The target dtype of a cast parent: the options of the `Cast` bound to the `ScalarFn` encoding.
+pub(crate) fn cast_target(parent: &ArrayDataRef) -> Option<&DType> {
+    parent.as_opt::<ScalarFn>()?.scalar_fn().as_opt::<Cast>()
+}
+
+/// Returns whether a cast from `source` to `target` is supported. Implementations of
+/// [`CastKernel::supports`] call this for the dtypes nested in theirs.
+pub(crate) fn cast_supported(supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
+    supports(
+        &ArrayDataRef::from(&Cast.bind(target.clone())),
+        std::slice::from_ref(source),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
+    use vortex_session::VortexSession;
+
+    use crate::dtype::DType;
+    use crate::dtype::DecimalDType;
+    use crate::dtype::Nullability::NonNullable;
+    use crate::dtype::Nullability::Nullable;
+    use crate::dtype::PType;
+    use crate::dtype::StructFields;
+    use crate::extension::datetime::TimeUnit;
+    use crate::extension::datetime::Timestamp;
+    use crate::optimizer::kernels::ArrayKernelsExt;
+    use crate::optimizer::kernels::KernelSession;
+    use crate::scalar_fn::ScalarFnVTableExt;
+    use crate::scalar_fn::builtin::cast::Cast;
+
+    static SESSION: LazyLock<VortexSession> =
+        LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
+
+    fn int(ptype: PType) -> DType {
+        DType::Primitive(ptype, NonNullable)
+    }
+
+    fn decimal() -> DType {
+        DType::Decimal(DecimalDType::new(10, 2), NonNullable)
+    }
+
+    fn list(element: DType) -> DType {
+        DType::List(Arc::new(element), NonNullable)
+    }
+
+    fn fixed_size_list(element: DType, size: u32) -> DType {
+        DType::FixedSizeList(Arc::new(element), size, NonNullable)
+    }
+
+    fn struct_(fields: impl IntoIterator<Item = (&'static str, DType)>) -> DType {
+        DType::Struct(fields.into_iter().collect::<StructFields>(), NonNullable)
+    }
+
+    fn timestamp(unit: TimeUnit) -> DType {
+        DType::Extension(Timestamp::new(unit, NonNullable).erased())
+    }
+
+    /// The casts the canonical cast kernels declare, matching what their `cast` executes.
+    #[rstest]
+    #[case::widen_int(int(PType::I32), int(PType::I64), true)]
+    #[case::change_sign(int(PType::I32), int(PType::U32), true)]
+    #[case::int_to_decimal(int(PType::I32), decimal(), true)]
+    #[case::float_to_decimal(int(PType::F64), decimal(), false)]
+    #[case::decimal_to_f64(decimal(), int(PType::F64), true)]
+    #[case::decimal_to_f32(decimal(), int(PType::F32), false)]
+    #[case::int_to_utf8(int(PType::I32), DType::Utf8(NonNullable), false)]
+    #[case::utf8_to_binary(DType::Utf8(NonNullable), DType::Binary(NonNullable), false)]
+    #[case::utf8_nullability(DType::Utf8(NonNullable), DType::Utf8(Nullable), true)]
+    #[case::fixed_size_binary_nullability(
+        DType::FixedSizeBinary(16, NonNullable),
+        DType::FixedSizeBinary(16, Nullable),
+        true
+    )]
+    #[case::fixed_size_binary_width(
+        DType::FixedSizeBinary(16, NonNullable),
+        DType::FixedSizeBinary(8, NonNullable),
+        false
+    )]
+    #[case::bool_to_int(DType::Bool(NonNullable), int(PType::U8), true)]
+    #[case::null_to_nullable(DType::Null, DType::Primitive(PType::I32, Nullable), true)]
+    #[case::null_to_non_nullable(DType::Null, int(PType::I32), false)]
+    #[case::list_elements(list(int(PType::I32)), list(int(PType::I64)), true)]
+    #[case::list_elements_unsupported(list(int(PType::I32)), list(DType::Utf8(NonNullable)), false)]
+    #[case::fixed_size_list_size(
+        fixed_size_list(int(PType::I32), 2),
+        fixed_size_list(int(PType::I64), 3),
+        false
+    )]
+    #[case::struct_added_nullable_field(
+        struct_([("a", int(PType::I32))]),
+        struct_([("a", int(PType::I64)), ("b", DType::Utf8(Nullable))]),
+        true
+    )]
+    #[case::struct_added_non_nullable_field(
+        struct_([("a", int(PType::I32))]),
+        struct_([("a", int(PType::I64)), ("b", DType::Utf8(NonNullable))]),
+        false
+    )]
+    #[case::temporal(timestamp(TimeUnit::Seconds), timestamp(TimeUnit::Milliseconds), false)]
+    #[case::extension_nullability(
+        timestamp(TimeUnit::Seconds),
+        DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullable).erased()),
+        true
+    )]
+    fn cast_supports(#[case] source: DType, #[case] target: DType, #[case] supported: bool) {
+        assert_eq!(
+            SESSION.kernels().supports(&Cast.bind(target), &[source]),
+            supported
+        );
     }
 }
