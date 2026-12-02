@@ -3,88 +3,20 @@
 
 use std::ops::Range;
 
-use vortex_buffer::Buffer;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use crate::ExecutionCtx;
-use crate::IntoArray;
 use crate::arrays::PrimitiveArray;
-use crate::dtype::IntegerPType;
+use crate::arrays::fixed_width;
 use crate::dtype::NativePType;
 use crate::dtype::UnsignedPType;
-use crate::match_each_integer_ptype;
-use crate::match_each_ptype_width;
 use crate::patches::PATCH_CHUNK_SIZE;
 use crate::patches::Patches;
-use crate::validity::Validity;
 
 impl PrimitiveArray {
+    /// Replaces the values and validity at the patch indices.
     pub fn patch(self, patches: &Patches, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        let patch_indices = patches.indices().clone().execute::<PrimitiveArray>(ctx)?;
-        let patch_values = patches.values().clone().execute::<PrimitiveArray>(ctx)?;
-
-        assert_eq!(self.ptype(), patch_values.ptype());
-
-        let patch_validity = patch_values.validity()?;
-        let patched_validity = self.validity()?.patch(
-            self.len(),
-            patches.offset(),
-            &patch_indices.clone().into_array(),
-            &patch_validity,
-            ctx,
-        )?;
-
-        Ok(match_each_integer_ptype!(patch_indices.ptype(), |I| {
-            match_each_ptype_width!(
-                self.ptype(),
-                |W| {
-                    self.patch_typed::<W, I>(
-                        patch_indices,
-                        patches.offset(),
-                        patch_values,
-                        patched_validity,
-                    )
-                },
-                _ => { unreachable!("primitive widths are specialized") },
-            )
-        }))
-    }
-
-    fn patch_typed<const W: usize, I>(
-        self,
-        patch_indices: PrimitiveArray,
-        patch_indices_offset: usize,
-        patch_values: PrimitiveArray,
-        patched_validity: Validity,
-    ) -> Self
-    where
-        I: IntegerPType,
-    {
-        let ptype = self.ptype();
-        let values = self.into_data_parts().buffer.into_host_sync();
-        let alignment = values.alignment();
-        let mut own_values =
-            Buffer::<[u8; W]>::from_byte_buffer_aligned(values, alignment).into_mut();
-
-        let patch_indices = patch_indices.as_slice::<I>();
-        let patch_values = patch_values
-            .buffer_handle()
-            .as_host_opt()
-            .vortex_expect("patch values require host storage")
-            .as_slice()
-            .as_chunks::<W>()
-            .0;
-
-        for (idx, value) in itertools::zip_eq(patch_indices, patch_values) {
-            own_values[idx.as_() - patch_indices_offset] = *value;
-        }
-
-        Self::from_byte_buffer(
-            own_values.freeze().into_byte_buffer(),
-            ptype,
-            patched_validity,
-        )
+        fixed_width::patch(self, patches, ctx)
     }
 }
 

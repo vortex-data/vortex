@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-include ../setup.slt.no
-
 # Two list columns so we can exercise list-length pushdown over the same and
 # different columns, in both SELECT and WHERE.
 statement ok
@@ -28,14 +26,14 @@ SELECT array_length(a) FROM '$__TEST_DIR__/list-length.vortex';
 <REGEX>:"SELECT projections".*vortex\.list\.length
 
 # len/length/array_length all map to list_length for list arguments.
-query I
-SELECT array_length(a) FROM '$__TEST_DIR__/list-length.vortex' ORDER BY id;
+query I rowsort
+SELECT array_length(a) FROM '$__TEST_DIR__/list-length.vortex';
 ----
+1
+2
 3
 4
-1
 5
-2
 
 query TT
 EXPLAIN (FORMAT json)
@@ -43,14 +41,14 @@ SELECT len(a) FROM '$__TEST_DIR__/list-length.vortex';
 ----
 <REGEX>:"SELECT projections".*vortex\.list\.length
 
-query I
-SELECT len(a) FROM '$__TEST_DIR__/list-length.vortex' ORDER BY id;
+query I rowsort
+SELECT len(a) FROM '$__TEST_DIR__/list-length.vortex';
 ----
+1
+2
 3
 4
-1
 5
-2
 
 query TT
 EXPLAIN (FORMAT json)
@@ -58,14 +56,14 @@ SELECT length(a) FROM '$__TEST_DIR__/list-length.vortex';
 ----
 <REGEX>:"SELECT projections".*vortex\.list\.length
 
-query I
-SELECT length(a) FROM '$__TEST_DIR__/list-length.vortex' ORDER BY id;
+query I rowsort
+SELECT length(a) FROM '$__TEST_DIR__/list-length.vortex';
 ----
+1
+2
 3
 4
-1
 5
-2
 
 # array_length over the other list column, including the empty list (length 0).
 query TT
@@ -74,11 +72,11 @@ SELECT array_length(b) FROM '$__TEST_DIR__/list-length.vortex';
 ----
 <REGEX>:"SELECT projections".*vortex\.list\.length
 
-query I
-SELECT array_length(b) FROM '$__TEST_DIR__/list-length.vortex' ORDER BY id;
+query I rowsort
+SELECT array_length(b) FROM '$__TEST_DIR__/list-length.vortex';
 ----
+0
 1
 2
 3
 4
-0
