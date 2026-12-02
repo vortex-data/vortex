@@ -8,7 +8,6 @@ use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
 use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::min_max::scalar_is_nan;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
@@ -661,6 +660,7 @@ mod tests {
         )
     }
 
+    /// Counts how many times the stats rewrite visits a node of one scalar function.
     #[derive(Debug)]
     struct VisitCounter(ScalarFnId, Arc<AtomicUsize>);
 
@@ -692,6 +692,8 @@ mod tests {
 
         let expr = (1..16).fold(eq(col("a"), lit(0)), |acc, i| or(acc, eq(col("a"), lit(i))));
         assert!(expr.bind(&test_scope())?.falsify(&session)?.is_some());
+
+        // One visit per `Compare` or `Boolean` node: 16 comparisons plus 15 `or`s.
         assert_eq!(visits.load(Ordering::Relaxed), 31);
         Ok(())
     }
@@ -767,6 +769,10 @@ mod tests {
         Ok(())
     }
 
+    /// The stat comparison uses the mode of the predicate. When signed zeros are equal,
+    /// `f > -0.0` is `f > 0`, so `max = +0.0` falsifies it, but in total order it does not:
+    /// `+0.0 <= -0.0` is false there. Total-order bounds are also valid bounds in the coarser
+    /// order of the predicate.
     #[test]
     fn test_comparison_falsifier_keeps_compare_mode() -> VortexResult<()> {
         let mode = CompareMode::new(FloatOrder::Canonical);
@@ -802,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrites_boolean_null_and_cast_shapes() -> VortexResult<()> {
+    fn test_rewrites_boolean_and_literal_shapes() -> VortexResult<()> {
         assert_eq!(
             falsify(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
             bind_opt(Some(or(
@@ -831,6 +837,7 @@ mod tests {
             falsify(&or(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
             None
         );
+
         let sat_gt10 = cmp_satisfier(
             stat(col("a"), Stat::NullCount),
             lit(0u64),
@@ -841,6 +848,7 @@ mod tests {
             lit(0u64),
             lt(stat(col("a"), Stat::Max), lit(50)),
         );
+
         assert_eq!(
             satisfy(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
             bind_opt(Some(and(sat_gt10.clone(), sat_lt50)))?
@@ -853,11 +861,19 @@ mod tests {
             satisfy(&or(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
             bind_opt(Some(sat_gt10))?
         );
+
         assert_eq!(falsify(&lit(true))?, bind_opt(Some(lit(false)))?);
         assert_eq!(satisfy(&lit(true))?, bind_opt(Some(lit(true)))?);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_rewrites_is_not_null_shapes() -> VortexResult<()> {
+        let pred = is_not_null(col("a"));
+
         assert_eq!(
-            falsify(&is_not_null(col("a")))?,
+            falsify(&pred)?,
             bind_opt(Some(or(
                 eq(
                     stat(col("a"), Stat::NullCount),
@@ -867,16 +883,23 @@ mod tests {
             )))?
         );
         assert_eq!(
-            satisfy(&is_not_null(col("a")))?,
+            satisfy(&pred)?,
             bind_opt(Some(or(
                 eq(stat(col("a"), Stat::NullCount), lit(0u64)),
                 crate::stats::all_non_null(col("a")),
             )))?
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_rewrites_cast_shapes() -> VortexResult<()> {
         let i64_dt = DType::Primitive(PType::I64, NonNullable);
+        let cast_a = cast(col("a"), i64_dt.clone());
+
         assert_eq!(
-            falsify(&eq(cast(col("a"), i64_dt.clone()), lit(42i64)))?,
+            falsify(&eq(cast_a.clone(), lit(42i64)))?,
             bind_opt(Some(or(
                 gt(
                     cast(stat(col("a"), Stat::Min), i64_dt.as_nullable()),
@@ -888,7 +911,18 @@ mod tests {
                 ),
             )))?
         );
-        assert!(satisfy(&gt(cast(col("a"), i64_dt), lit(10i64)))?.is_some());
+        assert_eq!(
+            satisfy(&gt(cast_a, lit(10i64)))?,
+            bind_opt(Some(cmp_satisfier(
+                stat(col("a"), Stat::NullCount),
+                lit(0u64),
+                gt(
+                    cast(stat(col("a"), Stat::Min), i64_dt.as_nullable()),
+                    lit(10i64)
+                ),
+            )))?
+        );
+
         Ok(())
     }
 
@@ -971,7 +1005,7 @@ mod tests {
     #[rstest]
     #[case::f32_nan(lit(f32::NAN))]
     #[case::nested_ext_nan(lit(nested_f64(f64::NAN, NonNullable)))]
-    fn nan_literal_produces_false_nan_check(#[case] nan_lit: Expression) -> VortexResult<()> {
+    fn test_nan_literal_produces_false_nan_check(#[case] nan_lit: Expression) -> VortexResult<()> {
         let scope = test_scope();
         assert!(matches!(
             NanCountProof::check(&nan_lit.bind(&scope)?, &SESSION)?,
@@ -981,7 +1015,7 @@ mod tests {
     }
 
     #[test]
-    fn nan_guard_tracks_cast_and_extension_source_dtype() -> VortexResult<()> {
+    fn test_nan_guard_tracks_cast_and_extension_source_dtype() -> VortexResult<()> {
         let f64_dtype = DType::Primitive(PType::F64, NonNullable);
         let nullable_f64 = DType::Primitive(PType::F64, Nullability::Nullable);
         // Widening and chained infallible float casts keep the NaN guard on the float source column.

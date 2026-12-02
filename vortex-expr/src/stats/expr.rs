@@ -359,7 +359,9 @@ mod tests {
     ) -> VortexResult<()> {
         let len = array.len();
         array.statistics().set(Stat::NullCount, stat_value);
+
         let result = array.apply(&expr)?;
+
         let expected_scalar = match expected {
             Some(v) => Scalar::bool(v, Nullability::Nullable),
             None => Scalar::null(DType::Bool(Nullability::Nullable)),
@@ -369,6 +371,7 @@ mod tests {
             ConstantArray::new(expected_scalar, len),
             &mut SESSION.create_execution_ctx()
         );
+
         Ok(())
     }
 
@@ -419,7 +422,7 @@ mod tests {
         all_non_nan(root()),
         None,
     )]
-    fn stat_expr_derives_nan_predicates_from_nan_count(
+    fn test_stat_expr_derives_nan_predicates_from_nan_count(
         #[case] array: ArrayRef,
         #[case] stat_value: Precision<ScalarValue>,
         #[case] expr: Expression,
@@ -427,7 +430,9 @@ mod tests {
     ) -> VortexResult<()> {
         let len = array.len();
         array.statistics().set(Stat::NaNCount, stat_value);
+
         let result = array.apply(&expr)?;
+
         let expected_scalar = match expected {
             Some(v) => Scalar::bool(v, Nullability::Nullable),
             None => Scalar::null(DType::Bool(Nullability::Nullable)),
@@ -437,6 +442,7 @@ mod tests {
             ConstantArray::new(expected_scalar, len),
             &mut SESSION.create_execution_ctx()
         );
+
         Ok(())
     }
 

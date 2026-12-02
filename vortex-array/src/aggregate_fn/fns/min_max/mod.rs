@@ -168,7 +168,7 @@ fn nan_minmax_result(dtype: &DType) -> VortexResult<MinMaxResult> {
 }
 
 /// Whether `dtype` can hold NaN values: floats, and extension types stored as floats.
-pub fn has_nan_values(dtype: &DType) -> bool {
+pub(crate) fn has_nan_values(dtype: &DType) -> bool {
     match dtype {
         DType::Extension(ext_dtype) => has_nan_values(ext_dtype.storage_dtype()),
         _ => dtype.is_float(),
@@ -195,7 +195,7 @@ pub(crate) fn nan_scalar(dtype: &DType) -> VortexResult<Scalar> {
 }
 
 /// Whether a scalar holds a float NaN value, directly or as the storage of an extension scalar.
-pub fn scalar_is_nan(scalar: &Scalar) -> bool {
+pub(crate) fn scalar_is_nan(scalar: &Scalar) -> bool {
     if let Some(ext) = scalar.as_extension_opt() {
         return scalar_is_nan(&ext.to_storage_scalar());
     }

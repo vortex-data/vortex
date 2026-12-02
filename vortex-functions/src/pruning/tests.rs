@@ -891,12 +891,67 @@ fn test_rewrites_list_contains_and_between_shapes() -> VortexResult<()> {
             upper_strict: StrictComparison::Strict,
         },
     );
+    let bound_between = between_expr.bind(&scope)?;
     assert_eq!(
-        between_expr.bind(&scope)?.falsify(&SESSION)?,
+        bound_between.falsify(&SESSION)?,
         Some(
             vortex_expr::or(
                 vortex_expr::gt(lit(10i32), stat_expr_for(col("a"), Stat::Max)),
                 vortex_expr::gt_eq(stat_expr_for(col("a"), Stat::Min), lit(50i32)),
+            )
+            .bind(&scope)?
+        )
+    );
+    assert_eq!(
+        bound_between.satisfy(&SESSION)?,
+        Some(
+            vortex_expr::and(
+                vortex_expr::and(
+                    vortex_expr::and(
+                        vortex_expr::eq(lit(0u64), lit(0u64)),
+                        vortex_expr::eq(stat_expr_for(col("a"), Stat::NullCount), lit(0u64)),
+                    ),
+                    vortex_expr::lt_eq(lit(10i32), stat_expr_for(col("a"), Stat::Min)),
+                ),
+                vortex_expr::and(
+                    vortex_expr::and(
+                        vortex_expr::eq(stat_expr_for(col("a"), Stat::NullCount), lit(0u64)),
+                        vortex_expr::eq(lit(0u64), lit(0u64)),
+                    ),
+                    vortex_expr::lt(stat_expr_for(col("a"), Stat::Max), lit(50i32)),
+                ),
+            )
+            .bind(&scope)?
+        )
+    );
+
+    let between_strict_lower = fn_expr::between(
+        col("a"),
+        lit(10i32),
+        lit(50i32),
+        BetweenOptions {
+            lower_strict: StrictComparison::Strict,
+            upper_strict: StrictComparison::NonStrict,
+        },
+    );
+    assert_eq!(
+        between_strict_lower.bind(&scope)?.satisfy(&SESSION)?,
+        Some(
+            vortex_expr::and(
+                vortex_expr::and(
+                    vortex_expr::and(
+                        vortex_expr::eq(lit(0u64), lit(0u64)),
+                        vortex_expr::eq(stat_expr_for(col("a"), Stat::NullCount), lit(0u64)),
+                    ),
+                    vortex_expr::lt(lit(10i32), stat_expr_for(col("a"), Stat::Min)),
+                ),
+                vortex_expr::and(
+                    vortex_expr::and(
+                        vortex_expr::eq(stat_expr_for(col("a"), Stat::NullCount), lit(0u64)),
+                        vortex_expr::eq(lit(0u64), lit(0u64)),
+                    ),
+                    vortex_expr::lt_eq(stat_expr_for(col("a"), Stat::Max), lit(50i32)),
+                ),
             )
             .bind(&scope)?
         )
