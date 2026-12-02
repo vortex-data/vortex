@@ -122,6 +122,12 @@ mod tests;
 pub use persistent::*;
 pub use row_index::row_index;
 
+/// Internal entry points for benchmarks, not a stable API.
+#[doc(hidden)]
+pub mod _benchmarking {
+    pub use crate::convert::schema::calculate_physical_schema;
+}
+
 /// Extension trait to convert our [`Precision`] to DataFusion's
 /// [`DataFusionPrecision`].
 ///

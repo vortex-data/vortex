@@ -17,6 +17,7 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
@@ -25,6 +26,7 @@ use vortex_array::assert_nth_scalar;
 use vortex_array::builders::VarBinBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::builders::builder_with_capacity_in;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
 use vortex_array::compute::conformance::hegel::draw_bool_pattern;
@@ -36,8 +38,14 @@ use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
+use vortex_array::test_harness::trace::TraceOptions;
+use vortex_array::test_harness::trace::TraceResolution;
+use vortex_array::test_harness::trace::trace_op_with;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
 use vortex_buffer::BitBuffer;
@@ -47,6 +55,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
@@ -605,7 +614,6 @@ fn test_zstd_empty_single_frame() -> VortexResult<()> {
 
     Ok(())
 }
-
 const ZSTD_PTYPES: [PType; 5] = [PType::U8, PType::I32, PType::U64, PType::F32, PType::F64];
 
 #[hegel::test(test_cases = 30, print_blob = true)]
@@ -689,4 +697,58 @@ fn test_zstd_buffers_hegel_encoding_harness(tc: TestCase) {
         &mut ctx,
     )
     .vortex_expect("ZstdBuffers harness check");
+}
+
+/// `x > 5 AND x < 10`, with both comparisons over the same `x`.
+fn integer_range(values: &ArrayRef) -> VortexResult<ArrayRef> {
+    let len = values.len();
+    let lower = values.compare(
+        ConstantArray::new(5i64, len).into_array(),
+        CompareOperator::Gt,
+        CompareMode::TOTAL_ORDER,
+    )?;
+    let upper = values.compare(
+        ConstantArray::new(10i64, len).into_array(),
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+    )?;
+    lower.boolean(upper, BooleanOperator::And)
+}
+
+/// Zstd has no comparison kernel, so each reference to a shared Zstd array needs it decoded. The
+/// executor decodes it for the first reference and reuses that for the others, also when a filter
+/// is pushed below each comparison.
+#[rstest]
+fn shared_array_decodes_once(#[values(false, true)] filtered: bool) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let integers = PrimitiveArray::from_option_iter(
+        (0..64).map(|row| (row % 7 != 3).then_some((row % 16) as i64)),
+    );
+    let zstd = Zstd::from_primitive(&integers, 3, 0, &mut ctx)?.into_array();
+    let selection = Mask::from_iter((0..64).map(|row| !filtered || row % 4 == 0));
+
+    let traced = trace_op_with(
+        TraceOptions {
+            resolution: TraceResolution::Attempts,
+        },
+        || {
+            integer_range(&zstd)?
+                .filter(selection.clone())?
+                .execute::<BoolArray>(&mut SESSION.create_execution_ctx())
+        },
+    )?;
+
+    let expected = integer_range(&integers.into_array())?.filter(selection)?;
+    assert_arrays_eq!(traced.output, expected, &mut ctx);
+    let trace = traced.trace.to_string();
+    let zstd_executions = trace
+        .lines()
+        .filter(|line| {
+            line.trim_start()
+                .starts_with("execute encoding=vortex.zstd")
+        })
+        .count();
+    assert_eq!(zstd_executions, 1, "{trace}");
+    assert!(trace.contains("ExecuteSlotCached"), "{trace}");
+    Ok(())
 }

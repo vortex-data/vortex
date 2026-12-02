@@ -99,6 +99,9 @@
   "vortex-compute": {
     "lane_kernels": 7
   },
+  "vortex-datafusion": {
+    "nested_schema": 2
+  },
   "vortex-datetime-parts": {
     "date_time_parts_decode": 3,
     "split_temporal": 6
@@ -163,6 +166,7 @@
   "vortex-layout": {
     "aggregate_partial_merge": 3,
     "bloom_filter": 8,
+    "flat_filter": 1,
     "list_read": 3,
     "pipeline_scan": 9,
     "zone_map_prune": 15
