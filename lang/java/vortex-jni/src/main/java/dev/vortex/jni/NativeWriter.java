@@ -3,7 +3,6 @@
 
 package dev.vortex.jni;
 
-import dev.vortex.api.FileEncryption;
 import dev.vortex.api.VortexWriteSummary;
 import java.util.Map;
 
@@ -21,28 +20,13 @@ public final class NativeWriter {
      * @param metadata user-defined metadata segments to store in the file footer (may be null)
      * @param compact write with the compact strategy, which prefers a smaller file over read throughput
      */
-    public static long create(
-            long sessionPointer,
-            String uri,
-            long arrowSchemaAddress,
-            Map<String, String> options,
-            Map<String, byte[]> metadata,
-            boolean compact) {
-        return create(sessionPointer, uri, arrowSchemaAddress, options, metadata, compact, null);
-    }
-
-    /**
-     * Open a writer at {@code uri} that accepts batches matching the Arrow schema at {@code arrowSchemaAddress},
-     * optionally encrypting segments with {@code encryption}.
-     */
     public static native long create(
             long sessionPointer,
             String uri,
             long arrowSchemaAddress,
             Map<String, String> options,
             Map<String, byte[]> metadata,
-            boolean compact,
-            FileEncryption encryption);
+            boolean compact);
 
     /**
      * Open a writer that streams the file into a caller-provided {@link dev.vortex.io.NativeWritable}. The native side
@@ -51,26 +35,12 @@ public final class NativeWriter {
      * @param metadata user-defined metadata segments to store in the file footer (may be null)
      * @param compact write with the compact strategy, which prefers a smaller file over read throughput
      */
-    public static long createStream(
-            long sessionPointer,
-            Object writable,
-            long arrowSchemaAddress,
-            Map<String, byte[]> metadata,
-            boolean compact) {
-        return createStream(sessionPointer, writable, arrowSchemaAddress, metadata, compact, null);
-    }
-
-    /**
-     * Open a writer that streams the file into a caller-provided {@link dev.vortex.io.NativeWritable}, optionally
-     * encrypting segments with {@code encryption}.
-     */
     public static native long createStream(
             long sessionPointer,
             Object writable,
             long arrowSchemaAddress,
             Map<String, byte[]> metadata,
-            boolean compact,
-            FileEncryption encryption);
+            boolean compact);
 
     /**
      * Write a batch directly from Arrow C Data Interface addresses.

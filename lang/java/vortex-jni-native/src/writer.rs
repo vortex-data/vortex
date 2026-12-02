@@ -70,7 +70,6 @@ use vortex_arrow::ArrowSessionExt;
 use crate::RUNTIME;
 use crate::buffer::exported_buffer_addresses;
 use crate::buffer::import_buffers;
-use crate::encryption::extract_file_encryption;
 use crate::errors::JNIError;
 use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
@@ -307,7 +306,6 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
     options: JObject,
     metadata: JObject,
     compact: jboolean,
-    encryption: JObject,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
@@ -324,17 +322,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
         let file_path: String = uri.try_to_string(env)?;
         let properties: HashMap<String, String> = extract_properties(env, &options)?;
         let metadata = extract_metadata(env, &metadata)?;
-        let encryption = extract_file_encryption(env, &encryption)?;
         let resolved = resolve_store(&file_path, &properties)?;
-        let mut write_options =
+        let write_options =
             session_write_options(session, compact).with_metadata_segments(metadata);
-        if let Some(encryption) = encryption {
-            write_options = write_options.with_encryption(encryption);
-        }
-        // The same checks run inside `write`, but only once the write task is under way, where
-        // they would surface as an opaque send failure on the first batch.
+        // The same check runs inside `write`, but only once the write task is under way, where
+        // it would surface as an opaque send failure on the first batch.
         write_options.validate_metadata()?;
-        write_options.validate_encryption()?;
 
         let writer = match resolved {
             ResolvedStore::Path(path) => {
@@ -378,7 +371,6 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
     arrow_schema_addr: jlong,
     metadata: JObject,
     compact: jboolean,
-    encryption: JObject,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
@@ -396,17 +388,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
         let write_schema = session.arrow().from_arrow_schema(arrow_schema.as_ref())?;
 
         let metadata = extract_metadata(env, &metadata)?;
-        let encryption = extract_file_encryption(env, &encryption)?;
         let vm = env.get_java_vm()?;
         let writable = Arc::new(env.new_global_ref(&writable)?);
-        let mut write_options =
+        let write_options =
             session_write_options(session, compact).with_metadata_segments(metadata);
-        if let Some(encryption) = encryption {
-            write_options = write_options.with_encryption(encryption);
-        }
         // See the note in `create`: validate before the write task can start.
         write_options.validate_metadata()?;
-        write_options.validate_encryption()?;
 
         let writer = NativeWriter::start(
             session,

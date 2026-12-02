@@ -23,7 +23,6 @@ use vortex::dtype::FieldPath;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::file::VortexFile;
-use vortex::file::encryption::FileDecryption;
 use vortex::file::multi::open_cached;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::io::VortexReadAt;
@@ -33,7 +32,6 @@ use vortex::session::VortexSession;
 use vortex::utils::aliases::hash_map::HashMap;
 
 use crate::RUNTIME;
-use crate::encryption::extract_file_decryption;
 use crate::errors::try_or_throw;
 use crate::io::java_readable;
 use crate::io::read_coalesce_config;
@@ -138,20 +136,13 @@ fn open_file(
     cache_key: &str,
     file_size: Option<u64>,
     include_metadata: bool,
-    decryption: Option<FileDecryption>,
 ) -> VortexResult<VortexFile> {
     RUNTIME.block_on(open_cached(
         session,
         Some(cache_key),
         source,
         file_size,
-        &|options| {
-            let options = options.with_include_metadata(include_metadata);
-            match &decryption {
-                Some(decryption) => options.with_decryption(decryption.clone()),
-                None => options,
-            }
-        },
+        &|options| options.with_include_metadata(include_metadata),
     ))
 }
 
@@ -171,24 +162,15 @@ fn open_uri_file(
     uri: &JString,
     options: &JObject,
     include_metadata: bool,
-    decryption: &JObject,
 ) -> Result<VortexFile, crate::errors::JNIError> {
     let uri: String = uri.try_to_string(env)?;
     let url = parse_uri_or_path(&uri)?;
     let properties = extract_properties(env, options)?;
-    let decryption = extract_file_decryption(env, decryption, session.handle())?;
 
     let (fs, path) = object_store_fs(&url, &properties, session.handle())?;
     let source = RUNTIME.block_on(async { fs.open_read(&path).await })?;
 
-    Ok(open_file(
-        session,
-        source,
-        &path,
-        None,
-        include_metadata,
-        decryption,
-    )?)
+    Ok(open_file(session, source, &path, None, include_metadata)?)
 }
 
 /// Open a Vortex file through a caller-provided `dev.vortex.io.NativeReadable`, so no native
@@ -203,7 +185,6 @@ fn open_readable_file(
     name: &JString,
     length: jlong,
     include_metadata: bool,
-    decryption: &JObject,
 ) -> Result<VortexFile, crate::errors::JNIError> {
     if readable.is_null() {
         throw_runtime!("null readable");
@@ -215,7 +196,6 @@ fn open_readable_file(
     let length =
         u64::try_from(length).map_err(|_| vortex_err!("negative readable length: {length}"))?;
 
-    let decryption = extract_file_decryption(env, decryption, session.handle())?;
     let vm = env.get_java_vm()?;
     let coalesce_config = read_coalesce_config(env, readable)?;
     let readable = Arc::new(env.new_global_ref(readable)?);
@@ -231,7 +211,6 @@ fn open_readable_file(
         cache_key,
         Some(length),
         include_metadata,
-        decryption,
     )?)
 }
 
@@ -246,11 +225,10 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readMetadata(
     session_ptr: jlong,
     uri: JString,
     options: JObject,
-    decryption: JObject,
 ) -> jobject {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        let file = open_uri_file(env, session, &uri, &options, true, &decryption)?;
+        let file = open_uri_file(env, session, &uri, &options, true)?;
         metadata_to_java(env, metadata_segments(&file))
     })
 }
@@ -268,11 +246,10 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readMetadataFromReadable(
     readable: JObject,
     name: JString,
     length: jlong,
-    decryption: JObject,
 ) -> jobject {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        let file = open_readable_file(env, session, &readable, &name, length, true, &decryption)?;
+        let file = open_readable_file(env, session, &readable, &name, length, true)?;
         metadata_to_java(env, metadata_segments(&file))
     })
 }
@@ -295,11 +272,10 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readStatistics(
     session_ptr: jlong,
     uri: JString,
     options: JObject,
-    decryption: JObject,
 ) -> jobject {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        let file = open_uri_file(env, session, &uri, &options, false, &decryption)?;
+        let file = open_uri_file(env, session, &uri, &options, false)?;
         let statistics = read_column_statistics(&file)?;
         Ok(column_statistics_to_java(env, file.footer(), statistics)?.into_raw())
     })
@@ -317,11 +293,10 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readStatisticsFromReadabl
     readable: JObject,
     name: JString,
     length: jlong,
-    decryption: JObject,
 ) -> jobject {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        let file = open_readable_file(env, session, &readable, &name, length, false, &decryption)?;
+        let file = open_readable_file(env, session, &readable, &name, length, false)?;
         let statistics = read_column_statistics(&file)?;
         Ok(column_statistics_to_java(env, file.footer(), statistics)?.into_raw())
     })
@@ -345,11 +320,10 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_splitsFromReadable(
     name: JString,
     length: jlong,
     columns: JObjectArray,
-    decryption: JObject,
 ) -> jlongArray {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        let file = open_readable_file(env, session, &readable, &name, length, false, &decryption)?;
+        let file = open_readable_file(env, session, &readable, &name, length, false)?;
 
         let field_mask = scanned_fields(env, &columns, &file)?;
         let splits = file.splits_for(&field_mask)?;

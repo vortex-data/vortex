@@ -3,7 +3,6 @@
 
 package dev.vortex.jni;
 
-import dev.vortex.api.FileDecryption;
 import java.util.Map;
 
 /** JNI boundary for {@link dev.vortex.api.DataSource}. */
@@ -21,13 +20,7 @@ public final class NativeDataSource {
      * @param uris paths or globs (for example {@code ["file:///a.vortex", "file:///b.vortex"]})
      * @param options object-store properties (may be null)
      */
-    public static long open(long sessionPointer, String[] uris, Map<String, String> options) {
-        return open(sessionPointer, uris, options, null);
-    }
-
-    /** Open a data source from one or more URIs or globs, optionally decrypting with {@code decryption}. */
-    public static native long open(
-            long sessionPointer, String[] uris, Map<String, String> options, FileDecryption decryption);
+    public static native long open(long sessionPointer, String[] uris, Map<String, String> options);
 
     /**
      * Open a data source over caller-provided {@link dev.vortex.io.NativeReadable} objects. All reads become upcalls
@@ -41,23 +34,8 @@ public final class NativeDataSource {
      * @param readConcurrency maximum in-flight {@code readFully} upcalls across all files of this data source;
      *     {@code <= 0} selects the default
      */
-    public static long openFiles(
-            long sessionPointer, Object[] readables, String[] names, long[] lengths, int readConcurrency) {
-        return openFiles(sessionPointer, readables, names, lengths, readConcurrency, null);
-    }
-
-    /**
-     * Open a data source over caller-provided {@link dev.vortex.io.NativeReadable} objects with optional parallel
-     * per-file {@link FileDecryption} configs ({@code decryptions} may be {@code null}, or contain {@code null}
-     * elements for plaintext files).
-     */
     public static native long openFiles(
-            long sessionPointer,
-            Object[] readables,
-            String[] names,
-            long[] lengths,
-            int readConcurrency,
-            Object[] decryptions);
+            long sessionPointer, Object[] readables, String[] names, long[] lengths, int readConcurrency);
 
     /** Free a data source pointer. */
     public static native void free(long pointer);

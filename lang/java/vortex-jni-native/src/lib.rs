@@ -21,7 +21,6 @@ macro_rules! throw_runtime {
 mod arrow_compat;
 mod buffer;
 mod data_source;
-mod encryption;
 mod errors;
 mod expression;
 mod file;
