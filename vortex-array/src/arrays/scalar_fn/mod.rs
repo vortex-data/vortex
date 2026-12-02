@@ -26,6 +26,8 @@ pub(crate) fn initialize(session: &vortex_session::VortexSession) {
     rules::register_parent_rules(session);
     // Each built-in function's execution and its own `supports`, through one registration.
     let kernels = session.kernels();
+    // The array a `ScalarFnArray` exposes as its validity.
+    kernels.register_execute(ScalarFnValidity);
     kernels.register_scalar_fn(Boolean);
     kernels.register_scalar_fn(Cast);
     kernels.register_scalar_fn(Compare);

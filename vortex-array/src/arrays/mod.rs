@@ -192,6 +192,7 @@ fn register_executes(session: &VortexSession) {
     kernels.register_execute(Dict);
     kernels.register_execute(Extension);
     kernels.register_execute(Filter);
+    kernels.register_execute(FixedSizeBinary);
     kernels.register_execute(FixedSizeList);
     kernels.register_execute(Interleave);
     kernels.register_execute(List);
