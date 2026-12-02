@@ -133,7 +133,6 @@ mod tests {
 
     use prost::Message;
     use rstest::rstest;
-    use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_error::VortexExpect;
@@ -206,7 +205,7 @@ mod tests {
         3,
     ).into_array())]
     #[case::no_validity_child(FixedSizeBinaryArray::new(
-        ByteBuffer::copy_from_aligned(b"abcd", Alignment::new(2)),
+        ByteBuffer::copy_from(b"abcd"),
         2,
         Validity::AllValid,
         2,

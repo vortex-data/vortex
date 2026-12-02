@@ -53,11 +53,10 @@ pub struct FixedSizeBinarySlots {
 /// use vortex_array::arrays::FixedSizeBinaryArray;
 /// use vortex_array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 /// use vortex_array::validity::Validity;
-/// use vortex_buffer::Alignment;
 /// use vortex_buffer::ByteBuffer;
 ///
 /// let array = FixedSizeBinaryArray::new(
-///     ByteBuffer::copy_from_aligned(b"abcdef", Alignment::new(2)),
+///     ByteBuffer::copy_from(b"abcdef"),
 ///     2,
 ///     Validity::NonNullable,
 ///     3,
@@ -208,6 +207,12 @@ impl Array<FixedSizeBinary> {
         validity: Validity,
         len: usize,
     ) -> VortexResult<Self> {
+        let required = Self::required_alignment(byte_width);
+        let values = if values.is_ptr_aligned(required) && !values.is_aligned_to(required) {
+            values.ensure_aligned(required)?
+        } else {
+            values
+        };
         Array::try_from_parts(Self::parts(values, byte_width, validity, len))
     }
 
@@ -265,8 +270,7 @@ impl Array<FixedSizeBinary> {
         let min_bytes = min_rows
             .checked_mul(width)
             .vortex_expect("fixed-size binary iterator byte count overflows usize");
-        let mut values =
-            ByteBufferMut::with_capacity_aligned(min_bytes, Self::required_alignment(byte_width));
+        let mut values = ByteBufferMut::with_capacity(min_bytes);
         let mut validity = BitBufferMut::with_capacity(min_rows);
 
         for value in iter {

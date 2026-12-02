@@ -530,11 +530,7 @@ fn constant_canonical_fixed_size_binary(
                 "fixed-size binary buffer is too large to allocate, got {len} rows of {byte_width} bytes"
             )
         })?;
-    let mut values = ByteBufferMut::with_capacity_aligned_in(
-        total_bytes,
-        FixedSizeBinaryArray::required_alignment(byte_width),
-        allocator.clone(),
-    );
+    let mut values = ByteBufferMut::with_capacity_in(total_bytes, allocator.clone());
     match value {
         Some(value) => {
             for _ in 0..len {

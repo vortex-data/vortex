@@ -236,9 +236,7 @@ impl Canonical {
             }),
             DType::FixedSizeBinary(byte_width, n) => {
                 Canonical::FixedSizeBinary(FixedSizeBinaryArray::try_new(
-                    ByteBuffer::empty_aligned(FixedSizeBinaryArray::required_alignment(
-                        *byte_width,
-                    )),
+                    ByteBuffer::empty(),
                     *byte_width,
                     Validity::from(n),
                     0,

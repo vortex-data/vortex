@@ -37,21 +37,21 @@ fn nullable_array() -> FixedSizeBinaryArray {
 
 #[rstest]
 #[case::wrong_buffer_length(
-    FixedSizeBinaryArray::try_new(
-        ByteBuffer::copy_from_aligned(b"abcd", Alignment::new(2)),
-        2,
-        Validity::NonNullable,
-        3,
-    ),
+    FixedSizeBinaryArray::try_new(ByteBuffer::copy_from(b"abcd"), 2, Validity::NonNullable, 3),
     "FixedSizeBinary values must contain 2 bytes per row"
 )]
-#[case::underaligned_buffer(
-    FixedSizeBinaryArray::try_new(ByteBuffer::copy_from(b"abcd"), 2, Validity::NonNullable, 2),
-    "must be aligned to 2 for byte width 2, got 1"
+#[case::misaligned_buffer(
+    FixedSizeBinaryArray::try_new(
+        ByteBuffer::copy_from(b"abcdef").slice_unaligned(1..5),
+        2,
+        Validity::NonNullable,
+        2,
+    ),
+    "is not aligned to 2 for byte width 2"
 )]
 #[case::byte_count_overflow(
     FixedSizeBinaryArray::try_new(
-        ByteBuffer::empty_aligned(Alignment::new(2)),
+        ByteBuffer::empty(),
         2,
         Validity::NonNullable,
         usize::MAX / 2 + 1,
@@ -60,7 +60,7 @@ fn nullable_array() -> FixedSizeBinaryArray {
 )]
 #[case::validity_of_another_length(
     FixedSizeBinaryArray::try_new(
-        ByteBuffer::copy_from_aligned(b"abcd", Alignment::new(2)),
+        ByteBuffer::copy_from(b"abcd"),
         2,
         Validity::from_iter([true, false, true]),
         2,
