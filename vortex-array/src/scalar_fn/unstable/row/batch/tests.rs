@@ -47,8 +47,7 @@ use crate::dtype::DType;
 use crate::dtype::NativePType;
 use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDTypeRef;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
+use crate::extension::tests::extension_dtype;
 use crate::memory::test_allocator::tracking_allocator;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::NumericOperator;
@@ -1332,7 +1331,11 @@ fn test_valid_only_empty_batch_preserves_nonnullable_dtype() -> VortexResult<()>
 
 /// A timestamp extension dtype over `i64` storage of the given nullability.
 fn timestamp_ext(nullability: Nullability) -> ExtDTypeRef {
-    Timestamp::new(TimeUnit::Seconds, nullability).erased()
+    extension_dtype(
+        vec![0],
+        DType::Primitive(crate::dtype::PType::I64, nullability),
+    )
+    .expect("build foreign extension dtype")
 }
 
 /// The output dtype a declaring dispatch labels onto its `i64` storage.

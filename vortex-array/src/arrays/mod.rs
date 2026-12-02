@@ -42,9 +42,6 @@ pub mod constant;
 pub use constant::Constant;
 pub use constant::ConstantArray;
 
-pub mod datetime;
-pub use datetime::TemporalArray;
-
 pub mod decimal;
 pub use decimal::Decimal;
 pub use decimal::DecimalArray;
