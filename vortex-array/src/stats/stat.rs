@@ -369,25 +369,9 @@ fn supports_uncompressed_size_in_bytes(dtype: &DType) -> bool {
 
 #[cfg(test)]
 mod test {
-    use std::sync::LazyLock;
-
     use enum_iterator::all;
-    use vortex_session::VortexSession;
 
-    use crate::VortexSessionExecute;
-    use crate::arrays::PrimitiveArray;
     use crate::stats::Stat;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
-
-    #[test]
-    fn min_of_nulls_is_not_panic() {
-        let min = PrimitiveArray::from_option_iter::<i32, _>([None, None, None, None])
-            .statistics()
-            .compute_as::<i64>(Stat::Min, &mut SESSION.create_execution_ctx());
-
-        assert_eq!(min, None);
-    }
 
     #[test]
     fn has_same_dtype_as_array() {

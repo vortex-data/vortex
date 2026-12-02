@@ -19,9 +19,11 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProvider;
 use vortex_array::stats::StatsProviderExt;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
@@ -159,5 +161,46 @@ fn valid_count_caches_sum_on_bool_validity() -> VortexResult<()> {
         .resolve_aggregate_fn(&SESSION)?
         .vortex_expect("Sum registered");
     assert_eq!(first, second);
+    Ok(())
+}
+
+#[test]
+fn test_canonicalize_propagates_stats() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let scalar = Scalar::bool(true, Nullability::NonNullable);
+    let const_array = ConstantArray::new(scalar, 4).into_array();
+    let stats = const_array
+        .statistics()
+        .compute_all(&all::<Stat>().collect_vec(), &mut ctx)?;
+    let canonical = const_array.execute::<Canonical>(&mut ctx)?.into_array();
+    let canonical_stats = canonical.statistics();
+
+    let stats_ref = stats.as_typed_ref(canonical.dtype());
+
+    for stat in all::<Stat>() {
+        if stat.dtype(canonical.dtype()).is_none() {
+            continue;
+        }
+        assert!(
+            !stats_ref.get(stat).is_absent(),
+            "stat {stat} should be computed"
+        );
+        assert_eq!(
+            canonical_stats.get(stat),
+            stats_ref.get(stat),
+            "stat mismatch {stat}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn min_of_nulls_is_not_panic() -> VortexResult<()> {
+    assert!(Stat::Min.resolve_aggregate_fn(&SESSION)?.is_some());
+    let min = PrimitiveArray::from_option_iter::<i32, _>([None, None, None, None])
+        .statistics()
+        .compute_as::<i64>(Stat::Min, &mut SESSION.create_execution_ctx());
+
+    assert_eq!(min, None);
     Ok(())
 }
