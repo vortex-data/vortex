@@ -46,6 +46,7 @@ use crate::array::VTable;
 use crate::arrays::Bool;
 use crate::arrays::Chunked;
 use crate::arrays::Dict;
+use crate::arrays::Patched;
 use crate::arrays::Primitive;
 use crate::arrays::RunEnd;
 use crate::arrays::Widen;
@@ -53,6 +54,11 @@ use crate::arrays::chunked::compute::aggregate::ChunkedArrayAggregate;
 use crate::arrays::dict::compute::is_constant::DictIsConstantKernel;
 use crate::arrays::dict::compute::is_sorted::DictIsSortedKernel;
 use crate::arrays::dict::compute::min_max::DictMinMaxKernel;
+use crate::arrays::patched::compute::aggregate::PatchedIsConstantKernel;
+use crate::arrays::patched::compute::aggregate::PatchedMinMaxKernel;
+use crate::arrays::patched::compute::aggregate::PatchedNanCountKernel;
+use crate::arrays::patched::compute::aggregate::PatchedNullCountKernel;
+use crate::arrays::patched::compute::aggregate::PatchedSumKernel;
 use crate::arrays::runend::compute::is_constant::RunEndIsConstantKernel;
 use crate::arrays::runend::compute::is_sorted::RunEndIsSortedKernel;
 use crate::arrays::runend::compute::min_max::RunEndMinMaxKernel;
@@ -145,6 +151,16 @@ impl Default for AggregateFnSession {
         this.register_aggregate_kernel(Dict.id(), Some(MinMax.id()), &DictMinMaxKernel);
         this.register_aggregate_kernel(Dict.id(), Some(IsConstant.id()), &DictIsConstantKernel);
         this.register_aggregate_kernel(Dict.id(), Some(IsSorted.id()), &DictIsSortedKernel);
+        this.register_aggregate_kernel(Patched.id(), Some(MinMax.id()), &PatchedMinMaxKernel);
+        this.register_aggregate_kernel(
+            Patched.id(),
+            Some(IsConstant.id()),
+            &PatchedIsConstantKernel,
+        );
+        this.register_aggregate_kernel(Patched.id(), Some(Sum.id()), &PatchedSumKernel);
+        this.register_aggregate_kernel(Patched.id(), Some(SumV2.id()), &PatchedSumKernel);
+        this.register_aggregate_kernel(Patched.id(), Some(NullCount.id()), &PatchedNullCountKernel);
+        this.register_aggregate_kernel(Patched.id(), Some(NanCount.id()), &PatchedNanCountKernel);
         this.register_aggregate_kernel(RunEnd.id(), Some(MinMax.id()), &RunEndMinMaxKernel);
         this.register_aggregate_kernel(RunEnd.id(), Some(IsConstant.id()), &RunEndIsConstantKernel);
         this.register_aggregate_kernel(RunEnd.id(), Some(IsSorted.id()), &RunEndIsSortedKernel);
