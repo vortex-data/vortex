@@ -96,6 +96,14 @@ impl VTable for Dict {
         );
         let codes_dtype = DType::Primitive(codes_ptype, codes_nullable);
         args.children.child(0, args.dtype)?;
+        // A code is an index into the values, so codes of `codes_ptype` can address at most its
+        // maximum value plus one values. The reader decodes all values, so a larger row count
+        // would make it decode values that no code can reference.
+        let values_row_count = args.children.child_row_count(0);
+        vortex_ensure!(
+            values_row_count <= codes_ptype.max_value_as_u64().saturating_add(1),
+            "DictLayout has {values_row_count} values, more than {codes_ptype} codes can address"
+        );
         let codes = args.children.child(1, &codes_dtype)?;
         vortex_ensure_eq!(
             codes.row_count(),
