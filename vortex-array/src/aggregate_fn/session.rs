@@ -58,10 +58,11 @@ type BoundAggregateFnKey = (AggregateFnId, &'static [u8]);
 
 /// Registry of aggregate function plugins, keyed by aggregate function id.
 type AggregateFnRegistry = ArcSwapMap<AggregateFnId, AggregateFnPluginRef>;
-/// Cache of bound aggregate functions resolved from static option bytes, paired with the plugin
-/// instance they were deserialized from so re-registering an ID invalidates the entry.
-type BoundAggregateFnCache =
-    ArcSwapMap<BoundAggregateFnKey, (AggregateFnPluginRef, AggregateFnRef)>;
+/// Cache of bound aggregate functions resolved from static option bytes.
+///
+/// Entries for an aggregate ID are invalidated by [`AggregateFnSession::register`] whenever its
+/// plugin is replaced.
+type BoundAggregateFnCache = ArcSwapMap<BoundAggregateFnKey, AggregateFnRef>;
 /// Registry of aggregate kernels, keyed by encoding and optional aggregate function.
 type AggregateKernelRegistry = ArcSwapMap<AggregateKernelKey, &'static dyn DynAggregateKernel>;
 /// Registry of encoding-agnostic grouped aggregate kernels, keyed by aggregate function id.
@@ -105,9 +106,7 @@ impl AggregateFnSession {
         session: &VortexSession,
     ) -> VortexResult<Option<AggregateFnRef>> {
         let key = (id, options);
-        if let Some((cached, bound_fn)) = self.bound_fns.get(&key)
-            && self.is_current_plugin(id, &cached)
-        {
+        if let Some(bound_fn) = self.bound_fns.get(&key) {
             return Ok(Some(bound_fn));
         }
 
@@ -115,7 +114,9 @@ impl AggregateFnSession {
             return Ok(None);
         };
         let bound_fn = plugin.deserialize(options, session)?;
-        self.bound_fns.insert(key, (plugin, bound_fn.clone()));
+        if self.is_current_plugin(id, &plugin) {
+            self.bound_fns.insert(key, bound_fn.clone());
+        }
         Ok(Some(bound_fn))
     }
 
@@ -130,6 +131,7 @@ impl AggregateFnSession {
         let id = vtable.id();
         let pluginref = Arc::new(vtable) as AggregateFnPluginRef;
         self.registry.insert(id, pluginref);
+        self.bound_fns.retain(|(cached_id, _), _| *cached_id != id);
     }
 
     /// Returns the aggregate kernel registered for `array_id` and `agg_fn_id`, if any.

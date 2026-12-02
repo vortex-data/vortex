@@ -153,10 +153,9 @@ pub(crate) fn session_min_max(
     else {
         return Ok(SessionMinMax::Unsupported);
     };
-    if min_max.return_dtype(array.dtype()).is_none() {
+    let Some(result) = min_max.try_aggregate(array, ctx)? else {
         return Ok(SessionMinMax::Unsupported);
-    }
-    let result = min_max.aggregate(array, ctx)?;
+    };
     if result.is_null() {
         return Ok(SessionMinMax::Empty);
     }

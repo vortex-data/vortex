@@ -107,6 +107,16 @@ impl AggregateFnRef {
         self.0.aggregate(self, array, ctx)
     }
 
+    /// Compute the aggregate over a single array if its dtype is supported, returning `Ok(None)`
+    /// otherwise.
+    pub(crate) fn try_aggregate(
+        &self,
+        array: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        self.0.try_aggregate(self, array, ctx)
+    }
+
     /// Create a grouped accumulator for grouped streaming aggregation.
     pub fn accumulator_grouped(&self, input_dtype: &DType) -> VortexResult<GroupedAccumulatorRef> {
         self.0.accumulator_grouped(input_dtype)

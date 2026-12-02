@@ -59,6 +59,12 @@ pub(super) trait DynAggregateFn: 'static + Send + Sync + super::sealed::Sealed {
         array: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar>;
+    fn try_aggregate(
+        &self,
+        self_ref: &AggregateFnRef,
+        array: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>>;
     fn accumulator_grouped(&self, input_dtype: &DType) -> VortexResult<GroupedAccumulatorRef>;
 
     fn options_serialize(&self) -> VortexResult<Option<Vec<u8>>>;
@@ -87,6 +93,26 @@ pub(super) struct AggregateFnInner<V: AggregateFnVTable> {
 }
 
 impl<V: AggregateFnVTable> AggregateFnInner<V> {
+    fn try_resolve_dtypes(&self, input_dtype: &DType) -> Option<AggregateDTypes> {
+        if let Some(dtypes) = self.resolved.get() {
+            if dtypes.dtype == *input_dtype {
+                return Some(dtypes.clone());
+            }
+            return AggregateDTypes::try_new(&self.vtable, &self.options, input_dtype.clone()).ok();
+        }
+
+        let dtypes =
+            AggregateDTypes::try_new(&self.vtable, &self.options, input_dtype.clone()).ok()?;
+
+        // Another thread may have filled the cache first, possibly for another input dtype.
+        let cached = self.resolved.get_or_init(|| dtypes.clone());
+        if cached.dtype == *input_dtype {
+            return Some(cached.clone());
+        }
+
+        Some(dtypes)
+    }
+
     /// The dtypes of this aggregate over `input_dtype`, reusing the cached dtypes if they match.
     fn resolve_dtypes(&self, input_dtype: &DType) -> VortexResult<AggregateDTypes> {
         if let Some(dtypes) = self.resolved.get() {
@@ -164,6 +190,25 @@ impl<V: AggregateFnVTable> DynAggregateFn for AggregateFnInner<V> {
         );
         accumulator.accumulate(array, ctx)?;
         accumulator.finish()
+    }
+
+    fn try_aggregate(
+        &self,
+        self_ref: &AggregateFnRef,
+        array: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Scalar>> {
+        let Some(dtypes) = self.try_resolve_dtypes(array.dtype()) else {
+            return Ok(None);
+        };
+        let mut accumulator = Accumulator::from_bound(
+            self.vtable.clone(),
+            self.options.clone(),
+            self_ref.clone(),
+            dtypes,
+        );
+        accumulator.accumulate(array, ctx)?;
+        accumulator.finish().map(Some)
     }
 
     fn accumulator_grouped(&self, input_dtype: &DType) -> VortexResult<GroupedAccumulatorRef> {

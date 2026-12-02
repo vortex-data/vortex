@@ -287,10 +287,9 @@ impl StatsSetRef<'_> {
         let Some(aggregate_fn) = stat.resolve_aggregate_fn(ctx.session())? else {
             return Ok(None);
         };
-        if aggregate_fn.return_dtype(array.dtype()).is_none() {
+        let Some(result) = aggregate_fn.try_aggregate(array, ctx)? else {
             return Ok(None);
-        }
-        let result = aggregate_fn.aggregate(array, ctx)?;
+        };
         if result.is_null() {
             return Ok(None);
         }
