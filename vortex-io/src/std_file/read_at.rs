@@ -21,8 +21,10 @@ use vortex_array::memory::BufferAllocatorRef;
 use vortex_buffer::Alignment;
 use vortex_error::VortexResult;
 
+use crate::CacheScope;
 use crate::CoalesceConfig;
 use crate::VortexReadAt;
+use crate::filesystem::FileGeneration;
 use crate::runtime::Handle;
 
 /// Read exactly `buffer.len()` bytes from `file` starting at `offset`.
@@ -108,11 +110,20 @@ impl FileReadAt {
             allocator,
         }
     }
+
+    /// Returns the [`FileGeneration`] of the open file handle via `fstat`.
+    pub fn generation(&self) -> VortexResult<FileGeneration> {
+        Ok(FileGeneration::from_std_metadata(&self.file.metadata()?))
+    }
 }
 
 impl VortexReadAt for FileReadAt {
     fn uri(&self) -> Option<&Arc<str>> {
         Some(&self.uri)
+    }
+
+    fn cache_scope(&self) -> CacheScope {
+        CacheScope::LocalFileSystem
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {

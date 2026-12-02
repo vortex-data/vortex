@@ -10,12 +10,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
-use object_store::path::Path;
 use vortex_error::VortexResult;
 
 use crate::VortexReadAt;
+use crate::filesystem::FileGeneration;
 use crate::filesystem::FileListing;
 use crate::filesystem::FileSystem;
 use crate::object_store::ObjectStoreReadAt;
@@ -55,10 +56,11 @@ impl ObjectStoreFileSystem {
     }
 }
 
-fn listing_from_meta(location: &Path, size: u64) -> FileListing {
+fn listing_from_meta(meta: &ObjectMeta) -> FileListing {
     FileListing {
-        path: location.to_string(),
-        size: Some(size),
+        path: meta.location.to_string(),
+        size: Some(meta.size),
+        generation: Some(FileGeneration::from_object_meta(meta)),
     }
 }
 
@@ -74,7 +76,7 @@ impl FileSystem for ObjectStoreFileSystem {
             .list(path.as_ref())
             .map(|result| {
                 result
-                    .map(|meta| listing_from_meta(&meta.location, meta.size))
+                    .map(|meta| listing_from_meta(&meta))
                     .map_err(Into::into)
             })
             .boxed()
@@ -84,7 +86,7 @@ impl FileSystem for ObjectStoreFileSystem {
         // `head` issues a single metadata lookup (e.g. an S3 HEAD) for the exact key, unlike
         // `list`, which enumerates by path-segment prefix and never returns the key itself.
         match self.store.head(&object_path_from_literal(path)).await {
-            Ok(meta) => Ok(Some(listing_from_meta(&meta.location, meta.size))),
+            Ok(meta) => Ok(Some(listing_from_meta(&meta))),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -187,13 +189,10 @@ mod tests {
     async fn test_head_open_read_round_trip_special_chars(#[case] path: &str) -> VortexResult<()> {
         let fs = memory_fs(&[(path, 5)]).await?;
         // `head` returns the literal key, matching the caller's input.
-        assert_eq!(
-            fs.head(path).await?,
-            Some(FileListing {
-                path: path.to_string(),
-                size: Some(5),
-            })
-        );
+        let head = fs.head(path).await?.expect("head should find object");
+        assert_eq!(head.path, path);
+        assert_eq!(head.size, Some(5));
+        assert!(head.generation.is_some());
         // and that literal path reopens the file (`size()` issues a `head` under the hood).
         assert_eq!(fs.open_read(path).await?.size().await?, 5);
         Ok(())
@@ -213,19 +212,18 @@ mod tests {
     async fn test_glob_round_trip_special_chars(#[case] path: &str) -> VortexResult<()> {
         let fs = memory_fs(&[(path, 5)]).await?;
         let fs_dyn: &dyn FileSystem = &fs;
-        let expected = FileListing {
-            path: path.to_string(),
-            size: Some(5),
-        };
 
         // Exact-path glob returns the literal path.
         let exact: Vec<FileListing> = fs_dyn.glob(path)?.try_collect().await?;
-        assert_eq!(exact, vec![expected.clone()]);
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].path, path);
+        assert_eq!(exact[0].size, Some(5));
 
         // Wildcard glob over the directory lists the same literal path (not an encoded one).
         let wild: Vec<FileListing> = fs_dyn.glob("dir/*.vortex")?.try_collect().await?;
         assert!(
-            wild.contains(&expected),
+            wild.iter()
+                .any(|listing| listing.path == path && listing.size == Some(5)),
             "wildcard glob should list {path:?}, got {wild:?}"
         );
 
@@ -245,16 +243,18 @@ mod tests {
         let store = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?) as Arc<dyn ObjectStore>;
         let fs = ObjectStoreFileSystem::new(store, Handle::find().expect("tokio runtime"));
         let fs_dyn: &dyn FileSystem = &fs;
-        let expected = FileListing {
-            path: "a~b.vortex".to_string(),
-            size: Some(5),
-        };
 
         let wild: Vec<FileListing> = fs_dyn.glob("*.vortex")?.try_collect().await?;
-        assert!(wild.contains(&expected), "wildcard glob got {wild:?}");
+        assert!(
+            wild.iter()
+                .any(|listing| listing.path == "a~b.vortex" && listing.size == Some(5)),
+            "wildcard glob got {wild:?}"
+        );
 
         let exact: Vec<FileListing> = fs_dyn.glob("a~b.vortex")?.try_collect().await?;
-        assert_eq!(exact, vec![expected]);
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].path, "a~b.vortex");
+        assert_eq!(exact[0].size, Some(5));
 
         assert_eq!(fs.open_read("a~b.vortex").await?.size().await?, 5);
         Ok(())
@@ -270,14 +270,12 @@ mod tests {
         fs.delete("dir/a%20b.vortex").await?;
 
         assert_eq!(fs.head("dir/a%20b.vortex").await?, None);
-        assert_eq!(
-            fs.head("dir/a b.vortex").await?,
-            Some(FileListing {
-                path: "dir/a b.vortex".to_string(),
-                size: Some(2),
-            }),
-            "deleting the percent-literal key must not touch its decoded neighbour"
-        );
+        let neighbour = fs
+            .head("dir/a b.vortex")
+            .await?
+            .expect("deleting the percent-literal key must not touch its decoded neighbour");
+        assert_eq!(neighbour.path, "dir/a b.vortex");
+        assert_eq!(neighbour.size, Some(2));
         Ok(())
     }
 
@@ -300,13 +298,13 @@ mod tests {
     #[tokio::test]
     async fn test_head_existing_and_missing() -> VortexResult<()> {
         let fs = memory_fs(&[("a/b.vortex", 7)]).await?;
-        assert_eq!(
-            fs.head("a/b.vortex").await?,
-            Some(FileListing {
-                path: "a/b.vortex".to_string(),
-                size: Some(7),
-            })
-        );
+        let head = fs
+            .head("a/b.vortex")
+            .await?
+            .expect("a/b.vortex should exist");
+        assert_eq!(head.path, "a/b.vortex");
+        assert_eq!(head.size, Some(7));
+        assert!(head.generation.is_some());
         assert_eq!(fs.head("a/missing.vortex").await?, None);
         Ok(())
     }

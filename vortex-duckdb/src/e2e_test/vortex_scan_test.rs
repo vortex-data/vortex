@@ -615,3 +615,41 @@ fn test_vortex_scan_v2_matches_v1(#[case] query: &str) -> Result<()> {
     assert_eq!(v2, v1);
     Ok(())
 }
+
+#[test]
+fn test_vortex_scan_refreshes_footer_cache_after_file_replacement() -> Result<()> {
+    let temp = create_temp_file();
+    let path = temp.path().to_string_lossy().into_owned();
+
+    RUNTIME.block_on(async {
+        let initial = StructArray::try_from_iter([("a", buffer![1i64, 2, 3].into_array())])?;
+        let mut file = async_fs::File::create(temp.path()).await?;
+        SESSION
+            .write_options()
+            .write(&mut file, initial.into_array().to_array_stream())
+            .await
+    })?;
+
+    assert_eq!(query_i64_column(&path, "SELECT count(*) FROM ?")?, vec![3]);
+    assert_eq!(
+        query_i64_column(&path, "SELECT a FROM ? ORDER BY a")?,
+        vec![1, 2, 3]
+    );
+
+    RUNTIME.block_on(async {
+        let replacement =
+            StructArray::try_from_iter([("a", buffer![10i64, 20, 30, 40, 50].into_array())])?;
+        let mut file = async_fs::File::create(temp.path()).await?;
+        SESSION
+            .write_options()
+            .write(&mut file, replacement.into_array().to_array_stream())
+            .await
+    })?;
+
+    assert_eq!(query_i64_column(&path, "SELECT count(*) FROM ?")?, vec![5]);
+    assert_eq!(
+        query_i64_column(&path, "SELECT a FROM ? ORDER BY a")?,
+        vec![10, 20, 30, 40, 50]
+    );
+    Ok(())
+}

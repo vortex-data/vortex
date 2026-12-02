@@ -8,6 +8,7 @@ use futures::future::BoxFuture;
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::Alignment;
 use vortex::error::VortexResult;
+use vortex::io::CacheScope;
 use vortex::io::CoalesceConfig;
 use vortex::io::VortexReadAt;
 
@@ -30,6 +31,10 @@ impl<T: VortexReadAt + Clone> CopyDeviceReadAt<T> {
 impl<T: VortexReadAt + Clone> VortexReadAt for CopyDeviceReadAt<T> {
     fn uri(&self) -> Option<&Arc<str>> {
         self.read.uri()
+    }
+
+    fn cache_scope(&self) -> CacheScope {
+        self.read.cache_scope()
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {

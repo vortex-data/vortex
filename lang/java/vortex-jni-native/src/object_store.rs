@@ -27,10 +27,12 @@ pub(crate) fn object_store_fs(
     handle: Handle,
 ) -> VortexResult<(FileSystemRef, String)> {
     let (object_store, path) = make_object_store(url, properties)?;
-    let object_store = Arc::new(Compat::new(object_store)) as Arc<dyn ObjectStore>;
 
     Ok((
-        Arc::new(ObjectStoreFileSystem::new(object_store, handle)),
+        Arc::new(Compat::new(ObjectStoreFileSystem::new(
+            object_store,
+            handle,
+        ))),
         path.to_string(),
     ))
 }

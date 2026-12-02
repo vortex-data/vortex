@@ -29,6 +29,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 
+use crate::CacheScope;
 use crate::CoalesceConfig;
 use crate::ReadAtRequest;
 use crate::ReadAtStream;
@@ -193,6 +194,10 @@ async fn read_file_range(
 impl VortexReadAt for ObjectStoreReadAt {
     fn uri(&self) -> Option<&Arc<str>> {
         Some(&self.uri)
+    }
+
+    fn cache_scope(&self) -> CacheScope {
+        CacheScope::object_store(&self.store)
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {

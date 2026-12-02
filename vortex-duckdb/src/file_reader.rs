@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
+use object_store::ObjectStore;
 use object_store::registry::ObjectStoreRegistry;
 use url::Url;
 use vortex::array::ArrayRef;
@@ -25,11 +26,14 @@ use vortex::file::multi::open_cached;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::file::v2::FileStatsLayoutReader;
 use vortex::functions::dynamic::DynamicExprUpdates;
+use vortex::io::CacheScope;
+use vortex::io::VortexReadAt;
 use vortex::io::compat::Compat;
-use vortex::io::filesystem::FileSystemRef;
+use vortex::io::filesystem::FileGeneration;
+use vortex::io::filesystem::FileSystem;
 use vortex::io::object_store::ObjectStoreFileSystem;
 use vortex::io::runtime::BlockingRuntime as _;
-use vortex::io::std_file::StdFileSystem;
+use vortex::io::std_file::FileReadAt;
 use vortex::layout::LayoutReaderRef;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
@@ -85,7 +89,15 @@ use crate::table_function::convert_result;
 // `reader_get_progress_in_file` is called during `reader_scan` calls from a
 // separate thread.
 
-fn resolve_filesystem(url: &Url) -> VortexResult<(FileSystemRef, String)> {
+enum ResolvedSource {
+    Local(String),
+    ObjectStore {
+        store: Arc<dyn ObjectStore>,
+        path: String,
+    },
+}
+
+fn resolve_source(url: &Url) -> VortexResult<ResolvedSource> {
     // Compat makes us use tokio which is very bad for local reads on
     // high-core machines because reads go into blocking pool
     if url.scheme() == "file" {
@@ -93,21 +105,15 @@ fn resolve_filesystem(url: &Url) -> VortexResult<(FileSystemRef, String)> {
             // path() is fine on Linux but produces /C:/ (lead slash) on Windows
             .to_file_path()
             .map_err(|()| vortex_err!("invalid file url {url}"))?;
-        return Ok((
-            Arc::new(StdFileSystem::new(RUNTIME.handle())),
-            path.to_string_lossy().into_owned(),
-        ));
+        return Ok(ResolvedSource::Local(path.to_string_lossy().into_owned()));
     }
 
-    let (object_store, path) = REGISTRY.resolve(url)?;
+    let (store, path) = REGISTRY.resolve(url)?;
 
-    Ok((
-        Arc::new(ObjectStoreFileSystem::new(
-            Arc::new(Compat::new(object_store)),
-            RUNTIME.handle(),
-        )),
-        path.to_string(),
-    ))
+    Ok(ResolvedSource::ObjectStore {
+        store,
+        path: path.to_string(),
+    })
 }
 
 pub struct OpenFileReader {
@@ -137,9 +143,42 @@ pub struct FileScanState {
 
 impl OpenFileReader {
     async fn open(path: String) -> VortexResult<Self> {
-        let (fs, fs_path) = resolve_filesystem(&parse_uri_or_path(&path)?)?;
-        let source = fs.open_read(&fs_path).await?;
-        let file = open_cached(&SESSION, Some(&path), source, None, &|options| options).await?;
+        let url = parse_uri_or_path(&path)?;
+        let (source, cache_path, generation): (
+            Arc<dyn VortexReadAt>,
+            String,
+            Option<FileGeneration>,
+        ) = match resolve_source(&url)? {
+            ResolvedSource::Local(fs_path) => {
+                let open_path = fs_path.clone();
+                let handle = RUNTIME.handle();
+                let reader_handle = handle.clone();
+                let (reader, generation) = handle
+                    .spawn_blocking(move || -> VortexResult<_> {
+                        let reader = FileReadAt::open(open_path, reader_handle)?;
+                        let generation = reader.generation()?;
+                        Ok((reader, generation))
+                    })
+                    .await?;
+                (Arc::new(reader), fs_path, Some(generation))
+            }
+            ResolvedSource::ObjectStore {
+                store,
+                path: fs_path,
+            } => {
+                let fs = Compat::new(ObjectStoreFileSystem::new(store, RUNTIME.handle()));
+                let source = fs.open_read(&fs_path).await?;
+                (source, fs_path, None)
+            }
+        };
+        let file = open_cached(
+            &SESSION,
+            Some(&cache_path),
+            source,
+            generation,
+            &|options| options,
+        )
+        .await?;
         let mut scan_file = file.scan_file();
         scan_file.cache.get_or_insert_default();
         Ok(OpenFileReader {
@@ -479,10 +518,28 @@ pub fn can_get_partition_stats(bind: &BindState) -> bool {
 /// If any footer is not present, it sets a flag in BindState so we won't try
 /// again.
 pub fn footer_get_cached(bind: &mut BindState, path: &str) -> VortexResult<Option<Footer>> {
+    let url = parse_uri_or_path(path)?;
+    let (scope, cache_path, generation) = match resolve_source(&url)? {
+        ResolvedSource::Local(fs_path) => match std::fs::metadata(&fs_path) {
+            Ok(meta) if meta.is_file() => (
+                CacheScope::LocalFileSystem,
+                fs_path,
+                Some(FileGeneration::from_std_metadata(&meta)),
+            ),
+            _ => {
+                bind.no_footer_caches = true;
+                return Ok(None);
+            }
+        },
+        ResolvedSource::ObjectStore {
+            store,
+            path: fs_path,
+        } => (CacheScope::object_store(&store), fs_path, None),
+    };
     let footer = SESSION
         .get_opt::<MultiFileSession>()
         .vortex_expect("MultiFileSession not found")
-        .get_footer(path);
+        .get_footer(&scope, &cache_path, generation.as_ref());
     bind.no_footer_caches |= footer.is_none();
     Ok(footer)
 }
