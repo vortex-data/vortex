@@ -273,6 +273,7 @@ mod tests {
     use crate::layouts::flat::Flat;
     use crate::layouts::flat::FlatLayout;
     use crate::layouts::foreign::foreign_serialization;
+    use crate::layouts::foreign::new_foreign_layout;
     use crate::segments::SegmentId;
     use crate::session::LayoutSession;
     use crate::session::LayoutSessionExt;
@@ -298,11 +299,7 @@ mod tests {
             VTable::id(&Flat)
         }
 
-        fn read_ids(&self) -> Vec<LayoutId> {
-            self.write_ids()
-        }
-
-        fn write_ids(&self) -> Vec<LayoutId> {
+        fn serialized_ids(&self) -> Vec<LayoutId> {
             let mut ids = vec![VTable::id(&Flat)];
             if self.declare_v0 {
                 ids.push(flat_v0_id());
@@ -369,6 +366,26 @@ mod tests {
             &ReadContext::new([]),
             &session,
         )
+    }
+
+    /// A foreign node keeps its wire ID, so a session that has a plugin for that ID must still
+    /// write the node back as it was read rather than hand it to the plugin.
+    #[test]
+    fn foreign_layout_is_written_back_despite_a_registered_plugin() -> VortexResult<()> {
+        let session = VortexSession::empty().with::<LayoutSession>();
+        let foreign = new_foreign_layout(
+            VTable::id(&Flat),
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            10,
+            vec![1, 2, 3],
+            vec![SegmentId::from(0)],
+            vec![],
+        );
+
+        let serialization = session.layout_serialize(foreign.as_ref())?;
+        assert_eq!(serialization.serialized_id, VTable::id(&Flat));
+        assert_eq!(serialization.metadata, vec![1, 2, 3]);
+        Ok(())
     }
 
     #[test]

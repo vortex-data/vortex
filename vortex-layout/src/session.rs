@@ -4,8 +4,8 @@
 use std::any::Any;
 
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
-use vortex_error::vortex_err;
 use vortex_session::ArcSwapMap;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
@@ -40,15 +40,15 @@ pub struct LayoutSession {
 }
 
 impl LayoutSession {
-    /// Register a layout plugin as the writer of its in-memory layout and the reader of its wire
-    /// IDs.
+    /// Register a layout plugin as the writer of its in-memory layout and the reader of its
+    /// serialized IDs.
     ///
     /// This replaces any serializer with the same in-memory ID and any deserializer registered
-    /// under one of [`LayoutPlugin::read_ids`].
+    /// under one of [`LayoutPlugin::serialized_ids`].
     pub fn register(&self, layout_ref: impl Into<LayoutPluginRef>) {
         let layout = layout_ref.into();
         self.serializers.insert(layout.id(), layout.clone());
-        for serialized_id in layout.read_ids() {
+        for serialized_id in layout.serialized_ids() {
             self.registry.insert(serialized_id, layout.clone());
         }
     }
@@ -108,20 +108,23 @@ pub trait LayoutSessionExt: SessionExt {
 
     /// Serialize `layout` with the encoding registered for its in-memory ID.
     ///
-    /// A foreign layout, whose ID has no registered encoding, is written back as the node it was
-    /// read from. Any other layout without a registered encoding is an error.
+    /// A foreign layout is written back as the node it was read from, even if an encoding is now
+    /// registered for its ID. Any other layout without a registered encoding is an error.
     fn layout_serialize(&self, layout: &dyn DynLayout) -> VortexResult<LayoutSerialization> {
+        if let Some(serialization) = foreign_serialization(layout) {
+            return Ok(serialization);
+        }
         let Some(encoding) = self.layouts().serializer(&layout.encoding_id()) else {
-            return foreign_serialization(layout).ok_or_else(|| {
-                vortex_err!(
-                    "no layout plugin is registered to serialize {}",
-                    layout.encoding_id()
-                )
-            });
+            vortex_bail!(
+                "no layout plugin is registered to serialize {}",
+                layout.encoding_id()
+            );
         };
         let serialization = encoding.serialize(layout, &self.session())?;
         vortex_ensure!(
-            encoding.write_ids().contains(&serialization.serialized_id),
+            encoding
+                .serialized_ids()
+                .contains(&serialization.serialized_id),
             "layout serializer {} produced undeclared serialized ID {}",
             layout.encoding_id(),
             serialization.serialized_id,

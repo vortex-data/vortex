@@ -102,13 +102,15 @@ pub(crate) fn build_from_metadata<V: VTable + LayoutPlugin>(
 
 /// Registry trait for serializing and deserializing an in-memory layout.
 ///
-/// A plugin writes one in-memory layout, identified by [`id`](Self::id). It declares the wire IDs
-/// that it reads and writes separately, and it owns the metadata of each: a layout's
-/// [`VTable`] knows nothing about how the layout is stored. The layout context validates that
-/// the chosen wire ID is permitted before it is written.
+/// A plugin writes one in-memory layout, identified by [`id`](Self::id), under one or more
+/// [`serialized_ids`](Self::serialized_ids), and it owns the metadata of each: a layout's
+/// [`VTable`] knows nothing about how the layout is stored. Its serializer chooses the wire
+/// representation, and the layout context validates that the chosen ID is permitted before it is
+/// written.
 ///
-/// A plugin can retain historical read IDs after it stops writing them. A reader that predates a
-/// newer ID has no registration for it and reports it as unknown.
+/// Every serialized ID is also registered for deserialization, so a plugin may read several
+/// historical IDs into the same in-memory layout. A reader that predates a newer ID has no
+/// registration for it and reports it as unknown.
 pub trait LayoutPlugin: 'static + Send + Sync + Debug {
     /// Returns this plugin as [`Any`].
     fn as_any(&self) -> &dyn Any;
@@ -116,21 +118,10 @@ pub trait LayoutPlugin: 'static + Send + Sync + Debug {
     /// Returns the ID of the in-memory layout that this plugin writes.
     fn id(&self) -> LayoutId;
 
-    /// Returns the wire IDs that [`deserialize`](Self::deserialize) accepts, oldest to newest.
+    /// Returns the serialized layout IDs understood by this plugin, ordered oldest to newest.
     ///
-    /// [`LayoutSession::register`](crate::session::LayoutSession::register) makes this plugin the
-    /// reader of each ID. An ID can stay in this list after the plugin stops writing it, so that
-    /// old files stay readable.
-    ///
-    /// By default, a plugin reads only its in-memory [`id`](Self::id).
-    fn read_ids(&self) -> Vec<LayoutId> {
-        vec![self.id()]
-    }
-
-    /// Returns the wire IDs that [`serialize`](Self::serialize) may return.
-    ///
-    /// By default, a plugin writes only its in-memory [`id`](Self::id).
-    fn write_ids(&self) -> Vec<LayoutId> {
+    /// The default uses the in-memory ID as the sole wire ID.
+    fn serialized_ids(&self) -> Vec<LayoutId> {
         vec![self.id()]
     }
 
@@ -139,7 +130,7 @@ pub trait LayoutPlugin: 'static + Send + Sync + Debug {
     /// The session calls this only for layouts whose in-memory ID matches [`id`](Self::id).
     /// Implementations in this crate check that as well, so a direct caller gets an error rather
     /// than a panic from the downcast. The returned ID must be declared by
-    /// [`write_ids`](Self::write_ids).
+    /// [`serialized_ids`](Self::serialized_ids).
     fn serialize(
         &self,
         layout: &dyn DynLayout,
@@ -149,7 +140,7 @@ pub trait LayoutPlugin: 'static + Send + Sync + Debug {
     /// Deserialize one layout node from its wire representation.
     ///
     /// `parts.serialized_id` identifies the exact representation found on the wire. The session
-    /// only routes IDs from [`read_ids`](Self::read_ids) here. Implementations must validate the
+    /// only routes IDs from [`serialized_ids`](Self::serialized_ids) here. Implementations must validate the
     /// contract of that ID rather than accepting every form the in-memory layout understands.
     fn deserialize(
         &self,
