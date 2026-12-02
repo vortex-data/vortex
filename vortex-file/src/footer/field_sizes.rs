@@ -45,6 +45,13 @@ impl CompressedFieldSizes {
         // Unlike `children`, `visit_layouts` caches no layout, so this does not grow a cached
         // footer.
         root.visit_layouts(|layout| {
+            let is_field = matches!(layout.path().last(), Some(LayoutChildType::Field(_)));
+            // A layout that is not a field and references no segment changes no size, so skip it
+            // before building its path.
+            if !is_field && layout.segment_ids().is_empty() {
+                return Ok(());
+            }
+
             // Only field children extend the path. Chunks, zone maps and dictionaries stay in the
             // field of their parent.
             let path = layout
@@ -57,7 +64,7 @@ impl CompressedFieldSizes {
                 .collect::<FieldPath>();
             // The walk visits a parent before its children, so only a field child can have a path
             // that is not seeded yet.
-            if matches!(layout.path().last(), Some(LayoutChildType::Field(_))) {
+            if is_field {
                 sizes.entry(path.clone()).or_insert(0);
             }
 
