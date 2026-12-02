@@ -14,6 +14,7 @@
 
 use std::any::Any;
 use std::any::TypeId;
+use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Display;
 use std::sync::Arc;
@@ -50,6 +51,7 @@ use crate::dtype::DType;
 use crate::matcher::Matcher;
 use crate::memory::BufferAllocatorRef;
 use crate::memory::MemorySessionExt;
+use crate::optimizer::ArrayByPtr;
 use crate::optimizer::Optimizer;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::kernels::ParentExecutionKernels;
@@ -224,6 +226,11 @@ impl ArrayRef {
         drop(self);
         let mut current_builder: Option<Box<dyn ArrayBuilder>> = None;
         let mut stack: Vec<StackFrame> = Vec::new();
+        // The results of slot children that other parents also hold, keyed by the child as it was
+        // detached. An expression applied to an array places the same array under every reference
+        // it makes, so a filter such as `x = 'a' OR x LIKE 'a.%'` reaches one encoded `x` from
+        // several parents. Without this each of them executes it again.
+        let mut executed_shared: HashMap<ArrayByPtr, ArrayRef> = HashMap::new();
         // Whether `current_array` was rewritten since its parent was suspended, so its
         // parent-reduce rules have not yet seen it under that parent.
         let mut child_rewritten = false;
@@ -252,6 +259,9 @@ impl ArrayRef {
             trace_op!(record_execute_until_done_check(done_target, done_canonical));
 
             if done_target || done_canonical {
+                if let Some(shared_child) = stack.last_mut().and_then(|f| f.shared_child.take()) {
+                    executed_shared.insert(ArrayByPtr(shared_child), current_array.clone());
+                }
                 // On the way up, a canonical child of a spine parent starts a block program
                 // instead of being put back, and the chain is driven in place of the parents
                 // that extend it.
@@ -459,6 +469,7 @@ impl ArrayRef {
                     (current_array, current_builder) = push_frame(
                         &mut stack,
                         &mut optimizer,
+                        &executed_shared,
                         array,
                         current_builder.take(),
                         i,
@@ -477,6 +488,7 @@ impl ArrayRef {
                     (current_array, current_builder) = push_frame(
                         &mut stack,
                         &mut optimizer,
+                        &executed_shared,
                         array,
                         current_builder.take(),
                         i,
@@ -652,6 +664,7 @@ fn spine_can_fuse(
 fn push_frame(
     stack: &mut Vec<StackFrame>,
     optimizer: &mut Optimizer<'_>,
+    executed_shared: &HashMap<ArrayByPtr, ArrayRef>,
     array: ArrayRef,
     parent_builder: Option<Box<dyn ArrayBuilder>>,
     slot_idx: usize,
@@ -663,6 +676,28 @@ fn push_frame(
     // leaves the executor.
     let (parent, child) = unsafe { array.take_slot_unchecked(slot_idx) }?;
     trace_op!(record_execute_slot(slot_idx, &parent, &child, spine));
+    let original_dtype = child.dtype().clone();
+    let original_len = child.len();
+    let child = optimizer.optimize_array(&child)?;
+
+    // Another parent may already have executed this child. Its result is the same array, so
+    // continue from there; the done check of this frame decides whether it needs more work.
+    let cached = (child.is_shared() && !executed_shared.is_empty())
+        .then(|| executed_shared.get(&ArrayByPtr(child.clone())).cloned())
+        .flatten();
+    let (child, shared_child) = match cached {
+        Some(cached) => {
+            trace_op!(record_execute_slot_cached(slot_idx, &parent, &cached));
+            (cached, None)
+        }
+        // Remember a shared child that still has to execute, so its result can be reused.
+        None if child.is_shared() && !AnyCanonical::matches(&child) => {
+            let shared_child = child.clone();
+            (child, Some(shared_child))
+        }
+        None => (child, None),
+    };
+
     stack.push(StackFrame {
         parent_array: parent,
         parent_builder,
@@ -670,10 +705,11 @@ fn push_frame(
         done,
         fuse,
         op: None,
-        original_dtype: child.dtype().clone(),
-        original_len: child.len(),
+        original_dtype,
+        original_len,
+        shared_child,
     });
-    Ok((optimizer.optimize_array(&child)?, None))
+    Ok((child, None))
 }
 
 struct StackFrame {
@@ -688,6 +724,9 @@ struct StackFrame {
     op: Option<Box<dyn BlockOp>>,
     original_dtype: DType,
     original_len: usize,
+    /// The slot child as it was detached, when other parents hold it too and it was not cached.
+    /// Its result is cached under it once it is done.
+    shared_child: Option<ArrayRef>,
 }
 
 /// The kernels an [`ExecutionCtx`] snapshotted from its session when it was created.
