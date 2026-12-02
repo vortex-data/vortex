@@ -231,12 +231,12 @@ fn rejects_access_from_another_context() -> Result<(), DriverError> {
     Ok(())
 }
 
-/// Reports fewer elements than the slice it copies.
-struct ShortHostSlice([u32; 4]);
+/// A host slice and its independently reported length.
+struct ShortHostSlice([u32; 4], usize);
 
 impl HostSlice<u32> for ShortHostSlice {
     fn len(&self) -> usize {
-        1
+        self.1
     }
 
     unsafe fn stream_synced_slice<'a>(
@@ -260,13 +260,25 @@ fn host_copies_check_copied_slices() -> Result<(), DriverError> {
     let Some((_context, stream, _)) = streams() else {
         return Ok(());
     };
-    let mut host = ShortHostSlice([7; 4]);
+    let mut host = ShortHostSlice([7; 4], 1);
     let mut device = stream.alloc_zeros::<u32>(1)?;
     let upload =
         std::panic::catch_unwind(AssertUnwindSafe(|| stream.memcpy_htod(&host, &mut device)));
     assert!(upload.is_err());
     stream.memcpy_dtoh(&device, &mut host)?;
     assert_eq!(host.0, [0, 7, 7, 7]);
+    Ok(())
+}
+
+#[test]
+fn test_clone_htod_allocates_the_copied_slice_length() -> Result<(), DriverError> {
+    let Some((_context, stream, _)) = streams() else {
+        return Ok(());
+    };
+    let elements = [7; 4];
+    let device = stream.clone_htod(&ShortHostSlice(elements, 8))?;
+    assert_eq!(device.len(), elements.len());
+    assert_eq!(stream.clone_dtoh(&device)?, elements);
     Ok(())
 }
 

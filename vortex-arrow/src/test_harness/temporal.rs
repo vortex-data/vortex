@@ -9,6 +9,7 @@
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::LazyLock;
 
     use arrow_array::Int32Array;
     use arrow_array::Int64Array;
@@ -22,20 +23,26 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::extension::datetime::Date;
     use vortex_array::extension::datetime::Duration;
     use vortex_array::extension::datetime::Time;
     use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::extension::datetime::Timestamp;
+    use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::ArrowSessionExt;
     use crate::test_harness::StorageCase;
+    use crate::test_harness::check_arrow;
     use crate::test_harness::check_generated;
     use crate::test_harness::generate::draw_validity;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[derive(Clone, Copy, Debug)]
     enum TemporalKind {
@@ -47,8 +54,7 @@ mod tests {
 
     #[track_caller]
     fn check_temporal_round_trip(tc: &TestCase) -> VortexResult<()> {
-        let session = VortexSession::empty();
-        let mut ctx = session.create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         let len = tc.draw(gs::integers::<usize>().max_value(32));
         let nullability = tc.draw(gs::booleans()).into();
@@ -161,9 +167,88 @@ mod tests {
         check_generated(tc, array, &field, expected, &mut ctx)
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[hegel::test(test_cases = 25, print_blob = true)]
     fn temporal_arrow_transport(tc: TestCase) {
         check_temporal_round_trip(&tc)
             .vortex_expect("temporal Arrow transport must preserve dtype and stored values");
+    }
+
+    /// Deterministic sweep over every temporal kind and time unit so every Arrow temporal
+    /// execution branch runs regardless of Hegel sampling.
+    #[test]
+    fn all_temporal_units_round_trip() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let all_time_units = [
+            (TimeUnit::Seconds, ArrowTimeUnit::Second),
+            (TimeUnit::Milliseconds, ArrowTimeUnit::Millisecond),
+            (TimeUnit::Microseconds, ArrowTimeUnit::Microsecond),
+            (TimeUnit::Nanoseconds, ArrowTimeUnit::Nanosecond),
+        ];
+        let mut cases = vec![
+            (
+                Date::try_new(TimeUnit::Days, Nullability::Nullable)?.erased(),
+                DataType::Date32,
+            ),
+            (
+                Date::try_new(TimeUnit::Milliseconds, Nullability::Nullable)?.erased(),
+                DataType::Date64,
+            ),
+        ];
+        for (unit, arrow_unit) in all_time_units {
+            cases.push((
+                Duration::try_new(unit, Nullability::Nullable)?.erased(),
+                DataType::Duration(arrow_unit),
+            ));
+            cases.push((
+                Time::try_new(unit, Nullability::Nullable)?.erased(),
+                if matches!(unit, TimeUnit::Seconds | TimeUnit::Milliseconds) {
+                    DataType::Time32(arrow_unit)
+                } else {
+                    DataType::Time64(arrow_unit)
+                },
+            ));
+            for tz in [None, Some("UTC")] {
+                cases.push((
+                    Timestamp::try_new_with_tz(unit, tz.map(Into::into), Nullability::Nullable)?
+                        .erased(),
+                    DataType::Timestamp(arrow_unit, tz.map(Into::into)),
+                ));
+            }
+        }
+
+        let validity = Validity::from_iter([true, false]);
+        let nulls = Some(NullBuffer::from(vec![true, false]));
+        for (dtype, arrow_dtype) in cases {
+            let storage = if dtype.storage_dtype().as_ptype() == PType::I32 {
+                StorageCase {
+                    array: PrimitiveArray::new(Buffer::from(vec![1i32, 0]), validity.clone())
+                        .into_array(),
+                    arrow: Arc::new(Int32Array::new(vec![1i32, 0].into(), nulls.clone())),
+                }
+            } else {
+                StorageCase {
+                    array: PrimitiveArray::new(Buffer::from(vec![1i64, 0]), validity.clone())
+                        .into_array(),
+                    arrow: Arc::new(Int64Array::new(vec![1i64, 0].into(), nulls.clone())),
+                }
+            };
+            let expected = arrow_array::make_array(
+                storage
+                    .arrow
+                    .to_data()
+                    .into_builder()
+                    .data_type(arrow_dtype.clone())
+                    .build()?,
+            );
+            let field = Field::new("value", arrow_dtype, true);
+            let array = ExtensionArray::try_new(dtype, storage.array)?.into_array();
+            assert_eq!(
+                SESSION.arrow().to_arrow_field("value", array.dtype())?,
+                field
+            );
+            check_arrow(array, &field, expected, &mut ctx)?;
+        }
+
+        Ok(())
     }
 }

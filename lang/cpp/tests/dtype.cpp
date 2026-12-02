@@ -24,6 +24,8 @@ TEST_CASE("Decimal dtype", "[dtype]") {
 
     REQUIRE_THROWS_AS(d.fields(), VortexException);
     REQUIRE_THROWS_AS(d.list_element(), VortexException);
+    REQUIRE_THROWS_AS(dtype::decimal(0, 0), VortexException);
+    REQUIRE_THROWS_AS(dtype::decimal(100, 0), VortexException);
 }
 
 TEST_CASE("copy dtype", "[dtype]") {
