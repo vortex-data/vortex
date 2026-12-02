@@ -245,7 +245,7 @@ pub(crate) fn optimize_with_kernels(
 ///
 /// The key holds the array, so its address cannot be freed and reused by another array while the
 /// key exists.
-struct ArrayByPtr(ArrayRef);
+pub(crate) struct ArrayByPtr(pub(crate) ArrayRef);
 
 impl PartialEq for ArrayByPtr {
     fn eq(&self, other: &Self) -> bool {
