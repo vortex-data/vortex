@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [`ExtensionStoragePushdown`] over the order-based aggregates.
-
-use std::sync::LazyLock;
+//! Storage-ordered aggregate tests for temporal extension types.
+//!
+//! These checks verify `IsSorted` and `MinMax` pushdown registration for temporal dtypes.
 
 use rstest::rstest;
+use vortex_aggregates::is_sorted::IsSorted;
+use vortex_aggregates::is_sorted::IsSortedOptions;
+use vortex_aggregates::min_max::MinMax;
+use vortex_aggregates::min_max::min_max;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::Accumulator;
@@ -19,29 +23,21 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::Duration;
-use vortex_array::extension::datetime::Time;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use crate::is_sorted::IsSorted;
-use crate::is_sorted::IsSortedOptions;
-use crate::min_max::MinMax;
-
-static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = VortexSession::empty();
-    crate::initialize(&session);
-    session
-});
+use crate::arrays::TemporalArray;
+use crate::datetime::Date;
+use crate::datetime::Duration;
+use crate::datetime::Time;
+use crate::datetime::TimeUnit;
+use crate::datetime::Timestamp;
+use crate::tests::common::SESSION;
 
 #[test]
 fn pushes_down_into_storage() -> VortexResult<()> {
     let session = VortexSession::empty();
-    crate::initialize(&session);
     let aggregate = ExtensionStoragePushdown::new(MinMax, Timestamp);
     session.aggregate_fns().register(aggregate.clone());
     assert!(
@@ -157,7 +153,9 @@ fn rejects_other_extension_types() {
 
 #[test]
 fn default_session_registers_temporal_order_aggregates() {
-    let aggregate_fns = SESSION.aggregate_fns();
+    let session = VortexSession::empty();
+    crate::initialize(&session);
+    let aggregate_fns = session.aggregate_fns();
     for id in [
         ExtensionStoragePushdown::new(IsSorted, Date).id(),
         ExtensionStoragePushdown::new(IsSorted, Duration).id(),
@@ -176,7 +174,6 @@ fn default_session_registers_temporal_order_aggregates() {
 }
 
 #[rstest]
-// Nulls sort first.
 #[case::sorted([None, Some(1_000), Some(2_000), Some(2_000)], false, true)]
 #[case::unsorted([Some(2_000), Some(1_000), None, Some(3_000)], false, false)]
 #[case::strict_with_duplicates([None, Some(1_000), Some(2_000), Some(2_000)], true, false)]
@@ -227,5 +224,26 @@ fn min_max_over_dates_matches_storage() -> VortexResult<()> {
     expected.accumulate(&storage, &mut ctx)?;
 
     assert_eq!(acc.finish()?, expected.finish()?);
+    Ok(())
+}
+
+#[test]
+fn timestamp_min_max_beyond_jiff_range() -> VortexResult<()> {
+    const END_OF_9999_US: i64 = 253_402_214_400_000_000;
+    let timestamps = TemporalArray::new_timestamp(
+        PrimitiveArray::from_iter([0i64, END_OF_9999_US]).into_array(),
+        TimeUnit::Microseconds,
+        None,
+    )
+    .into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+    let result = min_max(&timestamps, &mut ctx, NumericalAggregateOpts::default())?
+        .expect("two non-null timestamps have min and max");
+
+    assert_eq!(result.min.as_extension().to_storage_scalar(), 0i64.into());
+    assert_eq!(
+        result.max.as_extension().to_storage_scalar(),
+        END_OF_9999_US.into()
+    );
     Ok(())
 }

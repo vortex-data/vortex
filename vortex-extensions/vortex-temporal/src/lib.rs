@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! Temporal extension types and operations for Vortex.
+//!
+//! This crate owns the temporal dtype metadata and the explicit operations that interpret or
+//! convert temporal values. Call [`initialize`] on sessions that use temporal dtypes or functions.
+//! Temporal conversions use named operations rather than generic `cast`. Previously serialized
+//! expression protobufs containing generic temporal casts can deserialize but fail when bound;
+//! frozen file-format compatibility does not extend to expression blobs.
+
+pub mod arrays;
+pub mod change_time_unit;
+pub mod convert_time_zone;
+pub mod date_to_timestamp;
+pub mod datetime;
+pub mod expr;
+pub mod replace_time_zone;
+pub mod timestamp_to_date;
+pub mod timestamp_to_time;
+
+use vortex_array::dtype::session::DTypeSessionExt;
+use vortex_array::session::SessionRegisterExt;
+use vortex_session::VortexSession;
+
+use crate::datetime::Date;
+use crate::datetime::Duration;
+use crate::datetime::Time;
+use crate::datetime::Timestamp;
+
+/// Register temporal dtypes, functions, and storage-ordered aggregates with a session.
+pub fn initialize(session: &VortexSession) {
+    let dtypes = session.dtypes();
+    dtypes.register(Date);
+    dtypes.register(Duration);
+    dtypes.register(Time);
+    dtypes.register(Timestamp);
+
+    vortex_aggregates::register_storage_ordered(session, Date);
+    vortex_aggregates::register_storage_ordered(session, Duration);
+    vortex_aggregates::register_storage_ordered(session, Time);
+    vortex_aggregates::register_storage_ordered(session, Timestamp);
+
+    session.register_scalar_fn(change_time_unit::ChangeTimeUnit);
+    session.register_scalar_fn(convert_time_zone::ConvertTimeZone);
+    session.register_scalar_fn(date_to_timestamp::DateToTimestamp);
+    session.register_scalar_fn(replace_time_zone::ReplaceTimeZone);
+    session.register_scalar_fn(timestamp_to_date::TimestampToDate);
+    session.register_scalar_fn(timestamp_to_time::TimestampToTime);
+}
+
+#[cfg(test)]
+mod tests;

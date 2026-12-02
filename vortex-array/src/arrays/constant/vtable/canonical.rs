@@ -582,8 +582,7 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::half::f16;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::TimeUnit;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
     use crate::validity::Validity;
 
@@ -1209,7 +1208,11 @@ mod tests {
 
     /// `[date(42), null]` as a list scalar.
     fn date_list() -> Scalar {
-        let date = Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(Some(42i32)));
+        let date = Scalar::extension_ref(
+            extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))
+                .expect("build foreign extension dtype"),
+            Scalar::from(Some(42i32)),
+        );
         let dtype = date.dtype().clone();
         Scalar::list(
             Arc::new(dtype.clone()),
@@ -1220,7 +1223,11 @@ mod tests {
 
     /// The elements of [`date_list`] as an array.
     fn date_elements() -> ArrayRef {
-        let date = Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(Some(42i32)));
+        let date = Scalar::extension_ref(
+            extension_dtype(vec![0], DType::Primitive(PType::I32, Nullability::Nullable))
+                .expect("build foreign extension dtype"),
+            Scalar::from(Some(42i32)),
+        );
         let DType::Extension(ext_dtype) = date.dtype().clone() else {
             vortex_panic!("a date is an extension value");
         };

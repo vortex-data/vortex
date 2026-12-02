@@ -12,6 +12,5 @@ mod grouped;
 mod listview_is_constant;
 mod proto;
 mod stats;
-mod storage_pushdown;
 mod struct_is_constant;
 mod union_uncompressed_size;

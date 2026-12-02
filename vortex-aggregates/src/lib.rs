@@ -27,10 +27,6 @@ use vortex_array::arrays::Primitive;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::Widen;
 use vortex_array::dtype::extension::ExtVTable;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::Duration;
-use vortex_array::extension::datetime::Time;
-use vortex_array::extension::datetime::Timestamp;
 use vortex_array::stats::Stat;
 use vortex_session::VortexSession;
 
@@ -93,13 +89,6 @@ pub fn initialize(session: &VortexSession) {
     aggregate_fns.register(sum::Sum);
     aggregate_fns.register(sum_v2::SumV2);
     aggregate_fns.register(uncompressed_size_in_bytes::UncompressedSizeInBytes);
-
-    // Temporal extension types compare like their integer storage, so comparison-based
-    // aggregates are pushed down into it.
-    register_storage_ordered(session, Date);
-    register_storage_ordered(session, Duration);
-    register_storage_ordered(session, Time);
-    register_storage_ordered(session, Timestamp);
 
     aggregate_fns.register_aggregate_kernel(
         Dict.id(),
@@ -187,48 +176,6 @@ pub fn initialize(session: &VortexSession) {
 /// # Example
 ///
 /// Registering one pair by hand and binding it like any other aggregate:
-///
-/// ```
-/// # use vortex_array::IntoArray;
-/// # use vortex_session::VortexSession;
-/// # use vortex_array::VortexSessionExecute;
-/// # use vortex_array::aggregate_fn::Accumulator;
-/// # use vortex_array::aggregate_fn::DynAccumulator;
-/// # use vortex_array::aggregate_fn::ExtensionStoragePushdown;
-/// # use vortex_aggregates::is_sorted::IsSorted;
-/// # use vortex_aggregates::is_sorted::IsSortedOptions;
-/// # use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-/// # use vortex_array::arrays::ExtensionArray;
-/// # use vortex_array::arrays::PrimitiveArray;
-/// # use vortex_array::dtype::DType;
-/// # use vortex_array::dtype::Nullability;
-/// # use vortex_array::extension::datetime::TimeUnit;
-/// # use vortex_array::extension::datetime::Timestamp;
-/// # fn main() -> vortex_error::VortexResult<()> {
-/// let session = VortexSession::empty();
-///
-/// // Register `vortex.is_sorted[vortex.timestamp]`.
-/// let is_sorted = ExtensionStoragePushdown::new(IsSorted, Timestamp);
-/// session.aggregate_fns().register(is_sorted.clone());
-///
-/// // Aggregate a timestamp column through its storage.
-/// let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
-/// let column = ExtensionArray::new(
-///     ext_dtype.clone(),
-///     PrimitiveArray::from_iter([1_000i64, 2_000, 3_000]).into_array(),
-/// )
-/// .into_array();
-///
-/// let mut acc = Accumulator::try_new(
-///     is_sorted,
-///     IsSortedOptions { strict: true },
-///     DType::Extension(ext_dtype),
-/// )?;
-/// acc.accumulate(&column, &mut session.create_execution_ctx())?;
-/// assert!(bool::try_from(&acc.finish()?)?);
-/// # Ok(())
-/// # }
-/// ```
 pub fn register_storage_ordered<E: ExtVTable>(session: &VortexSession, ext: E) {
     let aggregate_fns = session.aggregate_fns();
     aggregate_fns.register(ExtensionStoragePushdown::new(

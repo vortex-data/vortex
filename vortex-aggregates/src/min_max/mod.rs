@@ -562,7 +562,6 @@ mod tests {
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::arrays::TemporalArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::dtype::BigCast;
     use vortex_array::dtype::DType;
@@ -572,7 +571,6 @@ mod tests {
     use vortex_array::dtype::extension::ExtDType;
     use vortex_array::dtype::extension::ExtId;
     use vortex_array::dtype::extension::ExtVTable;
-    use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::match_each_decimal_value_type;
     use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
@@ -607,30 +605,6 @@ mod tests {
                 max: 3.into()
             })
         );
-        Ok(())
-    }
-
-    #[test]
-    fn test_timestamp_min_max_beyond_jiff_range() -> VortexResult<()> {
-        // Midnight on 9999-12-31 UTC.
-        const END_OF_9999_US: i64 = 253_402_214_400_000_000;
-        let timestamps = TemporalArray::new_timestamp(
-            PrimitiveArray::from_iter([0i64, END_OF_9999_US]).into_array(),
-            TimeUnit::Microseconds,
-            None,
-        )
-        .into_array();
-        let mut ctx = SESSION.create_execution_ctx();
-        let MinMaxResult { min, max } =
-            min_max(&timestamps, &mut ctx, NumericalAggregateOpts::default())?
-                .vortex_expect("two non-null timestamps have min and max");
-
-        assert_eq!(min.as_extension().to_storage_scalar(), 0i64.into());
-        assert_eq!(
-            max.as_extension().to_storage_scalar(),
-            END_OF_9999_US.into()
-        );
-
         Ok(())
     }
 

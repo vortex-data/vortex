@@ -1336,8 +1336,7 @@ mod tests {
     use crate::dtype::PType;
     use crate::dtype::StructFields;
     use crate::dtype::UnionVariants;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::Scalar;
 
     /// A shared session for these canonical tests, used to create execution contexts.
@@ -1379,7 +1378,10 @@ mod tests {
                 nullability,
             ),
             DType::Variant(nullability),
-            DType::Extension(Timestamp::new(TimeUnit::Microseconds, nullability).erased()),
+            DType::Extension(extension_dtype(
+                vec![0],
+                DType::Primitive(PType::I64, nullability),
+            )?),
         ];
         let arrays: Vec<_> = dtypes
             .iter()

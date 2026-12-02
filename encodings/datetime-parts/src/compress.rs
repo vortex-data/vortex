@@ -19,15 +19,15 @@ use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::timestamp;
 
@@ -277,10 +277,8 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::arrays::TemporalArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::serde::SerializeOptions;
     use vortex_array::serde::SerializedArray;
     use vortex_array::validity::Validity;
@@ -290,6 +288,8 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit;
 
     use super::day_offset;
     use crate::DateTimeParts;

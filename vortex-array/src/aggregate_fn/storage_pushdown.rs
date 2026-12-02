@@ -46,68 +46,20 @@ use crate::scalar::Scalar;
 ///   of the logical aggregate result. This requires storage to preserve whichever properties `A`
 ///   relies on, such as ordering, equality, arithmetic, or NaN classification.
 ///
-/// For example, minimum is defined for timestamps, and their integer storage preserves their
-/// ordering, so both conditions hold. Summing timestamps fails the first condition even though
-/// their storage supports addition.
+/// For example, an extension type whose logical values preserve the order of their integer
+/// storage can register minimum and maximum. Other operations may not be defined for that type,
+/// even when their storage supports the operation.
 ///
 /// These conditions are not checked. An invalid registration can silently return incorrect results.
 ///
 /// # Results and partials
 ///
 /// Results and partial states are those of `A` over the storage dtype. Results are not converted
-/// back to `E`. For example, the minimum and maximum of a timestamp column are raw `i64` values
-/// in the column's time unit.
+/// back to `E`; for primitive storage, they are values of the storage type.
 ///
 /// Partial states can only be combined when the aggregate, options, and full input dtype match.
-/// This includes extension metadata, so timestamp partials with different time units must not be
-/// combined even if their storage dtypes match.
-///
-/// # Example
-///
-/// Timestamps compare like their `i64` storage, so `is_sorted` can be pushed down. Register the
-/// pair once on the session, then bind it like any other aggregate:
-///
-/// ```
-/// # use vortex_aggregates::is_sorted::IsSorted;
-/// # use vortex_aggregates::is_sorted::IsSortedOptions;
-/// # use vortex_array::IntoArray;
-/// # use vortex_session::VortexSession;
-/// # use vortex_array::VortexSessionExecute;
-/// # use vortex_array::aggregate_fn::Accumulator;
-/// # use vortex_array::aggregate_fn::DynAccumulator;
-/// # use vortex_array::aggregate_fn::ExtensionStoragePushdown;
-/// # use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-/// # use vortex_array::arrays::ExtensionArray;
-/// # use vortex_array::arrays::PrimitiveArray;
-/// # use vortex_array::dtype::DType;
-/// # use vortex_array::dtype::Nullability;
-/// # use vortex_array::extension::datetime::TimeUnit;
-/// # use vortex_array::extension::datetime::Timestamp;
-/// # fn main() -> vortex_error::VortexResult<()> {
-/// let session = VortexSession::empty();
-///
-/// // Register `vortex.is_sorted[vortex.timestamp]`.
-/// let is_sorted = ExtensionStoragePushdown::new(IsSorted, Timestamp);
-/// session.aggregate_fns().register(is_sorted.clone());
-///
-/// // Aggregate a timestamp column through its storage.
-/// let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
-/// let column = ExtensionArray::new(
-///     ext_dtype.clone(),
-///     PrimitiveArray::from_iter([1_000i64, 2_000, 3_000]).into_array(),
-/// )
-/// .into_array();
-///
-/// let mut acc = Accumulator::try_new(
-///     is_sorted,
-///     IsSortedOptions { strict: true },
-///     DType::Extension(ext_dtype),
-/// )?;
-/// acc.accumulate(&column, &mut session.create_execution_ctx())?;
-/// assert!(bool::try_from(&acc.finish()?)?);
-/// # Ok(())
-/// # }
-/// ```
+/// This includes extension metadata, so partials with different metadata must not be combined even
+/// if their storage dtypes match.
 #[derive(Clone, Debug)]
 pub struct ExtensionStoragePushdown<A: AggregateFnVTable, E: ExtVTable> {
     aggregate: A,

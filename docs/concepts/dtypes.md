@@ -75,7 +75,7 @@ A `Struct` dtype is an ordered collection of named fields, each of which has its
 An `Extension` dtype is a logical dtype with an `id`, a `storage` dtype, and a `metadata` field. The `id` and `metadata`
 fields together may implicitly restrict the domain of values of the `storage` dtype.
 
-For example, a `vortex.date` type is logically stored as a `U32` representing the number of days since the Unix epoch.
+For example, a `vortex.date` type is logically stored as an `I32` representing the number of days since the Unix epoch.
 
 ## Vs. Arrow
 

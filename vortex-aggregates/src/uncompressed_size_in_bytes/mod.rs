@@ -372,8 +372,8 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::UnionVariants;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::TimeUnit;
+    use vortex_array::dtype::extension::ExtId;
+    use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::stats::Precision;
@@ -744,7 +744,12 @@ mod tests {
     #[test]
     fn extension_matches_materialized_size() -> VortexResult<()> {
         let storage = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array();
-        let ext_dtype = Date::new(TimeUnit::Days, Nullability::Nullable).erased();
+        #[expect(clippy::disallowed_methods, reason = "test-only ID")]
+        let ext_dtype = ForeignExtDType::from_parts(
+            ExtId::new("test.generic"),
+            vec![0],
+            DType::Primitive(PType::I32, Nullability::Nullable),
+        )?;
         let array = ExtensionArray::new(ext_dtype, storage).into_array();
 
         assert_eq!(

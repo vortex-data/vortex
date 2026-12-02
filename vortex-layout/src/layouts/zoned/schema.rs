@@ -216,12 +216,16 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::TimeUnit;
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::TimeUnit;
 
     use super::*;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
+        session
+    });
 
     #[test]
     fn unknown_aggregate_errors_without_allow_unknown() {
@@ -247,6 +251,7 @@ mod tests {
     #[test]
     fn unknown_aggregate_is_none_with_allow_unknown() -> VortexResult<()> {
         let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
         session.allow_unknown();
         let specs = [unknown_aggregate_spec("vortex.test.unknown")];
         assert!(try_aggregate_fns_from_specs(&specs, &session)?.is_none());

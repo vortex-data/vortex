@@ -12,8 +12,6 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::expr::BoundExpression;
-use vortex_array::extension::datetime::TemporalRounding;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -36,12 +34,6 @@ use crate::between::StrictComparison;
 use crate::byte_length::ByteLength;
 use crate::case_when::CaseWhen;
 use crate::case_when::CaseWhenOptions;
-use crate::change_time_unit::ChangeTimeUnit;
-use crate::change_time_unit::ChangeTimeUnitOptions;
-use crate::convert_time_zone::ConvertTimeZone;
-use crate::convert_time_zone::ConvertTimeZoneOptions;
-use crate::date_to_timestamp::DateToTimestamp;
-use crate::date_to_timestamp::DateToTimestampOptions;
 use crate::dynamic::DynamicComparison;
 use crate::dynamic::DynamicComparisonExpr;
 use crate::dynamic::Rhs;
@@ -62,90 +54,15 @@ use crate::list_transform::ListTransformOptions;
 use crate::lower::Lower;
 use crate::merge::DuplicateHandling;
 use crate::merge::Merge;
-use crate::replace_time_zone::ReplaceTimeZone;
-use crate::replace_time_zone::ReplaceTimeZoneOptions;
 use crate::select::FieldSelection;
 use crate::select::Select;
 use crate::strpos::Strpos;
-use crate::timestamp_to_date::TimestampToDate;
-use crate::timestamp_to_time::TimestampToTime;
 use crate::variant_get::VariantGet;
 use crate::variant_get::VariantGetOptions;
 use crate::variant_get::VariantPath;
 use crate::variant_pack::VariantPack;
 use crate::variant_pack::VariantPackOptions;
 use crate::zip::Zip;
-
-/// Rescale a temporal value to a different unit while keeping its temporal type.
-///
-/// A finer unit scales counts with checked multiplication. A coarser unit applies the requested
-/// [`TemporalRounding`]. For example, `change_time_unit(ts, TimeUnit::Milliseconds,
-/// TemporalRounding::Floor)` converts a `Timestamp(Nanoseconds)` into a
-/// `Timestamp(Milliseconds)` in the same time zone. A [`Time`] fails if rounding reaches midnight;
-/// use [`date_to_timestamp`] to change a [`Date`] into a [`Timestamp`].
-///
-/// [`Date`]: vortex_array::extension::datetime::Date
-/// [`Time`]: vortex_array::extension::datetime::Time
-/// [`Timestamp`]: vortex_array::extension::datetime::Timestamp
-pub fn change_time_unit(
-    input: Expression,
-    unit: TimeUnit,
-    rounding: TemporalRounding,
-) -> Expression {
-    ChangeTimeUnit.new_expr(ChangeTimeUnitOptions { unit, rounding }, [input])
-}
-
-/// Convert a [`Date`] to an unzoned [`Timestamp`] at midnight in the requested unit.
-///
-/// Unlike [`change_time_unit`], this changes the logical type from [`Date`] to [`Timestamp`]. For
-/// example, `date_to_timestamp(date, TimeUnit::Milliseconds)` maps `Date(Days)` value `1` to
-/// `Timestamp(Milliseconds)` value `86_400_000`. Date values in milliseconds **must** represent
-/// whole days, and counts that overflow `i64` fail at execution.
-///
-/// [`Date`]: vortex_array::extension::datetime::Date
-/// [`Timestamp`]: vortex_array::extension::datetime::Timestamp
-pub fn date_to_timestamp(input: Expression, unit: TimeUnit) -> Expression {
-    DateToTimestamp.new_expr(DateToTimestampOptions { unit }, [input])
-}
-
-/// Change the time zone of a [`Timestamp`] and keep its instant, so the stored count does not
-/// change.
-///
-/// The input **must** be a [`Timestamp`] with a time zone, or binding fails. Use
-/// [`replace_time_zone`] to keep the local clock time in another zone instead.
-///
-/// [`Timestamp`]: vortex_array::extension::datetime::Timestamp
-pub fn convert_time_zone(input: Expression, time_zone: impl Into<Arc<str>>) -> Expression {
-    ConvertTimeZone.new_expr(
-        ConvertTimeZoneOptions {
-            time_zone: time_zone.into(),
-        },
-        [input],
-    )
-}
-
-/// Extract the local calendar date of a [`Timestamp`] as a [`Date`] in days.
-///
-/// A timestamp with a time zone uses the offset of that zone at its instant, and a timestamp
-/// without a time zone already counts local time. The input **must** be a [`Timestamp`], or
-/// binding fails. A date outside the `i32` range of days fails at execution.
-///
-/// [`Date`]: vortex_array::extension::datetime::Date
-/// [`Timestamp`]: vortex_array::extension::datetime::Timestamp
-pub fn timestamp_to_date(input: Expression) -> Expression {
-    TimestampToDate.new_expr(EmptyOptions, [input])
-}
-
-/// Extract the local time of day of a [`Timestamp`] as a [`Time`] in the same unit.
-///
-/// The time zone applies as in [`timestamp_to_date`]. The input **must** be a [`Timestamp`], or
-/// binding fails.
-///
-/// [`Time`]: vortex_array::extension::datetime::Time
-/// [`Timestamp`]: vortex_array::extension::datetime::Timestamp
-pub fn timestamp_to_time(input: Expression) -> Expression {
-    TimestampToTime.new_expr(EmptyOptions, [input])
-}
 
 /// Creates a CASE WHEN expression with one WHEN/THEN pair and an ELSE value.
 pub fn case_when(
@@ -446,29 +363,6 @@ pub fn bound_list_sum_opts(
     ListSum
         .try_new_bound_expr(options, [input])
         .vortex_expect("list-sum expressions require a numeric list child")
-}
-
-/// Reinterpret timestamp wall times in `options.time_zone`, preserving the time unit.
-///
-/// `ambiguous` is a UTF-8 expression containing `raise`, `earliest`, `latest`, or `null`.
-/// Removing the timezone preserves wall time in a timezone-naive timestamp.
-pub fn replace_time_zone(
-    input: Expression,
-    ambiguous: Expression,
-    options: ReplaceTimeZoneOptions,
-) -> Expression {
-    ReplaceTimeZone.new_expr(options, [input, ambiguous])
-}
-
-/// Create a bound timezone replacement expression.
-pub fn bound_replace_time_zone(
-    input: BoundExpression,
-    ambiguous: BoundExpression,
-    options: ReplaceTimeZoneOptions,
-) -> BoundExpression {
-    ReplaceTimeZone
-        .try_new_bound_expr(options, [input, ambiguous])
-        .vortex_expect("timezone replacement requires a timestamp and a UTF-8 ambiguity policy")
 }
 
 /// Constructors for expressions whose children have already been bound and type-checked.
@@ -1100,7 +994,6 @@ pub mod bound {
     pub use super::bound_nested_case_when as nested_case_when;
     pub use super::bound_not_ilike as not_ilike;
     pub use super::bound_not_like as not_like;
-    pub use super::bound_replace_time_zone as replace_time_zone;
     pub use super::bound_select as select;
     pub use super::bound_select_exclude as select_exclude;
     pub use super::bound_variant_get as variant_get;

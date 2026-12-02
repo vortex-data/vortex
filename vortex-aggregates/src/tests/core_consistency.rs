@@ -27,13 +27,14 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::WidenArray;
 use vortex_array::arrays::runend::RunEnd;
 use vortex_array::compute::conformance::consistency::test_slice_aggregate_consistency;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::dtype::extension::ExtId;
+use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::dtype::i256;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::patches::Patches;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
@@ -87,7 +88,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 #[case::varbin(
     VarBinArray::from_iter(
         [Some("delta"), None, Some("alpha"), Some("gamma"), None, Some("beta"), Some("epsilon")],
-        vortex_array::dtype::DType::Utf8(Nullability::Nullable),
+        DType::Utf8(Nullability::Nullable),
     )
     .into_array()
 )]
@@ -148,14 +149,20 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     )?
     .into_array()
 )]
-#[case::extension(
+#[case::extension({
+    #[expect(clippy::disallowed_methods, reason = "test-only ID")]
+    let ext_dtype = ForeignExtDType::from_parts(
+        ExtId::new("test.generic"),
+        vec![0],
+        DType::Primitive(PType::I32, Nullability::Nullable),
+    )?;
     ExtensionArray::new(
-        Date::new(TimeUnit::Days, Nullability::Nullable).erased(),
+        ext_dtype,
         PrimitiveArray::from_option_iter([Some(10i32), None, Some(2), Some(30), None, Some(5), Some(15)])
             .into_array(),
     )
     .into_array()
-)]
+})]
 #[case::struct_array(
     StructArray::try_new(
         FieldNames::from(["a", "b"]),
