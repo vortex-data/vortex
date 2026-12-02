@@ -29,6 +29,7 @@ jobs:
           - target: compress_gpu
             runner: gpu
             extra_features: cuda
+            extra_env: "ASAN_OPTIONS=protect_shadow_gap=0"
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner={1}/extras=s3-cache/tag=fuzzer-cleanup-{2}', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (matrix.runner != 'gpu' && contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), matrix.runner || 'arm64-medium', matrix.target)
@@ -59,16 +60,10 @@ jobs:
 
       - uses: ./.github/actions/setup-fuzz-linker
 
-      # The CI images include cargo-fuzz; the GPU image does not.
-      - name: Install cargo-fuzz
-        if: github.repository != 'vortex-data/vortex' || matrix.runner == 'gpu'
-        uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-        with:
-          tool: cargo-fuzz
-
       - name: Retest and close fixed fuzzer issues
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXTRA_ENV: ${{ matrix.extra_env || '' }}
         run: >
           python3 .github/scripts/close_fixed_fuzzer_issues.py
           --target ${{ matrix.target }}
