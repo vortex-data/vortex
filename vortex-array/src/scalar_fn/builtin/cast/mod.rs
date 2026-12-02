@@ -28,6 +28,7 @@ use crate::arrays::Bool;
 use crate::arrays::Constant;
 use crate::arrays::Decimal;
 use crate::arrays::Extension;
+use crate::arrays::FixedSizeBinary;
 use crate::arrays::FixedSizeList;
 use crate::arrays::ListView;
 use crate::arrays::Map;
@@ -42,6 +43,8 @@ use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
+use crate::scalar::StructCastMode;
+use crate::scalar::visit_struct_cast_fields;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::ExecutionArgs;
@@ -96,6 +99,14 @@ pub fn cast_is_infallible_for_values(from: &DType, to: &DType) -> bool {
 ///
 /// Use `vortex_functions::expr::ext_storage` to extract an extension array's storage.
 pub(crate) fn check_extension_cast(source: &DType, target: &DType) -> VortexResult<()> {
+    check_extension_cast_with_mode(source, target, StructCastMode::ByName)
+}
+
+pub(crate) fn check_extension_cast_with_mode(
+    source: &DType,
+    target: &DType,
+    mode: StructCastMode,
+) -> VortexResult<()> {
     if source.is_extension() || target.is_extension() {
         if !source.eq_ignore_nullability(target)
             && !(*source == DType::Null && target.is_nullable())
@@ -112,13 +123,13 @@ pub(crate) fn check_extension_cast(source: &DType, target: &DType) -> VortexResu
         (
             DType::List(source, _) | DType::FixedSizeList(source, ..),
             DType::List(target, _) | DType::FixedSizeList(target, ..),
-        ) => check_extension_cast(source, target),
+        ) => check_extension_cast_with_mode(source, target, mode),
         (DType::Map(source, _), DType::Map(target, _)) => {
-            check_extension_cast(&source.key_dtype(), &target.key_dtype())?;
-            check_extension_cast(&source.value_dtype(), &target.value_dtype())
+            check_extension_cast_with_mode(&source.key_dtype(), &target.key_dtype(), mode)?;
+            check_extension_cast_with_mode(&source.value_dtype(), &target.value_dtype(), mode)
         }
         (DType::Struct(source, _), DType::Struct(target, _)) => {
-            check_struct_extension_cast(source, target)
+            check_struct_extension_cast(source, target, mode)
         }
         _ => Ok(()),
     }
@@ -134,23 +145,20 @@ fn extension_cast_hint(source: &DType, target: &DType) -> Option<&'static str> {
     temporal::temporal_cast_hint(source, target)
 }
 
-/// [`check_extension_cast`] for each pair of fields that
-/// [`struct_cast_fields`](crate::arrays::struct_::compute::cast::struct_cast_fields) casts. A
-/// target field that the source lacks becomes nulls, so it reinterprets nothing.
-fn check_struct_extension_cast(source: &StructFields, target: &StructFields) -> VortexResult<()> {
-    if source.names() == target.names() {
-        for (source, target) in source.fields().zip(target.fields()) {
-            check_extension_cast(&source, &target)?;
+/// [`check_extension_cast_with_mode`] for each pair of fields that struct casting pairs up under
+/// `mode`. In [`StructCastMode::ByName`], a target field that the source lacks becomes nulls, so
+/// it reinterprets nothing.
+fn check_struct_extension_cast(
+    source: &StructFields,
+    target: &StructFields,
+    mode: StructCastMode,
+) -> VortexResult<()> {
+    visit_struct_cast_fields(source, target, mode, |src_idx, target_dtype| {
+        if let Some(src_dtype) = src_idx.and_then(|i| source.field_by_index(i)) {
+            check_extension_cast_with_mode(&src_dtype, &target_dtype, mode)?;
         }
-        return Ok(());
-    }
-
-    for (name, target) in target.names().iter().zip(target.fields()) {
-        if let Some(source) = source.field(name) {
-            check_extension_cast(&source, &target)?;
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// A cast expression that converts values to a target data type.
@@ -290,7 +298,7 @@ impl ScalarFnVTable for Cast {
             // A failing cast (e.g. null to a non-nullable dtype) is left in place so the error
             // surfaces at execution time rather than during optimization.
             return Ok(scalar
-                .cast(target_dtype)
+                .cast_with_mode(target_dtype, StructCastMode::ByName)
                 .ok()
                 .map(|scalar| node.new_constant(scalar)));
         }
@@ -339,6 +347,7 @@ fn cast_canonical(
         CanonicalView::Primitive(a) => <Primitive as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Decimal(a) => <Decimal as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::VarBinView(a) => <VarBinView as CastKernel>::cast(a, dtype, ctx),
+        CanonicalView::FixedSizeBinary(a) => <FixedSizeBinary as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::List(a) => <ListView as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Map(a) => <Map as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::FixedSizeList(a) => <FixedSizeList as CastKernel>::cast(a, dtype, ctx),

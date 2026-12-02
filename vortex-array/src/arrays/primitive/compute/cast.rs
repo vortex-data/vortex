@@ -83,7 +83,7 @@ impl CastReduce for Primitive {
 impl CastKernel for Primitive {
     fn supports(_supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
         // A float source has no decimal conversion.
-        target.is_primitive() || (target.is_decimal() && source.is_int())
+        source.is_primitive() && (target.is_primitive() || (target.is_decimal() && source.is_int()))
     }
 
     fn cast(

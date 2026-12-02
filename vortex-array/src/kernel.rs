@@ -59,9 +59,9 @@ pub trait ExecuteParentKernel<V: VTable>: Debug + Send + Sync + 'static {
     /// Returns whether this kernel executes `parent` for children of these dtypes, one per slot.
     ///
     /// Registering the kernel puts this in the session's one map of support declarations,
-    /// beside the scalar functions' own. It counts only when `V` is the canonical encoding of
-    /// `children[0]`: a kernel on any other encoding is a fast path, never changes what a parent
-    /// supports, and keeps the default.
+    /// beside the scalar functions' own. Implementations must check `children` themselves; a
+    /// kernel on a non-canonical encoding is a fast path, never changes what a parent supports,
+    /// and keeps the default.
     ///
     /// `supports` asks about nested dtypes. `parent` is the parent's vtable and data, without
     /// children. For a scalar function it is
