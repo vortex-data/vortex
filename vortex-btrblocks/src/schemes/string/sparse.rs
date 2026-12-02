@@ -223,9 +223,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
-    use rstest::rstest;
     use vortex_array::ArrayId;
-    use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
@@ -245,11 +243,9 @@ mod tests {
     use crate::CompressorContext;
     use crate::SESSION;
     use crate::Scheme;
-    use crate::schemes::sparse_index_width;
 
     static SAW_SAMPLE_CTX: AtomicBool = AtomicBool::new(false);
 
-    /// Probe string scheme that records whether it was evaluated under a sample context.
     #[derive(Debug)]
     struct SampleProbeScheme;
 
@@ -277,29 +273,6 @@ mod tests {
             }
             CompressionEstimate::Verdict(EstimateVerdict::Skip)
         }
-
-        #[expect(clippy::unimplemented, reason = "never selected")]
-        fn compress(
-            &self,
-            _compressor: &CascadingCompressor,
-            _data: &ArrayAndStats,
-            _compress_ctx: CompressorContext,
-            _exec_ctx: &mut ExecutionCtx,
-        ) -> VortexResult<ArrayRef> {
-            unimplemented!()
-        }
-    }
-
-    #[rstest]
-    #[case::u8_max(256, 1)]
-    #[case::u16_min(257, 2)]
-    #[case::u16_max(65_536, 2)]
-    #[case::u32_min(65_537, 4)]
-    fn test_string_sparse_index_width_boundaries(
-        #[case] len: usize,
-        #[case] expected_width: usize,
-    ) {
-        assert_eq!(sparse_index_width(len), expected_width);
     }
 
     #[test]
@@ -307,20 +280,16 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         SAW_SAMPLE_CTX.store(false, Ordering::Relaxed);
 
-        // 40,000 rows, 95% null -> 2,000 valid strings (> 1,024 sample size), where every
-        // sampled run holds the exact same string while unsampled positions differ. Without
-        // `with_sampling()`, constant detection collapses the sample before `SampleProbeScheme`
-        // ever runs and inflates the estimated ratio.
-        let valid_count = 2_000usize;
+        // 40k rows, 95% null -> 2k valid strings (> 1,024 sample): identical in sampled runs,
+        // distinct outside. Without `with_sampling()`, constant detection collapses the sample
+        // before `SampleProbeScheme` runs.
         let mut valid_seen = 0usize;
         let input = VarBinViewArray::from_iter(
             (0..40_000).map(|i| {
                 (i % 20 == 0).then(|| {
                     let v = valid_seen;
                     valid_seen += 1;
-                    // `sample_values` samples 16 runs of 64 starting at `run * 2000 / 16 = run * 125`.
-                    let in_sampled_run = (v % 125) < 64;
-                    if in_sampled_run {
+                    if (v % 125) < 64 {
                         "identical-sampled-string".to_owned()
                     } else {
                         format!("unique-unsampled-string-{v:06}")
@@ -330,15 +299,11 @@ mod tests {
             DType::Utf8(Nullability::Nullable),
         )
         .into_array();
-        assert_eq!(valid_seen, valid_count);
 
-        let compressor =
-            CascadingCompressor::new(vec![&NullDominatedSparseScheme, &SampleProbeScheme]);
-        let compressed = compressor.compress(&input, &mut ctx)?;
-        assert!(
-            SAW_SAMPLE_CTX.load(Ordering::Relaxed),
-            "expected string sparse callback to pass a sampling CompressorContext"
-        );
+        let compressed =
+            CascadingCompressor::new(vec![&NullDominatedSparseScheme, &SampleProbeScheme])
+                .compress(&input, &mut ctx)?;
+        assert!(SAW_SAMPLE_CTX.load(Ordering::Relaxed));
         assert!(compressed.is::<Sparse>());
         assert_arrays_eq!(compressed, input, &mut ctx);
         Ok(())

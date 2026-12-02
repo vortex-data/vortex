@@ -217,6 +217,12 @@ impl Scheme for SparseScheme {
 mod tests {
     use std::sync::LazyLock;
 
+    #[cfg(feature = "pco")]
+    use rand::RngExt;
+    #[cfg(feature = "pco")]
+    use rand::SeedableRng;
+    #[cfg(feature = "pco")]
+    use rand::rngs::StdRng;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
@@ -230,7 +236,11 @@ mod tests {
     use crate::BtrBlocksCompressorBuilder;
     use crate::SESSION;
     use crate::schemes::integer::BitPackingScheme;
+    #[cfg(feature = "pco")]
+    use crate::schemes::integer::PcoScheme;
     use crate::schemes::integer::SparseScheme;
+    #[cfg(feature = "pco")]
+    use crate::schemes::test_utils::PCO_SESSION;
 
     #[test]
     fn test_integer_sparse_prices_index_bytes_so_bitpacking_wins_on_u8() -> VortexResult<()> {
@@ -284,99 +294,31 @@ mod tests {
     }
 
     #[cfg(feature = "pco")]
-    mod pco_tests {
-        use std::sync::LazyLock;
-
-        use rand::RngExt;
-        use rand::SeedableRng;
-        use rand::rngs::StdRng;
-        use vortex_array::IntoArray;
-        use vortex_array::VortexSessionExecute;
-        use vortex_array::arrays::BoolArray;
-        use vortex_array::arrays::PrimitiveArray;
-        use vortex_array::assert_arrays_eq;
-        use vortex_array::validity::Validity;
-        use vortex_buffer::Buffer;
-        use vortex_compressor::CascadingCompressor;
-        use vortex_error::VortexResult;
-        use vortex_session::VortexSession;
-        use vortex_sparse::Sparse;
-
-        use crate::schemes::integer::PcoScheme;
-        use crate::schemes::integer::SparseScheme;
-
-        static PCO_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-            let session = VortexSession::empty();
-            vortex_pco::initialize(&session);
-            vortex_sparse::initialize(&session);
-            session
-        });
-
-        #[test]
-        fn test_mostly_null_i64_prefers_sparse_over_pco() -> VortexResult<()> {
-            let mut ctx = PCO_SESSION.create_execution_ctx();
-            let mut rng = StdRng::seed_from_u64(111);
-            let n = 16_384usize;
-            let mut validity = Vec::with_capacity(n);
-            let values: Buffer<i64> = (0..n)
-                .map(|_| {
-                    let valid = rng.random_range(0..100) < 5;
-                    validity.push(valid);
-                    if valid {
-                        rng.random_range(0..10_i64.pow(16))
-                    } else {
-                        0
-                    }
-                })
-                .collect();
-            let array = PrimitiveArray::new(
-                values,
-                Validity::Array(BoolArray::from_iter(validity).into_array()),
-            )
+    #[test]
+    fn test_mostly_null_i64_prefers_sparse_over_pco() -> VortexResult<()> {
+        let mut ctx = PCO_SESSION.create_execution_ctx();
+        let mut rng = StdRng::seed_from_u64(111);
+        let sparse_i64 =
+            PrimitiveArray::from_option_iter((0..16_384).map(|_| {
+                (rng.random_range(0..100) < 5).then(|| rng.random_range(0..10_i64.pow(16)))
+            }))
             .into_array();
+        let tail_only = PrimitiveArray::from_option_iter((0..16_384).map(|i| match i {
+            16_382 => Some(10i64),
+            16_383 => Some(20i64),
+            _ => None,
+        }))
+        .into_array();
 
-            let pco_only = CascadingCompressor::new(vec![&PcoScheme]).compress(&array, &mut ctx)?;
-            let compressed = CascadingCompressor::new(vec![&SparseScheme, &PcoScheme])
-                .compress(&array, &mut ctx)?;
-
-            assert!(
-                compressed.is::<Sparse>(),
-                "expected Sparse over Pco on 95%-null i64, got {} ({} B vs Pco {} B)",
-                compressed.encoding_id(),
-                compressed.nbytes(),
-                pco_only.nbytes(),
-            );
-            assert!(compressed.nbytes() < pco_only.nbytes());
-            assert_arrays_eq!(&compressed, &array, &mut ctx);
-            Ok(())
+        let compressor = CascadingCompressor::new(vec![&SparseScheme, &PcoScheme]);
+        let pco_only =
+            CascadingCompressor::new(vec![&PcoScheme]).compress(&sparse_i64, &mut ctx)?;
+        for array in [&sparse_i64, &tail_only] {
+            let compressed = compressor.compress(array, &mut ctx)?;
+            assert!(compressed.is::<Sparse>());
+            assert_arrays_eq!(&compressed, array, &mut ctx);
         }
-
-        #[test]
-        fn test_all_null_sample_still_selects_sparse() -> VortexResult<()> {
-            let mut ctx = PCO_SESSION.create_execution_ctx();
-            let n = 16_384usize;
-            // Put two distinct valid values near the end so the deterministic sample is all null.
-            let mut validity = vec![false; n];
-            let mut values = vec![0i64; n];
-            validity[n - 2] = true;
-            values[n - 2] = 10;
-            validity[n - 1] = true;
-            values[n - 1] = 20;
-            let array = PrimitiveArray::new(
-                Buffer::from(values),
-                Validity::Array(BoolArray::from_iter(validity).into_array()),
-            )
-            .into_array();
-
-            let compressed = CascadingCompressor::new(vec![&SparseScheme, &PcoScheme])
-                .compress(&array, &mut ctx)?;
-            assert!(
-                compressed.is::<Sparse>(),
-                "expected Sparse when valid rows fall outside sample, got {}",
-                compressed.encoding_id(),
-            );
-            assert_arrays_eq!(&compressed, &array, &mut ctx);
-            Ok(())
-        }
+        assert!(compressor.compress(&sparse_i64, &mut ctx)?.nbytes() < pco_only.nbytes());
+        Ok(())
     }
 }

@@ -281,6 +281,8 @@ pub(crate) fn null_dominated_sparse_estimate(
 
 #[cfg(all(test, feature = "pco"))]
 pub(crate) mod test_utils {
+    use std::sync::LazyLock;
+
     use vortex_array::ArrayId;
     use vortex_array::ArrayRef;
     use vortex_array::Canonical;
@@ -289,11 +291,19 @@ pub(crate) mod test_utils {
     use vortex_compressor::scheme::CompressionEstimate;
     use vortex_compressor::scheme::EstimateVerdict;
     use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use crate::ArrayAndStats;
     use crate::CompressorContext;
     use crate::Encoded;
     use crate::Scheme;
+
+    pub(crate) static PCO_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_pco::initialize(&session);
+        vortex_sparse::initialize(&session);
+        session
+    });
 
     /// Delegates [`Scheme`] to `S` with default `fixed_nbytes` (`0`) and `fixed_nbytes_chunks` (`1`).
     #[derive(Debug, Copy, Clone)]
@@ -385,11 +395,7 @@ pub(crate) mod test_utils {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
-
     use vortex_array::ArrayId;
-    use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
@@ -398,95 +404,55 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::PType;
     use vortex_compressor::scheme::CompressionEstimate;
-    use vortex_compressor::scheme::DeferredEstimate;
     use vortex_compressor::scheme::EstimateVerdict;
     use vortex_error::VortexResult;
     use vortex_sparse::Sparse;
     use vortex_sparse::SparseExt as _;
 
-    use super::NullDominatedSparseSampleScheme;
+    use super::encode_null_dominated_sparse;
     use super::sparse_byte_ratio;
+    use super::sparse_index_width;
     use crate::ArrayAndStats;
     use crate::CascadingCompressor;
     use crate::CompressorContext;
+    use crate::Encoded;
     use crate::SESSION;
     use crate::Scheme;
-    use crate::SchemeExt;
-    use crate::schemes::integer::SparseScheme;
 
     #[test]
     fn test_null_dominated_sparse_sample_keeps_null_fill_and_full_index_width() -> VortexResult<()>
     {
-        static VERIFIED: AtomicBool = AtomicBool::new(false);
-
         #[derive(Debug)]
-        struct ProbeScheme;
-
-        impl Scheme for ProbeScheme {
+        struct SampleEncodeScheme;
+        impl Scheme for SampleEncodeScheme {
             fn scheme_name(&self) -> &'static str {
-                "vortex.test.null_dominated_sparse_sample_probe"
+                "vortex.test.sample_sparse"
             }
-
             fn matches(&self, canonical: &Canonical) -> bool {
                 canonical.dtype().is_int()
             }
-
             fn produced_encodings(&self) -> Vec<ArrayId> {
                 Vec::new()
             }
-
             fn expected_compression_ratio(
                 &self,
-                _data: &ArrayAndStats,
-                compress_ctx: CompressorContext,
-                _exec_ctx: &mut ExecutionCtx,
+                _: &ArrayAndStats,
+                _: CompressorContext,
+                _: &mut ExecutionCtx,
             ) -> CompressionEstimate {
-                if compress_ctx.is_sample() {
-                    return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-                }
-                CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
-                    move |compressor, data, _, compress_ctx, exec_ctx| {
-                        let wrapper = NullDominatedSparseSampleScheme {
-                            scheme: &SparseScheme,
-                            full_idx_ptype: PType::U32,
-                        };
-                        let sample_ctx = compress_ctx.with_sampling();
-                        let encoded = wrapper.encode(data, &sample_ctx, exec_ctx)?;
-                        let built = compressor.compress_encoded(
-                            wrapper.id(),
-                            encoded,
-                            &sample_ctx,
-                            exec_ctx,
-                        )?;
-                        let sparse = built.as_opt::<Sparse>().expect("expected Sparse");
-                        assert!(sparse.fill_scalar().is_null());
-                        assert_eq!(sparse.patches().num_patches(), 600);
-                        assert_eq!(sparse.patches().indices().dtype().as_ptype(), PType::U32);
-                        assert_arrays_eq!(&built, data.array(), exec_ctx);
-                        VERIFIED.store(true, Ordering::Relaxed);
-                        Ok(EstimateVerdict::Skip)
-                    },
-                )))
+                CompressionEstimate::Verdict(EstimateVerdict::Ratio(100.0))
             }
-
-            #[expect(clippy::unimplemented, reason = "never selected")]
-            fn compress(
+            fn encode(
                 &self,
-                _compressor: &CascadingCompressor,
-                _data: &ArrayAndStats,
-                _compress_ctx: CompressorContext,
-                _exec_ctx: &mut ExecutionCtx,
-            ) -> VortexResult<ArrayRef> {
-                unimplemented!()
+                data: &ArrayAndStats,
+                _: &CompressorContext,
+                exec_ctx: &mut ExecutionCtx,
+            ) -> VortexResult<Encoded> {
+                encode_null_dominated_sparse(self, data.array(), Some(PType::U32), exec_ctx)
             }
         }
 
         let mut ctx = SESSION.create_execution_ctx();
-        VERIFIED.store(false, Ordering::Relaxed);
-        // Sample slice where valid values cluster (40% null, 59.9% repeated 42i64, 0.1% 99i64)
-        // from a >65,536-row >90%-null integer array: sample encoding must keep the null fill
-        // (600 patches) rather than flipping to fill 42, and must keep u32 patch indices matching
-        // the full array.
         let sample = PrimitiveArray::from_option_iter((0..1_000).map(|i| {
             if i < 400 {
                 None
@@ -497,31 +463,32 @@ mod tests {
             }
         }))
         .into_array();
-        let compressed =
-            CascadingCompressor::new(vec![&ProbeScheme]).compress(&sample, &mut ctx)?;
-        assert!(VERIFIED.load(Ordering::Relaxed));
-        assert_arrays_eq!(compressed, &sample, &mut ctx);
+        let built =
+            CascadingCompressor::new(vec![&SampleEncodeScheme]).compress(&sample, &mut ctx)?;
+        let sparse = built.as_opt::<Sparse>().expect("expected Sparse");
+        assert!(sparse.fill_scalar().is_null());
+        assert_eq!(sparse.patches().num_patches(), 600);
+        assert_eq!(sparse.patches().indices().dtype().as_ptype(), PType::U32);
+        assert_arrays_eq!(&built, &sample, &mut ctx);
         Ok(())
     }
 
     #[test]
-    fn test_sparse_byte_ratio_skips_non_shrinking_and_empty_patches() {
+    fn test_sparse_byte_ratio_and_index_width() {
+        assert_eq!(sparse_index_width(256), 1);
+        assert_eq!(sparse_index_width(257), 2);
+        assert_eq!(sparse_index_width(65_536), 2);
+        assert_eq!(sparse_index_width(65_537), 4);
         assert!(matches!(
             sparse_byte_ratio(1_000, 1, false, 0, false),
             EstimateVerdict::Skip
         ));
-        // 1,000 u8 values with 500 patches: 500 * (1 + 2) = 1,500 B >= 1,000 B.
         assert!(matches!(
             sparse_byte_ratio(1_000, 1, false, 500, false),
             EstimateVerdict::Skip
         ));
-        // 100,000 f32? values with 8,000 patches (null fill, no patch validity):
-        // uncompressed = 412,500 B, compressed = 8,000 * (4 + 4) = 64,000 B.
         match sparse_byte_ratio(100_000, 4, true, 8_000, false) {
-            EstimateVerdict::Ratio(ratio) => {
-                let expected = 412_500.0 / 64_000.0;
-                assert!((ratio - expected).abs() < 1e-12);
-            }
+            EstimateVerdict::Ratio(ratio) => assert!((ratio - 412_500.0 / 64_000.0).abs() < 1e-12),
             other => panic!("expected Ratio, got {other:?}"),
         }
     }
