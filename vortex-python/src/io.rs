@@ -305,7 +305,7 @@ pub fn write<'py>(
 ) -> PyVortexResult<()> {
     PyVortexWriteOptions {
         edition: edition.map(str::to_owned),
-        ..Default::default()
+        ..PyVortexWriteOptions::default()
     }
     .write(py, iter, path, store)
 }
@@ -334,7 +334,7 @@ fn write_to<'py>(
 ) -> PyVortexResult<()> {
     PyVortexWriteOptions {
         edition,
-        ..Default::default()
+        ..PyVortexWriteOptions::default()
     }
     .write_to(py, iter, output)
 }
@@ -346,7 +346,7 @@ fn write_to<'py>(
 ///
 /// :func:`vortex.io.write`.
 #[pyclass(name = "VortexWriteOptions", module = "io", frozen)]
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct PyVortexWriteOptions {
     use_compact_encodings: bool,
     edition: Option<String>,
@@ -358,7 +358,11 @@ impl PyVortexWriteOptions {
     /// Balance size, read-throughput, and read-latency.
     #[staticmethod]
     pub fn default() -> Self {
-        <Self as Default>::default()
+        Self {
+            use_compact_encodings: false,
+            edition: None,
+            content_defined_chunking: None,
+        }
     }
 
     /// Prioritize small size over read-throughput and read-latency.
@@ -392,7 +396,7 @@ impl PyVortexWriteOptions {
     pub fn compact() -> Self {
         Self {
             use_compact_encodings: true,
-            ..Default::default()
+            ..Self::default()
         }
     }
 

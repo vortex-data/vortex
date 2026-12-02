@@ -529,7 +529,7 @@ def test_write_with_content_defined_chunking(tmp_path, compact: bool) -> None:
 
     dest = str(tmp_path / "cdc.vortex")
     options.write(source, dest)
-    assert vx.open(dest).to_arrow().read_all().equals(source)
+    assert vx.open(dest).to_arrow(schema=source.schema).read_all().equals(source)
 
 
 def test_content_defined_chunking_rejects_invalid_options() -> None:

@@ -1008,7 +1008,7 @@ public final class JNIWriterTest {
             }
 
             try (DataSource ds = DataSource.open(session, writePath)) {
-                assertEquals(3L, ds.rowCount().value());
+                assertEquals(new DataSource.RowCount.Exact(3L), ds.rowCount());
             }
         }
     }

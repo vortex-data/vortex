@@ -177,7 +177,7 @@ impl LayoutStrategy for CdcRepartitionStrategy {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
         let dtype_clone = dtype.clone();
-        let options = self.options.clone();
+        let options = self.options;
         let cdc_session = session.clone();
         let ctx = ctx.with_child_scope();
         let backpressure = ctx.backpressure().clone();
@@ -206,7 +206,7 @@ impl LayoutStrategy for CdcRepartitionStrategy {
                     start = cut;
                     let block = take_block(&mut pending, &dtype_clone, &mut exec_ctx)?;
                     yield (sequence_pointer.advance(), block);
-                    reservations.clear();
+                    drop(std::mem::take(&mut reservations));
                 }
                 if start < canonical.len() {
                     let tail = canonical.slice(start..canonical.len())?;
@@ -219,7 +219,7 @@ impl LayoutStrategy for CdcRepartitionStrategy {
                 if stream.as_mut().peek().await.is_none() && !pending.is_empty() {
                     let block = take_block(&mut pending, &dtype_clone, &mut exec_ctx)?;
                     yield (sequence_pointer.advance(), block);
-                    reservations.clear();
+                    drop(std::mem::take(&mut reservations));
                 }
             }
         };

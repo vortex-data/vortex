@@ -40,10 +40,8 @@ struct WriteOptions {
 class Writer {
 public:
     static Writer open(const Session &session, std::string_view path, const DataType &dtype);
-    static Writer open(const Session &session,
-                       std::string_view path,
-                       const DataType &dtype,
-                       const WriteOptions &options);
+    static Writer
+    open(const Session &session, std::string_view path, const DataType &dtype, const WriteOptions &options);
 
     Writer(const Writer &) = delete;
     Writer &operator=(const Writer &) = delete;

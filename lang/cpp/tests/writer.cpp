@@ -65,8 +65,8 @@ TEST_CASE("Writer with content-defined chunking", "[writer]") {
     size_t rows = 0;
     for (Partition &part : scan.partitions()) {
         for (Array &arr : part.batches()) {
-            rows += arr.len();
+            rows += arr.size();
         }
     }
-    REQUIRE(rows == vortex_test::sample_array().len());
+    REQUIRE(rows == vortex_test::sample_array().size());
 }

@@ -353,7 +353,9 @@ fn nested_digests(
 /// Read an offsets or sizes array into element indices.
 fn to_indices(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<usize>> {
     let array = array.clone().execute::<PrimitiveArray>(ctx)?;
-    match_each_integer_ptype!(array.ptype(), |P| collect_indices(array.as_slice::<P>()))
+    match_each_integer_ptype!(array.ptype(), |P| {
+        collect_indices(array.as_slice::<P>())
+    })
 }
 
 fn collect_indices<P: Copy + TryInto<usize>>(values: &[P]) -> VortexResult<Vec<usize>> {
