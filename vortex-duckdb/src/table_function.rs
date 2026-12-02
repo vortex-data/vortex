@@ -101,10 +101,11 @@ pub(crate) struct BindState {
     pub aggregates: Vec<ColumnAggregate>,
     // Any of files present in scan lack a footer
     pub no_footer_caches: bool,
-    // Generations that the partition statistics lookup read, by DuckDB file path. Opens reuse
-    // them so a file costs one metadata request for each query, and the scan reads the same
-    // generation as the statistics that planned it. They are not serialized.
-    pub file_generations: Arc<HashMap<String, FileGeneration>>,
+    // Object store generations that the partition statistics lookup read, by DuckDB file path.
+    // The first open of each file takes its generation, so that it does not send a second HEAD.
+    // A later execution of the same bind, such as a prepared statement, finds no generation and
+    // reads it again. They are not serialized.
+    pub file_generations: Arc<Mutex<HashMap<String, FileGeneration>>>,
 }
 assert_impl_all!(BindState: Send, Clone);
 

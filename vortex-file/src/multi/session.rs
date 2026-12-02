@@ -110,6 +110,17 @@ impl MultiFileSession {
         self.get_file(&key, generation).map(|file| file.footer)
     }
 
+    /// Returns whether a footer of any generation is cached for `scope` and `path`.
+    ///
+    /// This needs no generation, so callers can check it before they read one.
+    pub fn has_footer(&self, scope: &CacheScope, path: &str) -> bool {
+        let key = FooterCacheKey {
+            scope: scope.clone(),
+            path: path.to_string(),
+        };
+        self.footer_cache.contains_key(&key)
+    }
+
     /// Retrieve the cached footer and metadata matching `key` and `generation`.
     pub(crate) fn get_file(
         &self,
