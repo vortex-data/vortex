@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ops::Bound::Excluded;
+use std::ops::Bound::Included;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
@@ -12,7 +14,6 @@ use pin_project_lite::pin_project;
 use tracing::trace;
 use vortex_buffer::Alignment;
 use vortex_error::VortexExpect;
-use vortex_utils::aliases::hash_set::HashSet;
 
 use super::ReadRequest;
 use super::RequestId;
@@ -125,6 +126,8 @@ struct State {
 
     // Spatial index - allows us to find nearby requests for coalescing sorted by offset.
     requests_by_offset: BTreeSet<(u64, RequestId)>,
+    #[cfg(test)]
+    candidate_visits: usize,
 
     // Metrics for tracking I/O request patterns
     metrics: RequestMetrics,
@@ -137,6 +140,8 @@ impl State {
             requests: BTreeMap::new(),
             polled_requests: BTreeMap::new(),
             requests_by_offset: BTreeSet::new(),
+            #[cfg(test)]
+            candidate_visits: 0,
             metrics,
             coalesced_buffer_alignment,
         }
@@ -230,80 +235,74 @@ impl State {
         let mut current_end = requests[0].offset + requests[0].length as u64;
         let align = self.coalesced_buffer_alignment.as_usize() as u64;
 
-        // Track requests that we've already decided to remove (or that were cancelled) so that
-        // we don't repeatedly process them during range scans.
-        let mut keys_to_remove: Vec<(u64, RequestId)> = Vec::new();
-        let mut ids_to_remove: HashSet<RequestId> = HashSet::new();
-        let mut found_new_requests = true;
+        let mut canceled_keys = Vec::new();
+        let mut scanned_bounds = None;
+        loop {
+            let scan_start = (
+                current_start.saturating_sub(window.distance),
+                RequestId::MIN,
+            );
+            let scan_end = (current_end.saturating_add(window.distance), RequestId::MAX);
+            let (left, right) = match scanned_bounds {
+                None => (None, Some(self.requests_by_offset.range(scan_start..=scan_end))),
+                Some((prev_start, prev_end)) => (
+                    (scan_start < prev_start)
+                        .then(|| self.requests_by_offset.range(scan_start..prev_start)),
+                    (scan_end > prev_end).then(|| {
+                        self.requests_by_offset
+                            .range((Excluded(prev_end), Included(scan_end)))
+                    }),
+                ),
+            };
+            if left.is_none() && right.is_none() {
+                break;
+            }
+            scanned_bounds = Some((scan_start, scan_end));
 
-        // Keep expanding the window while we can find new requests within constraints
-        while found_new_requests {
-            found_new_requests = false;
-
-            // Find the range we should scan for coalescing in this iteration
-            let scan_start = current_start.saturating_sub(window.distance);
-            let scan_end = current_end.saturating_add(window.distance);
-
-            // Look for requests that can be coalesced with our current range
-            for &(req_offset, req_id) in self
-                .requests_by_offset
-                .range((scan_start, RequestId::MIN)..=(scan_end, RequestId::MAX))
-            {
-                // Skip if we've already marked this request for removal
-                if ids_to_remove.contains(&req_id) {
-                    continue;
+            // Keep each pass in offset order so the two sides compete for the size limit as before.
+            for &(req_offset, req_id) in left.into_iter().chain(right).flatten() {
+                #[cfg(test)]
+                {
+                    self.candidate_visits += 1;
                 }
-
                 let req = self
                     .polled_requests
                     .get(&req_id)
                     .or_else(|| self.requests.get(&req_id))
                     .vortex_expect("Missing request in requests_by_offset");
 
-                // Skip any cancelled requests
                 if req.callback.is_canceled() {
-                    if ids_to_remove.insert(req_id) {
-                        keys_to_remove.push((req_offset, req_id));
-                    }
+                    canceled_keys.push((req_offset, req_id));
                     continue;
                 }
 
-                // Check if this request is within coalescing distance of our current range
+                // The scan bounds already ensure the request starts within coalescing distance.
                 let req_end = req_offset + req.length as u64;
-                if (req_offset <= current_end + window.distance && req_end >= current_start)
-                    || (req_end + window.distance >= current_start && req_offset <= current_end)
-                {
-                    // Calculate what the new range would be if we include this request
-                    let new_start = current_start.min(req_offset);
-                    let new_end = current_end.max(req_end);
-                    let aligned_start = new_start - (new_start % align);
-                    let new_total_size = new_end - aligned_start;
-
-                    if new_total_size > window.max_size {
-                        // Skip it but keep it available for future coalescing operations.
-                        continue;
-                    }
-
-                    current_start = new_start;
-                    current_end = new_end;
-                    let req = self
-                        .polled_requests
-                        .remove(&req_id)
-                        .or_else(|| self.requests.remove(&req_id))
-                        .vortex_expect("Missing request in requests_by_offset");
-
-                    requests.push(req);
-                    if ids_to_remove.insert(req_id) {
-                        keys_to_remove.push((req_offset, req_id));
-                    }
-                    found_new_requests = true;
+                let new_start = current_start.min(req_offset);
+                let new_end = current_end.max(req_end);
+                let aligned_start = new_start - (new_start % align);
+                if new_end - aligned_start > window.max_size {
+                    // The aligned span can only grow. Leave this request for a later read.
+                    continue;
                 }
+
+                current_start = new_start;
+                current_end = new_end;
+                let req = self
+                    .polled_requests
+                    .remove(&req_id)
+                    .or_else(|| self.requests.remove(&req_id))
+                    .vortex_expect("Missing request in requests_by_offset");
+                requests.push(req);
             }
         }
 
-        // Remove any dropped requests
-        for (req_offset, req_id) in keys_to_remove {
-            self.requests_by_offset.remove(&(req_offset, req_id));
+        // Update the spatial index once the range iterators have finished borrowing it.
+        for req in &requests[1..] {
+            self.requests_by_offset.remove(&(req.offset, req.id));
+        }
+        for key @ (_, req_id) in canceled_keys {
+            self.requests_by_offset.remove(&key);
             self.polled_requests
                 .remove(&req_id)
                 .or_else(|| self.requests.remove(&req_id));
@@ -338,6 +337,7 @@ mod tests {
     use futures::StreamExt;
     use futures::channel::mpsc;
     use futures::stream;
+    use rstest::rstest;
     use vortex_buffer::Alignment;
     use vortex_error::vortex_panic;
     use vortex_metrics::DefaultMetricsRegistry;
@@ -521,6 +521,42 @@ mod tests {
             }
             _ => panic!("Expected coalesced request"),
         }
+    }
+
+    #[rstest]
+    #[case::small(256)]
+    #[case::repro(4096)]
+    #[tokio::test]
+    async fn test_coalesce_touching_requests_scans_each_candidate_once(#[case] num_requests: usize) {
+        const PAGE_SIZE: usize = 4096;
+        let mut events = Vec::with_capacity(num_requests + 1);
+        let mut receivers = Vec::with_capacity(num_requests);
+        for id in 0..num_requests {
+            let (request, receiver) = create_request(id, (id * PAGE_SIZE) as u64, PAGE_SIZE);
+            events.push(ReadEvent::Request(request));
+            receivers.push(receiver);
+        }
+        events.push(ReadEvent::Polled(0));
+
+        let metrics_registry = DefaultMetricsRegistry::default();
+        let metrics = RequestMetrics::new(&metrics_registry, vec![]);
+        let mut io_stream = IoRequestStream::new(
+            stream::iter(events),
+            Some(CoalesceConfig::new(0, 16 * 1024 * 1024)),
+            Alignment::none(),
+            1024,
+            metrics,
+        );
+        let outputs = (&mut io_stream).concat().await;
+        let [output] = outputs.as_slice() else {
+            panic!("Expected a single physical read, got {outputs:?}");
+        };
+        assert_eq!(output.range(), 0..(num_requests * PAGE_SIZE) as u64);
+        let IoRequestInner::Coalesced(coalesced) = output.inner() else {
+            panic!("Expected a coalesced read");
+        };
+        assert_eq!(coalesced.requests().len(), num_requests);
+        assert_eq!(io_stream.state.candidate_visits, num_requests - 1);
     }
 
     #[tokio::test]
@@ -745,6 +781,62 @@ mod tests {
             }
             _ => panic!("Expected coalesced request"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_left_expansion_takes_priority_at_aligned_size_limit() {
+        let (seed, _seed_rx) = create_request(0, 28, 4);
+        let (left, _left_rx) = create_request(1, 24, 4);
+        let (right, _right_rx) = create_request(2, 36, 4);
+        let (far_left, _far_left_rx) = create_request(3, 20, 4);
+        let (far_right, _far_right_rx) = create_request(4, 44, 4);
+        let events = vec![
+            ReadEvent::Request(seed),
+            ReadEvent::Request(left),
+            ReadEvent::Request(right),
+            ReadEvent::Request(far_left),
+            ReadEvent::Request(far_right),
+            ReadEvent::Polled(0),
+            ReadEvent::Polled(4),
+        ];
+
+        // A second pass reaches offsets 20 and 44. Either fits alone, but taking offset 20
+        // first moves the aligned start to 16, leaving offset 44 for the next read.
+        let outputs =
+            collect_outputs_with_alignment(events, Some(CoalesceConfig::new(4, 24)), Alignment::new(8))
+                .await;
+        let [first, second] = outputs.as_slice() else {
+            panic!("Expected two physical reads, got {outputs:?}");
+        };
+        assert_eq!(first.range(), 16..40);
+        assert_eq!(second.range(), 40..48);
+        let IoRequestInner::Coalesced(coalesced) = first.inner() else {
+            panic!("Expected a coalesced read");
+        };
+        assert_eq!(coalesced.requests().len(), 4);
+    }
+
+    #[test]
+    fn test_coalesce_canceled_candidate_does_not_bridge_gap() {
+        let metrics_registry = DefaultMetricsRegistry::default();
+        let metrics = RequestMetrics::new(&metrics_registry, vec![]);
+        let mut state = State::new(metrics, Alignment::none());
+        let (seed, _seed_rx) = create_request(0, 0, 4);
+        let (bridge, bridge_rx) = create_request(1, 4, 4);
+        let (neighbor, _neighbor_rx) = create_request(2, 8, 4);
+        for request in [seed, bridge, neighbor] {
+            state.on_event(ReadEvent::Request(request));
+        }
+        state.on_event(ReadEvent::Polled(0));
+        state.on_event(ReadEvent::Polled(2));
+        drop(bridge_rx);
+
+        let window = CoalesceConfig::new(0, 16);
+        assert_eq!(state.next(Some(&window)).unwrap().range(), 0..4);
+        assert!(!state.requests.contains_key(&1));
+        assert!(!state.requests_by_offset.contains(&(4, 1)));
+        assert_eq!(state.next(Some(&window)).unwrap().range(), 8..12);
+        assert!(state.next(Some(&window)).is_none());
     }
 
     #[tokio::test]
