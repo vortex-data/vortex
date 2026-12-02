@@ -16,7 +16,7 @@ from typing import Any
 
 from .commands import MAX_DAYS, MAX_HOURS
 from .github import COMMENT, OPENED, PUSH, READY, REVIEW, Event, Item
-from .rules import ALWAYS_VORTEX, BUG_LABEL, Assessment, Category, Owes, Tier, ago
+from .rules import ALWAYS_VORTEX, BUG_LABEL, Assessment, Category, Owes, Tier, ago, owner_logins
 from .slack import Message
 from .state import ItemState, Status
 
@@ -145,9 +145,10 @@ class People:
         # Without a login, the Slack ID still says who is on call.
         return logins[0] if logins else self.oncall
 
-    def owners(self, item: Item) -> str:
-        if item.assignees:
-            return ", ".join(self.name(login) for login in item.assignees)
+    def owners(self, item: Item, category: Category) -> str:
+        logins = owner_logins(item, category)
+        if logins:
+            return ", ".join(self.name(login) for login in logins)
         return f"{self.oncall_name()} (on call)" if self.oncall else "unassigned"
 
 
@@ -203,7 +204,7 @@ def _first_line(row: Row, people: People) -> str:
 def _entry(row: Row, now: datetime, people: People) -> str:
     """Show an item on two lines: the item and its contributor, then the team's side of it."""
     detail = escape(row.assessment.owes_reason) if row.section is WAITING else _wait(row, now)
-    second = _parts(people.owners(row.item), detail, _card(row))
+    second = _parts(people.owners(row.item, row.assessment.category), detail, _card(row))
     return f"{_first_line(row, people)}\n{_INDENT}{second}"
 
 
@@ -389,7 +390,7 @@ def card(row: Row, now: datetime, people: People) -> Message:
     item, assessment = row.item, row.assessment
     detail = _parts(
         f"by {people.name(item.author)}",
-        f"owner {people.owners(item)}",
+        f"owner {people.owners(item, assessment.category)}",
         _wait(row, now),
         # A reason can come from Claude, whose input contributors write, so it is escaped too.
         escape(assessment.owes_reason if row.section is WAITING else assessment.tier_reason),
@@ -607,7 +608,8 @@ def instructions() -> Message:
             "To take an item, assign yourself on GitHub. "
             "Each working day, one reminder in the overview's thread mentions everyone with due "
             "items, and each due item gets a reminder in its own thread. Reminders go to the "
-            "assignees, or to on-call when nobody is assigned. Messages show "
+            "assignees, or to on-call when nobody is assigned. A bug that a teammate filed "
+            "belongs to its filer until someone is assigned. Messages show "
             "teammates as Slack mentions, except in the overview's waiting section, but only "
             "reminders and command replies notify anyone.",
             "",

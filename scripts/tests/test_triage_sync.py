@@ -657,6 +657,18 @@ def test_reminders_go_to_each_item_thread_after_one_summary():
     assert item_reminders(fake, 4)[0].startswith("⏰ <@UALICE>, this item waits on you")
 
 
+def test_a_team_bug_reminds_its_filer_not_on_call():
+    bug = item(1, author=TEAMMATE, labels=["bug"], created=ago(days=6))
+    bot_bug = item(2, author="github-actions[bot]", author_bot=True, labels=["bug"], created=ago(days=6))
+    assigned = item(3, author=TEAMMATE, labels=["bug"], created=ago(days=6), assignees=["alice"])
+    fake = FakeSlack()
+    run(fake, [bug, bot_bug, assigned], pings=True, users={"alice": "UALICE", "gatesn": "UGATESN"})
+    assert item_reminders(fake, 1)[0].startswith("⏰ <@UGATESN>, this item waits on you")
+    assert item_reminders(fake, 2)[0].startswith("⏰ <@UONCALL> (on call), this item waits on you")
+    assert item_reminders(fake, 3)[0].startswith("⏰ <@UALICE>, this item waits on you")
+    assert overview_replies(fake) == ["Due today: <@UGATESN> 1 item, <@UONCALL> 1 item, <@UALICE> 1 item"]
+
+
 def reminder_link(fake, number) -> str:
     root = fake.root(number)["ts"]
     reply = next(m["ts"] for m in fake.thread(root) if m["text"].startswith("⏰"))
