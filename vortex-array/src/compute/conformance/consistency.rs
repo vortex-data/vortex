@@ -31,6 +31,7 @@ use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::RecursiveCanonical;
+use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::PrimitiveArray;
@@ -877,14 +878,7 @@ pub fn test_slice_aggregate_consistency(array: &ArrayRef, ctx: &mut ExecutionCtx
 
 /// Whether the session can compute the statistics [`test_slice_aggregate_consistency`] checks.
 fn aggregates_registered(ctx: &ExecutionCtx) -> bool {
-    [Stat::Sum, Stat::Min, Stat::Max, Stat::NaNCount]
-        .into_iter()
-        .all(|stat| {
-            stat.resolve_aggregate_fn(ctx.session())
-                .ok()
-                .flatten()
-                .is_some()
-        })
+    ctx.session().aggregate_fns().compute_stat_fn().is_some()
 }
 
 fn widened_primitive_dtype(dtype: &DType) -> Option<DType> {

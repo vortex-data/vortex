@@ -6,7 +6,6 @@ use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
-use std::sync::LazyLock;
 
 use prost::Message;
 use vortex_error::VortexResult;
@@ -319,13 +318,6 @@ impl NumericalAggregateOpts {
             skip_nans: self.skip_nans,
         }
         .encode_to_vec()
-    }
-
-    /// Cached serialized bytes for [`Self::skip_nans`].
-    pub(crate) fn skip_nans_bytes() -> &'static [u8] {
-        static BYTES: LazyLock<Vec<u8>> =
-            LazyLock::new(|| NumericalAggregateOpts::skip_nans().serialize());
-        &BYTES
     }
 
     /// Deserialize these options from protobuf-encoded metadata bytes.

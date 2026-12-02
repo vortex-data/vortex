@@ -8,8 +8,10 @@
 //! [`count`], [`first`], [`last`] and [`mean`], the byte-bounded [`bounded_min`]/[`bounded_max`]
 //! used by zone maps, and the [`combined`] adapter that composes two aggregates into one.
 //!
-//! Array statistics resolve their aggregate through the session's registry, so call
-//! [`initialize`] on any session that computes statistics.
+//! [`initialize`] registers these aggregates in a session, together with the function that
+//! computes array statistics with them. A session without it computes only the `NullCount`
+//! statistic. Crates that depend on this crate can use [`compute_stat`] and
+//! [`resolve_aggregate_fn`], which do not need the aggregates to be registered.
 
 use vortex_array::VTable;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -53,6 +55,7 @@ pub mod min_max;
 pub mod nan_count;
 pub mod null_count;
 mod runend;
+mod stats;
 pub mod sum;
 pub mod sum_v2;
 pub mod uncompressed_size_in_bytes;
@@ -61,9 +64,14 @@ mod widen;
 #[cfg(test)]
 mod tests;
 
+pub use self::stats::compute_stat;
+pub use self::stats::resolve_aggregate_fn;
+
 /// Register this crate's aggregate functions and kernels with the given session.
 pub fn initialize(session: &VortexSession) {
     let aggregate_fns = session.aggregate_fns();
+
+    aggregate_fns.register_compute_stat(stats::compute_uncached);
 
     aggregate_fns.register(all_non_nan::AllNonNan);
     aggregate_fns.register(all_non_null::AllNonNull);

@@ -360,8 +360,8 @@ fn aggregates_from_array_stats(
     ))
 }
 
-/// Resolves an [`fb::AggregateSpec`]'s aggregate function, or `None` if the session doesn't
-/// know it.
+/// Resolves an [`fb::AggregateSpec`]'s aggregate function, or `None` if neither the session nor
+/// the built-in aggregates know it.
 fn aggregate_fn_from_spec(
     spec: &fb::AggregateSpec<'_>,
     session: &VortexSession,
@@ -372,7 +372,7 @@ fn aggregate_fn_from_spec(
         .options()
         .map(|options| options.bytes())
         .unwrap_or_default();
-    AggregateFnRef::from_parts(id, options, session)
+    vortex_aggregates::resolve_aggregate_fn(id, options, session)
 }
 
 /// Reads one entry's partial states, one per spec in `set`, from `partials`.

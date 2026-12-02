@@ -13,6 +13,7 @@ use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::patches::Patches;
 use vortex_array::patches::PatchesParts;
+use vortex_array::stats::Stat;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 
@@ -32,11 +33,12 @@ pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResul
 
     // Check if the values are constant.
     let values = patches.values();
-    let values = if values
-        .statistics()
-        .compute_is_constant(ctx)
-        .unwrap_or_default()
-    {
+    let is_constant = vortex_aggregates::compute_stat(values, Stat::IsConstant, ctx)
+        .ok()
+        .flatten()
+        .and_then(|value| value.as_bool().value())
+        .unwrap_or_default();
+    let values = if is_constant {
         ConstantArray::new(values.execute_scalar(0, ctx)?, values.len()).into_array()
     } else {
         values.clone()

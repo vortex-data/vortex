@@ -4,10 +4,10 @@
 //! Whether a boolean array is all true or contains a true value.
 //!
 //! Validity checks need these answers for every array. Exact cached `Min`/`Max` statistics are
-//! used when present; otherwise the session's `vortex.min_max` aggregate is tried first so
-//! encoding kernels (such as `Sparse` and `RunEnd`) can answer without decoding the bitmap. When
-//! the session registers no `min_max` aggregate, the array is executed to a [`BoolArray`] and
-//! scanned directly, and computed answers are written back to the cache.
+//! used when present; otherwise the session computes the statistics first so encoding kernels
+//! (such as `Sparse` and `RunEnd`) can answer without decoding the bitmap. When the session
+//! registers no function for statistics, the array is executed to a [`BoolArray`] and scanned
+//! directly, and computed answers are written back to the cache.
 
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -36,8 +36,8 @@ pub struct BoolBounds {
 ///
 /// # Errors
 ///
-/// Fails if `array` is not a boolean array, or if computing its `min_max` aggregate or executing
-/// it to a [`BoolArray`] fails.
+/// Fails if `array` is not a boolean array, or if computing its statistics or executing it to a
+/// [`BoolArray`] fails.
 pub fn bool_bounds(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<BoolBounds>> {
     vortex_ensure!(
         array.dtype().is_boolean(),
@@ -52,8 +52,8 @@ pub fn bool_bounds(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Opt
         return Ok(Some(BoolBounds { all_true, any_true }));
     }
 
-    // Try the session's `min_max` aggregate first so encoding kernels (e.g. Sparse, RunEnd) can
-    // compute bounds without decoding the bitmap.
+    // Try the session first so encoding kernels (e.g. Sparse, RunEnd) can compute bounds without
+    // decoding the bitmap.
     match session_min_max(array, ctx)? {
         SessionMinMax::Empty => return Ok(None),
         SessionMinMax::Bounds(min, max) => {

@@ -22,6 +22,8 @@ use vortex_array::aggregate_fn::AggregateArgs;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
+use vortex_array::arrays::Constant;
+use vortex_array::arrays::Null;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
@@ -80,8 +82,8 @@ fn is_sorted_impl(array: &ArrayRef, strict: bool, ctx: &mut ExecutionCtx) -> Vor
         return Ok(value);
     }
 
-    // Null-dtype arrays are all null, so they are sorted (strictly only when len <= 1, handled above).
-    if matches!(array.dtype(), DType::Null) {
+    // Constant and null arrays are always sorted, but not strict sorted.
+    if array.is::<Constant>() || array.is::<Null>() {
         let result = !strict;
         cache_is_sorted(array, strict, result);
         return Ok(result);
@@ -242,22 +244,6 @@ pub struct IsSortedOptions {
     pub strict: bool,
 }
 
-impl IsSortedOptions {
-    /// Serialize these options to metadata bytes: one byte, `1` for strict and `0` otherwise.
-    pub fn serialize(&self) -> Vec<u8> {
-        vec![u8::from(self.strict)]
-    }
-
-    /// Deserialize these options from metadata bytes written by [`IsSortedOptions::serialize`].
-    pub fn deserialize(metadata: &[u8]) -> VortexResult<Self> {
-        match metadata {
-            [0] => Ok(Self { strict: false }),
-            [1] => Ok(Self { strict: true }),
-            _ => vortex_bail!("invalid is_sorted options metadata {metadata:?}"),
-        }
-    }
-}
-
 impl Display for IsSortedOptions {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "strict={}", self.strict)
@@ -274,7 +260,7 @@ impl AggregateFnVTable for IsSorted {
     }
 
     fn serialize(&self, options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
-        Ok(Some(options.serialize()))
+        Ok(Some(vec![u8::from(options.strict)]))
     }
 
     fn deserialize(
@@ -282,7 +268,11 @@ impl AggregateFnVTable for IsSorted {
         metadata: &[u8],
         _session: &VortexSession,
     ) -> VortexResult<Self::Options> {
-        IsSortedOptions::deserialize(metadata)
+        match metadata {
+            [0] => Ok(IsSortedOptions { strict: false }),
+            [1] => Ok(IsSortedOptions { strict: true }),
+            _ => vortex_bail!("Invalid IsSorted options: expected a single boolean byte"),
+        }
     }
 
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {

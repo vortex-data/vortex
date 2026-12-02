@@ -12,6 +12,7 @@ use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
@@ -26,7 +27,6 @@ use vortex_array::stats::Stat;
 use vortex_array::stats::StatsProvider;
 use vortex_array::stats::StatsProviderExt;
 use vortex_array::validity::Validity;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
@@ -153,14 +153,6 @@ fn valid_count_caches_sum_on_bool_validity() -> VortexResult<()> {
         validity.statistics().get_as::<u64>(Stat::Sum),
         Precision::exact(3u64)
     );
-
-    let first = Stat::Sum
-        .resolve_aggregate_fn(&SESSION)?
-        .vortex_expect("Sum registered");
-    let second = Stat::Sum
-        .resolve_aggregate_fn(&SESSION)?
-        .vortex_expect("Sum registered");
-    assert_eq!(first, second);
     Ok(())
 }
 
@@ -196,11 +188,41 @@ fn test_canonicalize_propagates_stats() -> VortexResult<()> {
 
 #[test]
 fn min_of_nulls_is_not_panic() -> VortexResult<()> {
-    assert!(Stat::Min.resolve_aggregate_fn(&SESSION)?.is_some());
     let min = PrimitiveArray::from_option_iter::<i32, _>([None, None, None, None])
         .statistics()
         .compute_as::<i64>(Stat::Min, &mut SESSION.create_execution_ctx());
 
     assert_eq!(min, None);
+    Ok(())
+}
+
+#[test]
+fn compute_stat_without_registered_aggregates() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    let mut ctx = session.create_execution_ctx();
+    let array = PrimitiveArray::from_iter([3i32, 1, 2]).into_array();
+
+    // A session without the built-in aggregates computes only the null count.
+    assert_eq!(array.statistics().compute_stat(Stat::Min, &mut ctx)?, None);
+    assert_eq!(
+        array.statistics().compute_stat(Stat::NullCount, &mut ctx)?,
+        Some(Scalar::from(0u64))
+    );
+
+    assert_eq!(
+        crate::compute_stat(&array, Stat::Min, &mut ctx)?,
+        Some(Scalar::from(1i32))
+    );
+    Ok(())
+}
+
+#[test]
+fn resolve_aggregate_fn_without_registered_aggregates() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    let options = NumericalAggregateOpts::skip_nans().serialize();
+
+    let aggregate_fn =
+        crate::resolve_aggregate_fn(Stat::Min.aggregate_fn_id(), &options, &session)?;
+    assert_eq!(aggregate_fn, crate::stat_aggregate_fn(Stat::Min));
     Ok(())
 }

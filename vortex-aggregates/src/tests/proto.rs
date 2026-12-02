@@ -34,7 +34,6 @@ use crate::last::Last;
 use crate::max::Max;
 use crate::mean::Mean;
 use crate::min::Min;
-use crate::min_max::MinMax;
 use crate::null_count::NullCount;
 use crate::sum::Sum;
 
@@ -167,8 +166,6 @@ fn aggregate_fn_serde() {
 #[case(Sum.bind(NumericalAggregateOpts::include_nans()))]
 #[case(Count.bind(NumericalAggregateOpts::skip_nans()))]
 #[case(Count.bind(NumericalAggregateOpts::include_nans()))]
-#[case(MinMax.bind(NumericalAggregateOpts::skip_nans()))]
-#[case(MinMax.bind(NumericalAggregateOpts::include_nans()))]
 fn numeric_aggregate_options_round_trip(#[case] agg_fn: AggregateFnRef) -> VortexResult<()> {
     assert_round_trip(agg_fn)
 }
@@ -255,7 +252,6 @@ fn unknown_aggregate_fn_id_allow_unknown() {
 #[case::count(Count.bind(NumericalAggregateOpts::skip_nans()), b"\x0a\x0cvortex.count\x12\x02\x08\x01".as_slice())]
 #[case::min(Min.bind(NumericalAggregateOpts::skip_nans()), b"\x0a\x0avortex.min\x12\x02\x08\x01".as_slice())]
 #[case::max(Max.bind(NumericalAggregateOpts::skip_nans()), b"\x0a\x0avortex.max\x12\x02\x08\x01".as_slice())]
-#[case::min_max(MinMax.bind(NumericalAggregateOpts::skip_nans()), b"\x0a\x0evortex.min_max\x12\x02\x08\x01".as_slice())]
 #[case::first(First.bind(EmptyOptions), b"\x0a\x0cvortex.first\x12\x00".as_slice())]
 #[case::last(Last.bind(EmptyOptions), b"\x0a\x0bvortex.last\x12\x00".as_slice())]
 #[case::null_count(NullCount.bind(EmptyOptions), b"\x0a\x11vortex.null_count\x12\x00".as_slice())]

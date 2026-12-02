@@ -108,13 +108,17 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         return Ok(false);
     }
 
-    // The aggregate does not support null and variant dtypes. A null array is all null, so
-    // constant, as is a constant-encoded variant array.
+    // The aggregate does not support null and variant dtypes. Such an array is constant if it has
+    // one value, is constant-encoded or is all null. A null-dtype array is always all null.
     if IsConstant
         .return_dtype(&EmptyOptions, array.dtype())
         .is_none()
     {
-        return Ok(matches!(array.dtype(), DType::Null) || array.is::<Constant>());
+        let result = array.len() == 1 || array.is::<Constant>() || array.all_invalid(ctx)?;
+        array
+            .statistics()
+            .set(Stat::IsConstant, Precision::Exact(result.into()));
+        return Ok(result);
     }
 
     // Compute using Accumulator<IsConstant>.

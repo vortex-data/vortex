@@ -17,7 +17,7 @@ use super::StatsSetIntoIter;
 use super::TypedStatsSetRef;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::dtype::DType;
+use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
 use crate::stats::Precision;
@@ -253,68 +253,16 @@ impl StatsSetRef<'_> {
             return Ok(None);
         }
 
-        let array = self.dyn_array_ref;
-        match stat {
-            // Null counts come from validity, which every array exposes directly.
-            Stat::NullCount => return Ok(array.invalid_count(ctx).ok().map(Into::into)),
-            Stat::IsConstant if array.is_empty() => return Ok(None),
-            // Null-dtype arrays are all null, so constancy and sortedness follow from length alone.
-            Stat::IsConstant if matches!(array.dtype(), DType::Null) => {
-                self.set(Stat::IsConstant, Precision::exact(true));
-                return Ok(Some(true.into()));
-            }
-            Stat::IsSorted if matches!(array.dtype(), DType::Null) => {
-                self.set(Stat::IsSorted, Precision::exact(true));
-                if array.len() <= 1 {
-                    self.set(Stat::IsStrictSorted, Precision::exact(true));
-                }
-                return Ok(Some(true.into()));
-            }
-            Stat::IsStrictSorted if matches!(array.dtype(), DType::Null) => {
-                let value = array.len() <= 1;
-                self.set(Stat::IsSorted, Precision::exact(true));
-                self.set(Stat::IsStrictSorted, Precision::exact(value));
-                return Ok(Some(value.into()));
-            }
-            _ => {}
-        }
-        if stat.dtype(array.dtype()).is_none() {
-            return Ok(None);
+        // Null counts come from validity, which every array exposes directly.
+        if stat == Stat::NullCount {
+            return Ok(self.dyn_array_ref.invalid_count(ctx).ok().map(Into::into));
         }
 
-        // Statistics are computed by the aggregate function registered for them in the session,
-        // so a session without one cannot compute the statistic.
-        let Some(aggregate_fn) = stat.resolve_aggregate_fn(ctx.session())? else {
+        // The built-in aggregates compute all other statistics. A session without them cannot.
+        let Some(compute_stat) = ctx.session().aggregate_fns().compute_stat_fn() else {
             return Ok(None);
         };
-        let Some(result) = aggregate_fn.try_aggregate(array, ctx)? else {
-            return Ok(None);
-        };
-        if result.is_null() {
-            return Ok(None);
-        }
-
-        // Aggregates with a stat slot cache their own result. Sortedness and constancy have
-        // none, so cache them here, along with what each implies about the other sortedness.
-        if let Some(value) = result.as_bool_opt().and_then(|b| b.value()) {
-            match (stat, value) {
-                (Stat::IsConstant, _) => self.set(stat, Precision::exact(value)),
-                (Stat::IsSorted, false) | (Stat::IsStrictSorted, false) => {
-                    self.set(Stat::IsStrictSorted, Precision::exact(false));
-                    if stat == Stat::IsSorted {
-                        self.set(Stat::IsSorted, Precision::exact(false));
-                    }
-                }
-                (Stat::IsSorted, true) | (Stat::IsStrictSorted, true) => {
-                    self.set(Stat::IsSorted, Precision::exact(true));
-                    if stat == Stat::IsStrictSorted {
-                        self.set(Stat::IsStrictSorted, Precision::exact(true));
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(Some(result))
+        compute_stat(self.dyn_array_ref, stat, ctx)
     }
 
     pub fn compute_all(&self, stats: &[Stat], ctx: &mut ExecutionCtx) -> VortexResult<StatsSet> {

@@ -4,21 +4,18 @@
 //! Integer bounds and sortedness for array validation and integer narrowing.
 //!
 //! These read the array's `Min`, `Max`, `IsSorted` and `IsStrictSorted` statistics, which are
-//! cached and computed by the aggregate functions the session registers, using any kernel the
-//! encoding provides. Bounds are computed with the `min_max` aggregate, so both extrema take one
-//! pass. When a statistic has no answer, because the session registers no aggregate
-//! for it, the array is executed to a [`PrimitiveArray`] and scanned once instead, and the scanned
-//! `Min`, `Max` and `NullCount` are cached. Validation therefore works in every session.
+//! cached and computed by the function the session registers for statistics, using any kernel the
+//! encoding provides. Both extrema are computed in one pass. When a statistic has no answer,
+//! because the session registers no function for statistics, the array is executed to a
+//! [`PrimitiveArray`] and scanned once instead, and the scanned `Min`, `Max` and `NullCount` are
+//! cached. Validation therefore works in every session.
 
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_mask::Mask;
-use vortex_session::registry::CachedId;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::aggregate_fn::NumericalAggregateOpts;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::primitive::PrimitiveArrayExt;
@@ -57,7 +54,7 @@ pub fn integer_bounds(
         return Ok(Some(bounds));
     }
 
-    // Compute both extrema in one pass with the session's `min_max` aggregate.
+    // Compute both extrema in one pass with the session.
     match session_min_max(array, ctx)? {
         SessionMinMax::Empty => return Ok(None),
         SessionMinMax::Bounds(min, max) => {
@@ -124,47 +121,35 @@ fn ensure_int(array: &ArrayRef) -> VortexResult<()> {
     Ok(())
 }
 
-/// Outcome of running the session's `vortex.min_max` aggregate on an array.
+/// Outcome of computing the `Min` and `Max` statistics of an array with the session.
 pub(crate) enum SessionMinMax {
-    /// The session has no `vortex.min_max` aggregate registered, or it does not support the dtype.
+    /// The session cannot compute statistics, or the array is not on the host.
     Unsupported,
-    /// The aggregate ran and reported no valid values.
+    /// The array has no valid values.
     Empty,
-    /// The aggregate ran and returned `(min, max)` scalars.
+    /// The `(min, max)` scalars of the valid values.
     Bounds(Scalar, Scalar),
 }
 
-/// Evaluates the session's `vortex.min_max` aggregate (skipping NaNs) if registered and supported
-/// for `array`'s dtype.
+/// Computes the `Min` and `Max` statistics of an integer or boolean `array` with the function the
+/// session registers for statistics, which uses any kernel the encoding provides.
 pub(crate) fn session_min_max(
     array: &ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<SessionMinMax> {
-    static MIN_MAX_ID: CachedId = CachedId::new("vortex.min_max");
-    let session = ctx.session();
-    let Some(min_max) = session.aggregate_fns().resolve_bound(
-        *MIN_MAX_ID,
-        NumericalAggregateOpts::skip_nans_bytes(),
-        session,
-    )?
-    else {
+    if !array.is_host() || ctx.session().aggregate_fns().compute_stat_fn().is_none() {
         return Ok(SessionMinMax::Unsupported);
-    };
-    let Some(result) = min_max.try_aggregate(array, ctx)? else {
-        return Ok(SessionMinMax::Unsupported);
-    };
-    if result.is_null() {
-        return Ok(SessionMinMax::Empty);
     }
-    let min = result
-        .as_struct()
-        .field_by_idx(0)
-        .vortex_expect("min_max has a min field");
-    let max = result
-        .as_struct()
-        .field_by_idx(1)
-        .vortex_expect("min_max has a max field");
-    Ok(SessionMinMax::Bounds(min, max))
+
+    // Both extrema are computed in one pass and cached, so the second call reads the cache.
+    let stats = array.statistics();
+    let min = stats.compute_stat(Stat::Min, ctx)?;
+    let max = stats.compute_stat(Stat::Max, ctx)?;
+
+    Ok(match min.zip(max) {
+        Some((min, max)) => SessionMinMax::Bounds(min, max),
+        None => SessionMinMax::Empty,
+    })
 }
 
 fn bounds_from(array: &ArrayRef, min: &Scalar, max: &Scalar) -> Option<IntegerBounds> {
