@@ -51,7 +51,11 @@ static Expression select_impl(std::span<T> names, const vx_expression *expr) {
     for (const auto &name : names) {
         raw.push_back(to_view(name));
     }
-    return Access::adopt<Expression>(vx_expression_select(raw.data(), raw.size(), expr));
+    vx_expression *out = vx_expression_select(raw.data(), raw.size(), expr);
+    if (out == nullptr) {
+        throw VortexException("select: field name is not valid UTF-8");
+    }
+    return Access::adopt<Expression>(out);
 }
 
 Expression Expression::select(std::span<const std::string> names) const {

@@ -12,8 +12,15 @@ immutable = false
 
 # Components added by this edition.
 [added]
-arrays = []
-layouts = []
+arrays = [
+    "vortex.fixed_size_binary",
+    "vortex.patched.bool",
+    "vortex.patched.float",
+    "vortex.patched.integer",
+]
+layouts = [
+    "vortex.encrypted",
+]
 dtypes = [
     "vortex.duration",
 ]
@@ -22,8 +29,15 @@ aggregates = []
 # The edition's full membership: the members above, plus every member of earlier
 # editions of the family.
 [components]
-arrays = []
-layouts = []
+arrays = [
+    "vortex.fixed_size_binary",
+    "vortex.patched.bool",
+    "vortex.patched.float",
+    "vortex.patched.integer",
+]
+layouts = [
+    "vortex.encrypted",
+]
 dtypes = [
     "vortex.duration",
 ]

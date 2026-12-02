@@ -1,1 +1,1 @@
-"""Track external contributions and fuzzer issues that need a Vortex owner."""
+"""Track external contributions and bug issues that need a Vortex owner."""

@@ -16,13 +16,12 @@ use vortex_error::vortex_panic;
 use vortex_io::request;
 use vortex_io::request::IoBatch;
 use vortex_io::request::IoIntent;
-use vortex_io::request::IoResult;
+use vortex_io::request::IoTarget;
 
 use crate::execution::SegmentLocation;
 use crate::execution::pipeline::ReadId;
 use crate::execution::pipeline::Scan;
 use crate::execution::pipeline::Turn;
-use crate::execution::segment_target;
 use crate::planning::planner::State;
 use crate::source::SegmentId;
 
@@ -47,9 +46,8 @@ pub(super) enum AdaptorStep {
 
 /// Adapts a pipeline [`Scan`] to the planner I/O and compute protocol.
 ///
-/// The scan names segments by id; the protocol names byte ranges. Each scan read becomes a
-/// `Fetch` of the segment's range at the segment's alignment, and each delivery is handed back to
-/// the scan under its own id.
+/// Each scan read becomes a `Fetch` of its segment, and each delivery is handed back to the scan
+/// under its own id at the segment's alignment.
 pub(super) struct ScanAdaptor {
     scan: Scan,
     /// A turn already taken while batching reads, retained for the next compute.
@@ -141,7 +139,7 @@ impl ScanAdaptor {
     }
 
     fn request(&mut self, read: ReadId, segment_id: SegmentId) -> VortexResult<request::IoRequest> {
-        let location = self.location(segment_id)?;
+        self.location(segment_id)?;
         let id = self.next_id;
         self.next_id = self
             .next_id
@@ -151,19 +149,16 @@ impl ScanAdaptor {
         Ok(request::IoRequest {
             intent: IoIntent::Fetch,
             request: request::IoRequestId(id),
-            target: segment_target(&location),
+            target: IoTarget::segment(segment_id),
         })
     }
 
     /// Hands a delivered read to the scan. The driver only delivers requests this adaptor
     /// published, so anything else is a driver bug. Bytes the scan cannot take fail the owner's
     /// next compute.
-    pub(super) fn set_io_result(&mut self, id: request::IoRequestId, result: IoResult) {
+    pub(super) fn set_io_result(&mut self, id: request::IoRequestId, bytes: BufferHandle) {
         let Some((read, segment_id)) = self.outstanding.remove(&id.0) else {
             vortex_panic!("ScanAdaptor: delivery of {id:?}, which is not outstanding");
-        };
-        let IoResult::Bytes(bytes) = result else {
-            vortex_panic!("ScanAdaptor: segment {segment_id} answered with a size");
         };
         if let Err(error) = self.deliver(read, segment_id, bytes)
             && self.failed.is_none()
@@ -178,7 +173,7 @@ impl ScanAdaptor {
         segment_id: SegmentId,
         bytes: BufferHandle,
     ) -> VortexResult<()> {
-        // A source that honours the target's alignment makes this a check, not a copy.
+        // A source that reads at the segment's alignment makes this a check, not a copy.
         let alignment = self.location(segment_id)?.alignment;
         let bytes = BufferHandle::new_host(bytes.try_into_host_sync()?.aligned(alignment));
         self.scan.deliver(read, bytes)?;

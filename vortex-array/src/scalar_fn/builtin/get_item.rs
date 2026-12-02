@@ -22,6 +22,7 @@ use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
 use crate::dtype::Nullability;
+use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
@@ -210,6 +211,10 @@ impl ScalarFnVTable for GetItem {
         }
 
         Ok(field_dtype)
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, field_name: &FieldName, args: &[DType]) -> bool {
+        matches!(args, [DType::Struct(fields, _)] if fields.find(field_name).is_some())
     }
 
     fn execute(

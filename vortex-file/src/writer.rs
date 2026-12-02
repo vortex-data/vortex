@@ -60,6 +60,7 @@ use vortex_layout::LayoutWriterContext;
 use vortex_layout::VTable;
 use vortex_layout::layouts::file_stats::FileStatsSelection;
 use vortex_layout::layouts::file_stats::accumulate_stats;
+use vortex_layout::segments::SegmentSinkRef;
 use vortex_layout::sequence::SequenceId;
 use vortex_layout::sequence::SequentialStreamAdapter;
 use vortex_layout::sequence::SequentialStreamExt;
@@ -81,6 +82,7 @@ use crate::encryption::FileEncryption;
 use crate::footer::FileStatistics;
 use crate::footer::MAX_METADATA_KEY_BYTES;
 use crate::footer::MAX_METADATA_SEGMENTS;
+use crate::footer::SegmentSpec;
 use crate::segments::writer::BufferedSegmentSink;
 
 /// Configure a new writer, which can eventually be used to write an [`ArrayStream`] into a sink
@@ -456,11 +458,8 @@ impl VortexWriteOptions {
         };
         let (send, recv_stream) = bounded(capacity);
 
-        let segments = Arc::new(BufferedSegmentSink::new(
-            send,
-            write.position(),
-            self.backpressure.clone(),
-        ));
+        let segments: SegmentSinkRef =
+            Arc::new(BufferedSegmentSink::new(send, self.backpressure.clone()));
 
         // The footer key encrypts the footer, and the data through a `vortex.encrypted` layout
         // at the root, whatever the strategy. Field keys encrypt their fields through
@@ -472,41 +471,56 @@ impl VortexWriteOptions {
             .transpose()?;
         let (strategy, ctx2) = match &data_encryption {
             None => (strategy, ctx.clone()),
-            Some(encryption) => encryption.wrap(strategy, ctx.clone(), &segments),
+            Some(encryption) => encryption.wrap(strategy, ctx.clone()),
         };
 
         // We spawn the layout future so it is driven in the background while we write the
         // buffer stream, so we don't need to poll it until all buffers have been drained.
         let session = self.session.clone();
         let layout_fut = self.session.handle().spawn_nested(move |_| async move {
-            let layout = strategy
-                .write_stream(
-                    ctx2,
-                    Arc::<BufferedSegmentSink>::clone(&segments),
-                    stream,
-                    eof,
-                    &session,
-                )
-                .await?;
-            Ok::<_, VortexError>((layout, segments.segment_specs(), segments.segment_keys()))
+            strategy
+                .write_stream(ctx2, segments, stream, eof, &session)
+                .await
         });
 
-        // Flush buffers as they arrive
+        // Write segments as they arrive, and record where each one is.
+        let mut segment_specs = Vec::new();
         pin_mut!(recv_stream);
         while let Some(segment_buffer) = recv_stream.next().await {
-            let (buffer, reservation) = segment_buffer.resolve().await?;
-            if !buffer.is_empty() {
-                write.write_all(buffer).await?;
+            let segment = segment_buffer.resolve().await?;
+
+            // Add any padding required to align the segment.
+            let position = write.position();
+            let padding = position.next_multiple_of(segment.alignment.as_usize() as u64) - position;
+            if padding > 0 {
+                write
+                    .write_all(ByteBuffer::zeroed(usize::try_from(padding)?))
+                    .await?;
             }
 
+            let offset = write.position();
+            for buffer in segment.buffers {
+                if !buffer.is_empty() {
+                    write.write_all(buffer).await?;
+                }
+            }
+            let length = u32::try_from(write.position() - offset)
+                .map_err(|_| vortex_err!("segment buffer length exceeds maximum u32"))?;
+            segment_specs.push(SegmentSpec {
+                offset,
+                length,
+                alignment: segment.alignment,
+            });
+
             // The bytes are in the bytes written now, so they stop counting as buffered.
-            drop(reservation);
+            drop(segment.reservation);
         }
 
-        let (layout, segment_specs, segment_keys) = layout_fut.await?;
+        let layout = layout_fut.await?;
+        let segment_specs: Arc<[SegmentSpec]> = segment_specs.into();
         let encrypted_fields = data_encryption
             .as_ref()
-            .map(|encryption| encryption.check_layout(&layout, &segment_keys))
+            .map(|encryption| encryption.check_layout(&layout, &encryption.segment_keys()))
             .transpose()?
             .unwrap_or_default();
 
