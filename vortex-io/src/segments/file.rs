@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::future::Future;
 use std::mem;
 use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -39,7 +41,6 @@ use super::SegmentId;
 use super::SegmentLocation;
 use super::SegmentSource;
 use super::slot::Completer;
-use super::slot::FillHooks;
 use super::slot::SharedRead;
 use super::slot::WeakSharedRead;
 use crate::VortexReadAt;
@@ -236,10 +237,10 @@ impl FileSegmentSource {
     fn start_read(&self, location: SegmentLocation) -> SharedRead {
         self.metrics.individual_requests.add(1);
         let owner = IoOwnerId(self.next_owner.fetch_add(1, Ordering::Relaxed));
-        let (waiter, completer) = SharedRead::new(Some(Box::new(ReadHooks {
+        let (waiter, completer) = SharedRead::new(Some(ReadHooks {
             events: Arc::clone(&self.events),
             owner,
-        })));
+        }));
         let event = ReadEvent::Request {
             owner,
             read: ByteRead::range(location.offset, location.length, location.alignment),
@@ -282,23 +283,21 @@ impl SegmentSource for FileSegmentSource {
 }
 
 /// Tells the pump about the waiters of one read.
-struct ReadHooks {
+pub(super) struct ReadHooks {
     events: Arc<EventQueue>,
     owner: IoOwnerId,
 }
 
-impl FillHooks for ReadHooks {
-    fn polled(&self) {
-        // If the pump has stopped, it dropped the completer, so the waiters are abandoned.
+impl ReadHooks {
+    /// A waiter polled the read for the first time while it was pending.
+    pub(super) fn polled(&self) {
+        // If the pump has stopped, it dropped the completer, so the read has already failed.
         self.events.push(ReadEvent::Polled(self.owner));
     }
 
-    fn dropped(&self) {
+    /// Every waiter was dropped before the read completed.
+    pub(super) fn dropped(&self) {
         self.events.push(ReadEvent::Dropped(self.owner));
-    }
-
-    fn abandoned(&self) -> SegmentFuture {
-        future::ready(Err(vortex_err!("ReadRequest dropped by runtime"))).boxed()
     }
 }
 
@@ -321,7 +320,26 @@ enum ReadStage {
     Fetching,
 }
 
-type PerformedRead = BoxFuture<'static, (PhysicalReadId, VortexResult<ReadResult>)>;
+/// A physical read the pump performs. A panic while reading fails the read rather than the pump.
+struct PerformedRead {
+    id: PhysicalReadId,
+    read: ByteRead,
+    bytes: BoxFuture<'static, VortexResult<BufferHandle>>,
+}
+
+impl Future for PerformedRead {
+    type Output = (PhysicalReadId, VortexResult<ReadResult>);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let result = match catch_unwind(AssertUnwindSafe(|| this.bytes.poll_unpin(cx))) {
+            Ok(Poll::Pending) => return Poll::Pending,
+            Ok(Poll::Ready(result)) => result.map(ReadResult::bytes),
+            Err(_) => Err(vortex_err!("reading {:?} panicked", this.read)),
+        };
+        Poll::Ready((this.id, result))
+    }
+}
 
 /// The task that owns a source's demand: it applies the readers' events, performs the reads the
 /// scheduler forms, and completes the readers' futures. It ends once the source and every read
@@ -441,20 +459,11 @@ impl<R: VortexReadAt> Pump<R> {
             .take_reads(usize::MAX, &mut self.formed);
         for formed in self.formed.drain(..) {
             self.reads_performed.add(1);
-            let read = perform(&*self.reader, formed.read);
-            let id = formed.id;
-            self.reads.push(
-                // A panic while reading fails the read rather than the pump.
-                AssertUnwindSafe(read)
-                    .catch_unwind()
-                    .map(move |result| {
-                        let result = result.unwrap_or_else(|_| {
-                            Err(vortex_err!("reading {:?} panicked", formed.read))
-                        });
-                        (id, result)
-                    })
-                    .boxed(),
-            );
+            self.reads.push(PerformedRead {
+                id: formed.id,
+                read: formed.read,
+                bytes: perform(&*self.reader, formed.read),
+            });
         }
     }
 
@@ -488,16 +497,13 @@ impl<R: VortexReadAt> Pump<R> {
 fn perform<R: VortexReadAt>(
     reader: &R,
     read: ByteRead,
-) -> BoxFuture<'static, VortexResult<ReadResult>> {
+) -> BoxFuture<'static, VortexResult<BufferHandle>> {
     match read {
         ByteRead::Range {
             offset,
             len,
             alignment,
-        } => reader
-            .read_at(offset, len as usize, alignment)
-            .map_ok(ReadResult::bytes)
-            .boxed(),
+        } => reader.read_at(offset, len as usize, alignment),
         ByteRead::Suffix { .. } => {
             future::ready(Err(vortex_err!("a segment source reads no suffixes"))).boxed()
         }

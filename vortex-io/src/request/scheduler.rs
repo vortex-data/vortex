@@ -27,6 +27,7 @@ use std::task::Poll;
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
+use smallvec::SmallVec;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_error::VortexError;
@@ -185,9 +186,10 @@ struct Entry {
     /// The largest alignment requested.
     alignment: Alignment,
     state: EntryState,
-    fetches: Vec<Fetch>,
+    /// Most entries are wanted by one fetch or one interest, which these hold inline.
+    fetches: SmallVec<[Fetch; 1]>,
     /// Prefetch and announce interest, owned by a scope until a fetch of the scope takes it.
-    interests: Vec<(ScopeId, IoIntent)>,
+    interests: SmallVec<[(ScopeId, IoIntent); 1]>,
 }
 
 enum EntryState {
@@ -660,8 +662,8 @@ impl Demand {
                 seq,
                 alignment: Alignment::none(),
                 state: EntryState::Wanted,
-                fetches: Vec::new(),
-                interests: Vec::new(),
+                fetches: SmallVec::new(),
+                interests: SmallVec::new(),
             }
         });
         if let ByteRead::Range { alignment, .. } = key {
@@ -840,10 +842,11 @@ impl Demand {
     /// Settles every member of a finished read and returns its fetches' results, cut but not
     /// yet aligned.
     fn complete(&mut self, read: u32, result: VortexResult<ReadResult>) -> Vec<Delivery> {
-        let mut deliveries = Vec::new();
         let Some(flight) = self.in_flight.remove(&read) else {
-            return deliveries;
+            return Vec::new();
         };
+        // Most members have one fetch.
+        let mut deliveries = Vec::with_capacity(flight.members.len());
         // A suffix issued as a range learns the object's length from the scheduler.
         let result = result
             .map(|read| ReadResult {

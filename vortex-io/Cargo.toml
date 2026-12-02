@@ -27,6 +27,7 @@ glob = { workspace = true }
 object_store = { workspace = true, optional = true, features = ["fs"] }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
+smallvec = { workspace = true }
 tokio = { workspace = true, features = [
     "io-util",
     "rt",
