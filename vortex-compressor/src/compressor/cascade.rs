@@ -3,6 +3,8 @@
 
 //! Core cascading compression flow.
 
+use std::sync::Arc;
+
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -13,6 +15,7 @@ use vortex_array::VTable;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Dict;
 use vortex_array::arrays::Extension;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeList;
@@ -51,13 +54,106 @@ use crate::trace;
 ///
 /// An estimate callback may store one in its [`ArrayAndStats`]. Its size is a measurement, while
 /// the winning scheme was picked on an estimate, so the compressor keeps the trial output
-/// whenever it is smaller than what the winner actually produced.
-#[derive(Debug)]
+/// whenever the winner's actual size exceeds [`override_above_nbytes`](Self::override_above_nbytes).
+#[derive(Debug, Clone)]
 pub(crate) struct TrialOutput {
     /// The scheme that produced the output.
     pub(crate) scheme: SchemeId,
     /// The compressed array.
     pub(crate) array: ArrayRef,
+    /// Minimum winner `nbytes` strictly above which `array` replaces a different winning scheme.
+    ///
+    /// Equals `array.nbytes()` for unpenalized trials (such as variable-width dictionaries), or a
+    /// higher threshold when the trial scheme requires an indirection/patch margin over flat
+    /// encodings.
+    pub(crate) override_above_nbytes: u64,
+    /// Whether winning via this trial output should also encode and measure the eligible
+    /// runner-up on the full array before keeping `array`.
+    ///
+    /// Enabled for root numeric dictionaries (outside sampling and nested runner-up checks) so a
+    /// rival whose sample or span estimate understated its full-array compression gets a symmetric
+    /// measured-vs-measured comparison.
+    pub(crate) verify_runner_up: bool,
+}
+
+/// Per-site collection of cached [`TrialOutput`]s keyed by [`SchemeId`], so multiple trial
+/// callbacks can cache compressed outputs on the same [`ArrayAndStats`] without clobbering one
+/// another.
+#[derive(Debug, Default)]
+pub(crate) struct TrialOutputs {
+    /// Cached trial outputs in insertion order (typically 1–2 entries per site).
+    entries: parking_lot::Mutex<Vec<TrialOutput>>,
+}
+
+impl TrialOutputs {
+    /// Inserts `trial` if no output for `trial.scheme` is cached yet.
+    pub(crate) fn insert(&self, trial: TrialOutput) {
+        let mut guard = self.entries.lock();
+        if !guard.iter().any(|existing| existing.scheme == trial.scheme) {
+            guard.push(trial);
+        }
+    }
+
+    /// Returns a clone of the cached [`TrialOutput`] for `scheme`, if present.
+    pub(crate) fn get(&self, scheme: SchemeId) -> Option<TrialOutput> {
+        self.entries
+            .lock()
+            .iter()
+            .find(|existing| existing.scheme == scheme)
+            .cloned()
+    }
+
+    /// Returns the best cached [`TrialOutput`] from a scheme other than `exclude_scheme` whose
+    /// [`override_above_nbytes`](TrialOutput::override_above_nbytes) is strictly below
+    /// `winner_nbytes`, ranked by `(override_above_nbytes, array.nbytes())` so penalized trials do
+    /// not displace unpenalized trials with a lower effective threshold.
+    pub(crate) fn best_override(
+        &self,
+        exclude_scheme: SchemeId,
+        winner_nbytes: u64,
+    ) -> Option<TrialOutput> {
+        self.entries
+            .lock()
+            .iter()
+            .filter(|t| t.scheme != exclude_scheme && winner_nbytes > t.override_above_nbytes)
+            .min_by_key(|t| (t.override_above_nbytes, t.array.nbytes()))
+            .cloned()
+    }
+}
+
+/// Maximum `winner_ratio / rival_ratio` gap for which `verify_runner_up` speculatively encodes
+/// the runner-up on the full array. Above this factor the trial scheme won by a landslide and the
+/// runner-up cannot plausibly close the gap.
+const MAX_RUNNER_UP_VERIFY_RATIO_GAP: f64 = 4.0;
+
+impl TrialOutput {
+    /// Creates an unpenalized trial output that replaces any strictly larger winner.
+    pub(crate) fn unpenalized(scheme: SchemeId, array: ArrayRef) -> Self {
+        let override_above_nbytes = array.nbytes();
+        Self {
+            scheme,
+            array,
+            override_above_nbytes,
+            verify_runner_up: false,
+        }
+    }
+
+    /// Creates a trial output that replaces a different winner only when the winner's actual
+    /// byte size strictly exceeds `override_above_nbytes`, optionally verifying the runner-up on
+    /// the full array when this trial wins selection.
+    pub(crate) fn with_override_threshold(
+        scheme: SchemeId,
+        array: ArrayRef,
+        override_above_nbytes: u64,
+        verify_runner_up: bool,
+    ) -> Self {
+        Self {
+            scheme,
+            array,
+            override_above_nbytes,
+            verify_runner_up,
+        }
+    }
 }
 
 /// Default scheme for `FixedSizeList` that keeps the list dense and compresses its elements and
@@ -486,7 +582,10 @@ impl CascadingCompressor {
             .fold(GenerateStatsOptions::default(), |acc, s| {
                 acc.merge(s.stats_options())
             });
-        let compress_ctx = compress_ctx.with_merged_stats_options(merged_opts);
+        let peer_schemes: Arc<[SchemeId]> = eligible_schemes.iter().map(|s| s.id()).collect();
+        let compress_ctx = compress_ctx
+            .with_merged_stats_options(merged_opts)
+            .with_peer_schemes(peer_schemes);
 
         let data = ArrayAndStats::new(array, merged_opts);
 
@@ -509,44 +608,138 @@ impl CascadingCompressor {
         // Run the winning scheme's `encode` and compress the children it registers, unless an
         // estimate already produced its complete output. On failure, emit an ERROR event carrying
         // the scheme name and cascade history before propagating.
-        let _winner_span = trace::winner_compress_span(winner.id(), before_nbytes).entered();
-        let compressed = match selected.output {
-            Some(compressed) => compressed,
-            None => {
-                let error_ctx = trace::enabled_error_context(&compress_ctx);
-                self.compress_with_scheme(winner, &data, &compress_ctx, exec_ctx)
-                    .inspect_err(|err| {
-                        // NB: this is the only way we can tell which scheme panicked / bailed on
-                        // their data, especially for third-party schemes where the error site may
-                        // not carry any compressor context.
-                        trace::scheme_compress_failed(
-                            winner.id(),
-                            before_nbytes,
-                            error_ctx.as_ref(),
-                            err,
-                        );
-                    })?
+        let winner_span = trace::winner_compress_span(winner.id(), before_nbytes);
+        let winner_compressed = {
+            let _enter = winner_span.enter();
+            match selected.output {
+                Some(compressed) => compressed,
+                None => {
+                    let error_ctx = trace::enabled_error_context(&compress_ctx);
+                    self.compress_with_scheme(winner, &data, &compress_ctx, exec_ctx)
+                        .inspect_err(|err| {
+                            // NB: this is the only way we can tell which scheme panicked / bailed on
+                            // their data, especially for third-party schemes where the error site may
+                            // not carry any compressor context.
+                            trace::scheme_compress_failed(
+                                winner.id(),
+                                before_nbytes,
+                                error_ctx.as_ref(),
+                                err,
+                            );
+                        })?
+                }
             }
         };
 
-        // The winner was picked on estimates. A trial output is measured, so it wins when smaller.
-        let compressed = match data.get::<TrialOutput>() {
-            Some(trial) if trial.array.nbytes() < compressed.nbytes() => trial.array.clone(),
-            _ => compressed,
+        // The winner was picked on estimates. A trial output is measured, so it wins when the
+        // winner's actual output exceeds the trial's override threshold. Conversely, when a trial
+        // scheme with runner-up verification won on a measured trial while the eligible runner-up
+        // only had an estimate within `MAX_RUNNER_UP_VERIFY_RATIO_GAP`, measure the runner-up too
+        // (with nested verification disabled) so an understated estimate cannot lose to a larger
+        // trial output.
+        let (compressed, final_scheme, replaced_winner) = if let Some(trial) =
+            data.trial_output_for(winner.id())
+            && trial.verify_runner_up
+            && !compress_ctx.is_sample()
+            && !compress_ctx.in_runner_up_check()
+            && default_scheme.is_none()
+        {
+            let mut best_rival: Option<(ArrayRef, SchemeId, u64)> = None;
+            if let Some(winner_ratio) = winner_estimate.trace_ratio() {
+                for (rival, rival_score) in selected.runner_ups.into_iter().flatten() {
+                    let Some(rival_ratio) = rival_score.finite_ratio() else {
+                        continue;
+                    };
+                    if rival_ratio <= 0.0
+                        || winner_ratio > rival_ratio * MAX_RUNNER_UP_VERIFY_RATIO_GAP
+                    {
+                        continue;
+                    }
+                    let rival_ctx = compress_ctx.clone().without_runner_up_verification();
+                    let rival_compressed = {
+                        let _eval_span = trace::scheme_eval_span(rival.id()).entered();
+                        let error_ctx = trace::enabled_error_context(&rival_ctx);
+                        self.compress_with_scheme(rival, &data, &rival_ctx, exec_ctx)
+                            .inspect_err(|err| {
+                                trace::scheme_compress_failed(
+                                    rival.id(),
+                                    before_nbytes,
+                                    error_ctx.as_ref(),
+                                    err,
+                                );
+                            })?
+                    };
+                    let rival_nbytes = rival_compressed.nbytes();
+                    // A rival whose full-array encode itself cascaded into a dictionary (such as
+                    // patched `ALP(IntDict)` or `RunEnd(ends, Dict)`) already pays dictionary
+                    // indirection, so it does not receive the flat-encoding handicap and must be
+                    // strictly smaller than the root trial dictionary.
+                    let rival_beats_trial = if contains_dict(&rival_compressed) {
+                        rival_nbytes < trial.array.nbytes()
+                    } else {
+                        rival_nbytes <= trial.override_above_nbytes
+                    };
+                    if rival_nbytes < before_nbytes
+                        && rival_beats_trial
+                        && best_rival
+                            .as_ref()
+                            .is_none_or(|(_, _, best_bytes)| rival_nbytes < *best_bytes)
+                    {
+                        best_rival = Some((rival_compressed, rival.id(), rival_nbytes));
+                    }
+                }
+            }
+            if let Some((rival_compressed, rival_id, _)) = best_rival {
+                let winner_nbytes = winner_compressed.nbytes();
+                let winner_actual_ratio =
+                    (winner_nbytes != 0).then(|| before_nbytes as f64 / winner_nbytes as f64);
+                let _enter = winner_span.enter();
+                trace::record_winner_compress_result(
+                    winner_nbytes,
+                    winner_estimate.trace_ratio(),
+                    winner_actual_ratio,
+                    false,
+                );
+                (rival_compressed, rival_id, true)
+            } else {
+                (winner_compressed, winner.id(), false)
+            }
+        } else if let Some(trial) =
+            data.best_overriding_trial(winner.id(), winner_compressed.nbytes())
+        {
+            let winner_nbytes = winner_compressed.nbytes();
+            let winner_actual_ratio =
+                (winner_nbytes != 0).then(|| before_nbytes as f64 / winner_nbytes as f64);
+            let _enter = winner_span.enter();
+            trace::record_winner_compress_result(
+                winner_nbytes,
+                winner_estimate.trace_ratio(),
+                winner_actual_ratio,
+                false,
+            );
+            (trial.array, trial.scheme, true)
+        } else {
+            (winner_compressed, winner.id(), false)
         };
 
         let after_nbytes = compressed.nbytes();
         let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
 
         let accepted = after_nbytes < before_nbytes
-            || default_scheme.is_some_and(|default| winner.id() == default.id());
+            || default_scheme.is_some_and(|default| final_scheme == default.id());
 
-        trace::record_winner_compress_result(
-            after_nbytes,
-            winner_estimate.trace_ratio(),
-            actual_ratio,
-            accepted,
-        );
+        if replaced_winner {
+            let _override_span = trace::winner_compress_span(final_scheme, before_nbytes).entered();
+            trace::record_winner_compress_result(after_nbytes, None, actual_ratio, accepted);
+        } else {
+            let _enter = winner_span.enter();
+            trace::record_winner_compress_result(
+                after_nbytes,
+                winner_estimate.trace_ratio(),
+                actual_ratio,
+                accepted,
+            );
+        }
 
         if accepted {
             Ok(Selection::Compressed(compressed))
@@ -627,10 +820,8 @@ impl CascadingCompressor {
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        if let Some(trial) = data.get::<TrialOutput>()
-            && trial.scheme == scheme.id()
-        {
-            return Ok(trial.array.clone());
+        if let Some(trial) = data.trial_output_for(scheme.id()) {
+            return Ok(trial.array);
         }
         let encoded = scheme.encode(data, compress_ctx, exec_ctx)?;
         if encoded.is_uses_compress() {
@@ -640,6 +831,11 @@ impl CascadingCompressor {
         }
         self.compress_encoded(scheme.id(), encoded, compress_ctx, exec_ctx)
     }
+}
+
+/// Returns `true` if `array` or any node in its subtree uses dictionary encoding.
+fn contains_dict(array: &ArrayRef) -> bool {
+    array.depth_first_traversal().any(|node| node.is::<Dict>())
 }
 
 /// The bytes `array`'s rows use once canonical, read from the exact statistic the writer caches

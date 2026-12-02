@@ -322,6 +322,18 @@ pub(crate) mod test_utils {
             self.0.produced_encodings()
         }
 
+        fn is_int_entropy_coder(&self) -> bool {
+            self.0.is_int_entropy_coder()
+        }
+
+        fn verify_as_runner_up(&self) -> bool {
+            self.0.verify_as_runner_up()
+        }
+
+        fn is_run_encoding(&self) -> bool {
+            self.0.is_run_encoding()
+        }
+
         fn expected_compression_ratio(
             &self,
             data: &ArrayAndStats,

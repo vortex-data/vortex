@@ -171,10 +171,7 @@ fn estimate_bytes_dictionary(
     let score = EstimateScore::from_sample_sizes(profile.uncompressed_nbytes, compressed.nbytes());
     // Keep the trial even when its ratio loses: the compressor prefers it to a winner whose
     // actual output turns out larger.
-    data.get_or_insert_with(|| TrialOutput {
-        scheme: scheme.id(),
-        array: compressed,
-    });
+    data.insert_trial_output(TrialOutput::unpenalized(scheme.id(), compressed));
     if !score_is_best(score, best_so_far) {
         return Ok(EstimateVerdict::Skip);
     }

@@ -11293,6 +11293,7 @@ version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
  "enum-iterator",
+ "hegeltest",
  "insta",
  "itertools 0.14.0",
  "mimalloc",
@@ -11311,6 +11312,7 @@ dependencies = [
  "vortex-error",
  "vortex-fastlanes",
  "vortex-fsst",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-onpair",
  "vortex-parquet-variant",

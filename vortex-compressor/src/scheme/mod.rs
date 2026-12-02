@@ -219,6 +219,37 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
         Ok(1)
     }
 
+    /// Maximum number of valid rows per fixed-metadata chunk for [`fixed_nbytes`](Self::fixed_nbytes),
+    /// or `None` if fixed overhead is paid once for the whole array regardless of length.
+    ///
+    /// Used when scaling sample-compressed child arrays whose fixed metadata repeats every `N`
+    /// valid values (such as Pco's `pco::DEFAULT_MAX_PAGE_N`).
+    fn fixed_nbytes_chunk_rows(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether this scheme is an integer entropy coder capable of entropy-coding unsigned integer
+    /// dictionary codes (`u16` and wider).
+    fn is_int_entropy_coder(&self) -> bool {
+        false
+    }
+
+    /// Whether this scheme may be speculatively full-array encoded as a runner-up to verify a
+    /// winning measured trial (such as a numeric dictionary).
+    ///
+    /// Expensive entropy coders and sampled float-transform cascades whose sample estimate already
+    /// runs their full pipeline override this to `false`.
+    fn verify_as_runner_up(&self) -> bool {
+        true
+    }
+
+    /// Whether this scheme directly produces a run encoding (such as `vortex.runend` or
+    /// `fastlanes.rle`), used by numeric dictionary selection to defer run-encoded codes to a
+    /// matching peer run-encoding scheme at the same site.
+    fn is_run_encoding(&self) -> bool {
+        false
+    }
+
     /// Cheaply estimate the compression ratio for this scheme on the given array.
     ///
     /// This method should be fast and infallible. Any expensive or fallible work should be

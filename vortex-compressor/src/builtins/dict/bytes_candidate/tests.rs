@@ -31,12 +31,12 @@ use super::build_candidate;
 use super::bytes_dictionary_estimate;
 use crate::CascadingCompressor;
 use crate::builtins::StringDictScheme;
-use crate::compressor::TrialOutput;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::DeferredEstimate;
 use crate::scheme::EstimateScore;
 use crate::scheme::EstimateVerdict;
+use crate::scheme::SchemeExt;
 use crate::stats::ArrayAndStats;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -244,7 +244,7 @@ fn completed_candidate_is_reused() -> VortexResult<()> {
     let verdict = estimate_dictionary(&compressor, &data, None, &mut exec_ctx)?;
     assert!(matches!(verdict, EstimateVerdict::Ratio(_)));
     let cached = data
-        .get::<TrialOutput>()
+        .trial_output_for(StringDictScheme.id())
         .ok_or_else(|| vortex_err!("completed candidate was not cached"))?;
     let compressed = compressor.compress_with_scheme(
         &StringDictScheme,

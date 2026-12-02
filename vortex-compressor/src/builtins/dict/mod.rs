@@ -8,6 +8,7 @@ mod bytes_candidate;
 mod decimal;
 mod float;
 mod integer;
+mod numeric_candidate;
 mod string;
 
 use std::cmp::Ordering;

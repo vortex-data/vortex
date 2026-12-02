@@ -51,6 +51,10 @@ impl Scheme for ALPRDScheme {
         vec![vortex_alp::ALPRD.id(), bitpacked_v1_id(), Constant.id()]
     }
 
+    fn verify_as_runner_up(&self) -> bool {
+        false
+    }
+
     fn expected_compression_ratio(
         &self,
         data: &ArrayAndStats,

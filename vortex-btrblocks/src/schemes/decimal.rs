@@ -12,10 +12,12 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::WidenArray;
 use vortex_array::dtype::DecimalType;
 pub use vortex_compressor::builtins::DecimalDictScheme;
+use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
+use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
+use vortex_compressor::scheme::SchemeExt;
 use vortex_decimal_byte_parts::DecimalByteParts;
-use vortex_decimal_byte_parts::DecimalBytePartsSlots;
 use vortex_decimal_byte_parts::decimal_byte_parts_v1_id;
 use vortex_decimal_byte_parts::decimal_byte_parts_v2_id;
 use vortex_decimal_byte_parts::lower_part_count;
@@ -28,12 +30,22 @@ use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::schemes::integer::IntDictScheme;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum DecimalSchemeMode {
     V1,
     V2,
 }
+
+/// Cascade child index for single-part MSP (with `IntDict` excluded when `DecimalDict` is a peer).
+const SINGLE_PART_MSP_CHILD: usize = 0;
+
+/// Cascade child index for unrestricted MSP (multi-part decimals or when `DecimalDict` is absent).
+const UNRESTRICTED_MSP_CHILD: usize = 1;
+
+/// Starting cascade child index for lower parts (`2..=4`).
+const LOWER_PARTS_CHILD_OFFSET: usize = 2;
 
 /// The decimal scheme that only produces v1-compatible DBP arrays (does not compress wide
 /// decimals).
@@ -108,12 +120,25 @@ impl Scheme for DecimalScheme {
         }
     }
 
-    /// Children: msp=0, then up to three lower parts in v2 mode.
+    /// Children: single-part msp=0 (with `IntDict` excluded when `DecimalDict` is a peer) and
+    /// unrestricted msp=1 in v1; slots 0..=1 plus up to three lower parts (2..=4) in v2.
     fn num_children(&self) -> usize {
         match self.mode {
-            DecimalSchemeMode::V1 => 1,
-            DecimalSchemeMode::V2 => 4,
+            DecimalSchemeMode::V1 => 2,
+            DecimalSchemeMode::V2 => 5,
         }
+    }
+
+    /// On single-part decimals (child 0, used only when `DecimalDictScheme` is an eligible peer),
+    /// `DecimalByteParts` is bijective with the input decimal, so excluding `IntDictScheme` keeps
+    /// low-cardinality decimals as root `Dict` rather than `DecimalByteParts(IntDict)`. When
+    /// `DecimalDictScheme` is unavailable or on multi-part wide decimals (child 1), `IntDictScheme`
+    /// remains enabled.
+    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
+        vec![DescendantExclusion {
+            excluded: IntDictScheme.id(),
+            children: ChildSelection::One(SINGLE_PART_MSP_CHILD),
+        }]
     }
 
     fn expected_compression_ratio(
@@ -140,12 +165,13 @@ impl Scheme for DecimalScheme {
         CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
     }
 
-    /// Children: msp=0, which carries the validity, then the lower parts from 1 on, most
-    /// significant first.
+    /// Children: msp=0 (single-part when `DecimalDictScheme` is an eligible peer) or msp=1
+    /// (multi-part or when `DecimalDictScheme` is unavailable), carrying the validity, then the
+    /// lower parts from slot 2 on, most significant first.
     fn encode(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: &CompressorContext,
+        compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let decimal = data.array().clone().execute::<DecimalArray>(exec_ctx)?;
@@ -177,12 +203,19 @@ impl Scheme for DecimalScheme {
         let logical_dtype = msp.dtype().clone();
         let stored_msp = WidenArray::to_stored_integer(&msp);
         let num_lower_parts = parts.lower_parts.len();
+        let exclude_int_dict =
+            num_lower_parts == 0 && compress_ctx.has_peer_scheme(DecimalDictScheme.id());
+        let msp_child = if exclude_int_dict {
+            SINGLE_PART_MSP_CHILD
+        } else {
+            UNRESTRICTED_MSP_CHILD
+        };
         let mut children = Vec::with_capacity(1 + num_lower_parts);
-        children.push(Child::new(self, DecimalBytePartsSlots::MSP, stored_msp));
+        children.push(Child::new(self, msp_child, stored_msp));
         children.extend(
-            (DecimalBytePartsSlots::LOWER_PARTS_OFFSET..)
+            (LOWER_PARTS_CHILD_OFFSET..)
                 .zip(parts.lower_parts)
-                .map(|(slot, part)| Child::new(self, slot, part)),
+                .map(|(child_idx, part)| Child::new(self, child_idx, part)),
         );
 
         let decimal_dtype = decimal.decimal_dtype();

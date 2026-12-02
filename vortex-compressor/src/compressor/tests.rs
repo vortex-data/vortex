@@ -489,10 +489,7 @@ impl Scheme for TrialStoringScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
             |_compressor, data, _best_so_far, _ctx, exec_ctx| {
                 let array = dict_encode(data.array(), exec_ctx)?.into_array();
-                data.get_or_insert_with(|| TrialOutput {
-                    scheme: TrialStoringScheme.id(),
-                    array,
-                });
+                data.insert_trial_output(TrialOutput::unpenalized(TrialStoringScheme.id(), array));
                 Ok(EstimateVerdict::Skip)
             },
         )))
@@ -2267,4 +2264,43 @@ fn wrapped_encoding_builds_from_inner_output() -> VortexResult<()> {
     assert!(compressed.is::<Dict>(), "{}", compressed.encoding_id());
     assert_arrays_eq!(&compressed, &input, &mut ctx);
     Ok(())
+}
+
+/// When both an unpenalized trial and a penalized trial qualify to override a larger winner,
+/// `best_overriding_trial` ranks by `(override_above_nbytes, array.nbytes())` so a penalized trial
+/// whose raw size is slightly smaller does not displace an unpenalized trial with a lower
+/// effective threshold.
+#[test]
+fn best_overriding_trial_ranks_by_override_threshold_before_raw_nbytes() {
+    let data = ArrayAndStats::new(alternating_ints(), GenerateStatsOptions::default());
+    let unpenalized = PrimitiveArray::from_iter(vec![0u8; 4_200]).into_array();
+    let penalized = PrimitiveArray::from_iter(vec![0u8; 4_064]).into_array();
+
+    // Unpenalized trial: 4,200 B, override_above = 4,200 B.
+    data.insert_trial_output(TrialOutput::unpenalized(
+        WrappingDictScheme.id(),
+        unpenalized,
+    ));
+    // Penalized trial: 4,064 B raw, override_above = 4,369 B (e.g. 7% gather margin).
+    data.insert_trial_output(TrialOutput::with_override_threshold(
+        IntDictScheme.id(),
+        penalized,
+        4_369,
+        true,
+    ));
+
+    // Against a 5,000 B winner from a third scheme, both qualify, and the lower-threshold
+    // unpenalized trial must win.
+    let chosen = data
+        .best_overriding_trial(TrialStoringScheme.id(), 5_000)
+        .expect("expected an overriding trial");
+    assert_eq!(chosen.scheme, WrappingDictScheme.id());
+    assert_eq!(chosen.override_above_nbytes, 4_200);
+
+    // Excluding the unpenalized scheme falls back to the penalized trial.
+    let fallback = data
+        .best_overriding_trial(WrappingDictScheme.id(), 5_000)
+        .expect("expected fallback penalized trial");
+    assert_eq!(fallback.scheme, IntDictScheme.id());
+    assert_eq!(fallback.override_above_nbytes, 4_369);
 }

@@ -9,9 +9,9 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
-use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::IntDictScheme;
 use vortex_compressor::scheme::ChildSelection;
@@ -30,8 +30,36 @@ use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::GenerateStatsOptions;
+use crate::IntegerStats;
 use crate::Scheme;
 use crate::SchemeExt;
+
+/// Cached Boyer–Moore majority candidate and its exact valid occurrence count.
+struct CachedMajority(Option<(PValue, u32)>);
+
+/// Returns the majority valid value and its occurrence count for `data`, reusing precomputed
+/// distinct stats when present or caching a vectorized Boyer–Moore vote otherwise.
+fn majority_value_and_count(
+    data: &ArrayAndStats,
+    stats: &IntegerStats,
+    exec_ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<(PValue, u32)>> {
+    if let Some(pair) = stats.most_frequent_value_and_count() {
+        return Ok(Some(pair));
+    }
+    Ok(data
+        .get_or_try_insert_with(|| {
+            let prim = data.array_as_primitive().into_owned();
+            let candidate = prim.majority_candidate(exec_ctx)?.map(|(pval, count)| {
+                (
+                    pval,
+                    u32::try_from(count).vortex_expect("array length fits in u32"),
+                )
+            });
+            VortexResult::Ok(CachedMajority(candidate))
+        })?
+        .0)
+}
 
 /// Sparse encoding for single-value-dominated arrays.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -52,7 +80,7 @@ impl Scheme for SparseScheme {
 
     fn stats_options(&self) -> GenerateStatsOptions {
         GenerateStatsOptions {
-            count_distinct_values: true,
+            count_distinct_values: false,
         }
     }
 
@@ -112,12 +140,22 @@ impl Scheme for SparseScheme {
             );
         }
 
-        let (_, most_frequent_count) = stats
-            .erased()
-            .most_frequent_value_and_count()
-            .vortex_expect(
-                "this must be present since `SparseScheme` declared that we need distinct values",
-            );
+        // All-equal valid values (`min == max`) should be compressed as constant instead.
+        if stats.erased().max_minus_min() == 0 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+
+        // Each of the `E = V - M` non-dominant valid values creates at most 2 run transitions, so
+        // `run_count - 1 <= 2 * E`. When `5 * (run_count - 1) > value_count + 1`, `M / V < 0.9` is
+        // guaranteed without scanning the values.
+        if u64::from(stats.run_count().saturating_sub(1)) * 5 > u64::from(value_count) + 1 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+
+        let Ok(Some((_, most_frequent_count))) = majority_value_and_count(data, &stats, exec_ctx)
+        else {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        };
 
         // If the most frequent value is the only value, we should compress as constant instead.
         if most_frequent_count == value_count {
@@ -157,31 +195,28 @@ impl Scheme for SparseScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let len = data.array_len();
-        let stats = data.integer_stats(exec_ctx);
         let array = data.array();
-
-        let (most_frequent_value, most_frequent_count) = stats
-            .erased()
-            .most_frequent_value_and_count()
-            .vortex_expect(
-                "this must be present since `SparseScheme` declared that we need distinct values",
-            );
-        let fill = if stats.null_count() > most_frequent_count {
-            Scalar::null(array.dtype().clone())
+        let stats = data.integer_stats(exec_ctx);
+        let fill = if len > 0 && stats.null_count() as f64 / len as f64 > 0.9 {
+            Some(Scalar::null(array.dtype().clone()))
         } else {
-            Scalar::primitive_value(
-                most_frequent_value,
-                most_frequent_value.ptype(),
-                array.dtype().nullability(),
-            )
+            match majority_value_and_count(data, &stats, exec_ctx)? {
+                Some((most_frequent_value, most_frequent_count)) => {
+                    if stats.null_count() > most_frequent_count {
+                        Some(Scalar::null(array.dtype().clone()))
+                    } else {
+                        Some(Scalar::primitive_value(
+                            most_frequent_value,
+                            most_frequent_value.ptype(),
+                            array.dtype().nullability(),
+                        ))
+                    }
+                }
+                None => (stats.null_count() > 0).then(|| Scalar::null(array.dtype().clone())),
+            }
         };
 
-        if most_frequent_count as usize == len {
-            // If the most frequent value is the only value, we should compress as constant instead.
-            return Ok(Encoded::leaf(ConstantArray::new(fill, len).into_array()));
-        }
-
-        let sparse_encoded = Sparse::encode(array, Some(fill), exec_ctx)?;
+        let sparse_encoded = Sparse::encode(array, fill, exec_ctx)?;
         let Some(sparse) = sparse_encoded.as_opt::<Sparse>() else {
             return Ok(Encoded::leaf(sparse_encoded));
         };
@@ -235,6 +270,8 @@ mod tests {
 
     use crate::BtrBlocksCompressorBuilder;
     use crate::SESSION;
+    use crate::Scheme;
+    use crate::schemes::integer::BITPACKING_V1;
     use crate::schemes::integer::BitPackingScheme;
     #[cfg(feature = "pco")]
     use crate::schemes::integer::PcoScheme;
@@ -319,6 +356,30 @@ mod tests {
             assert_arrays_eq!(&compressed, array, &mut ctx);
         }
         assert!(compressor.compress(&sparse_i64, &mut ctx)?.nbytes() < pco_only.nbytes());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_scheme_uses_majority_vote_without_distinct_stats() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        assert!(!SparseScheme.stats_options().count_distinct_values);
+
+        let value_dominated =
+            PrimitiveArray::from_iter((0..4_096i64).map(|i| if i % 32 == 0 { i } else { -42 }))
+                .into_array();
+        let comp_val = CascadingCompressor::new(vec![&SparseScheme, &BITPACKING_V1])
+            .compress(&value_dominated, &mut ctx)?;
+        assert!(comp_val.is::<Sparse>(), "{}", comp_val.display_tree());
+        assert_arrays_eq!(comp_val, value_dominated, &mut ctx);
+
+        let null_dominated = PrimitiveArray::from_option_iter(
+            (0..4_096i64).map(|i| (i % 32 == 0).then_some(i * 1_000)),
+        )
+        .into_array();
+        let comp_null = CascadingCompressor::new(vec![&SparseScheme, &BITPACKING_V1])
+            .compress(&null_dominated, &mut ctx)?;
+        assert!(comp_null.is::<Sparse>(), "{}", comp_null.display_tree());
+        assert_arrays_eq!(comp_null, null_dominated, &mut ctx);
         Ok(())
     }
 }

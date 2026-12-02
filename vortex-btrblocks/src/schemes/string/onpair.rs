@@ -11,8 +11,12 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_compressor::builtins::IntDictScheme;
+use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
+use vortex_compressor::scheme::DescendantExclusion;
+use vortex_compressor::scheme::SchemeExt;
 use vortex_error::VortexResult;
 use vortex_onpair::Config;
 use vortex_onpair::DEFAULT_CONFIG;
@@ -106,6 +110,16 @@ impl Scheme for OnPairScheme {
         4
     }
 
+    /// Exclude `IntDictScheme` on monotone `dict_offsets` (child 0), `codes` (child 1), and
+    /// `codes_offsets` (child 2): excluding `IntDictScheme` on `codes` avoids a double dictionary
+    /// gather per token, and offset children are monotonically increasing.
+    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
+        vec![DescendantExclusion {
+            excluded: IntDictScheme.id(),
+            children: ChildSelection::Many(&[0, 1, 2]),
+        }]
+    }
+
     /// The token dictionary: its bytes and the offsets into them.
     ///
     /// The dictionary is capped at `2^max_dict_bits` tokens however many rows it serves, yet on a
@@ -185,3 +199,74 @@ fn narrow(child: &ArrayRef, exec_ctx: &mut ExecutionCtx) -> VortexResult<ArrayRe
 // TODO(joe): re-apply Delta to the monotone `dict_offsets` / `codes_offsets` children once the
 // compressor can say whether a scheme is eligible for a given child; applying it by hand
 // bypassed the exclusion rules.
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::Dict;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_error::VortexResult;
+    use vortex_onpair::DEFAULT_CONFIG;
+    use vortex_onpair::OnPair;
+    use vortex_onpair::OnPairArraySlotsExt;
+
+    use super::OnPairScheme;
+    use crate::CascadingCompressor;
+    use crate::SESSION;
+    use crate::schemes::integer::BITPACKING_V1;
+    use crate::schemes::integer::FOR_V1;
+    use crate::schemes::integer::IntDictScheme;
+
+    static ONPAIR_SCHEME: OnPairScheme = OnPairScheme::new(DEFAULT_CONFIG.max_dict_bits);
+
+    #[test]
+    fn onpair_excludes_int_dict_on_codes_and_offsets() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let hosts = [
+            "api.service.internal",
+            "cdn.assets.internal",
+            "auth.edge.internal",
+            "metrics.collector.internal",
+        ];
+        let paths = [
+            "/v1/users/profile/settings",
+            "/v1/events/ingest/batch",
+            "/v2/search/index/query",
+            "/v2/billing/invoices/export",
+        ];
+        let strings: Vec<String> = (0..4_096usize)
+            .map(|i| {
+                format!(
+                    "https://{}{}?req={:06}&shard={}",
+                    hosts[i % hosts.len()],
+                    paths[(i / 4) % paths.len()],
+                    i,
+                    i % 16
+                )
+            })
+            .collect();
+        let array = VarBinViewArray::from_iter_str(strings.iter().map(String::as_str)).into_array();
+
+        let compressed = CascadingCompressor::new(vec![
+            &ONPAIR_SCHEME,
+            &IntDictScheme,
+            &FOR_V1,
+            &BITPACKING_V1,
+        ])
+        .compress(&array, &mut ctx)?;
+        let onpair = compressed
+            .as_opt::<OnPair>()
+            .expect("expected OnPair at root");
+        assert!(
+            !onpair.dict_offsets().is::<Dict>()
+                && !onpair.codes().is::<Dict>()
+                && !onpair.codes_offsets().is::<Dict>(),
+            "OnPair must exclude IntDict on dict_offsets, codes, and codes_offsets:\n{}",
+            compressed.display_tree()
+        );
+        assert_arrays_eq!(compressed, array, &mut ctx);
+        Ok(())
+    }
+}

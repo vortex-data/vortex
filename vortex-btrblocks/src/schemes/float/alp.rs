@@ -17,8 +17,12 @@ use vortex_array::arrays::patched::float_patches_id;
 use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
+use vortex_compressor::builtins::FloatDictScheme;
+use vortex_compressor::builtins::IntDictScheme;
+use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
+use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 
@@ -27,6 +31,7 @@ use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::SchemeExt;
 use crate::schemes::patches::KeptPatches;
 
 /// ALP (Adaptive Lossless floating-Point) encoding.
@@ -51,9 +56,25 @@ impl Scheme for ALPScheme {
         encodings
     }
 
-    /// Children: encoded_ints=0.
+    fn verify_as_runner_up(&self) -> bool {
+        false
+    }
+
+    /// Children: patchless encoded ints=0 (with `IntDict` excluded when `FloatDict` is a peer) and
+    /// unrestricted encoded ints=1.
     fn num_children(&self) -> usize {
-        1
+        2
+    }
+
+    /// On patchless floats (child 0, used only when `FloatDictScheme` is an eligible peer), ALP is
+    /// bijective with the input floats, so excluding `IntDictScheme` keeps low-cardinality floats
+    /// as root `Dict` rather than `ALP(IntDict)`. When patches are present or `FloatDictScheme` is
+    /// unavailable (child 1), `IntDictScheme` remains enabled.
+    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
+        vec![DescendantExclusion {
+            excluded: IntDictScheme.id(),
+            children: ChildSelection::One(0),
+        }]
     }
 
     fn expected_compression_ratio(
@@ -76,21 +97,31 @@ impl Scheme for ALPScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    /// Children: encoded ints=0, which carry the validity; patches, kept, from 1 on.
+    /// Children: encoded ints=0 (patchless when `FloatDictScheme` is an eligible peer) or 1
+    /// (patched or when `FloatDictScheme` is unavailable), carrying the validity; patches, kept,
+    /// from 2 on.
     fn encode(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: &CompressorContext,
+        compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let alp_encoded = alp_encode(data.array_as_primitive(), None, exec_ctx)?;
         let alp_stats = alp_encoded.as_array().statistics().to_owned();
         let exponents = alp_encoded.exponents();
 
+        let exclude_int_dict =
+            alp_encoded.patches().is_none() && compress_ctx.has_peer_scheme(FloatDictScheme.id());
+        let encoded_slot = usize::from(!exclude_int_dict);
+
         let (patches, keep) =
-            KeptPatches::new(self, 1, data.array(), alp_encoded.patches(), exec_ctx)?;
+            KeptPatches::new(self, 2, data.array(), alp_encoded.patches(), exec_ctx)?;
         Ok(Encoded::new(
-            vec![Child::new(self, 0, alp_encoded.encoded().clone())],
+            vec![Child::new(
+                self,
+                encoded_slot,
+                alp_encoded.encoded().clone(),
+            )],
             keep,
             move |children, _| {
                 let [encoded] = children.compressed()?;

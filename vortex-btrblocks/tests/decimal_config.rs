@@ -445,11 +445,14 @@ fn low_cardinality_decimal_without_dict_scheme_keeps_byte_parts() -> VortexResul
         .build()
         .compress(&input, &mut ctx)?;
 
-    assert!(
-        compressed.is::<DecimalByteParts>(),
-        "{}",
-        compressed.display_tree()
-    );
+    let dbp = compressed
+        .as_opt::<DecimalByteParts>()
+        .expect("expected DecimalByteParts");
+    let msp = dbp
+        .msp()
+        .as_opt::<Widen>()
+        .map_or_else(|| dbp.msp().clone(), |w| w.values().clone());
+    assert!(msp.is::<Dict>(), "{}", compressed.display_tree());
     assert_arrays_eq!(compressed, input, &mut ctx);
     Ok(())
 }

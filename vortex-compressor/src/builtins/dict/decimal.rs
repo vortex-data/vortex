@@ -6,37 +6,22 @@
 //! Vortex encoders must always produce unsigned integer codes; signed codes are only accepted for
 //! external compatibility.
 
-use std::hash::Hash;
-
-use rustc_hash::FxBuildHasher;
 use vortex_array::ArrayId;
-use vortex_array::ArrayView;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
 use vortex_array::VTable;
-use vortex_array::arrays::Decimal;
-use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Dict;
-use vortex_array::arrays::DictArray;
-use vortex_array::arrays::decimal::DecimalArrayExt;
-use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::NativeDecimalType;
-use vortex_array::match_each_decimal_value_type;
-use vortex_array::validity::Validity;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_mask::Mask;
-use vortex_utils::aliases::hash_map::HashMap;
 
 use super::dictionary_encoded;
+use super::numeric_candidate::encode_numeric_dict_unconstrained;
+use super::numeric_candidate::numeric_dictionary_estimate;
 use crate::builtins::IntDictScheme;
 use crate::scheme::ChildSelection;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::DescendantExclusion;
 use crate::scheme::Encoded;
-use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::stats::ArrayAndStats;
@@ -64,7 +49,7 @@ impl Scheme for DecimalDictScheme {
 
     fn stats_options(&self) -> GenerateStatsOptions {
         GenerateStatsOptions {
-            count_distinct_values: true,
+            count_distinct_values: false,
         }
     }
 
@@ -89,54 +74,13 @@ impl Scheme for DecimalDictScheme {
         }]
     }
 
-    /// Estimates the ratio from the exact distinct count, like `IntDictScheme`.
-    ///
-    /// A sample would under-rate a dictionary of thousands of distinct values: the sample holds
-    /// almost as many distinct values as rows, so its dictionary is no smaller than its input.
     fn expected_compression_ratio(
         &self,
-        data: &ArrayAndStats,
+        _data: &ArrayAndStats,
         _compress_ctx: CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
+        _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        let stats = data.decimal_stats(exec_ctx);
-
-        if stats.value_count() == 0 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        }
-
-        let distinct_values_count = stats.distinct_count().vortex_expect(
-            "this must be present since `DecimalDictScheme` declared that we need distinct values",
-        );
-
-        // If > 50% of the values are distinct, skip dictionary scheme.
-        if distinct_values_count > stats.value_count() / 2 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        }
-
-        // Ignore nulls encoding for the estimate. We only focus on values, at their stored width,
-        // since the values are compressed again.
-        let bit_width = data.array_as_decimal().values_type().byte_width() * 8;
-        let values_size = bit_width * distinct_values_count as usize;
-
-        // Assume codes are compressed RLE + BitPacking.
-        let codes_bw = u32::BITS - distinct_values_count.leading_zeros();
-        let average_run_length = stats
-            .average_run_length()
-            .vortex_expect("runs are counted with the distinct values");
-        let n_runs = (stats.value_count() / average_run_length) as usize;
-
-        // Assume that codes will either be BitPack or RLE-BitPack.
-        let codes_size_bp = codes_bw as usize * stats.value_count() as usize;
-        let codes_size_rle_bp = usize::checked_mul(codes_bw as usize + 32, n_runs);
-
-        let codes_size = usize::min(codes_size_bp, codes_size_rle_bp.unwrap_or(usize::MAX));
-
-        let before = stats.value_count() as usize * bit_width;
-
-        CompressionEstimate::Verdict(EstimateVerdict::Ratio(
-            before as f64 / (values_size + codes_size) as f64,
-        ))
+        numeric_dictionary_estimate(&DecimalDictScheme)
     }
 
     /// Children: values=0, codes=1. The codes carry the validity.
@@ -146,67 +90,9 @@ impl Scheme for DecimalDictScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        let dict = dictionary_encode(data.array_as_decimal(), exec_ctx)?;
+        let dict = encode_numeric_dict_unconstrained(data.array(), exec_ctx)?;
         Ok(dictionary_encoded(self, &dict))
     }
-}
-
-/// Encodes a decimal array into a [`DictArray`] ordered by descending occurrence count, breaking
-/// ties by ascending value order.
-fn dictionary_encode(
-    array: ArrayView<'_, Decimal>,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<DictArray> {
-    match_each_decimal_value_type!(array.values_type(), |T| {
-        dictionary_encode_typed::<T>(array, ctx)
-    })
-}
-
-/// Counts valid decimal values and builds a frequency-ordered [`DictArray`] for storage type `T`.
-fn dictionary_encode_typed<T: NativeDecimalType + Hash>(
-    array: ArrayView<'_, Decimal>,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<DictArray> {
-    let codes_validity = array.validity()?;
-    let values_validity = match codes_validity {
-        Validity::NonNullable => Validity::NonNullable,
-        _ => Validity::AllValid,
-    };
-
-    let slice = array.buffer::<T>();
-    let mask = codes_validity.execute_mask(array.len(), ctx)?;
-    let mut counts = HashMap::<T, u32, FxBuildHasher>::with_hasher(FxBuildHasher);
-    match mask {
-        Mask::AllTrue(_) => {
-            for &value in slice.as_slice() {
-                *counts.entry(value).or_insert(0) += 1;
-            }
-        }
-        Mask::AllFalse(_) => {}
-        Mask::Values(values) => {
-            for idx in values.bit_buffer().set_indices() {
-                *counts.entry(slice[idx]).or_insert(0) += 1;
-            }
-        }
-    }
-
-    let (values, codes) = super::encode_sorted_codes(
-        slice.as_slice(),
-        codes_validity,
-        counts.into_iter(),
-        |v| v,
-        |a, b| a.cmp(&b),
-    );
-    let values = DecimalArray::try_new_handle_from_trusted_values(
-        BufferHandle::new_host(values.into_byte_buffer()),
-        T::DECIMAL_TYPE,
-        array.decimal_dtype(),
-        values_validity,
-    )?
-    .into_array();
-    // SAFETY: `encode_sorted_codes` emits codes in `0..values.len()` for every valid entry
-    // and `counts` holds the exact distinct valid value set of `array`.
-    Ok(unsafe { DictArray::new_unchecked(codes, values).set_all_values_referenced(true) })
 }
 
 #[cfg(test)]
