@@ -1,39 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Definedness: which rows of an array belong to the logical column an aggregate describes.
+//! Definedness masks for aggregating child arrays beneath nullable ancestors.
 //!
-//! A nested array stores its children unmasked: a struct field holds a value in every row, including
-//! the rows where the struct is null. Aggregating such a child directly folds in values the logical
-//! column does not contain.
+//! A nullable struct stores its own validity separately from its fields, so an outer null
+//! shadows the inner field's values and validity:
 //!
-//! *Definedness* is a [`Mask`] with one bit per row of a batch. A defined row belongs to the logical
-//! column with the value the batch holds there, which may itself be null. An undefined row is
-//! null in the logical column, because an ancestor nulls it out, whatever the batch holds there.
-//! A batch is aggregated under a definedness mask with [`DynAccumulator::accumulate_defined`].
+//! ```text
+//! row:              0     1     2     3
+//! struct validity:  T     F     T     T     <- outer validity (definedness for `s.a`)
+//! stored `s.a`:    10   999   null   20
+//! logical `s.a`:   10   null  null   20     <- min=10, max=20, null_count=2
+//! ```
 //!
-//! # Semantics
+//! A *definedness* [`Mask`] carries the combined validity of all ancestors (`defined = false` where
+//! an ancestor is null) into [`DynAccumulator::accumulate_defined`]:
 //!
-//! An aggregate gives definedness meaning through [`AggregateFnVTable::try_accumulate_defined`]:
-//!
-//! - By default, undefined rows read as null: the result equals aggregating the batch masked by
-//!   the definedness. This suits every aggregate of the logical values, such as a minimum, a sum or a
-//!   null count. The masked batch has the input dtype made nullable, so an aggregate that keeps
-//!   the default must preserve both its partial and result dtypes when the input becomes nullable.
-//! - An aggregate that describes the stored array rather than its logical values defines its own
-//!   semantics. [`UncompressedSizeInBytes`] measures the bytes the batch holds, which definedness
-//!   does not change, so it ignores the definedness.
-//!
-//! # Deriving definedness
-//!
-//! The helpers here derive the definedness on a child from the definedness on its parent:
-//!
-//! - a struct field is defined in the rows where the struct is defined and valid, see
-//!   [`defined_valid_rows`];
-//! - a list element belongs to the logical elements column only if a defined, valid list
-//!   references it. Elements no such list references are not null but absent, so they cannot be
-//!   described by definedness: a writer drops them instead, keeping only the elements that
-//!   [`list_elements_definedness`] selects.
+//! - Logical aggregates (the default) treat undefined rows as null, so hidden values like `999`
+//!   above do not pollute min/max or null counts. Aggregates using the default must keep the same
+//!   partial and result dtypes when the input becomes nullable.
+//! - Storage aggregates like [`UncompressedSizeInBytes`] override
+//!   [`AggregateFnVTable::try_accumulate_defined`] to ignore definedness and measure stored bytes.
+//! - For lists, elements of null or undefined lists are absent rather than null, so writers drop
+//!   them using [`list_elements_definedness`]; struct fields combine parent and struct validity
+//!   with [`defined_valid_rows`].
 //!
 //! [`DynAccumulator::accumulate_defined`]: crate::aggregate_fn::DynAccumulator::accumulate_defined
 //! [`AggregateFnVTable::try_accumulate_defined`]: crate::aggregate_fn::AggregateFnVTable::try_accumulate_defined

@@ -304,6 +304,20 @@ async fn transpose_list_column(
 /// Drop the elements that do not belong to the logical elements column: those of null lists and
 /// of lists `defined` does not select. Dropped lists become empty.
 ///
+/// Unlike struct fields (where undefined rows become null), elements of a null or undefined list
+/// are absent from the logical elements column rather than null, so we compact them out before
+/// writing and aggregating:
+///
+/// ```text
+/// stored lists:      [[10, 11], [20], [30]]
+/// parent validity:   [true,     false, true]
+/// logical lists:     [[10, 11], null,  [30]]
+/// element selection: [true, true, false, true]  -> compacted elements: [10, 11, 30]
+/// ```
+///
+/// Masking `[20]` to null instead would produce `[10, 11, null, 30]` and report `null_count = 1`
+/// instead of `0`.
+///
 /// Assumes normalized offsets (from [`canonicalize_to_list`]) so every element is referenced by
 /// some list when all lists are valid and defined.
 fn drop_absent_elements(
