@@ -648,7 +648,16 @@ jobs:
             uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
             with:
               sync: false
-      - run: source .github/scripts/cuda-pixi-env.sh
+      # The release checkout can predate this workflow's CUDA environment script.
+      - &activate-cuda-pixi
+        name: Activate the CUDA Pixi environment
+        shell: bash
+        run: |
+          if ! git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}"; then
+            git fetch --no-tags --depth=1 origin "$GITHUB_WORKFLOW_SHA"
+          fi
+          git show "$GITHUB_WORKFLOW_SHA:.github/scripts/cuda-pixi-env.sh" > "$RUNNER_TEMP/cuda-pixi-env.sh"
+          source "$RUNNER_TEMP/cuda-pixi-env.sh"
       - name: Install nextest
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91  # v2
         with:
@@ -715,7 +724,7 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           enable-sccache: "true"
-      - run: source .github/scripts/cuda-pixi-env.sh
+      - *activate-cuda-pixi
       - name: Build tests
         run: cargo test --profile ci --locked -p vortex-cuda --all-features --target x86_64-unknown-linux-gnu --no-run
       - name: "CUDA - ${{ matrix.sanitizer }}"
@@ -745,7 +754,7 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           enable-sccache: "true"
-      - run: source .github/scripts/cuda-pixi-env.sh
+      - *activate-cuda-pixi
       - name: Build cudf test library
         run: cargo build --profile ci --locked -p vortex-test-e2e-cuda --target x86_64-unknown-linux-gnu
       - name: Download and run cudf-test-harness
@@ -765,7 +774,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ inputs.ref }}
-      - run: source .github/scripts/cuda-pixi-env.sh
+      - *activate-cuda-pixi
       - name: Build and run cuDF dictionary header tests
         run: |
           nvidia-smi
