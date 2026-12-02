@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use vortex_error::VortexResult;
 use vortex_session::ArcSwapMap;
 use vortex_session::SessionExt;
@@ -36,6 +37,10 @@ use crate::arrays::chunked::compute::aggregate::ChunkedArrayAggregate;
 pub struct AggregateFnSession {
     registry: AggregateFnRegistry,
     bound_fns: BoundAggregateFnCache,
+    /// Serializes `registry` updates with `bound_fns` cache mutations so a concurrent `resolve_bound`
+    /// miss cannot re-insert a bound function for a plugin that `register` has already replaced.
+    /// Hot cache hits in `resolve_bound` read `bound_fns` lock-free.
+    bound_fns_write_lock: Arc<Mutex<()>>,
 
     kernels: AggregateKernelRegistry,
     grouped_kernels: GroupedKernelRegistry,
@@ -76,6 +81,7 @@ impl Default for AggregateFnSession {
         let this = Self {
             registry: AggregateFnRegistry::default(),
             bound_fns: BoundAggregateFnCache::default(),
+            bound_fns_write_lock: Arc::new(Mutex::new(())),
             kernels: AggregateKernelRegistry::default(),
             grouped_kernels: GroupedKernelRegistry::default(),
             grouped_encoding_kernels: GroupedEncodingKernelRegistry::default(),
@@ -114,8 +120,11 @@ impl AggregateFnSession {
             return Ok(None);
         };
         let bound_fn = plugin.deserialize(options, session)?;
-        if self.is_current_plugin(id, &plugin) {
-            self.bound_fns.insert(key, bound_fn.clone());
+        {
+            let _guard = self.bound_fns_write_lock.lock();
+            if self.is_current_plugin(id, &plugin) {
+                self.bound_fns.insert(key, bound_fn.clone());
+            }
         }
         Ok(Some(bound_fn))
     }
@@ -130,6 +139,7 @@ impl AggregateFnSession {
     pub fn register<V: AggregateFnVTable>(&self, vtable: V) {
         let id = vtable.id();
         let pluginref = Arc::new(vtable) as AggregateFnPluginRef;
+        let _guard = self.bound_fns_write_lock.lock();
         self.registry.insert(id, pluginref);
         self.bound_fns.retain(|(cached_id, _), _| *cached_id != id);
     }
@@ -298,3 +308,239 @@ pub trait AggregateFnSessionExt: SessionExt {
     }
 }
 impl<S: SessionExt> AggregateFnSessionExt for S {}
+
+#[cfg(test)]
+mod tests {
+    use vortex_error::VortexExpect;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+    use vortex_session::registry::CachedId;
+
+    use crate::ArrayRef;
+    use crate::Columnar;
+    use crate::ExecutionCtx;
+    use crate::aggregate_fn::AggregateArgs;
+    use crate::aggregate_fn::AggregateFnId;
+    use crate::aggregate_fn::AggregateFnVTable;
+    use crate::aggregate_fn::EmptyOptions;
+    use crate::aggregate_fn::session::AggregateFnSessionExt;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
+    use crate::scalar::Scalar;
+
+    fn shared_test_id() -> AggregateFnId {
+        static ID: CachedId = CachedId::new("vortex.test.resolve_bound_invalidation");
+        *ID
+    }
+
+    #[derive(Clone, Debug)]
+    struct FirstVTable;
+
+    impl AggregateFnVTable for FirstVTable {
+        type Options = EmptyOptions;
+        type Partial = ();
+
+        fn id(&self) -> AggregateFnId {
+            shared_test_id()
+        }
+
+        fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
+            Ok(Some(vec![]))
+        }
+
+        fn deserialize(
+            &self,
+            _metadata: &[u8],
+            _session: &VortexSession,
+        ) -> VortexResult<Self::Options> {
+            Ok(EmptyOptions)
+        }
+
+        fn return_dtype(&self, _options: &Self::Options, _input_dtype: &DType) -> Option<DType> {
+            Some(DType::Bool(Nullability::NonNullable))
+        }
+
+        fn partial_dtype(&self, _options: &Self::Options, _input_dtype: &DType) -> Option<DType> {
+            Some(DType::Bool(Nullability::NonNullable))
+        }
+
+        fn empty_partial(&self, _args: AggregateArgs<'_, Self::Options>) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn accumulate(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _partial: &mut (),
+            _batch: &Columnar,
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn merge_partials(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _left: (),
+            _right: (),
+        ) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn to_scalar(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _partial: &(),
+        ) -> VortexResult<Scalar> {
+            Ok(Scalar::bool(false, Nullability::NonNullable))
+        }
+
+        fn partial_from_scalar(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _scalar: &Scalar,
+        ) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn is_saturated(&self, _args: AggregateArgs<'_, Self::Options>, _partial: &()) -> bool {
+            false
+        }
+
+        fn finalize(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            states: ArrayRef,
+        ) -> VortexResult<ArrayRef> {
+            Ok(states)
+        }
+
+        fn finalize_scalar(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _partial: &(),
+        ) -> VortexResult<Scalar> {
+            Ok(Scalar::bool(false, Nullability::NonNullable))
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct SecondVTable;
+
+    impl AggregateFnVTable for SecondVTable {
+        type Options = EmptyOptions;
+        type Partial = ();
+
+        fn id(&self) -> AggregateFnId {
+            shared_test_id()
+        }
+
+        fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
+            Ok(Some(vec![]))
+        }
+
+        fn deserialize(
+            &self,
+            _metadata: &[u8],
+            _session: &VortexSession,
+        ) -> VortexResult<Self::Options> {
+            Ok(EmptyOptions)
+        }
+
+        fn return_dtype(&self, _options: &Self::Options, _input_dtype: &DType) -> Option<DType> {
+            Some(DType::Bool(Nullability::NonNullable))
+        }
+
+        fn partial_dtype(&self, _options: &Self::Options, _input_dtype: &DType) -> Option<DType> {
+            Some(DType::Bool(Nullability::NonNullable))
+        }
+
+        fn empty_partial(&self, _args: AggregateArgs<'_, Self::Options>) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn accumulate(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _partial: &mut (),
+            _batch: &Columnar,
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn merge_partials(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _left: (),
+            _right: (),
+        ) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn to_scalar(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _partial: &(),
+        ) -> VortexResult<Scalar> {
+            Ok(Scalar::bool(true, Nullability::NonNullable))
+        }
+
+        fn partial_from_scalar(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _scalar: &Scalar,
+        ) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn is_saturated(&self, _args: AggregateArgs<'_, Self::Options>, _partial: &()) -> bool {
+            false
+        }
+
+        fn finalize(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            states: ArrayRef,
+        ) -> VortexResult<ArrayRef> {
+            Ok(states)
+        }
+
+        fn finalize_scalar(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _partial: &(),
+        ) -> VortexResult<Scalar> {
+            Ok(Scalar::bool(true, Nullability::NonNullable))
+        }
+    }
+
+    #[test]
+    fn resolve_bound_tracks_registration_and_replacement() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        let id = shared_test_id();
+
+        assert!(
+            session
+                .aggregate_fns()
+                .resolve_bound(id, &[], &session)?
+                .is_none()
+        );
+
+        session.aggregate_fns().register(FirstVTable);
+        let first = session
+            .aggregate_fns()
+            .resolve_bound(id, &[], &session)?
+            .vortex_expect("registered first vtable");
+        assert!(first.is::<FirstVTable>());
+
+        session.aggregate_fns().register(SecondVTable);
+        let second = session
+            .aggregate_fns()
+            .resolve_bound(id, &[], &session)?
+            .vortex_expect("registered replacement vtable");
+        assert!(second.is::<SecondVTable>());
+
+        Ok(())
+    }
+}
