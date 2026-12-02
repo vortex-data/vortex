@@ -125,3 +125,72 @@ impl ArrayPlugin for ALP {
         .into_array())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use vortex_array::ArrayContext;
+    use vortex_array::IntoArray;
+    use vortex_array::patches::Patches;
+    use vortex_array::serde::SerializeOptions;
+    use vortex_array::serde::SerializedArray;
+    use vortex_buffer::ByteBufferMut;
+    use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+    use vortex_session::registry::ReadContext;
+
+    use super::ALP;
+    use crate::alp::Exponents;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
+
+    /// Regression test for #12596: a corrupted file gave an ALP array unsorted patch indices,
+    /// which panicked in a debug assertion instead of failing to decode.
+    #[test]
+    fn test_deserialize_rejects_unsorted_patch_indices() -> VortexResult<()> {
+        // SAFETY: deliberately violates the sorted-indices invariant to model corrupted input.
+        let patches = unsafe {
+            Patches::new_unchecked(
+                4,
+                0,
+                buffer![2u32, 1].into_array(),
+                buffer![0.5f64, 0.25].into_array(),
+                None,
+                None,
+            )
+        };
+        let array = ALP::new(
+            buffer![1i64, 2, 3, 4].into_array(),
+            Exponents { e: 0, f: 0 },
+            Some(patches),
+        )
+        .into_array();
+
+        let context = ArrayContext::empty();
+        let mut bytes = ByteBufferMut::empty();
+        for buffer in array.serialize(&context, &SESSION, &SerializeOptions::default())? {
+            bytes.extend_from_slice(buffer.as_ref());
+        }
+        let error = SerializedArray::try_from(bytes.freeze())?
+            .decode(
+                array.dtype(),
+                array.len(),
+                &ReadContext::new(context.to_ids()),
+                &SESSION,
+            )
+            .expect_err("unsorted patch indices must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("Patch indices must be strictly increasing"),
+            "{error}"
+        );
+        Ok(())
+    }
+}
