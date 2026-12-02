@@ -226,7 +226,7 @@ fn read_corruption_sets(file: &[u8], targets: &Targets, seed: u64, read: ReadCor
     // change implies completely different corruptions. However, in this
     // fuzzer we don't actually care about composing corruptions. We do care
     // about speed. Seed + rng compared to a seed-only corruption solution
-    // finds rougly 3x more errors during same fuzzing time
+    // finds roughly 3x more errors during same fuzzing time
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let mut ctx = SESSION.create_execution_ctx();
     for _ in 0..CORRUPTION_SETS {
