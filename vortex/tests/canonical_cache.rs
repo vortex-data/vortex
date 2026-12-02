@@ -166,8 +166,9 @@ fn evaluate_sparse(
 ) -> VortexResult<Mask> {
     let bound = filter.bind(array.dtype())?;
     array
-        .filter(mask.clone())?
+        .clone()
         .apply_bound(&bound)?
+        .filter(mask.clone())?
         .fill_null(false)?
         .execute::<Mask>(&mut session.create_execution_ctx())
 }
