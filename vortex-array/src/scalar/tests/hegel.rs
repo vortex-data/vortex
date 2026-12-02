@@ -124,7 +124,7 @@ pub(crate) fn draw_scalar_dtype(
     depth: u8,
     include_variant_and_union: bool,
 ) -> DType {
-    let leaf_kinds = if include_variant_and_union { 9 } else { 7 };
+    let leaf_kinds = if include_variant_and_union { 9 } else { 8 };
     let container_kinds = if include_variant_and_union { 5 } else { 4 };
     let max_kind = if depth == 0 {
         leaf_kinds - 1
@@ -142,10 +142,8 @@ pub(crate) fn draw_scalar_dtype(
         4 => DType::Utf8(nullability),
         5 => DType::Binary(nullability),
         6 => draw_ext_dtype(tc, nullability),
-        7 if include_variant_and_union => DType::Variant(nullability),
-        8 if include_variant_and_union => {
-            DType::FixedSizeBinary(tc.draw(gs::integers::<u32>().max_value(16)), nullability)
-        }
+        7 => DType::FixedSizeBinary(tc.draw(gs::integers::<u32>().max_value(16)), nullability),
+        8 if include_variant_and_union => DType::Variant(nullability),
         k => {
             let container = k - leaf_kinds;
             match container {

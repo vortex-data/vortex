@@ -581,8 +581,8 @@ fn variant_reordered_fields_repeated_names_map_and_ext_storage() -> VortexResult
 
 #[test]
 fn list_different_lengths_same_flattened_elements() -> VortexResult<()> {
-    // Equal flattened elements [1, 2, 3] partitioned differently across rows on the non-zero-copy
-    // ListView path (out-of-order / overlapping offsets): [[1, 2], [3]] vs [[1], [2, 3]].
+    // Equal flattened elements [1, 2, 3] partitioned differently across rows with sorted,
+    // non-overlapping offsets: [[1, 2], [3]] vs [[1], [2, 3]].
     let mut ctx = SESSION.create_execution_ctx();
     let elems = buffer![1i32, 2, 3].into_array();
     let lhs = ListViewArray::try_new(
