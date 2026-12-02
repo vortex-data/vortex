@@ -204,7 +204,7 @@ impl ScalarFnVTable for Zip {
 
         let mask = mask_array
             .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx);
+            .to_mask_fill_null_false(ctx)?;
 
         let return_dtype = zip_return_dtype(if_true.dtype(), if_false.dtype())?;
 
@@ -447,6 +447,7 @@ mod tests {
     use vortex_array::Columnar;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
@@ -461,6 +462,7 @@ mod tests {
     use vortex_array::builders::ArrayBuilder;
     use vortex_array::builders::BufferGrowthStrategy;
     use vortex_array::builders::VarBinViewBuilder;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -468,8 +470,11 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
+    use vortex_expr::fill_null;
     use vortex_expr::lit;
+    use vortex_expr::mask;
     use vortex_expr::root;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
@@ -802,6 +807,32 @@ mod tests {
             .execute::<Canonical>(&mut ctx)
             .unwrap_err();
         assert!(error.to_string().contains("is not supported"), "{error}");
+        Ok(())
+    }
+
+    /// A zip mask whose validity fails to execute returns the error instead of panicking.
+    ///
+    /// The mask's validity holds a `fill_null` whose fill value is a column, which fill_null cannot
+    /// execute. Regression test for <https://github.com/vortex-data/vortex/issues/12517>.
+    #[test]
+    fn test_zip_mask_validity_error_propagates() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array = BoolArray::from_iter([true, false, true]).into_array();
+        let masked_rows = fill_null(lit(Scalar::bool(true, Nullability::Nullable)), root());
+        let if_false = lit(Scalar::null(DType::Bool(Nullability::Nullable)));
+        let filter = zip_expr(mask(root(), masked_rows), root(), if_false);
+
+        let error = array
+            .apply(&filter)?
+            .fill_null(false)?
+            .execute::<Mask>(&mut ctx)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fill_null fill_value must be a constant/scalar"),
+            "{error}"
+        );
         Ok(())
     }
 }
