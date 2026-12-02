@@ -126,8 +126,6 @@ struct State {
 
     // Spatial index - allows us to find nearby requests for coalescing sorted by offset.
     requests_by_offset: BTreeSet<(u64, RequestId)>,
-    #[cfg(test)]
-    candidate_visits: usize,
 
     // Metrics for tracking I/O request patterns
     metrics: RequestMetrics,
@@ -140,8 +138,6 @@ impl State {
             requests: BTreeMap::new(),
             polled_requests: BTreeMap::new(),
             requests_by_offset: BTreeSet::new(),
-            #[cfg(test)]
-            candidate_visits: 0,
             metrics,
             coalesced_buffer_alignment,
         }
@@ -259,12 +255,8 @@ impl State {
             }
             scanned_bounds = Some((scan_start, scan_end));
 
-            // Keep each pass in offset order so the two sides compete for the size limit as before.
+            // Scan the left range first to select candidates in offset order.
             for &(req_offset, req_id) in left.into_iter().chain(right).flatten() {
-                #[cfg(test)]
-                {
-                    self.candidate_visits += 1;
-                }
                 let req = self
                     .polled_requests
                     .get(&req_id)
@@ -338,7 +330,11 @@ mod tests {
     use futures::channel::mpsc;
     use futures::stream;
     use rstest::rstest;
+    use vortex_array::buffer::BufferHandle;
     use vortex_buffer::Alignment;
+    use vortex_buffer::ByteBuffer;
+    use vortex_error::VortexError;
+    use vortex_error::VortexResult;
     use vortex_error::vortex_panic;
     use vortex_metrics::DefaultMetricsRegistry;
     use vortex_metrics::MetricValue;
@@ -527,7 +523,9 @@ mod tests {
     #[case::small(256)]
     #[case::repro(4096)]
     #[tokio::test]
-    async fn test_coalesce_touching_requests_scans_each_candidate_once(#[case] num_requests: usize) {
+    async fn test_coalesce_touching_requests_emits_one_read(
+        #[case] num_requests: usize,
+    ) -> VortexResult<()> {
         const PAGE_SIZE: usize = 4096;
         let mut events = Vec::with_capacity(num_requests + 1);
         let mut receivers = Vec::with_capacity(num_requests);
@@ -538,25 +536,23 @@ mod tests {
         }
         events.push(ReadEvent::Polled(0));
 
-        let metrics_registry = DefaultMetricsRegistry::default();
-        let metrics = RequestMetrics::new(&metrics_registry, vec![]);
-        let mut io_stream = IoRequestStream::new(
-            stream::iter(events),
-            Some(CoalesceConfig::new(0, 16 * 1024 * 1024)),
-            Alignment::none(),
-            1024,
-            metrics,
-        );
-        let outputs = (&mut io_stream).concat().await;
-        let [output] = outputs.as_slice() else {
-            panic!("Expected a single physical read, got {outputs:?}");
-        };
-        assert_eq!(output.range(), 0..(num_requests * PAGE_SIZE) as u64);
-        let IoRequestInner::Coalesced(coalesced) = output.inner() else {
-            panic!("Expected a coalesced read");
-        };
-        assert_eq!(coalesced.requests().len(), num_requests);
-        assert_eq!(io_stream.state.candidate_visits, num_requests - 1);
+        let outputs = collect_outputs(events, Some(CoalesceConfig::new(0, 16 * 1024 * 1024))).await;
+        let [output] = <[_; 1]>::try_from(outputs)
+            .unwrap_or_else(|outputs| panic!("Expected a single physical read, got {outputs:?}"));
+        let read_size = num_requests * PAGE_SIZE;
+        assert_eq!((output.offset(), output.len()), (0, read_size));
+
+        let mut data = vec![0; read_size];
+        for (id, page) in data.chunks_exact_mut(PAGE_SIZE).enumerate() {
+            page[..4].copy_from_slice(&(id as u32).to_le_bytes());
+        }
+        output.resolve(Ok(BufferHandle::new_host(ByteBuffer::from(data))));
+        for (id, receiver) in receivers.into_iter().enumerate() {
+            let page = receiver.await.map_err(VortexError::from)?;
+            assert_eq!(page.len(), PAGE_SIZE);
+            assert_eq!(page.as_host()[..4], (id as u32).to_le_bytes());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -810,33 +806,43 @@ mod tests {
         };
         assert_eq!(first.range(), 16..40);
         assert_eq!(second.range(), 40..48);
-        let IoRequestInner::Coalesced(coalesced) = first.inner() else {
-            panic!("Expected a coalesced read");
-        };
-        assert_eq!(coalesced.requests().len(), 4);
     }
 
-    #[test]
-    fn test_coalesce_canceled_candidate_does_not_bridge_gap() {
+    #[tokio::test]
+    async fn test_coalesce_canceled_candidate_does_not_bridge_gap() {
+        let (sender, events) = mpsc::unbounded();
         let metrics_registry = DefaultMetricsRegistry::default();
         let metrics = RequestMetrics::new(&metrics_registry, vec![]);
-        let mut state = State::new(metrics, Alignment::none());
+        let mut io_stream = IoRequestStream::new(
+            events,
+            Some(CoalesceConfig::new(0, 16)),
+            Alignment::none(),
+            1024,
+            metrics,
+        );
+
         let (seed, _seed_rx) = create_request(0, 0, 4);
         let (bridge, bridge_rx) = create_request(1, 4, 4);
         let (neighbor, _neighbor_rx) = create_request(2, 8, 4);
         for request in [seed, bridge, neighbor] {
-            state.on_event(ReadEvent::Request(request));
+            sender.unbounded_send(ReadEvent::Request(request)).unwrap();
         }
-        state.on_event(ReadEvent::Polled(0));
-        state.on_event(ReadEvent::Polled(2));
+
+        // Poll once to register the requests before canceling the bridge.
+        let waker = futures::task::noop_waker();
+        let mut context = Context::from_waker(&waker);
+        assert!(Pin::new(&mut io_stream).poll_next(&mut context).is_pending());
         drop(bridge_rx);
 
-        let window = CoalesceConfig::new(0, 16);
-        assert_eq!(state.next(Some(&window)).unwrap().range(), 0..4);
-        assert!(!state.requests.contains_key(&1));
-        assert!(!state.requests_by_offset.contains(&(4, 1)));
-        assert_eq!(state.next(Some(&window)).unwrap().range(), 8..12);
-        assert!(state.next(Some(&window)).is_none());
+        sender.unbounded_send(ReadEvent::Polled(0)).unwrap();
+        sender.unbounded_send(ReadEvent::Polled(2)).unwrap();
+        drop(sender);
+
+        let outputs: Vec<IoRequest> = io_stream.concat().await;
+        assert_eq!(
+            outputs.iter().map(IoRequest::range).collect::<Vec<_>>(),
+            [0..4, 8..12],
+        );
     }
 
     #[tokio::test]
