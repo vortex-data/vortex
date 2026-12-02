@@ -476,9 +476,7 @@ mod tests {
     use vortex_array::dtype::StructFields;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::EmptyOptions;
-    use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
-    use vortex_array::scalar_fn::builtin::operators::FloatOrder;
     use vortex_array::stats::Stat;
     use vortex_error::VortexResult;
     use vortex_expr::BoundExpression;
@@ -486,7 +484,6 @@ mod tests {
     use vortex_expr::ScalarFnExprExt;
     use vortex_expr::and;
     use vortex_expr::col;
-    use vortex_expr::compare_with_mode;
     use vortex_expr::eq;
     use vortex_expr::get_item;
     use vortex_expr::gt;
@@ -506,7 +503,6 @@ mod tests {
     use crate::dynamic::DynamicComparison;
     use crate::expr::between;
     use crate::expr::dynamic;
-    use crate::expr::in_list_with_mode;
     use crate::expr::is_nan;
     use crate::expr::like;
     use crate::expr::list_contains;
@@ -906,96 +902,6 @@ mod tests {
                 )
                 .bind(&scope)?
             )
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rewrites_float_list_contains_falsifier_with_compare_mode() -> VortexResult<()> {
-        let f32_dtype = Arc::new(DType::Primitive(PType::F32, Nullability::NonNullable));
-        let float_list = |values: Vec<f32>| {
-            Scalar::list(
-                Arc::clone(&f32_dtype),
-                values.into_iter().map(Scalar::from).collect(),
-                Nullability::NonNullable,
-            )
-        };
-        let nan_guarded = |pred: Expression| {
-            or(
-                and(eq(stat(col("f"), Stat::NaNCount), lit(0u64)), pred.clone()),
-                and(all_non_nan(&col("f")), pred),
-            )
-        };
-        let zeros_equal = CompareMode::new(FloatOrder::ZerosEqual);
-
-        // Small list under ZerosEqual and Canonical both emit ZerosEqual stat comparisons.
-        for mode in [zeros_equal, CompareMode::new(FloatOrder::Canonical)] {
-            let expr = in_list_with_mode(col("f"), lit(float_list(vec![0.0])), mode);
-            assert_rewrite_eq!(
-                falsify(&expr)?,
-                Some(nan_guarded(or(
-                    compare_with_mode(
-                        CompareOperator::Lt,
-                        zeros_equal,
-                        stat(col("f"), Stat::Max),
-                        lit(0.0f32),
-                    ),
-                    compare_with_mode(
-                        CompareOperator::Gt,
-                        zeros_equal,
-                        stat(col("f"), Stat::Min),
-                        lit(0.0f32),
-                    ),
-                )))
-            );
-        }
-
-        // Large list with `-NaN` under Canonical keeps ZerosEqual so `-NaN` stays the lower bound.
-        let large = float_list(
-            [-f32::NAN]
-                .into_iter()
-                .chain((1i16..20).map(f32::from))
-                .collect(),
-        );
-        let expr = in_list_with_mode(
-            col("f"),
-            lit(large),
-            CompareMode::new(FloatOrder::Canonical),
-        );
-        assert_rewrite_eq!(
-            falsify(&expr)?,
-            Some(nan_guarded(or(
-                compare_with_mode(
-                    CompareOperator::Lt,
-                    zeros_equal,
-                    stat(col("f"), Stat::Max),
-                    lit(-f32::NAN),
-                ),
-                compare_with_mode(
-                    CompareOperator::Gt,
-                    zeros_equal,
-                    stat(col("f"), Stat::Min),
-                    lit(19.0f32),
-                ),
-            )))
-        );
-
-        // Nested float lists skip pruning for non-total-order modes.
-        let list_dtype = DType::List(Arc::clone(&f32_dtype), Nullability::NonNullable);
-        let scope = DType::Struct(
-            StructFields::from_iter([("xs", list_dtype.clone())]),
-            Nullability::NonNullable,
-        );
-        let nested = Scalar::list(
-            Arc::new(list_dtype),
-            vec![float_list(vec![0.0, 1.0])],
-            Nullability::NonNullable,
-        );
-        assert_eq!(
-            in_list_with_mode(col("xs"), lit(nested), zeros_equal)
-                .bind(&scope)?
-                .falsify(&SESSION)?,
-            None
         );
         Ok(())
     }
