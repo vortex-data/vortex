@@ -184,8 +184,15 @@ fn core_encodings_aggregate_consistency(#[case] array: ArrayRef) -> VortexResult
     let sliced = array.slice(1..array.len() - 1)?;
     test_slice_aggregate_consistency(&sliced, &mut ctx);
 
-    let mask = Mask::from_iter((0..array.len()).map(|i| i % 2 == 0));
+    // Drop every third row. The filtered array keeps at least five rows, because the consistency
+    // check skips shorter inputs.
+    let mask = Mask::from_iter((0..array.len()).map(|i| i % 3 != 2));
     let filtered = array.filter(mask)?;
+    assert!(
+        filtered.len() >= 5,
+        "filtered fixture has {} rows, so the consistency check would skip it",
+        filtered.len()
+    );
     test_slice_aggregate_consistency(&filtered, &mut ctx);
     Ok(())
 }
