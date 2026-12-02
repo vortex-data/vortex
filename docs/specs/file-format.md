@@ -98,17 +98,31 @@ shared or fetched from an external source.
 
 ## Encryption
 
-Vortex files support modular encryption, which operates on whole segments: data segments, and the `DType`, layout,
-statistics, footer, and user metadata segments referenced by the postscript. The postscript always remains in plaintext.
+Vortex files support modular encryption, which operates on whole segments. It has two parts:
+
+- **File level.** The footer key encrypts the `DType`, layout, statistics, footer, and user metadata segments that the
+  postscript references. The postscript always remains in plaintext.
+- **Layout level.** A `vortex.encrypted` layout encrypts the data segments of its child's subtree with one key. The
+  writer inserts these layouts: with encryption, the root layout is a `vortex.encrypted` layout of the footer key.
+
+Encryption is described as follows:
 
 - Each `PostscriptSegment` carries its `EncryptionSpec` inline, so the footer can be decrypted without a prior lookup.
-  Segments protected by the same key reference a single `EncryptionSpec` table, so key metadata is stored once per key.
-- Each `SegmentSpec` stores an index into the footer's `encryption_specs`. Index 0 always denotes a plaintext segment,
-  so files written before encryption existed remain valid. Index 1 holds the footer key.
+- The footer's `encryption_specs` lists the spec of each key that encrypts data segments, the footer key's first. It is
+  empty if the file is not encrypted. Key metadata is thus stored once per key.
+- A `vortex.encrypted` layout has one child, with the same data type and row count, and owns no segments. Its metadata
+  is a protobuf message whose field 1, `spec`, a `uint32`, is the index of its key's spec in `encryption_specs`. The
+  default, 0, is the footer key. Readers ignore children after the first.
+- Readers decrypt the data segments of a `vortex.encrypted` layout's subtree as they read them, with the layout's key.
+  A `vortex.encrypted` layout nested in another one decrypts the segments of its own subtree with its own key: each data
+  segment is encrypted once, with the key of the nearest `vortex.encrypted` layout above it.
+- `SegmentSpec` stores no encryption, so files written before encryption existed remain valid.
+- The `vortex.encrypted` layout belongs to the `unstable` edition, so writers must enable that edition.
 - The postscript itself is not authenticated, so readers configured for decryption reject an encrypted file whose
   `DType`, layout, statistics, or footer segment is not encrypted with the footer key's spec, or whose user metadata
-  segment uses a spec the footer does not list. Otherwise an attacker could strip the protection of these segments and
-  forge their content.
+  segment is not encrypted with the footer key's spec. Otherwise an attacker could strip the protection of these
+  segments and forge their content. The footer, which is authenticated, records the `vortex.encrypted` layouts, so an
+  attacker cannot remove the encryption of data segments either.
 - Keys are never stored in the file. The opaque `key_metadata` of an `EncryptionSpec` identifies the key to the
   reader, for example by a key management service key id.
 - AES-128, AES-192, and AES-256 are supported, selected by the length of the key.

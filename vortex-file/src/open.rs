@@ -34,6 +34,7 @@ use crate::MAX_POSTSCRIPT_SIZE;
 use crate::VortexFile;
 use crate::encryption::CipherResolver;
 use crate::encryption::FileDecryption;
+use crate::encryption::LayoutDecryption;
 use crate::footer::Footer;
 use crate::segments::BufferSegmentSource;
 use crate::segments::DecryptingSegmentSource;
@@ -292,7 +293,7 @@ impl VortexOpenOptions {
         };
         footer.validate_file_size(buffer.len() as u64)?;
 
-        let segment_source = DecryptingSegmentSource::wrap(
+        let segment_source = DecryptingSegmentSource::wrap_metadata(
             Arc::new(BufferSegmentSource::new(buffer, footer.segment_locations())),
             &footer,
             &resolver,
@@ -302,7 +303,12 @@ impl VortexOpenOptions {
         } else {
             Arc::new(HashMap::new())
         };
+        let decryption = layout_decryption(&footer, resolver, None);
         let file = VortexFile::new(footer, segment_source, opts.session).with_metadata(metadata);
+        let file = match decryption {
+            Some(decryption) => file.with_decryption(decryption),
+            None => file,
+        };
         Ok(if cache_layout_reader {
             file.with_caching()
         } else {
@@ -351,45 +357,31 @@ impl VortexOpenOptions {
             metrics,
         ));
 
-        // Segments are decrypted after they leave the cache, so that it only holds ciphertext,
-        // unless the decryption asks for a plaintext cache. Then they are decrypted before,
-        // including the segments covered by the initial read.
-        let cache_plaintext = self
-            .decryption
-            .as_ref()
-            .is_some_and(|decryption| decryption.cache_plaintext);
-        let decrypting = if cache_plaintext {
-            DecryptingSegmentSource::new(Arc::clone(&file_source), &footer, &resolver)?
-        } else {
-            None
-        };
-        // A plaintext cache keeps its entries apart from the ciphertext entries, because opens of
-        // the same file with the other cache mode can share the cache.
-        let segment_cache: Arc<dyn SegmentCache> = if decrypting.is_some() {
-            Arc::new(PlaintextSegmentCache::new(segment_cache))
-        } else {
-            segment_cache
-        };
-
-        let (file_source, initial_segments) = match decrypting {
-            Some(decrypting) => {
-                let mut decrypted = HashMap::with_capacity(initial_segments.len());
-                for (id, buffer) in initial_segments {
-                    if let Some(buffer) = decrypting.decrypt_initial(id, buffer).await {
-                        decrypted.insert(id, buffer);
-                    }
-                }
-                (Arc::new(decrypting) as Arc<dyn SegmentSource>, decrypted)
-            }
-            // Either the cache holds ciphertext, or the file is not encrypted.
-            None => (file_source, initial_segments),
-        };
+        // Encrypted layouts decrypt their data segments after they leave the segment cache, so
+        // that it only holds ciphertext. With a plaintext cache, the layouts cache what they
+        // decrypt instead, and the file's own cache only serves the segments of the initial read.
+        let cache_plaintext = !footer.encryption_specs().is_empty()
+            && self
+                .decryption
+                .as_ref()
+                .is_some_and(|decryption| decryption.cache_plaintext);
+        let (segment_cache, plaintext_cache): (_, Option<Arc<dyn SegmentCache>>) =
+            if cache_plaintext {
+                // The cache keeps the plaintext apart from the ciphertext, because opens of the
+                // same file with the other cache mode can share it.
+                (
+                    Arc::new(NoOpSegmentCache) as Arc<dyn SegmentCache>,
+                    Some(Arc::new(PlaintextSegmentCache::new(segment_cache))),
+                )
+            } else {
+                (segment_cache, None)
+            };
 
         // With a segment cache, also store the segments that the footer read covered, so that a
         // later open given this footer finds them there, instead of reading them again. Keep them
         // in the initial map too: the cache can evict them, or not admit them at all, and the
         // buffers are shared, not copied.
-        if self.segment_cache.is_some() {
+        if self.segment_cache.is_some() && plaintext_cache.is_none() {
             for (id, buffer) in &initial_segments {
                 segment_cache.put(*id, buffer.clone()).await?;
             }
@@ -405,21 +397,24 @@ impl VortexOpenOptions {
         ));
 
         // Wrap up the segment source to first resolve segments from the initial read cache.
-        let segment_source: Arc<dyn SegmentSource> =
-            Arc::new(SegmentCacheSourceAdapter::new(segment_cache, file_source));
-        let segment_source = if cache_plaintext {
-            segment_source
-        } else {
-            DecryptingSegmentSource::wrap(segment_source, &footer, &resolver)?
-        };
+        let segment_source = DecryptingSegmentSource::wrap_metadata(
+            Arc::new(SegmentCacheSourceAdapter::new(segment_cache, file_source)),
+            &footer,
+            &resolver,
+        )?;
 
         let metadata = if self.include_metadata {
             resolve_metadata(&footer, Arc::clone(&segment_source)).await?
         } else {
             Arc::new(HashMap::new())
         };
+        let decryption = layout_decryption(&footer, resolver, plaintext_cache);
         let file =
             VortexFile::new(footer, segment_source, self.session.clone()).with_metadata(metadata);
+        let file = match decryption {
+            Some(decryption) => file.with_decryption(decryption),
+            None => file,
+        };
         Ok(if self.cache_layout_reader {
             file.with_caching()
         } else {
@@ -530,6 +525,17 @@ impl VortexOpenOptions {
 
         Ok(initial_read_segments)
     }
+}
+
+/// How the encrypted layouts of a file with `footer` decrypt their data segments, or `None` if the
+/// file is not encrypted.
+fn layout_decryption(
+    footer: &Footer,
+    resolver: Arc<CipherResolver>,
+    plaintext_cache: Option<Arc<dyn SegmentCache>>,
+) -> Option<LayoutDecryption> {
+    (!footer.encryption_specs().is_empty())
+        .then(|| LayoutDecryption::new(resolver, plaintext_cache))
 }
 
 async fn resolve_metadata(
@@ -918,7 +924,6 @@ mod tests {
             offset: 0,
             length: 1024,
             alignment: Alignment::none(),
-            encryption: 0,
         }]);
         let bad_footer = Footer::new(
             Arc::clone(footer.layout()),

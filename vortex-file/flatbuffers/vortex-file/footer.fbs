@@ -125,9 +125,9 @@ table Footer {
     segment_specs: [SegmentSpec];
     // Dictionary-encoded compress specs, up to u3::MAX (8).
     compression_specs: [CompressionSpec];
-    // Dictionary-encoded encryption specs, up to u16::MAX, indexed by `SegmentSpec::encryption`.
-    // When present, the first entry must use `EncryptionAlgorithm::None`, so that index 0 always
-    // denotes a plaintext segment. When absent, every segment must use index 0.
+    // Dictionary-encoded encryption specs, up to u16::MAX, of the keys that encrypt data segments.
+    // `vortex.encrypted` layouts refer to them by index. When present, the first entry is the
+    // spec of the footer key. When absent, the file is not encrypted.
     encryption_specs: [EncryptionSpec];
 }
 
@@ -155,10 +155,11 @@ struct SegmentSpec {
     length: uint32;
     /// Base-2 exponent of the alignment of the segment.
     alignment_exponent: uint8;
-    /// Reserved for future use as a pointer into `Footer::compression_specs`.
+    // These two fields are reserved for future use and act as pointers
+    // into `FileLayout::compression_schemes` and `FileLayout::encryption_schemes`
+    // respectively. They are not used in the current version of the file format.
     _compression: uint8;
-    /// Index into `Footer::encryption_specs`. Index 0 always denotes a plaintext segment.
-    encryption: uint16;
+    _encryption: uint16;
 }
 
 enum CompressionScheme: uint8 {

@@ -40,6 +40,7 @@ use crate::Footer;
 use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
 use crate::WriteOptionsSessionExt;
+use crate::WriteStrategyBuilder;
 use crate::flatbuffers::footer as fb;
 use crate::footer::postscript::Postscript;
 use crate::footer::postscript::PostscriptSegment;
@@ -210,6 +211,53 @@ async fn roundtrip() -> VortexResult<()> {
     assert_reads_all(&file).await
 }
 
+/// The writer wraps the layout of any strategy in a `vortex.encrypted` layout of the footer key.
+#[rstest]
+#[case::default_strategy(false)]
+#[case::custom_strategy(true)]
+#[tokio::test]
+async fn writer_inserts_encrypted_layout(#[case] custom_strategy: bool) -> VortexResult<()> {
+    let mut options = SESSION
+        .write_options()
+        .with_encryption(FileEncryption::new(footer_key()));
+    if custom_strategy {
+        options = options.with_strategy(WriteStrategyBuilder::from_session(&SESSION).build());
+    }
+    let mut buf = ByteBufferMut::empty();
+    options.write(&mut buf, array()?.to_array_stream()).await?;
+    let file = open(buf.freeze(), Some(decryption()))?;
+
+    let root = file.footer().layout();
+    assert_eq!(root.encoding_id().as_str(), ENCRYPTED_LAYOUT_ID);
+    assert_eq!(
+        root.as_opt::<Encrypted>()
+            .vortex_expect("encrypted root")
+            .spec,
+        0
+    );
+    assert_reads_all(&file).await
+}
+
+/// The encrypted layout decrypts with the keys of the file it was read from, so its reader fails
+/// outside of a [`VortexFile`].
+#[tokio::test]
+async fn encrypted_layout_requires_its_file() -> VortexResult<()> {
+    let file = open(
+        write(Some(FileEncryption::new(footer_key()))).await?,
+        Some(decryption()),
+    )?;
+    expect_err(
+        file.footer().layout().new_reader(
+            "".into(),
+            file.segment_source(),
+            &SESSION,
+            &Default::default(),
+        ),
+        "can only be read through a VortexFile",
+    );
+    Ok(())
+}
+
 /// A segment cache recording what it holds.
 #[derive(Default)]
 struct RecordingCache {
@@ -362,7 +410,6 @@ async fn key_lengths_roundtrip(#[case] key_len: usize) -> VortexResult<()> {
         file.footer()
             .encryption_specs()
             .iter()
-            .skip(1)
             .all(|spec| spec.algorithm() == EncryptionAlgorithm::AesGcm)
     );
     assert_reads_all(&file).await
@@ -476,7 +523,6 @@ async fn aad_prefix() -> VortexResult<()> {
         file.footer()
             .encryption_specs()
             .iter()
-            .skip(1)
             .all(|spec| spec.requires_aad_prefix())
     );
     assert_reads_all(&file).await?;
@@ -587,7 +633,7 @@ async fn rejects_stripped_metadata_encryption() -> VortexResult<()> {
     Ok(())
 }
 
-/// A forged plaintext file that lists two empty encryption specs must not bypass required
+/// A forged plaintext file that lists plaintext encryption specs must not bypass required
 /// decryption.
 #[tokio::test]
 async fn rejects_plaintext_footer_with_empty_encryption_specs() -> VortexResult<()> {
@@ -662,7 +708,7 @@ async fn rejects_plaintext_footer_with_empty_encryption_specs() -> VortexResult<
             .open_options()
             .with_decryption(decryption())
             .open_buffer(forged.freeze()),
-        "footer key",
+        "must encrypt",
     );
     Ok(())
 }

@@ -300,7 +300,7 @@ pub async fn open_cached(
         let file = options.open(source).await?;
         let specs_len = file.footer().encryption_specs().len();
         let cacheable = if is_encrypted_key {
-            specs_len == 2
+            specs_len == 1
         } else {
             specs_len == 0
         };
