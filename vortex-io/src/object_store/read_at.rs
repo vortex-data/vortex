@@ -34,6 +34,7 @@ use crate::CoalesceConfig;
 use crate::ReadAtRequest;
 use crate::ReadAtStream;
 use crate::VortexReadAt;
+use crate::filesystem::FileGeneration;
 use crate::runtime::Handle;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::std_file::read_exact_at;
@@ -217,6 +218,16 @@ impl VortexReadAt for ObjectStoreReadAt {
                 .await
                 .map(|h| h.size)
                 .map_err(VortexError::from)
+        }
+        .boxed()
+    }
+
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        let store = Arc::clone(&self.store);
+        let path = self.path.clone();
+        async move {
+            let meta = store.head(&path).await.map_err(VortexError::from)?;
+            Ok(Some(FileGeneration::from_object_meta(&meta)))
         }
         .boxed()
     }

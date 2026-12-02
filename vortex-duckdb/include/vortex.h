@@ -70,7 +70,8 @@ duckdb_vx_data duckdb_reader_bind(const void *first_file,
                                   duckdb_vx_error *error_out);
 
 extern
-duckdb_vx_data duckdb_reader_open(const char *file_path,
+duckdb_vx_data duckdb_reader_open(const void *bind,
+                                  const char *file_path,
                                   size_t file_path_len,
                                   duckdb_vx_error *error);
 
@@ -84,11 +85,13 @@ bool duckdb_reader_get_statistics(const void *file,
 extern bool duckdb_table_function_can_get_partition_stats(const void *bind);
 
 extern
-duckdb_vx_data duckdb_footer_get_cached(void *bind,
-                                        const char *path,
-                                        size_t len,
-                                        uint64_t *row_count_out,
-                                        duckdb_vx_error *error);
+bool duckdb_footers_get_cached(void *bind,
+                               const char *const *paths,
+                               const size_t *path_lens,
+                               size_t count,
+                               uint64_t *row_counts_out,
+                               duckdb_vx_data *footers_out,
+                               duckdb_vx_error *error);
 
 extern
 bool duckdb_footer_get_statistics(const void *footer,

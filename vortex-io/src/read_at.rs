@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::future;
 use futures::future::BoxFuture;
 use futures::stream;
 use futures::stream::BoxStream;
@@ -29,6 +30,8 @@ use vortex_metrics::Label;
 use vortex_metrics::MetricBuilder;
 use vortex_metrics::MetricsRegistry;
 use vortex_metrics::Timer;
+
+use crate::filesystem::FileGeneration;
 
 /// Configuration for coalescing nearby I/O requests into single operations.
 #[derive(Clone, Copy, Debug)]
@@ -196,6 +199,16 @@ pub trait VortexReadAt: Send + Sync + 'static {
     /// Asynchronously get the number of bytes of the underlying source.
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>>;
 
+    /// Asynchronously get the [`FileGeneration`] of the underlying source, which cross-file
+    /// caches use to detect a file that was replaced at the same path.
+    ///
+    /// Defaults to `None`, for sources that cannot change or whose callers supply a key that
+    /// already identifies their contents. A generation that holds a size lets the caller skip a
+    /// separate [`VortexReadAt::size`] request.
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        future::ready(Ok(None)).boxed()
+    }
+
     /// Request an asynchronous positional read. Results will be returned as a [`BufferHandle`].
     ///
     /// If the reader does not have the requested number of bytes, the returned Future will complete
@@ -248,6 +261,10 @@ impl VortexReadAt for Arc<dyn VortexReadAt> {
         self.as_ref().size()
     }
 
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        self.as_ref().generation()
+    }
+
     fn read_at(
         &self,
         offset: u64,
@@ -281,6 +298,10 @@ impl<R: VortexReadAt> VortexReadAt for Arc<R> {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         self.as_ref().size()
+    }
+
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        self.as_ref().generation()
     }
 
     fn read_at(
@@ -450,6 +471,10 @@ impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         self.read.size()
+    }
+
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        self.read.generation()
     }
 
     fn read_at(

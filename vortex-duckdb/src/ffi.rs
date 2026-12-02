@@ -8,6 +8,7 @@ use std::ptr;
 
 use num_traits::AsPrimitive;
 use vortex::error::VortexExpect;
+use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::file::Footer;
 
@@ -40,7 +41,7 @@ use crate::duckdb::try_or;
 use crate::duckdb::try_or_null;
 use crate::file_reader::OpenFileReader;
 use crate::file_reader::can_get_partition_stats;
-use crate::file_reader::footer_get_cached;
+use crate::file_reader::footers_get_cached;
 use crate::file_reader::footer_get_statistics;
 use crate::file_reader::reader_bind;
 use crate::file_reader::reader_get_progress_in_file;
@@ -233,15 +234,18 @@ pub unsafe extern "C-unwind" fn duckdb_reader_bind(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_reader_open(
+    bind: *const c_void,
     file_path: *const c_char,
     file_path_len: usize,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
+    // `bind` is null for the file that the bind reads its schema from.
+    let bind = unsafe { bind.cast::<BindState>().as_ref() };
     let path = unsafe { std::slice::from_raw_parts(file_path.cast::<u8>(), file_path_len) };
 
     try_or_null(error, || {
         let path = str::from_utf8(path).map_err(|_| vortex_err!("invalid utf-8"))?;
-        let file = reader_open(path)?;
+        let file = reader_open(bind, path)?;
         Ok(Data::from(Box::new(file)).as_ptr())
     })
 }
@@ -281,25 +285,53 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_can_get_partition_stats(
     can_get_partition_stats(bind)
 }
 
+/// Looks up the cached footers of all `count` files of a scan.
+///
+/// Returns true, and writes a footer and its row count for each file, only when every footer is
+/// cached. Otherwise it returns false and writes nothing.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn duckdb_footer_get_cached(
+pub unsafe extern "C-unwind" fn duckdb_footers_get_cached(
     bind: *mut c_void,
-    path: *const c_char,
-    len: usize,
-    row_count_out: *mut u64,
+    paths: *const *const c_char,
+    path_lens: *const usize,
+    count: usize,
+    row_counts_out: *mut u64,
+    footers_out: *mut cpp::duckdb_vx_data,
     error: *mut cpp::duckdb_vx_error,
-) -> cpp::duckdb_vx_data {
+) -> bool {
     let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
-    let path = unsafe { std::slice::from_raw_parts(path.cast::<u8>(), len) };
-    try_or_null(error, || {
-        let path = str::from_utf8(path).map_err(|_| vortex_err!("invalid utf-8"))?;
-        Ok(match footer_get_cached(bind, path)? {
-            Some(footer) => {
-                unsafe { *row_count_out = footer.row_count() };
-                Data::from(Box::new(footer)).as_ptr()
+    let (paths, path_lens) = if count == 0 {
+        (&[][..], &[][..])
+    } else {
+        unsafe {
+            (
+                std::slice::from_raw_parts(paths, count),
+                std::slice::from_raw_parts(path_lens, count),
+            )
+        }
+    };
+
+    try_or(error, || {
+        let paths = paths
+            .iter()
+            .zip(path_lens)
+            .map(|(&path, &len)| {
+                let path = unsafe { std::slice::from_raw_parts(path.cast::<u8>(), len) };
+                str::from_utf8(path).map_err(|_| vortex_err!("invalid utf-8"))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+
+        let Some(footers) = footers_get_cached(bind, &paths)? else {
+            return Ok(false);
+        };
+
+        for (i, footer) in footers.into_iter().enumerate() {
+            unsafe {
+                *row_counts_out.add(i) = footer.row_count();
+                *footers_out.add(i) = Data::from(Box::new(footer)).as_ptr();
             }
-            None => ptr::null_mut(),
-        })
+        }
+        Ok(true)
     })
 }
 

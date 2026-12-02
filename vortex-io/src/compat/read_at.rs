@@ -16,6 +16,7 @@ use crate::ReadAtRequest;
 use crate::ReadAtStream;
 use crate::VortexReadAt;
 use crate::compat::Compat;
+use crate::filesystem::FileGeneration;
 
 /// Compatibility adapter for `VortexReadAt` implementations that are based on Tokio.
 #[deny(clippy::missing_trait_methods)]
@@ -38,6 +39,10 @@ impl<R: VortexReadAt> VortexReadAt for Compat<R> {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         Compat::new(self.inner().size()).boxed()
+    }
+
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        Compat::new(self.inner().generation()).boxed()
     }
 
     fn read_at(

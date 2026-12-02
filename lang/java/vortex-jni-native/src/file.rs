@@ -169,23 +169,9 @@ fn open_uri_file(
     let properties = extract_properties(env, options)?;
 
     let (fs, path) = object_store_fs(&url, &properties, session.handle())?;
-    let (listing, source) = RUNTIME.block_on(async {
-        let listing = fs.head(&path).await?;
-        let source = fs.open_read(&path).await?;
-        VortexResult::Ok((listing, source))
-    })?;
-    let generation = listing.and_then(|l| {
-        l.generation
-            .or_else(|| l.size.map(FileGeneration::from_size))
-    });
+    let source = RUNTIME.block_on(async { fs.open_read(&path).await })?;
 
-    Ok(open_file(
-        session,
-        source,
-        &path,
-        generation,
-        include_metadata,
-    )?)
+    Ok(open_file(session, source, &path, None, include_metadata)?)
 }
 
 /// Open a Vortex file through a caller-provided `dev.vortex.io.NativeReadable`, so no native

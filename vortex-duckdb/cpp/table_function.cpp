@@ -194,27 +194,45 @@ static vector<PartitionStatistics> get_partition_stats(ClientContext &, GetParti
     }
 
     vector<OpenFileInfo> files = bind_data.file_list->GetAllFiles();
+    vector<const char *> paths(files.size());
+    vector<size_t> path_lens(files.size());
+    for (size_t i = 0; i < files.size(); ++i) {
+        paths[i] = files[i].path.data();
+        path_lens[i] = files[i].path.size();
+    }
+
+    vector<uint64_t> counts(files.size());
+    vector<duckdb_vx_data> footers(files.size(), nullptr);
+    duckdb_vx_error error = nullptr;
+    const bool found = duckdb_footers_get_cached(ffi_bind,
+                                                 paths.data(),
+                                                 path_lens.data(),
+                                                 files.size(),
+                                                 counts.data(),
+                                                 footers.data(),
+                                                 &error);
+    vector<unique_ptr<CData>> owned_footers;
+    owned_footers.reserve(footers.size());
+    for (duckdb_vx_data footer : footers) {
+        owned_footers.emplace_back(reinterpret_cast<CData *>(footer));
+    }
+    if (error) {
+        throw BinderException(IntoErrString(error));
+    }
+    if (!found) {
+        return {};
+    }
+
     vector<PartitionStatistics> result(files.size());
     idx_t row_start = 0;
-    uint64_t count = 0;
-    duckdb_vx_error error = nullptr;
     for (size_t i = 0; i < files.size(); ++i) {
-        const std::string_view path = files[i].path;
-        duckdb_vx_data raw = duckdb_footer_get_cached(ffi_bind, path.data(), path.size(), &count, &error);
-        unique_ptr<CData> cdata(reinterpret_cast<CData *>(raw));
-        if (error) {
-            throw BinderException(IntoErrString(error));
-        }
-        if (!cdata) {
-            return {};
-        }
-
         PartitionStatistics &stats = result[i];
         stats.row_start = row_start;
-        stats.count = count;
+        stats.count = counts[i];
         stats.count_type = CountType::COUNT_EXACT;
-        row_start += count;
-        stats.partition_row_group = make_shared_ptr<VortexRowGroup>(std::move(cdata), bind_data.columns);
+        row_start += counts[i];
+        stats.partition_row_group =
+            make_shared_ptr<VortexRowGroup>(std::move(owned_footers[i]), bind_data.columns);
     }
     return result;
 }

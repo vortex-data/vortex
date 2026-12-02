@@ -11,6 +11,7 @@ use vortex::error::VortexResult;
 use vortex::io::CacheScope;
 use vortex::io::CoalesceConfig;
 use vortex::io::VortexReadAt;
+use vortex::io::filesystem::FileGeneration;
 
 use crate::stream::VortexCudaStream;
 use crate::stream::await_stream_callback;
@@ -47,6 +48,10 @@ impl<T: VortexReadAt + Clone> VortexReadAt for CopyDeviceReadAt<T> {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         self.read.size()
+    }
+
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        self.read.generation()
     }
 
     fn read_at(

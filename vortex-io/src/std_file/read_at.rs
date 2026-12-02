@@ -110,11 +110,6 @@ impl FileReadAt {
             allocator,
         }
     }
-
-    /// Returns the [`FileGeneration`] of the open file handle via `fstat`.
-    pub fn generation(&self) -> VortexResult<FileGeneration> {
-        Ok(FileGeneration::from_std_metadata(&self.file.metadata()?))
-    }
 }
 
 impl VortexReadAt for FileReadAt {
@@ -139,6 +134,17 @@ impl VortexReadAt for FileReadAt {
         async move {
             let metadata = file.metadata()?;
             Ok(metadata.len())
+        }
+        .boxed()
+    }
+
+    /// Reads the generation of the open file handle, so a path that was replaced after the open
+    /// cannot give the generation of a different file.
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        let file = Arc::clone(&self.file);
+        async move {
+            let metadata = file.metadata()?;
+            Ok(Some(FileGeneration::from_std_metadata(&metadata)))
         }
         .boxed()
     }
