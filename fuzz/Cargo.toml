@@ -104,14 +104,6 @@ required-features = ["native"]
 [[bin]]
 bench = false
 doc = false
-name = "file_io"
-path = "fuzz_targets/file_io.rs"
-test = false
-required-features = ["native"]
-
-[[bin]]
-bench = false
-doc = false
 name = "file_corruption"
 path = "fuzz_targets/file_corruption.rs"
 test = false

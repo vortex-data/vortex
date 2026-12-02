@@ -16,6 +16,7 @@ use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
+use vortex::functions::variant_get::VariantPath;
 use vortex_array::ArrayRef;
 use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
@@ -28,17 +29,21 @@ use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::VortexFile;
+use vortex_file::VortexWriteOptions;
+use vortex_file::WriteOptionsSessionExt;
 
 use crate::RUNTIME;
 use crate::SESSION;
 use crate::file::file_input;
 use crate::file::has_duplicate_field_names;
+use crate::variant::VariantRow;
 
 pub fn run_file_scan_expr<I: Iterator<Item = VortexResult<ArrayRef>>>(
     data: &[u8],
@@ -56,7 +61,7 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
     scan: impl Fn(&VortexFile, BoundExpression, Option<BoundExpression>) -> VortexResult<I>,
 ) -> VortexResult<bool> {
     let slots = u.bytes(usize::min(u.len() / 2, 4096)).unwrap_or_default();
-    let Ok((array, write_settings)) = file_input(&mut u) else {
+    let Ok((array, write_options)) = input(&mut u) else {
         return Ok(false);
     };
     let dtype = array.dtype();
@@ -65,8 +70,7 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
     }
 
     let mut buffer = Vec::new();
-    write_settings
-        .write_options()
+    write_options
         .blocking(&*RUNTIME)
         .write(&mut buffer, array.to_array_iterator())?;
     let file = SESSION.open_options().open_buffer(buffer)?;
@@ -95,6 +99,15 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
     Ok(true)
 }
 
+fn input(u: &mut Unstructured<'_>) -> AResult<(ArrayRef, VortexWriteOptions)> {
+    if u.peek_bytes(1) == Some(&[VARIANT_PREFIX]) {
+        u.bytes(1)?;
+        return Ok((VariantRow::file_array(u)?, SESSION.write_options()));
+    }
+    let (array, write_settings) = file_input(u)?;
+    Ok((array, write_settings.write_options()))
+}
+
 fn leaves(scope: &DType) -> Vec<BoundExpression> {
     let mut leaves = vec![BoundExpression::new_root(scope.clone())];
     let mut index = 0;
@@ -120,14 +133,42 @@ fn get_projection_filter(
 ) -> AResult<(BoundExpression, Option<BoundExpression>)> {
     let goal = root.any();
     let projection = build(root.child(), &goal)?;
-    let filter = (root.below(4) != 0).then(|| build(root.child(), &BOOL));
+    let filter = (root.below(4) != 0).then(|| filter(&mut root));
     Ok((projection, filter.transpose()?))
 }
 
+fn filter(root: &mut Node<'_>) -> AResult<BoundExpression> {
+    let mut filter = build(root.child(), &BOOL)?;
+    for _ in 0..FILTER_RETRIES {
+        if !folds(&filter) {
+            break;
+        }
+        filter = build(root.child(), &BOOL)?;
+    }
+    Ok(filter)
+}
+
+fn folds(expr: &BoundExpression) -> bool {
+    let optimized = expr.optimize_recursive();
+    optimized.is_ok_and(|optimized| optimized.is::<Literal>())
+}
+
 fn build(mut node: Node<'_>, goal: &DType) -> AResult<BoundExpression> {
-    if node.depth > 0 && node.below(4) != 0 {
-        let rules = [rules(goal), COMMON_RULES].concat();
-        let (shape, args) = node.pick(&rules)(&mut node, goal);
+    let matching = node
+        .leaves
+        .iter()
+        .filter(|leaf| leaf.dtype().eq_ignore_nullability(goal))
+        .collect_vec();
+    let column = if matching.is_empty() { 0 } else { COLUMN };
+    let variant = node.leaves.iter().any(|leaf| leaf.dtype().is_variant());
+    let variant_rules = if variant { VARIANT_RULES } else { &[] };
+    let rules = [rules(goal), COMMON_RULES, variant_rules].concat();
+    let depth = node.depth;
+    let rule_weights = rules.iter().map(|(weight, _)| weight * u32::from(depth > 0));
+    let weights = [LITERAL, column].into_iter().chain(rule_weights);
+    let choice = node.weighted(&weights.collect_vec());
+    if let Some((_, rule)) = choice.checked_sub(2).map(|index| rules[index]) {
+        let (shape, args) = rule(&mut node, goal);
         if supports(&shape, &args) {
             let children = args.iter().map(|arg| node.arg(arg));
             if let Some(expr) = call(&shape, children.collect::<AResult<_>>()?) {
@@ -135,12 +176,7 @@ fn build(mut node: Node<'_>, goal: &DType) -> AResult<BoundExpression> {
             }
         }
     }
-    let matching = node
-        .leaves
-        .iter()
-        .filter(|leaf| leaf.dtype().eq_ignore_nullability(goal))
-        .collect_vec();
-    if !matching.is_empty() && node.below(4) != 0 {
+    if choice == 1 || choice > 1 && node.weighted(&[LITERAL, column]) == 1 {
         return Ok(node.pick(&matching).clone());
     }
     let literal = vx::lit(node.draw(|u| random_scalar(u, goal))?);
@@ -169,6 +205,10 @@ const MAX_DEPTH: usize = 6;
 const SCANS: usize = 16;
 const SLOT_BYTES: usize = 4;
 const BRANCHING: u64 = 4;
+const FILTER_RETRIES: usize = 3;
+const VARIANT_PREFIX: u8 = 0xff;
+const LITERAL: u32 = 40;
+const COLUMN: u32 = 60;
 const BOOL: DType = DType::Bool(Nullability::Nullable);
 const MASK: DType = DType::Bool(Nullability::NonNullable);
 const UTF8: DType = DType::Utf8(Nullability::Nullable);
@@ -176,51 +216,61 @@ const SIZES: [Option<u32>; 4] = [None, Some(0), Some(1), Some(2)];
 const FLOATS: [PType; 3] = [PType::F16, PType::F32, PType::F64];
 
 type Call = (Expression, Vec<DType>);
-type Rule = fn(&mut Node<'_>, &DType) -> Call;
+type Rule = (u32, fn(&mut Node<'_>, &DType) -> Call);
 
 const BOOL_RULES: &[Rule] = &[
-    |_, goal| (vx::not(hole()), vec![goal.clone()]),
-    null_test,
-    logic,
-    compare,
-    between,
-    |_, _| (vx::like(hole(), hole()), vec![UTF8, UTF8]),
-    |_, _| (vx::ilike(hole(), hole()), vec![UTF8, UTF8]),
-    |_, _| (vx::not_like(hole(), hole()), vec![UTF8, UTF8]),
-    |_, _| (vx::not_ilike(hole(), hole()), vec![UTF8, UTF8]),
-    is_nan,
-    list_contains,
+    (30, |_, goal| (vx::not(hole()), vec![goal.clone()])),
+    (20, null_test),
+    (15, logic),
+    (35, compare),
+    (20, between),
+    (5, |_, _| (vx::like(hole(), hole()), vec![UTF8, UTF8])),
+    (5, |_, _| (vx::ilike(hole(), hole()), vec![UTF8, UTF8])),
+    (5, |_, _| (vx::not_like(hole(), hole()), vec![UTF8, UTF8])),
+    (5, |_, _| (vx::not_ilike(hole(), hole()), vec![UTF8, UTF8])),
+    (5, is_nan),
+    (15, list_contains),
 ];
 const COMMON_RULES: &[Rule] = &[
-    |_, goal| (vx::fill_null(hole(), hole()), vec![goal.clone(); 2]),
-    |_, goal| (vx::mask(hole(), hole()), vec![goal.clone(), MASK]),
-    |_, goal| {
+    (15, |_, goal| {
+        (vx::fill_null(hole(), hole()), vec![goal.clone(); 2])
+    }),
+    (5, |_, goal| {
+        (vx::mask(hole(), hole()), vec![goal.clone(), MASK])
+    }),
+    (10, |_, goal| {
         let shape = vx::case_when_no_else(hole(), hole());
         (shape, vec![BOOL, goal.clone()])
-    },
-    |_, goal| {
+    }),
+    (20, |_, goal| {
         let shape = vx::zip_expr(hole(), hole(), hole());
         (shape, vec![goal.clone(), goal.clone(), BOOL])
-    },
-    |_, goal| {
+    }),
+    (10, |_, goal| {
         let shape = vx::case_when(hole(), hole(), hole());
         (shape, vec![BOOL, goal.clone(), goal.clone()])
-    },
-    cast,
+    }),
+    (10, cast),
 ];
+const VARIANT_RULES: &[Rule] = &[(20, variant_get)];
 
 fn rules(goal: &DType) -> &'static [Rule] {
     match goal {
         DType::Bool(_) => BOOL_RULES,
-        DType::Primitive(PType::U64, _) => &[numeric, list_sum, list_length, byte_length],
-        DType::Primitive(PType::I64, _) => &[numeric, list_sum, |_, _| {
+        DType::Primitive(PType::U64, _) => &[
+            (20, numeric),
+            (20, list_sum),
+            (20, list_length),
+            (20, byte_length),
+        ],
+        DType::Primitive(PType::I64, _) => &[(20, numeric), (30, list_sum), (30, |_, _| {
             (vx::strpos(hole(), hole()), vec![UTF8, UTF8])
-        }],
-        DType::Primitive(PType::F64, _) => &[numeric, list_sum],
-        DType::Primitive(..) => &[numeric],
-        DType::Decimal(..) if narrow(goal).is_some() => &[decimal_add],
-        DType::Utf8(_) => &[|_, goal| (vx::lower(hole()), vec![goal.clone()])],
-        DType::Struct(..) => &[pack, select],
+        })],
+        DType::Primitive(PType::F64, _) => &[(20, numeric), (60, list_sum)],
+        DType::Primitive(..) => &[(20, numeric)],
+        DType::Decimal(..) if narrow(goal).is_some() => &[(20, decimal_add)],
+        DType::Utf8(_) => &[(60, |_, goal| (vx::lower(hole()), vec![goal.clone()]))],
+        DType::Struct(..) => &[(30, pack), (10, select)],
         _ => &[],
     }
 }
@@ -278,6 +328,16 @@ impl<'a> Node<'a> {
         items[self.below(items.len())].clone()
     }
 
+    fn weighted(&mut self, weights: &[u32]) -> usize {
+        let mut point = self.rng.random_range(0..weights.iter().sum::<u32>());
+        let hit = |&weight: &u32| {
+            let hit = point < weight;
+            point = point.saturating_sub(weight);
+            hit
+        };
+        weights.iter().position(hit).unwrap_or_default()
+    }
+
     fn coin(&mut self) -> bool {
         self.below(2) == 0
     }
@@ -296,7 +356,7 @@ impl<'a> Node<'a> {
     }
 
     fn any(&mut self) -> DType {
-        if self.below(8) < 3
+        if self.below(8) == 0
             && let Ok(dtype) = self.draw(|u| u.arbitrary())
         {
             return dtype;
@@ -443,4 +503,15 @@ fn cast(node: &mut Node<'_>, goal: &DType) -> Call {
         return (vx::cast(hole(), to), vec![goal.clone()]);
     }
     (vx::cast(hole(), goal.clone()), vec![node.any()])
+}
+
+fn variant_get(node: &mut Node<'_>, goal: &DType) -> Call {
+    let path = match node.below(3) {
+        0 => VariantPath::root(),
+        1 => VariantPath::field(node.pick(&["a", "b", ""])),
+        _ => VariantPath::from_iter([node.rng.random_range(0..4u64).into()]),
+    };
+    let dtype = (!goal.is_variant()).then(|| goal.as_nullable());
+    let variant = DType::Variant(Nullability::Nullable);
+    (vx::variant_get(hole(), path, dtype), vec![variant])
 }
