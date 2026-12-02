@@ -306,7 +306,9 @@ fn test_nullable_mask_input(array: &ArrayRef, ctx: &mut ExecutionCtx) {
     let validity = Validity::from_iter(validity_values.clone());
     let nullable_mask = BoolArray::new(bool_array.to_bit_buffer(), validity);
 
-    let mask_array = nullable_mask.to_mask_fill_null_false(ctx);
+    let mask_array = nullable_mask
+        .to_mask_fill_null_false(ctx)
+        .vortex_expect("to_mask_fill_null_false should succeed in conformance test");
     let masked = array
         .clone()
         .mask((!&mask_array).into_array())

@@ -126,16 +126,17 @@ pub trait BoolArrayExt: TypedArrayRef<Bool> {
             .vortex_expect("cannot convert nullable boolean array to mask")
     }
 
-    fn to_mask_fill_null_false(&self, ctx: &mut ExecutionCtx) -> Mask {
-        let validity_mask = BoolArrayExt::validity(self)
-            .execute_mask(self.len(), ctx)
-            .vortex_expect("Failed to compute validity mask");
+    /// Convert to a [`Mask`] in which null elements are `false`.
+    ///
+    /// Fails if executing a lazy validity array fails.
+    fn to_mask_fill_null_false(&self, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
+        let validity_mask = BoolArrayExt::validity(self).execute_mask(self.len(), ctx)?;
         let buffer = match validity_mask {
             Mask::AllTrue(_) => self.to_bit_buffer(),
-            Mask::AllFalse(_) => return Mask::new_false(self.len()),
+            Mask::AllFalse(_) => return Ok(Mask::new_false(self.len())),
             Mask::Values(validity) => validity.bit_buffer() & self.to_bit_buffer(),
         };
-        Mask::from_buffer(buffer)
+        Ok(Mask::from_buffer(buffer))
     }
 }
 impl<T: TypedArrayRef<Bool>> BoolArrayExt for T {}

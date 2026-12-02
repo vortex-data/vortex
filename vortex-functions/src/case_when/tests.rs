@@ -721,6 +721,38 @@ fn selected_rows_do_not_execute_erroring_branches_or_later_conditions() -> Vorte
     Ok(())
 }
 
+/// `mask` keeps its mask argument as the lazy validity of its result, so executing a masked
+/// condition to a `BoolArray` defers the mask's computation. An overflow there must surface as an
+/// error from `CaseWhen`, not a panic.
+#[test]
+fn condition_validity_error_is_returned() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let overflowing_mask = buffer![i64::MIN, 0, 1]
+        .into_array()
+        .numeric(buffer![1i64, 1, 1].into_array(), NumericOperator::Sub)?
+        .compare(
+            ConstantArray::new(0i64, 3).into_array(),
+            CompareOperator::Gt,
+            CompareMode::TOTAL_ORDER,
+        )?;
+    let condition = BoolArray::from_iter([true, false, true])
+        .into_array()
+        .mask(overflowing_mask)?;
+
+    let case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: false,
+        }),
+        vec![condition, ConstantArray::new(1i32, 3).into_array()],
+    )?
+    .into_array();
+
+    let error = case.execute::<Canonical>(&mut ctx).unwrap_err();
+    assert!(error.to_string().contains("overflow"), "{error}");
+    Ok(())
+}
+
 #[rstest]
 #[case::with_else(true)]
 #[case::without_else(false)]
