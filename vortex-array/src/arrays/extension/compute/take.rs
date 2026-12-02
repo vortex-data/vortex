@@ -4,7 +4,6 @@
 use vortex_error::VortexResult;
 
 use crate::ArrayRef;
-use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
@@ -22,8 +21,7 @@ impl TakeExecute for Extension {
         let taken_storage = array
             .storage_array()
             .take(indices.clone())?
-            .execute::<Canonical>(ctx)?
-            .into_array();
+            .execute::<ArrayRef>(ctx)?;
 
         Ok(Some(
             ExtensionArray::new(
