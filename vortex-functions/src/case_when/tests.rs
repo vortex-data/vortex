@@ -46,11 +46,13 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
+use vortex_expr::cast;
 use vortex_expr::col;
 use vortex_expr::eq;
 use vortex_expr::gt;
 use vortex_expr::is_not_null;
 use vortex_expr::lit;
+use vortex_expr::mask;
 use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::root;
 use vortex_session::VortexSession;
@@ -718,6 +720,31 @@ fn selected_rows_do_not_execute_erroring_branches_or_later_conditions() -> Vorte
     )?
     .into_array();
     assert!(selected_error.execute::<Canonical>(&mut ctx).is_err());
+    Ok(())
+}
+
+/// `mask` attaches its mask child as lazy validity, so a mask that fails to execute (here a
+/// cast of nulls to non-nullable) only fails once CASE WHEN reads the condition's validity.
+/// That failure must surface as an error rather than a panic.
+#[test]
+fn condition_with_failing_lazy_validity_returns_error() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = BoolArray::from_iter([Some(true), None, Some(false)]).into_array();
+    let condition = mask(
+        is_not_null(root()),
+        cast(root(), DType::Bool(Nullability::NonNullable)),
+    );
+    let expr = case_when_no_else(condition, lit(1i32));
+
+    let Err(error) = input.apply(&expr)?.execute::<Canonical>(&mut ctx) else {
+        panic!("casting a null mask to non-nullable must fail");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("Cannot cast array with invalid values to non-nullable type"),
+        "{error}"
+    );
     Ok(())
 }
 

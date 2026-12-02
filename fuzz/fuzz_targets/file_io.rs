@@ -117,7 +117,9 @@ impl FileRoundTrip {
             let bool_mask_bool = bool_mask
                 .execute::<BoolArray>(&mut ctx)
                 .vortex_expect("execute bool");
-            let mask = bool_mask_bool.to_mask_fill_null_false(&mut ctx);
+            let mask = bool_mask_bool
+                .to_mask_fill_null_false(&mut ctx)
+                .vortex_expect("bool mask to mask");
             let filtered = array_data
                 .filter(mask)
                 .vortex_expect("filter operation should succeed in fuzz test");
