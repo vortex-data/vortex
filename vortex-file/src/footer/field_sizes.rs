@@ -343,40 +343,76 @@ mod tests {
             "the walk materializes no root child, so the test proves nothing"
         );
 
-        // `dyn_slot_without_caching` returns the child that the root caches, or a new child. So
-        // two calls return the same `Arc` only for a child that the root caches. Every layout
-        // below the root hangs off a root child, so a root that caches no child means that the
-        // footer keeps no layout below the root.
-        let caches_a_child = || -> VortexResult<bool> {
-            for slot in 0..root.nslots() {
-                if let (Some(first), Some(second)) = (
-                    root.dyn_slot_without_caching(slot)?,
-                    root.dyn_slot_without_caching(slot)?,
-                ) && Arc::ptr_eq(&first, &second)
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        };
-
+        // Every layout below the root hangs off a root child, so a root that caches no child
+        // means that the footer keeps no layout below the root.
         assert!(
-            !caches_a_child()?,
+            cached_slots(root)?.is_empty(),
             "a reopened footer already caches a child"
         );
         reopened.footer().compressed_field_sizes()?;
         assert!(
-            !caches_a_child()?,
+            cached_slots(root)?.is_empty(),
             "computing the field sizes left a child in the footer"
         );
 
         // `children` caches every root child, so the check must now find one.
         root.children()?;
         assert!(
-            caches_a_child()?,
+            !cached_slots(root)?.is_empty(),
             "the check missed the children that `children` cached"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn compressed_field_sizes_caches_nothing_below_a_cached_layout() -> VortexResult<()> {
+        let (_, bytes) = write_nested().await?;
+        let reopened = SESSION.open_options().open_buffer(bytes)?;
+        let root = reopened.footer().layout();
+
+        // A scan that reads `b` leaves its layout in the root's cache.
+        let b_slot = (0..root.nslots())
+            .find(|&slot| root.slot_type(slot) == Some(LayoutChildType::Field("b".into())))
+            .expect("the root has a field `b`");
+        let b = root.slot(b_slot)?.expect("the slot of `b` is present");
+        assert!(
+            (0..b.nslots())
+                .any(|slot| b.slot_type(slot).is_some()
+                    && b.dyn_leaf_slot_segment_ids(slot).is_none()),
+            "the walk materializes no child of `b`, so the test proves nothing"
+        );
+        assert_eq!(cached_slots(root)?, [b_slot]);
+        assert!(
+            cached_slots(&b)?.is_empty(),
+            "a new `b` already caches a child"
+        );
+
+        // The walk goes through the cached `b`, but caches no other root child and no child of `b`.
+        reopened.footer().compressed_field_sizes()?;
+        assert_eq!(cached_slots(root)?, [b_slot]);
+        assert!(
+            cached_slots(&b)?.is_empty(),
+            "computing the field sizes left a child of `b` in the footer"
+        );
+        Ok(())
+    }
+
+    /// Returns the slots whose child `layout` caches.
+    ///
+    /// `dyn_slot_without_caching` returns the cached child, or a new child. So two calls return the
+    /// same `Arc` only for a child that `layout` caches.
+    fn cached_slots(layout: &LayoutRef) -> VortexResult<Vec<usize>> {
+        let mut cached = Vec::new();
+        for slot in 0..layout.nslots() {
+            if let (Some(first), Some(second)) = (
+                layout.dyn_slot_without_caching(slot)?,
+                layout.dyn_slot_without_caching(slot)?,
+            ) && Arc::ptr_eq(&first, &second)
+            {
+                cached.push(slot);
+            }
+        }
+        Ok(cached)
     }
 
     #[tokio::test]
