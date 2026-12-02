@@ -22,18 +22,20 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
+use pivco::DEFAULT_BLOCK_SHIFT;
+use pivco::EMPTY_TREE_BYTES;
+use pivco::MAX_BLOCK_SHIFT;
+use pivco::MAX_SYMS;
+use pivco::MIN_BLOCK_SHIFT;
+use pivco::PivcoBlockOffset;
+use pivco::PivcoTree;
+
 use crate::array::Pivco;
 use crate::array::PivcoData;
 use crate::array::PivcoMetadata;
 use crate::array::PivcoSlots;
 use crate::array::checked_num_blocks_for;
 use crate::array::pivco_id;
-use crate::codec::DEFAULT_BLOCK_SHIFT;
-use crate::codec::MAX_BLOCK_SHIFT;
-use crate::codec::MIN_BLOCK_SHIFT;
-use crate::codec::PivcoBlockOffset;
-use crate::tree::EMPTY_TREE_BYTES;
-use crate::tree::PivcoTree;
 
 /// [`ArrayPlugin`] implementation for [`Pivco`].
 #[derive(Clone, Debug)]
@@ -141,7 +143,8 @@ impl ArrayPlugin for PivcoPlugin {
             );
         }
 
-        let tree = PivcoTree::from_bytes(&metadata.tree_bytes)?;
+        let tree = PivcoTree::from_bytes_bounded(&metadata.tree_bytes, MAX_SYMS)
+            .map_err(|e| vortex_error::vortex_err!("{e}"))?;
 
         let validity = if metadata.has_validity {
             vortex_ensure!(
