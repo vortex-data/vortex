@@ -270,7 +270,8 @@ impl Array<FixedSizeBinary> {
         let min_bytes = min_rows
             .checked_mul(width)
             .vortex_expect("fixed-size binary iterator byte count overflows usize");
-        let mut values = ByteBufferMut::with_capacity(min_bytes);
+        let mut values =
+            ByteBufferMut::with_capacity_aligned(min_bytes, Self::required_alignment(byte_width));
         let mut validity = BitBufferMut::with_capacity(min_rows);
 
         for value in iter {

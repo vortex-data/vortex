@@ -131,6 +131,15 @@ fn slice_relaxes_overaligned_buffer() -> VortexResult<()> {
 }
 
 #[test]
+fn from_option_iter_preserves_alignment_across_growth() {
+    let value = [0xCDu8; 256];
+    // `filter` hides the lower bound (`size_hint().0 == 0`), forcing `ByteBufferMut` to grow.
+    let array =
+        FixedSizeBinaryArray::from_option_iter((0..8).filter(|_| true).map(|_| Some(value)), 256);
+    assert_eq!(array.len(), 8);
+}
+
+#[test]
 fn scalar_at() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let array = nullable_array().into_array();
