@@ -135,8 +135,9 @@ A planner decides which work is needed. Each `compute` returns one `PlannerOutpu
 A morsel produces the arrays: `MorselOutput::Batch(array)` (never empty, in row order),
 `NeedsIO`, `Continue`, or `Done`.
 
-Stages hand over to their successor through `Next<Input>`, which is built with `next_fn`. A
-constructor only stores its input; the successor does its planning in its own `compute`.
+Custom stages can hand over to a reusable successor through `Next<Input>` (built with `next_fn` in
+`vortex_scan::planning::next`). A constructor only stores its input; the successor does its
+planning in its own `compute`.
 
 The built-in V2 scan composes these planners over a `PreparedScan`:
 
@@ -145,7 +146,9 @@ PrunePlanner ──kept rows──► ChunkPlanner ──per chunk──► Filt
 ```
 
 `PrunePlanner::new(scan, rows, next)` and `ChunkPlanner::new(scan, rows, selection, kept)` are
-public, so a driver can compose them or put its own planners between them.
+public, so a driver can compose them or put its own planners between them. `PrunePlanner::new`
+takes a one-shot `PruneNext` closure (`Box<dyn FnOnce(Option<Mask>) -> Box<dyn Planner> + Send>`)
+that receives the kept-row mask (or `None` when no pruning plan ran).
 
 ## Drivers
 
