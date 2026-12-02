@@ -47,6 +47,7 @@ use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::dash_map::Entry;
 use vortex_utils::parallelism::get_available_parallelism;
 
+use super::cache::CacheScope;
 use super::cache::FileCache;
 use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
@@ -229,9 +230,9 @@ pub struct VortexSource {
 /// Per-store file caches shared across partitions and executions of a [`VortexSource`].
 #[derive(Clone)]
 pub(crate) struct StoreCaches {
-    /// Store instance these caches belong to; invalidates if a new store is registered at the
-    /// same [`ObjectStoreUrl`].
-    store: Weak<dyn ObjectStore>,
+    /// Backing reader scope these caches belong to; invalidates if a new store is registered at
+    /// the same [`ObjectStoreUrl`] or a different [`VortexReaderFactory`] is attached.
+    scope: CacheScope,
     /// Shared layout readers keyed by path with their object generation so replacements overwrite
     /// stale entries while concurrent partitions of the same file generation share one reader.
     pub(crate) layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
@@ -246,9 +247,9 @@ pub(crate) struct StoreCaches {
 }
 
 impl StoreCaches {
-    fn new(store: &Arc<dyn ObjectStore>) -> Self {
+    fn new(scope: CacheScope) -> Self {
         Self {
-            store: Arc::downgrade(store),
+            scope,
             layout_readers: Arc::default(),
             segment_sources: Arc::default(),
             scan_caches: Arc::default(),
@@ -257,10 +258,8 @@ impl StoreCaches {
         }
     }
 
-    fn matches_store(&self, store: &Arc<dyn ObjectStore>) -> bool {
-        self.store
-            .upgrade()
-            .is_some_and(|cached| Arc::ptr_eq(&cached, store))
+    fn matches_scope(&self, scope: &CacheScope) -> bool {
+        self.scope.matches(scope)
     }
 }
 
@@ -410,12 +409,17 @@ impl VortexSource {
             .clone()
             .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory));
 
-        let vortex_reader_factory = self.vortex_reader_factory.clone().unwrap_or_else(|| {
-            Arc::new(DefaultVortexReaderFactory::new(Arc::clone(&object_store)))
-        });
+        let (vortex_reader_factory, cache_scope) = match &self.vortex_reader_factory {
+            Some(factory) => (Arc::clone(factory), CacheScope::reader_factory(factory)),
+            None => (
+                Arc::new(DefaultVortexReaderFactory::new(Arc::clone(&object_store)))
+                    as Arc<dyn VortexReaderFactory>,
+                CacheScope::object_store(&object_store),
+            ),
+        };
 
         let caches = if let Some(entry) = self.store_caches.get(&base_config.object_store_url)
-            && entry.matches_store(&object_store)
+            && entry.matches_scope(&cache_scope)
         {
             entry.clone()
         } else {
@@ -424,19 +428,19 @@ impl VortexSource {
                 .entry(base_config.object_store_url.clone())
             {
                 Entry::Occupied(mut entry) => {
-                    if !entry.get().matches_store(&object_store) {
-                        entry.insert(StoreCaches::new(&object_store));
+                    if !entry.get().matches_scope(&cache_scope) {
+                        entry.insert(StoreCaches::new(cache_scope.clone()));
                     }
                     entry.get().clone()
                 }
-                Entry::Vacant(entry) => entry.insert(StoreCaches::new(&object_store)).clone(),
+                Entry::Vacant(entry) => entry.insert(StoreCaches::new(cache_scope.clone())).clone(),
             }
         };
 
         let opener = VortexOpener {
             partition,
             session: self.session.clone(),
-            object_store,
+            cache_scope,
             vortex_reader_factory,
             projection: self.projection.clone(),
             filter: self.vortex_predicate.clone(),

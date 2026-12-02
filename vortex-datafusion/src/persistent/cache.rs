@@ -14,6 +14,41 @@ use vortex::file::Footer;
 use vortex::file::VortexFile;
 use vortex_utils::aliases::dash_map::DashMap;
 
+use super::reader::VortexReaderFactory;
+
+/// Identifies the backing reader source for cached per-file metadata and source caches.
+///
+/// Uses weak handles so dropped stores or factories cannot alias newly allocated ones.
+#[derive(Clone)]
+pub(crate) enum CacheScope {
+    ObjectStore(Weak<dyn ObjectStore>),
+    ReaderFactory(Weak<dyn VortexReaderFactory>),
+}
+
+impl CacheScope {
+    pub(crate) fn object_store(store: &Arc<dyn ObjectStore>) -> Self {
+        Self::ObjectStore(Arc::downgrade(store))
+    }
+
+    pub(crate) fn reader_factory(factory: &Arc<dyn VortexReaderFactory>) -> Self {
+        Self::ReaderFactory(Arc::downgrade(factory))
+    }
+
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::ObjectStore(a), Self::ObjectStore(b)) => a
+                .upgrade()
+                .zip(b.upgrade())
+                .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b)),
+            (Self::ReaderFactory(a), Self::ReaderFactory(b)) => a
+                .upgrade()
+                .zip(b.upgrade())
+                .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b)),
+            _ => false,
+        }
+    }
+}
+
 /// Per-file cache bounded to one entry per path, invalidated when [`ObjectGeneration`] changes.
 pub(crate) type FileCache<V> = DashMap<Path, (ObjectGeneration, V)>;
 
@@ -66,24 +101,22 @@ pub(crate) fn is_cached_metadata_valid(entry: &CachedFileMetadataEntry, meta: &O
 /// [`FileMetadataCache`]: datafusion_execution::cache::cache_manager::FileMetadataCache
 pub struct CachedVortexMetadata {
     footer: Footer,
-    store: Weak<dyn ObjectStore>,
+    scope: CacheScope,
 }
 
 impl CachedVortexMetadata {
-    /// Create a new cached metadata entry scoped to `store`.
-    pub fn new(vortex_file: &VortexFile, store: &Arc<dyn ObjectStore>) -> Self {
+    /// Create a new cached metadata entry scoped to `scope`.
+    pub(crate) fn new(vortex_file: &VortexFile, scope: CacheScope) -> Self {
         let footer = vortex_file.footer();
         Self {
             footer: footer.clone(),
-            store: Arc::downgrade(store),
+            scope,
         }
     }
 
-    /// Returns whether this cached entry belongs to `store`.
-    pub(crate) fn matches_store(&self, store: &Arc<dyn ObjectStore>) -> bool {
-        self.store
-            .upgrade()
-            .is_some_and(|cached| Arc::ptr_eq(&cached, store))
+    /// Returns whether this cached entry belongs to `scope`.
+    pub(crate) fn matches_scope(&self, scope: &CacheScope) -> bool {
+        self.scope.matches(scope)
     }
 
     /// Get the cached footer.
