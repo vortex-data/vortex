@@ -101,7 +101,7 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
 
     // Temporal
     m.add_function(wrap_pyfunction!(change_time_unit, &m)?)?;
-    m.add_function(wrap_pyfunction!(date_to_timestamp, &m)?)?;
+    m.add_function(wrap_pyfunction!(date_at_time, &m)?)?;
     m.add_function(wrap_pyfunction!(replace_time_zone, &m)?)?;
 
     // Conditionals and misc
@@ -1566,20 +1566,21 @@ pub fn change_time_unit(child: PyIntoExpr, unit: &str, rounding: &str) -> PyResu
     })
 }
 
-/// Convert a date expression to an unzoned timestamp at the start of each day.
+/// Combine a date and a time of day into a timestamp without a time zone.
 ///
-/// The unit accepts "ns", "us", "ms", or "s".
+/// The time can be a time-valued expression or a ``datetime.time`` literal. The unit
+/// accepts "ns", "us", "ms", or "s". A time that cannot be represented exactly in
+/// that unit raises an error during execution.
 #[pyfunction]
-pub fn date_to_timestamp(child: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
+pub fn date_at_time(date: PyIntoExpr, time: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
     let unit = parse_temporal_time_unit(unit)?;
     if unit == TimeUnit::Days {
         return Err(PyValueError::new_err(
-            "Expected date_to_timestamp unit 'ns', 'us', 'ms', or 's', got 'days'",
+            "Expected date_at_time unit 'ns', 'us', 'ms', or 's', got 'days'",
         ));
     }
-
     Ok(PyExpr {
-        inner: expr::date_to_timestamp(child.into_inner(), unit),
+        inner: expr::date_at_time(date.into_inner(), time.into_inner(), unit),
     })
 }
 

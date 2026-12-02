@@ -18,8 +18,7 @@ use crate::change_time_unit::ChangeTimeUnit;
 use crate::change_time_unit::ChangeTimeUnitOptions;
 use crate::convert_time_zone::ConvertTimeZone;
 use crate::convert_time_zone::ConvertTimeZoneOptions;
-use crate::date_to_timestamp::DateToTimestamp;
-use crate::date_to_timestamp::DateToTimestampOptions;
+use crate::date_at_time::DateAtTime;
 use crate::datetime::TemporalRounding;
 use crate::datetime::TimeUnit;
 use crate::replace_time_zone::ReplaceTimeZone;
@@ -32,10 +31,9 @@ use crate::timestamp_to_time::TimestampToTime;
 /// A finer unit scales counts with checked multiplication. A coarser unit applies the requested
 /// [`TemporalRounding`]. For example, `change_time_unit(ts, TimeUnit::Milliseconds,
 /// TemporalRounding::Floor)` converts a `Timestamp(Nanoseconds)` into a
-/// `Timestamp(Milliseconds)` in the same time zone. A [`Time`] fails if rounding reaches midnight;
-/// use [`date_to_timestamp`] to change a [`Date`] into a [`Timestamp`].
+/// `Timestamp(Milliseconds)` in the same time zone. A [`Time`] fails if rounding reaches midnight.
+/// Use [`date_at_time`] to combine a date and a time of day into a timestamp.
 ///
-/// [`Date`]: crate::datetime::Date
 /// [`Time`]: crate::datetime::Time
 /// [`Timestamp`]: crate::datetime::Timestamp
 pub fn change_time_unit(
@@ -46,17 +44,17 @@ pub fn change_time_unit(
     ChangeTimeUnit.new_expr(ChangeTimeUnitOptions { unit, rounding }, [input])
 }
 
-/// Convert a [`Date`] to an unzoned [`Timestamp`] at midnight in the requested unit.
+/// Combine a [`Date`] and a [`Time`] of day into an unzoned [`Timestamp`] in the requested unit.
 ///
-/// Unlike [`change_time_unit`], this changes the logical type from [`Date`] to [`Timestamp`]. For
-/// example, `date_to_timestamp(date, TimeUnit::Milliseconds)` maps `Date(Days)` value `1` to
-/// `Timestamp(Milliseconds)` value `86_400_000`. Date values in milliseconds **must** represent
-/// whole days, and counts that overflow `i64` fail at execution.
+/// The date must represent a whole day and the time must fall within that day.
+/// A null date or time yields null. Execution fails if the result cannot be represented
+/// exactly in the requested unit or exceeds the timestamp's `i64` range.
 ///
 /// [`Date`]: crate::datetime::Date
+/// [`Time`]: crate::datetime::Time
 /// [`Timestamp`]: crate::datetime::Timestamp
-pub fn date_to_timestamp(input: Expression, unit: TimeUnit) -> Expression {
-    DateToTimestamp.new_expr(DateToTimestampOptions { unit }, [input])
+pub fn date_at_time(date: Expression, time: Expression, unit: TimeUnit) -> Expression {
+    DateAtTime.new_expr(unit, [date, time])
 }
 
 /// Change the time zone of a zoned [`Timestamp`] while keeping its instant unchanged.

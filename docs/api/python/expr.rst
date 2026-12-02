@@ -61,7 +61,7 @@ Expressions are picklable, so a filter built in one process can be sent to anoth
    ~vortex.expr.mask
    ~vortex.expr.cast
    ~vortex.expr.change_time_unit
-   ~vortex.expr.date_to_timestamp
+   ~vortex.expr.date_at_time
    ~vortex.expr.ext_storage
    ~vortex.expr.variant_get
    ~vortex.expr.deserialize
@@ -178,7 +178,7 @@ Conditionals and conversions
 
 .. autofunction:: vortex.expr.change_time_unit
 
-.. autofunction:: vortex.expr.date_to_timestamp
+.. autofunction:: vortex.expr.date_at_time
 
 .. autofunction:: vortex.expr.ext_storage
 
