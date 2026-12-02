@@ -1231,6 +1231,34 @@ impl CudaStream {
         finished
     }
 
+    /// Uploads host data that is ready to read now, without retaining `source` after return.
+    ///
+    /// The destination write is stream-ordered. Drivers without the source-lifetime guarantee
+    /// use [`Self::memcpy_htod`] and wait for completion instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `target` is shorter than `source`.
+    pub fn memcpy_htod_borrowed<T: DeviceRepr, Target: DevicePtrMut<T>>(
+        self: &Arc<Self>,
+        source: &[T],
+        target: &mut Target,
+    ) -> Result<(), DriverError> {
+        assert!(target.len() >= source.len());
+        let bytes = size_of_val(source);
+        if bytes == 0 {
+            return Ok(());
+        }
+        let Some(copy) = sys::borrowed_htod_copy() else {
+            return self.memcpy_htod(source, target);
+        };
+        self.with_upload_target(target, |pointer| {
+            // SAFETY: The host slice is readable now; DURING_API_CALL bounds all source reads
+            // to its borrow. The checked destination write is ordered on our non-default stream.
+            unsafe { copy.enqueue(pointer, source.as_ptr().cast(), bytes, self.cu_stream()) }
+        })
+    }
+
     /// Enqueues a copy from `source` into `target` on this stream.
     ///
     /// # Safety
@@ -1248,8 +1276,7 @@ impl CudaStream {
     ) -> Result<(), DriverError> {
         // The copied slice, not `HostSlice::len`, bounds the copy.
         assert!(target.len() >= source.len());
-        let (pointer, record) = target.device_ptr_mut(self)?;
-        let result = self.bind().and_then(|()| {
+        self.with_upload_target(target, |pointer| {
             // SAFETY: The target holds at least `size_of_val(source)` bytes, ordered for writing.
             unsafe {
                 sys::cuMemcpyHtoDAsync_v2(
@@ -1259,8 +1286,16 @@ impl CudaStream {
                     self.cu_stream(),
                 )
             }
-            .result()
-        });
+        })
+    }
+
+    fn with_upload_target<T, Target: DevicePtrMut<T>>(
+        self: &Arc<Self>,
+        target: &mut Target,
+        enqueue: impl FnOnce(sys::CUdeviceptr) -> sys::CUresult,
+    ) -> Result<(), DriverError> {
+        let (pointer, record) = target.device_ptr_mut(self)?;
+        let result = self.bind().and_then(|()| enqueue(pointer).result());
         let finished = record.finish();
         result.inspect_err(|_| {
             if let Err(error) = finished {

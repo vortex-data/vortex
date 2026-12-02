@@ -16,6 +16,8 @@ use criterion::BenchmarkId;
 use criterion::Criterion;
 use criterion::Throughput;
 use mimalloc::MiMalloc;
+use vortex_cuda::CudaSession;
+use vortex_cuda::cuda_session;
 use vortex_cuda_driver::CudaContext;
 use vortex_cuda_driver::CudaSlice;
 use vortex_cuda_driver::CudaStream;
@@ -446,10 +448,42 @@ fn benchmark_core_primitives(c: &mut Criterion) {
     alloc_copy_group.finish();
 }
 
+fn benchmark_pageable_upload_latency(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cuda/core_primitives/pageable_4KiB_upload_host_latency");
+    for (name, busy) in [("idle_stream", false), ("after_1GiB_memset", true)] {
+        group.bench_function(name, |b| {
+            let session = cuda_session();
+            let ctx = CudaSession::create_execution_ctx(&session).expect("CUDA execution context");
+            let source = [COPY_FILL_BYTE; 4096];
+            let mut scratch =
+                busy.then(|| ctx.device_alloc::<u8>(BUFFER_SIZE).expect("scratch buffer"));
+            ctx.synchronize_stream().expect("wait for setup");
+
+            b.iter_custom(|iters| {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iters {
+                    if let Some(scratch) = &mut scratch {
+                        ctx.stream().memset_zeros(scratch).expect("enqueue memset");
+                    }
+                    let start = Instant::now();
+                    let uploaded = ctx.copy_to_device(&source).expect("upload pageable slice");
+                    elapsed += start.elapsed();
+
+                    // Measure when the caller regains control, not when cleanup finishes.
+                    drop(uploaded);
+                    ctx.synchronize_stream().expect("drain before next upload");
+                }
+                elapsed
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion::criterion_group! {
     name = benches;
     config = bench_config::cuda_bench_config();
-    targets = benchmark_core_primitives
+    targets = benchmark_core_primitives, benchmark_pageable_upload_latency
 }
 
 #[cuda_available]

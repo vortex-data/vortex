@@ -75,7 +75,8 @@ impl VortexCudaStream {
 
     /// Copies host data to the device.
     ///
-    /// Waits for the copy on this stream before returning, so callers can reuse or free `data`.
+    /// Callers can reuse or free `data` on return. The device write is ordered on this stream
+    /// but may still be in flight; the driver can fall back to waiting for the copy.
     ///
     /// The returned [`BufferHandle`] keeps the source byte length, while its
     /// CUDA allocation may include zeroed tail padding for consumers such as cuDF
@@ -90,7 +91,7 @@ impl VortexCudaStream {
         let mut cuda_slice: CudaSlice<T> = self.device_alloc(allocation_len)?;
 
         let mut values = cuda_slice.slice_mut(..data.len());
-        self.memcpy_htod(data, &mut values)
+        self.memcpy_htod_borrowed(data, &mut values)
             .map_err(|e| vortex_err!("Failed to schedule H2D copy: {}", e))?;
 
         zero_padding(self, &mut cuda_slice, data.len())?;
@@ -241,11 +242,13 @@ mod tests {
     use vortex::array::assert_arrays_eq;
     use vortex::array::optimizer::ArrayOptimizer;
     use vortex::array::validity::Validity;
+    use vortex::error::VortexError;
     use vortex::error::VortexResult;
     use vortex::session::VortexSession;
 
     use super::padded_device_allocation_len;
     use crate::CanonicalCudaExt;
+    use crate::CudaBufferExt;
     use crate::CudaSession;
     use crate::device_buffer::CUDF_VALIDITY_BUFFER_PADDING;
     use crate::device_buffer::test_support::cuda_backing_allocation;
@@ -275,6 +278,28 @@ mod tests {
             padded_device_allocation_len::<u32>(5)?,
             CUDF_VALIDITY_BUFFER_PADDING / size_of::<u32>()
         );
+        Ok(())
+    }
+
+    #[crate::test]
+    fn test_copy_to_device_reuses_source_and_reads_on_another_stream() -> VortexResult<()> {
+        let ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let reader = ctx
+            .stream()
+            .context()
+            .new_stream()
+            .map_err(VortexError::external)?;
+
+        // An exact padding multiple leaves the upload as the last device write.
+        let expected = [0x5a_u8; CUDF_VALIDITY_BUFFER_PADDING];
+        let mut source = expected;
+        let handle = ctx.copy_to_device(&source)?;
+        source.fill(0);
+
+        reader
+            .memcpy_dtoh(&handle.cuda_view::<u8>()?, &mut source)
+            .map_err(VortexError::external)?;
+        assert_eq!(source, expected);
         Ok(())
     }
 
