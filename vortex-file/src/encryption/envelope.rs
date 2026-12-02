@@ -37,7 +37,6 @@
 //! let encryption = FileEncryption::new(envelope.key_config("footer-master-key").await?)
 //!     .with_field_key(
 //!         FieldPath::from_name("ssn"),
-//!         "pii",
 //!         envelope.key_config("pii-master-key").await?,
 //!     );
 //! let decryption = FileDecryption::new(envelope);

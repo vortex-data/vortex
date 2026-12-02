@@ -209,7 +209,7 @@ impl ::core::fmt::Debug for SegmentSpec {
       .field("length", &self.length())
       .field("alignment_exponent", &self.alignment_exponent())
       .field("_compression", &self._compression())
-      .field("encryption", &self.encryption())
+      .field("_encryption", &self._encryption())
       .finish()
   }
 }
@@ -258,14 +258,14 @@ impl<'a> SegmentSpec {
     length: u32,
     alignment_exponent: u8,
     _compression: u8,
-    encryption: u16,
+    _encryption: u16,
   ) -> Self {
     let mut s = Self([0; 16]);
     s.set_offset(offset);
     s.set_length(length);
     s.set_alignment_exponent(alignment_exponent);
     s.set__compression(_compression);
-    s.set_encryption(encryption);
+    s.set__encryption(_encryption);
     s
   }
 
@@ -359,7 +359,6 @@ impl<'a> SegmentSpec {
     }
   }
 
-  /// Reserved for future use as a pointer into `Footer::compression_specs`.
   pub fn _compression(&self) -> u8 {
     let mut mem = ::core::mem::MaybeUninit::<<u8 as ::flatbuffers::EndianScalar>::Scalar>::uninit();
     // Safety:
@@ -389,8 +388,7 @@ impl<'a> SegmentSpec {
     }
   }
 
-  /// Index into `Footer::encryption_specs`. Index 0 always denotes a plaintext segment.
-  pub fn encryption(&self) -> u16 {
+  pub fn _encryption(&self) -> u16 {
     let mut mem = ::core::mem::MaybeUninit::<<u16 as ::flatbuffers::EndianScalar>::Scalar>::uninit();
     // Safety:
     // Created from a valid Table for this object
@@ -405,7 +403,7 @@ impl<'a> SegmentSpec {
     })
   }
 
-  pub fn set_encryption(&mut self, x: u16) {
+  pub fn set__encryption(&mut self, x: u16) {
     let x_le = ::flatbuffers::EndianScalar::to_little_endian(x);
     // Safety:
     // Created from a valid Table for this object

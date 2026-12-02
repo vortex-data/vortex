@@ -6,6 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use vortex_array::ArrayContext;
 use vortex_array::aggregate_fn::AggregateFnId;
+use vortex_array::dtype::FieldName;
+use vortex_array::dtype::FieldPath;
 use vortex_error::VortexResult;
 use vortex_io::Backpressure;
 use vortex_session::VortexSession;
@@ -29,6 +31,25 @@ pub struct LayoutWriterContext {
     allowed_layouts: Option<Arc<HashSet<LayoutId>>>,
     nullable_ancestor: bool,
     backpressure: Backpressure,
+    /// The struct field that this write stores, from the root of the write.
+    field_path: FieldPath,
+    field_hook: Option<Arc<dyn FieldWriterHook>>,
+}
+
+/// Selects the writer of struct fields in a layout write.
+///
+/// A struct writer gives the writer it selected for each of its fields to the hook of its
+/// [`LayoutWriterContext`], and writes the field with the writer that the hook returns. The
+/// writer of a file uses this, for example, to encrypt the data of some fields with their own
+/// key.
+pub trait FieldWriterHook: Send + Sync {
+    /// Return the writer of the struct field at `path`, from the root of the write. `writer` is
+    /// the writer that the struct selected for the field.
+    fn field_writer(
+        &self,
+        path: &FieldPath,
+        writer: Arc<dyn LayoutStrategy>,
+    ) -> Arc<dyn LayoutStrategy>;
 }
 
 impl LayoutWriterContext {
@@ -45,7 +66,30 @@ impl LayoutWriterContext {
             allowed_layouts: None,
             nullable_ancestor: false,
             backpressure,
+            field_path: FieldPath::root(),
+            field_hook: None,
         }
+    }
+
+    /// Give the writer of each struct field in this write to `hook`, which can replace it.
+    pub fn with_field_hook(mut self, hook: Arc<dyn FieldWriterHook>) -> Self {
+        self.field_hook = Some(hook);
+        self
+    }
+
+    /// Returns the context and the writer of the struct field `name` of this write, given the
+    /// writer that the struct selected for it.
+    pub(crate) fn enter_field(
+        mut self,
+        name: &FieldName,
+        writer: Arc<dyn LayoutStrategy>,
+    ) -> (Self, Arc<dyn LayoutStrategy>) {
+        self.field_path = self.field_path.push(name.clone());
+        let writer = match &self.field_hook {
+            Some(hook) => hook.field_writer(&self.field_path, writer),
+            None => writer,
+        };
+        (self, writer)
     }
 
     /// Restrict the aggregate functions this write may record, e.g. in a zone map.

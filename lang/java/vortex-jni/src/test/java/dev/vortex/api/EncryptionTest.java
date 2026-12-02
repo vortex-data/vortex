@@ -7,6 +7,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.vortex.arrow.ArrowAllocation;
 import dev.vortex.io.NativeReadable;
@@ -53,6 +54,15 @@ public final class EncryptionTest {
         return new Schema(List.of(
                 Field.notNullable("id", new ArrowType.Int(32, true)),
                 Field.notNullable("secret", new ArrowType.Utf8())));
+    }
+
+    /** The edition that contains the {@code vortex.encrypted} layout, which encrypted writes need. */
+    private static final String UNSTABLE_EDITION = "unstable2026.10.0";
+
+    private static Session encryptingSession() {
+        Session session = Session.create();
+        session.enableEdition(UNSTABLE_EDITION);
+        return session;
     }
 
     private static byte[] makeKey(int length, int seed) {
@@ -154,6 +164,19 @@ public final class EncryptionTest {
         return rows;
     }
 
+    @Test
+    void encryptedWritesRequireTheUnstableEdition() {
+        BufferAllocator alloc = ArrowAllocation.rootAllocator();
+        Session session = Session.create();
+
+        IOException error = assertThrows(
+                IOException.class, () -> VortexWriter.builder(session, new MemoryWritable(), sampleSchema(), alloc)
+                        .encryption(FileEncryption.of(makeKey(32, 0x30)))
+                        .build());
+        String cause = error.getCause().getMessage();
+        assertTrue(cause.contains("unstable edition"), cause);
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {16, 24, 32})
     void streamRoundTripMetadataStatsAndSplits(int keyLen) throws IOException {
@@ -163,7 +186,7 @@ public final class EncryptionTest {
         FileDecryption decryption = FileDecryption.builder(key).aadPrefix(aad).build();
 
         BufferAllocator alloc = ArrowAllocation.rootAllocator();
-        Session session = Session.create();
+        Session session = encryptingSession();
         MemoryWritable writable = new MemoryWritable();
         try (VortexWriter writer = VortexWriter.builder(session, writable, sampleSchema(), alloc)
                 .putMetadata("iceberg.mapping", "{\"fields\":[]}".getBytes(UTF_8))
@@ -229,7 +252,7 @@ public final class EncryptionTest {
         };
 
         BufferAllocator alloc = ArrowAllocation.rootAllocator();
-        Session session = Session.create();
+        Session session = encryptingSession();
         try (VortexWriter writer = VortexWriter.builder(session, uri, sampleSchema(), alloc)
                 .putMetadata("m", "v".getBytes(UTF_8))
                 .encryption(FileEncryption.of(KeyConfig.of(key, keyId)))
@@ -269,7 +292,7 @@ public final class EncryptionTest {
         MemoryWritable wPlain = new MemoryWritable();
 
         BufferAllocator alloc = ArrowAllocation.rootAllocator();
-        Session session = Session.create();
+        Session session = encryptingSession();
         try (VortexWriter writer = VortexWriter.builder(session, w1, sampleSchema(), alloc)
                 .encryption(FileEncryption.builder(key1).aadPrefix(aad1).build())
                 .build()) {
@@ -326,11 +349,11 @@ public final class EncryptionTest {
         byte[] secretId = "secret".getBytes(UTF_8);
 
         FileEncryption encryption = FileEncryption.builder(KeyConfig.of(footerKey, footerId))
-                .fieldKey("secret", "pii", KeyConfig.of(secretKey, secretId))
+                .fieldKey("secret", KeyConfig.of(secretKey, secretId))
                 .build();
 
         BufferAllocator alloc = ArrowAllocation.rootAllocator();
-        Session session = Session.create();
+        Session session = encryptingSession();
         MemoryWritable writable = new MemoryWritable();
         try (VortexWriter writer = VortexWriter.builder(session, writable, sampleSchema(), alloc)
                 .compact(compact)
@@ -391,7 +414,7 @@ public final class EncryptionTest {
 
         // Synchronous validation rejects duplicate key metadata at build() before any batch is written.
         FileEncryption conflictingMetadata = FileEncryption.builder(KeyConfig.of(footerKey, footerId))
-                .fieldKey("secret", "pii", KeyConfig.of(secretKey, footerId))
+                .fieldKey("secret", KeyConfig.of(secretKey, footerId))
                 .build();
         assertThrows(IOException.class, () -> VortexWriter.builder(session, new MemoryWritable(), sampleSchema(), alloc)
                 .compact(compact)
@@ -409,11 +432,11 @@ public final class EncryptionTest {
         FileEncryption encryption = FileEncryption.builder(KeyConfig.of(footerKey, footerId))
                 .plaintextFooter(true)
                 .plaintextFields(true)
-                .fieldKey("secret", "pii", KeyConfig.of(secretKey, secretId))
+                .fieldKey("secret", KeyConfig.of(secretKey, secretId))
                 .build();
 
         BufferAllocator alloc = ArrowAllocation.rootAllocator();
-        Session session = Session.create();
+        Session session = encryptingSession();
         MemoryWritable writable = new MemoryWritable();
         try (VortexWriter writer = VortexWriter.builder(session, writable, sampleSchema(), alloc)
                 .putMetadata("m", "encrypted-meta".getBytes(UTF_8))
@@ -533,7 +556,7 @@ public final class EncryptionTest {
         };
 
         BufferAllocator alloc = ArrowAllocation.rootAllocator();
-        Session session = Session.create();
+        Session session = encryptingSession();
         try (EnvelopeEncryption envelope = EnvelopeEncryption.builder(session, kms)
                 .dataKeyLength(32)
                 .externalKeyMaterial(store)
