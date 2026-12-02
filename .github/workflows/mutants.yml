@@ -12,9 +12,6 @@ permissions:
 
 env:
   RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C force-frame-pointers=yes"
-  # Each mutant rebuilds only the mutated crate. The `ci` profile and the runner image both turn
-  # incremental compilation off, which makes every rebuild start from scratch; this overrides both
-  # for workspace crates (registry dependencies are never built incrementally).
   CARGO_INCREMENTAL: "1"
   CARGO_MUTANTS_JOBS: 2
   NEXTEST_TEST_THREADS: 2
