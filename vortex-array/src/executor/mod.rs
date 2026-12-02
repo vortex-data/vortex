@@ -230,8 +230,8 @@ impl ArrayRef {
         let mut stack: Vec<StackFrame> = Vec::new();
         // An expression applied to an array places the same array under every reference it
         // makes, so a filter such as `x = 'a' OR x LIKE 'a.%'` reaches one encoded `x` from
-        // several parents. This reuses the result of the first instead of executing it again.
-        let mut shared_children = SharedChildren::default();
+        // several parents. This reuses the result of executing it for the first of them.
+        let mut shared_results = SharedResults::default();
         // Whether `current_array` was rewritten since its parent was suspended, so its
         // parent-reduce rules have not yet seen it under that parent.
         let mut child_rewritten = false;
@@ -260,11 +260,6 @@ impl ArrayRef {
             trace_op!(record_execute_until_done_check(done_target, done_canonical));
 
             if done_target || done_canonical {
-                if let Some(shared_child) = stack.last_mut().and_then(|f| f.shared_child.take()) {
-                    shared_children
-                        .executed
-                        .insert(ArrayByPtr(shared_child), current_array.clone());
-                }
                 // On the way up, a canonical child of a spine parent starts a block program
                 // instead of being put back, and the chain is driven in place of the parents
                 // that extend it.
@@ -458,6 +453,28 @@ impl ArrayRef {
                 }
             }
 
+            // Another parent of the tree may already have executed this array, or may reach it
+            // after this one.
+            let mut keep_result_of = None;
+            if current_builder.is_none()
+                && let Some(frame) = stack.last()
+                && shared_results.applies(&frame.parent_array, &current_array)
+            {
+                if let Some(result) = shared_results.get(&current_array) {
+                    trace_op!(record_execute_slot_cached(
+                        frame.slot_idx,
+                        &frame.parent_array,
+                        &result
+                    ));
+                    current_array = result;
+                    child_rewritten = true;
+                    continue;
+                }
+                if shared_results.other_parents(&stack, &current_array) > 0 {
+                    keep_result_of = Some(current_array.clone());
+                }
+            }
+
             let expected_len = current_array.len();
             // Only the debug postcondition compares dtypes, so skip the clone otherwise.
             let expected_dtype = cfg!(debug_assertions).then(|| current_array.dtype().clone());
@@ -472,7 +489,6 @@ impl ArrayRef {
                     (current_array, current_builder) = push_frame(
                         &mut stack,
                         &mut optimizer,
-                        &mut shared_children,
                         array,
                         current_builder.take(),
                         i,
@@ -491,7 +507,6 @@ impl ArrayRef {
                     (current_array, current_builder) = push_frame(
                         &mut stack,
                         &mut optimizer,
-                        &mut shared_children,
                         array,
                         current_builder.take(),
                         i,
@@ -550,6 +565,9 @@ impl ArrayRef {
                     // Kernels build their results with lazy constructors, such as a cast that only
                     // changes nullability. Reduce them before execute-parent kernels see them.
                     current_array = optimizer.optimize_array(&current_array)?;
+                    if let Some(executed) = keep_result_of {
+                        shared_results.insert(executed, current_array.clone());
+                    }
                     child_rewritten = !stack.is_empty();
                 }
             }
@@ -667,7 +685,6 @@ fn spine_can_fuse(
 fn push_frame(
     stack: &mut Vec<StackFrame>,
     optimizer: &mut Optimizer<'_>,
-    shared_children: &mut SharedChildren,
     array: ArrayRef,
     parent_builder: Option<Box<dyn ArrayBuilder>>,
     slot_idx: usize,
@@ -679,48 +696,6 @@ fn push_frame(
     // leaves the executor.
     let (parent, child) = unsafe { array.take_slot_unchecked(slot_idx) }?;
     trace_op!(record_execute_slot(slot_idx, &parent, &child, spine));
-    let original_dtype = child.dtype().clone();
-    let original_len = child.len();
-
-    // An expression places the same array under each of its references, and a filter pushed
-    // below the expression places it under each pushed-down filter, so only those parents look for
-    // a child that another parent of this tree also holds. Checking every parent would cost each
-    // execution of an array that its caller keeps, where every child is shared.
-    let mut shared_child = None;
-    if (parent.is::<ScalarFn>() || parent.is::<Filter>())
-        && child.is_shared()
-        && !AnyCanonical::matches(&child)
-    {
-        // Another parent may already have executed it. Its result is the same array, so continue
-        // from there; the done check of this frame decides whether it needs more work.
-        if let Some(cached) = shared_children.executed.get(&ArrayByPtr(child.clone())) {
-            let cached = cached.clone();
-            trace_op!(record_execute_slot_cached(slot_idx, &parent, &cached));
-            stack.push(StackFrame {
-                parent_array: parent,
-                parent_builder,
-                slot_idx,
-                done,
-                fuse,
-                op: None,
-                original_dtype,
-                original_len,
-                shared_child: None,
-            });
-            return Ok((cached, None));
-        }
-        // Keep the result only for a child that another parent of this tree will reach. When the
-        // other owner is outside the tree, such as a caller that keeps the array, a kept result
-        // would only be shared, and its parent could no longer decode into it in place.
-        if shared_children.other_parents(stack, &parent, &child) > 0 {
-            shared_child = Some(child.clone());
-        }
-    }
-
-    let optimized = optimizer.optimize_array(&child)?;
-    drop(child);
-    let child = optimized;
-
     stack.push(StackFrame {
         parent_array: parent,
         parent_builder,
@@ -728,44 +703,60 @@ fn push_frame(
         done,
         fuse,
         op: None,
-        original_dtype,
-        original_len,
-        shared_child,
+        original_dtype: child.dtype().clone(),
+        original_len: child.len(),
     });
-    Ok((child, None))
+    Ok((optimizer.optimize_array(&child)?, None))
 }
 
-/// The slot children of one execution that several parents of its tree hold, and the results of
-/// those already executed.
+/// The results of executing arrays that several parents of one execution's tree hold.
 #[derive(Default)]
-struct SharedChildren {
-    /// The results, keyed by the child as it was detached from its parent.
+struct SharedResults {
+    /// The results, keyed by the executed array, which the key keeps alive so that no other
+    /// array can take its address.
     executed: HashMap<ArrayByPtr, ArrayRef>,
-    /// For each array of the tree, by address, the parents that have not yet detached it.
+    /// For each array of the tree, by address, the parents that have not yet reached it.
     ///
-    /// Counted once, when execution first detaches a shared child. Addresses hold no reference,
-    /// so counting cannot make an array shared. An array built after the count has none, so its
+    /// Counted once, when execution first meets a shared array. Addresses hold no reference, so
+    /// counting cannot make an array shared. An array built after the count has none, so its
     /// result is not kept.
     remaining_parents: Option<HashMap<usize, usize>>,
 }
 
-impl SharedChildren {
-    /// The parents of the tree other than `parent` that still hold `child`, which was just
-    /// detached from `parent`. `stack` holds the suspended ancestors of `parent`.
-    fn other_parents(
-        &mut self,
-        stack: &[StackFrame],
-        parent: &ArrayRef,
-        child: &ArrayRef,
-    ) -> usize {
-        let addr = child.addr();
+impl SharedResults {
+    /// Whether `array`, about to execute for `parent`, may have its result reused.
+    ///
+    /// An expression places the same array under each of its references, and a filter pushed
+    /// below it places the array under each pushed-down filter, so only those parents look for an
+    /// array that another parent also holds. Checking every parent would cost each execution of
+    /// an array that its caller keeps, where every array is shared.
+    fn applies(&self, parent: &ArrayRef, array: &ArrayRef) -> bool {
+        (parent.is::<ScalarFn>() || parent.is::<Filter>()) && array.is_shared()
+    }
+
+    fn get(&self, array: &ArrayRef) -> Option<ArrayRef> {
+        if self.executed.is_empty() {
+            return None;
+        }
+        self.executed.get(&ArrayByPtr(array.clone())).cloned()
+    }
+
+    fn insert(&mut self, executed: ArrayRef, result: ArrayRef) {
+        self.executed.insert(ArrayByPtr(executed), result);
+    }
+
+    /// The parents of the tree that still hold `array`, other than the suspended parent on top of
+    /// `stack`, from which `array` was detached.
+    ///
+    /// When the other owners are outside the tree, such as a caller that keeps the array, a kept
+    /// result would only be shared, and its parent could no longer decode into it in place.
+    fn other_parents(&mut self, stack: &[StackFrame], array: &ArrayRef) -> usize {
+        let addr = array.addr();
         let Some(remaining) = &mut self.remaining_parents else {
-            // Every array of the tree hangs below a suspended ancestor, `parent` or `child`. The
-            // edge from `parent` to `child` was detached, so it is not counted.
-            let roots = stack
-                .iter()
-                .map(|frame| &frame.parent_array)
-                .chain([parent, child]);
+            // Every other array of the tree hangs below a suspended parent or `array` itself. The
+            // edge from the parent on top of `stack` to `array` was detached, so it is not
+            // counted.
+            let roots = stack.iter().map(|frame| &frame.parent_array).chain([array]);
             let remaining = count_parents(roots);
             let others = remaining.get(&addr).copied().unwrap_or(0);
             self.remaining_parents = Some(remaining);
@@ -808,9 +799,6 @@ struct StackFrame {
     op: Option<Box<dyn BlockOp>>,
     original_dtype: DType,
     original_len: usize,
-    /// The slot child as it was detached, when another parent of the tree will reach it too. Its
-    /// result is kept under it once it is done.
-    shared_child: Option<ArrayRef>,
 }
 
 /// The kernels an [`ExecutionCtx`] snapshotted from its session when it was created.
