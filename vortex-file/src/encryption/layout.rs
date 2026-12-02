@@ -324,7 +324,10 @@ mod tests {
 
     #[test]
     fn metadata() {
-        check_metadata("encrypted.metadata", &Encrypted::wrap(flat(ROWS), 7).metadata());
+        check_metadata(
+            "encrypted.metadata",
+            &Encrypted::wrap(flat(ROWS), 7).metadata(),
+        );
     }
 
     #[test]
