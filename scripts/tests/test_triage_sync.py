@@ -231,6 +231,41 @@ def test_priority_set_in_the_thread_holds_until_auto():
     assert len(item_reminders(fake, 1)) == 1
 
 
+def test_reassign_in_the_thread_holds_until_auto():
+    target = item(1, created=ago(days=1), assignees=["alice"])
+    fake = FakeSlack()
+    run(fake, [target])
+    root = fake.root(1)["ts"]
+    fake.say(root, "!reassign <@UBOB>", NOW + timedelta(minutes=1), user="UGATESN")
+    run(fake, [target], NOW + HOUR, pings=True)
+    assert fake.bot_replies(root)[0] == (
+        "👥 Ownership of this item goes to <@UBOB>, set by <@UGATESN>. It stays until someone sends `!reassign auto`."
+    )
+    assert (payload(fake, 1)["owners"], payload(fake, 1)["owners_by"]) == ("UBOB", "UGATESN")
+    assert "owner <@UBOB>" in card_text(fake, 1)
+    # The reminder goes to the new owner, not to the assignee.
+    assert item_reminders(fake, 1)[0].startswith("⏰ <@UBOB>, this item waits on you")
+    assert overview_replies(fake) == ["Due today: <@UBOB> 1 item"]
+
+    # A bare `!reassign` gives the item to whoever sent it.
+    fake.say(root, "!reassign", NOW + HOUR + timedelta(minutes=1), user="UGATESN")
+    run(fake, [target], NOW + 2 * HOUR, pings=True)
+    assert "goes to <@UGATESN>" in fake.bot_replies(root)[-1]
+    assert payload(fake, 1)["owners"] == "UGATESN"
+    assert "owner <@UGATESN>" in card_text(fake, 1)
+
+    fake.say(root, "!reassign auto", NOW + 2 * HOUR + timedelta(minutes=1), user="UGATESN")
+    fake.say(root, "!reassign auto", NOW + 2 * HOUR + timedelta(minutes=2), user="UGATESN")
+    run(fake, [target], NOW + 3 * HOUR, pings=True)
+    assert fake.bot_replies(root)[-2:] == [
+        "🔄 <@UGATESN> handed the ownership back to the bot.",
+        "🔄 <@UGATESN>, the bot already assigns this item's owners.",
+    ]
+    assert payload(fake, 1)["owners"] == ""
+    # The assignee owns the item again.
+    assert "owner <@UALICE>" in card_text(fake, 1)
+
+
 def test_end_of_a_snooze_reminds_the_owners_once_whoever_owes_the_next_move():
     # A ready PR stays High however old it gets, so it is due every working day.
     owed = item(1, kind="pr", created=ago(days=1), assignees=["alice"])
