@@ -2,11 +2,15 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod compare;
+mod dict_codes;
 mod filter;
 #[cfg(test)]
 mod property_tests;
 mod take;
 mod validity;
+
+pub(super) use dict_codes::PatchedCodes;
+pub(super) use dict_codes::SlicedPatchedCodes;
 use vortex_error::VortexResult;
 
 use crate::ArrayRef;
