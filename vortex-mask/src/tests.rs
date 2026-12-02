@@ -433,8 +433,7 @@ fn mask_from_buffer_with_slices(
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic]
+#[should_panic(expected = "Slices must cover every set bit of the buffer")]
 fn mask_from_buffer_with_slices_missing_set_bit() {
     Mask::from_buffer_with_slices(
         BitBuffer::from_iter([true, true, false, true]),
@@ -443,13 +442,44 @@ fn mask_from_buffer_with_slices_missing_set_bit() {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic]
+#[should_panic(expected = "is not fully set in the buffer")]
 fn mask_from_buffer_with_slices_unset_bit() {
     Mask::from_buffer_with_slices(
         BitBuffer::from_iter([true, false, false, true]),
         vec![(0, 2)],
     );
+}
+
+#[test]
+fn test_mask_from_buffer_with_slices_rejects_invalid_slices() {
+    let assert_panics = |f: fn()| {
+        assert!(std::panic::catch_unwind(f).is_err());
+    };
+
+    // Out-of-bounds slice end.
+    assert_panics(|| {
+        Mask::from_buffer_with_slices(BitBuffer::from_iter([true, true]), vec![(0, 3)]);
+    });
+    // Unsorted slices.
+    assert_panics(|| {
+        Mask::from_buffer_with_slices(
+            BitBuffer::from_iter([true, false, true, false]),
+            vec![(2, 3), (0, 1)],
+        );
+    });
+    // Overlapping slices.
+    assert_panics(|| {
+        Mask::from_buffer_with_slices(
+            BitBuffer::from_iter([true, true, true, false]),
+            vec![(0, 2), (1, 3)],
+        );
+    });
+
+    // Valid unchecked construction coalesces adjacent slices.
+    let buf = BitBuffer::from_iter([false, true, true, true, false]);
+    // SAFETY: `(1, 2)` and `(2, 4)` are sorted, non-overlapping, in-bounds, and cover all set bits.
+    let mask = unsafe { Mask::from_buffer_with_slices_unchecked(buf, vec![(1, 2), (2, 4)]) };
+    assert_eq!(mask.slices(), AllOr::Some(&[(1, 4)][..]));
 }
 
 #[test]
@@ -652,4 +682,328 @@ fn selection_filters_like_bitmap(
         .collect::<Vec<_>>();
     let filtered = filter_buffer(data, selection, BufferAllocatorRef::static_ref());
     assert_eq!(filtered.as_slice(), expected.as_slice());
+}
+
+#[test]
+fn test_mask_value_out_of_bounds_panics() {
+    let values_mask = Mask::from_buffer(BitBuffer::from_iter([true, false, true]));
+    for (mask, bad_idx) in [
+        (Mask::new_true(0), 0),
+        (Mask::new_false(0), 0),
+        (Mask::new_true(3), 3),
+        (Mask::new_false(3), 3),
+        (values_mask, 3),
+    ] {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mask.value(bad_idx))).is_err()
+        );
+    }
+}
+
+#[test]
+fn test_mask_valid_counts_for_indices_rejects_unsorted_and_oob() {
+    let masks = [
+        Mask::new_true(3),
+        Mask::new_false(3),
+        Mask::from_buffer(BitBuffer::from_iter([true, false, true])),
+    ];
+    for mask in &masks {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mask.valid_counts_for_indices(&[2, 1])
+            }))
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mask.valid_counts_for_indices(&[0, 4])
+            }))
+            .is_err()
+        );
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde_tests {
+    use serde::Deserialize;
+    use serde::Serialize;
+    use serde::de::EnumAccess;
+    use serde::de::IntoDeserializer;
+    use serde::de::VariantAccess;
+    use serde::de::value::BytesDeserializer;
+    use serde::de::value::Error as ValueError;
+    use serde::de::value::MapDeserializer;
+    use serde::ser::SerializeStruct;
+    use vortex_buffer::BitBuffer;
+
+    use crate::Mask;
+    use crate::MaskValues;
+
+    #[derive(Clone, Debug)]
+    enum Wire {
+        Usize(usize),
+        F64(f64),
+        Bytes(Vec<u8>),
+        Struct(Vec<(&'static str, Wire)>),
+        NewtypeVariant(&'static str, Box<Wire>),
+    }
+
+    impl<'de> IntoDeserializer<'de, ValueError> for Wire {
+        type Deserializer = WireDe;
+
+        fn into_deserializer(self) -> Self::Deserializer {
+            WireDe(self)
+        }
+    }
+
+    struct WireDe(Wire);
+
+    impl<'de> serde::Deserializer<'de> for WireDe {
+        type Error = ValueError;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            match self.0 {
+                Wire::Usize(n) => visitor.visit_u64(n as u64),
+                Wire::F64(v) => visitor.visit_f64(v),
+                Wire::Bytes(b) => BytesDeserializer::new(&b).deserialize_bytes(visitor),
+                Wire::Struct(fields) => {
+                    MapDeserializer::new(fields.into_iter()).deserialize_map(visitor)
+                }
+                Wire::NewtypeVariant(name, inner) => visitor.visit_enum(VariantDe(name, *inner)),
+            }
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    struct VariantDe(&'static str, Wire);
+
+    impl<'de> EnumAccess<'de> for VariantDe {
+        type Error = ValueError;
+        type Variant = WireDe;
+
+        fn variant_seed<V: serde::de::DeserializeSeed<'de>>(
+            self,
+            seed: V,
+        ) -> Result<(V::Value, Self::Variant), Self::Error> {
+            let tag = seed.deserialize(self.0.into_deserializer())?;
+            Ok((tag, WireDe(self.1)))
+        }
+    }
+
+    impl<'de> VariantAccess<'de> for WireDe {
+        type Error = ValueError;
+
+        fn unit_variant(self) -> Result<(), Self::Error> {
+            Err(serde::de::Error::custom("unsupported"))
+        }
+        fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(
+            self,
+            seed: T,
+        ) -> Result<T::Value, Self::Error> {
+            seed.deserialize(self)
+        }
+        fn tuple_variant<V: serde::de::Visitor<'de>>(
+            self,
+            _: usize,
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("unsupported"))
+        }
+        fn struct_variant<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("unsupported"))
+        }
+    }
+
+    struct WireSer;
+
+    struct StructSer(Vec<(&'static str, Wire)>);
+
+    macro_rules! unsupported_ser {
+        ($($name:ident($($arg:ty),*) -> $ret:ty;)*) => {
+            $(fn $name(self, $(_: $arg),*) -> Result<$ret, ValueError> {
+                Err(serde::ser::Error::custom("unsupported"))
+            })*
+        };
+    }
+
+    impl serde::Serializer for WireSer {
+        type Ok = Wire;
+        type Error = ValueError;
+        type SerializeSeq = serde::ser::Impossible<Wire, ValueError>;
+        type SerializeTuple = serde::ser::Impossible<Wire, ValueError>;
+        type SerializeTupleStruct = serde::ser::Impossible<Wire, ValueError>;
+        type SerializeTupleVariant = serde::ser::Impossible<Wire, ValueError>;
+        type SerializeMap = serde::ser::Impossible<Wire, ValueError>;
+        type SerializeStruct = StructSer;
+        type SerializeStructVariant = serde::ser::Impossible<Wire, ValueError>;
+
+        fn serialize_u64(self, v: u64) -> Result<Wire, ValueError> {
+            Ok(Wire::Usize(
+                usize::try_from(v).map_err(serde::ser::Error::custom)?,
+            ))
+        }
+        fn serialize_f64(self, v: f64) -> Result<Wire, ValueError> {
+            Ok(Wire::F64(v))
+        }
+        fn serialize_bytes(self, v: &[u8]) -> Result<Wire, ValueError> {
+            Ok(Wire::Bytes(v.to_vec()))
+        }
+        fn serialize_struct(self, _: &'static str, _: usize) -> Result<StructSer, ValueError> {
+            Ok(StructSer(Vec::new()))
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            variant: &'static str,
+            value: &T,
+        ) -> Result<Wire, ValueError> {
+            Ok(Wire::NewtypeVariant(
+                variant,
+                Box::new(value.serialize(WireSer)?),
+            ))
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Wire, ValueError> {
+            Err(serde::ser::Error::custom("unsupported"))
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Wire, ValueError> {
+            Err(serde::ser::Error::custom("unsupported"))
+        }
+        unsupported_ser! {
+            serialize_bool(bool) -> Wire;
+            serialize_i8(i8) -> Wire;
+            serialize_i16(i16) -> Wire;
+            serialize_i32(i32) -> Wire;
+            serialize_i64(i64) -> Wire;
+            serialize_u8(u8) -> Wire;
+            serialize_u16(u16) -> Wire;
+            serialize_u32(u32) -> Wire;
+            serialize_f32(f32) -> Wire;
+            serialize_char(char) -> Wire;
+            serialize_str(&str) -> Wire;
+            serialize_none() -> Wire;
+            serialize_unit() -> Wire;
+            serialize_unit_struct(&'static str) -> Wire;
+            serialize_unit_variant(&'static str, u32, &'static str) -> Wire;
+            serialize_seq(Option<usize>) -> Self::SerializeSeq;
+            serialize_tuple(usize) -> Self::SerializeTuple;
+            serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+            serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant;
+            serialize_map(Option<usize>) -> Self::SerializeMap;
+            serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant;
+        }
+    }
+
+    impl SerializeStruct for StructSer {
+        type Ok = Wire;
+        type Error = ValueError;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), ValueError> {
+            self.0.push((key, value.serialize(WireSer)?));
+            Ok(())
+        }
+
+        fn end(self) -> Result<Wire, ValueError> {
+            Ok(Wire::Struct(self.0))
+        }
+    }
+
+    fn mask_values_wire(
+        bytes: Vec<u8>,
+        offset: usize,
+        len: usize,
+        true_count: usize,
+        density: f64,
+    ) -> Wire {
+        Wire::Struct(vec![
+            (
+                "buffer",
+                Wire::Struct(vec![
+                    ("buffer", Wire::Bytes(bytes)),
+                    ("offset", Wire::Usize(offset)),
+                    ("len", Wire::Usize(len)),
+                ]),
+            ),
+            ("true_count", Wire::Usize(true_count)),
+            ("density", Wire::F64(density)),
+        ])
+    }
+
+    #[test]
+    fn test_mask_serde_round_trip_and_rejects_invalid() -> Result<(), ValueError> {
+        for original in [
+            Mask::new_true(0),
+            Mask::new_false(0),
+            Mask::new_true(7),
+            Mask::new_false(7),
+            Mask::from_buffer(BitBuffer::from_iter([true, false, true, true, false])),
+        ] {
+            let wire = original.serialize(WireSer)?;
+            let decoded = Mask::deserialize(WireDe(wire))?;
+            assert_eq!(decoded, original);
+            assert_eq!(decoded.density().to_bits(), original.density().to_bits());
+        }
+
+        // `true_count` smaller or larger than actual popcount (3 ones in `0b01101` of len 5).
+        assert!(
+            MaskValues::deserialize(WireDe(mask_values_wire(vec![0b01101], 0, 5, 1, 0.2))).is_err()
+        );
+        assert!(
+            MaskValues::deserialize(WireDe(mask_values_wire(vec![0b01101], 0, 5, 4, 0.8))).is_err()
+        );
+        assert!(
+            Mask::deserialize(WireDe(Wire::NewtypeVariant(
+                "Values",
+                Box::new(mask_values_wire(vec![0b01101], 0, 5, 1, 0.2)),
+            )))
+            .is_err()
+        );
+
+        // Degenerate all-false or all-true `MaskValues`.
+        assert!(
+            MaskValues::deserialize(WireDe(mask_values_wire(vec![0x00], 0, 5, 0, 0.0))).is_err()
+        );
+        assert!(
+            MaskValues::deserialize(WireDe(mask_values_wire(vec![0x1F], 0, 5, 5, 1.0))).is_err()
+        );
+
+        // Invalid `density` (`NaN` or wrong ratio).
+        assert!(
+            MaskValues::deserialize(WireDe(mask_values_wire(vec![0b01101], 0, 5, 3, f64::NAN)))
+                .is_err()
+        );
+        assert!(
+            MaskValues::deserialize(WireDe(mask_values_wire(vec![0b01101], 0, 5, 3, 0.9))).is_err()
+        );
+
+        // Invalid nested `BitBuffer` inside `Mask::Values`.
+        assert!(
+            Mask::deserialize(WireDe(Wire::NewtypeVariant(
+                "Values",
+                Box::new(mask_values_wire(vec![0xFF], 0, 20, 8, 0.4)),
+            )))
+            .is_err()
+        );
+        Ok(())
+    }
 }
