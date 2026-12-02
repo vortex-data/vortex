@@ -15,7 +15,8 @@
 //! it has not claimed, the last ones above all, stay where other workers can take them. It
 //! returns `Pending` only in a pass where nothing could compute and the session's completions, or
 //! the work's claims when nothing is live, were `Pending`, so its waker is registered wherever it
-//! waits.
+//! waits. Its submits and releases are staged in its session and flushed before every return, so
+//! a host's drain after the poll sees a whole pass's demand, applied with one lock per object.
 //!
 //! A worker given a [`Liveness`] has each item it runs claim its scope's rows there while the
 //! item is live, narrowed to the item's remaining rows after each step, so values pinned to rows
@@ -626,6 +627,8 @@ impl Worker {
                 self.retire(&item);
             }
             self.work.abandon(self.id);
+            // The stream has ended, so a submit that fails now has no one to report to.
+            drop(self.io.flush());
         }
     }
 }
@@ -638,7 +641,12 @@ impl Stream for Worker {
         if this.finished {
             return Poll::Ready(None);
         }
-        match this.poll_inner(cx) {
+        let mut polled = this.poll_inner(cx);
+        // A pass's submits and releases reach the scheduler together, before the worker yields.
+        if let Err(error) = this.io.flush() {
+            polled = Poll::Ready(Some(Err(error)));
+        }
+        match polled {
             Poll::Ready(Some(Err(error))) => {
                 this.finish();
                 Poll::Ready(Some(Err(error)))
