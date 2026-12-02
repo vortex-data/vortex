@@ -25,6 +25,7 @@ use crate::MAX_POSTSCRIPT_SIZE;
 use crate::POSTSCRIPT_LEN_BYTES;
 use crate::VERSION;
 use crate::VERSION_BYTES;
+use crate::encryption::EncryptedLayouts;
 use crate::encryption::EncryptionSpec;
 use crate::encryption::FileEncryption;
 use crate::encryption::SegmentCipher;
@@ -107,8 +108,9 @@ impl FooterSerializer {
     /// standalone footer does not leak the file's metadata in plaintext.
     pub fn with_encryption(mut self, encryption: &FileEncryption) -> VortexResult<Self> {
         // The statistics of fields with their own key are encrypted with it. Match the footer's
-        // specs to the configured keys by their key metadata.
-        let keys = std::iter::once(encryption.footer_key()).chain(encryption.named_keys().values());
+        // field key specs, which follow the footer key's, to the configured keys by their key
+        // metadata. With a plaintext footer, the footer key encrypts statistics too.
+        let keys = encryption.field_keys().iter().map(|(_, key)| key);
         let mut key_ciphers = HashMap::default();
         for (index, spec) in self.footer.encryption_specs().iter().enumerate().skip(1) {
             if let Some(key) = keys
@@ -123,9 +125,11 @@ impl FooterSerializer {
         }
         // Readers require the footer segments to be protected by the footer's own footer key
         // spec, so reuse it when the footer describes an encrypted file.
-        let footer_cipher = match key_ciphers.get(&1) {
-            Some(cipher) => cipher.clone(),
-            None if !self.footer.encryption_specs().is_empty() => vortex_bail!(
+        let footer_cipher = match self.footer.encryption_specs().first() {
+            Some(spec) if spec.key_metadata() == encryption.footer_key().key_metadata() => {
+                encryption.cipher_for_spec(encryption.footer_key(), spec)?
+            }
+            Some(_) => vortex_bail!(
                 "The footer key of the FileEncryption does not match the footer's footer key"
             ),
             None => {
@@ -137,26 +141,18 @@ impl FooterSerializer {
                 }
                 let cipher = encryption.file_cipher(encryption.footer_key())?;
                 // Record the footer key, so that readers know that the file is encrypted. The
-                // data segments keep index 0, as they are stored in plaintext.
-                self.footer = self.footer.with_encryption_specs(
-                    vec![EncryptionSpec::plaintext(), cipher.spec().clone()].into(),
-                )?;
-                key_ciphers.insert(1, cipher.clone());
+                // data segments stay in plaintext, as no layout of the footer encrypts them.
+                self.footer = self
+                    .footer
+                    .with_encryption_specs(vec![cipher.spec().clone()].into())?;
                 cipher
             }
         };
         if encryption.is_plaintext_footer() {
-            crate::writer::reject_inlined_arrays(
-                self.footer.layout(),
-                self.footer.segment_map(),
-                encryption.footer_spec_index(),
-            )?;
-            let stats_encryption = crate::writer::StatisticsEncryption::new(
-                Some(encryption),
-                self.footer.layout(),
-                self.footer.segment_map(),
-                self.footer.dtype(),
-            )?;
+            // A plaintext footer reveals the statistics in the shared segment to every reader, so
+            // route the statistics of encrypted data to segments of their own.
+            let stats_encryption = EncryptedLayouts::new(self.footer.layout(), None, None)?
+                .statistics(self.footer.dtype(), None)?;
             if stats_encryption.omit_all {
                 self.footer.statistics = None;
             } else if !stats_encryption.omitted.is_empty() {
@@ -168,6 +164,7 @@ impl FooterSerializer {
             self.footer = self
                 .footer
                 .with_statistics_encryption(stats_encryption.keyed)?;
+            key_ciphers.insert(0, footer_cipher.clone());
         }
         Ok(self
             .with_cipher(footer_cipher, encryption.is_plaintext_footer())
@@ -225,35 +222,25 @@ impl FooterSerializer {
                 .metadata_segments()
                 .map(|(key, segment)| (key.to_string(), *segment))
                 .collect::<Vec<_>>();
+            let encryption = footer
+                .metadata_encryption()
+                .cloned()
+                .unwrap_or_else(EncryptionSpec::plaintext);
             let segments = locators
                 .iter()
-                .map(|(key, segment)| {
-                    Ok(PostscriptMetadata {
-                        key: key.clone(),
-                        segment: PostscriptSegment {
-                            offset: segment.offset,
-                            length: segment.length,
-                            alignment: segment.alignment,
-                            encryption: footer.segment_encryption(segment)?,
-                            signature: None,
-                        },
-                    })
+                .map(|(key, segment)| PostscriptMetadata {
+                    key: key.clone(),
+                    segment: PostscriptSegment {
+                        offset: segment.offset,
+                        length: segment.length,
+                        alignment: segment.alignment,
+                        encryption: encryption.clone(),
+                        signature: None,
+                    },
                 })
-                .collect::<VortexResult<_>>()?;
+                .collect();
             (segments, locators)
         } else {
-            let encryption = match cipher {
-                None => 0,
-                Some(cipher) => footer
-                    .encryption_specs()
-                    .iter()
-                    .position(|spec| spec == cipher.spec())
-                    .and_then(|index| u16::try_from(index).ok())
-                    .ok_or_else(|| {
-                        vortex_err!("Footer encryption specs do not include the file's spec")
-                    })?,
-            };
-
             let mut metadata = std::mem::take(&mut self.metadata)
                 .into_iter()
                 .collect::<Vec<_>>();
@@ -275,7 +262,6 @@ impl FooterSerializer {
                         offset: segment.offset,
                         length: segment.length,
                         alignment: segment.alignment,
-                        encryption,
                     },
                 ));
                 segments.push(PostscriptMetadata { key, segment });

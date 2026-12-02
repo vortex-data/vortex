@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::io;
 use std::io::Write;
@@ -29,7 +28,6 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldPath;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::iter::ArrayIteratorExt;
@@ -55,12 +53,11 @@ use vortex_io::runtime::BlockingRuntime;
 use vortex_io::runtime::JoinOutcome;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::LayoutContext;
-use vortex_layout::LayoutRef;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::LayoutWriterContext;
+use vortex_layout::VTable;
 use vortex_layout::layouts::file_stats::FileStatsSelection;
 use vortex_layout::layouts::file_stats::accumulate_stats;
-use vortex_layout::layouts::flat::Flat;
 use vortex_layout::sequence::SequenceId;
 use vortex_layout::sequence::SequentialStreamAdapter;
 use vortex_layout::sequence::SequentialStreamExt;
@@ -75,14 +72,14 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::Footer;
 use crate::MAGIC_BYTES;
 use crate::WriteStrategyBuilder;
-use crate::encryption::EncryptionSpec;
+use crate::encryption::DataEncryption;
+use crate::encryption::ENCRYPTED_LAYOUT_ID;
+use crate::encryption::Encrypted;
 use crate::encryption::FileEncryption;
-use crate::encryption::SegmentCipher;
+use crate::encryption::StatisticsEncryption;
 use crate::footer::FileStatistics;
 use crate::footer::MAX_METADATA_KEY_BYTES;
 use crate::footer::MAX_METADATA_SEGMENTS;
-use crate::footer::SegmentSpec;
-use crate::footer::attribute_segments;
 use crate::segments::writer::BufferedSegmentSink;
 
 /// Configure a new writer, which can eventually be used to write an [`ArrayStream`] into a sink
@@ -189,7 +186,7 @@ impl VortexWriteOptions {
     /// field's own key when it has one, with the footer key otherwise, and stored in plaintext for
     /// a plaintext field of a file with a plaintext footer. A reader only sees the statistics of
     /// the fields it can decrypt. This holds for custom strategies too, since the keys are taken
-    /// from the segments each field wrote.
+    /// from the `vortex.encrypted` layouts of each field.
     pub fn with_encryption(mut self, encryption: FileEncryption) -> Self {
         self.encryption = Some(encryption);
         self
@@ -292,15 +289,21 @@ impl VortexWriteOptions {
     }
 
     /// Check the configured [`FileEncryption`] before any bytes are written.
+    ///
+    /// Encrypted files use the `vortex.encrypted` layout, so unless editions are disabled, the
+    /// session must enable an edition that contains it, such as the `unstable` edition.
     pub fn validate_encryption(&self) -> VortexResult<()> {
-        if let Some(encryption) = &self.encryption {
-            if !encryption.field_keys().is_empty() && self.strategy.is_some() {
-                vortex_bail!(
-                    "FileEncryption::with_field_key applies to the default strategy only; \
-                     configure field encryption on the custom strategy instead"
-                );
-            }
-            encryption.validate()?;
+        let Some(encryption) = &self.encryption else {
+            return Ok(());
+        };
+        encryption.validate()?;
+        if !self.disable_editions
+            && !edition_filter(&self.session, ComponentKind::Layout).contains(&Encrypted.id())
+        {
+            vortex_bail!(
+                "Encrypted files use the {ENCRYPTED_LAYOUT_ID} layout, which no enabled edition \
+                 contains; enable the unstable edition on the session"
+            );
         }
         Ok(())
     }
@@ -453,20 +456,27 @@ impl VortexWriteOptions {
         };
         let (send, recv_stream) = bounded(capacity);
 
-        let EncryptingSink {
-            segments,
-            cipher,
-            encryption_specs,
-            key_ciphers,
-        } = encrypting_sink(
-            BufferedSegmentSink::new(send, write.position(), self.backpressure.clone()),
-            self.encryption.as_ref(),
-        )?;
-        let segments = Arc::new(segments);
+        let segments = Arc::new(BufferedSegmentSink::new(
+            send,
+            write.position(),
+            self.backpressure.clone(),
+        ));
+
+        // The footer key encrypts the footer, and the data through a `vortex.encrypted` layout
+        // at the root, whatever the strategy. Field keys encrypt their fields through
+        // `vortex.encrypted` layouts that the struct writers insert.
+        let data_encryption = self
+            .encryption
+            .as_ref()
+            .map(|encryption| DataEncryption::new(encryption, &dtype))
+            .transpose()?;
+        let (strategy, ctx2) = match &data_encryption {
+            None => (strategy, ctx.clone()),
+            Some(encryption) => encryption.wrap(strategy, ctx.clone(), &segments),
+        };
 
         // We spawn the layout future so it is driven in the background while we write the
         // buffer stream, so we don't need to poll it until all buffers have been drained.
-        let ctx2 = ctx.clone();
         let session = self.session.clone();
         let layout_fut = self.session.handle().spawn_nested(move |_| async move {
             let layout = strategy
@@ -478,7 +488,7 @@ impl VortexWriteOptions {
                     &session,
                 )
                 .await?;
-            Ok::<_, VortexError>((layout, segments.segment_specs()))
+            Ok::<_, VortexError>((layout, segments.segment_specs(), segments.segment_keys()))
         });
 
         // Flush buffers as they arrive
@@ -493,10 +503,14 @@ impl VortexWriteOptions {
             drop(reservation);
         }
 
-        let (layout, segment_specs) = layout_fut.await?;
-        if let Some(encryption) = &self.encryption {
-            reject_inlined_arrays(&layout, &segment_specs, encryption.footer_spec_index())?;
-        }
+        let (layout, segment_specs, segment_keys) = layout_fut.await?;
+        // Route the statistics of each field by the keys of its data.
+        let statistics_encryption = match &data_encryption {
+            None => StatisticsEncryption::default(),
+            Some(encryption) => encryption
+                .check_layout(&layout, &segment_keys)?
+                .statistics(&dtype, encryption.footer_key())?,
+        };
 
         // The input stream has ended, so the deferred segments are complete.
         let mut metadata = self.metadata;
@@ -504,8 +518,6 @@ impl VortexWriteOptions {
         validate_metadata_segments(&metadata)?;
 
         // Assemble the Footer object now that we have all the segments.
-        let statistics_encryption =
-            StatisticsEncryption::new(self.encryption.as_ref(), &layout, &segment_specs, &dtype)?;
         let statistics = if omit_statistics || statistics_encryption.omit_all {
             None
         } else if write_nested_statistics {
@@ -529,18 +541,21 @@ impl VortexWriteOptions {
             statistics,
             ReadContext::new(ctx.array_ctx().to_ids()),
         );
-        if cipher.is_some() {
+        if let Some(encryption) = &data_encryption {
             footer = footer
-                .with_encryption_specs(encryption_specs.into())?
+                .with_encryption_specs(encryption.specs().into())?
                 .with_statistics_encryption(statistics_encryption.keyed)?;
         }
 
         // Emit the footer buffers and EOF.
         let mut serializer = footer.clone().into_serializer(&self.session);
-        if let (Some(encryption), Some(cipher)) = (&self.encryption, cipher) {
+        if let (Some(encryption), Some(data_encryption)) = (&self.encryption, &data_encryption) {
             serializer = serializer
-                .with_cipher(cipher, encryption.is_plaintext_footer())
-                .with_key_ciphers(key_ciphers);
+                .with_cipher(
+                    data_encryption.footer_cipher().clone(),
+                    encryption.is_plaintext_footer(),
+                )
+                .with_key_ciphers(data_encryption.ciphers()?);
         }
         let (footer_buffers, metadata, approx_byte_size) = serializer
             .with_layout_context(new_layout_context(&self.session, enforce_editions))
@@ -564,22 +579,15 @@ impl VortexWriteOptions {
         })
     }
 
-    /// The default layout strategy, with the field encryption the [`FileEncryption`] configures.
+    /// The default layout strategy.
     fn default_strategy(&self, enforce_editions: bool) -> Arc<dyn LayoutStrategy> {
         let mut compressor = BtrBlocksCompressorBuilder::from_session(&self.session);
         if !enforce_editions {
             compressor = compressor.disable_editions();
         }
-        let mut builder =
-            WriteStrategyBuilder::from_session(&self.session).with_btrblocks_builder(compressor);
-        for (field, name) in self
-            .encryption
-            .iter()
-            .flat_map(|encryption| encryption.field_keys())
-        {
-            builder = builder.with_field_encryption(field.clone(), name.clone());
-        }
-        builder.build()
+        WriteStrategyBuilder::from_session(&self.session)
+            .with_btrblocks_builder(compressor)
+            .build()
     }
 
     /// Create a push-based [`Writer`] that can be used to incrementally write arrays to the file.
@@ -633,164 +641,6 @@ impl VortexWriteOptions {
         .fuse();
         writer
     }
-}
-
-/// Where the file-level statistics of each top-level field are stored, so that no reader sees
-/// the statistics of a field it cannot decrypt.
-pub(crate) struct StatisticsEncryption {
-    /// Fields whose statistics are encrypted with the key at the given encryption spec index,
-    /// in a segment of their own.
-    pub(crate) keyed: Vec<(u32, u16)>,
-    /// Fields whose statistics are omitted, because their segments use several keys.
-    pub(crate) omitted: Vec<u32>,
-    /// Whether all file statistics must be omitted (e.g. an encrypted non-struct root array with a
-    /// plaintext footer, where there are no struct fields to carry per-field encrypted statistics).
-    pub(crate) omit_all: bool,
-}
-
-impl StatisticsEncryption {
-    /// Attribute every segment of the layout tree to its top-level field, and route each field's
-    /// statistics by the keys of its segments: a field encrypted with the key that protects the
-    /// shared statistics segment, or stored in plaintext, keeps its statistics there.
-    pub(crate) fn new(
-        encryption: Option<&FileEncryption>,
-        layout: &LayoutRef,
-        segments: &[SegmentSpec],
-        dtype: &DType,
-    ) -> VortexResult<Self> {
-        let mut result = Self {
-            keyed: Vec::new(),
-            omitted: Vec::new(),
-            omit_all: false,
-        };
-        let Some(encryption) = encryption else {
-            return Ok(result);
-        };
-        let Some(fields) = dtype.as_struct_fields_opt() else {
-            if encryption.is_plaintext_footer() && segments.iter().any(|s| s.encryption != 0) {
-                result.omit_all = true;
-            }
-            return Ok(result);
-        };
-        // The shared statistics segment is readable by the footer's readers.
-        let shared_key = encryption.footer_spec_index();
-
-        let mut field_keys: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); fields.nfields()];
-        for (segment_id, path) in attribute_segments(layout, |_| {})? {
-            let Some(Field::Name(name)) = path.parts().first() else {
-                continue;
-            };
-            let (Some(index), Some(segment)) =
-                (fields.find(name), segments.get(*segment_id as usize))
-            else {
-                continue;
-            };
-            if segment.encryption != 0 {
-                field_keys[index].insert(segment.encryption);
-            }
-        }
-
-        for (index, mut keys) in field_keys.into_iter().enumerate() {
-            let field = u32::try_from(index)?;
-            keys.remove(&shared_key);
-            match keys.len() {
-                0 => {}
-                1 => result
-                    .keyed
-                    .push((field, keys.pop_first().vortex_expect("one key"))),
-                _ => {
-                    tracing::warn!(
-                        "Omitting the file statistics of field {} as its segments are encrypted \
-                         with several keys",
-                        fields.names()[index]
-                    );
-                    result.omitted.push(field);
-                }
-            }
-        }
-        Ok(result)
-    }
-}
-
-/// Reject flat layouts that inline their array's encoding tree in the layout, when their segment
-/// is protected differently from the footer.
-///
-/// The encoding tree holds values of the array, such as constants and frame-of-reference bases,
-/// which would be visible to every reader of the footer.
-pub(crate) fn reject_inlined_arrays(
-    layout: &LayoutRef,
-    segments: &[SegmentSpec],
-    footer_spec_index: u16,
-) -> VortexResult<()> {
-    for layout in layout.depth_first_traversal() {
-        let layout = layout?;
-        let Some(flat) = layout.as_opt::<Flat>() else {
-            continue;
-        };
-        if flat.array_tree().is_none() {
-            continue;
-        }
-        let encryption = segments
-            .get(*flat.segment_id() as usize)
-            .map_or(0, |segment| segment.encryption);
-        if encryption != 0 && encryption != footer_spec_index {
-            vortex_bail!(
-                "Flat layouts that inline their array encoding tree (FLAT_LAYOUT_INLINE_ARRAY_NODE) \
-                 are not supported for segments protected differently from the footer, as the \
-                 footer would reveal values of the encrypted array"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// A segment sink configured for encryption, with the ciphers the footer needs.
-struct EncryptingSink {
-    segments: BufferedSegmentSink,
-    /// The footer key's cipher, if the file is encrypted.
-    cipher: Option<SegmentCipher>,
-    /// The footer's encryption specs.
-    encryption_specs: Vec<EncryptionSpec>,
-    /// The cipher of every encrypted spec, by index.
-    key_ciphers: HashMap<u16, SegmentCipher>,
-}
-
-/// Configure `segments` to encrypt segments as `encryption` requires.
-fn encrypting_sink(
-    mut segments: BufferedSegmentSink,
-    encryption: Option<&FileEncryption>,
-) -> VortexResult<EncryptingSink> {
-    let Some(encryption) = encryption else {
-        return Ok(EncryptingSink {
-            segments,
-            cipher: None,
-            encryption_specs: Vec::new(),
-            key_ciphers: HashMap::default(),
-        });
-    };
-    let cipher = encryption.file_cipher(encryption.footer_key())?;
-    // Index 0 of the footer's encryption specs is reserved for plaintext segments, and index 1
-    // holds the footer key, even if no data segment uses it.
-    let mut encryption_specs = vec![EncryptionSpec::plaintext(), cipher.spec().clone()];
-    let mut key_ciphers = HashMap::from_iter([(1, cipher.clone())]);
-    if !encryption.is_plaintext_fields() {
-        segments = segments.with_default_cipher(cipher.clone(), 1);
-    }
-    // The named keys are sorted, so that the footer is deterministic.
-    for (name, key) in encryption.named_keys() {
-        let named = encryption.file_cipher(key)?;
-        let index = u16::try_from(encryption_specs.len())
-            .map_err(|_| vortex_err!("Too many encryption keys"))?;
-        encryption_specs.push(named.spec().clone());
-        key_ciphers.insert(index, named.clone());
-        segments = segments.with_named_cipher(name.clone(), named, index);
-    }
-    Ok(EncryptingSink {
-        segments,
-        cipher: Some(cipher),
-        encryption_specs,
-        key_ciphers,
-    })
 }
 
 fn new_array_context(session: &VortexSession, enforce_editions: bool) -> ArrayContext {
@@ -1251,9 +1101,6 @@ mod tests {
     use vortex_array::arrays::Bool;
     use vortex_array::arrays::Primitive;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
-    use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
     use vortex_edition::ComponentKind;
     use vortex_edition::Edition;
@@ -1263,46 +1110,10 @@ mod tests {
     use vortex_edition::EditionMember;
     use vortex_edition::EditionSession;
     use vortex_edition::EditionSessionExt;
-    use vortex_layout::layouts::flat::FlatLayout;
-    use vortex_layout::segments::SegmentId;
     use vortex_session::VortexSession;
     use vortex_session::registry::CachedId;
 
     use super::*;
-
-    /// An inline array encoding tree would reveal a field's values to readers of the footer, so
-    /// it is rejected for segments protected differently from the footer.
-    #[rstest]
-    #[case::plaintext(0, 1, true)]
-    #[case::footer_key(1, 1, true)]
-    #[case::field_key(2, 1, false)]
-    #[case::plaintext_footer_with_plaintext_segment(0, 0, true)]
-    #[case::plaintext_footer_with_footer_key(1, 0, false)]
-    fn rejects_inlined_arrays_of_field_keys(
-        #[case] encryption: u16,
-        #[case] footer_spec_index: u16,
-        #[case] accepted: bool,
-    ) -> VortexResult<()> {
-        let layout = FlatLayout::new_with_metadata(
-            1,
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-            SegmentId::from(0),
-            ReadContext::new([]),
-            Some(ByteBuffer::copy_from(b"tree")),
-        )
-        .into_layout();
-        let segments = [SegmentSpec {
-            offset: 0,
-            length: 4,
-            alignment: Alignment::none(),
-            encryption,
-        }];
-        assert_eq!(
-            reject_inlined_arrays(&layout, &segments, footer_spec_index).is_ok(),
-            accepted
-        );
-        Ok(())
-    }
 
     #[test]
     fn array_context_only_permits_enabled_encodings() -> VortexResult<()> {

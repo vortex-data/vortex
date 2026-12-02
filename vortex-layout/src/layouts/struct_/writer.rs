@@ -234,13 +234,15 @@ impl LayoutStrategy for StructStrategy {
                 handle.spawn_nested(move |_| {
                     // Validity is written through the validity strategy; every other field
                     // resolves to its named override or the default strategy.
-                    let writer = if is_validity {
-                        Arc::clone(&self.validity)
+                    let (ctx, writer) = if is_validity {
+                        (ctx, Arc::clone(&self.validity))
                     } else {
-                        self.field_writers
+                        let writer = self
+                            .field_writers
                             .get(&name)
                             .cloned()
-                            .unwrap_or_else(|| Arc::clone(&self.default))
+                            .unwrap_or_else(|| Arc::clone(&self.default));
+                        ctx.enter_field(&name, writer)
                     };
 
                     async move {
