@@ -6,6 +6,9 @@ use std::sync::Arc;
 use arrow_array::Array as ArrowArray;
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_schema::Field;
+use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
+use parquet_variant::Variant as PqVariant;
+use parquet_variant::VariantBuilder;
 use parquet_variant_compute::VariantArray as ArrowVariantArray;
 use vortex_array::Array;
 use vortex_array::ArrayParts;
@@ -22,11 +25,13 @@ use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::list_from_list_view;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
@@ -187,6 +192,16 @@ pub(crate) fn logical_shredded_from_parquet_typed_value(
     typed_value: ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    logical_shredded_with_residual(metadata, typed_value, ctx).map(|(shredded, _)| shredded)
+}
+
+/// Converts a Parquet `typed_value` tree and reports whether any nested field carries non-null
+/// residual `value` bytes that still reference `metadata`.
+fn logical_shredded_with_residual(
+    metadata: &ArrayRef,
+    typed_value: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<(ArrayRef, bool)> {
     if typed_value.dtype().is_list() {
         // Lists keep their offsets and validity. Each element reads its row's metadata, so the
         // elements are taken from a `ListArray` whose offsets map elements to rows.
@@ -201,49 +216,60 @@ pub(crate) fn logical_shredded_from_parquet_typed_value(
         let elements = list_array.elements().clone();
         let element_metadata =
             element_metadata(metadata, list_array.offsets(), elements.len(), ctx)?;
-        let elements =
-            logical_shredded_from_parquet_field(&element_metadata, elements.clone(), ctx)?
-                .unwrap_or(elements);
-        return Ok(ListArray::try_new(
-            elements,
-            list_array.offsets().clone(),
-            list_array.list_validity(),
-            ctx,
-        )?
-        .into_array());
+        let (elements, has_residual) =
+            match logical_shredded_from_parquet_field(&element_metadata, elements.clone(), ctx)? {
+                Some((field, has_residual)) => (field, has_residual),
+                None => (elements, false),
+            };
+        return Ok((
+            ListArray::try_new(
+                elements,
+                list_array.offsets().clone(),
+                list_array.list_validity(),
+                ctx,
+            )?
+            .into_array(),
+            has_residual,
+        ));
     }
 
     if !typed_value.dtype().is_struct() {
-        return Ok(typed_value);
+        return Ok((typed_value, false));
     }
     let struct_array = typed_value.execute::<StructArray>(ctx)?;
 
     // For object shredding, each struct field is a logical object field.
     let mut names = Vec::new();
     let mut fields = Vec::new();
+    let mut has_residual = false;
     for (name, field) in struct_array
         .names()
         .iter()
         .zip(struct_array.iter_unmasked_fields())
     {
-        if let Some(logical_field) =
+        if let Some((logical_field, field_has_residual)) =
             logical_shredded_from_parquet_field(metadata, field.clone(), ctx)?
         {
             names.push(FieldName::from(name.as_ref()));
             fields.push(logical_field);
+            has_residual |= field_has_residual;
         }
     }
 
-    Ok(StructArray::try_new(
-        FieldNames::from_iter(names),
-        fields,
-        struct_array.len(),
-        struct_array.validity()?,
-    )?
-    .into_array())
+    Ok((
+        StructArray::try_new(
+            FieldNames::from_iter(names),
+            fields,
+            struct_array.len(),
+            struct_array.validity()?,
+        )?
+        .into_array(),
+        has_residual,
+    ))
 }
 
-/// Converts one Parquet shredded field to the corresponding canonical shredded child.
+/// Converts one Parquet shredded field to the corresponding canonical shredded child, reporting
+/// whether it or any descendant carries non-null residual `value` bytes.
 ///
 /// A wrapper with only a `value` column becomes an unshredded Variant child, because the Parquet
 /// shredding spec keeps a shredded field's value in its own wrapper, not in the parent residual.
@@ -252,9 +278,9 @@ fn logical_shredded_from_parquet_field(
     metadata: &ArrayRef,
     field: ArrayRef,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
+) -> VortexResult<Option<(ArrayRef, bool)>> {
     if !field.dtype().is_struct() {
-        return Ok(Some(field));
+        return Ok(Some((field, false)));
     }
     let field_struct = field.execute::<StructArray>(ctx)?;
 
@@ -263,8 +289,7 @@ fn logical_shredded_from_parquet_field(
         .iter()
         .all(|name| matches!(name.as_ref(), "value" | "typed_value"));
     if !only_parquet_fields {
-        return logical_shredded_from_parquet_typed_value(metadata, field_struct.into_array(), ctx)
-            .map(Some);
+        return logical_shredded_with_residual(metadata, field_struct.into_array(), ctx).map(Some);
     }
 
     let validity = field_struct.struct_validity();
@@ -277,28 +302,94 @@ fn logical_shredded_from_parquet_field(
     let value = child("value")?;
     let typed_value = child("typed_value")?;
 
+    let (shredded, typed_has_residual) = match typed_value {
+        Some(typed) => {
+            let (shredded, has_residual) = logical_shredded_with_residual(metadata, typed, ctx)?;
+            (Some(shredded), has_residual)
+        }
+        None => (None, false),
+    };
+    let mut has_residual = typed_has_residual;
     let core = value
         .map(|value| {
-            let validity = match &typed_value {
+            let len = field_struct.len();
+            let raw = value.validity()?.execute_mask(len, ctx)?;
+            let validity = match &shredded {
                 Some(typed) => {
-                    let len = field_struct.len();
-                    let raw = value.validity()?.execute_mask(len, ctx)?;
                     let typed = typed.validity()?.execute_mask(len, ctx)?;
                     Validity::from_mask(&raw | &typed, Nullability::Nullable)
                 }
+                None if raw.all_false() => Validity::AllInvalid,
                 None => value.validity()?.into_nullable(),
             };
-            ParquetVariant::try_new(validity, metadata.clone(), Some(value), None)
+            // A shredded field with no residual bytes never consults the root dictionary; cloning
+            // `metadata` here would store a full copy of it for every complete field.
+            let (metadata, value) = if raw.all_false() {
+                let metadata = if typed_has_residual {
+                    metadata.clone()
+                } else {
+                    shredded_field_metadata(shredded.as_ref(), len)
+                };
+                (
+                    metadata,
+                    ConstantArray::new(Scalar::null(value.dtype().clone()), len).into_array(),
+                )
+            } else {
+                has_residual = true;
+                (metadata.clone(), value)
+            };
+            ParquetVariant::try_new(validity, metadata, Some(value), None)
         })
         .transpose()?;
-    let shredded = typed_value
-        .map(|typed| logical_shredded_from_parquet_typed_value(metadata, typed, ctx))
-        .transpose()?;
     match core {
-        Some(core) => Ok(Some(
+        Some(core) => Ok(Some((
             VariantArray::try_new(core.into_array(), shredded)?.into_array(),
-        )),
-        None => Ok(shredded),
+            has_residual,
+        ))),
+        None => Ok(shredded.map(|shredded| (shredded, has_residual))),
+    }
+}
+
+/// Builds a constant metadata column sufficient to unshred `shredded` when no residual bytes
+/// exist in the subtree.
+fn shredded_field_metadata(shredded: Option<&ArrayRef>, len: usize) -> ArrayRef {
+    let mut names = Vec::new();
+    if let Some(shredded) = shredded {
+        collect_logical_field_names(shredded, &mut names);
+    }
+    let bytes = if names.is_empty() {
+        EMPTY_VARIANT_METADATA_BYTES.to_vec()
+    } else {
+        let mut builder =
+            VariantBuilder::new().with_field_names(names.iter().map(FieldName::as_ref));
+        builder.append_value(PqVariant::Null);
+        builder.finish().0
+    };
+    ConstantArray::new(Scalar::binary(bytes, Nullability::NonNullable), len).into_array()
+}
+
+fn collect_logical_field_names(shredded: &ArrayRef, names: &mut Vec<FieldName>) {
+    if let Some(variant) = shredded.as_opt::<Variant>() {
+        if let Some(inner) = variant.shredded() {
+            collect_logical_field_names(inner, names);
+        }
+        return;
+    }
+    match shredded.dtype() {
+        DType::Struct(fields, _) => {
+            names.extend(fields.names().iter().cloned());
+            if let Some(struct_array) = shredded.as_opt::<Struct>() {
+                for field in struct_array.iter_unmasked_fields() {
+                    collect_logical_field_names(field, names);
+                }
+            }
+        }
+        DType::List(..) => {
+            if let Some(list_array) = shredded.as_opt::<List>() {
+                collect_logical_field_names(list_array.elements(), names);
+            }
+        }
+        _ => {}
     }
 }
 

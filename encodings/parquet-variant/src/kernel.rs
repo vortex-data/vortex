@@ -54,6 +54,12 @@ use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
+use vortex_array::scalar_fn::builtin::mask::MaskExecuteAdaptor;
+use vortex_array::scalar_fn::builtin::mask::MaskKernel;
+use vortex_array::scalar_fn::builtin::mask::MaskReduce;
+use vortex_array::scalar_fn::builtin::mask::MaskReduceAdaptor;
+use vortex_array::validity::Validity;
 use vortex_arrow::ArrowExportOptions;
 use vortex_arrow::ArrowSession;
 use vortex_arrow::ArrowSessionExt;
@@ -94,6 +100,16 @@ pub(crate) fn initialize(session: &VortexSession) {
         Dict.id(),
         ParquetVariant,
         TakeExecuteAdaptor(ParquetVariant),
+    );
+    kernels.register_execute_parent_kernel(
+        MaskFn.id(),
+        ParquetVariant,
+        MaskExecuteAdaptor(ParquetVariant),
+    );
+    kernels.register_reduce_parent_rule(
+        MaskFn,
+        ParquetVariant,
+        const { &MaskReduceAdaptor(ParquetVariant) },
     );
     kernels.register_execute_parent_kernel(VariantGet.id(), ParquetVariant, VariantGetKernel);
     kernels.register_execute_parent_kernel(VariantShred.id(), ParquetVariant, VariantShredKernel);
@@ -459,6 +475,34 @@ impl TakeExecute for ParquetVariant {
     }
 }
 
+impl MaskReduce for ParquetVariant {
+    const VALIDITY_IS_METADATA_ONLY: bool = true;
+
+    fn mask(array: ArrayView<'_, Self>, mask: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
+        Ok(Some(
+            ParquetVariant::try_new(
+                array
+                    .parquet_variant_validity()
+                    .and(Validity::Array(mask.clone()))?,
+                array.metadata().clone(),
+                array.value().cloned(),
+                array.typed_value().cloned(),
+            )?
+            .into_array(),
+        ))
+    }
+}
+
+impl MaskKernel for ParquetVariant {
+    fn mask(
+        array: ArrayView<'_, Self>,
+        mask: &ArrayRef,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        <Self as MaskReduce>::mask(array, mask)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -489,7 +533,9 @@ mod tests {
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::Constant;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray as VortexStructArray;
     use vortex_array::arrays::VarBinArray;
@@ -501,6 +547,7 @@ mod tests {
     use vortex_array::arrays::variant::decode_unshredded_storage;
     use vortex_array::assert_arrays_eq;
     use vortex_array::assert_nth_scalar_is_null;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::compute::conformance::filter::test_filter_conformance;
     use vortex_array::compute::conformance::take::test_take_conformance;
     use vortex_array::dtype::DType as VortexDType;
@@ -513,6 +560,7 @@ mod tests {
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::validity::Validity;
     use vortex_arrow::ArrowSessionExt;
+    use vortex_arrow::ExecuteArrowExt;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
@@ -2226,6 +2274,60 @@ mod tests {
                 Some(expected)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_masked_nullable_parquet_variant_exports_and_extracts() -> VortexResult<()> {
+        let storage = make_unshredded_json_array(vec![
+            Some(r#"{"a":1}"#),
+            None,
+            Some(r#"{"a":3}"#),
+            Some(r#"{"a":4}"#),
+        ])?;
+        let masked = storage.mask(BoolArray::from_iter([true, true, false, true]).into_array())?;
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let arrow = masked.clone().execute_arrow(None, &mut ctx)?;
+        assert_eq!(arrow.null_count(), 2);
+
+        let requested = VortexDType::Primitive(PType::I64, Nullability::Nullable);
+        assert_arrays_eq!(
+            execute_variant_get(masked, "$.a", Some(requested))?,
+            PrimitiveArray::from_option_iter([Some(1i64), None, None, Some(4)]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_complete_shredded_field_uses_constant_metadata() -> VortexResult<()> {
+        let events = make_nested_shredded_events()?;
+        let mut ctx = SESSION.create_execution_ctx();
+        let variant = events.as_::<Variant>();
+        let shredded = variant
+            .shredded()
+            .vortex_expect("shredded struct")
+            .clone()
+            .execute::<VortexStructArray>(&mut ctx)?;
+
+        let kind = shredded
+            .unmasked_field_by_name("kind")?
+            .as_::<Variant>()
+            .core_storage()
+            .as_::<ParquetVariant>();
+        assert!(kind.metadata().is::<Constant>());
+        assert!(kind.value().vortex_expect("kind value").is::<Constant>());
+
+        let commit = shredded
+            .unmasked_field_by_name("commit")?
+            .as_::<Variant>()
+            .core_storage()
+            .as_::<ParquetVariant>();
+        assert!(!commit.metadata().is::<Constant>());
+
+        let arrow = events.clone().execute_arrow(None, &mut ctx)?;
+        assert_eq!(arrow.len(), 3);
         Ok(())
     }
 }

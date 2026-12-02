@@ -122,9 +122,12 @@ impl LayoutStrategy for VariantStrategy {
         let mut active = None;
         let mut all_sent = true;
         while let Some((id, chunk)) = stream.try_next().await? {
+            if chunk.is_empty() {
+                continue;
+            }
             let mut exec = session.create_execution_ctx();
             let mut variant = chunk.clone().execute::<VariantArray>(&mut exec)?;
-            if variant.shredded().is_none() && !chunk.is_empty() {
+            if variant.shredded().is_none() {
                 if let Some(((column, policy), sample_eof)) = policy.take() {
                     let rows = policy.sample_rows(column);
                     if rows > chunk.len() && chunk.nbytes() < MAX_BUFFERED_BYTES {

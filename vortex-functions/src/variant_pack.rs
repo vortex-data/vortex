@@ -151,11 +151,16 @@ impl ScalarFnVTable for VariantPack {
         }
     }
 
-    fn return_dtype(&self, _options: &Self::Options, arg_dtypes: &[DType]) -> VortexResult<DType> {
+    fn return_dtype(&self, options: &Self::Options, arg_dtypes: &[DType]) -> VortexResult<DType> {
         vortex_ensure!(
             arg_dtypes[0].is_variant(),
             "VariantPack core storage must be a Variant, found {}",
             arg_dtypes[0]
+        );
+        vortex_ensure!(
+            !options.shredded_is_masked
+                || (options.complete && arg_dtypes[0].is_nullable() && arg_dtypes[1].is_nullable()),
+            "VariantPack shredded_is_masked requires complete nullable Variant storage and a nullable shredded child"
         );
         Ok(arg_dtypes[0].clone())
     }
@@ -172,6 +177,10 @@ impl ScalarFnVTable for VariantPack {
 
     fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
         args.len() == 2 && self.return_dtype(options, args).is_ok()
+    }
+
+    fn is_infallible(&self, _options: &Self::Options) -> bool {
+        true
     }
 
     fn execute(

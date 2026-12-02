@@ -88,7 +88,7 @@ impl VariantData {
         let metadata = VariantLayoutMetadata {
             shredded_dtype: pb::DType::try_from(&shredded)?.encode_to_vec(),
             complete,
-            shredded_is_masked: complete && dtype.is_nullable(),
+            shredded_is_masked: complete && dtype.is_nullable() && shredded.is_nullable(),
         };
         Ok(Self {
             storage_dtype: storage_dtype(dtype, shredded),
@@ -104,6 +104,11 @@ impl VariantData {
         let shredded = pb::DType::decode(metadata.shredded_dtype.as_slice())
             .map_err(|e| vortex_err!("invalid shredded dtype in Variant layout: {e}"))?;
         let shredded = DType::from_proto(&shredded, session)?;
+        vortex_ensure!(
+            !metadata.shredded_is_masked
+                || (metadata.complete && dtype.is_nullable() && shredded.is_nullable()),
+            "shredded_is_masked requires a complete nullable Variant layout with a nullable shredded child"
+        );
         Ok(Self {
             storage_dtype: storage_dtype(dtype, shredded),
             metadata: metadata.clone(),

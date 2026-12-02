@@ -110,16 +110,28 @@ pub fn decode_unshredded_storage(
         variant = storage;
     }
 
-    let core_storage = variant.core_storage();
+    let core_storage = decode_core_storage(variant.core_storage().clone(), ctx)?;
+    Ok(VariantArray::try_new(core_storage, None)?.into_array())
+}
+
+fn decode_core_storage(core_storage: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     let slots = core_storage
         .slots()
         .iter()
         .map(|slot| {
             slot.as_ref()
                 .map(|child| {
-                    // A Variant child is storage of its own, not a child to decode.
+                    // Wrapper encodings such as `Masked` or mixed `Chunked` hold Variant children
+                    // whose own non-Variant slots hold the encoded payload buffers.
                     if child.dtype().is_variant() {
-                        Ok(child.clone())
+                        if child
+                            .as_opt::<Variant>()
+                            .is_some_and(|variant| variant.shredded().is_some())
+                        {
+                            Ok(child.clone())
+                        } else {
+                            decode_core_storage(child.clone(), ctx)
+                        }
                     } else {
                         Ok(child.clone().execute::<Canonical>(ctx)?.into_array())
                     }
@@ -128,8 +140,7 @@ pub fn decode_unshredded_storage(
         })
         .collect::<VortexResult<ArraySlots>>()?;
     // SAFETY: executing a slot to its canonical form keeps its logical values.
-    let core_storage = unsafe { core_storage.clone().with_slots(slots) }?;
-    Ok(VariantArray::try_new(core_storage, None)?.into_array())
+    unsafe { core_storage.with_slots(slots) }
 }
 
 #[cfg(test)]
