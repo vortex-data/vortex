@@ -11,6 +11,7 @@ use libfuzzer_sys::Corpus;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::Xoshiro256PlusPlus;
+use rand::seq::IndexedRandom;
 use vortex::expr as vx;
 use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
@@ -28,8 +29,8 @@ use vortex_array::dtype::PType;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::arbitrary::random_scalar;
-use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -100,7 +101,7 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
 }
 
 fn input(u: &mut Unstructured<'_>) -> AResult<(ArrayRef, VortexWriteOptions)> {
-    if u.peek_bytes(1) == Some(&[VARIANT_PREFIX]) {
+    if u.peek_bytes(1) == Some(&[0xff]) {
         u.bytes(1)?;
         return Ok((VariantRow::file_array(u)?, SESSION.write_options()));
     }
@@ -139,8 +140,9 @@ fn get_projection_filter(
 
 fn filter(root: &mut Node<'_>) -> AResult<BoundExpression> {
     let mut filter = build(root.child(), &BOOL)?;
-    for _ in 0..FILTER_RETRIES {
-        if !folds(&filter) {
+    for _ in 0..3 {
+        let optimized = filter.optimize_recursive();
+        if !optimized.is_ok_and(|optimized| optimized.is::<Literal>()) {
             break;
         }
         filter = build(root.child(), &BOOL)?;
@@ -148,26 +150,15 @@ fn filter(root: &mut Node<'_>) -> AResult<BoundExpression> {
     Ok(filter)
 }
 
-fn folds(expr: &BoundExpression) -> bool {
-    let optimized = expr.optimize_recursive();
-    optimized.is_ok_and(|optimized| optimized.is::<Literal>())
-}
-
 fn build(mut node: Node<'_>, goal: &DType) -> AResult<BoundExpression> {
-    let matching = node
-        .leaves
-        .iter()
-        .filter(|leaf| leaf.dtype().eq_ignore_nullability(goal))
-        .collect_vec();
-    let column = if matching.is_empty() { 0 } else { COLUMN };
     let variant = node.leaves.iter().any(|leaf| leaf.dtype().is_variant());
     let variant_rules = if variant { VARIANT_RULES } else { &[] };
     let rules = [rules(goal), COMMON_RULES, variant_rules].concat();
-    let depth = node.depth;
-    let rule_weights = rules.iter().map(|(weight, _)| weight * u32::from(depth > 0));
-    let weights = [LITERAL, column].into_iter().chain(rule_weights);
-    let choice = node.weighted(&weights.collect_vec());
-    if let Some((_, rule)) = choice.checked_sub(2).map(|index| rules[index]) {
+    let total = rules.iter().map(|(weight, _)| weight).sum::<usize>();
+    if node.depth > 0
+        && node.below(total + TERMINAL) < total
+        && let Ok((_, rule)) = rules.choose_weighted(&mut node.rng, |(weight, _)| *weight)
+    {
         let (shape, args) = rule(&mut node, goal);
         if supports(&shape, &args) {
             let children = args.iter().map(|arg| node.arg(arg));
@@ -176,7 +167,12 @@ fn build(mut node: Node<'_>, goal: &DType) -> AResult<BoundExpression> {
             }
         }
     }
-    if choice == 1 || choice > 1 && node.weighted(&[LITERAL, column]) == 1 {
+    let matching = node
+        .leaves
+        .iter()
+        .filter(|leaf| leaf.dtype().eq_ignore_nullability(goal))
+        .collect_vec();
+    if !matching.is_empty() && node.below(4) != 0 {
         return Ok(node.pick(&matching).clone());
     }
     let literal = vx::lit(node.draw(|u| random_scalar(u, goal))?);
@@ -205,10 +201,7 @@ const MAX_DEPTH: usize = 6;
 const SCANS: usize = 16;
 const SLOT_BYTES: usize = 4;
 const BRANCHING: u64 = 4;
-const FILTER_RETRIES: usize = 3;
-const VARIANT_PREFIX: u8 = 0xff;
-const LITERAL: u32 = 40;
-const COLUMN: u32 = 60;
+const TERMINAL: usize = 100;
 const BOOL: DType = DType::Bool(Nullability::Nullable);
 const MASK: DType = DType::Bool(Nullability::NonNullable);
 const UTF8: DType = DType::Utf8(Nullability::Nullable);
@@ -216,7 +209,7 @@ const SIZES: [Option<u32>; 4] = [None, Some(0), Some(1), Some(2)];
 const FLOATS: [PType; 3] = [PType::F16, PType::F32, PType::F64];
 
 type Call = (Expression, Vec<DType>);
-type Rule = (u32, fn(&mut Node<'_>, &DType) -> Call);
+type Rule = (usize, fn(&mut Node<'_>, &DType) -> Call);
 
 const BOOL_RULES: &[Rule] = &[
     (30, |_, goal| (vx::not(hole()), vec![goal.clone()])),
@@ -263,9 +256,11 @@ fn rules(goal: &DType) -> &'static [Rule] {
             (20, list_length),
             (20, byte_length),
         ],
-        DType::Primitive(PType::I64, _) => &[(20, numeric), (30, list_sum), (30, |_, _| {
-            (vx::strpos(hole(), hole()), vec![UTF8, UTF8])
-        })],
+        DType::Primitive(PType::I64, _) => &[
+            (20, numeric),
+            (30, list_sum),
+            (30, |_, _| (vx::strpos(hole(), hole()), vec![UTF8, UTF8])),
+        ],
         DType::Primitive(PType::F64, _) => &[(20, numeric), (60, list_sum)],
         DType::Primitive(..) => &[(20, numeric)],
         DType::Decimal(..) if narrow(goal).is_some() => &[(20, decimal_add)],
@@ -326,16 +321,6 @@ impl<'a> Node<'a> {
 
     fn pick<T: Clone>(&mut self, items: &[T]) -> T {
         items[self.below(items.len())].clone()
-    }
-
-    fn weighted(&mut self, weights: &[u32]) -> usize {
-        let mut point = self.rng.random_range(0..weights.iter().sum::<u32>());
-        let hit = |&weight: &u32| {
-            let hit = point < weight;
-            point = point.saturating_sub(weight);
-            hit
-        };
-        weights.iter().position(hit).unwrap_or_default()
     }
 
     fn coin(&mut self) -> bool {
