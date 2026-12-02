@@ -76,13 +76,10 @@ pub fn integer_bounds(
         SessionMinMax::Unsupported => {}
     }
 
-    Ok(scan_array(array, ctx)?.map(|scanned| IntegerBounds {
-        min: scanned.min,
-        max: scanned.max,
-    }))
+    Ok(scan_array(array, ctx)?.bounds)
 }
 
-/// Returns whether the valid values of `array` are in non-decreasing order.
+/// Returns whether `array` is in non-decreasing order, with nulls sorting before all valid values.
 ///
 /// # Errors
 ///
@@ -92,7 +89,7 @@ pub fn integer_is_sorted(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResu
     sortedness(array, Stat::IsSorted, ctx)
 }
 
-/// Returns whether the valid values of `array` are in strictly increasing order.
+/// Returns whether `array` is in strictly increasing order, with at most one leading null.
 ///
 /// # Errors
 ///
@@ -111,11 +108,11 @@ fn sortedness(array: &ArrayRef, stat: Stat, ctx: &mut ExecutionCtx) -> VortexRes
     {
         return Ok(sorted);
     }
-    // An array without valid values is trivially sorted.
-    Ok(scan_array(array, ctx)?.is_none_or(|scanned| match stat {
+    let scanned = scan_array(array, ctx)?;
+    Ok(match stat {
         Stat::IsStrictSorted => scanned.is_strict_sorted,
         _ => scanned.is_sorted,
-    }))
+    })
 }
 
 fn ensure_int(array: &ArrayRef) -> VortexResult<()> {
@@ -183,17 +180,16 @@ fn as_i128(array: &ArrayRef, scalar: &Scalar) -> Option<i128> {
     })
 }
 
-/// The bounds and sortedness of the valid values of an integer array, widened to `i128`.
+/// The bounds and sortedness of an integer array, widened to `i128`.
 struct ScannedBounds {
-    min: i128,
-    max: i128,
+    bounds: Option<IntegerBounds>,
     is_sorted: bool,
     is_strict_sorted: bool,
 }
 
-/// Executes `array` to a [`PrimitiveArray`] and scans its valid values once, caching `Min`, `Max`
-/// and `NullCount`. Returns `None` if `array` has no valid values.
-fn scan_array(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<ScannedBounds>> {
+/// Executes `array` to a [`PrimitiveArray`] and scans its elements once, caching `Min`, `Max`
+/// and `NullCount`.
+fn scan_array(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ScannedBounds> {
     let primitive = array.clone().execute::<PrimitiveArray>(ctx)?;
     let mask = PrimitiveArrayExt::validity(&primitive).execute_mask(primitive.len(), ctx)?;
 
@@ -204,60 +200,73 @@ fn scan_array(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<S
     );
 
     match_each_integer_ptype!(array.dtype().as_ptype(), |P| {
-        let Some(scanned) = scan(primitive.as_slice::<P>(), &mask) else {
-            return Ok(None);
-        };
-        stats.set(Stat::Min, Precision::exact(scanned.min));
-        stats.set(Stat::Max, Precision::exact(scanned.max));
-        Ok(Some(ScannedBounds {
-            min: i128::from(scanned.min),
-            max: i128::from(scanned.max),
+        let scanned = scan(primitive.as_slice::<P>(), &mask);
+        let bounds = scanned.bounds.map(|(min, max)| {
+            stats.set(Stat::Min, Precision::exact(min));
+            stats.set(Stat::Max, Precision::exact(max));
+            IntegerBounds {
+                min: i128::from(min),
+                max: i128::from(max),
+            }
+        });
+        Ok(ScannedBounds {
+            bounds,
             is_sorted: scanned.is_sorted,
             is_strict_sorted: scanned.is_strict_sorted,
-        }))
+        })
     })
 }
 
-/// The bounds of the values selected by a mask, in the values' own type.
+/// The bounds and sortedness of an array's elements, in the values' own type.
 struct Scanned<P> {
-    min: P,
-    max: P,
+    bounds: Option<(P, P)>,
     is_sorted: bool,
     is_strict_sorted: bool,
 }
 
-/// Returns the minimum, maximum and sortedness of the values selected by `mask`.
-fn scan<P: Copy + PartialOrd>(values: &[P], mask: &Mask) -> Option<Scanned<P>> {
-    let mut valid = values
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| match mask {
+/// Returns the minimum and maximum of valid values and the sortedness of all elements,
+/// ordering nulls before all valid values to match the `IsSorted` and `IsStrictSorted` aggregates.
+fn scan<P: Copy + PartialOrd>(values: &[P], mask: &Mask) -> Scanned<P> {
+    let mut elements = values.iter().enumerate().map(|(idx, &value)| {
+        let valid = match mask {
             Mask::AllTrue(_) => true,
             Mask::AllFalse(_) => false,
-            Mask::Values(values) => values.value(*idx),
-        })
-        .map(|(_, value)| *value);
+            Mask::Values(bits) => bits.value(idx),
+        };
+        valid.then_some(value)
+    });
 
-    let first = valid.next()?;
-    let mut scanned = Scanned {
-        min: first,
-        max: first,
-        is_sorted: true,
-        is_strict_sorted: true,
+    let Some(first) = elements.next() else {
+        return Scanned {
+            bounds: None,
+            is_sorted: true,
+            is_strict_sorted: true,
+        };
     };
+
+    let mut bounds = first.map(|value| (value, value));
+    let mut is_sorted = true;
+    let mut is_strict_sorted = true;
     let mut prev = first;
-    for value in valid {
-        if value < scanned.min {
-            scanned.min = value;
+    for current in elements {
+        if let Some(value) = current {
+            bounds = match bounds {
+                Some((min, max)) => Some((
+                    if value < min { value } else { min },
+                    if value > max { value } else { max },
+                )),
+                None => Some((value, value)),
+            };
         }
-        if value > scanned.max {
-            scanned.max = value;
-        }
-        scanned.is_sorted &= prev <= value;
-        scanned.is_strict_sorted &= prev < value;
-        prev = value;
+        is_sorted &= prev <= current;
+        is_strict_sorted &= prev < current;
+        prev = current;
     }
-    Some(scanned)
+    Scanned {
+        bounds,
+        is_sorted,
+        is_strict_sorted,
+    }
 }
 
 #[cfg(test)]
@@ -303,28 +312,49 @@ mod tests {
     }
 
     #[test]
-    fn scan_skips_nulls() -> VortexResult<()> {
-        let array =
-            PrimitiveArray::from_option_iter([Some(5i64), None, Some(-3), None]).into_array();
+    fn scan_orders_nulls_first() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
+
+        let interleaved =
+            PrimitiveArray::from_option_iter([Some(5i64), None, Some(6)]).into_array();
         assert_eq!(
-            integer_bounds(&array, &mut ctx)?,
-            Some(IntegerBounds { min: -3, max: 5 })
+            integer_bounds(&interleaved, &mut ctx)?,
+            Some(IntegerBounds { min: 5, max: 6 })
         );
-        assert!(!integer_is_sorted(&array, &mut ctx)?);
+        assert!(!integer_is_sorted(&interleaved, &mut ctx)?);
+        assert!(!integer_is_strict_sorted(&interleaved, &mut ctx)?);
         assert_eq!(
-            array.statistics().get_as::<usize>(Stat::NullCount),
-            Precision::exact(2usize)
+            interleaved.statistics().get_as::<usize>(Stat::NullCount),
+            Precision::exact(1usize)
         );
+
+        let single_leading_null =
+            PrimitiveArray::from_option_iter([None, Some(5i64), Some(6)]).into_array();
+        assert!(integer_is_sorted(&single_leading_null, &mut ctx)?);
+        assert!(integer_is_strict_sorted(&single_leading_null, &mut ctx)?);
+
+        let two_leading_nulls =
+            PrimitiveArray::from_option_iter([None, None, Some(5i64)]).into_array();
+        assert!(integer_is_sorted(&two_leading_nulls, &mut ctx)?);
+        assert!(!integer_is_strict_sorted(&two_leading_nulls, &mut ctx)?);
+
         Ok(())
     }
 
     #[test]
     fn all_null_array_has_no_bounds_and_is_sorted() -> VortexResult<()> {
-        let array = PrimitiveArray::from_option_iter([None::<u8>, None]).into_array();
         let mut ctx = SESSION.create_execution_ctx();
-        assert_eq!(integer_bounds(&array, &mut ctx)?, None);
-        assert!(integer_is_strict_sorted(&array, &mut ctx)?);
+
+        let single_null = PrimitiveArray::from_option_iter([None::<u8>]).into_array();
+        assert_eq!(integer_bounds(&single_null, &mut ctx)?, None);
+        assert!(integer_is_sorted(&single_null, &mut ctx)?);
+        assert!(integer_is_strict_sorted(&single_null, &mut ctx)?);
+
+        let two_nulls = PrimitiveArray::from_option_iter([None::<u8>, None]).into_array();
+        assert_eq!(integer_bounds(&two_nulls, &mut ctx)?, None);
+        assert!(integer_is_sorted(&two_nulls, &mut ctx)?);
+        assert!(!integer_is_strict_sorted(&two_nulls, &mut ctx)?);
+
         Ok(())
     }
 
