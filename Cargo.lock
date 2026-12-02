@@ -8122,7 +8122,7 @@ dependencies = [
 [[package]]
 name = "pivco"
 version = "0.0.1"
-source = "git+https://github.com/spiraldb/pivco?rev=4fbf5bde4b9939f4381f7d369b1d31ebfcb962ff#4fbf5bde4b9939f4381f7d369b1d31ebfcb962ff"
+source = "git+https://github.com/spiraldb/pivco?rev=e6ca7eea3af794b3886cf23e3d501b2ae1c3a841#e6ca7eea3af794b3886cf23e3d501b2ae1c3a841"
 dependencies = [
  "num-traits",
  "once_cell",

@@ -19,6 +19,7 @@ use pivco::BlockReader;
 use pivco::DEFAULT_BLOCK_SHIFT;
 use pivco::DecodeWorkspace;
 use pivco::EMPTY_TREE_BYTES;
+use pivco::FormatFeatures;
 use pivco::MAX_BLOCK_SHIFT;
 use pivco::MIN_BLOCK_SHIFT;
 use pivco::PivcoBlockOffset;
@@ -102,6 +103,13 @@ pub struct PivcoMetadata {
     /// Whether child 0 is a serialized validity bitmap array.
     #[prost(bool, tag = "5")]
     pub has_validity: bool,
+    /// Optional `pivco` wire-format features the buffers depend on ([`FormatFeatures`] bits).
+    ///
+    /// Readers reject any bit they do not support before reading a buffer, so later format
+    /// extensions fail cleanly on older readers instead of being misread. Absent (`0`) in every
+    /// array written before this field existed, which is the baseline format.
+    #[prost(uint64, tag = "6")]
+    pub features: u64,
 }
 
 /// A [`Pivco`]-encoded Vortex array.
@@ -131,6 +139,7 @@ pub struct PivcoData {
     max_ebits: u8,
     tree: Arc<PivcoTree>,
     tree_bytes: Arc<[u8]>,
+    features: FormatFeatures,
     block_headers: BufferHandle,
     tree_payload: BufferHandle,
     raw_bits: BufferHandle,
@@ -220,6 +229,7 @@ impl ArrayHash for PivcoData {
         self.raw_base_word_offset.hash(state);
         self.has_extra_bits.hash(state);
         self.tree_bytes.hash(state);
+        self.features.hash(state);
         self.block_headers.array_hash(state, accuracy);
         self.tree_payload.array_hash(state, accuracy);
         self.raw_bits.array_hash(state, accuracy);
@@ -235,6 +245,7 @@ impl ArrayEq for PivcoData {
             && self.raw_base_word_offset == other.raw_base_word_offset
             && self.has_extra_bits == other.has_extra_bits
             && self.tree_bytes == other.tree_bytes
+            && self.features == other.features
             && self.block_headers.array_eq(&other.block_headers, accuracy)
             && self.tree_payload.array_eq(&other.tree_payload, accuracy)
             && self.raw_bits.array_eq(&other.raw_bits, accuracy)
@@ -282,6 +293,7 @@ impl PivcoData {
         tree_base_offset: u32,
         raw_base_word_offset: u32,
         tree: Arc<PivcoTree>,
+        features: FormatFeatures,
         block_headers: BufferHandle,
         tree_payload: BufferHandle,
         raw_bits: BufferHandle,
@@ -295,6 +307,7 @@ impl PivcoData {
             raw_base_word_offset,
             tree,
             tree_bytes,
+            features,
             block_headers,
             tree_payload,
             raw_bits,
@@ -310,6 +323,7 @@ impl PivcoData {
         raw_base_word_offset: u32,
         tree: Arc<PivcoTree>,
         tree_bytes: Arc<[u8]>,
+        features: FormatFeatures,
         block_headers: BufferHandle,
         tree_payload: BufferHandle,
         raw_bits: BufferHandle,
@@ -339,6 +353,7 @@ impl PivcoData {
             max_ebits,
             tree,
             tree_bytes,
+            features,
             block_headers,
             tree_payload,
             raw_bits,
@@ -526,6 +541,7 @@ impl PivcoData {
             block_shift: u32::from(self.block_shift),
             tree_bytes: self.tree_bytes.to_vec(),
             has_validity,
+            features: self.features.bits(),
         }
     }
 
@@ -554,6 +570,7 @@ impl PivcoData {
                 0,
                 Arc::new(PivcoTree::single_symbol(0)),
                 Arc::from(EMPTY_TREE_BYTES),
+                FormatFeatures::NONE,
                 BufferHandle::new_host(
                     ByteBufferMut::with_capacity_aligned(0, Alignment::of::<u32>()).freeze(),
                 ),
@@ -627,6 +644,7 @@ impl PivcoData {
             0,
             Arc::clone(&self.tree),
             Arc::clone(&self.tree_bytes),
+            self.features,
             BufferHandle::new_host(rebased.freeze()),
             trimmed_tree,
             trimmed_raw,
@@ -773,6 +791,7 @@ impl PivcoData {
                 0,
                 Arc::new(PivcoTree::single_symbol(0)),
                 Arc::from(EMPTY_TREE_BYTES),
+                FormatFeatures::NONE,
                 self.block_headers.slice(0..0),
                 self.tree_payload.slice(0..0),
                 self.raw_bits.slice(0..0),
@@ -807,6 +826,7 @@ impl PivcoData {
             self.raw_base_word_offset,
             Arc::clone(&self.tree),
             Arc::clone(&self.tree_bytes),
+            self.features,
             new_headers,
             self.tree_payload.clone(),
             self.raw_bits.clone(),
@@ -1175,6 +1195,7 @@ impl Pivco {
             0,
             0,
             Arc::new(encoded.tree),
+            encoded.features,
             BufferHandle::new_host(
                 vortex_buffer::Buffer::from(encoded.block_headers)
                     .into_byte_buffer()
