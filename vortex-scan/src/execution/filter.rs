@@ -535,3 +535,33 @@ impl Planner for FilterPlanner {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::DynamicConjunct;
+    use super::UNSELECTIVE_DYNAMIC_SPLITS;
+
+    #[test]
+    fn becomes_unselective_after_streak_until_version_changes() {
+        let conjunct = DynamicConjunct::default();
+        for _ in 0..UNSELECTIVE_DYNAMIC_SPLITS {
+            assert!(!conjunct.is_unselective(1));
+            conjunct.report(1, 1.0);
+        }
+        assert!(conjunct.is_unselective(1));
+        assert!(!conjunct.is_unselective(2));
+        conjunct.report(2, 1.0);
+        assert!(!conjunct.is_unselective(2));
+    }
+
+    #[test]
+    fn selective_evaluation_resets_unselective_streak() {
+        let conjunct = DynamicConjunct::default();
+        for _ in 1..UNSELECTIVE_DYNAMIC_SPLITS {
+            conjunct.report(1, 1.0);
+        }
+        conjunct.report(1, 0.5);
+        conjunct.report(1, 1.0);
+        assert!(!conjunct.is_unselective(1));
+    }
+}
