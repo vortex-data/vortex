@@ -77,10 +77,8 @@ impl SliceReduce for FixedSizeBinary {
         let byte_width = array.byte_width();
         let byte_range = range.start * byte_width as usize..range.end * byte_width as usize;
 
-        // NB: `BufferHandle::slice` panics if the byte range endpoints are not multiples of the
-        // buffer's declared alignment. An array may hold an over-aligned buffer (such as
-        // `DEFAULT_ALIGNMENT`), so relax the declared alignment to `required` (zero-copy) before
-        // slicing on row boundaries.
+        // Relax over-aligned buffers to `required` (zero-copy) so `BufferHandle::slice` does not
+        // panic on row boundaries.
         let required = FixedSizeBinaryArray::required_alignment(byte_width);
         let values = if array.buffer_handle().alignment() > required {
             array

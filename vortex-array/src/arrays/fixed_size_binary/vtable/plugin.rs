@@ -99,8 +99,7 @@ impl ArrayPlugin for FixedSizeBinary {
             "FixedSizeBinaryArray values must contain {byte_width} bytes per row",
         );
 
-        // Deserialization validates the wire buffer's declared alignment rather than only its
-        // pointer, matching `Primitive` so unaligned wire buffers are rejected deterministically.
+        // Check declared alignment on the wire (matching `Primitive`), not just pointer alignment.
         let required = FixedSizeBinaryArray::required_alignment(*byte_width);
         vortex_ensure!(
             values.is_aligned_to(required),

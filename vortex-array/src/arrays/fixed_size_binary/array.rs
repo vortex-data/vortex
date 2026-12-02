@@ -7,6 +7,7 @@ use std::fmt::Formatter;
 use smallvec::smallvec;
 use vortex_buffer::Alignment;
 use vortex_buffer::BitBufferMut;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
@@ -165,6 +166,20 @@ impl Array<FixedSizeBinary> {
         }
     }
 
+    /// Allocates a growable values buffer with [`Self::required_alignment`] declared so
+    /// reallocation and `take` preserve power-of-two alignment.
+    pub(crate) fn allocate_values(
+        byte_capacity: usize,
+        byte_width: u32,
+        allocator: BufferAllocatorRef,
+    ) -> ByteBufferMut {
+        ByteBufferMut::with_capacity_aligned_in(
+            byte_capacity,
+            Self::required_alignment(byte_width),
+            allocator,
+        )
+    }
+
     /// Creates a fixed-size binary array of `len` rows from `values`, which hold `byte_width`
     /// bytes per row.
     ///
@@ -207,11 +222,8 @@ impl Array<FixedSizeBinary> {
         validity: Validity,
         len: usize,
     ) -> VortexResult<Self> {
-        // NB: `ByteBuffer` constructors over-align initial allocations to
-        // `Alignment::DEFAULT_ALIGNMENT` while recording only 1-byte alignment. Recording the
-        // required alignment here is zero-copy when the pointer already satisfies it, and keeps
-        // wire serialization consistent with `ArrayPlugin::deserialize` without forcing callers to
-        // pass explicit alignments.
+        // Record `required` zero-copy on already-aligned buffers so serialization matches
+        // `ArrayPlugin::deserialize` without forcing callers to specify alignment.
         let required = Self::required_alignment(byte_width);
         let values = if values.is_ptr_aligned(required) && !values.is_aligned_to(required) {
             values.ensure_aligned(required)?
@@ -277,13 +289,11 @@ impl Array<FixedSizeBinary> {
             .checked_mul(width)
             .vortex_expect("fixed-size binary iterator byte count overflows usize");
 
-        // NB: `ByteBufferMut::reserve_allocate` preserves only the buffer's declared alignment on
-        // reallocation, not the initial `DEFAULT_ALIGNMENT` over-alignment. Without declaring
-        // `required_alignment`, growing past `min_bytes` can produce a misaligned buffer and panic
-        // in `try_new`.
-        let mut values =
-            ByteBufferMut::with_capacity_aligned(min_bytes, Self::required_alignment(byte_width));
-
+        let mut values = Self::allocate_values(
+            min_bytes,
+            byte_width,
+            BufferAllocatorRef::statically_allocated(),
+        );
         let mut validity = BitBufferMut::with_capacity(min_rows);
 
         for value in iter {

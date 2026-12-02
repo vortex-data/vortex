@@ -57,13 +57,9 @@ impl FixedSizeBinaryBuilder {
             dtype: DType::FixedSizeBinary(byte_width, nullability),
             byte_width: width,
             len: 0,
-            // NB: `ByteBufferMut::reserve_allocate` preserves only the declared alignment on
-            // reallocation, and `take` resets the buffer with that same declared alignment.
-            // Without declaring `required_alignment`, growing the builder can lose power-of-two
-            // alignment and panic in `finish_into_fixed_size_binary`.
-            values: ByteBufferMut::with_capacity_aligned_in(
+            values: FixedSizeBinaryArray::allocate_values(
                 capacity * width,
-                FixedSizeBinaryArray::required_alignment(byte_width),
+                byte_width,
                 allocator.clone(),
             ),
             nulls: LazyBitBufferBuilder::new(capacity, allocator.clone()),

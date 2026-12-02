@@ -422,9 +422,7 @@ fn random_fixed_size_binary(
     let len = len.map(Ok).unwrap_or_else(|| u.int_in_range(0..=100))?;
     let values_len = len.checked_mul(byte_width as usize).ok_or(NotEnoughData)?;
 
-    // `ByteBuffer::copy_from` over-aligns to `Alignment::DEFAULT_ALIGNMENT`, unlike
-    // `ByteBuffer::from(Vec<u8>)`, which can fail `FixedSizeBinaryArray`'s power-of-two alignment
-    // check.
+    // `copy_from` over-aligns to `DEFAULT_ALIGNMENT`, unlike `ByteBuffer::from(Vec<u8>)`.
     let values = ByteBuffer::copy_from(u.bytes(values_len)?);
 
     let validity = random_validity(u, nullability, len)?;
