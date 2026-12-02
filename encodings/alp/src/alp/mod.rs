@@ -17,7 +17,7 @@ mod decompress;
 mod ops;
 mod rules;
 
-pub(crate) use array::ALPPatchedPlugin;
+pub(crate) use array::ALPPlugin;
 
 pub(crate) fn initialize(session: &VortexSession) {
     rules::initialize(session);

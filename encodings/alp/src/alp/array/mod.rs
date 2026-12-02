@@ -51,7 +51,7 @@ use crate::alp::block::alp_block_op;
 use crate::alp::decompress::execute_decompress;
 
 mod plugin;
-pub(crate) use plugin::ALPPatchedPlugin;
+pub(crate) use plugin::ALPPlugin;
 
 /// A [`ALP`]-encoded Vortex array.
 pub type ALPArray = Array<ALP>;

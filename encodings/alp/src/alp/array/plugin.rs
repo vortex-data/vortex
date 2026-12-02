@@ -5,7 +5,8 @@
 //!
 //! [`ALP`] itself reads and writes the current `vortex.alp` form. [`ALPPatchedPlugin`] reads an
 //! ALP node with interior patches as a `PatchedArray` wrapping a patchless ALP array, which keeps
-//! previously written datasets readable at no cost.
+//! previously written datasets readable at no cost. [`ALPPlugin`] is the one a session registers:
+//! it picks between the two according to [`use_experimental_patches`].
 
 use prost::Message;
 use vortex_array::Array;
@@ -19,6 +20,7 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::Patched;
+use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::patches::Patches;
@@ -191,6 +193,47 @@ impl ArrayPlugin for ALPPatchedPlugin {
     fn is_supported_encoding(&self, id: &ArrayId) -> bool {
         // TODO(joe): dedup method name
         id == VTable::id(&Patched) || id == VTable::id(&ALP)
+    }
+}
+
+/// The plugin that reads and writes [`ALP`] arrays in a session.
+///
+/// When [`use_experimental_patches`] is set, it reads ALP arrays with interior patches as a
+/// `PatchedArray` through [`ALPPatchedPlugin`]. Otherwise, it reads and writes them as [`ALP`].
+#[derive(Debug, Clone)]
+pub(crate) struct ALPPlugin;
+
+impl ArrayPlugin for ALPPlugin {
+    fn id(&self) -> ArrayId {
+        VTable::id(&ALP)
+    }
+
+    fn serialize(
+        &self,
+        array: &ArrayRef,
+        session: &VortexSession,
+    ) -> VortexResult<Option<ArraySerialization>> {
+        ArrayPlugin::serialize(&ALP, array, session)
+    }
+
+    fn deserialize(
+        &self,
+        parts: ArrayDeserialization<'_>,
+        session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
+        if use_experimental_patches() {
+            ALPPatchedPlugin.deserialize(parts, session)
+        } else {
+            ArrayPlugin::deserialize(&ALP, parts, session)
+        }
+    }
+
+    fn is_supported_encoding(&self, id: &ArrayId) -> bool {
+        if use_experimental_patches() {
+            ALPPatchedPlugin.is_supported_encoding(id)
+        } else {
+            ArrayPlugin::is_supported_encoding(&ALP, id)
+        }
     }
 }
 
