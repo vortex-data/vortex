@@ -12115,6 +12115,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-utils",
+ "vortex-zstd",
 ]
 
 [[package]]

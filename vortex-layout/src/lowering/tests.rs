@@ -194,7 +194,22 @@ fn dict_plan_orders_codes_before_values() -> VortexResult<()> {
     assert!(plan.is::<Take>());
     assert_eq!(plan.nslots(), 2);
     assert_eq!(child_of(&plan, 0)?.dtype(), &codes_dtype);
-    assert_eq!(child_of(&plan, 1)?.dtype(), &values_dtype);
+    let values = child_of(&plan, 1)?;
+    assert!(values.is::<Share>());
+    assert_eq!(values.dtype(), &values_dtype);
+    assert_eq!(child_of(&values, 0)?.dtype(), &values_dtype);
+
+    let struct_fields = StructFields::from_iter([("a", values_dtype.clone())]);
+    let struct_dtype = DType::Struct(struct_fields, Nullability::NonNullable);
+    let struct_dict = DictLayout::new(
+        StructLayout::new(2, struct_dtype.clone(), vec![flat(2, values_dtype, 2)]).into_layout(),
+        flat(3, codes_dtype, 3),
+    )
+    .into_layout();
+    let struct_plan = make_plan(struct_dict)?;
+    let struct_values = child_of(&struct_plan, 1)?;
+    assert!(!struct_values.is::<Share>());
+    assert_eq!(struct_values.dtype(), &struct_dtype);
     Ok(())
 }
 
