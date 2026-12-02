@@ -12,6 +12,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::assert_nth_scalar;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::half::f16;
@@ -217,6 +218,35 @@ fn test_serde() -> VortexResult<()> {
         .execute_arrow(Some(&data_type), &mut ctx)?;
     assert_eq!(pco_arrow.as_ref(), expected_arrow.as_ref());
     assert_eq!(decoded_arrow.as_ref(), expected_arrow.as_ref());
+    Ok(())
+}
+
+/// A corrupted file can pair a serialized Pco array with any dtype. Decoding it with a dtype that
+/// Pco cannot hold must return an error instead of panicking.
+#[test]
+fn decode_with_unsupported_dtype_errors() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = PrimitiveArray::from_iter(0..10_i32);
+    let array = Pco::from_primitive(values.as_view(), 3, 0, &mut ctx)?.into_array();
+    let context = ArrayContext::empty();
+    let bytes = array
+        .serialize(&context, &SESSION, &SerializeOptions::default())?
+        .into_iter()
+        .flat_map(|x| x.into_iter())
+        .collect::<BufferMut<u8>>()
+        .freeze();
+    let parts = SerializedArray::try_from(bytes)?;
+    let read_ctx = ReadContext::new(context.to_ids());
+
+    for dtype in [
+        DType::Decimal(DecimalDType::new(2, 1), Nullability::NonNullable),
+        DType::Primitive(PType::U8, Nullability::NonNullable),
+    ] {
+        assert!(
+            parts.decode(&dtype, 10, &read_ctx, &SESSION).is_err(),
+            "decoding Pco as {dtype} must fail"
+        );
+    }
     Ok(())
 }
 
