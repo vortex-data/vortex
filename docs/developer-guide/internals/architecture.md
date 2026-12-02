@@ -39,6 +39,19 @@ format, and I/O.
 | `vortex-file`             | `.vortex` file reading and writing                                            |
 | `vortex-scan`             | Table scan with filter and projection pushdown                                |
 | `vortex-expr`             | Expression representation and optimization                                    |
+| `vortex-functions`        | Built-in scalar functions outside core `vortex-array`                         |
+
+## Extension Crates
+
+Concrete extension dtypes and their operations live in separate crates under `/vortex-extensions/`.
+
+| Crate             | Role                                                        |
+| ----------------- | ----------------------------------------------------------- |
+| `vortex-json`     | JSON extension dtype (`vortex.json`)                        |
+| `vortex-spatial`  | GeoArrow / spatial extension dtypes                         |
+| `vortex-temporal` | Date, time, timestamp, and duration dtypes and operations   |
+| `vortex-tensor`   | Fixed-shape and vector tensor extension dtypes              |
+| `vortex-uuid`     | UUID extension dtype (`vortex.uuid`) and encodings          |
 
 ## Encodings
 

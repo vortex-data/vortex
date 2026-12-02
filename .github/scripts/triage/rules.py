@@ -121,6 +121,19 @@ def categorize(item: Item) -> Category | None:
     return None
 
 
+def owner_logins(item: Item, category: Category) -> tuple[str, ...]:
+    """Return the GitHub logins of the people who own the item, before Slack mapping.
+
+    Assignees own their item. A bug that a teammate filed belongs to its filer while nobody is
+    assigned; everything else falls to the on-call engineer.
+    """
+    if item.assignees:
+        return tuple(item.assignees)
+    if category is Category.INTERNAL_BUG and item.author_team and not item.author_bot:
+        return (item.author,)
+    return ()
+
+
 def _relevant(item: Item) -> list[Event]:
     # Opening a draft or pushing to it is work in progress, not a request for review, so only the
     # contributor's comments can make Vortex owe the next move on a draft.

@@ -329,14 +329,14 @@ class VortexDataset(pyarrow.dataset.Dataset):
         )
 
     @override
-    def sort_by(  # ty: ignore[invalid-method-override]
+    def sort_by(  # ty: ignore[incompatible-method-override]
         self, sorting: str | list[tuple[str, str]], **kwargs: object
     ) -> pyarrow.dataset.InMemoryDataset:
         """Not implemented."""
         raise NotImplementedError("sort_by")
 
     @override
-    def take(  # ty: ignore[invalid-method-override]
+    def take(  # ty: ignore[incompatible-method-override]
         self,
         indices: pyarrow.Array[
             pyarrow.Int8Scalar
@@ -905,7 +905,7 @@ class VortexFragment(pyarrow.dataset.Fragment):
         )
 
     @override
-    def take(  # ty: ignore[invalid-method-override]
+    def take(  # ty: ignore[incompatible-method-override]
         self,
         indices: pyarrow.Array[
             pyarrow.Int8Scalar
@@ -980,7 +980,7 @@ class VortexFragment(pyarrow.dataset.Fragment):
 
     # regarding the ignore: https://github.com/zen-xu/pyarrow-stubs/pull/258
     @override
-    def count_rows(  # ty: ignore[invalid-method-override]
+    def count_rows(  # ty: ignore[incompatible-method-override]
         self,
         filter: pyarrow.dataset.Expression | Expr | None = None,
         batch_size: int | None = None,
@@ -1156,7 +1156,7 @@ class VortexScanner(pyarrow.dataset.Scanner):
         )
 
     @override
-    def scan_batches(self) -> Iterator[pyarrow.dataset.TaggedRecordBatch]:  # ty: ignore[invalid-method-override]
+    def scan_batches(self) -> Iterator[pyarrow.dataset.TaggedRecordBatch]:  # ty: ignore[incompatible-method-override]
         """Not implemented."""
         raise NotImplementedError("scan batches")
 

@@ -28,6 +28,7 @@ mod truncation;
 mod typed_view;
 mod validate;
 
+pub use cast::StructCastMode;
 pub use scalar_value::*;
 pub use truncation::*;
 pub use typed_view::*;

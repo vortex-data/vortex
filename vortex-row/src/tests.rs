@@ -39,8 +39,6 @@ use vortex_array::dtype::StructFields;
 use vortex_array::dtype::UnionVariants;
 use vortex_array::dtype::half::f16;
 use vortex_array::dtype::i256;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
@@ -48,6 +46,8 @@ use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::RowEncode;
 use crate::RowEncoder;
@@ -59,7 +59,11 @@ use crate::compute_row_sizes_with_options;
 use crate::convert_columns;
 use crate::convert_columns_with_options;
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
+    session
+});
 
 static ROW_FN_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
