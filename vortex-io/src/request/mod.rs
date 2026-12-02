@@ -181,6 +181,13 @@ pub trait IoConsumer {
     /// The driver only delivers fetches the consumer published, so anything else is a driver
     /// bug and the consumer may panic.
     fn set_io_result(&mut self, request: IoRequestId, result: BufferHandle);
+
+    /// Stores the whole result for `request`, with what the read learned about its object. A
+    /// consumer that needs the object's length from a [`ByteRead::Suffix`] overrides this; the
+    /// default keeps only the bytes.
+    fn set_io_read(&mut self, request: IoRequestId, result: ReadResult) {
+        self.set_io_result(request, result.bytes);
+    }
 }
 
 /// One outstanding request at a time, with ids that never repeat within the owner.

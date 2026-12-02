@@ -10,9 +10,6 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::request::ByteRead;
-use vortex_io::request::IoScheduler;
-use vortex_io::request::ObjectId;
-use vortex_io::request::ObjectSpec;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use super::retain::RetainedSegments;
@@ -68,32 +65,5 @@ impl ScanSegments {
             .get(*id as usize)
             .copied()
             .ok_or_else(|| vortex_err!("segment {id} has no known location"))
-    }
-}
-
-/// A scan's object, registered with its session's scheduler while the scan lives.
-pub(crate) struct ScanObject {
-    scheduler: Arc<IoScheduler>,
-    id: ObjectId,
-}
-
-impl ScanObject {
-    pub(crate) fn register(scheduler: Arc<IoScheduler>, spec: ObjectSpec) -> Self {
-        let id = scheduler.register(spec);
-        Self { scheduler, id }
-    }
-
-    pub(crate) fn scheduler(&self) -> &Arc<IoScheduler> {
-        &self.scheduler
-    }
-
-    pub(crate) fn id(&self) -> ObjectId {
-        self.id
-    }
-}
-
-impl Drop for ScanObject {
-    fn drop(&mut self) {
-        self.scheduler.unregister(self.id);
     }
 }

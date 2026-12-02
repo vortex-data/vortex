@@ -32,6 +32,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_expr::BoundExpression;
 use vortex_io::segments::SegmentLocation;
 use vortex_layout::LayoutId;
 use vortex_layout::LayoutRef;
@@ -40,6 +41,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use crate::flatbuffers::footer as fb;
+use crate::pruning::is_falsified_by_file_stats;
 
 /// Maximum number of user-defined metadata segments. Keeps postscript bookkeeping small so the
 /// footer and required segments still fit the initial tail read.
@@ -255,6 +257,22 @@ impl Footer {
     /// Returns the approximate size of the footer in bytes, used for caching and memory management.
     pub fn approx_byte_size(&self) -> Option<usize> {
         self.approx_byte_size
+    }
+
+    /// Returns `true` if the file's statistics prove `filter`, bound to the file's dtype,
+    /// matches none of its rows, with the values its dynamic expressions have now.
+    ///
+    /// Row-count-aware pruning predicates are evaluated with the file's total row count as their
+    /// scope.
+    pub fn can_prune(
+        &self,
+        filter: &BoundExpression,
+        session: &VortexSession,
+    ) -> VortexResult<bool> {
+        let Some(stats) = self.statistics() else {
+            return Ok(false);
+        };
+        is_falsified_by_file_stats(filter, self.row_count(), stats, session)
     }
 
     /// Returns the number of rows in the file.

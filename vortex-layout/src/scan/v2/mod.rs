@@ -10,6 +10,7 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
+use vortex_io::request::IoScheduler;
 use vortex_scan::plan::LazyPlanRef;
 pub use vortex_scan::prepare::FilterPlans;
 pub use vortex_scan::prepare::PreparedScan;
@@ -81,6 +82,7 @@ pub struct ScanBuilder {
     selection: Selection,
     row_offset: u64,
     skip_unselective_dynamic: bool,
+    scheduler: Option<Arc<IoScheduler>>,
 }
 
 impl ScanBuilder {
@@ -95,12 +97,20 @@ impl ScanBuilder {
             selection: Selection::default(),
             row_offset: 0,
             skip_unselective_dynamic: false,
+            scheduler: None,
         }
     }
 
     /// The output dtype after projection.
     pub fn dtype(&self) -> &DType {
         self.projection.dtype()
+    }
+
+    /// Forms the scan's reads in `scheduler` instead of the session's, for a host that performs
+    /// every read of its scheduler itself and so must not share it with other hosts.
+    pub fn with_io_scheduler(mut self, scheduler: Arc<IoScheduler>) -> Self {
+        self.scheduler = Some(scheduler);
+        self
     }
 
     /// The session the scan decodes and evaluates expressions with.
@@ -121,8 +131,8 @@ impl ScanBuilder {
     }
 
     /// Allows the scan to switch off a filter conjunct containing dynamic expressions once it has
-    /// kept almost every row on several consecutive chunks, skipping its zone pruning and its
-    /// evaluation until its dynamic values change.
+    /// kept almost every row it evaluated for long enough, skipping its row-level evaluation until
+    /// its dynamic values change. Zone pruning always uses the conjunct's current values.
     ///
     /// The scan may then return rows the conjunct would reject, so only enable this when the
     /// dynamic expressions are hints whose producer applies them again, such as DataFusion's
@@ -169,6 +179,9 @@ impl ScanBuilder {
             .with_skip_unselective_dynamic(self.skip_unselective_dynamic);
         if let Some(rows) = self.row_range {
             builder = builder.with_row_range(rows);
+        }
+        if let Some(scheduler) = self.scheduler {
+            builder = builder.with_io_scheduler(scheduler);
         }
         builder
     }

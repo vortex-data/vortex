@@ -94,6 +94,24 @@ impl ScanDriver {
         }
     }
 
+    /// Opens `plan` as one shared work and spawns `parallelism` worker tasks over it, whose
+    /// batches are returned as they arrive, after `map_fn`. The streams of an ordered plan are
+    /// each in order but not among themselves, so a host that needs order runs one.
+    pub fn run_open<A: Send + 'static>(
+        self,
+        plan: PlanScan,
+        scheduler: Arc<IoScheduler>,
+        map_fn: impl Fn(ArrayRef) -> VortexResult<A> + Send + Sync + 'static,
+    ) -> BoxStream<'static, VortexResult<A>> {
+        match Box::new(plan).open() {
+            Ok(exec) => {
+                let streams = (0..self.parallelism.get()).map(|_| exec.stream()).collect();
+                self.spawn_streams(streams, &scheduler, &(Arc::new(map_fn) as MapFn<A>))
+            }
+            Err(error) => stream::once(future::ready(Err(error))).boxed(),
+        }
+    }
+
     fn try_run_prepared<A: Send + 'static>(
         self,
         scan: PreparedScan,

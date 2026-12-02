@@ -36,7 +36,6 @@ use std::task::Poll;
 
 use futures::Stream;
 use vortex_array::ArrayRef;
-use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -49,6 +48,7 @@ use vortex_io::request::IoScheduler;
 use vortex_io::request::IoScope;
 use vortex_io::request::IoSession;
 use vortex_io::request::ObjectId;
+use vortex_io::request::ReadResult;
 use vortex_utils::aliases::hash_map::Entry;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
@@ -73,7 +73,8 @@ pub(crate) const DEFAULT_READ_AHEAD_BYTES: u64 = 32 << 20;
 
 /// The claimed units a worker may run at once. Read-ahead bounds the bytes of what a worker runs;
 /// this bounds the units, so units that read almost nothing, such as parts waiting on one shared
-/// zone map, cannot let one worker claim a scan's units before the other workers join.
+/// zone map or the footers of a table's tiny files, cannot let one worker claim, and open, a
+/// scan's units before the other workers join.
 ///
 /// Chosen from measurement, as the smallest cap that hides reads: one claim loses 1.5-2.5x to
 /// develop under 20 ms of injected store latency (TPC-H SF10 q1, q6, q14 on DataFusion), four
@@ -138,7 +139,7 @@ impl Item {
         }
     }
 
-    fn deliver(&mut self, request: IoRequestId, result: BufferHandle) -> VortexResult<()> {
+    fn deliver(&mut self, request: IoRequestId, result: ReadResult) -> VortexResult<()> {
         if !self.outstanding.remove(&request) {
             vortex_bail!(
                 "completion for {request:?} of {:?}, which is not outstanding",
@@ -146,8 +147,8 @@ impl Item {
             );
         }
         match &mut self.kind {
-            Kind::Planner(planner) => planner.set_io_result(request, result),
-            Kind::Morsel(morsel) => morsel.set_io_result(request, result),
+            Kind::Planner(planner) => planner.set_io_read(request, result),
+            Kind::Morsel(morsel) => morsel.set_io_read(request, result),
         }
         Ok(())
     }
@@ -266,11 +267,11 @@ pub(crate) struct Worker {
     limit: RowLimit,
     /// The bytes this worker's reads may hold before it stops claiming units.
     read_ahead: u64,
+    /// This worker's claimed units whose chains are live.
+    live_claims: Arc<AtomicUsize>,
     next_owner: u64,
     visits_until_poll: usize,
     finished: bool,
-    /// This worker's claimed units whose chains are live.
-    live_claims: Arc<AtomicUsize>,
     /// Where this worker's items claim the rows they may still touch, when it tracks liveness.
     liveness: Option<Liveness>,
 }
@@ -298,10 +299,10 @@ impl Worker {
             },
             limit,
             read_ahead: DEFAULT_READ_AHEAD_BYTES,
+            live_claims: Arc::default(),
             next_owner: 0,
             visits_until_poll: 0,
             finished: false,
-            live_claims: Arc::default(),
             liveness: None,
         }
     }
@@ -472,7 +473,7 @@ impl Worker {
             request,
             result,
         } = completion;
-        let result = result?.bytes;
+        let result = result?;
         if let Entry::Occupied(mut parked) = self.parked.entry(owner) {
             let item = parked.get_mut();
             item.deliver(request, result)?;
@@ -550,6 +551,15 @@ impl Worker {
             Output::Planner(PlannerOutput::Planner(scope, child)) => {
                 let id = self.owner();
                 let child = item.child(id, scope, Kind::Planner(child), self.liveness.as_ref());
+                self.queue.insert(child);
+                item.narrow()?;
+                self.queue.insert(item);
+            }
+            Output::Planner(PlannerOutput::Open(object, child)) => {
+                let id = self.owner();
+                let scope = item.scope.clone();
+                let mut child = item.child(id, scope, Kind::Planner(child), self.liveness.as_ref());
+                child.object = Some(object);
                 self.queue.insert(child);
                 item.narrow()?;
                 self.queue.insert(item);

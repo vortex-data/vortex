@@ -21,6 +21,7 @@ use vortex_array::memory::BufferAllocatorRef;
 use vortex_buffer::Alignment;
 #[cfg(not(target_arch = "wasm32"))]
 use vortex_buffer::BufferMut;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -28,6 +29,7 @@ use vortex_error::vortex_ensure_eq;
 
 use crate::CoalesceConfig;
 use crate::VortexReadAt;
+use crate::request::ReadResult;
 use crate::runtime::Handle;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::std_file::read_exact_at;
@@ -245,6 +247,38 @@ impl VortexReadAt for ObjectStoreReadAt {
             ))
             .boxed()
     }
+
+    /// One suffix request, which reports the object's size with the bytes, so the tail of an
+    /// object of unknown size costs one round trip, not a `HEAD` and then a `GET`.
+    fn read_suffix(self: Arc<Self>, len: u32) -> BoxFuture<'static, VortexResult<ReadResult>> {
+        let store = Arc::clone(&self.store);
+        let path = self.path.clone();
+        self.handle
+            .spawn_io(async move {
+                let response = store
+                    .get_opts(
+                        &path,
+                        GetOptions {
+                            range: Some(GetRange::Suffix(u64::from(len))),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                let object_len = response.meta.size;
+                let expected = u64::from(len).min(object_len);
+                let bytes = response.bytes().await?;
+                vortex_ensure_eq!(
+                    bytes.len() as u64,
+                    expected,
+                    "object store suffix of {len} bytes returned the wrong length"
+                );
+                Ok(ReadResult {
+                    bytes: BufferHandle::new_host(ByteBuffer::from(bytes)),
+                    object_len: Some(object_len),
+                })
+            })
+            .boxed()
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +360,28 @@ mod tests {
         assert_eq!(executor.spawn_io_count.load(Ordering::SeqCst), 1);
         assert_eq!(executor.spawn_count.load(Ordering::SeqCst), 0);
 
+        Ok(())
+    }
+
+    /// A suffix is one request, which reports the object's size; a suffix longer than the
+    /// object returns all of it.
+    #[tokio::test]
+    async fn a_suffix_is_one_request_reporting_the_size() -> anyhow::Result<()> {
+        let executor = Arc::new(CountingExecutor::default());
+        let runtime = Arc::clone(&executor) as Arc<dyn Executor>;
+        let handle = Handle::new(Arc::downgrade(&runtime));
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = ObjectPath::from("test.bin");
+        store.put(&path, PutPayload::from_static(TEST_DATA)).await?;
+
+        let reader = Arc::new(ObjectStoreReadAt::new(store, path, handle));
+        let tail = Arc::clone(&reader).read_suffix(4).await?;
+        assert_eq!(tail.bytes.to_host().await.as_slice(), b"data");
+        assert_eq!(tail.object_len, Some(TEST_DATA.len() as u64));
+        let whole = reader.read_suffix(1000).await?;
+        assert_eq!(whole.bytes.to_host().await.as_slice(), TEST_DATA);
+        assert_eq!(executor.spawn_io_count.load(Ordering::SeqCst), 2);
         Ok(())
     }
 

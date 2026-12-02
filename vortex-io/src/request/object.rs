@@ -61,6 +61,21 @@ pub struct ObjectSpec {
 }
 
 impl ObjectSpec {
+    /// An object opened through `open`, with the limits it gives, of `len` bytes when known.
+    pub fn openable(
+        identity: Arc<ObjectIdentity>,
+        open: Arc<dyn Openable>,
+        len: Option<u64>,
+    ) -> Self {
+        Self {
+            identity,
+            concurrency: open.concurrency(),
+            coalesce: open.coalesce_config(),
+            open: Some(open),
+            len,
+        }
+    }
+
     /// An object read through `read`, with the read's own concurrency and coalescing.
     pub fn read_at(identity: Arc<ObjectIdentity>, read: Arc<dyn VortexReadAt>) -> Self {
         Self {

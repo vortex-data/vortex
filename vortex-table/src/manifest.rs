@@ -31,11 +31,13 @@ use vortex_error::vortex_err;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::VortexFile;
 use vortex_file::WriteOptionsSessionExt;
-use vortex_file::v2::ScanDriver;
 use vortex_io::VortexReadAt;
 use vortex_io::VortexWrite;
+use vortex_io::runtime::IoStream;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::scan::v2::ScanBuilder;
+use vortex_scan::DataSourceScan;
+use vortex_scan::PlanScan;
 use vortex_session::VortexSession;
 
 /// One data file of a table.
@@ -162,8 +164,10 @@ impl Manifest {
     pub async fn read(session: &VortexSession, read: Arc<dyn VortexReadAt>) -> VortexResult<Self> {
         let file = session.open_options().open(read).await?;
         // One ordered stream: the manifest is small, and its rows are the table's file order.
-        let chunks: Vec<ArrayRef> = ScanDriver::new(session.handle(), 1, true)
-            .run(ScanBuilder::new(session.clone(), file.scan_file()))
+        let scan = ScanBuilder::new(session.clone(), file.scan_file()).prepare()?;
+        let scheduler = Arc::clone(scan.scheduler());
+        let exec = Box::new(PlanScan::prepared(scan)?.with_ordered(true)).open()?;
+        let chunks: Vec<ArrayRef> = IoStream::new(exec.stream(), scheduler, session.handle())
             .try_collect()
             .await?;
         let mut manifest = Self::default();

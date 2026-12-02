@@ -6,9 +6,13 @@
 use std::fmt;
 use std::ops::Range;
 
+use vortex_array::buffer::BufferHandle;
 use vortex_error::VortexResult;
+use vortex_error::vortex_panic;
 use vortex_io::request::IoBatch;
 use vortex_io::request::IoConsumer;
+use vortex_io::request::IoRequestId;
+use vortex_io::request::ObjectId;
 
 use crate::planning::morsel::Morsel;
 use crate::planning::unit::WorkRange;
@@ -52,6 +56,9 @@ pub enum PlannerOutput {
     NeedsIO(IoBatch),
     /// A child planner, with the scope it is responsible for, reading the same object.
     Planner(WorkScope, Box<dyn Planner>),
+    /// A child planner reading `object`, with the planner's own scope. The chain that continues from
+    /// the child reads `object`.
+    Open(ObjectId, Box<dyn Planner>),
     /// Finishes the planner. The range is every unit it found: the worker queues them in place of
     /// the planner, where other workers may take them.
     Expand(WorkRange),
@@ -89,8 +96,47 @@ impl fmt::Debug for PlannerOutput {
             Self::Continue => f.write_str("Continue"),
             Self::NeedsIO(batch) => f.debug_tuple("NeedsIO").field(batch).finish(),
             Self::Planner(scope, _) => f.debug_tuple("Planner").field(scope).finish(),
+            Self::Open(object, _) => f.debug_tuple("Open").field(object).finish(),
             Self::Expand(range) => f.debug_tuple("Expand").field(range).finish(),
             Self::Morsel(scope, _) => f.debug_tuple("Morsel").field(scope).finish(),
         }
+    }
+}
+
+/// A unit's planner that opens an object: its first `compute()` continues as `child` reading
+/// `object`, and its second finishes. The child holds whatever keeps the object registered.
+pub struct OpenPlanner {
+    open: Option<(ObjectId, Box<dyn Planner>)>,
+}
+
+impl OpenPlanner {
+    /// Continues as `child`, reading `object`.
+    pub fn new(object: ObjectId, child: Box<dyn Planner>) -> Self {
+        Self {
+            open: Some((object, child)),
+        }
+    }
+}
+
+impl IoConsumer for OpenPlanner {
+    fn set_io_result(&mut self, request: IoRequestId, _result: BufferHandle) {
+        vortex_panic!("an open planner requests nothing, but got {request:?}");
+    }
+}
+
+impl Planner for OpenPlanner {
+    fn state(&self) -> State {
+        if self.open.is_some() {
+            State::NeedsCompute
+        } else {
+            State::Done
+        }
+    }
+
+    fn compute(&mut self) -> VortexResult<PlannerOutput> {
+        Ok(match self.open.take() {
+            Some((object, child)) => PlannerOutput::Open(object, child),
+            None => PlannerOutput::Done,
+        })
     }
 }

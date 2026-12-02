@@ -128,6 +128,8 @@ struct Registry {
     objects: HashMap<ObjectId, Registered>,
     by_identity: HashMap<Arc<ObjectIdentity>, ObjectId>,
     next_object: u32,
+    /// The most objects registered at once.
+    peak_objects: usize,
 }
 
 struct Registered {
@@ -334,6 +336,7 @@ impl IoScheduler {
                 registrations: 1,
             },
         );
+        registry.peak_objects = registry.peak_objects.max(registry.objects.len());
         id
     }
 
@@ -380,6 +383,16 @@ impl IoScheduler {
             scheduler: Arc::downgrade(self),
             touched: Mutex::default(),
         }))
+    }
+
+    /// The number of objects registered now. For tests and diagnostics.
+    pub fn registered_objects(&self) -> usize {
+        self.registry.read().objects.len()
+    }
+
+    /// The most objects ever registered at once. For tests and diagnostics.
+    pub fn peak_objects(&self) -> usize {
+        self.registry.read().peak_objects
     }
 
     /// The number of scopes not yet dropped. For tests and diagnostics.

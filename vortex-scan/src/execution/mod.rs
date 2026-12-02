@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 use vortex_io::request::IoScheduler;
 use vortex_io::request::ObjectId;
+use vortex_io::request::ObjectRegistration;
 pub use vortex_io::segments::SegmentLocation;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -54,7 +55,6 @@ use self::projection::ProjectionPlanner;
 pub use self::prune::PruneNext;
 pub use self::prune::PrunePlanner;
 use crate::execution::cache::ScanCache;
-use crate::execution::io::ScanObject;
 use crate::execution::io::ScanSegments;
 use crate::execution::pipeline::ValueCache;
 use crate::plan::PlanRef;
@@ -74,7 +74,7 @@ pub struct PreparedScan {
     /// Where each segment's bytes come from.
     pub(crate) segments: Arc<ScanSegments>,
     /// The object the segments are read from, registered while the scan lives.
-    pub(crate) object: ScanObject,
+    pub(crate) object: ObjectRegistration,
     /// Held for the scan's life, so scans of the file that start meanwhile share it.
     #[expect(dead_code, reason = "kept alive, never read")]
     pub(crate) cache: ScanCache,
