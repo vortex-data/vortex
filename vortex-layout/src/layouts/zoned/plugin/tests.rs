@@ -36,6 +36,7 @@ use vortex_expr::lt;
 use vortex_expr::root;
 use vortex_io::runtime::Handle;
 use vortex_io::runtime::single::block_on;
+use vortex_io::segments::SegmentId;
 use vortex_io::session::RuntimeSession;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
@@ -65,6 +66,7 @@ use crate::layouts::zoned::writer::ZoneMapOptions;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
 use crate::scan::scan_builder::ScanBuilder;
+use crate::segments::RecordingSegments;
 use crate::segments::SegmentSource;
 use crate::segments::TestSegments;
 use crate::sequence::SequenceId;
@@ -262,6 +264,14 @@ fn reopen(layout: &LayoutRef) -> VortexResult<LayoutRef> {
     )
 }
 
+/// The segments of zone map `slot` of a zoned layout.
+fn zone_map_segments(layout: &LayoutRef, slot: usize) -> VortexResult<Vec<SegmentId>> {
+    Ok(layout
+        .slot(slot + 1)?
+        .ok_or_else(|| vortex_err!("no zone map {slot}"))?
+        .segment_ids())
+}
+
 /// `lower <= x < upper`, which is false for a zone whose max is below `lower` or whose min is at
 /// least `upper`.
 fn between(lower: i32, upper: i32) -> Expression {
@@ -290,16 +300,41 @@ fn rows_kept(row_range: Range<u64>, kept: Range<u64>) -> Mask {
     Mask::from_iter(row_range.map(|row| kept.contains(&row)))
 }
 
-/// The reader prunes with the first zone map only: the max of the 4-row zones prunes rows below
-/// 8, and the min of the 6-row zones is not used.
-#[test]
-fn first_zone_map_prunes() -> VortexResult<()> {
+/// Zone maps of different zone lengths each prune their own zones: the max of the 4-row zones
+/// prunes rows below 8, and the min of the 6-row zones prunes rows from 18.
+#[rstest]
+#[case::whole_column(0..ROW_COUNT)]
+#[case::unaligned_with_both_zone_lengths(5..21)]
+#[case::inside_one_zone_of_each(9..11)]
+#[case::pruned_by_the_first_zone_map(1..7)]
+fn every_zone_map_prunes(#[case] row_range: Range<u64>) -> VortexResult<()> {
     let segments = Arc::new(TestSegments::default());
     let layout = zoned(&segments, vec![(4, vec![max()]), (6, vec![min()])])?;
 
-    let kept = prune(&layout, segments, between(9, 13), 0..ROW_COUNT)?;
+    let kept = prune(&layout, segments, between(9, 13), row_range.clone())?;
 
-    assert_eq!(kept, rows_kept(0..ROW_COUNT, 8..ROW_COUNT));
+    assert_eq!(kept, rows_kept(row_range, 8..18));
+    Ok(())
+}
+
+/// The first zone map prunes every row, so the second one is never read although it stores a
+/// statistic that the filter reads.
+#[test]
+fn zone_map_after_full_pruning_is_not_read() -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let layout = zoned(&segments, vec![(4, vec![max()]), (6, vec![min()])])?;
+    let recording = RecordingSegments::new(segments);
+
+    let kept = prune(
+        &layout,
+        Arc::<RecordingSegments>::clone(&recording),
+        between(100, 200),
+        0..ROW_COUNT,
+    )?;
+
+    assert!(kept.all_false());
+    assert!(recording.requested_any(&zone_map_segments(&layout, 0)?));
+    assert!(!recording.requested_any(&zone_map_segments(&layout, 1)?));
     Ok(())
 }
 
@@ -388,7 +423,7 @@ fn trailing_child_is_ignored() -> VortexResult<()> {
 
     assert_eq!(reopened.nslots(), 3);
     let kept = prune(&reopened, segments, between(9, 13), 0..ROW_COUNT)?;
-    assert_eq!(kept, rows_kept(0..ROW_COUNT, 8..ROW_COUNT));
+    assert_eq!(kept, rows_kept(0..ROW_COUNT, 8..18));
     Ok(())
 }
 
@@ -460,6 +495,23 @@ fn zone_tables_do_not_depend_on_chunking(
             &mut SESSION.create_execution_ctx()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn written_zone_maps_prune() -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let layout = write_zone_maps(
+        &segments,
+        &fixture()?,
+        5,
+        vec![(4, vec![max()]), (6, vec![min()])],
+        ArrayContext::empty().into(),
+    )?;
+
+    let kept = prune(&layout, segments, between(9, 13), 0..ROW_COUNT)?;
+
+    assert_eq!(kept, rows_kept(0..ROW_COUNT, 8..18));
     Ok(())
 }
 

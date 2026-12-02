@@ -94,3 +94,32 @@ impl SegmentSource for CountingSegmentSource {
         self.inner.request(id)
     }
 }
+
+/// A segment source that records the segments requested from it.
+pub struct RecordingSegments {
+    inner: Arc<dyn SegmentSource>,
+    requested: Mutex<Vec<SegmentId>>,
+}
+
+impl RecordingSegments {
+    /// Records the requests made of `inner`.
+    pub fn new(inner: Arc<dyn SegmentSource>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            requested: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Whether any of `segments` was requested.
+    pub fn requested_any(&self, segments: &[SegmentId]) -> bool {
+        let requested = self.requested.lock();
+        segments.iter().any(|segment| requested.contains(segment))
+    }
+}
+
+impl SegmentSource for RecordingSegments {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        self.requested.lock().push(id);
+        self.inner.request(id)
+    }
+}
