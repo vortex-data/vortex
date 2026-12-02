@@ -98,12 +98,16 @@ impl ArrayPlugin for FixedSizeBinary {
             values_len(len, *byte_width)?,
             "FixedSizeBinaryArray values must contain {byte_width} bytes per row",
         );
+
+        // Deserialization validates the wire buffer's declared alignment rather than only its
+        // pointer, matching `Primitive` so unaligned wire buffers are rejected deterministically.
         let required = FixedSizeBinaryArray::required_alignment(*byte_width);
         vortex_ensure!(
             values.is_aligned_to(required),
             "FixedSizeBinaryArray values buffer must be aligned to {required} for byte width {byte_width}, got {}",
             values.alignment(),
         );
+
         vortex_ensure!(
             !metadata.has_validity || nullability.is_nullable(),
             "FixedSizeBinaryArray validity child requires a nullable dtype, got {dtype}"

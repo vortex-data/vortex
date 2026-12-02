@@ -207,12 +207,18 @@ impl Array<FixedSizeBinary> {
         validity: Validity,
         len: usize,
     ) -> VortexResult<Self> {
+        // NB: `ByteBuffer` constructors over-align initial allocations to
+        // `Alignment::DEFAULT_ALIGNMENT` while recording only 1-byte alignment. Recording the
+        // required alignment here is zero-copy when the pointer already satisfies it, and keeps
+        // wire serialization consistent with `ArrayPlugin::deserialize` without forcing callers to
+        // pass explicit alignments.
         let required = Self::required_alignment(byte_width);
         let values = if values.is_ptr_aligned(required) && !values.is_aligned_to(required) {
             values.ensure_aligned(required)?
         } else {
             values
         };
+
         Array::try_from_parts(Self::parts(values, byte_width, validity, len))
     }
 
@@ -230,7 +236,7 @@ impl Array<FixedSizeBinary> {
         len: usize,
     ) -> Self {
         let parts = Self::parts(values, byte_width, validity, len);
-        // SAFETY: The caller guarantees the buffer length and validity.
+        // SAFETY: The caller guarantees the buffer length, alignment, and validity.
         unsafe { Array::from_parts_unchecked(parts) }
     }
 
@@ -270,8 +276,14 @@ impl Array<FixedSizeBinary> {
         let min_bytes = min_rows
             .checked_mul(width)
             .vortex_expect("fixed-size binary iterator byte count overflows usize");
+
+        // NB: `ByteBufferMut::reserve_allocate` preserves only the buffer's declared alignment on
+        // reallocation, not the initial `DEFAULT_ALIGNMENT` over-alignment. Without declaring
+        // `required_alignment`, growing past `min_bytes` can produce a misaligned buffer and panic
+        // in `try_new`.
         let mut values =
             ByteBufferMut::with_capacity_aligned(min_bytes, Self::required_alignment(byte_width));
+
         let mut validity = BitBufferMut::with_capacity(min_rows);
 
         for value in iter {

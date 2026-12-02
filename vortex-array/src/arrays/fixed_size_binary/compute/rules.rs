@@ -76,6 +76,11 @@ impl SliceReduce for FixedSizeBinary {
     fn slice(array: ArrayView<'_, Self>, range: Range<usize>) -> VortexResult<Option<ArrayRef>> {
         let byte_width = array.byte_width();
         let byte_range = range.start * byte_width as usize..range.end * byte_width as usize;
+
+        // NB: `BufferHandle::slice` panics if the byte range endpoints are not multiples of the
+        // buffer's declared alignment. An array may hold an over-aligned buffer (such as
+        // `DEFAULT_ALIGNMENT`), so relax the declared alignment to `required` (zero-copy) before
+        // slicing on row boundaries.
         let required = FixedSizeBinaryArray::required_alignment(byte_width);
         let values = if array.buffer_handle().alignment() > required {
             array
@@ -86,6 +91,7 @@ impl SliceReduce for FixedSizeBinary {
         } else {
             array.buffer_handle().slice(byte_range)
         };
+
         let validity = array.validity()?.slice(range.clone())?;
 
         let sliced =
