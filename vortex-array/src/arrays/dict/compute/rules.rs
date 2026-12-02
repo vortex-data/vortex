@@ -36,6 +36,7 @@ use crate::optimizer::rules::ArrayReduceRule;
 use crate::optimizer::rules::ReduceRuleSet;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::cast::CastReduceAdaptor;
+use crate::scalar_fn::builtin::cast::has_nullable_cast;
 use crate::scalar_fn::builtin::mask::Mask as MaskFn;
 use crate::scalar_fn::builtin::mask::MaskReduceAdaptor;
 use crate::scalar_fn::builtin::pack::Pack;
@@ -224,6 +225,10 @@ impl ArrayParentReduceRule<Dict> for DictionaryScalarFnValuesPushDownRule {
         // dtype may still be nullable. Remove that declared nullability while rebuilding the
         // dictionary, then cast its output to the function's declared dtype.
         if !signature.is_strict() && array.codes().dtype().is_nullable() {
+            // The final cast only widens nullability, which union and variant arrays cannot do.
+            if transformed_values.dtype() != parent.dtype() && !has_nullable_cast(parent.dtype()) {
+                return Ok(None);
+            }
             let non_nullable_codes = array.codes().cast(array.codes().dtype().as_nonnullable())?;
 
             // SAFETY: The validity guard proves that the codes contain no nulls. Removing their

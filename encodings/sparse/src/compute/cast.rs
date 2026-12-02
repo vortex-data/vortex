@@ -13,9 +13,15 @@ use vortex_error::VortexResult;
 
 use crate::Sparse;
 use crate::SparseExt as _;
+use crate::canonical::sparse_decodes;
 
 impl CastReduce for Sparse {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+        // Leave casts to dtypes that a sparse array cannot decode to the canonical cast, which
+        // decodes this array first.
+        if !sparse_decodes(dtype) {
+            return Ok(None);
+        }
         let casted_patches = array
             .patches()
             .map_values(|values| values.cast(dtype.clone()))?;
