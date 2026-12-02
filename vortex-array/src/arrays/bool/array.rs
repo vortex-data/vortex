@@ -126,8 +126,6 @@ pub trait BoolArrayExt: TypedArrayRef<Bool> {
             .vortex_expect("cannot convert nullable boolean array to mask")
     }
 
-    /// Returns `Err` when the validity array fails to execute, which a lazy validity array, such
-    /// as a mask attached by the `mask` expression, can do.
     fn to_mask_fill_null_false(&self, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
         let validity_mask = BoolArrayExt::validity(self).execute_mask(self.len(), ctx)?;
         let buffer = match validity_mask {

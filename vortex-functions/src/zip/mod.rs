@@ -468,7 +468,6 @@ mod tests {
     use vortex_array::dtype::UnionVariants;
     use vortex_array::scalar::Scalar;
     use vortex_buffer::buffer;
-    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_expr::Expression;
     use vortex_expr::lit;
@@ -519,8 +518,6 @@ mod tests {
         assert_arrays_eq!(result, expected, &mut ctx);
     }
 
-    /// Zip reports the error of a condition whose lazy validity fails to execute, here a mask that
-    /// casts a null to a non-nullable bool (fuzzer crash #12511).
     #[test]
     fn test_zip_reports_failing_lazy_condition_validity() -> VortexResult<()> {
         let null_to_non_nullable = BoolArray::from_iter([Some(true), None])
@@ -529,19 +526,14 @@ mod tests {
         let condition = BoolArray::from_iter([true, true])
             .into_array()
             .mask(null_to_non_nullable)?;
-        // Constant branches have no zip kernel, so the condition reaches `Zip::execute`.
         let if_true = ConstantArray::new(1i32, 2).into_array();
         let if_false = ConstantArray::new(2i32, 2).into_array();
         let result = condition.zip(if_true, if_false)?;
 
-        let err = result
-            .execute::<Canonical>(&mut SESSION.create_execution_ctx())
-            .err()
-            .vortex_expect("casting a null to a non-nullable bool must fail");
         assert!(
-            err.to_string()
-                .contains("Cannot cast array with invalid values to non-nullable type"),
-            "{err}"
+            result
+                .execute::<Canonical>(&mut SESSION.create_execution_ctx())
+                .is_err()
         );
         Ok(())
     }

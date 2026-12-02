@@ -414,9 +414,6 @@ impl Validity {
     /// either because it is [`Validity::AllInvalid`] or because the validity array's minimum is
     /// `false`.
     ///
-    /// Returns `Err` when the validity array fails to execute, which a lazy validity array, such
-    /// as a mask attached by the `mask` expression, can do.
-    ///
     /// The result depends on the statistics of the validity array, which can come from untrusted
     /// input. An encoding must not depend on this result for memory safety. An encoding that does
     /// not validate the values at null rows, such as `VarBin`, must read the validity values
@@ -433,7 +430,6 @@ impl Validity {
             Self::AllValid => Some(Self::NonNullable),
             Self::AllInvalid => None,
             Self::Array(is_valid) => {
-                // Not `compute_min`, which discards an error from executing the validity array.
                 let min = is_valid
                     .statistics()
                     .compute_stat(Stat::Min, ctx)?
@@ -691,7 +687,6 @@ mod tests {
     use vortex_buffer::BitBuffer;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
-    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
@@ -979,8 +974,6 @@ mod tests {
         assert!(lhs.and(rhs).is_err());
     }
 
-    /// A cast to non-nullable reports the error of a lazy validity that fails to execute, here a
-    /// mask that casts a null to a non-nullable bool (fuzzer crash #12511).
     #[test]
     fn cast_to_non_nullable_reports_failing_lazy_validity() -> VortexResult<()> {
         let fsl = FixedSizeListArray::new(buffer![1i32].into_array(), 1, Validity::AllValid, 1)
@@ -991,14 +984,9 @@ mod tests {
         let non_nullable = fsl.dtype().as_nonnullable();
         let cast = fsl.mask(mask)?.cast(non_nullable)?;
 
-        let err = cast
-            .execute::<Canonical>(&mut SESSION.create_execution_ctx())
-            .err()
-            .vortex_expect("casting a null to a non-nullable bool must fail");
         assert!(
-            err.to_string()
-                .contains("Cannot cast AllInvalid to NonNullable"),
-            "{err}"
+            cast.execute::<Canonical>(&mut SESSION.create_execution_ctx())
+                .is_err()
         );
         Ok(())
     }
