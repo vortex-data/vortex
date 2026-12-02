@@ -98,7 +98,7 @@ jobs:
               - "uv.lock"
             cuda:
               - "vortex-cuda/**"
-              # Only this workflow defines the CUDA benchmark jobs.
+              - ".github/scripts/cuda-pixi-env.sh"
               - ".github/workflows/codspeed.yml"
 
   # CodSpeed rejects an upload with too many benchmarks, so the simulation benchmarks run in
@@ -495,6 +495,7 @@ jobs:
           enable-sccache: "true"
       - name: Install Codspeed
         uses: ./.github/actions/setup-codspeed
+      - run: source .github/scripts/cuda-pixi-env.sh
       - name: Build benchmarks
         # cargo-codspeed forces -Cdebuginfo=2 -Cstrip=none
         # https://github.com/CodSpeedHQ/codspeed-rust/issues/190
@@ -565,6 +566,7 @@ jobs:
             run: |
               mkdir -p target
               tar -C target --zstd -xf codspeed-cuda-benchmarks.tar.zst
+      - run: source .github/scripts/cuda-pixi-env.sh
       - name: Restore executable permissions
         run: find target/codspeed -type f -exec chmod +x {} +
       - name: Run benchmarks
