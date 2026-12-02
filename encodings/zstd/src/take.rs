@@ -109,6 +109,8 @@ fn is_ascending_unique_in_bounds<I: IntegerPType>(indices: &[I], len: usize) -> 
 
 #[cfg(test)]
 mod tests {
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
@@ -119,8 +121,10 @@ mod tests {
     use vortex_array::compute::conformance::take::test_take_conformance;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -134,32 +138,87 @@ mod tests {
         session
     }
 
-    #[rstest]
-    #[case::all_valid(false)]
-    #[case::null_run(true)]
-    fn primitive_frames_match_uncompressed(#[case] nullable: bool) -> VortexResult<()> {
+    /// Draws an `i32` or `Utf8` array of 2 to 64 rows, with nulls anywhere when nullable, and
+    /// compresses it into frames of 1 to 16 values. Returns the plain and the compressed array.
+    fn draw_frames(tc: &TestCase, ctx: &mut ExecutionCtx) -> VortexResult<(ArrayRef, ArrayRef)> {
+        let len: usize = tc.draw(gs::integers().min_value(2).max_value(64));
+        let nullable = tc.draw(gs::booleans());
+        let valid: Vec<bool> = if nullable {
+            tc.draw(gs::vecs(gs::booleans()).min_size(len).max_size(len))
+        } else {
+            vec![true; len]
+        };
+        let values_per_frame: usize = tc.draw(gs::integers().min_value(1).max_value(16));
+
+        if tc.draw(gs::booleans()) {
+            let primitive = if nullable {
+                PrimitiveArray::from_option_iter(
+                    (0i32..).zip(&valid).map(|(value, &ok)| ok.then_some(value)),
+                )
+            } else {
+                PrimitiveArray::from_iter((0i32..).take(len))
+            };
+            let compressed = Zstd::from_primitive(&primitive, 3, values_per_frame, ctx)?;
+            return Ok((primitive.into_array(), compressed.into_array()));
+        }
+
+        let values = strings(len);
+        let vbv = VarBinViewArray::from_iter(
+            values
+                .iter()
+                .zip(&valid)
+                .map(|(value, &ok)| ok.then_some(value.as_bytes())),
+            DType::Utf8(Nullability::from(nullable)),
+        );
+        let compressed = Zstd::from_var_bin_view_without_dict(&vbv, 3, values_per_frame, ctx)?;
+        Ok((vbv.into_array(), compressed.into_array()))
+    }
+
+    /// Takes strictly ascending rows, in a drawn index width, from a slice of a drawn array. The
+    /// result must equal the same take from the uncompressed array, whether the kernel prunes
+    /// frames or declines.
+    #[hegel::test(test_cases = 50)]
+    fn hegel_take_matches_uncompressed(tc: TestCase) {
+        check_take_matches_uncompressed(&tc).vortex_expect("frame-pruning take");
+    }
+
+    fn check_take_matches_uncompressed(tc: &TestCase) -> VortexResult<()> {
         let session = session();
         let mut ctx = session.create_execution_ctx();
-        let values = if nullable {
-            PrimitiveArray::from_option_iter(
-                (0i32..60).map(|i| (!(8..18).contains(&i)).then_some(i)),
-            )
-        } else {
-            PrimitiveArray::from_iter(0i32..60)
-        };
-        let compressed = Zstd::from_primitive(&values, 3, 5, &mut ctx)?.into_array();
-        let sliced_zstd = <Zstd as SliceReduce>::slice(compressed.as_::<Zstd>(), 3..48)?
+
+        let (plain, compressed) = draw_frames(tc, &mut ctx)?;
+        let len = plain.len();
+        let start: usize = tc.draw(gs::integers().max_value(len - 1));
+        let end: usize = tc.draw(gs::integers().min_value(start + 1).max_value(len));
+        let sliced = <Zstd as SliceReduce>::slice(compressed.as_::<Zstd>(), start..end)?
             .expect("Zstd slice reduces");
-        let encoded = compressed.slice(3..48)?;
-        let plain = values.into_array().slice(3..48)?;
-        for rows in [vec![9], vec![1, 5, 8, 41, 42]] {
-            let indices = index_array(rows.into_iter().map(|row| row as u64).collect());
-            let expected = plain.clone().take(indices.clone())?;
-            let pruned = <Zstd as TakeExecute>::take(sliced_zstd.as_::<Zstd>(), &indices, &mut ctx)?
-                .expect("sparse primitive take should prune frames");
+        let plain = plain.slice(start..end)?;
+
+        let selected: Vec<bool> =
+            tc.draw(gs::vecs(gs::booleans()).min_size(end - start).max_size(end - start));
+        let rows = selected
+            .iter()
+            .enumerate()
+            .filter(|(_, selected)| **selected)
+            .map(|(row, _)| row as u64)
+            .collect::<Vec<_>>();
+        let ptype = tc.draw(gs::sampled_from(vec![
+            PType::U8,
+            PType::U16,
+            PType::U32,
+            PType::U64,
+            PType::I32,
+            PType::I64,
+        ]));
+        let indices = index_array(rows).cast(DType::Primitive(ptype, Nullability::NonNullable))?;
+
+        let expected = plain.take(indices.clone())?;
+        if let Some(pruned) =
+            <Zstd as TakeExecute>::take(sliced.as_::<Zstd>(), &indices, &mut ctx)?
+        {
             assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
-            assert_arrays_eq!(encoded.clone().take(indices)?, expected, &mut ctx);
         }
+        assert_arrays_eq!(sliced.take(indices)?, expected, &mut ctx);
         Ok(())
     }
 
@@ -231,14 +290,11 @@ mod tests {
         Ok(())
     }
 
-    /// The indices are read in their own width, so every integer type has to prune the same way.
+    /// A nullable index array prunes only while it holds no null. The property test covers the
+    /// other index widths.
     #[rstest]
     #[case::nullable(PrimitiveArray::from_option_iter([Some(1u32), Some(40)]), true)]
     #[case::with_null_index(PrimitiveArray::from_option_iter([Some(1u32), None]), false)]
-    #[case::u8(PrimitiveArray::from_iter([1u8, 2, 40, 41]), true)]
-    #[case::u16(PrimitiveArray::from_iter([1u16, 2, 40, 41]), true)]
-    #[case::u32(PrimitiveArray::from_iter([1u32, 2, 40, 41]), true)]
-    #[case::i32(PrimitiveArray::from_iter([1i32, 2, 40, 41]), true)]
     #[case::i64(PrimitiveArray::from_iter([1i64, 2, 40, 41]), true)]
     fn test_take_index_widths(
         #[case] indices: PrimitiveArray,
