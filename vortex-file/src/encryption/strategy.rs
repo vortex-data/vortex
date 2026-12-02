@@ -268,13 +268,16 @@ impl DataEncryption {
             }
         }
 
+        // A strategy can write a field more than once, such as once per chunk of a chunked
+        // layout, so compare the fields as sets.
         let missing: Vec<&FieldPath> = self
             .fields
             .iter()
             .filter(|field| !nodes.contains(field))
             .map(|(path, _)| path)
             .collect();
-        if !missing.is_empty() || nodes.len() != self.fields.len() {
+        let unexpected = nodes.iter().any(|node| !self.fields.contains(node));
+        if !missing.is_empty() || unexpected {
             vortex_bail!(
                 "The layout strategy did not write every field with its own key through a struct \
                  writer that keeps its LayoutWriterContext, so the fields are not encrypted as \
