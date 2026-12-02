@@ -6,14 +6,19 @@
 mod is_null;
 mod select;
 
+use std::sync::LazyLock;
+
 use hegel::TestCase;
 use hegel::generators as gs;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldNames;
+use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
@@ -36,6 +41,7 @@ use vortex_expr::not_eq;
 use vortex_expr::or;
 use vortex_expr::pack;
 use vortex_expr::root;
+use vortex_session::VortexSession;
 
 use crate::between::BetweenOptions;
 use crate::between::StrictComparison;
@@ -388,4 +394,28 @@ pub(crate) fn slice_with_padding(
         builder.append_scalar(&fill)?;
     }
     builder.finish().slice(pad_before..pad_before + len)
+}
+
+pub(crate) static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    vortex_array::initialize(&session);
+    crate::initialize(&session);
+    session
+});
+
+pub(crate) fn primitive_array<T: NativePType + Copy>(
+    values: &[Option<T>],
+    nullability: Nullability,
+) -> ArrayRef {
+    match nullability {
+        Nullability::NonNullable => PrimitiveArray::from_iter(values.iter().map(|value| {
+            *value
+                .as_ref()
+                .expect("non-nullable fixture values must be present")
+        }))
+        .into_array(),
+        Nullability::Nullable => {
+            PrimitiveArray::from_option_iter(values.iter().copied()).into_array()
+        }
+    }
 }
