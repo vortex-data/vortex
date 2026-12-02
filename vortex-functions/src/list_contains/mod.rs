@@ -6,6 +6,7 @@ mod dict;
 mod haystack;
 mod kernel;
 mod normalize;
+mod patched;
 mod prepared;
 mod runend;
 
@@ -30,6 +31,7 @@ use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::ListViewArray;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::ScalarFnArray;
@@ -75,7 +77,7 @@ use vortex_session::registry::CachedId;
 use crate::list_contains::normalize::FloatNormalization;
 
 /// Registers [`ListContains`], [`PreparedSet`] and the element rules of [`ListContains`] for
-/// chunked, dictionary and run-end needles.
+/// chunked, dictionary, run-end and patched needles.
 pub(crate) fn initialize(session: &VortexSession) {
     let scalar_fns = session.scalar_fns();
     scalar_fns.register(ListContains);
@@ -96,6 +98,11 @@ pub(crate) fn initialize(session: &VortexSession) {
         ListContains,
         RunEnd,
         const { &ListContainsElementReduceAdaptor(RunEnd) },
+    );
+    kernels.register_execute_parent_kernel(
+        ListContains.id(),
+        Patched,
+        ListContainsElementExecuteAdaptor(Patched),
     );
     kernels.register_scalar_fn_supports(ListContains);
 }
