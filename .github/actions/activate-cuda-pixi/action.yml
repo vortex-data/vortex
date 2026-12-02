@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+name: Activate CUDA Pixi environment
+description: Use the GPU runner image's locked CUDA toolchain for subsequent steps
+runs:
+  using: composite
+  steps:
+    - shell: python3 {0}
+      run: |
+        import json
+        import os
+        import subprocess
+        import uuid
+        from pathlib import Path
+
+        activation = subprocess.check_output([
+            "pixi", "shell-hook", "--as-is", "--json", "--manifest-path", "/opt/cudf/pixi.toml",
+        ])
+        env = json.loads(activation)["environment_variables"]
+        prefix = Path(env["CONDA_PREFIX"])
+        for tool in ("nvcc", "compute-sanitizer"):
+            if not os.access(prefix / "bin" / tool, os.X_OK):
+                raise SystemExit(f"GPU runner image is missing {prefix / 'bin' / tool}")
+
+        # GITHUB_PATH prepends entries in reverse order. Leave the runner's other tools in place.
+        with open(os.environ["GITHUB_PATH"], "a") as paths:
+            for entry in reversed(env.pop("PATH").split(os.pathsep)):
+                if Path(entry).is_relative_to(prefix):
+                    print(entry, file=paths)
+
+        # CUDA consumers may look up the toolkit or dlopen its libraries without consulting PATH.
+        env["CUDA_HOME"] = env["CUDA_PATH"] = str(prefix)
+        ld_path = env.get("LD_LIBRARY_PATH", os.environ.get("LD_LIBRARY_PATH", ""))
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(prefix / "lib"), ld_path)))
+        with open(os.environ["GITHUB_ENV"], "a") as output:
+            delimiter = uuid.uuid4().hex
+            for key, value in env.items():
+                print(f"{key}<<{delimiter}\n{value}\n{delimiter}", file=output)

@@ -247,7 +247,7 @@ jobs:
         run: |
           changed_files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[] | (.filename, (.previous_filename // empty))')
           run_cuda=false
-          if printf '%s\n' "$changed_files" | grep -qE '^(vortex-cuda/|\.github/workflows/codspeed\.yml$)'; then
+          if printf '%s\n' "$changed_files" | grep -qE '^(vortex-cuda/|\.github/actions/activate-cuda-pixi/|\.github/workflows/codspeed\.yml$)'; then
             run_cuda=true
           fi
           workflow_src=$(gh api "repos/$GH_REPO/contents/.github/workflows/codspeed.yml?ref=$HEAD_SHA" -H "Accept: application/vnd.github.raw")

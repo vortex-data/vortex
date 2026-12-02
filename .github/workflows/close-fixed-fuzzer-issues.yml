@@ -42,6 +42,9 @@ jobs:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
+      - uses: ./.github/actions/activate-cuda-pixi
+        if: github.repository == 'vortex-data/vortex' && matrix.runner == 'gpu'
+
       - uses: ./.github/actions/setup-prebuild
         if: matrix.runner != 'gpu'
         with:
