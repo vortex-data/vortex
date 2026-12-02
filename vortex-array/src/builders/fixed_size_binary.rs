@@ -57,7 +57,11 @@ impl FixedSizeBinaryBuilder {
             dtype: DType::FixedSizeBinary(byte_width, nullability),
             byte_width: width,
             len: 0,
-            values: ByteBufferMut::with_capacity_in(capacity * width, allocator.clone()),
+            values: ByteBufferMut::with_capacity_aligned_in(
+                capacity * width,
+                FixedSizeBinaryArray::required_alignment(byte_width),
+                allocator.clone(),
+            ),
             nulls: LazyBitBufferBuilder::new(capacity, allocator.clone()),
         }
     }

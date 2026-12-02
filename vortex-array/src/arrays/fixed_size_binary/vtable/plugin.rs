@@ -98,6 +98,12 @@ impl ArrayPlugin for FixedSizeBinary {
             values_len(len, *byte_width)?,
             "FixedSizeBinaryArray values must contain {byte_width} bytes per row",
         );
+        let required = FixedSizeBinaryArray::required_alignment(*byte_width);
+        vortex_ensure!(
+            values.is_aligned_to(required),
+            "FixedSizeBinaryArray values buffer must be aligned to {required} for byte width {byte_width}, got {}",
+            values.alignment(),
+        );
         vortex_ensure!(
             !metadata.has_validity || nullability.is_nullable(),
             "FixedSizeBinaryArray validity child requires a nullable dtype, got {dtype}"
@@ -127,6 +133,7 @@ mod tests {
 
     use prost::Message;
     use rstest::rstest;
+    use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_error::VortexExpect;
@@ -181,6 +188,13 @@ mod tests {
         BufferHandle::new_host(ByteBuffer::copy_from(bytes))
     }
 
+    fn aligned_values(bytes: &[u8], byte_width: u32) -> BufferHandle {
+        BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+            bytes,
+            FixedSizeBinaryArray::required_alignment(byte_width),
+        ))
+    }
+
     fn validity() -> ArrayRef {
         BoolArray::from_iter([true, false, true]).into_array()
     }
@@ -192,7 +206,7 @@ mod tests {
         3,
     ).into_array())]
     #[case::no_validity_child(FixedSizeBinaryArray::new(
-        ByteBuffer::copy_from(b"abcd"),
+        ByteBuffer::copy_from_aligned(b"abcd", Alignment::new(2)),
         2,
         Validity::AllValid,
         2,
@@ -236,7 +250,7 @@ mod tests {
     fn deserialize_ignores_trailing_children() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let dtype = DType::FixedSizeBinary(2, Nullability::Nullable);
-        let buffers = [values(b"abcdef")];
+        let buffers = [aligned_values(b"abcdef", 2)];
         let expected = FixedSizeBinaryArray::from_option_iter([Some(b"ab"), None, Some(b"ef")], 2);
 
         let decoded = deserialize(&dtype, 3, true, &buffers, &[validity(), validity()])?;
@@ -279,17 +293,24 @@ mod tests {
         vec![validity()],
         "byte count must fit in usize",
     )]
+    #[case::underaligned_buffer(
+        DType::FixedSizeBinary(2, Nullability::Nullable),
+        3,
+        vec![values(b"abcdef")],
+        vec![validity()],
+        "must be aligned to 2 for byte width 2, got 1",
+    )]
     #[case::validity_of_non_nullable(
         DType::FixedSizeBinary(2, Nullability::NonNullable),
         3,
-        vec![values(b"abcdef")],
+        vec![aligned_values(b"abcdef", 2)],
         vec![validity()],
         "validity child requires a nullable dtype",
     )]
     #[case::missing_validity_child(
         DType::FixedSizeBinary(2, Nullability::Nullable),
         3,
-        vec![values(b"abcdef")],
+        vec![aligned_values(b"abcdef", 2)],
         vec![],
         "expects at least 1 children, got 0",
     )]

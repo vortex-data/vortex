@@ -111,6 +111,12 @@ impl VTable for FixedSizeBinary {
             values_len(len, *byte_width)?,
             "FixedSizeBinary values must contain {byte_width} bytes per row",
         );
+        let required = FixedSizeBinaryArray::required_alignment(*byte_width);
+        vortex_ensure!(
+            data.values.is_aligned_to(required),
+            "FixedSizeBinary values buffer must be aligned to {required} for byte width {byte_width}, got {}",
+            data.values.alignment(),
+        );
 
         let [validity] = slots else {
             vortex_bail!(

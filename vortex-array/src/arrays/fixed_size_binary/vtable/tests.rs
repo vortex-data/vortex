@@ -4,6 +4,7 @@
 use std::sync::LazyLock;
 
 use rstest::rstest;
+use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
@@ -36,12 +37,21 @@ fn nullable_array() -> FixedSizeBinaryArray {
 
 #[rstest]
 #[case::wrong_buffer_length(
-    FixedSizeBinaryArray::try_new(ByteBuffer::copy_from(b"abcd"), 2, Validity::NonNullable, 3),
+    FixedSizeBinaryArray::try_new(
+        ByteBuffer::copy_from_aligned(b"abcd", Alignment::new(2)),
+        2,
+        Validity::NonNullable,
+        3,
+    ),
     "FixedSizeBinary values must contain 2 bytes per row"
+)]
+#[case::underaligned_buffer(
+    FixedSizeBinaryArray::try_new(ByteBuffer::copy_from(b"abcd"), 2, Validity::NonNullable, 2),
+    "must be aligned to 2 for byte width 2, got 1"
 )]
 #[case::byte_count_overflow(
     FixedSizeBinaryArray::try_new(
-        ByteBuffer::empty(),
+        ByteBuffer::empty_aligned(Alignment::new(2)),
         2,
         Validity::NonNullable,
         usize::MAX / 2 + 1,
@@ -50,7 +60,7 @@ fn nullable_array() -> FixedSizeBinaryArray {
 )]
 #[case::validity_of_another_length(
     FixedSizeBinaryArray::try_new(
-        ByteBuffer::copy_from(b"abcd"),
+        ByteBuffer::copy_from_aligned(b"abcd", Alignment::new(2)),
         2,
         Validity::from_iter([true, false, true]),
         2,
@@ -63,6 +73,61 @@ fn construction_rejects(
 ) {
     let error = result.unwrap_err().to_string();
     assert!(error.contains(expected_error), "{error}");
+}
+
+#[rstest]
+#[case::zero(0, Alignment::none())]
+#[case::one(1, Alignment::none())]
+#[case::two(2, Alignment::new(2))]
+#[case::three(3, Alignment::none())]
+#[case::sixteen(16, Alignment::new(16))]
+#[case::default_cap(
+    u32::try_from(Alignment::DEFAULT_ALIGNMENT.as_usize())
+        .vortex_expect("default alignment fits in u32"),
+    Alignment::DEFAULT_ALIGNMENT
+)]
+#[case::above_cap(
+    u32::try_from(Alignment::DEFAULT_ALIGNMENT.as_usize() * 2)
+        .vortex_expect("2x default alignment fits in u32"),
+    Alignment::DEFAULT_ALIGNMENT
+)]
+#[case::max_power_of_two(1 << 31, Alignment::DEFAULT_ALIGNMENT)]
+fn required_alignment_matches_width(#[case] byte_width: u32, #[case] expected: Alignment) {
+    assert_eq!(
+        FixedSizeBinaryArray::required_alignment(byte_width),
+        expected
+    );
+}
+
+#[test]
+fn non_power_of_two_and_zero_accept_byte_alignment() -> VortexResult<()> {
+    let non_pow2 = FixedSizeBinaryArray::try_new(
+        ByteBuffer::copy_from(b"abcdef"),
+        3,
+        Validity::NonNullable,
+        2,
+    )?;
+    assert_eq!(non_pow2.len(), 2);
+
+    let zero_width =
+        FixedSizeBinaryArray::try_new(ByteBuffer::empty(), 0, Validity::NonNullable, 3)?;
+    assert_eq!(zero_width.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn slice_relaxes_overaligned_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = ByteBuffer::copy_from_aligned(b"aaaabbbbcccc", Alignment::DEFAULT_ALIGNMENT);
+    let array = FixedSizeBinaryArray::try_new(values, 4, Validity::NonNullable, 3)?;
+
+    let sliced = array
+        .into_array()
+        .slice(1..3)?
+        .execute::<FixedSizeBinaryArray>(&mut ctx)?;
+    let expected = FixedSizeBinaryArray::from_iter([b"bbbb", b"cccc"], 4);
+    assert_arrays_eq!(sliced, expected, &mut ctx);
+    Ok(())
 }
 
 #[test]
