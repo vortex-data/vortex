@@ -14,7 +14,9 @@ use crate::array::ArrayView;
 use crate::arrays::BoolArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
+use crate::dtype::DType;
 use crate::dtype::ToBytes;
+use crate::kernel::SupportsFn;
 use crate::match_each_ptype_width;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::fill_null::FillNullKernel;
@@ -60,6 +62,10 @@ impl FillNullKernel for Primitive {
             }
             _ => unreachable!("checked in entry point"),
         }))
+    }
+
+    fn supports(_supports: SupportsFn<'_>, _input: &DType, _fill: &DType) -> bool {
+        true
     }
 }
 

@@ -5,12 +5,15 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 
 use crate::ArrayRef;
+use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::ConstantArray;
 use crate::arrays::Null;
 use crate::dtype::DType;
+use crate::kernel::SupportsFn;
 use crate::scalar::Scalar;
+use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
 
 impl CastReduce for Null {
@@ -24,6 +27,22 @@ impl CastReduce for Null {
 
         let scalar = Scalar::null(dtype.clone());
         Ok(Some(ConstantArray::new(scalar, array.len()).into_array()))
+    }
+}
+
+/// Executes the same cast as [`CastReduce`], so that the cast has an execute-parent kernel on
+/// `Null` to declare which targets it supports.
+impl CastKernel for Null {
+    fn cast(
+        array: ArrayView<'_, Null>,
+        dtype: &DType,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        <Null as CastReduce>::cast(array, dtype)
+    }
+
+    fn supports(_supports: SupportsFn<'_>, _source: &DType, target: &DType) -> bool {
+        target.is_nullable()
     }
 }
 

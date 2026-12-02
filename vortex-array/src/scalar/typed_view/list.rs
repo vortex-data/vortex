@@ -18,6 +18,8 @@ use vortex_error::vortex_panic;
 use crate::dtype::DType;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+use crate::scalar::StructCastMode;
+use crate::scalar::check_struct_cast_dtypes;
 
 /// A scalar value representing a list or fixed-size list (array) of elements.
 ///
@@ -183,7 +185,7 @@ impl<'a> ListScalar<'a> {
         })
     }
 
-    /// Casts the list to the target [`DType`].
+    /// Casts the list to the target [`DType`] using `mode` for nested struct fields.
     ///
     /// # Panics
     ///
@@ -192,7 +194,11 @@ impl<'a> ListScalar<'a> {
     ///
     /// [`List`]: DType::List
     /// [`FixedSizeList`]: DType::FixedSizeList
-    pub(crate) fn cast(&self, dtype: &DType) -> VortexResult<Scalar> {
+    pub(crate) fn cast_with_mode(
+        &self,
+        dtype: &DType,
+        mode: StructCastMode,
+    ) -> VortexResult<Scalar> {
         let target_element_dtype = dtype
             .as_any_size_list_element_opt()
             .ok_or_else(|| {
@@ -213,16 +219,22 @@ impl<'a> ListScalar<'a> {
             )
         }
 
+        let elements = self
+            .elements
+            .ok_or_else(|| vortex_err!("nullness should be handled in Scalar::cast"))?;
+        if elements.is_empty() {
+            check_struct_cast_dtypes(self.element_dtype.as_ref(), target_element_dtype, mode)?;
+        }
+
         Scalar::try_new(
             dtype.clone(),
             Some(ScalarValue::Tuple(
-                self.elements
-                    .ok_or_else(|| vortex_err!("nullness should be handled in Scalar::cast"))?
+                elements
                     .iter()
                     .map(|element| {
                         // Recursively cast the elements of the list.
                         Scalar::try_new(DType::clone(self.element_dtype), element.clone())?
-                            .cast(target_element_dtype)
+                            .cast_with_mode(target_element_dtype, mode)
                             .map(|x| x.into_value())
                     })
                     .collect::<VortexResult<Vec<Option<ScalarValue>>>>()?,

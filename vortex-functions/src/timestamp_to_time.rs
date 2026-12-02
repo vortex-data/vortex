@@ -14,6 +14,7 @@ use vortex_array::extension::datetime::Timestamp;
 use vortex_array::extension::datetime::local_count;
 use vortex_array::extension::datetime::map_counts;
 use vortex_array::extension::datetime::resolve_time_zone;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -74,6 +75,20 @@ impl ScalarFnVTable for TimestampToTime {
         ))
     }
 
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        match args {
+            [input] => input
+                .as_extension_opt()
+                .is_some_and(|ext| ext.is::<Timestamp>()),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
@@ -108,13 +123,22 @@ impl ScalarFnVTable for TimestampToTime {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ExtensionArray;
+    use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::extension::datetime::Date;
     use vortex_array::extension::datetime::Time;
     use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::extension::datetime::Timestamp;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
+    use vortex_array::scalar_fn::EmptyOptions;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_buffer::buffer;
@@ -125,7 +149,46 @@ mod tests {
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
+    use super::TimestampToTime;
     use crate::expr::timestamp_to_time;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_array::initialize(&session);
+        crate::initialize(&session);
+        session
+    });
+
+    fn timestamp(tz: Option<&str>) -> DType {
+        DType::Extension(
+            Timestamp::new_with_tz(
+                TimeUnit::Seconds,
+                tz.map(Into::into),
+                Nullability::NonNullable,
+            )
+            .erased(),
+        )
+    }
+
+    fn date() -> DType {
+        DType::Extension(Date::new(TimeUnit::Days, Nullability::NonNullable).erased())
+    }
+
+    #[rstest]
+    #[case::zoned(vec![timestamp(Some("America/New_York"))], true)]
+    #[case::naive(vec![timestamp(None)], true)]
+    #[case::date(vec![date()], false)]
+    #[case::i64(vec![DType::Primitive(PType::I64, Nullability::NonNullable)], false)]
+    #[case::no_args(vec![], false)]
+    #[case::two_args(vec![timestamp(None), timestamp(None)], false)]
+    fn supports_timestamps(#[case] args: Vec<DType>, #[case] supported: bool) {
+        assert_eq!(
+            SESSION
+                .kernels()
+                .supports(&TimestampToTime.bind(EmptyOptions), &args),
+            supported
+        );
+    }
 
     #[test]
     fn test_timestamp_to_time_uses_zone_offset() -> VortexResult<()> {

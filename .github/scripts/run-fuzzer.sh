@@ -4,38 +4,36 @@
 
 set -euo pipefail
 
-# The workflow accepts space-separated KEY=VALUE pairs.
 read -r -a FUZZ_ENV <<< "$EXTRA_ENV"
 read -r -a FUZZ_FLAGS <<< "${EXTRA_FLAGS:-}"
 
 CORPUS_DIR="fuzz/corpus/${FUZZ_NAME}"
 CORPUS_KEY="${FUZZ_NAME}_corpus.tar.zst"
 CORPUS_ETAG_FILE="$RUNNER_TEMP/${FUZZ_NAME}.etag"
-mkdir -p "fuzz/artifacts/${FUZZ_NAME}"
+ARTIFACTS="fuzz/artifacts/${FUZZ_NAME}"
+mkdir -p "$ARTIFACTS"
 
-LAST_CHECKPOINT_COUNT=$(find "$CORPUS_DIR" -type f | wc -l)
+corpus_size() {
+  find "$CORPUS_DIR" -type f | wc -l
+}
+
 checkpoint_loop() {
-  local current_count
+  local saved current
+  saved=$(corpus_size)
   while sleep 900; do
-    current_count=$(find "$CORPUS_DIR" -type f | wc -l)
-    if [ "$current_count" -ne "$LAST_CHECKPOINT_COUNT" ]; then
-      echo "Checkpointing $current_count corpus entries for $FUZZ_NAME"
-      if .github/scripts/checkpoint-fuzz-corpus.sh \
-        "$CORPUS_DIR" "$CORPUS_KEY" "$CORPUS_ETAG_FILE"; then
-        LAST_CHECKPOINT_COUNT=$current_count
-      else
-        echo "::warning::Unable to checkpoint the $FUZZ_NAME corpus"
-      fi
+    current=$(corpus_size)
+    [ "$current" -eq "$saved" ] && continue
+    echo "Checkpointing $current corpus entries for $FUZZ_NAME"
+    if .github/scripts/checkpoint-fuzz-corpus.sh \
+      "$CORPUS_DIR" "$CORPUS_KEY" "$CORPUS_ETAG_FILE"; then
+      saved=$current
+    else
+      echo "::warning::Unable to checkpoint the $FUZZ_NAME corpus"
     fi
   done
 }
 checkpoint_loop &
-CHECKPOINT_PID=$!
-stop_checkpoint_loop() {
-  kill "$CHECKPOINT_PID" 2>/dev/null || true
-  wait "$CHECKPOINT_PID" 2>/dev/null || true
-}
-trap stop_checkpoint_loop EXIT
+trap "kill $! 2>/dev/null || true" EXIT
 
 # A scheduled run must finish before the next cron slot, however late GitHub
 # started it, so cap the budget at the time left until 10 minutes before that slot.
@@ -63,36 +61,41 @@ start_fuzzer() {
     "$GITHUB_WORKSPACE/fuzz-binaries/$FUZZ_TARGET" "$CORPUS_DIR" \
     "${FORK_FLAGS[@]}" "-max_total_time=$budget" "-rss_limit_mb=${RSS_LIMIT_MB:-2048}" \
     -print_final_stats=1 "${FUZZ_FLAGS[@]}" \
-    -artifact_prefix="fuzz/artifacts/${FUZZ_NAME}/" \
+    -artifact_prefix="$ARTIFACTS/" \
     "$@" > >(tee -a fuzz_output.log) 2>&1 &
   FUZZ_PID=$!
 }
 
+# Fuzzer occasionally generates slow inputs (>10s execution for each).
+# Retain them in corpus but don't count in MAX_ERRORS.
+failing_inputs() {
+  find "$ARTIFACTS" -type f ! -name "slow-unit-*"
+}
+
 MAX_ERRORS=10
 : > fuzz_output.log
-set +e
 start_fuzzer "$MAX_TIME"
 if [ "${SEED_MERGE_TIMEOUT:-0}" -gt 0 ]; then
   sleep "$SEED_MERGE_TIMEOUT"
   if kill -0 "$FUZZ_PID" 2>/dev/null && ! grep -q "starting to fuzz" fuzz_output.log; then
     echo "Corpus processing timeout. Restarting without processing the corpus"
-    kill -KILL -- "-$FUZZ_PID"
+    kill -KILL -- "-$FUZZ_PID" || true
     start_fuzzer "$((MAX_TIME - SEED_MERGE_TIMEOUT))" -keep_seed=1
   fi
 fi
+
 while kill -0 "$FUZZ_PID" 2>/dev/null; do
-  if [ "$(find "fuzz/artifacts/${FUZZ_NAME}" -type f | wc -l)" -gt "$MAX_ERRORS" ]; then
+  if [ "$(failing_inputs | wc -l)" -gt "$MAX_ERRORS" ]; then
     echo "Found $MAX_ERRORS errors, stopping"
-    kill -INT -- "-$FUZZ_PID"
-    sleep 30
-    kill -KILL -- "-$FUZZ_PID" 2>/dev/null
+    kill -INT -- "-$FUZZ_PID" || true
+    break
   fi
   sleep 5
 done
-wait "$FUZZ_PID"
-FUZZ_STATUS=$?
-set -e
 
-stop_checkpoint_loop
-trap - EXIT
+FUZZ_STATUS=0
+wait "$FUZZ_PID" || FUZZ_STATUS=$?
+
+find "$ARTIFACTS" -name "slow-unit-*" -printf "::error::Slow input %f\n"
+failing_inputs | sed "s|.*-|$CORPUS_DIR/|" | xargs -r rm -f
 exit "$FUZZ_STATUS"

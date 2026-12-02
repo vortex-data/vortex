@@ -11542,6 +11542,7 @@ dependencies = [
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
  "async-trait",
+ "codspeed-divan-compat",
  "datafusion 56.0.0",
  "datafusion-catalog 56.0.0",
  "datafusion-common 56.0.0",
@@ -11559,6 +11560,7 @@ dependencies = [
  "futures",
  "insta",
  "itertools 0.14.0",
+ "mimalloc",
  "object_store 0.14.2",
  "parking_lot 0.12.5",
  "rstest",
@@ -11593,6 +11595,7 @@ dependencies = [
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
+ "vortex-sparse",
 ]
 
 [[package]]
@@ -11678,6 +11681,7 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-fastlanes",
  "vortex-session",
 ]
 
@@ -11839,7 +11843,6 @@ dependencies = [
  "rand 0.10.4",
  "rstest",
  "simdutf8",
- "test-with",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -12172,6 +12175,7 @@ dependencies = [
  "mimalloc",
  "pco",
  "prost 0.14.6",
+ "rand 0.10.4",
  "rstest",
  "vortex-array",
  "vortex-arrow",
@@ -12179,6 +12183,7 @@ dependencies = [
  "vortex-error",
  "vortex-mask",
  "vortex-session",
+ "vortex-zigzag",
 ]
 
 [[package]]
@@ -12325,6 +12330,7 @@ dependencies = [
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
+ "vortex-compute",
  "vortex-error",
  "vortex-functions",
  "vortex-mask",
@@ -12511,6 +12517,7 @@ name = "vortex-web-wasm"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
  "arrow-ipc 60.2.0",
  "arrow-schema 60.2.0",
  "console_error_panic_hook",

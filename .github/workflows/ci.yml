@@ -53,7 +53,9 @@ jobs:
           - uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
             with:
               sync: false
+          # The CI images include these tools.
           - name: Install missing formatting tools
+            if: github.repository != 'vortex-data/vortex'
             run: |
               packages=()
               command -v yamllint >/dev/null || packages+=(yamllint)
@@ -277,8 +279,8 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
-      - name: Install nightly for fmt
-        run: rustup toolchain install $NIGHTLY_TOOLCHAIN --component rustfmt
+          extra-toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          extra-components: rustfmt
       # Default-features clippy uses its own target dir so it doesn't wait on the other's lock.
       - name: Create target directories
         run: mkdir -p target/clippy-default
@@ -582,14 +584,15 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
+          extra-toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          extra-components: "rust-src, rustfmt, clippy, llvm-tools"
+      # The CI images include flatc and Ninja.
       - parallel:
           # The only job that needs flatc: builds use the checked-in bindings.
           - uses: ./.github/actions/setup-flatc
-          - name: Install nightly for cbindgen macro expansion
-            run: |
-              rustup toolchain install $NIGHTLY_TOOLCHAIN \
-                --component rust-src,rustfmt,clippy,llvm-tools-preview
+            if: github.repository != 'vortex-data/vortex'
           - name: Install Ninja for CMake integration tests
+            if: github.repository != 'vortex-data/vortex'
             run: |
               if ! command -v ninja >/dev/null; then
                 sudo apt-get update
@@ -723,7 +726,9 @@ jobs:
             with:
               enable-sccache: "true"
               targets: "wasm32-wasip1,wasm32-unknown-unknown"
+          # The CI images include Wasmer.
           - name: Setup Wasmer
+            if: github.repository != 'vortex-data/vortex'
             uses: wasmerio/setup-wasmer@ba7631cb2d521612aa7ac5b13cb76fb77e824a1a  # v3
             with:
               version: "v7.4.0"
@@ -809,3 +814,65 @@ jobs:
         run: |
           git status --porcelain
           test -z "$(git status --porcelain)"
+
+  rust-publish-dry-run:
+    name: "Rust publish dry-run"
+    # Runs in the merge queue only. It packages and builds every publishable crate, which is too
+    # slow for each pull request push, but a dependency cycle that breaks the publish order must
+    # not reach `develop`.
+    if: github.event_name == 'merge_group'
+    timeout-minutes: 90
+    runs-on: >-
+      ${{ github.repository == 'vortex-data/vortex'
+          && format('runs-on={0}/runner=amd64-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-publish-dry-run', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          || 'ubuntu-latest' }}
+    steps:
+      - parallel:
+          - uses: runs-on/action@v2
+            if: github.repository == 'vortex-data/vortex'
+            with:
+              sccache: s3
+          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: ./.github/actions/setup-prebuild
+        with:
+          enable-sccache: ${{ github.repository == 'vortex-data/vortex' && 'true' || 'false' }}
+      # The CI images include cargo-edit.
+      - name: Install cargo-edit
+        if: github.repository != 'vortex-data/vortex'
+        uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
+        with:
+          tool: cargo-edit@0.13.10
+      - name: Set Version
+        run: |
+          # This is mostly a dummy version, we don't actually publish anything but it cannot exist in crates.io
+          cargo set-version --workspace 0.100000.0
+      - name: Test Release
+        run: |
+          cargo publish --dry-run --allow-dirty --workspace
+
+  rust-msrv:
+    name: "Rust (MSRV)"
+    # Runs in the merge queue only. Building publishable crates on the MSRV toolchain is too slow
+    # for each pull request push, but MSRV regressions must not reach `develop`.
+    if: github.event_name == 'merge_group'
+    timeout-minutes: 30
+    runs-on: >-
+      ${{ github.repository == 'vortex-data/vortex'
+          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-msrv', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          || 'ubuntu-latest' }}
+    env:
+      RUSTFLAGS: "-A warnings"
+    steps:
+      - parallel:
+          - uses: runs-on/action@v2
+            if: github.repository == 'vortex-data/vortex'
+            with:
+              sccache: s3
+          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: ./.github/actions/setup-prebuild
+        with:
+          enable-sccache: "true"
+      - name: Check workspace manifests load with the MSRV
+        run: cargo hack --rust-version -p vortex metadata --no-deps --locked --format-version 1 > /dev/null
+      - name: Check publishable crates against the MSRV
+        run: cargo hack --rust-version --no-dev-deps --ignore-private check --profile ci --all-features

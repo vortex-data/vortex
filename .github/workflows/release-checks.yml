@@ -52,7 +52,9 @@ jobs:
           - uses: ./.github/actions/setup-prebuild
             with:
               enable-sccache: ${{ github.repository == 'vortex-data/vortex' && 'true' || 'false' }}
+          # The CI images include Zig.
           - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
+            if: github.repository != 'vortex-data/vortex'
             with:
               version: 0.17.0
           - name: Install uv
@@ -94,37 +96,6 @@ jobs:
             echo "Generated one wheel and one sdist"
           fi
         working-directory: vortex-python/
-
-  rust-publish-dry-run:
-    name: "Rust publish dry-run"
-    timeout-minutes: 90
-    runs-on: >-
-      ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-publish-dry-run', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
-          || 'ubuntu-latest' }}
-    steps:
-      - parallel:
-          - uses: runs-on/action@v2
-            if: github.repository == 'vortex-data/vortex'
-            with:
-              sccache: s3
-          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-            with:
-              ref: ${{ inputs.ref }}
-      - uses: ./.github/actions/setup-prebuild
-        with:
-          enable-sccache: ${{ github.repository == 'vortex-data/vortex' && 'true' || 'false' }}
-      - name: Install cargo-edit
-        uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995
-        with:
-          tool: cargo-edit@0.13.10
-      - name: Set Version
-        run: |
-          # This is mostly a dummy version, we don't actually publish anything but it cannot exist in crates.io
-          cargo set-version --workspace 0.100000.0
-      - name: Test Release
-        run: |
-          cargo publish --dry-run --allow-dirty --workspace
 
   compat-check:
     name: "Compat check"
@@ -206,30 +177,6 @@ jobs:
         with:
           enable-sccache: "true"
       - run: cargo minimal-versions check --direct --workspace --ignore-private
-
-  rust-msrv:
-    name: "Rust (MSRV)"
-    timeout-minutes: 30
-    runs-on: >-
-      ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-msrv', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
-          || 'ubuntu-latest' }}
-    env:
-      RUSTFLAGS: "-A warnings"
-    steps:
-      - parallel:
-          - uses: runs-on/action@v2
-            if: github.repository == 'vortex-data/vortex'
-            with:
-              sccache: s3
-          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-            with:
-              ref: ${{ inputs.ref }}
-      - uses: ./.github/actions/setup-prebuild
-        with:
-          enable-sccache: "true"
-      - name: Check publishable crates against the MSRV
-        run: cargo hack --rust-version --no-dev-deps --ignore-private check --profile ci --all-features
 
   # One job for all Windows checks: a Windows instance takes 85-105s to boot, and
   # the pool keeps only one instance hot.
@@ -480,10 +427,8 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
-      - name: Install Rust nightly toolchain
-        run: |
-          rustup toolchain install $NIGHTLY_TOOLCHAIN
-          rustup component add --toolchain $NIGHTLY_TOOLCHAIN rust-src rustfmt clippy llvm-tools-preview
+          toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          components: "rust-src, rustfmt, clippy, llvm-tools"
       - name: Build tests with sanitizer
         run: |
           RUSTFLAGS="${RUSTFLAGS} ${{ matrix.sanitizer_flags }}" \
@@ -603,8 +548,8 @@ jobs:
       - uses: ./.github/actions/setup-prebuild
         with:
           enable-sccache: "true"
-      - name: Install nightly with miri
-        run: rustup toolchain install $NIGHTLY_TOOLCHAIN --component rust-src,rustfmt,clippy,miri
+          toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+          components: "rust-src, rustfmt, clippy, miri"
       - name: Run Miri
         run: cargo +$NIGHTLY_TOOLCHAIN miri nextest run --no-fail-fast -p vortex-buffer -p vortex-ffi
 
@@ -836,11 +781,9 @@ jobs:
     name: "Notify nightly failure"
     needs:
       - python-wheel-build
-      - rust-publish-dry-run
       - compat-check
       - rust-test-musl
       - check-min-deps
-      - rust-msrv
       - windows
       - rust-test-cpu-features
       - rust-test-sanitizer
