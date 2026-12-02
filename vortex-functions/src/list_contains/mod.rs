@@ -97,7 +97,7 @@ pub(crate) fn initialize(session: &VortexSession) {
         RunEnd,
         const { &ListContainsElementReduceAdaptor(RunEnd) },
     );
-    kernels.register_scalar_fn_supports(ListContains);
+    kernels.register_scalar_fn(ListContains);
 }
 
 #[derive(Clone)]

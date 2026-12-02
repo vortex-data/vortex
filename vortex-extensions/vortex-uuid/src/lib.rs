@@ -51,13 +51,9 @@ pub struct Uuid;
 pub fn initialize(session: &VortexSession) {
     session.dtypes().register(Uuid);
     session.scalar_fns().register(text::ParseUuid);
-    session
-        .kernels()
-        .register_scalar_fn_supports(text::ParseUuid);
+    session.kernels().register_scalar_fn(text::ParseUuid);
     session.scalar_fns().register(text::FormatUuid);
-    session
-        .kernels()
-        .register_scalar_fn_supports(text::FormatUuid);
+    session.kernels().register_scalar_fn(text::FormatUuid);
     session.aggregate_fns().register_storage_ordered(Uuid);
     session.arrow().register_extension(Uuid);
 }

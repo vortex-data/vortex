@@ -70,7 +70,7 @@ pub(crate) fn initialize(session: &VortexSession) {
         const { &BetweenReduceAdaptor(Constant) },
     );
     kernels.register_reduce_parent_rule(Between, Widen, const { &BetweenReduceAdaptor(Widen) });
-    kernels.register_scalar_fn_supports(Between);
+    kernels.register_scalar_fn(Between);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

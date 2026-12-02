@@ -89,5 +89,5 @@ use crate::stats::stat_fn::StatFn;
 /// Register the scalar functions this crate defines with the session.
 pub fn initialize(session: &VortexSession) {
     session.scalar_fns().register(StatFn);
-    session.kernels().register_scalar_fn_supports(StatFn);
+    session.kernels().register_scalar_fn(StatFn);
 }

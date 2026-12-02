@@ -61,15 +61,13 @@ pub fn initialize(session: &VortexSession) {
     let session_fns = session.scalar_fns();
 
     session_fns.register(CosineSimilarity);
-    session
-        .kernels()
-        .register_scalar_fn_supports(CosineSimilarity);
+    session.kernels().register_scalar_fn(CosineSimilarity);
     session_fns.register(InnerProduct);
-    session.kernels().register_scalar_fn_supports(InnerProduct);
+    session.kernels().register_scalar_fn(InnerProduct);
     session_fns.register(L2Norm);
-    session.kernels().register_scalar_fn_supports(L2Norm);
+    session.kernels().register_scalar_fn(L2Norm);
     session_fns.register(L2Normalize);
-    session.kernels().register_scalar_fn_supports(L2Normalize);
+    session.kernels().register_scalar_fn(L2Normalize);
 
     // Registering the scalar-fn array plugins lets the tensor scalar fns be serialized as array
     // encodings inside Vortex files. Gate this on an env var so applications that do not intend

@@ -53,7 +53,7 @@ use crate::variant_pack::VariantPack;
 /// Registers [`VariantGet`] and its kernels.
 pub(crate) fn initialize(session: &VortexSession) {
     session.scalar_fns().register(VariantGet);
-    session.kernels().register_scalar_fn_supports(VariantGet);
+    session.kernels().register_scalar_fn(VariantGet);
     lazy::initialize(session);
     variant::initialize(session);
 }

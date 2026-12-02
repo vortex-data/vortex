@@ -91,7 +91,7 @@ pub(crate) fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Zip.id(), Widen, ZipExecuteAdaptor(Widen));
     kernels.register_reduce_parent_rule(Zip, Extension, const { &ZipReduceAdaptor(Extension) });
     kernels.register_reduce_parent_rule(Zip, Null, const { &ZipReduceAdaptor(Null) });
-    kernels.register_scalar_fn_supports(Zip);
+    kernels.register_scalar_fn(Zip);
 }
 
 /// An expression that conditionally selects between two arrays based on a boolean mask.

@@ -41,7 +41,9 @@ use vortex_utils::aliases::hash_map::HashMap;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::array::ArrayDataRef;
+use crate::array::ExecuteFn;
 use crate::array::VTable;
+use crate::array::execute_registered;
 use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::dtype::DType;
@@ -360,7 +362,14 @@ pub struct ArrayKernels {
     execute_parent: Arc<ArcSwap<ParentExecutionKernels>>,
     /// The only place support is read from: every declaration, by parent id.
     supports: Arc<ArcSwap<SupportDeclarations>>,
+    /// Each encoding's own `execute`, indexed by encoding id. A scalar function's is registered
+    /// under the function's id, which is the id of a `ScalarFnArray` bound to it.
+    execute: Arc<ArcSwap<ExecuteKernels>>,
 }
+
+/// Each encoding's own `execute`, indexed by [`Id::index`]: ids are interned densely, so this is a
+/// `Vec` with an empty slot for every id that registered no `execute`.
+pub(crate) type ExecuteKernels = Vec<Option<ExecuteFn>>;
 
 impl Default for ArrayKernels {
     fn default() -> ArrayKernels {
@@ -375,6 +384,7 @@ impl ArrayKernels {
             reduce_parent: Arc::default(),
             execute_parent: Arc::default(),
             supports: Arc::default(),
+            execute: Arc::default(),
         }
     }
 
@@ -483,11 +493,51 @@ impl ArrayKernels {
         self.push_execute_parent(parent, child_id, &[kernel]);
     }
 
-    /// Register [`ScalarFnVTable::supports`] of `scalar_fn`: the arguments its own `execute`
-    /// handles, beside those its execute-parent kernels declare.
-    pub fn register_scalar_fn_supports<F: ScalarFnVTable>(&self, scalar_fn: F) {
+    /// Register the `execute` of the encoding `encoding`, which the executor then runs from this
+    /// registry for arrays of that encoding.
+    pub fn register_execute<V: VTable>(&self, encoding: V) {
+        self.push_execute(encoding.id(), execute_registered::<V>);
+    }
+
+    /// Register the scalar function `scalar_fn`: the execution of a `ScalarFnArray` bound to it,
+    /// which runs the function's own `execute`, and the function's own
+    /// [`ScalarFnVTable::supports`], so that one call records both.
+    pub fn register_scalar_fn<F: ScalarFnVTable>(&self, scalar_fn: F) {
         let id = ScalarFnVTable::id(&scalar_fn);
+        self.push_execute(id, execute_registered::<ScalarFn>);
         self.push_supports(id, Arc::new(ScalarFnSupports(scalar_fn)));
+    }
+
+    /// Register `execute` for the encoding `id` in place of the encoding's own, so a test can see
+    /// which one the executor runs.
+    #[cfg(test)]
+    pub(crate) fn register_execute_fn(&self, id: Id, execute: ExecuteFn) {
+        self.push_execute(id, execute);
+    }
+
+    /// Returns true when an `execute` is registered for the encoding or scalar function `id`.
+    pub fn has_execute(&self, id: Id) -> bool {
+        self.execute
+            .load()
+            .get(id.index())
+            .is_some_and(Option::is_some)
+    }
+
+    fn push_execute(&self, id: Id, execute: ExecuteFn) {
+        let index = id.index();
+        self.execute.rcu(|current| {
+            let mut next = ExecuteKernels::clone(current);
+            if next.len() <= index {
+                next.resize(index + 1, None);
+            }
+            next[index] = Some(execute);
+            next
+        });
+    }
+
+    /// Return the currently published `execute` snapshot.
+    pub(crate) fn execute_snapshot(&self) -> Arc<ExecuteKernels> {
+        self.execute.load_full()
     }
 
     fn push_supports(&self, parent: Id, declaration: Arc<dyn DynSupports>) {
@@ -525,10 +575,11 @@ impl ArrayKernels {
 
     /// Returns whether `parent` can execute children of these dtypes, one per slot.
     ///
-    /// Every support declaration lives in one map on the session, keyed by parent id: those of
-    /// the execute-parent kernels, registered with them, and those of scalar functions,
-    /// registered with [`Self::register_scalar_fn_supports`]. The children are supported if any
-    /// declaration for the parent says so.
+    /// Every support declaration lives in one map on the session, keyed by parent id, and is
+    /// registered with the execution it describes: an execute-parent kernel's with
+    /// [`Self::register_execute_parent_kernel`], and a scalar function's own with
+    /// [`Self::register_scalar_fn`]. The children are supported if any declaration for the
+    /// parent says so.
     ///
     /// `parent` is anything that converts into its vtable and data, without children: a bound
     /// scalar function, which is the `ScalarFn` encoding bound to it, or an existing array. So
@@ -648,6 +699,7 @@ impl KernelSession {
         this.kernels
             .supports
             .store(self.kernels.supports.load_full());
+        this.kernels.execute.store(self.kernels.execute.load_full());
         this
     }
 }
@@ -819,7 +871,7 @@ mod tests {
         let kernels = session.kernels();
         assert!(!kernels.supports(&CastArg.bind(i64.clone()), slice::from_ref(&i32)));
 
-        kernels.register_scalar_fn_supports(CastArg);
+        kernels.register_scalar_fn(CastArg);
         assert!(kernels.supports(&CastArg.bind(i64.clone()), slice::from_ref(&i32)));
         // Nothing declares a cast from FixedSizeBinary.
         assert!(!kernels.supports(&CastArg.bind(i64.clone()), &[fsb]));

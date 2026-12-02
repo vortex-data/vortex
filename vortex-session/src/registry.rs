@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
 
+use lasso::Key;
 use lasso::Spur;
 use lasso::ThreadedRodeo;
 use parking_lot::RwLock;
@@ -40,6 +41,15 @@ impl Id {
     /// Intern a string and return its `Id`.
     pub fn new_static(s: &'static str) -> Self {
         Self(INTERNER.get_or_intern_static(s))
+    }
+
+    /// Returns the id's index in the global interner.
+    ///
+    /// Ids are interned densely from zero, so the index can address a `Vec` with one slot per id.
+    /// An implementation detail of session registries, not part of the public API.
+    #[doc(hidden)]
+    pub fn index(&self) -> usize {
+        self.0.into_usize()
     }
 
     /// Returns the interned string.

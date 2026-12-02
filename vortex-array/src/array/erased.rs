@@ -748,7 +748,12 @@ impl ArrayRef {
         // step runs and possibly drops the last reference. Moving `self` in without an extra
         // `Arc` clone preserves uniqueness, so execute-time metadata cursors can use
         // `Arc::get_mut`.
-        let execute = self.0.data.execute_fn();
+        // The session's registry of `execute` steps first. Falling back to the vtable's `execute`
+        // is temporary, for encodings that do not register yet (those outside vortex-array); once
+        // every encoding registers, an unregistered id becomes an error.
+        let execute = ctx
+            .registered_execute(self.0.encoding_id)
+            .unwrap_or_else(|| self.0.data.execute_fn());
         execute(self, ctx)
     }
 

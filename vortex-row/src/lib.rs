@@ -62,7 +62,7 @@ use vortex_session::VortexSession;
 /// itself and does not require global registration.
 pub fn initialize(session: &VortexSession) {
     session.scalar_fns().register(RowSize);
-    session.kernels().register_scalar_fn_supports(RowSize);
+    session.kernels().register_scalar_fn(RowSize);
     session.scalar_fns().register(RowEncode);
-    session.kernels().register_scalar_fn_supports(RowEncode);
+    session.kernels().register_scalar_fn(RowEncode);
 }

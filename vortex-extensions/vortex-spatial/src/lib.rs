@@ -71,37 +71,23 @@ pub fn initialize(session: &VortexSession) {
 
     // Register the geometry scalar functions.
     session.scalar_fns().register(SpatialArea);
-    session.kernels().register_scalar_fn_supports(SpatialArea);
+    session.kernels().register_scalar_fn(SpatialArea);
     session.scalar_fns().register(SpatialCollect);
-    session
-        .kernels()
-        .register_scalar_fn_supports(SpatialCollect);
+    session.kernels().register_scalar_fn(SpatialCollect);
     session.scalar_fns().register(SpatialConvexHull);
-    session
-        .kernels()
-        .register_scalar_fn_supports(SpatialConvexHull);
+    session.kernels().register_scalar_fn(SpatialConvexHull);
     session.scalar_fns().register(SpatialEnvelope);
-    session
-        .kernels()
-        .register_scalar_fn_supports(SpatialEnvelope);
+    session.kernels().register_scalar_fn(SpatialEnvelope);
     session.scalar_fns().register(SpatialContains);
-    session
-        .kernels()
-        .register_scalar_fn_supports(SpatialContains);
+    session.kernels().register_scalar_fn(SpatialContains);
     session.scalar_fns().register(SpatialDistance);
-    session
-        .kernels()
-        .register_scalar_fn_supports(SpatialDistance);
+    session.kernels().register_scalar_fn(SpatialDistance);
     session.scalar_fns().register(SpatialIntersects);
-    session
-        .kernels()
-        .register_scalar_fn_supports(SpatialIntersects);
+    session.kernels().register_scalar_fn(SpatialIntersects);
     session.scalar_fns().register(SpatialMakeLine);
-    session
-        .kernels()
-        .register_scalar_fn_supports(SpatialMakeLine);
+    session.kernels().register_scalar_fn(SpatialMakeLine);
     session.scalar_fns().register(SpatialLength);
-    session.kernels().register_scalar_fn_supports(SpatialLength);
+    session.kernels().register_scalar_fn(SpatialLength);
 
     session.aggregate_fns().register(GeometryAabb);
 
