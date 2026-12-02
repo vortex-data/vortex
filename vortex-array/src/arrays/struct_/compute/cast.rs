@@ -170,6 +170,7 @@ mod tests {
     use crate::ExecutionCtx;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
     use crate::arrays::ConstantArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::StructArray;
@@ -340,6 +341,39 @@ mod tests {
         let result = empty_struct.cast(target_dtype.clone()).unwrap();
         assert_eq!(result.dtype(), &target_dtype);
         assert_eq!(result.len(), 0);
+    }
+
+    /// Regression test for <https://github.com/vortex-data/vortex/issues/12550>: casting a masked
+    /// struct to non-nullable computes the minimum of its validity, a lazy cast that fails. The
+    /// error must be returned instead of a panic.
+    #[test]
+    fn cast_to_non_nullable_returns_validity_error() -> VortexResult<()> {
+        let source = ConstantArray::new(
+            Scalar::struct_(
+                DType::struct_(
+                    [
+                        ("a", DType::Primitive(PType::I8, Nullability::NonNullable)),
+                        ("b", DType::Bool(Nullability::NonNullable)),
+                    ],
+                    Nullability::NonNullable,
+                ),
+                vec![Scalar::from(126i8), Scalar::from(true)],
+            ),
+            3,
+        )
+        .into_array();
+        // The cast fails when executed because the second row is null.
+        let mask = BoolArray::from_iter([Some(true), None, Some(true)])
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let masked = source.clone().mask(mask)?;
+
+        let result = masked
+            .cast(source.dtype().clone())?
+            .execute::<StructArray>(&mut SESSION.create_execution_ctx());
+
+        assert!(result.is_err());
+        Ok(())
     }
 
     #[test]
