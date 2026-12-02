@@ -4,7 +4,6 @@
 //! Allocator-backed storage for Vortex buffers.
 
 use std::alloc::Layout;
-use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
 use std::mem::ManuallyDrop;
@@ -19,6 +18,7 @@ use vortex_error::VortexExpect;
 
 use crate::Alignment;
 use crate::BufferMut;
+use crate::ByteRepr;
 
 /// An allocator that can back a Vortex buffer.
 ///
@@ -78,7 +78,7 @@ impl BufferAllocatorRef {
     }
 
     /// Create a zeroed mutable buffer with this allocator.
-    pub fn zeroed<T>(&self, len: usize) -> BufferMut<T> {
+    pub fn zeroed<T: ByteRepr>(&self, len: usize) -> BufferMut<T> {
         BufferMut::zeroed_in(len, self.clone())
     }
 
@@ -177,7 +177,7 @@ impl StaticBufferAllocator {
     }
 
     /// Create a zeroed mutable buffer with the static allocator.
-    pub fn zeroed<T>(len: usize) -> BufferMut<T> {
+    pub fn zeroed<T: ByteRepr>(len: usize) -> BufferMut<T> {
         BufferMut::zeroed(len)
     }
 
@@ -257,7 +257,17 @@ impl Allocation {
 
     pub(crate) fn from_vec<T>(vec: Vec<T>) -> Self {
         assert!(!std::mem::needs_drop::<T>());
+        // SAFETY: `!needs_drop::<T>()`, so no element drop glue is needed before deallocation.
+        unsafe { Self::from_vec_unchecked(vec) }
+    }
 
+    /// Adopts the raw allocation of `vec` without dropping its elements.
+    ///
+    /// # Safety
+    ///
+    /// If `T` needs drop, the caller must ensure that all initialized elements in `vec` are
+    /// dropped before the returned `Allocation` is dropped.
+    pub(crate) unsafe fn from_vec_unchecked<T>(vec: Vec<T>) -> Self {
         let mut vec = ManuallyDrop::new(vec);
         let layout = Layout::array::<T>(vec.capacity())
             .unwrap_or_else(|_| unreachable!("a Vec capacity always has a valid layout"));
@@ -365,14 +375,37 @@ impl Drop for Allocation {
     }
 }
 
+pub(crate) struct DroppedAllocation {
+    pub(crate) allocation: Allocation,
+    pub(crate) data_ptr: NonNull<u8>,
+    pub(crate) len: usize,
+    pub(crate) elem_size: usize,
+    pub(crate) drop_fn: unsafe fn(*mut u8, usize),
+}
+
+// SAFETY: `DroppedAllocation` is only reachable via `Buffer<T>`, whose `Send`/`Sync` impls require
+// `T: Send`/`T: Sync` (and byte-erasing conversions require `T: ByteRepr`, which is `Copy`).
+unsafe impl Send for DroppedAllocation {}
+// SAFETY: shared references never mutate or drop elements; `drop_fn` runs only on final `Arc` drop.
+unsafe impl Sync for DroppedAllocation {}
+
+impl Drop for DroppedAllocation {
+    fn drop(&mut self) {
+        let len = std::mem::replace(&mut self.len, 0);
+        if len > 0 {
+            // SAFETY: `data_ptr` addresses `len` initialized elements inside `self.allocation`,
+            // which is dropped only after this `drop` body finishes or unwinds.
+            unsafe { (self.drop_fn)(self.data_ptr.as_ptr(), len) };
+        }
+    }
+}
+
 pub(crate) enum BufferBacking {
     Owned(Allocation),
+    Dropped(Box<DroppedAllocation>),
     Bytes(bytes::Bytes),
     #[cfg(feature = "arrow")]
     Arrow(arrow_buffer::Buffer),
-    External {
-        _owner: Box<dyn Any + Send + Sync>,
-    },
 }
 
 impl BufferBacking {
@@ -381,7 +414,8 @@ impl BufferBacking {
     pub(crate) fn allocator(&self) -> &BufferAllocatorRef {
         match self {
             Self::Owned(allocation) => allocation.allocator(),
-            Self::Bytes(_) | Self::External { .. } => &STATIC_ALLOCATOR,
+            Self::Dropped(dropped) => dropped.allocation.allocator(),
+            Self::Bytes(_) => &STATIC_ALLOCATOR,
             #[cfg(feature = "arrow")]
             Self::Arrow(_) => &STATIC_ALLOCATOR,
         }

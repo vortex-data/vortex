@@ -7,6 +7,7 @@ use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
+use vortex_buffer::ByteRepr;
 use vortex_error::VortexResult;
 use vortex_mask::AllOr;
 use vortex_mask::Mask;
@@ -134,7 +135,7 @@ fn take_fixed_width<T, P>(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(Buffer<T>, Validity)>
 where
-    T: Copy + Default,
+    T: ByteRepr + Default,
     P: IntegerPType,
 {
     let ranks = indices.as_slice::<P>();
@@ -196,7 +197,7 @@ fn take_filtered_values<T, P>(
     allocator: &BufferAllocatorRef,
 ) -> VortexResult<Buffer<T>>
 where
-    T: Copy + Default,
+    T: ByteRepr + Default,
     P: IntegerPType,
 {
     let filtered_len = filter.true_count();
@@ -276,7 +277,7 @@ fn take_values_by_rank_nullable<T, P, L>(
     translate: L,
 ) -> VortexResult<Buffer<T>>
 where
-    T: Copy + Default,
+    T: ByteRepr + Default,
     P: IntegerPType,
     L: Fn(usize) -> usize,
 {

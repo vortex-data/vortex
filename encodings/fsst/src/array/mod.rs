@@ -94,6 +94,26 @@ impl FSSTMetadata {
 /// symbol lengths buffers out to it on construction.
 pub const FSST_SYMBOL_TABLE_LEN: usize = 255;
 
+fn symbols_from_byte_buffer(bytes: ByteBuffer) -> Buffer<Symbol> {
+    const {
+        assert!(size_of::<Symbol>() == size_of::<u64>());
+        assert!(align_of::<Symbol>() == align_of::<u64>());
+    }
+    // SAFETY: `fsst::Symbol` is an 8-byte, 8-byte-aligned union over `[u8; 8]` and `u64`, so every
+    // `u64` bit pattern is a valid `Symbol`.
+    unsafe { Buffer::<u64>::from_byte_buffer(bytes).transmute::<Symbol>() }
+}
+
+fn symbols_into_byte_buffer(symbols: Buffer<Symbol>) -> ByteBuffer {
+    const {
+        assert!(size_of::<Symbol>() == size_of::<u64>());
+        assert!(align_of::<Symbol>() == align_of::<u64>());
+    }
+    // SAFETY: `fsst::Symbol` is an 8-byte, 8-byte-aligned union over `[u8; 8]` and `u64` with all
+    // 8 bytes initialized and no padding.
+    unsafe { symbols.transmute::<u64>() }.into_byte_buffer()
+}
+
 fn read_symbol_table(
     symbols: &BufferHandle,
     lengths: &BufferHandle,
@@ -104,7 +124,7 @@ fn read_symbol_table(
         return Ok((Buffer::empty(), Buffer::empty()));
     }
     Ok((
-        Buffer::from_byte_buffer(symbols.try_to_host_sync()?),
+        symbols_from_byte_buffer(symbols.try_to_host_sync()?),
         Buffer::from_byte_buffer(lengths.try_to_host_sync()?),
     ))
 }
@@ -157,12 +177,9 @@ impl VTable for FSST {
 
     fn buffer(array: ArrayView<'_, Self>, idx: usize) -> BufferHandle {
         match idx {
-            0 => BufferHandle::new_host(
-                array
-                    .padded_symbols()
-                    .slice(0..array.n_symbols())
-                    .into_byte_buffer(),
-            ),
+            0 => BufferHandle::new_host(symbols_into_byte_buffer(
+                array.padded_symbols().slice(0..array.n_symbols()),
+            )),
             1 => BufferHandle::new_host(
                 array
                     .padded_symbol_lengths()
@@ -990,6 +1007,7 @@ mod test {
     use crate::array::FSSTMetadata;
     use crate::array::FSSTSymbolTable;
     use crate::array::padded_symbol_table;
+    use crate::array::symbols_into_byte_buffer;
     use crate::fsst_compress;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -1266,7 +1284,7 @@ mod test {
         // 1. The 8 byte symbols
         // 2. The symbol lengths as u8.
         let buffers = [
-            BufferHandle::new_host(symbols.into_byte_buffer()),
+            BufferHandle::new_host(symbols_into_byte_buffer(symbols)),
             BufferHandle::new_host(symbol_lengths.into_byte_buffer()),
         ];
 
