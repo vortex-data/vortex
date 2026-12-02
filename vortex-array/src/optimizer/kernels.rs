@@ -295,17 +295,8 @@ impl<F: ScalarFnVTable> DynSupports for ScalarFnSupports<F> {
     }
 }
 
-/// Support declarations for a single parent id.
-#[derive(Clone, Default, Debug)]
-struct ParentSupports {
-    /// The scalar function's own [`ScalarFnVTable::supports`], replaced on re-registration.
-    scalar_fn: Option<Arc<dyn DynSupports>>,
-    /// Support declarations contributed by execute-parent kernels.
-    kernels: Box<[Arc<dyn DynSupports>]>,
-}
-
 /// Every support declaration, keyed by the id of the parent it is about.
-type SupportDeclarations = HashMap<Id, ParentSupports>;
+type SupportDeclarations = HashMap<Id, Box<[Arc<dyn DynSupports>]>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 #[repr(transparent)]
@@ -487,30 +478,22 @@ impl ArrayKernels {
             _child: PhantomData::<V>,
             kernel,
         });
-        self.push_kernel_supports(parent, Arc::clone(&registered) as Arc<dyn DynSupports>);
+        self.push_supports(parent, Arc::clone(&registered) as Arc<dyn DynSupports>);
         let kernel: ExecuteParentKernelRef = registered;
         self.push_execute_parent(parent, child_id, &[kernel]);
     }
 
-    /// Register [`ScalarFnVTable::supports`] of `scalar_fn`, replacing any previous scalar
-    /// function support declaration for the same id.
+    /// Register [`ScalarFnVTable::supports`] of `scalar_fn`: the arguments its own `execute`
+    /// handles, beside those its execute-parent kernels declare.
     pub fn register_scalar_fn_supports<F: ScalarFnVTable>(&self, scalar_fn: F) {
         let id = ScalarFnVTable::id(&scalar_fn);
-        let declaration: Arc<dyn DynSupports> = Arc::new(ScalarFnSupports(scalar_fn));
-        self.supports.rcu(|current| {
-            let mut next = SupportDeclarations::clone(current);
-            next.entry(id).or_default().scalar_fn = Some(Arc::clone(&declaration));
-            next
-        });
+        self.push_supports(id, Arc::new(ScalarFnSupports(scalar_fn)));
     }
 
-    fn push_kernel_supports(&self, parent: Id, declaration: Arc<dyn DynSupports>) {
+    fn push_supports(&self, parent: Id, declaration: Arc<dyn DynSupports>) {
         self.supports.rcu(|current| {
             let mut next = SupportDeclarations::clone(current);
-            append(
-                &mut next.entry(parent).or_default().kernels,
-                [Arc::clone(&declaration)],
-            );
+            append(next.entry(parent).or_default(), [Arc::clone(&declaration)]);
             next
         });
     }
@@ -589,13 +572,8 @@ fn supports_in(
         |parent: &ArrayDataRef, children: &[DType]| supports_in(declarations, parent, children);
     declarations.get(&parent.id()).is_some_and(|registered| {
         registered
-            .scalar_fn
-            .as_ref()
-            .is_some_and(|declaration| declaration.supports(&nested, parent, children))
-            || registered
-                .kernels
-                .iter()
-                .any(|declaration| declaration.supports(&nested, parent, children))
+            .iter()
+            .any(|declaration| declaration.supports(&nested, parent, children))
     })
 }
 
@@ -726,7 +704,6 @@ mod tests {
     use vortex_session::VortexSession;
     use vortex_session::registry::CachedId;
 
-    use super::ArrayKernels;
     use super::ArrayKernelsExt;
     use super::KernelSession;
     use crate::ArrayRef;
@@ -744,14 +721,12 @@ mod tests {
     use crate::kernel::SupportsFn;
     use crate::scalar_fn::Arity;
     use crate::scalar_fn::ChildName;
-    use crate::scalar_fn::EmptyOptions;
     use crate::scalar_fn::ExecutionArgs;
     use crate::scalar_fn::ScalarFnId;
     use crate::scalar_fn::ScalarFnVTable;
     use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::boolean::Boolean;
     use crate::scalar_fn::builtin::cast::Cast;
-    use crate::scalar_fn::display::ExprDisplay;
 
     static SESSION: LazyLock<VortexSession> =
         LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
@@ -849,69 +824,6 @@ mod tests {
         // Nothing declares a cast from FixedSizeBinary.
         assert!(!kernels.supports(&CastArg.bind(i64.clone()), &[fsb]));
         assert!(!kernels.supports(&CastArg.bind(i64), &[]));
-    }
-
-    #[derive(Clone)]
-    struct ToggleSupports(bool);
-
-    impl ScalarFnVTable for ToggleSupports {
-        type Options = EmptyOptions;
-
-        fn id(&self) -> ScalarFnId {
-            static ID: CachedId = CachedId::new("vortex.test.toggle_supports");
-            *ID
-        }
-
-        fn arity(&self, _options: &EmptyOptions) -> Arity {
-            Arity::Exact(0)
-        }
-
-        fn child_name(&self, _options: &EmptyOptions, _child_idx: usize) -> ChildName {
-            unreachable!()
-        }
-
-        fn fmt_sql(
-            &self,
-            _options: &EmptyOptions,
-            _expr: &dyn ExprDisplay,
-            f: &mut std::fmt::Formatter<'_>,
-        ) -> std::fmt::Result {
-            f.write_str("toggle_supports()")
-        }
-
-        fn return_dtype(&self, _options: &EmptyOptions, _args: &[DType]) -> VortexResult<DType> {
-            Ok(DType::Null)
-        }
-
-        fn supports(
-            &self,
-            _supports: SupportsFn<'_>,
-            _options: &EmptyOptions,
-            _args: &[DType],
-        ) -> bool {
-            self.0
-        }
-
-        fn execute(
-            &self,
-            _options: &EmptyOptions,
-            _args: &dyn ExecutionArgs,
-            _ctx: &mut ExecutionCtx,
-        ) -> VortexResult<ArrayRef> {
-            unreachable!()
-        }
-    }
-
-    #[test]
-    fn register_scalar_fn_supports_replaces_existing_declaration() {
-        let kernels = ArrayKernels::empty();
-        let bound = ToggleSupports(true).bind(EmptyOptions);
-
-        kernels.register_scalar_fn_supports(ToggleSupports(true));
-        assert!(kernels.supports(&bound, &[]));
-
-        kernels.register_scalar_fn_supports(ToggleSupports(false));
-        assert!(!kernels.supports(&bound, &[]));
     }
 
     #[test]
