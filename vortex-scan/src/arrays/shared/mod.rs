@@ -8,6 +8,7 @@
     reason = "array_slots generates undocumented view fields"
 )]
 mod array;
+mod kernel;
 mod vtable;
 
 pub use array::SharedArrayExt;
@@ -15,6 +16,7 @@ pub use array::SharedArraySlotsExt;
 pub use array::SharedData;
 pub use array::SharedSlots;
 pub use array::SharedSlotsView;
+pub(crate) use kernel::initialize;
 pub use vtable::Shared;
 pub use vtable::SharedArray;
 

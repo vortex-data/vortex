@@ -56,6 +56,11 @@ pub trait SharedArrayExt: TypedArrayRef<Shared> {
         }
     }
 
+    /// Returns whether the source has been computed, successfully or not.
+    fn is_computed(&self) -> bool {
+        self.cached.get().is_some()
+    }
+
     /// Computes and caches the source once, including any error.
     fn get_or_compute(
         &self,
