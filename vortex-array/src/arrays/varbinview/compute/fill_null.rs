@@ -77,8 +77,8 @@ impl FillNullKernel for VarBinView {
         Ok(Some(filled.into_array()))
     }
 
-    fn supports(_supports: SupportsFn<'_>, _input: &DType, _fill: &DType) -> bool {
-        true
+    fn supports(_supports: SupportsFn<'_>, input: &DType, _fill: &DType) -> bool {
+        input.is_utf8() || input.is_binary()
     }
 }
 
