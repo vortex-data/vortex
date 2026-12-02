@@ -34,7 +34,7 @@ use crate::source::SegmentSource;
 /// segment that was used since it was queued a second chance at the back of its shard's queue,
 /// which approximates least-recently-used order without a hit ever waiting for another. The
 /// budget is shared: an insert evicts from its own shard until the retained bytes of all shards
-/// fit, and a shard left holding only the inserted segment leaves the rest to later inserts.
+/// fit, and when its shard cannot give up enough, from the other shards, one lock at a time.
 pub(super) struct RetainedSegments {
     budget: u64,
     /// The retained bytes of every shard.
@@ -99,21 +99,36 @@ impl RetainedSegments {
         if !buffer.is_on_host() || len > self.budget / 4 {
             return;
         }
-        let mut state = self.shard(id).write();
-        if state.segments.contains_key(&id) {
-            return;
+        {
+            let mut state = self.shard(id).write();
+            if state.segments.contains_key(&id) {
+                return;
+            }
+            state.segments.insert(
+                id,
+                Retained {
+                    buffer: buffer.clone(),
+                    used: AtomicBool::new(false),
+                },
+            );
+            state.queue.push_back(id);
+            self.bytes.fetch_add(len, Ordering::Relaxed);
+            self.evict(&mut state, id);
         }
-        state.segments.insert(
-            id,
-            Retained {
-                buffer: buffer.clone(),
-                used: AtomicBool::new(false),
-            },
-        );
-        state.queue.push_back(id);
-        self.bytes.fetch_add(len, Ordering::Relaxed);
+        // A shard holding little besides the inserted segment cannot get the shared budget back,
+        // so the other shards give up their segments too, each under its own lock alone.
+        for shard in &self.shards {
+            if self.bytes.load(Ordering::Relaxed) <= self.budget {
+                break;
+            }
+            self.evict(&mut shard.write(), id);
+        }
+    }
+
+    /// Evicts segments of `state` until the retained bytes fit the budget, keeping `keep`.
+    fn evict(&self, state: &mut State, keep: SegmentId) {
         // Two passes over the shard's queue clear every mark once, so the loop ends even when
-        // the shard holds only the inserted segment.
+        // the shard holds only the kept segment.
         let mut visits = 2 * state.queue.len();
         while visits > 0 && self.bytes.load(Ordering::Relaxed) > self.budget {
             visits -= 1;
@@ -125,7 +140,7 @@ impl RetainedSegments {
             };
             // The segment being inserted is about to be used, and a segment used since it was
             // queued goes to the back once, unmarked.
-            if oldest == id || retained.used.swap(false, Ordering::Relaxed) {
+            if oldest == keep || retained.used.swap(false, Ordering::Relaxed) {
                 state.queue.push_back(oldest);
                 continue;
             }
@@ -159,6 +174,8 @@ impl SegmentSource for RetainingSegmentSource {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use vortex_array::buffer::BufferHandle;
     use vortex_buffer::ByteBuffer;
 
@@ -210,6 +227,22 @@ mod tests {
         for id in 0..8 {
             retained.insert(SegmentId::from(id), &buffer(100));
         }
+        let kept = (0..8)
+            .filter(|id| retained.get(SegmentId::from(*id)).is_some())
+            .count();
+        assert_eq!(kept, 4);
+        assert!(retained.get(SegmentId::from(7)).is_some());
+    }
+
+    /// A shard holding only the segment just inserted cannot evict it, so the budget is met by
+    /// evicting from the other shards.
+    #[test]
+    fn the_budget_holds_when_each_shard_holds_one_segment() {
+        let retained = RetainedSegments::with_shards(400, 8);
+        for id in 0..8 {
+            retained.insert(SegmentId::from(id), &buffer(100));
+        }
+        assert!(retained.bytes.load(Ordering::Relaxed) <= 400);
         let kept = (0..8)
             .filter(|id| retained.get(SegmentId::from(*id)).is_some())
             .count();
