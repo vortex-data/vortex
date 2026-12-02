@@ -81,8 +81,6 @@ pub struct BufferedSegmentSink {
     /// Counts the segments that the sink has not written yet, so that the writer's buffered bytes
     /// include them.
     backpressure: Backpressure,
-    /// The cipher that encrypts every segment, and the index of its spec in the footer.
-    cipher: Option<(SegmentCipher, u16)>,
 }
 
 impl BufferedSegmentSink {
@@ -96,14 +94,7 @@ impl BufferedSegmentSink {
             byte_offset: AtomicU64::new(byte_offset),
             segment_specs: Default::default(),
             backpressure,
-            cipher: None,
         }
-    }
-
-    /// Encrypt every segment with `cipher`, whose spec is at `encryption` in the footer.
-    pub(crate) fn with_cipher(mut self, cipher: SegmentCipher, encryption: u16) -> Self {
-        self.cipher = Some((cipher, encryption));
-        self
     }
 
     /// Close the sink, returning the segment specs and the final byte offset.
@@ -117,8 +108,23 @@ impl BufferedSegmentSink {
 impl SegmentSink for BufferedSegmentSink {
     async fn write(
         &self,
+        sequence_id: SequenceId,
+        buffers: Vec<ByteBuffer>,
+    ) -> VortexResult<SegmentId> {
+        self.write_segment(sequence_id, buffers, None).await
+    }
+}
+
+impl BufferedSegmentSink {
+    /// Write a segment, encrypted with `cipher` if there is one.
+    ///
+    /// The cipher binds the ciphertext to the segment id, which is assigned here, so the segment
+    /// is encrypted once the id is known.
+    pub(crate) async fn write_segment(
+        &self,
         mut sequence_id: SequenceId,
         buffers: Vec<ByteBuffer>,
+        cipher: Option<&SegmentCipher>,
     ) -> VortexResult<SegmentId> {
         // Segments reach the file in sequence order. A layout that holds an early sequence ID,
         // such as a dictionary that writes its values last, can hold back every later segment
@@ -126,7 +132,6 @@ impl SegmentSink for BufferedSegmentSink {
         let segment_bytes: usize = buffers.iter().map(|buffer| buffer.len()).sum();
         let reservation = self.backpressure.reserve_buffered(segment_bytes as u64);
 
-        let cipher = self.cipher.as_ref();
         // We wait for all segment IDs before this one to be dropped. Then while we hold a strong
         // reference to this one, we essentially have an exclusive lock on the segment writer.
         sequence_id.collapse().await;
@@ -147,9 +152,9 @@ impl SegmentSink for BufferedSegmentSink {
                 .map(|buffer| buffer.alignment())
                 .unwrap_or_else(Alignment::none);
             let plaintext_length = buffers.iter().map(|buffer| buffer.len()).sum::<usize>();
-            let (length, encryption) = match cipher {
-                None => (plaintext_length, 0),
-                Some((cipher, encryption)) => (plaintext_length + cipher.overhead(), *encryption),
+            let length = match cipher {
+                None => plaintext_length,
+                Some(cipher) => plaintext_length + cipher.overhead(),
             };
             let length = u32::try_from(length)
                 .map_err(|_| vortex_err!("segment buffer length exceeds maximum u32"))?;
@@ -162,7 +167,6 @@ impl SegmentSink for BufferedSegmentSink {
                 offset,
                 length,
                 alignment,
-                encryption,
             });
 
             self.byte_offset
@@ -176,7 +180,7 @@ impl SegmentSink for BufferedSegmentSink {
             }
         };
 
-        let Some((cipher, _)) = cipher else {
+        let Some(cipher) = cipher else {
             let buffers: Vec<ByteBuffer> = padding_buffer.into_iter().chain(buffers).collect();
             let last = buffers.len().saturating_sub(1);
             let mut reservation = Some(reservation);

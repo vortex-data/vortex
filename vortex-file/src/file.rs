@@ -18,6 +18,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
+use vortex_layout::LayoutReaderContext;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
 use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
@@ -32,6 +33,7 @@ use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::FileStatistics;
+use crate::encryption::LayoutDecryption;
 use crate::footer::Footer;
 use crate::pruning::is_falsified_by_file_stats;
 use crate::source::FileDataSource;
@@ -58,6 +60,8 @@ pub struct VortexFile {
     scan_cache: Option<FileScanCache>,
     /// Resource usage that segment reads and scans of this handle add to.
     usage: Option<Arc<ScanUsage>>,
+    /// Decrypts the data segments of the file's encrypted layouts, if it has any.
+    decryption: Option<LayoutDecryption>,
 }
 
 /// What repeated V2 scans of a file share: its segment locations, read from the footer once, and
@@ -72,11 +76,16 @@ fn layout_reader(
     segment_source: Arc<dyn SegmentSource>,
     footer: &Footer,
     session: &VortexSession,
+    decryption: Option<&LayoutDecryption>,
 ) -> VortexResult<Arc<dyn LayoutReader>> {
+    let (segment_source, ctx) = match decryption {
+        Some(decryption) => decryption.reader_tree(footer, segment_source),
+        None => (segment_source, LayoutReaderContext::default()),
+    };
     let root_reader = footer
         .layout()
         // TODO(ngates): we may want to allow the user pass in a name here?
-        .new_reader("".into(), segment_source, session, &Default::default())?;
+        .new_reader("".into(), segment_source, session, &ctx)?;
 
     Ok(if let Some(stats) = footer.statistics().cloned() {
         Arc::new(FileStatsLayoutReader::new(
@@ -104,7 +113,14 @@ impl VortexFile {
             layout_reader_cache: None,
             scan_cache: None,
             usage: None,
+            decryption: None,
         }
+    }
+
+    /// Decrypt the data segments of the file's encrypted layouts with `decryption`.
+    pub(crate) fn with_decryption(mut self, decryption: LayoutDecryption) -> Self {
+        self.decryption = Some(decryption);
+        self
     }
 
     pub(crate) fn with_metadata(mut self, metadata: Arc<HashMap<String, ByteBuffer>>) -> Self {
@@ -130,6 +146,7 @@ impl VortexFile {
             layout_reader_cache: Some(OnceLock::new()),
             scan_cache: Some(scan_cache),
             usage: self.usage,
+            decryption: self.decryption,
         }
     }
 
@@ -227,6 +244,7 @@ impl VortexFile {
                 Arc::clone(&self.segment_source),
                 &self.footer,
                 &self.session,
+                self.decryption.as_ref(),
             ),
             Some(reader) => {
                 // get_or_try_init is unstable
@@ -237,6 +255,7 @@ impl VortexFile {
                         Arc::clone(&self.segment_source),
                         &self.footer,
                         &self.session,
+                        self.decryption.as_ref(),
                     )?;
                     Ok(if let Err(val) = reader.set(Arc::clone(&inner)) {
                         val

@@ -55,6 +55,7 @@ use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::LayoutContext;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::LayoutWriterContext;
+use vortex_layout::VTable;
 use vortex_layout::layouts::file_stats::FileStatsSelection;
 use vortex_layout::layouts::file_stats::accumulate_stats;
 use vortex_layout::sequence::SequenceId;
@@ -71,9 +72,10 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::Footer;
 use crate::MAGIC_BYTES;
 use crate::WriteStrategyBuilder;
-use crate::encryption::EncryptionSpec;
+use crate::encryption::ENCRYPTED_LAYOUT_ID;
+use crate::encryption::Encrypted;
+use crate::encryption::EncryptingStrategy;
 use crate::encryption::FileEncryption;
-use crate::encryption::SegmentCipher;
 use crate::footer::FileStatistics;
 use crate::footer::MAX_METADATA_KEY_BYTES;
 use crate::footer::MAX_METADATA_SEGMENTS;
@@ -280,9 +282,21 @@ impl VortexWriteOptions {
     }
 
     /// Check the configured [`FileEncryption`] before any bytes are written.
+    ///
+    /// Encrypted files use the `vortex.encrypted` layout, so unless editions are disabled, the
+    /// session must enable an edition that contains it, such as the `unstable` edition.
     pub fn validate_encryption(&self) -> VortexResult<()> {
-        if let Some(encryption) = &self.encryption {
-            encryption.validate()?;
+        let Some(encryption) = &self.encryption else {
+            return Ok(());
+        };
+        encryption.validate()?;
+        if !self.disable_editions
+            && !edition_filter(&self.session, ComponentKind::Layout).contains(&Encrypted.id())
+        {
+            vortex_bail!(
+                "Encrypted files use the {ENCRYPTED_LAYOUT_ID} layout, which no enabled edition \
+                 contains; enable the unstable edition on the session"
+            );
         }
         Ok(())
     }
@@ -443,15 +457,28 @@ impl VortexWriteOptions {
         };
         let (send, recv_stream) = bounded(capacity);
 
-        let EncryptingSink {
-            segments,
-            cipher,
-            encryption_specs,
-        } = encrypting_sink(
-            BufferedSegmentSink::new(send, write.position(), self.backpressure.clone()),
-            self.encryption.as_ref(),
-        )?;
-        let segments = Arc::new(segments);
+        let segments = Arc::new(BufferedSegmentSink::new(
+            send,
+            write.position(),
+            self.backpressure.clone(),
+        ));
+
+        // The footer key encrypts the footer, and the data through a `vortex.encrypted` layout
+        // at the root, whatever the strategy.
+        let cipher = self
+            .encryption
+            .as_ref()
+            .map(|encryption| encryption.file_cipher(encryption.footer_key()))
+            .transpose()?;
+        let strategy: Arc<dyn LayoutStrategy> = match &cipher {
+            None => strategy,
+            Some(cipher) => Arc::new(EncryptingStrategy::new(
+                strategy,
+                Arc::clone(&segments),
+                cipher.clone(),
+                0,
+            )),
+        };
 
         // We spawn the layout future so it is driven in the background while we write the
         // buffer stream, so we don't need to poll it until all buffers have been drained.
@@ -510,8 +537,8 @@ impl VortexWriteOptions {
             statistics,
             ReadContext::new(ctx.array_ctx().to_ids()),
         );
-        if cipher.is_some() {
-            footer = footer.with_encryption_specs(encryption_specs.into())?;
+        if let Some(cipher) = &cipher {
+            footer = footer.with_encryption_specs(vec![cipher.spec().clone()].into())?;
         }
 
         // Emit the footer buffers and EOF.
@@ -592,38 +619,6 @@ impl VortexWriteOptions {
         .fuse();
         writer
     }
-}
-
-/// A segment sink configured for encryption, with the ciphers the footer needs.
-struct EncryptingSink {
-    segments: BufferedSegmentSink,
-    /// The footer key's cipher, if the file is encrypted.
-    cipher: Option<SegmentCipher>,
-    /// The footer's encryption specs.
-    encryption_specs: Vec<EncryptionSpec>,
-}
-
-/// Configure `segments` to encrypt segments as `encryption` requires.
-fn encrypting_sink(
-    segments: BufferedSegmentSink,
-    encryption: Option<&FileEncryption>,
-) -> VortexResult<EncryptingSink> {
-    let Some(encryption) = encryption else {
-        return Ok(EncryptingSink {
-            segments,
-            cipher: None,
-            encryption_specs: Vec::new(),
-        });
-    };
-    let cipher = encryption.file_cipher(encryption.footer_key())?;
-    // Index 0 of the footer's encryption specs is reserved for plaintext segments, and index 1
-    // holds the footer key.
-    let encryption_specs = vec![EncryptionSpec::plaintext(), cipher.spec().clone()];
-    Ok(EncryptingSink {
-        segments: segments.with_cipher(cipher.clone(), 1),
-        cipher: Some(cipher),
-        encryption_specs,
-    })
 }
 
 fn new_array_context(session: &VortexSession, enforce_editions: bool) -> ArrayContext {
