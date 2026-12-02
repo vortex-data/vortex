@@ -31,7 +31,7 @@ mod alp_rd;
 
 /// Initialize ALP encoding in the given session.
 pub fn initialize(session: &VortexSession) {
-    session.arrays().register(ALPPlugin);
+    session.arrays().register(ALP);
     session.arrays().register(ALPRD);
     alp::initialize(session);
     alp_rd::initialize(session);
