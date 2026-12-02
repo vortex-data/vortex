@@ -10,6 +10,8 @@
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use hegel::DefaultGenerator;
+use hegel::Generator;
 use hegel::TestCase;
 use hegel::generators as gs;
 use rstest::rstest;
@@ -101,22 +103,28 @@ fn dec_dt() -> DecimalDType {
 }
 
 /// Bitmask over `[Min, Max, NullCount, NanCount, AllNull, AllNonNull, AllNan, AllNonNan]`.
-#[derive(Clone, Copy, Debug)]
-struct StatMask(u8);
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum StatMask {
+    Full,
+    CountsAndBounds,
+    BooleanAndBounds,
+    Custom(u8),
+}
 
 impl StatMask {
-    const FULL: Self = Self(0xFF);
+    const FULL: Self = Self::Full;
 
-    fn draw(tc: &TestCase) -> Self {
-        match draw_u8(tc, 3) {
-            0 => Self::FULL,
-            1 => Self(0x0F),
-            2 => Self(0xF3),
-            _ => Self(tc.draw(gs::integers::<u8>())),
+    fn bits(self) -> u8 {
+        match self {
+            Self::Full => 0xFF,
+            Self::CountsAndBounds => 0x0F,
+            Self::BooleanAndBounds => 0xF3,
+            Self::Custom(bits) => bits,
         }
     }
 
     fn allows(self, a: &AggregateFnRef) -> bool {
+        let bits = self.bits();
         [
             a.is::<fns::min::Min>(),
             a.is::<fns::max::Max>(),
@@ -129,7 +137,7 @@ impl StatMask {
         ]
         .iter()
         .enumerate()
-        .any(|(i, &hit)| hit && (self.0 & (1 << i)) != 0)
+        .any(|(i, &hit)| hit && (bits & (1 << i)) != 0)
     }
 }
 
@@ -166,25 +174,158 @@ fn is_direct_path(e: &BoundExpression) -> bool {
     e.is_root() || (e.is::<GetItem>() && is_direct_path(e.child(0)))
 }
 
-fn draw_u8(tc: &TestCase, max: u8) -> u8 {
-    tc.draw(gs::integers::<u8>().min_value(0).max_value(max))
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum ColType {
+    F32,
+    F64,
+    I32,
+    ExtF64,
+    Utf8,
+    Decimal,
+    Bool,
 }
 
-fn pick<'a, T>(tc: &TestCase, xs: &'a [T]) -> &'a T {
-    &xs[tc.draw(gs::integers::<usize>().min_value(0).max_value(xs.len() - 1))]
+impl ColType {
+    fn dtype(self) -> DType {
+        match self {
+            Self::F32 => prim(PType::F32, Nullable),
+            Self::F64 => prim(PType::F64, Nullable),
+            Self::I32 => prim(PType::I32, Nullable),
+            Self::ExtF64 => DType::Extension(f64_ext(Nullable)),
+            Self::Utf8 => DType::Utf8(Nullable),
+            Self::Decimal => DType::Decimal(dec_dt(), Nullable),
+            Self::Bool => DType::Bool(Nullable),
+        }
+    }
 }
 
-fn pick_or<T: Copy>(tc: &TestCase, specials: &[T], fallback: impl FnOnce(&TestCase) -> T) -> T {
-    let idx = tc.draw(
-        gs::integers::<usize>()
-            .min_value(0)
-            .max_value(specials.len()),
-    );
-    specials.get(idx).copied().unwrap_or_else(|| fallback(tc))
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum ComparableType {
+    F32,
+    F64,
+    I32,
+    ExtF64,
+    Utf8,
+    Decimal,
 }
 
-fn draw_f32(tc: &TestCase) -> f32 {
-    const S: &[f32] = &[
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum ColEncoding {
+    AllNull,
+    Constant,
+    Mixed,
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum StructValidityKind {
+    AllValid,
+    AllInvalid,
+    Mixed,
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum F32ExprKind {
+    Col,
+    NestedX,
+    OptNestedX,
+    CastFromI32,
+    ChainedF64Cast,
+    CastFromF64,
+    Literal,
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum F64ExprKind {
+    Col,
+    CastFromF32,
+    CastFromI32,
+    ExtStorage,
+    Literal,
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum I32ExprKind {
+    Col,
+    NestedY,
+    OptNestedY,
+    Literal,
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum ExtF64ExprKind {
+    Col,
+    Literal,
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum Utf8ExprKind {
+    Col,
+    Lower,
+    Literal,
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum DecimalExprKind {
+    Col,
+    RescaledCast,
+    Literal,
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum ListSizeKind {
+    Empty,
+    Small,
+    Large,
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum ListContainsCol {
+    I32,
+    F32,
+    Utf8,
+    ExtF64,
+}
+
+impl ListContainsCol {
+    fn col_type_and_name(self) -> (ColType, &'static str) {
+        match self {
+            Self::I32 => (ColType::I32, "i"),
+            Self::F32 => (ColType::F32, "f"),
+            Self::Utf8 => (ColType::Utf8, "s"),
+            Self::ExtF64 => (ColType::ExtF64, "e_f"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum BoolLeafKind {
+    Col,
+    CompareLit,
+    Literal,
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum LeafKind {
+    Compare(ComparableType),
+    CastI64Compare,
+    Between(ComparableType),
+    Like,
+    NullCheck,
+    IsNan,
+    ListContains,
+    Bool(BoolLeafKind),
+}
+
+#[derive(Clone, Copy, Debug, DefaultGenerator)]
+enum PredicateKind {
+    Leaf,
+    And,
+    Or,
+    Not,
+}
+
+fn f32_gen() -> impl Generator<f32> {
+    const SPECIAL: &[f32] = &[
         -0.0,
         0.0,
         f32::NAN,
@@ -196,19 +337,38 @@ fn draw_f32(tc: &TestCase) -> f32 {
         f32::MAX,
         f32::from_bits(0x7fc0_0001),
     ];
-    pick_or(tc, S, |tc| {
-        f32::from(tc.draw(gs::integers::<i16>().min_value(-20).max_value(20))) * 0.5
-    })
+    hegel::one_of!(
+        gs::sampled_from(SPECIAL),
+        gs::integers::<i16>()
+            .min_value(-20)
+            .max_value(20)
+            .map(|n| f32::from(n) * 0.5),
+    )
 }
 
-fn draw_i32(tc: &TestCase) -> i32 {
-    pick_or(tc, &[i32::MIN, i32::MAX, 0, -1, 1], |tc| {
-        tc.draw(gs::integers::<i32>().min_value(-25).max_value(25))
-    })
+fn f64_gen() -> impl Generator<f64> {
+    hegel::one_of!(
+        gs::sampled_from(&[1.0e50, -1.0e50]),
+        f32_gen().map(f64::from),
+    )
 }
 
-fn draw_str(tc: &TestCase) -> &'static str {
-    const S: &[&str] = &[
+fn i32_gen() -> impl Generator<i32> {
+    hegel::one_of!(
+        gs::sampled_from(&[i32::MIN, i32::MAX, 0, -1, 1]),
+        gs::integers::<i32>().min_value(-25).max_value(25),
+    )
+}
+
+fn decimal_i32_gen() -> impl Generator<i32> {
+    hegel::one_of!(
+        gs::sampled_from(&[-999_999_999, 999_999_999, 0, -100, 100]),
+        gs::integers::<i32>().min_value(-5000).max_value(5000),
+    )
+}
+
+fn str_gen() -> impl Generator<&'static str> {
+    const SPECIAL: &[&str] = &[
         "",
         "A",
         "a",
@@ -221,56 +381,48 @@ fn draw_str(tc: &TestCase) -> &'static str {
         "\u{212A}",
         "\u{10FFFF}",
     ];
-    pick(tc, S)
+    gs::sampled_from(SPECIAL)
 }
 
-/// Type index: 0=f32, 1=f64, 2=i32, 3=ext(f64), 4=utf8, 5=dec(9,2), 6=bool.
-fn col_dtype(ty: u8) -> DType {
+fn draw_scalar(tc: &TestCase, ty: ColType) -> Scalar {
     match ty {
-        0 => prim(PType::F32, Nullable),
-        1 => prim(PType::F64, Nullable),
-        2 => prim(PType::I32, Nullable),
-        3 => DType::Extension(f64_ext(Nullable)),
-        4 => DType::Utf8(Nullable),
-        5 => DType::Decimal(dec_dt(), Nullable),
-        _ => DType::Bool(Nullable),
+        ColType::F32 => Scalar::from(Some(tc.draw(f32_gen()))),
+        ColType::F64 => Scalar::from(Some(tc.draw(f64_gen()))),
+        ColType::I32 => Scalar::from(Some(tc.draw(i32_gen()))),
+        ColType::ExtF64 => ext_f64(f64::from(tc.draw(f32_gen())), Nullable),
+        ColType::Utf8 => Scalar::utf8(tc.draw(str_gen()), Nullable),
+        ColType::Decimal => Scalar::decimal(
+            DecimalValue::I32(tc.draw(decimal_i32_gen())),
+            dec_dt(),
+            Nullable,
+        ),
+        ColType::Bool => Scalar::from(Some(tc.draw(gs::booleans()))),
     }
 }
 
-fn draw_scalar(tc: &TestCase, ty: u8) -> Scalar {
-    match ty {
-        0 => Scalar::from(Some(draw_f32(tc))),
-        1 => Scalar::from(Some(match draw_u8(tc, 4) {
-            0 => 1.0e50,
-            1 => -1.0e50,
-            _ => f64::from(draw_f32(tc)),
-        })),
-        2 => Scalar::from(Some(draw_i32(tc))),
-        3 => ext_f64(f64::from(draw_f32(tc)), Nullable),
-        4 => Scalar::utf8(draw_str(tc), Nullable),
-        5 => {
-            let v = pick_or(tc, &[-999_999_999, 999_999_999, 0, -100, 100], |tc| {
-                tc.draw(gs::integers::<i32>().min_value(-5000).max_value(5000))
-            });
-            Scalar::decimal(DecimalValue::I32(v), dec_dt(), Nullable)
+fn draw_nullable_scalar(tc: &TestCase, ty: ColType) -> Scalar {
+    if tc.draw(gs::booleans()) {
+        draw_scalar(tc, ty)
+    } else {
+        Scalar::null(ty.dtype())
+    }
+}
+
+fn draw_col(tc: &TestCase, len: usize, ty: ColType) -> VortexResult<ArrayRef> {
+    let dt = ty.dtype();
+    match tc.draw(gs::default::<ColEncoding>()) {
+        ColEncoding::AllNull => Ok(arrays::ConstantArray::new(Scalar::null(dt), len).into_array()),
+        ColEncoding::Constant => {
+            Ok(arrays::ConstantArray::new(draw_scalar(tc, ty), len).into_array())
         }
-        _ => Scalar::from(Some(tc.draw(gs::booleans()))),
-    }
-}
-
-fn draw_col(tc: &TestCase, len: usize, ty: u8) -> VortexResult<ArrayRef> {
-    let dt = col_dtype(ty);
-    match draw_u8(tc, 4) {
-        0 => Ok(arrays::ConstantArray::new(Scalar::null(dt), len).into_array()),
-        1 => Ok(arrays::ConstantArray::new(draw_scalar(tc, ty), len).into_array()),
-        _ => {
+        ColEncoding::Mixed => {
             let ctx = SESSION.create_execution_ctx();
             let mut builder = builder_with_capacity_in(&dt, len, ctx.allocator());
             for _ in 0..len {
-                if draw_u8(tc, 4) == 0 {
-                    builder.append_null();
-                } else {
+                if tc.draw(gs::booleans()) {
                     builder.append_scalar(&draw_scalar(tc, ty))?;
+                } else {
+                    builder.append_null();
                 }
             }
             Ok(builder.finish())
@@ -283,31 +435,37 @@ fn draw_zone(tc: &TestCase) -> VortexResult<ArrayRef> {
     let xy = FieldNames::from(["x", "y"]);
     let nested = arrays::StructArray::try_new(
         xy.clone(),
-        vec![draw_col(tc, len, 0)?, draw_col(tc, len, 2)?],
+        vec![
+            draw_col(tc, len, ColType::F32)?,
+            draw_col(tc, len, ColType::I32)?,
+        ],
         len,
         Validity::NonNullable,
     )?
     .into_array();
-    let opt_val = match draw_u8(tc, 2) {
-        0 => Validity::AllValid,
-        1 => Validity::AllInvalid,
-        _ => Validity::from_iter((0..len).map(|_| tc.draw(gs::booleans()))),
+    let opt_val = match tc.draw(gs::default::<StructValidityKind>()) {
+        StructValidityKind::AllValid => Validity::AllValid,
+        StructValidityKind::AllInvalid => Validity::AllInvalid,
+        StructValidityKind::Mixed => Validity::from_iter((0..len).map(|_| tc.draw(gs::booleans()))),
     };
     let opt_n = arrays::StructArray::try_new(
         xy,
-        vec![draw_col(tc, len, 0)?, draw_col(tc, len, 2)?],
+        vec![
+            draw_col(tc, len, ColType::F32)?,
+            draw_col(tc, len, ColType::I32)?,
+        ],
         len,
         opt_val,
     )?
     .into_array();
     let cols = vec![
-        draw_col(tc, len, 2)?,
-        draw_col(tc, len, 0)?,
-        draw_col(tc, len, 1)?,
-        draw_col(tc, len, 6)?,
-        draw_col(tc, len, 4)?,
-        draw_col(tc, len, 5)?,
-        draw_col(tc, len, 3)?,
+        draw_col(tc, len, ColType::I32)?,
+        draw_col(tc, len, ColType::F32)?,
+        draw_col(tc, len, ColType::F64)?,
+        draw_col(tc, len, ColType::Bool)?,
+        draw_col(tc, len, ColType::Utf8)?,
+        draw_col(tc, len, ColType::Decimal)?,
+        draw_col(tc, len, ColType::ExtF64)?,
         nested,
         opt_n,
     ];
@@ -336,87 +494,76 @@ fn draw_cmp(tc: &TestCase, lhs: Expression, rhs: Expression) -> Expression {
         FloatOrder::Canonical,
     ];
     compare_with_mode(
-        *pick(tc, OPS),
-        CompareMode::new(*pick(tc, ORDERS)),
+        tc.draw(gs::sampled_from(OPS)),
+        CompareMode::new(tc.draw(gs::sampled_from(ORDERS))),
         lhs,
         rhs,
     )
 }
 
-fn draw_lit(tc: &TestCase, ty: u8) -> Expression {
-    lit(if draw_u8(tc, 4) == 0 {
-        Scalar::null(col_dtype(ty))
-    } else {
-        draw_scalar(tc, ty)
-    })
+fn draw_lit(tc: &TestCase, ty: ColType) -> Expression {
+    lit(draw_nullable_scalar(tc, ty))
 }
 
-fn draw_typed(tc: &TestCase, ty: u8) -> Expression {
+fn draw_typed(tc: &TestCase, ty: ComparableType) -> Expression {
     match ty {
-        0 => match draw_u8(tc, 6) {
-            0 => col("f"),
-            1 => get_item("x", col("n")),
-            2 => get_item("x", col("opt_n")),
-            3 => cast(col("i"), prim(PType::F32, Nullable)),
-            4 => cast(
+        ComparableType::F32 => match tc.draw(gs::default::<F32ExprKind>()) {
+            F32ExprKind::Col => col("f"),
+            F32ExprKind::NestedX => get_item("x", col("n")),
+            F32ExprKind::OptNestedX => get_item("x", col("opt_n")),
+            F32ExprKind::CastFromI32 => cast(col("i"), prim(PType::F32, Nullable)),
+            F32ExprKind::ChainedF64Cast => cast(
                 cast(col("f"), prim(PType::F64, Nullable)),
                 prim(PType::F32, Nullable),
             ),
-            5 => cast(col("f64"), prim(PType::F32, Nullable)),
-            _ => draw_lit(tc, 0),
+            F32ExprKind::CastFromF64 => cast(col("f64"), prim(PType::F32, Nullable)),
+            F32ExprKind::Literal => draw_lit(tc, ColType::F32),
         },
-        1 => match draw_u8(tc, 4) {
-            0 => col("f64"),
-            1 => cast(col("f"), prim(PType::F64, Nullable)),
-            2 => cast(col("i"), prim(PType::F64, Nullable)),
-            3 => fn_expr::ext_storage(col("e_f")),
-            _ => draw_lit(tc, 1),
+        ComparableType::F64 => match tc.draw(gs::default::<F64ExprKind>()) {
+            F64ExprKind::Col => col("f64"),
+            F64ExprKind::CastFromF32 => cast(col("f"), prim(PType::F64, Nullable)),
+            F64ExprKind::CastFromI32 => cast(col("i"), prim(PType::F64, Nullable)),
+            F64ExprKind::ExtStorage => fn_expr::ext_storage(col("e_f")),
+            F64ExprKind::Literal => draw_lit(tc, ColType::F64),
         },
-        2 => match draw_u8(tc, 3) {
-            0 => col("i"),
-            1 => get_item("y", col("n")),
-            2 => get_item("y", col("opt_n")),
-            _ => draw_lit(tc, 2),
+        ComparableType::I32 => match tc.draw(gs::default::<I32ExprKind>()) {
+            I32ExprKind::Col => col("i"),
+            I32ExprKind::NestedY => get_item("y", col("n")),
+            I32ExprKind::OptNestedY => get_item("y", col("opt_n")),
+            I32ExprKind::Literal => draw_lit(tc, ColType::I32),
         },
-        3 => {
-            if tc.draw(gs::booleans()) {
-                col("e_f")
-            } else {
-                draw_lit(tc, 3)
-            }
-        }
-        4 => match draw_u8(tc, 2) {
-            0 => col("s"),
-            1 => fn_expr::lower(col("s")),
-            _ => draw_lit(tc, 4),
+        ComparableType::ExtF64 => match tc.draw(gs::default::<ExtF64ExprKind>()) {
+            ExtF64ExprKind::Col => col("e_f"),
+            ExtF64ExprKind::Literal => draw_lit(tc, ColType::ExtF64),
         },
-        _ => match draw_u8(tc, 2) {
-            0 => col("d"),
-            1 => cast(
+        ComparableType::Utf8 => match tc.draw(gs::default::<Utf8ExprKind>()) {
+            Utf8ExprKind::Col => col("s"),
+            Utf8ExprKind::Lower => fn_expr::lower(col("s")),
+            Utf8ExprKind::Literal => draw_lit(tc, ColType::Utf8),
+        },
+        ComparableType::Decimal => match tc.draw(gs::default::<DecimalExprKind>()) {
+            DecimalExprKind::Col => col("d"),
+            DecimalExprKind::RescaledCast => cast(
                 cast(col("d"), DType::Decimal(DecimalDType::new(11, 4), Nullable)),
                 DType::Decimal(dec_dt(), Nullable),
             ),
-            _ => draw_lit(tc, 5),
+            DecimalExprKind::Literal => draw_lit(tc, ColType::Decimal),
         },
     }
 }
 
 fn draw_list_contains(tc: &TestCase) -> Expression {
-    let list_len = match draw_u8(tc, 2) {
-        0 => 0,
-        1 => tc.draw(gs::integers::<usize>().min_value(17).max_value(19)),
-        _ => tc.draw(gs::integers::<usize>().min_value(1).max_value(3)),
+    let list_len = match tc.draw(gs::default::<ListSizeKind>()) {
+        ListSizeKind::Empty => 0,
+        ListSizeKind::Small => tc.draw(gs::integers::<usize>().min_value(1).max_value(3)),
+        ListSizeKind::Large => tc.draw(gs::integers::<usize>().min_value(17).max_value(19)),
     };
-    let &(ty, name) = pick(tc, &[(2u8, "i"), (0, "f"), (4, "s"), (3, "e_f")]);
-    let dt = col_dtype(ty);
+    let (ty, name) = tc
+        .draw(gs::default::<ListContainsCol>())
+        .col_type_and_name();
+    let dt = ty.dtype();
     let elems = (0..list_len)
-        .map(|_| {
-            if draw_u8(tc, 5) == 0 {
-                Scalar::null(dt.clone())
-            } else {
-                draw_scalar(tc, ty)
-            }
-        })
+        .map(|_| draw_nullable_scalar(tc, ty))
         .collect();
     let list = Scalar::list(Arc::new(dt), elems, NonNullable);
     if tc.draw(gs::booleans()) {
@@ -431,36 +578,29 @@ fn draw_list_contains(tc: &TestCase) -> Expression {
 }
 
 fn draw_leaf(tc: &TestCase) -> Expression {
-    match draw_u8(tc, 8) {
-        0 | 1 => {
-            let ty = draw_u8(tc, 5);
-            draw_cmp(tc, draw_typed(tc, ty), draw_typed(tc, ty))
-        }
-        2 => {
-            let rhs = if draw_u8(tc, 4) == 0 {
-                Scalar::null(prim(PType::I64, Nullable))
-            } else {
-                Scalar::from(Some(i64::from(draw_i32(tc))))
-            };
+    match tc.draw(gs::default::<LeafKind>()) {
+        LeafKind::Compare(ty) => draw_cmp(tc, draw_typed(tc, ty), draw_typed(tc, ty)),
+        LeafKind::CastI64Compare => {
+            let rhs = tc.draw(gs::optional(i32_gen())).map_or_else(
+                || Scalar::null(prim(PType::I64, Nullable)),
+                |v| Scalar::from(Some(i64::from(v))),
+            );
             draw_cmp(
                 tc,
-                cast(draw_typed(tc, 2), prim(PType::I64, Nullable)),
+                cast(
+                    draw_typed(tc, ComparableType::I32),
+                    prim(PType::I64, Nullable),
+                ),
                 lit(rhs),
             )
         }
-        3 => {
-            let s = |tc: &TestCase| {
-                if tc.draw(gs::booleans()) {
-                    StrictComparison::Strict
-                } else {
-                    StrictComparison::NonStrict
-                }
-            };
+        LeafKind::Between(ty) => {
+            const STRICTNESS: &[StrictComparison] =
+                &[StrictComparison::Strict, StrictComparison::NonStrict];
             let opts = BetweenOptions {
-                lower_strict: s(tc),
-                upper_strict: s(tc),
+                lower_strict: tc.draw(gs::sampled_from(STRICTNESS)),
+                upper_strict: tc.draw(gs::sampled_from(STRICTNESS)),
             };
-            let ty = draw_u8(tc, 5);
             fn_expr::between(
                 draw_typed(tc, ty),
                 draw_typed(tc, ty),
@@ -468,7 +608,7 @@ fn draw_leaf(tc: &TestCase) -> Expression {
                 opts,
             )
         }
-        4 => {
+        LeafKind::Like => {
             const PATS: &[&str] = &[
                 "",
                 "prefix",
@@ -481,11 +621,10 @@ fn draw_leaf(tc: &TestCase) -> Expression {
                 "\u{10FFFF}%",
                 "PREFIX%",
             ];
-            let pat = lit(if draw_u8(tc, 5) == 0 {
-                Scalar::null(DType::Utf8(Nullable))
-            } else {
-                Scalar::utf8(*pick(tc, PATS), NonNullable)
-            });
+            let pat = lit(tc.draw(gs::optional(gs::sampled_from(PATS))).map_or_else(
+                || Scalar::null(DType::Utf8(Nullable)),
+                |p| Scalar::utf8(p, NonNullable),
+            ));
             let target = if tc.draw(gs::booleans()) {
                 col("s")
             } else {
@@ -499,7 +638,7 @@ fn draw_leaf(tc: &TestCase) -> Expression {
                 [target, pat],
             )
         }
-        5 => {
+        LeafKind::NullCheck => {
             let targets = [
                 col("i"),
                 col("f"),
@@ -511,28 +650,28 @@ fn draw_leaf(tc: &TestCase) -> Expression {
                 get_item("x", col("opt_n")),
                 cast(col("i"), prim(PType::I64, Nullable)),
             ];
-            let t = pick(tc, &targets).clone();
+            let t = tc.draw(gs::sampled_from(&targets));
             if tc.draw(gs::booleans()) {
                 fn_expr::is_null(t)
             } else {
                 vortex_expr::is_not_null(t)
             }
         }
-        6 => {
+        LeafKind::IsNan => {
             let targets = [
                 col("f"),
                 get_item("x", col("n")),
                 get_item("x", col("opt_n")),
                 fn_expr::ext_storage(col("e_f")),
-                draw_typed(tc, 0),
+                draw_typed(tc, ComparableType::F32),
             ];
-            fn_expr::is_nan(pick(tc, &targets).clone())
+            fn_expr::is_nan(tc.draw(gs::sampled_from(&targets)))
         }
-        7 => draw_list_contains(tc),
-        _ => match draw_u8(tc, 2) {
-            0 => col("b"),
-            1 => draw_cmp(tc, col("b"), draw_lit(tc, 6)),
-            _ => draw_lit(tc, 6),
+        LeafKind::ListContains => draw_list_contains(tc),
+        LeafKind::Bool(kind) => match kind {
+            BoolLeafKind::Col => col("b"),
+            BoolLeafKind::CompareLit => draw_cmp(tc, col("b"), draw_lit(tc, ColType::Bool)),
+            BoolLeafKind::Literal => draw_lit(tc, ColType::Bool),
         },
     }
 }
@@ -541,11 +680,15 @@ fn draw_predicate(tc: &TestCase, depth: usize) -> Expression {
     if depth == 0 {
         return draw_leaf(tc);
     }
-    match draw_u8(tc, 4) {
-        0 | 1 => draw_leaf(tc),
-        2 => vortex_expr::and(draw_predicate(tc, depth - 1), draw_predicate(tc, depth - 1)),
-        3 => vortex_expr::or(draw_predicate(tc, depth - 1), draw_predicate(tc, depth - 1)),
-        _ => vortex_expr::not(draw_predicate(tc, depth - 1)),
+    match tc.draw(gs::default::<PredicateKind>()) {
+        PredicateKind::Leaf => draw_leaf(tc),
+        PredicateKind::And => {
+            vortex_expr::and(draw_predicate(tc, depth - 1), draw_predicate(tc, depth - 1))
+        }
+        PredicateKind::Or => {
+            vortex_expr::or(draw_predicate(tc, depth - 1), draw_predicate(tc, depth - 1))
+        }
+        PredicateKind::Not => vortex_expr::not(draw_predicate(tc, depth - 1)),
     }
 }
 
@@ -601,7 +744,7 @@ fn check_soundness(expr: &BoundExpression, zone: &ArrayRef, mask: StatMask) -> V
 #[hegel::test(test_cases = 30, print_blob = true)]
 fn test_zone_pruning_soundness(tc: TestCase) {
     let zone = draw_zone(&tc).expect("zone construction should succeed");
-    let mask = StatMask::draw(&tc);
+    let mask = tc.draw(gs::default::<StatMask>());
     let bound = draw_predicate(&tc, 2)
         .bind(zone.dtype())
         .expect("expression should bind");
