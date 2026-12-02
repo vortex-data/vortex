@@ -24,7 +24,6 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::kernel::SupportsFn;
-use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::proto::expr::variant_path_element;
 use vortex_array::scalar::DecimalValue;
@@ -39,7 +38,7 @@ use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::display::ExprDisplay;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
@@ -52,8 +51,7 @@ use crate::variant_pack::VariantPack;
 
 /// Registers [`VariantGet`] and its kernels.
 pub(crate) fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(VariantGet);
-    session.kernels().register_scalar_fn(VariantGet);
+    session.register_scalar_fn(VariantGet);
     lazy::initialize(session);
     variant::initialize(session);
 }

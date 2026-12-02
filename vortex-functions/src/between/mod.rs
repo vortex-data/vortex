@@ -46,7 +46,7 @@ use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::display::ExprDisplay;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
@@ -56,7 +56,7 @@ use crate::builtins::ArrayFunctions;
 
 /// Registers [`Between`] and its kernels for vortex-array's canonical encodings.
 pub(crate) fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(Between);
+    session.register_scalar_fn(Between);
     let kernels = session.kernels();
     kernels.register_execute_parent_kernel(
         Between.id(),
@@ -70,7 +70,6 @@ pub(crate) fn initialize(session: &VortexSession) {
         const { &BetweenReduceAdaptor(Constant) },
     );
     kernels.register_reduce_parent_rule(Between, Widen, const { &BetweenReduceAdaptor(Widen) });
-    kernels.register_scalar_fn(Between);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
