@@ -31,8 +31,10 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
-use crate::lowering::slots_from_layout_slots;
+use crate::plan::physical::LazyPlanRef;
 use crate::plan::physical::PlanRef;
+use crate::plan::physical::PlanSlots;
+use crate::plan::physical::SharePlan;
 use crate::plan::physical::TakePlan;
 use crate::segments::SegmentSource;
 
@@ -143,13 +145,42 @@ impl VTable for Dict {
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
         // Dict serialization stores values before codes; the plan order is deliberately codes,
         // values because that is the optimizer-facing logical shape.
+        let raw = layout.to_layout();
+        let codes = {
+            let layout = Arc::clone(&raw);
+            LazyPlanRef::lazy(move || {
+                layout
+                    .slot(1)?
+                    .ok_or_else(|| vortex_err!("Dict layout codes slot is absent"))?
+                    .new_plan()
+            })
+        };
+        let values = {
+            let layout = Arc::clone(&raw);
+            LazyPlanRef::lazy(move || {
+                let child = layout
+                    .slot(0)?
+                    .ok_or_else(|| vortex_err!("Dict layout values slot is absent"))?
+                    .new_plan()?;
+                // The values sit under a share, so the filter evaluating a predicate over them and
+                // the projection taking from them decode them once between them. Struct values stay
+                // bare: field selections must push through their pack to avoid reading unused
+                // fields.
+                Ok(if !child.dtype().is_struct() {
+                    SharePlan::new(child).into_plan()
+                } else {
+                    child
+                })
+            })
+        };
         // SAFETY: Dict layout construction validates its values and codes slots. The plan reorders
-        // those slots to [codes, values] while preserving the derived output dtype and row domain.
+        // those slots to [codes, values], with non-struct values under a share that keeps their
+        // dtype and row count, preserving the derived output dtype and row domain.
         let plan = unsafe {
             TakePlan::from_slots_unchecked(
                 layout.dtype().clone(),
                 layout.row_count(),
-                slots_from_layout_slots(&layout.to_layout(), [1, 0]),
+                PlanSlots::from_iter([Some(codes), Some(values)]),
             )
         };
         Ok(plan.into_plan())
