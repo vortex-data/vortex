@@ -5,7 +5,8 @@
 //!
 //! Each case runs one operation on a `Widen` with logical dtype `i64` over an `i16` child.
 //! The `decode` case measures materialization separately from the operations that can use
-//! the narrower child directly.
+//! the narrower child directly. The aggregate cases are in
+//! `vortex-aggregates/benches/widen_aggregates.rs`.
 
 use std::sync::LazyLock;
 
@@ -14,14 +15,11 @@ use mimalloc::MiMalloc;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use vortex_aggregates::min_max;
-use vortex_aggregates::sum;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
@@ -96,8 +94,8 @@ const INCLUSIVE: BetweenOptions = BetweenOptions {
 
 /// The buffers of one input, shared by every iteration.
 ///
-/// `sum` caches its result as a statistic on the array that it reads, and later kernels read
-/// statistics of their operands, such as the extrema. A reused array would hide that work. So each
+/// Kernels cache statistics on the arrays that they read, and later kernels read statistics of
+/// their operands, such as the extrema. A reused array would hide that work. So each
 /// iteration builds new arrays from these buffers, which shares the memory but not the statistics,
 /// and no case clones a built `ArrayRef`.
 struct Values {
@@ -288,29 +286,6 @@ fn slice(bencher: Bencher) {
         bencher,
         || values.widen(),
         |array, ctx| execute_canonical(array.slice(LEN / 4..3 * LEN / 4), ctx),
-    );
-}
-
-#[divan::bench]
-fn sum(bencher: Bencher) {
-    let values = Values::random(0, LEN);
-    bench_case(
-        bencher,
-        || values.widen(),
-        |array, ctx| sum::sum(&array, ctx).vortex_expect("sum is valid for every benchmark input"),
-    );
-}
-
-#[divan::bench]
-fn min_max(bencher: Bencher) {
-    let values = Values::random(0, LEN);
-    bench_case(
-        bencher,
-        || values.widen(),
-        |array, ctx| {
-            min_max::min_max(&array, ctx, NumericalAggregateOpts::default())
-                .vortex_expect("min_max is valid for every benchmark input")
-        },
     );
 }
 

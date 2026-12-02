@@ -14,7 +14,8 @@
     "aggregate_max": 15,
     "aggregate_sum": 15,
     "run_end_null_count": 24,
-    "run_end_sum": 1
+    "run_end_sum": 1,
+    "widen_aggregates": 2
   },
   "vortex-alp": {
     "alp_chain_decode": 4,
@@ -76,7 +77,7 @@
     "varbinview_compact": 4,
     "varbinview_fill_null": 2,
     "varbinview_try_new": 6,
-    "widen": 17,
+    "widen": 15,
     "widen_decimal": 9
   },
   "vortex-arrow": {
