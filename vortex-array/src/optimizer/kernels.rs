@@ -777,9 +777,9 @@ mod tests {
         assert!(kernels.supports(&existing, slice::from_ref(&i32)));
         // Nothing declares a cast from i32 to Utf8.
         assert!(!kernels.supports(&Cast.bind(utf8), slice::from_ref(&i32)));
-        // `Cast` declares the temporal casts it executes itself.
+        // Core casts do not reinterpret values between temporal units.
         let timestamp = |unit| DType::Extension(Timestamp::new(unit, NonNullable).erased());
-        assert!(kernels.supports(
+        assert!(!kernels.supports(
             &Cast.bind(timestamp(TimeUnit::Nanoseconds)),
             &[timestamp(TimeUnit::Milliseconds)]
         ));

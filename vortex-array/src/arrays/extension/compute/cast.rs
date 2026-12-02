@@ -50,8 +50,7 @@ impl CastKernel for Extension {
 
     fn supports(supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
         match (source, target) {
-            // The same extension type, whose storage casts. Casts between different extension
-            // types are declared elsewhere: the temporal ones by `Cast` itself.
+            // The same extension type, whose storage casts.
             (DType::Extension(source), DType::Extension(target)) => {
                 source.eq_ignore_nullability(target)
                     && cast_supported(supports, source.storage_dtype(), target.storage_dtype())
