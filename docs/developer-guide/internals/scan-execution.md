@@ -164,25 +164,28 @@ its own `IoSource`:
 | `cancel(root)` | Drop a root and everything under it. |
 
 `advance` returns `Batch`, `Spawn(scope, planner)`, `RootDone(id)`, `Waiting` (every live item
-waits on IO), or `Idle`. A minimal blocking driver handles each one. This is what `Driver::run`
-does:
+waits on IO), or `Idle`. Each admitted root needs its own `IoSource` session from an `IoService`,
+because retiring a root clears its source; a minimal async driver loop handles each progress
+variant:
 
 ```rust
 let mut run = Run::new();
-run.admit(root, WorkScope { file_ordinal: 0, rows: 0..0 }, Arc::clone(&io));
+run.admit(root, WorkScope { file_ordinal: 0, rows: 0..0 }, io.session());
 let mut batches = Vec::new();
 loop {
     match run.advance()? {
         Progress::Batch(batch) => batches.push(batch),
-        // Run independent work here as another root, or send it to another thread's run.
-        Progress::Spawn(scope, child) => { run.admit(child, scope, Arc::clone(&io)); }
+        // Give each spawned root its own IO session, here or on another thread's run.
+        Progress::Spawn(scope, child) => { run.admit(child, scope, io.session()); }
         Progress::RootDone(_) if run.live_roots() > 0 => {}
         Progress::RootDone(_) | Progress::Idle => break,
-        // Block for the next read. An async driver awaits `run.poll_completion` instead.
-        Progress::Waiting => run.complete(io.wait()?)?,
+        Progress::Waiting => std::future::poll_fn(|cx| run.poll_completion(cx)).await?,
     }
 }
 ```
+
+For a single root that never emits `Progress::Spawn`, `Driver::new(source).run(root)` wraps a
+blocking loop over one `IoSource` using `source.wait()` and returns an error if the root spawns.
 
 The engine drivers differ only in where they put these steps:
 
@@ -300,8 +303,8 @@ protocol fetches. The built-in scan does the same thing in `ScanAdaptor`:
 struct PlanRun {
     scan: Scan,
     locations: Arc<[SegmentLocation]>,
-    // Request id -> the scan's read id.
-    outstanding: HashMap<u32, ReadId>,
+    // Request id -> the scan's read id and segment id.
+    outstanding: HashMap<u32, (ReadId, SegmentId)>,
     next_id: u32,
 }
 
@@ -311,20 +314,20 @@ impl PlanRun {
     }
 
     fn fetch(&mut self, read: ReadRequest) -> IoRequest {
-        let loc = self.locations[*read.segment_id as usize];
         let id = self.next_id;
         self.next_id += 1;
-        self.outstanding.insert(id, read.id);
+        self.outstanding.insert(id, (read.id, read.segment_id));
         IoRequest {
             intent: IoIntent::Fetch,
             request: IoRequestId(id),
-            target: IoTarget::Range { offset: loc.offset, len: loc.length as usize, alignment: loc.alignment },
+            target: IoTarget::segment(read.segment_id),
         }
     }
 
-    fn deliver(&mut self, id: IoRequestId, result: IoResult) -> VortexResult<()> {
-        let IoResult::Bytes(bytes) = result else { vortex_bail!("expected bytes") };
-        let read = self.outstanding.remove(&id.0).vortex_expect("delivered read was requested");
+    fn deliver(&mut self, id: IoRequestId, bytes: BufferHandle) -> VortexResult<()> {
+        let (read, segment_id) = self.outstanding.remove(&id.0).vortex_expect("delivered read was requested");
+        let alignment = self.locations[*segment_id as usize].alignment;
+        let bytes = BufferHandle::new_host(bytes.try_into_host_sync()?.aligned(alignment));
         self.scan.deliver(read, bytes)
     }
 }
@@ -379,9 +382,9 @@ impl Planner for SimpleFilterPlanner {
 }
 
 impl IoConsumer for SimpleFilterPlanner {
-    fn set_io_result(&mut self, id: IoRequestId, result: IoResult) {
+    fn set_io_result(&mut self, id: IoRequestId, bytes: BufferHandle) {
         // Store only: a failed delivery is reported by the next compute.
-        self.pending_error = self.filter.deliver(id, result).err();
+        self.pending_error = self.filter.deliver(id, bytes).err();
         self.waiting = false;
     }
 }
@@ -391,7 +394,7 @@ impl IoConsumer for SimpleFilterPlanner {
 `MorselOutput::Batch` for each output array, and returns `Done` after `Turn::Done`.
 
 **4. Driving it.** Admit the planner on a run, as in the driver loop above, with an `IoSource`
-that reads the file's byte ranges:
+that serves the file's segments by id:
 
 ```rust
 let root = Box::new(SimpleFilterPlanner::new(filter, projection, 0..row_count, locations, session));
