@@ -43,12 +43,15 @@ type PredicateCache = Arc<OnceLock<Option<BoundExpression>>>;
 pub(super) struct ZoneTable {
     /// The index of the zone table among the reader's children.
     pub(super) child: usize,
+    /// The dtype of the zone table.
+    pub(super) dtype: DType,
     pub(super) zone_count: usize,
     pub(super) zone_len: u64,
 }
 
 pub(super) struct PruningState {
     zones_child: usize,
+    table_dtype: DType,
     zone_count: usize,
     row_count: u64,
     zone_len: u64,
@@ -59,6 +62,7 @@ pub(super) struct PruningState {
     pruning_result: LazyLock<WeakExprCache<Option<SharedPruningResult>>>,
     zone_map: SharedFutureSlot<ZoneMap>,
     pruning_predicates: LazyLock<WeakExprCache<PredicateCache>>,
+    stores_stat: LazyLock<WeakExprCache<bool>>,
 }
 
 impl PruningState {
@@ -73,6 +77,7 @@ impl PruningState {
     ) -> Self {
         Self {
             zones_child: zone_table.child,
+            table_dtype: zone_table.dtype,
             zone_count: zone_table.zone_count,
             row_count,
             zone_len: zone_table.zone_len,
@@ -83,7 +88,28 @@ impl PruningState {
             pruning_result: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
             zone_map: Default::default(),
             pruning_predicates: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
+            stores_stat: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
         }
+    }
+
+    /// Whether the zone table stores a statistic that the pruning predicate of `expr` reads.
+    ///
+    /// A table that stores none cannot prune `expr`, so a reader with several zone tables skips
+    /// it without reading it. This is decided from the table's schema alone.
+    pub(super) fn stores_stat_of(&self, expr: &BoundExpression) -> bool {
+        self.stores_stat.get_or_insert_with(expr, || {
+            let Some(predicate) = self.pruning_predicate(expr) else {
+                return false;
+            };
+            // A predicate that fails to lower is left to fail where the table is evaluated.
+            ZoneMap::stores_stat_of(
+                &self.dtype,
+                &self.table_dtype,
+                &self.aggregate_fns,
+                &predicate,
+            )
+            .unwrap_or(true)
+        })
     }
 
     pub(super) fn pruning_mask_future(

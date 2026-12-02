@@ -73,6 +73,7 @@ impl ZonedReader {
                 zone_tables.push((
                     index + 1,
                     zone_map.zone_len(),
+                    zone_map.table_dtype().clone(),
                     zone_map.schema.aggregate_fns(),
                 ));
             }
@@ -93,7 +94,7 @@ impl ZonedReader {
 
         let zone_maps = zone_tables
             .into_iter()
-            .map(|(child, zone_len, aggregate_fns)| {
+            .map(|(child, zone_len, table_dtype, aggregate_fns)| {
                 // A zone count that disagrees with `row_count` / `zone_len` would index past
                 // the mask.
                 let zone_count = layout.children().child_row_count(child);
@@ -108,6 +109,7 @@ impl ZonedReader {
                     pruning: Arc::new(PruningState::for_zone_table(
                         ZoneTable {
                             child,
+                            dtype: table_dtype,
                             zone_count: usize::try_from(zone_count)?,
                             zone_len: zone_len as u64,
                         },
@@ -173,9 +175,12 @@ impl LayoutReader for ZonedReader {
             .data_child()?
             .pruning_evaluation(row_range, expr, mask.clone())?;
 
+        // A zone map that stores no statistic the predicate reads cannot prune, so it is left
+        // out here, before anything of it is read.
         let zone_maps = self
             .zone_maps
             .iter()
+            .filter(|zone_map| zone_map.pruning.stores_stat_of(expr))
             .map(|zone_map| {
                 Ok((
                     Arc::clone(&zone_map.pruning),
@@ -303,6 +308,12 @@ mod test {
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnRef;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::aggregate_fn::fns::max::Max;
+    use vortex_array::aggregate_fn::fns::null_count::NullCount;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
@@ -341,11 +352,13 @@ mod test {
     use crate::layouts::zoned::ZoneMapSchema;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::ZonedLayout;
+    use crate::layouts::zoned::writer::ZoneMapAggregates;
     use crate::layouts::zoned::writer::ZoneMapOptions;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::scan::metrics::ScanUsage;
     use crate::scan::scan_builder::ScanBuilder;
+    use crate::segments::RecordingSegments;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -451,6 +464,69 @@ mod test {
                 Mask::from_iter([false, false, false, false, false, false, true, true, true])
             );
         })
+    }
+
+    /// A zone table is read only for a filter that reads one of the statistics it stores. Either
+    /// way, the rows of the zones it cannot rule out are kept.
+    #[rstest]
+    #[case::stores_the_statistic(Max.bind(NumericalAggregateOpts::default()), true)]
+    #[case::stores_another_statistic(NullCount.bind(EmptyOptions), false)]
+    fn zone_table_is_read_only_for_a_statistic_it_stores(
+        #[case] aggregate_fn: AggregateFnRef,
+        #[case] reads_the_table: bool,
+    ) -> VortexResult<()> {
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions {
+                zone_maps: vec![ZoneMapOptions {
+                    zone_len: NonZeroU32::new(3).vortex_expect("non zero"),
+                    aggregates: ZoneMapAggregates::Set([aggregate_fn].into()),
+                }],
+                ..Default::default()
+            },
+        );
+        let array_stream = buffer![1i32, 2, 3, 4, 5, 6, 7, 8, 9]
+            .into_array()
+            .to_array_stream()
+            .sequenced(ptr);
+        let sink = Arc::<TestSegments>::clone(&segments);
+        let layout = block_on(|handle| async move {
+            strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    sink,
+                    array_stream,
+                    eof,
+                    &session_with_handle(handle),
+                )
+                .await
+        })?;
+        let zone_table = layout
+            .slot(1)?
+            .ok_or_else(|| vortex_err!("zoned layout has no zones child"))?;
+        let recording = RecordingSegments::new(segments);
+
+        // `x >= 7` is false for every row of a zone whose max is below 7.
+        let source: Arc<dyn SegmentSource> = Arc::<RecordingSegments>::clone(&recording);
+        let kept = block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let reader = layout.new_reader("".into(), source, &session, &Default::default())?;
+            let filter = gt_eq(root(), lit(7i32)).bind(reader.dtype())?;
+            reader
+                .pruning_evaluation(&(0..9), &filter, Mask::new_true(9))?
+                .await
+        })?;
+
+        assert_eq!(
+            recording.requested_any(&zone_table.segment_ids()),
+            reads_the_table
+        );
+        let pruned_rows = if reads_the_table { 6 } else { 0 };
+        assert_eq!(kept, Mask::from_iter((0..9).map(|row| row >= pruned_rows)));
+        Ok(())
     }
 
     #[test]

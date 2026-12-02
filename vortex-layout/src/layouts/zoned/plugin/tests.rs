@@ -17,9 +17,11 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
@@ -91,6 +93,10 @@ fn max() -> AggregateFnRef {
 
 fn min() -> AggregateFnRef {
     Min.bind(NumericalAggregateOpts::default())
+}
+
+fn null_count() -> AggregateFnRef {
+    NullCount.bind(EmptyOptions)
 }
 
 /// Options for one zone map of `zone_len`-row zones that stores `aggregate_fns`.
@@ -314,6 +320,26 @@ fn every_zone_map_prunes(#[case] row_range: Range<u64>) -> VortexResult<()> {
     let kept = prune(&layout, segments, between(9, 13), row_range.clone())?;
 
     assert_eq!(kept, rows_kept(row_range, 8..18));
+    Ok(())
+}
+
+/// The filter reads only the max, so the zone map that stores only null counts is never read.
+#[test]
+fn zone_map_without_the_statistic_is_not_read() -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let layout = zoned(&segments, vec![(4, vec![max()]), (6, vec![null_count()])])?;
+    let recording = RecordingSegments::new(segments);
+
+    let kept = prune(
+        &layout,
+        Arc::<RecordingSegments>::clone(&recording),
+        gt_eq(root(), lit(9i32)),
+        0..ROW_COUNT,
+    )?;
+
+    assert_eq!(kept, rows_kept(0..ROW_COUNT, 8..ROW_COUNT));
+    assert!(recording.requested_any(&zone_map_segments(&layout, 0)?));
+    assert!(!recording.requested_any(&zone_map_segments(&layout, 1)?));
     Ok(())
 }
 
