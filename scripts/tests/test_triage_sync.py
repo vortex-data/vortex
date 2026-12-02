@@ -379,6 +379,29 @@ def test_item_whose_author_joins_the_team_is_no_longer_tracked():
     assert "No longer tracked" in card_text(fake, 6)
 
 
+def test_fuzzer_issues_are_ignored_and_existing_roots_become_untracked():
+    fake = FakeSlack()
+    fuzzer_bot = item(7, author="fuzz-bot", author_bot=True, labels=["bug", "fuzzer"], created=ago(days=1))
+    # An open team issue with an external comment starts tracked, then gains the `fuzzer` label.
+    team_issue = item(8, author=TEAMMATE, labels=["bug"], created=ago(days=2), events=[event(ago(days=1))])
+    assert run(fake, [fuzzer_bot, team_issue], pings=True) == []
+    assert [m["metadata"]["event_payload"]["number"] for m in fake.top(state.ITEM_EVENT)] == ["8"]
+    assert "issues/7|" not in json.dumps(fake.messages[overview_ts(fake)], ensure_ascii=False)
+
+    labeled_fuzzer = item(
+        8,
+        author=TEAMMATE,
+        labels=["bug", "fuzzer"],
+        created=ago(days=2),
+        events=[event(ago(days=1))],
+    )
+    assert run(fake, [fuzzer_bot, labeled_fuzzer], NOW + HOUR, pings=True) == []
+    assert payload(fake, 8)["status"] == "untracked"
+    assert "No longer tracked" in card_text(fake, 8)
+    assert "issues/8|" not in json.dumps(fake.top(state.OVERVIEW_EVENT)[0]["attachments"], ensure_ascii=False)
+    assert overview_replies(fake) == ["Due today: all clear"]
+
+
 def test_closed_item_gets_a_final_card_and_is_left_alone():
     fake = FakeSlack()
     run(fake, [HIGH])

@@ -30,6 +30,7 @@ use vortex_error::vortex_ensure_eq;
 use vortex_session::SessionExt;
 use vortex_session::SessionVar;
 use vortex_session::VortexSession;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::AnyCanonical;
 use crate::ArrayRef;
@@ -50,6 +51,7 @@ use crate::dtype::DType;
 use crate::matcher::Matcher;
 use crate::memory::BufferAllocatorRef;
 use crate::memory::MemorySessionExt;
+use crate::optimizer::ArrayByPtr;
 use crate::optimizer::Optimizer;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::kernels::ParentExecutionKernels;
@@ -224,10 +226,14 @@ impl ArrayRef {
         drop(self);
         let mut current_builder: Option<Box<dyn ArrayBuilder>> = None;
         let mut stack: Vec<StackFrame> = Vec::new();
+        // The results of slot children that other parents also hold, keyed by the child as it was
+        // detached. An expression applied to an array places the same array under every reference
+        // it makes, so a filter such as `x = 'a' OR x LIKE 'a.%'` reaches one encoded `x` from
+        // several parents. Without this each of them executes it again.
+        let mut executed_shared: HashMap<ArrayByPtr, ArrayRef> = HashMap::new();
         // Whether `current_array` was rewritten since its parent was suspended, so its
         // parent-reduce rules have not yet seen it under that parent.
         let mut child_rewritten = false;
-        let mut canonical_cache = CanonicalCache::default();
         let kernels = ctx_kernels.execute_parent.as_ref();
         let max_iterations = ctx.max_iterations();
 
@@ -253,6 +259,14 @@ impl ArrayRef {
             trace_op!(record_execute_until_done_check(done_target, done_canonical));
 
             if done_target || done_canonical {
+                // Cache the result only while another parent still holds the child: if this frame
+                // holds the last reference, no parent can reach it again, and a cached clone would
+                // only stop the result from being decoded in place.
+                if let Some(shared_child) = stack.last_mut().and_then(|f| f.shared_child.take())
+                    && shared_child.is_shared()
+                {
+                    executed_shared.insert(ArrayByPtr(shared_child), current_array.clone());
+                }
                 // On the way up, a canonical child of a spine parent starts a block program
                 // instead of being put back, and the chain is driven in place of the parents
                 // that extend it.
@@ -279,11 +293,8 @@ impl ArrayRef {
                         trace_op!(record_execute_until_return(&current_array));
                         return Ok(current_array);
                     }
-                    Some(mut frame) => {
+                    Some(frame) => {
                         let _slot_idx = frame.slot_idx;
-                        if let Some(key) = frame.cache_key.take() {
-                            canonical_cache.insert(key, &current_array);
-                        }
                         (current_array, current_builder) = pop_frame(frame, current_array)?;
                         child_rewritten = false;
                         trace_op!(record_execute_until_pop_frame(_slot_idx, &current_array));
@@ -463,7 +474,7 @@ impl ArrayRef {
                     (current_array, current_builder) = push_frame(
                         &mut stack,
                         &mut optimizer,
-                        &mut canonical_cache,
+                        &executed_shared,
                         array,
                         current_builder.take(),
                         i,
@@ -482,7 +493,7 @@ impl ArrayRef {
                     (current_array, current_builder) = push_frame(
                         &mut stack,
                         &mut optimizer,
-                        &mut canonical_cache,
+                        &executed_shared,
                         array,
                         current_builder.take(),
                         i,
@@ -658,7 +669,7 @@ fn spine_can_fuse(
 fn push_frame(
     stack: &mut Vec<StackFrame>,
     optimizer: &mut Optimizer<'_>,
-    canonical_cache: &mut CanonicalCache,
+    executed_shared: &HashMap<ArrayByPtr, ArrayRef>,
     array: ArrayRef,
     parent_builder: Option<Box<dyn ArrayBuilder>>,
     slot_idx: usize,
@@ -670,7 +681,31 @@ fn push_frame(
     // leaves the executor.
     let (parent, child) = unsafe { array.take_slot_unchecked(slot_idx) }?;
     trace_op!(record_execute_slot(slot_idx, &parent, &child, spine));
-    let (child, cache_key) = canonical_cache.lookup(child, parent.is::<ScalarFn>());
+    let original_dtype = child.dtype().clone();
+    let original_len = child.len();
+    let optimized = optimizer.optimize_array(&child)?;
+    // Release the detached handle, so that `is_shared` sees only the other parents.
+    drop(child);
+    let child = optimized;
+
+    // Another parent may already have executed this child. Its result is the same array, so
+    // continue from there; the done check of this frame decides whether it needs more work.
+    let cached = (child.is_shared() && !executed_shared.is_empty())
+        .then(|| executed_shared.get(&ArrayByPtr(child.clone())).cloned())
+        .flatten();
+    let (child, shared_child) = match cached {
+        Some(cached) => {
+            trace_op!(record_execute_slot_cached(slot_idx, &parent, &cached));
+            (cached, None)
+        }
+        // Remember a shared child that still has to execute, so its result can be reused.
+        None if child.is_shared() && !AnyCanonical::matches(&child) => {
+            let shared_child = child.clone();
+            (child, Some(shared_child))
+        }
+        None => (child, None),
+    };
+
     stack.push(StackFrame {
         parent_array: parent,
         parent_builder,
@@ -678,11 +713,11 @@ fn push_frame(
         done,
         fuse,
         op: None,
-        original_dtype: child.dtype().clone(),
-        original_len: child.len(),
-        cache_key,
+        original_dtype,
+        original_len,
+        shared_child,
     });
-    Ok((optimizer.optimize_array(&child)?, None))
+    Ok((child, None))
 }
 
 struct StackFrame {
@@ -697,108 +732,9 @@ struct StackFrame {
     op: Option<Box<dyn BlockOp>>,
     original_dtype: DType,
     original_len: usize,
-    /// The child as it was focused, to cache its canonical form under once it gets there.
-    cache_key: Option<ArrayRef>,
-}
-
-/// The upper bound on the arrays one `execute_until` call's canonical cache holds.
-const CANONICAL_CACHE_CAPACITY: usize = 64;
-
-/// The canonical forms of shared slot children within one `execute_until` call.
-///
-/// Iteratively executed parents, such as the scalar functions of one expression tree, can
-/// share a child: the conjuncts of a filter unit all read the same column. Each parent asks for
-/// that child in its own slot, so without the cache the child is decoded once per parent.
-///
-/// Entries are keyed by array identity. Only shared children are cached, since a uniquely
-/// owned child can never be requested again, and a key is held alive by its entry so its
-/// allocation cannot be reused by a different array while the call runs.
-///
-/// Only the inputs of scalar functions are cached. They only read their inputs, while other
-/// encodings may decode a uniquely owned child buffer in place, and a cached copy would make
-/// that child shared and force a copy.
-#[derive(Default)]
-struct CanonicalCache {
-    entries: Vec<(ArrayRef, ArrayRef)>,
-}
-
-impl CanonicalCache {
-    /// Returns the canonical form cached for `child` if there is one, else `child` with the
-    /// key to cache its canonical form under once it is executed. `scalar_fn_input` tells
-    /// whether the child is an input of a scalar function.
-    fn lookup(&mut self, child: ArrayRef, scalar_fn_input: bool) -> (ArrayRef, Option<ArrayRef>) {
-        if !scalar_fn_input || !child.is_shared() || AnyCanonical::matches(&child) {
-            return (child, None);
-        }
-        if let Some((_, canonical)) = self
-            .entries
-            .iter()
-            .find(|(key, _)| ArrayRef::ptr_eq(key, &child))
-        {
-            #[cfg(any(test, feature = "_test-harness"))]
-            canonical_cache_stats::record_hit(canonical);
-            return (canonical.clone(), None);
-        }
-        let key = (self.entries.len() < CANONICAL_CACHE_CAPACITY).then(|| child.clone());
-        (child, key)
-    }
-
-    /// Caches `executed` as the canonical form of `key`, unless execution stopped short of
-    /// canonical.
-    fn insert(&mut self, key: ArrayRef, executed: &ArrayRef) {
-        if AnyCanonical::matches(executed) {
-            #[cfg(any(test, feature = "_test-harness"))]
-            canonical_cache_stats::record_insert();
-            self.entries.push((key, executed.clone()));
-        }
-    }
-}
-
-/// Per-thread counters of the `execute_until` canonical cache, for tests.
-#[cfg(any(test, feature = "_test-harness"))]
-pub(crate) mod canonical_cache_stats {
-    use std::cell::Cell;
-
-    use crate::ArrayRef;
-
-    /// Canonical cache activity on the current thread since it started.
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct CanonicalCacheStats {
-        /// Slot children answered from the cache instead of being executed again.
-        pub hits: u64,
-        /// Canonical forms stored.
-        pub inserts: u64,
-        /// The canonical bytes the hits reused, i.e. the output their executions would build.
-        pub saved_bytes: u64,
-    }
-
-    thread_local! {
-        static STATS: Cell<CanonicalCacheStats> = const {
-            Cell::new(CanonicalCacheStats { hits: 0, inserts: 0, saved_bytes: 0 })
-        };
-    }
-
-    /// The canonical cache activity on the current thread so far.
-    pub fn current() -> CanonicalCacheStats {
-        STATS.with(Cell::get)
-    }
-
-    pub(super) fn record_hit(canonical: &ArrayRef) {
-        STATS.with(|stats| {
-            let mut current = stats.get();
-            current.hits += 1;
-            current.saved_bytes += canonical.nbytes();
-            stats.set(current);
-        });
-    }
-
-    pub(super) fn record_insert() {
-        STATS.with(|stats| {
-            let mut current = stats.get();
-            current.inserts += 1;
-            stats.set(current);
-        });
-    }
+    /// The slot child as it was detached, when other parents hold it too and it was not cached.
+    /// Its result is cached under it once it is done.
+    shared_child: Option<ArrayRef>,
 }
 
 /// The kernels an [`ExecutionCtx`] snapshotted from its session when it was created.

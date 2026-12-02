@@ -60,7 +60,7 @@ pub trait FillNullKernel: VTable {
     ) -> VortexResult<Option<ArrayRef>>;
 
     /// Returns whether [`fill_null`](Self::fill_null) fills arrays of `input` with a fill of
-    /// `fill`, when `Self` is the canonical encoding of `input`.
+    /// `fill`. Implementations must check that `input` matches this encoding's dtype.
     ///
     /// [`FillNullExecuteAdaptor`] answers [`ExecuteParentKernel::supports`] with it, once
     /// [`fill_dtype_matches`] holds. `supports` answers for nested fills, such as an extension's

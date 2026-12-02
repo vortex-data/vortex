@@ -161,6 +161,7 @@ fn slice_canonical(child: CanonicalView<'_>, range: Range<usize>) -> VortexResul
         CanonicalView::Primitive(a) => slice_reduce(a, range),
         CanonicalView::Decimal(a) => slice_reduce(a, range),
         CanonicalView::VarBinView(a) => slice_reduce(a, range),
+        CanonicalView::FixedSizeBinary(a) => slice_reduce(a, range),
         CanonicalView::List(a) => slice_reduce(a, range),
         CanonicalView::Map(a) => slice_reduce(a, range),
         CanonicalView::FixedSizeList(a) => slice_reduce(a, range),

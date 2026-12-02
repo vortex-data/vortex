@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! The `execute_until` canonical cache on Vortex Compact data.
+//! Filter units over Vortex Compact data decode their shared column once.
 //!
 //! The conjuncts of one filter unit read the same column. Compact encodings such as Zstd and
 //! Pco have no compute kernels, so every conjunct decodes the column to canonical. The scalar
 //! functions of a unit execute their inputs iteratively, so the whole unit runs in one
-//! `execute_until`, whose canonical cache lets the first conjunct's decode serve the others.
+//! `execute_until`, which executes a slot child shared by several parents once and reuses the
+//! result for the others.
 
 #![cfg(feature = "zstd")]
 #![allow(clippy::tests_outside_test_module)]
@@ -22,8 +23,9 @@ use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::array::builtins::ArrayBuiltins;
-use vortex::array::test_harness::CanonicalCacheStats;
-use vortex::array::test_harness::canonical_cache_stats;
+use vortex::array::test_harness::trace::TraceOptions;
+use vortex::array::test_harness::trace::TraceResolution;
+use vortex::array::test_harness::trace::trace_op_with;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::error::VortexResult;
 use vortex::expr::ArrayExprExt;
@@ -82,17 +84,38 @@ fn evaluate(session: &VortexSession, array: &ArrayRef, filter: &Expression) -> V
         .execute::<Mask>(&mut session.create_execution_ctx())
 }
 
-/// The canonical cache activity on this thread while `f` runs.
-fn cache_activity<T>(f: impl FnOnce() -> T) -> (T, CanonicalCacheStats) {
-    let before = canonical_cache_stats();
-    let result = f();
-    let after = canonical_cache_stats();
-    let delta = CanonicalCacheStats {
-        hits: after.hits - before.hits,
-        inserts: after.inserts - before.inserts,
-        saved_bytes: after.saved_bytes - before.saved_bytes,
+/// Runs `f` under a trace and counts how often it executed `encoding` and reused an executed
+/// shared slot child instead of executing it again.
+fn decodes<T>(
+    encoding: &str,
+    f: impl FnOnce() -> VortexResult<T>,
+) -> VortexResult<(T, Executions)> {
+    let traced = trace_op_with(
+        TraceOptions {
+            resolution: TraceResolution::Attempts,
+        },
+        f,
+    )?;
+    let trace = traced.trace.to_string();
+    let executed = format!("execute encoding={encoding}");
+    let executions = Executions {
+        decodes: trace
+            .lines()
+            .filter(|line| line.trim_start().starts_with(&executed))
+            .count(),
+        reused: trace
+            .lines()
+            .filter(|line| line.contains("ExecuteSlotCached"))
+            .count(),
     };
-    (result, delta)
+    Ok((traced.output, executions))
+}
+
+/// How often a traced operation executed an encoding, and reused a shared slot child's result.
+#[derive(Debug)]
+struct Executions {
+    decodes: usize,
+    reused: usize,
 }
 
 #[rstest]
@@ -108,26 +131,27 @@ fn filter_unit_decodes_compact_column_once(
         !compressed.is::<AnyCanonical>(),
         "the compact compressor left the column canonical"
     );
+    let encoding = compressed.encoding_id().to_string();
     let unit = vortex::expr::and_collect(conjuncts.iter().cloned()).expect("two conjuncts");
 
     // One unit, executed once: the second conjunct reuses the first one's decode.
-    let (actual, unit_stats) = cache_activity(|| evaluate(&session, &compressed, &unit));
-    assert_eq!(unit_stats.hits, 1, "{unit_stats:?}");
-    assert!(unit_stats.saved_bytes > 0, "{unit_stats:?}");
+    let (actual, unit) = decodes(&encoding, || evaluate(&session, &compressed, &unit))?;
+    assert_eq!(unit.decodes, 1, "{unit:?}");
+    assert!(unit.reused > 0, "{unit:?}");
 
     // Conjuncts executed one by one share nothing, so each decodes the column.
-    let (separate, separate_stats) = cache_activity(|| {
+    let (separate, separate_executions) = decodes(&encoding, || {
         conjuncts
             .iter()
             .map(|conjunct| evaluate(&session, &compressed, conjunct))
             .collect::<VortexResult<Vec<_>>>()
-    });
-    assert_eq!(separate_stats.hits, 0, "{separate_stats:?}");
-    let expected = separate?
+    })?;
+    assert_eq!(separate_executions.decodes, 2, "{separate_executions:?}");
+    let expected = separate
         .into_iter()
         .reduce(|lhs, rhs| lhs.bitand(&rhs))
         .expect("two conjuncts");
-    assert_eq!(actual?, expected);
+    assert_eq!(actual, expected);
 
     Ok(())
 }
@@ -160,9 +184,12 @@ fn sparse_filter_unit_decodes_compact_column_once(
     let unit = vortex::expr::and_collect(conjuncts.iter().cloned()).expect("two conjuncts");
     let mask = Mask::from_indices(ROWS, (0..ROWS).step_by(10));
 
-    let (actual, stats) = cache_activity(|| evaluate_sparse(&session, &compressed, &unit, &mask));
-    assert_eq!(stats.hits, 1, "{stats:?}");
+    let encoding = compressed.encoding_id().to_string();
+    let (actual, executions) = decodes(&encoding, || {
+        evaluate_sparse(&session, &compressed, &unit, &mask)
+    })?;
+    assert_eq!(executions.decodes, 1, "{executions:?}");
     let expected = evaluate_sparse(&session, &array, &unit, &mask)?;
-    assert_eq!(actual?, expected);
+    assert_eq!(actual, expected);
     Ok(())
 }

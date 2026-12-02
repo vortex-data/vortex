@@ -21,7 +21,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  TY_VERSION: 0.0.98
+  TY_VERSION: 1.0.0
 
 jobs:
   changes:

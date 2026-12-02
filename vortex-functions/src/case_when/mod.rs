@@ -16,9 +16,11 @@
 use std::fmt;
 use std::fmt::Formatter;
 use std::hash::Hash;
+use std::slice;
 use std::sync::Arc;
 
 use prost::Message;
+use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -28,6 +30,7 @@ use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::Scalar;
@@ -40,6 +43,7 @@ use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::display::ExprDisplay;
@@ -53,6 +57,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::is_null::IsNull;
+use crate::zip::has_builder;
 use crate::zip::zip_nullability_union;
 
 /// Options for the n-ary CaseWhen expression.
@@ -220,6 +225,26 @@ impl ScalarFnVTable for CaseWhen {
         Ok(result_dtype)
     }
 
+    fn supports(&self, supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        // `return_dtype` checks the arity before it indexes `args`.
+        let Ok(output) = self.return_dtype(options, args) else {
+            return false;
+        };
+        let num_pairs = options.num_when_then_pairs as usize;
+        let cast = ArrayDataRef::from(&Cast.bind(output.clone()));
+        // Without ELSE, unmatched rows come from a null constant of the first THEN's dtype.
+        let null_else = (!options.has_else).then(|| args[1].as_nullable());
+
+        let whens_are_bool = (0..num_pairs).all(|i| matches!(args[2 * i], DType::Bool(_)));
+        let values_cast = (0..num_pairs)
+            .map(|i| &args[2 * i + 1])
+            .chain(args.get(num_pairs * 2))
+            .chain(null_else.as_ref())
+            .all(|value| supports(&cast, slice::from_ref(value)));
+
+        whens_are_bool && values_cast && has_builder(&output)
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
@@ -243,7 +268,7 @@ impl ScalarFnVTable for CaseWhen {
 
             let condition = args.get(i * 2)?.filter(remaining.clone())?;
             let cond_bool = condition.execute::<BoolArray>(ctx)?;
-            let cond_mask = cond_bool.to_mask_fill_null_false(ctx);
+            let cond_mask = cond_bool.to_mask_fill_null_false(ctx)?;
             let effective_mask = remaining.intersect_by_rank(&cond_mask);
 
             if effective_mask.all_false() {

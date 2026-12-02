@@ -11543,6 +11543,7 @@ dependencies = [
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
  "async-trait",
+ "codspeed-divan-compat",
  "datafusion 56.0.0",
  "datafusion-catalog 56.0.0",
  "datafusion-common 56.0.0",
@@ -11560,6 +11561,7 @@ dependencies = [
  "futures",
  "insta",
  "itertools 0.14.0",
+ "mimalloc",
  "object_store 0.14.2",
  "parking_lot 0.12.5",
  "rstest",
@@ -11680,6 +11682,7 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-fastlanes",
  "vortex-session",
 ]
 
@@ -12076,6 +12079,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-utils",
+ "vortex-zstd",
 ]
 
 [[package]]
