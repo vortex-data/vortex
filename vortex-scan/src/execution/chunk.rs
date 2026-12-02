@@ -116,7 +116,7 @@ impl Iterator for ScanChunks {
 /// the driver may run it beside the others. A chunk none of whose rows is selected and kept is
 /// never planned.
 ///
-/// A chunk is first pruned again, by a [`DynamicPrunePlanner`], when a dynamic conjunct with a
+/// A chunk is first pruned again, by a `DynamicPrunePlanner`, when a dynamic conjunct with a
 /// pruning plan changed its values since the chunk planner was made, which is after the scan's
 /// own pruning finished. Otherwise the chunk goes straight to its conjuncts or its projection.
 pub struct ChunkPlanner {
