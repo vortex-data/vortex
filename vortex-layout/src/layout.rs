@@ -506,7 +506,7 @@ impl dyn DynLayout + '_ {
     /// and the segment IDs that the layout references directly. The walk stops at the first error,
     /// from `visit` or from materializing a child, and returns it.
     ///
-    /// Unlike [`Self::children`] and [`Self::depth_first_traversal`], the walk caches no layout, so
+    /// Unlike `children` and `depth_first_traversal`, the walk caches no layout, so
     /// a walk over the layout of a cached footer does not grow the footer. For a layout read from a
     /// file, the walk takes the segment IDs of each leaf without deserializing or validating the
     /// leaf, so it does not detect a corrupt leaf.
@@ -521,7 +521,7 @@ impl dyn DynLayout + '_ {
         self.visit_children(&mut Vec::new(), &mut visit)
     }
 
-    /// Visits the layouts below this one for [`Self::visit_layouts`]. `path` holds the child
+    /// Visits the layouts below this one for `visit_layouts`. `path` holds the child
     /// types from the layout that the walk started at to this one.
     fn visit_children(
         &self,
