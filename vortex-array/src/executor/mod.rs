@@ -14,7 +14,6 @@
 
 use std::any::Any;
 use std::any::TypeId;
-use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Display;
 use std::sync::Arc;
@@ -31,6 +30,7 @@ use vortex_error::vortex_ensure_eq;
 use vortex_session::SessionExt;
 use vortex_session::SessionVar;
 use vortex_session::VortexSession;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::AnyCanonical;
 use crate::ArrayRef;
@@ -259,7 +259,12 @@ impl ArrayRef {
             trace_op!(record_execute_until_done_check(done_target, done_canonical));
 
             if done_target || done_canonical {
-                if let Some(shared_child) = stack.last_mut().and_then(|f| f.shared_child.take()) {
+                // Cache the result only while another parent still holds the child: if this frame
+                // holds the last reference, no parent can reach it again, and a cached clone would
+                // only stop the result from being decoded in place.
+                if let Some(shared_child) = stack.last_mut().and_then(|f| f.shared_child.take())
+                    && shared_child.is_shared()
+                {
                     executed_shared.insert(ArrayByPtr(shared_child), current_array.clone());
                 }
                 // On the way up, a canonical child of a spine parent starts a block program
@@ -678,7 +683,10 @@ fn push_frame(
     trace_op!(record_execute_slot(slot_idx, &parent, &child, spine));
     let original_dtype = child.dtype().clone();
     let original_len = child.len();
-    let child = optimizer.optimize_array(&child)?;
+    let optimized = optimizer.optimize_array(&child)?;
+    // Release the detached handle, so that `is_shared` sees only the other parents.
+    drop(child);
+    let child = optimized;
 
     // Another parent may already have executed this child. Its result is the same array, so
     // continue from there; the done check of this frame decides whether it needs more work.

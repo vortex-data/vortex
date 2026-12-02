@@ -15,6 +15,7 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::assert_arrays_eq;
@@ -22,11 +23,10 @@ use vortex_array::assert_nth_scalar;
 use vortex_array::builders::VarBinBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::builders::builder_with_capacity_in;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::arrays::ConstantArray;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
@@ -872,7 +872,10 @@ fn shared_array_decodes_once(#[values(false, true)] filtered: bool) -> VortexRes
     let trace = traced.trace.to_string();
     let zstd_executions = trace
         .lines()
-        .filter(|line| line.trim_start().starts_with("execute encoding=vortex.zstd"))
+        .filter(|line| {
+            line.trim_start()
+                .starts_with("execute encoding=vortex.zstd")
+        })
         .count();
     assert_eq!(zstd_executions, 1, "{trace}");
     assert!(trace.contains("ExecuteSlotCached"), "{trace}");
