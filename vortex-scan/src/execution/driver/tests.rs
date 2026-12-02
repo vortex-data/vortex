@@ -49,6 +49,7 @@ use crate::plan::ConcatPlan;
 use crate::plan::LazyPlanRef;
 use crate::prepare::ScanBuilder;
 use crate::source::ScanInput;
+use crate::source::ScanSource;
 use crate::source::SegmentFuture;
 use crate::source::SegmentId;
 use crate::source::SegmentSource;
@@ -61,8 +62,8 @@ fn builder() -> ScanBuilder {
         ScanInput {
             dtype: plan.dtype().clone(),
             root: LazyPlanRef::ready(plan),
+            source: ScanSource::segments(Arc::new(NoSegments), &[]),
             locations: Arc::new([]),
-            segments: Arc::new(NoSegments),
             cache: Some(ScanCache::default()),
         },
     )
@@ -254,7 +255,7 @@ impl SegmentSource for GatedSegments {
         async move {
             rx.await
                 .map_err(|_| vortex_err!("gated segment {id} sender dropped"))?;
-            Ok(BufferHandle::new_host(ByteBuffer::empty()))
+            Ok(BufferHandle::new_host(ByteBuffer::from(vec![0u8; 16])))
         }
         .boxed()
     }
@@ -291,8 +292,8 @@ fn gated_chunked_builder(
         ScanInput {
             dtype,
             root: LazyPlanRef::ready(plan),
+            source: ScanSource::segments(segments, &locations),
             locations,
-            segments,
             cache: None,
         },
     ))
@@ -353,8 +354,8 @@ fn rows_builder(rows: u64) -> ScanBuilder {
         ScanInput {
             dtype: plan.dtype().clone(),
             root: LazyPlanRef::ready(plan),
+            source: ScanSource::segments(Arc::new(NoSegments), &[]),
             locations: Arc::new([]),
-            segments: Arc::new(NoSegments),
             cache: None,
         },
     )
@@ -552,8 +553,8 @@ async fn run_reports_preparation_error_as_first_stream_item() -> VortexResult<()
                 vortex_array::dtype::Nullability::NonNullable,
             ),
             root: LazyPlanRef::lazy(|| Err(vortex_err!("prepare boom"))),
+            source: ScanSource::segments(Arc::new(NoSegments), &[]),
             locations: Arc::new([]),
-            segments: Arc::new(NoSegments),
             cache: None,
         },
     );

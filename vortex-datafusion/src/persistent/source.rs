@@ -37,7 +37,6 @@ use vortex::expr::Expression;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::layout::LayoutReader;
 use vortex::layout::scan::metrics::ScanMetrics;
-use vortex::layout::segments::SegmentSource;
 use vortex::metrics::DefaultMetricsRegistry;
 use vortex::metrics::MetricsRegistry;
 use vortex::scan::execution::driver::ChunkBudget;
@@ -236,9 +235,6 @@ pub(crate) struct StoreCaches {
     /// Shared layout readers keyed by path with their object generation so replacements overwrite
     /// stale entries while concurrent partitions of the same file generation share one reader.
     pub(crate) layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
-    /// Shared V2 segment sources keyed by path with their object generation, alive only while a
-    /// scan reads the file.
-    pub(crate) segment_sources: Arc<FileCache<Weak<dyn SegmentSource>>>,
     pub(crate) scan_caches: Arc<FileCache<WeakScanCache>>,
     /// Shared full-file natural splits keyed by path with their object generation.
     pub(crate) natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
@@ -251,7 +247,6 @@ impl StoreCaches {
         Self {
             scope,
             layout_readers: Arc::default(),
-            segment_sources: Arc::default(),
             scan_caches: Arc::default(),
             natural_splits: Arc::default(),
             file_schemas: Arc::default(),
@@ -453,7 +448,6 @@ impl VortexSource {
             scan_metrics: self.scan_metrics.clone(),
             df_metrics: self.df_metrics.clone(),
             layout_readers: caches.layout_readers,
-            segment_sources: caches.segment_sources,
             scan_caches: caches.scan_caches,
             natural_splits: caches.natural_splits,
             file_schemas: caches.file_schemas,

@@ -144,3 +144,169 @@ async fn v2_reads_fieldless_nullable_struct() -> VortexResult<()> {
     }
     Ok(())
 }
+
+/// Physical reads of a V2 scan over a file whose segments coalesce.
+mod parity {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use futures::FutureExt;
+    use futures::TryStreamExt;
+    use futures::future::BoxFuture;
+    use rand::RngExt;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use vortex_array::ArrayRef;
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::buffer::BufferHandle;
+    use vortex_array::dtype::Nullability;
+    use vortex_buffer::Alignment;
+    use vortex_buffer::ByteBuffer;
+    use vortex_buffer::ByteBufferMut;
+    use vortex_error::VortexResult;
+    use vortex_expr::Expression;
+    use vortex_expr::col;
+    use vortex_expr::gt;
+    use vortex_expr::lit;
+    use vortex_expr::pack;
+    use vortex_expr::root;
+    use vortex_io::CoalesceConfig;
+    use vortex_io::VortexReadAt;
+    use vortex_layout::scan::v2::ScanBuilder;
+
+    use super::SESSION;
+    use super::driver;
+    use crate::OpenOptionsSessionExt;
+    use crate::WriteOptionsSessionExt;
+
+    /// An in-memory file with storage latency, coalescing, and a read counter.
+    #[derive(Clone)]
+    struct CountingReadAt {
+        bytes: ByteBuffer,
+        reads: Arc<AtomicU64>,
+        read_bytes: Arc<AtomicU64>,
+    }
+
+    impl VortexReadAt for CountingReadAt {
+        fn coalesce_config(&self) -> Option<CoalesceConfig> {
+            Some(CoalesceConfig::new(64 << 10, 1 << 20))
+        }
+
+        fn concurrency(&self) -> usize {
+            4
+        }
+
+        fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+            self.bytes.size()
+        }
+
+        fn read_at(
+            &self,
+            offset: u64,
+            length: usize,
+            alignment: Alignment,
+        ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.read_bytes.fetch_add(length as u64, Ordering::Relaxed);
+            let read = self.bytes.read_at(offset, length, alignment);
+            async move {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                read.await
+            }
+            .boxed()
+        }
+    }
+
+    async fn file_bytes() -> VortexResult<ByteBuffer> {
+        let mut rng = StdRng::seed_from_u64(7);
+        let column = |rng: &mut StdRng| {
+            ChunkedArray::from_iter((0..16).map(|_| {
+                PrimitiveArray::from_iter((0..16_384).map(|_| rng.random::<i64>())).into_array()
+            }))
+            .into_array()
+        };
+        let array = StructArray::from_fields(&[
+            ("a", column(&mut rng)),
+            ("b", column(&mut rng)),
+            ("c", column(&mut rng)),
+            ("d", column(&mut rng)),
+        ])?;
+        let mut buf = ByteBufferMut::empty();
+        SESSION
+            .write_options()
+            .write(&mut buf, array.into_array().to_array_stream())
+            .await?;
+        Ok(buf.freeze())
+    }
+
+    /// Reads and bytes read by a V2 scan with `projection` and `filter`, after the open.
+    async fn scan_reads(
+        bytes: &ByteBuffer,
+        projection: Expression,
+        filter: Option<Expression>,
+    ) -> VortexResult<(u64, u64, usize)> {
+        let reader = CountingReadAt {
+            bytes: bytes.clone(),
+            reads: Arc::default(),
+            read_bytes: Arc::default(),
+        };
+        let file = SESSION.open_options().open_read(reader.clone()).await?;
+        let scan_file = file.scan_file();
+        // The scheduler coalesces the file's reads itself, not a segment source behind it.
+        assert!(scan_file.source.object.coalesce.is_some());
+        reader.reads.store(0, Ordering::Relaxed);
+        reader.read_bytes.store(0, Ordering::Relaxed);
+        let scan = ScanBuilder::new(SESSION.clone(), scan_file)
+            .with_projection(projection.bind(file.dtype())?)
+            .with_some_filter(filter.map(|f| f.bind(file.dtype())).transpose()?);
+        let arrays: Vec<ArrayRef> = driver().run(scan).try_collect().await?;
+        let rows = arrays.iter().map(|a| a.len()).sum();
+        Ok((
+            reader.reads.load(Ordering::Relaxed),
+            reader.read_bytes.load(Ordering::Relaxed),
+            rows,
+        ))
+    }
+
+    fn fields(names: &[&'static str]) -> Expression {
+        pack(
+            names.iter().map(|n| (*n, col(*n))),
+            Nullability::NonNullable,
+        )
+    }
+
+    /// A scan through the session's I/O scheduler issues at most the given reads for exactly the
+    /// given bytes, for this file, reader and coalescing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reads_coalesce_within_bounds() -> VortexResult<()> {
+        let bytes = file_bytes().await?;
+        let cases: Vec<(Expression, Option<Expression>, u64, u64)> = vec![
+            (root(), None, 8, 8_389_984),
+            (fields(&["a", "b"]), None, 4, 4_194_992),
+            (fields(&["a", "c"]), None, 4, 4_194_992),
+            (fields(&["d"]), None, 2, 2_097_496),
+            (
+                fields(&["a", "b"]),
+                Some(gt(col("c"), lit(0i64))),
+                6,
+                6_292_488,
+            ),
+        ];
+        for (projection, filter, max_reads, expected_bytes) in cases {
+            let (reads, read_bytes, rows) =
+                scan_reads(&bytes, projection.clone(), filter.clone()).await?;
+            assert!(rows > 0);
+            assert_eq!(read_bytes, expected_bytes, "{projection} where {filter:?}");
+            assert!(
+                reads <= max_reads,
+                "{projection} where {filter:?}: {reads} reads, more than {max_reads}"
+            );
+        }
+        Ok(())
+    }
+}

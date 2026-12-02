@@ -14,7 +14,9 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::VortexReadAt;
+use vortex_io::request::ObjectIdentity;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_layout::scan::v2::ScanSource;
 use vortex_layout::segments::InstrumentedSegmentCache;
 use vortex_layout::segments::NoOpSegmentCache;
 use vortex_layout::segments::SegmentCache;
@@ -43,6 +45,8 @@ const INITIAL_READ_SIZE: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
 struct FooterRead {
     footer: Footer,
     initial_segments: HashMap<SegmentId, ByteBuffer>,
+    /// The file's size, when the open knows it.
+    file_size: Option<u64>,
 }
 
 /// Open options for a Vortex file reader.
@@ -266,6 +270,25 @@ impl VortexOpenOptions {
         };
         footer.validate_file_size(buffer.len() as u64)?;
 
+        // Every segment of an in-memory file is held, so V2 scans read nothing.
+        let resident = footer
+            .segment_map()
+            .iter()
+            .enumerate()
+            .map(|(id, spec)| {
+                let start = usize::try_from(spec.offset)?;
+                let end = start + usize::try_from(spec.length)?;
+                Ok((
+                    SegmentId::from(u32::try_from(id)?),
+                    buffer.slice(start..end),
+                ))
+            })
+            .collect::<VortexResult<HashMap<_, _>>>()?;
+        let scan_source = ScanSource::read_at(
+            ObjectIdentity::unique("buffer"),
+            Arc::new(buffer.clone()) as Arc<dyn VortexReadAt>,
+        )
+        .with_resident(resident);
         let segment_source: Arc<dyn SegmentSource> =
             Arc::new(BufferSegmentSource::new(buffer, footer.segment_locations()));
         let metadata = if include_metadata {
@@ -273,7 +296,9 @@ impl VortexOpenOptions {
         } else {
             Arc::new(HashMap::new())
         };
-        let file = VortexFile::new(footer, segment_source, opts.session).with_metadata(metadata);
+        let file = VortexFile::new(footer, segment_source, opts.session)
+            .with_metadata(metadata)
+            .with_scan_source(scan_source);
         Ok(if cache_layout_reader {
             file.with_caching()
         } else {
@@ -298,6 +323,7 @@ impl VortexOpenOptions {
         let FooterRead {
             footer,
             initial_segments,
+            file_size,
         } = if let Some(footer) = self.footer {
             if let Some(file_size) = self.file_size {
                 footer.validate_file_size(file_size)?;
@@ -305,10 +331,19 @@ impl VortexOpenOptions {
             FooterRead {
                 footer,
                 initial_segments: HashMap::default(),
+                file_size: self.file_size,
             }
         } else {
             self.read_footer(&reader).await?
         };
+
+        // V2 scans read the file through the session's I/O scheduler, the segments the footer read
+        // covered held. A caller's segment cache is consulted only by the segment source, so with
+        // one, V2 scans read through that instead.
+        let scan_source = self
+            .segment_cache
+            .is_none()
+            .then(|| file_scan_source(&footer, &reader, file_size, initial_segments.clone()));
 
         // With a segment cache, also store the segments that the footer read covered, so that a
         // later open given this footer finds them there, instead of reading them again. Keep them
@@ -350,8 +385,11 @@ impl VortexOpenOptions {
         } else {
             Arc::new(HashMap::new())
         };
-        let file =
+        let mut file =
             VortexFile::new(footer, segment_source, self.session.clone()).with_metadata(metadata);
+        if let Some(scan_source) = scan_source {
+            file = file.with_scan_source(scan_source);
+        }
         Ok(if self.cache_layout_reader {
             file.with_caching()
         } else {
@@ -413,6 +451,7 @@ impl VortexOpenOptions {
         Ok(FooterRead {
             footer,
             initial_segments,
+            file_size: Some(file_size),
         })
     }
 
@@ -510,6 +549,41 @@ impl VortexOpenOptions {
         ));
         self.open(source).await
     }
+}
+
+/// How V2 scans read a file opened from `reader`: through the session's I/O scheduler, as one
+/// object shared by every open of the same URI and size, with the segments the footer read
+/// covered held.
+fn file_scan_source<R: VortexReadAt + Clone>(
+    footer: &Footer,
+    reader: &R,
+    file_size: Option<u64>,
+    initial_segments: HashMap<SegmentId, ByteBuffer>,
+) -> ScanSource {
+    let identity = match reader.uri() {
+        Some(uri) => Arc::new(ObjectIdentity {
+            location: Arc::clone(uri),
+            version: file_size.map(|size| Arc::from(size.to_string())),
+            scope: Arc::from([]),
+        }),
+        None => ObjectIdentity::unique("file"),
+    };
+    let mut source =
+        ScanSource::read_at(identity, Arc::new(reader.clone()) as Arc<dyn VortexReadAt>);
+    // Aligning a coalesced read's start down can add up to (alignment - 1) bytes, so the payload
+    // window keeps its size.
+    let max_alignment = footer
+        .segment_locations()
+        .iter()
+        .map(|segment| segment.alignment)
+        .max()
+        .unwrap_or_else(Alignment::none);
+    if let Some(config) = &mut source.object.coalesce {
+        let extra = (max_alignment.as_usize() as u64).saturating_sub(1);
+        config.max_size = config.max_size.saturating_add(extra);
+    }
+    source.object.len = file_size;
+    source.with_resident(initial_segments)
 }
 
 #[cfg(test)]

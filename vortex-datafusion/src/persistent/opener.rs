@@ -61,7 +61,6 @@ use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex::layout::scan::v2::partition_row_range;
-use vortex::layout::segments::SegmentSource;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
 use vortex::scalar_fn::builtin::compare::Compare;
@@ -130,12 +129,6 @@ pub(crate) struct VortexOpener {
     /// To save on the overhead of reparsing FlatBuffers and rebuilding the layout tree, we cache
     /// a file reader the first time we read a file generation.
     pub layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
-    /// Shared V2 segment sources keyed by path with their object generation.
-    ///
-    /// Partitions of one file read through one source, so a chunk straddling a partition
-    /// boundary and the file's metadata segments are read once, as they are for V1 through the
-    /// shared layout reader.
-    pub segment_sources: Arc<FileCache<Weak<dyn SegmentSource>>>,
     /// The V2 scan cache each open file's partitions share: its lowered layout, filter and
     /// projection plans, pruned zones and dictionary values, built once per file generation.
     pub scan_caches: Arc<FileCache<WeakScanCache>>,
@@ -287,7 +280,6 @@ impl FileOpener for VortexOpener {
         let unified_file_schema = Arc::clone(self.table_schema.file_schema());
         let limit = self.limit;
         let layout_readers = Arc::clone(&self.layout_readers);
-        let segment_sources = Arc::clone(&self.segment_sources);
         let scan_caches = Arc::clone(&self.scan_caches);
         let natural_splits = Arc::clone(&self.natural_splits);
         let file_schemas = Arc::clone(&self.file_schemas);
@@ -563,9 +555,9 @@ impl FileOpener for VortexOpener {
                 .map(|limit| (limit, Arc::clone(&output_schema)));
             let map_batch = move |chunk| to_record_batch(chunk, &stream_target_field, &session);
             let stream = if scan_v2 {
+                // Partitions of one file share its reads through the session's I/O scheduler, so
+                // a chunk straddling a partition boundary is read once.
                 let mut scan_file = vxf.scan_file();
-                scan_file.segments =
-                    shared_segment_source(&segment_sources, &file.object_meta, scan_file.segments);
                 scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta));
                 let mut builder = V2ScanBuilder::new(vxf.session().clone(), scan_file)
                     .with_projection(scan_projection)
@@ -819,19 +811,6 @@ fn shared_scan_cache(scan_caches: &FileCache<WeakScanCache>, meta: &ObjectMeta) 
         ScanCache::downgrade,
         || Ok::<_, Infallible>(ScanCache::default()),
     )
-    .unwrap_or_else(|e| match e {})
-}
-
-/// Returns the live segment source matching `meta`, or registers `fresh` as that source. Streams
-/// hold a strong reference until they end, so the source expires once no stream references it.
-fn shared_segment_source(
-    segment_sources: &FileCache<Weak<dyn SegmentSource>>,
-    meta: &ObjectMeta,
-    fresh: Arc<dyn SegmentSource>,
-) -> Arc<dyn SegmentSource> {
-    shared_weak_entry(segment_sources, meta, Weak::upgrade, Arc::downgrade, || {
-        Ok::<_, Infallible>(fresh)
-    })
     .unwrap_or_else(|e| match e {})
 }
 
@@ -1279,7 +1258,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
@@ -1745,7 +1723,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
@@ -1842,7 +1819,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
@@ -2030,7 +2006,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
@@ -2100,7 +2075,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
@@ -2321,7 +2295,6 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
-            segment_sources: Default::default(),
             scan_caches: Default::default(),
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
@@ -2797,7 +2770,6 @@ mod tests {
                 .expect("local filesystem store caches");
             assert_eq!(caches.file_schemas.len(), 1);
             if scan_v2 {
-                assert_eq!(caches.segment_sources.len(), 1);
                 assert_eq!(caches.scan_caches.len(), 1);
             } else {
                 assert_eq!(caches.layout_readers.len(), 1);
@@ -2919,16 +2891,6 @@ mod tests {
                 .upgrade()
                 .expect("first layout reader should be alive")
         });
-        let first_segment_source = scan_v2.then(|| {
-            opener
-                .segment_sources
-                .get(&path)
-                .expect("live segment source for first generation")
-                .value()
-                .1
-                .upgrade()
-                .expect("first segment source should be alive")
-        });
 
         let second_size =
             write_arrow_to_vortex(Arc::clone(&object_store), file_path, second).await?;
@@ -2949,17 +2911,6 @@ mod tests {
                 .expect("second layout reader should be alive");
             assert!(!Arc::ptr_eq(&first_reader, &second_reader));
         }
-        if let Some(first_segment_source) = first_segment_source {
-            let second_segment_source = opener
-                .segment_sources
-                .get(&path)
-                .expect("live segment source for second generation")
-                .value()
-                .1
-                .upgrade()
-                .expect("second segment source should be alive");
-            assert!(!Arc::ptr_eq(&first_segment_source, &second_segment_source));
-        }
 
         drop(first_stream);
 
@@ -2975,7 +2926,6 @@ mod tests {
         assert_arrays_eq!(actual_b, expected_b, &mut SESSION.create_execution_ctx());
         assert_eq!(opener.file_schemas.len(), 1);
         if scan_v2 {
-            assert_eq!(opener.segment_sources.len(), 1);
             assert_eq!(opener.scan_caches.len(), 1);
         } else {
             assert_eq!(opener.layout_readers.len(), 1);

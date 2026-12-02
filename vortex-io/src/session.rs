@@ -3,12 +3,14 @@
 
 use std::any::Any;
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use vortex_error::VortexExpect;
 use vortex_session::SessionExt;
 use vortex_session::SessionVar;
 use vortex_session::VortexSession;
 
+use crate::request::IoScheduler;
 use crate::runtime::Handle;
 
 /// Session state for Vortex async runtimes.
@@ -70,3 +72,34 @@ pub trait RuntimeSessionExt: SessionExt {
     }
 }
 impl<S: SessionExt> RuntimeSessionExt for S {}
+
+/// The session's I/O scheduler, shared by every scan of the session so their reads of one object
+/// coalesce and share.
+#[derive(Clone, Debug)]
+pub struct IoSchedulerSession(Arc<IoScheduler>);
+
+impl Default for IoSchedulerSession {
+    fn default() -> Self {
+        Self(IoScheduler::new())
+    }
+}
+
+impl SessionVar for IoSchedulerSession {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Extension trait for the session's I/O scheduler.
+pub trait IoSchedulerSessionExt: SessionExt {
+    /// The session's I/O scheduler, created on first use.
+    fn io_scheduler(&self) -> Arc<IoScheduler> {
+        Arc::clone(&self.get::<IoSchedulerSession>().0)
+    }
+}
+
+impl<S: SessionExt> IoSchedulerSessionExt for S {}

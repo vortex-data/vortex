@@ -85,11 +85,6 @@ pub(crate) struct Completer {
 }
 
 impl Completer {
-    /// Whether every waiter has been dropped.
-    pub(crate) fn is_canceled(&self) -> bool {
-        self.slot.strong_count() == 0
-    }
-
     /// Completes the read, waking every waiter.
     pub(crate) fn complete(mut self, result: VortexResult<BufferHandle>) {
         self.done = true;
@@ -380,7 +375,7 @@ mod tests {
 
     #[test]
     fn dropping_every_waiter_cancels_the_read() {
-        let (shared, completer) = SharedRead::new(None);
+        let (shared, _completer) = SharedRead::new(None);
         let weak = shared.downgrade();
         let mut waiter = shared.clone();
         assert!(
@@ -389,9 +384,8 @@ mod tests {
                 .is_pending()
         );
         drop(shared);
-        assert!(!completer.is_canceled());
+        assert!(weak.upgrade().is_some());
         drop(waiter);
-        assert!(completer.is_canceled());
         assert!(weak.upgrade().is_none());
     }
 
