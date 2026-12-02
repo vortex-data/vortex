@@ -9,18 +9,23 @@ use vortex_io::request::IoConsumer;
 use vortex_io::request::IoRequestId;
 
 use super::*;
+use crate::exec::ExhaustedFlag;
+use crate::exec::RowLimit;
 use crate::execution::planning::tests::scripted;
 use crate::execution::planning::tests::scripted::MorselStep;
 use crate::execution::planning::tests::scripted::RecordingIo;
 use crate::execution::planning::tests::scripted::ScriptedMorsel;
 use crate::execution::planning::tests::scripted::array_of;
 use crate::execution::planning::tests::scripted::scope;
-use crate::planning::driver::Progress;
-use crate::planning::driver::Run;
 use crate::planning::morsel::MorselOutput;
 use crate::planning::planner::Planner;
 use crate::planning::planner::PlannerOutput;
 use crate::planning::planner::State;
+use crate::planning::planner::WorkScope;
+use crate::planning::unit::UnitPlan;
+use crate::planning::unit::WorkRange;
+use crate::planning::work::Work;
+use crate::planning::worker::Worker;
 
 /// Ordered record of batches and of pinned values being dropped.
 #[derive(Clone, Default)]
@@ -181,33 +186,48 @@ fn chunker(liveness: &Liveness, events: &Events) -> Box<dyn Planner> {
     })
 }
 
+/// One unit over `rows`, planned by a planner that can be claimed once.
+struct Scoped(Mutex<Option<(WorkScope, Box<dyn Planner>)>>);
+
+impl UnitPlan for Scoped {
+    fn planner(&self, _unit: u32) -> Option<(WorkScope, Box<dyn Planner>)> {
+        self.0.lock().take()
+    }
+
+    fn weight(&self, _units: Range<u32>) -> u64 {
+        1
+    }
+
+    fn expands(&self) -> bool {
+        false
+    }
+}
+
+/// A worker tracking `liveness` over one unit that `planner` plans over `rows`.
+fn worker(
+    io: &RecordingIo,
+    planner: Box<dyn Planner>,
+    rows: Range<u64>,
+    liveness: &Liveness,
+) -> Worker {
+    let unit = Scoped(Mutex::new(Some((scope(rows), planner))));
+    let range = WorkRange::new(Some(io.object()), Arc::new(unit), 0..1);
+    let work = Work::new(range, ExhaustedFlag::new());
+    Worker::new(work, io.scheduler(), RowLimit::new(None), false).with_liveness(liveness.clone())
+}
+
 #[test]
-fn the_driver_drops_each_chunks_values_once_its_morsel_retires() -> VortexResult<()> {
+fn a_worker_drops_each_chunks_values_once_its_morsel_retires() -> VortexResult<()> {
     let (liveness, events) = (Liveness::new(), Events::default());
     let io = RecordingIo::default();
-    let mut run = Run::new(io.scheduler()).with_step_limit(100);
-    run.admit_with_liveness(
-        chunker(&liveness, &events),
-        scope(0..12),
-        io.object(),
-        liveness.clone(),
-    );
-    loop {
-        match run.advance()? {
-            Progress::Batch(batch) => events.push(format!("batch {:?}", batch.scope.rows)),
-            Progress::RootDone(_) | Progress::Idle => break,
-            Progress::Waiting | Progress::Spawn(..) => unreachable!("no IO and no spawns"),
-        }
+    let mut worker = worker(&io, chunker(&liveness, &events), 0..12, &liveness);
+    while let Some(batch) = io.next(&mut worker) {
+        events.push(format!("batch {}", batch?.len()));
     }
     assert_eq!(
         events.take(),
         [
-            "batch 0..4",
-            "drop 0",
-            "batch 4..8",
-            "drop 1",
-            "batch 8..12",
-            "drop 2"
+            "batch 4", "drop 0", "batch 4", "drop 1", "batch 4", "drop 2"
         ]
     );
     assert_eq!(liveness.pinned(), 0);
@@ -216,19 +236,14 @@ fn the_driver_drops_each_chunks_values_once_its_morsel_retires() -> VortexResult
 }
 
 #[test]
-fn cancelling_a_root_drops_the_values_its_work_held() -> VortexResult<()> {
+fn dropping_a_worker_drops_the_values_its_work_held() -> VortexResult<()> {
     let (liveness, events) = (Liveness::new(), Events::default());
     let io = RecordingIo::default();
-    let mut run = Run::new(io.scheduler()).with_step_limit(100);
-    let root = run.admit_with_liveness(
-        chunker(&liveness, &events),
-        scope(0..12),
-        io.object(),
-        liveness.clone(),
-    );
-    assert!(matches!(run.advance()?, Progress::Batch(_)));
+    let mut worker = worker(&io, chunker(&liveness, &events), 0..12, &liveness);
+    io.next(&mut worker)
+        .vortex_expect("the first chunk's batch")?;
     assert!(events.take().is_empty());
-    run.cancel(root);
+    drop(worker);
     assert_eq!(events.take(), ["drop 0"]);
     assert!(!liveness.is_claimed(&(0..12)));
     Ok(())
@@ -240,14 +255,8 @@ fn a_scan_claim_keeps_values_after_the_work_finishes() -> VortexResult<()> {
     let scan = liveness.claim(0..12);
     assert!(liveness.pin(Lifetime::File, Tracked("dictionary", events.clone())));
     let io = RecordingIo::default();
-    let mut run = Run::new(io.scheduler()).with_step_limit(100);
-    run.admit_with_liveness(
-        chunker(&liveness, &events),
-        scope(0..12),
-        io.object(),
-        liveness.clone(),
-    );
-    while !matches!(run.advance()?, Progress::Idle) {}
+    let mut worker = worker(&io, chunker(&liveness, &events), 0..12, &liveness);
+    drop(io.drain(&mut worker)?);
     assert!(events.take().is_empty());
     drop(scan);
     let mut dropped = events.take();
@@ -282,14 +291,12 @@ impl Planner for Widening {
 #[test]
 fn remaining_rows_outside_the_claim_are_rejected() {
     let io = RecordingIo::default();
-    let mut run = Run::new(io.scheduler()).with_step_limit(100);
-    run.admit_with_liveness(
-        Box::new(Widening),
-        scope(0..8),
-        io.object(),
-        Liveness::new(),
-    );
-    let error = run.advance().err().vortex_expect("widening must fail");
+    let mut worker = worker(&io, Box::new(Widening), 0..8, &Liveness::new());
+    let error = io
+        .next(&mut worker)
+        .vortex_expect("widening ends the stream")
+        .err()
+        .vortex_expect("widening must fail");
     assert!(
         error.to_string().contains("outside its claim"),
         "unexpected error: {error}"

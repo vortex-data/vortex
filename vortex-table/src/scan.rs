@@ -5,8 +5,7 @@
 //! one read, drop the files whose statistics rule the filter out, and run each remaining file's
 //! ordinary scan, in table order.
 //!
-//! Every file is scanned by its own [`ScanDriver`]. TODO: once IO requests carry a source id, a
-//! single plan driver can run all the files' planners together.
+//! Every file is scanned by its own [`ScanDriver`], in pieces that keep the file's row order.
 
 use std::sync::Arc;
 
@@ -71,8 +70,7 @@ impl TableScan {
         self
     }
 
-    /// How many chunks of a file run at once; zero runs them inline. Defaults to the available
-    /// parallelism.
+    /// How many workers scan a file at once, at least one. Defaults to the available parallelism.
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency;
         self

@@ -55,9 +55,11 @@ use crate::source::SegmentId;
 /// A dynamic conjunct keeping at least this fraction of its input rows is considered unselective.
 const UNSELECTIVE_DYNAMIC_SELECTIVITY: f64 = 0.99;
 
-/// Consecutive unselective evaluations, at one dynamic version, after which a scan that may skip
-/// unselective dynamic conjuncts stops evaluating one until its dynamic values change.
-const UNSELECTIVE_DYNAMIC_SPLITS: u32 = 4;
+/// Input rows of consecutive unselective evaluations, at one dynamic version, after which a scan
+/// that may skip unselective dynamic conjuncts stops evaluating one until its dynamic values
+/// change. Counted in rows, so how a scan cuts its rows into batches does not change when a
+/// conjunct switches off.
+const UNSELECTIVE_DYNAMIC_ROWS: u64 = 4 * FILTERED_ROWS_PER_CHUNK as u64;
 
 /// Plans and adaptive conjunct ordering shared by every chunk of a scan.
 pub struct FilterPlans {
@@ -80,25 +82,28 @@ struct Conjunct {
 /// dynamic conjuncts acts on it.
 #[derive(Default)]
 struct DynamicConjunct {
-    /// The dynamic version, and how many consecutive evaluations at it kept almost every row.
-    unselective: Mutex<(u64, u32)>,
+    /// The dynamic version, and how many input rows consecutive evaluations at it have kept
+    /// almost all of.
+    unselective: Mutex<(u64, u64)>,
 }
 
 impl DynamicConjunct {
-    /// Whether the conjunct kept almost every row on its last evaluations at `version`.
+    /// Whether the conjunct kept almost every row of its last [`UNSELECTIVE_DYNAMIC_ROWS`] input
+    /// rows at `version`.
     fn is_unselective(&self, version: u64) -> bool {
-        let (state_version, streak) = *self.unselective.lock();
-        state_version == version && streak >= UNSELECTIVE_DYNAMIC_SPLITS
+        let (state_version, rows) = *self.unselective.lock();
+        state_version == version && rows >= UNSELECTIVE_DYNAMIC_ROWS
     }
 
-    /// Records the selectivity of an evaluation at dynamic `version`.
-    fn report(&self, version: u64, selectivity: f64) {
+    /// Records the selectivity of an evaluation over `rows` input rows at dynamic `version`. A
+    /// selective evaluation resets the run of unselective rows.
+    fn report(&self, version: u64, rows: u64, selectivity: f64) {
         let mut state = self.unselective.lock();
         if state.0 != version {
             *state = (version, 0);
         }
         if selectivity >= UNSELECTIVE_DYNAMIC_SELECTIVITY {
-            state.1 = state.1.saturating_add(1);
+            state.1 = state.1.saturating_add(rows);
         } else {
             state.1 = 0;
         }
@@ -161,6 +166,11 @@ impl FilterPlans {
         self.expression
             .dynamic_updates(conjunct_idx)
             .map(DynamicExprUpdates::version)
+    }
+
+    /// The plan of each conjunct.
+    pub(crate) fn predicates(&self) -> impl Iterator<Item = &PlanRef> {
+        self.conjuncts.iter().map(|conjunct| &conjunct.predicate)
     }
 
     /// The current version of each conjunct's dynamic values, `None` for a static conjunct.
@@ -384,9 +394,10 @@ impl FilterPlanner {
         Ok(false)
     }
 
-    /// Records how selective the finished evaluation was: in the shared order for every
-    /// conjunct, and at its dynamic values for a dynamic one.
-    fn report(&self, evaluation: &Evaluation, selectivity: f64) {
+    /// Records how selective the finished evaluation of `input` rows, keeping `output`, was: in the
+    /// shared order for every conjunct, and at its dynamic values for a dynamic one.
+    fn report(&self, evaluation: &Evaluation, input: usize, output: usize) {
+        let selectivity = output as f64 / input as f64;
         self.filter
             .expression
             .report_selectivity(evaluation.conjunct, selectivity);
@@ -394,7 +405,7 @@ impl FilterPlanner {
             &self.filter.conjuncts[evaluation.conjunct].dynamic,
             evaluation.version,
         ) {
-            dynamic.report(version, selectivity);
+            dynamic.report(version, input as u64, selectivity);
         }
     }
 }
@@ -523,7 +534,7 @@ impl Planner for FilterPlanner {
                 conjunct = evaluation.conjunct,
                 "v2 filter conjunct evaluated"
             );
-            self.report(&evaluation, output as f64 / input as f64);
+            self.report(&evaluation, input, output);
             self.pieces.clear();
             if output == 0 {
                 self.selected = None;
@@ -544,29 +555,47 @@ impl Planner for FilterPlanner {
 #[cfg(test)]
 mod tests {
     use super::DynamicConjunct;
-    use super::UNSELECTIVE_DYNAMIC_SPLITS;
+    use super::UNSELECTIVE_DYNAMIC_ROWS;
+
+    /// Rows of one evaluation in these tests: a quarter of the threshold.
+    const BATCH: u64 = UNSELECTIVE_DYNAMIC_ROWS / 4;
 
     #[test]
     fn becomes_unselective_after_streak_until_version_changes() {
         let conjunct = DynamicConjunct::default();
-        for _ in 0..UNSELECTIVE_DYNAMIC_SPLITS {
+        for _ in 0..4 {
             assert!(!conjunct.is_unselective(1));
-            conjunct.report(1, 1.0);
+            conjunct.report(1, BATCH, 1.0);
         }
         assert!(conjunct.is_unselective(1));
         assert!(!conjunct.is_unselective(2));
-        conjunct.report(2, 1.0);
+        conjunct.report(2, BATCH, 1.0);
         assert!(!conjunct.is_unselective(2));
     }
 
     #[test]
     fn selective_evaluation_resets_unselective_streak() {
         let conjunct = DynamicConjunct::default();
-        for _ in 1..UNSELECTIVE_DYNAMIC_SPLITS {
-            conjunct.report(1, 1.0);
+        for _ in 1..4 {
+            conjunct.report(1, BATCH, 1.0);
         }
-        conjunct.report(1, 0.5);
-        conjunct.report(1, 1.0);
+        conjunct.report(1, BATCH, 0.5);
+        conjunct.report(1, BATCH, 1.0);
         assert!(!conjunct.is_unselective(1));
+    }
+
+    /// Many small evaluations make a conjunct unselective only once their rows reach the
+    /// threshold.
+    #[test]
+    fn small_evaluations_count_their_rows() {
+        let conjunct = DynamicConjunct::default();
+        let small = 1_000;
+        for _ in 0..UNSELECTIVE_DYNAMIC_ROWS / small {
+            assert!(!conjunct.is_unselective(1));
+            conjunct.report(1, small, 1.0);
+        }
+        assert!(!conjunct.is_unselective(1));
+        conjunct.report(1, small, 1.0);
+        assert!(conjunct.is_unselective(1));
     }
 }

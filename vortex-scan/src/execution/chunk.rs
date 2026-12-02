@@ -1,29 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Cuts a scan's rows into chunks and plans each one.
+//! Cuts a part's rows into chunks.
 
-use std::iter::StepBy;
 use std::ops::Range;
-use std::ops::RangeInclusive;
-use std::sync::Arc;
 
-use vortex_array::buffer::BufferHandle;
-use vortex_error::VortexResult;
-use vortex_io::request::IoConsumer;
-use vortex_io::request::IoRequestId;
-use vortex_mask::Mask;
-
-use super::PreparedScan;
 use super::SegmentLocation;
-use super::SelectedRows;
-use super::prune::DynamicPrunePlanner;
-use super::selection::select_chunk;
-use crate::planning::planner::Planner;
-use crate::planning::planner::PlannerOutput;
-use crate::planning::planner::State;
-use crate::planning::planner::WorkScope;
-use crate::selection::Selection;
 
 /// The row grid every chunk boundary lies on.
 pub(crate) const ROW_BLOCK_SIZE: usize = 8192;
@@ -64,144 +46,84 @@ pub(crate) fn row_chunks(rows: Range<u64>, rows_per_chunk: usize) -> Vec<Range<u
 
 /// Fixed chunk boundaries clipped to `rows`, joining edge chunks under half of `rows_per_chunk`
 /// to their neighbour. Produced lazily so a huge declared row count does not allocate up front.
-pub(crate) fn scan_chunks(rows: Range<u64>, rows_per_chunk: usize) -> ScanChunks {
-    let step = rows_per_chunk as u64;
-    let half = step / 2;
-    // Interior grid cuts strictly inside `rows`; dropping outer ones joins short edge chunks.
-    let mut first = (rows.start / step)
-        .checked_add(1)
-        .and_then(|block| block.checked_mul(step))
-        .unwrap_or(u64::MAX);
-    let mut last = rows.end.saturating_sub(1) / step * step;
-    if first <= last && rows.end - last < half {
-        last -= step;
-    }
-    if first <= last && first - rows.start < half {
-        first = first.saturating_add(step);
-    }
-    ScanChunks {
-        next: rows.start,
-        end: rows.end,
-        cuts: (first..=last).step_by(rows_per_chunk),
-    }
-}
-
-pub(crate) struct ScanChunks {
-    next: u64,
-    end: u64,
-    cuts: StepBy<RangeInclusive<u64>>,
-}
-
-impl ScanChunks {
-    fn is_empty(&self) -> bool {
-        self.next >= self.end
-    }
-}
-
-impl Iterator for ScanChunks {
-    type Item = Range<u64>;
-
-    fn next(&mut self) -> Option<Range<u64>> {
-        if self.is_empty() {
-            return None;
-        }
-        let end = self.cuts.next().unwrap_or(self.end);
-        let chunk = self.next..end;
-        self.next = end;
-        Some(chunk)
-    }
-}
-
-/// Emits one planner per chunk of a scan's rows, in row order, each spawned as independent so
-/// the driver may run it beside the others. A chunk none of whose rows is selected and kept is
-/// never planned.
-///
-/// A chunk is first pruned again, by a `DynamicPrunePlanner`, when a dynamic conjunct with a
-/// pruning plan changed its values since the chunk planner was made, which is after the scan's
-/// own pruning finished. Otherwise the chunk goes straight to its conjuncts or its projection.
-pub struct ChunkPlanner {
-    scan: Arc<PreparedScan>,
+#[cfg(test)]
+pub(crate) fn scan_chunks(
     rows: Range<u64>,
-    chunks: ScanChunks,
-    selection: Selection,
-    /// The rows zone pruning kept, over `rows`, or `None` when nothing was pruned.
-    kept: Option<Mask>,
-    /// The dynamic versions of the filter's conjuncts when this planner was made, when a dynamic
-    /// conjunct has a pruning plan.
-    dynamic_versions: Option<Vec<Option<u64>>>,
+    rows_per_chunk: usize,
+) -> impl Iterator<Item = Range<u64>> {
+    let grid = ChunkGrid::new(rows, rows_per_chunk);
+    (0..grid.len()).map(move |chunk| grid.chunk(chunk))
 }
 
-impl ChunkPlanner {
-    /// The planner of the chunks of `rows`, planning only what `selection` and `kept`, the rows
-    /// zone pruning left over `rows`, leave something of.
-    pub fn new(
-        scan: Arc<PreparedScan>,
-        rows: Range<u64>,
-        selection: Selection,
-        kept: Option<Mask>,
-    ) -> Self {
-        let chunks = scan_chunks(rows.clone(), scan.chunk_rows);
-        let dynamic_versions = scan
-            .filter
-            .as_ref()
-            .filter(|filter| filter.has_dynamic_pruning())
-            .map(|filter| filter.dynamic_versions());
-        Self {
-            scan,
-            rows,
-            chunks,
-            selection,
-            kept,
-            dynamic_versions,
-        }
-    }
+/// The chunks of a range of rows, by index: cut on a fixed grid, with edge chunks under half a
+/// grid step joined to their neighbour. Holds no per-chunk state.
+#[derive(Clone, Debug)]
+pub(crate) struct ChunkGrid {
+    rows: Range<u64>,
+    step: u64,
+    /// The first interior cut.
+    first: u64,
+    /// The interior cuts.
+    cuts: u64,
+}
 
-    /// The planner of a chunk's selected rows: pruning them again first when a dynamic
-    /// conjunct's values changed since this planner was made.
-    fn chunk_planner(&self, selected: SelectedRows) -> Box<dyn Planner> {
-        let moved = match (&self.scan.filter, &self.dynamic_versions) {
-            (Some(filter), Some(versions)) => {
-                filter.moved_dynamic_pruning(versions, self.scan.skip_unselective_dynamic)
-            }
-            _ => Vec::new(),
+impl ChunkGrid {
+    /// The chunks of `rows` on a grid of `rows_per_chunk`.
+    pub(crate) fn new(rows: Range<u64>, rows_per_chunk: usize) -> Self {
+        let step = rows_per_chunk as u64;
+        let half = step / 2;
+        // Interior grid cuts strictly inside `rows`; dropping outer ones joins short edge chunks.
+        let mut first = (rows.start / step)
+            .checked_add(1)
+            .and_then(|block| block.checked_mul(step))
+            .unwrap_or(u64::MAX);
+        let mut last = rows.end.saturating_sub(1) / step * step;
+        if first <= last && rows.end - last < half {
+            last -= step;
+        }
+        if first <= last && first - rows.start < half {
+            first = first.saturating_add(step);
+        }
+        let cuts = if rows.is_empty() || first > last {
+            0
+        } else {
+            (last - first) / step + 1
         };
-        if moved.is_empty() {
-            self.scan.split_planner(selected)
-        } else {
-            Box::new(DynamicPrunePlanner::new(
-                Arc::clone(&self.scan),
-                selected,
-                moved,
-            ))
-        }
-    }
-}
-
-impl IoConsumer for ChunkPlanner {
-    fn set_io_result(&mut self, _request: IoRequestId, _result: BufferHandle) {}
-}
-
-impl Planner for ChunkPlanner {
-    fn state(&self) -> State {
-        if self.chunks.is_empty() {
-            State::Done
-        } else {
-            State::NeedsCompute
+        Self {
+            rows,
+            step,
+            first,
+            cuts,
         }
     }
 
-    fn compute(&mut self) -> VortexResult<PlannerOutput> {
-        while let Some(chunk) = self.chunks.next() {
-            let scope = WorkScope {
-                file_ordinal: 0,
-                rows: chunk,
-            };
-            let kept = self.kept.as_ref().map(|kept| (kept, self.rows.start));
-            if let Some(selected) = select_chunk(scope, &self.selection, kept) {
-                let scope = selected.scope.clone();
-                return Ok(PlannerOutput::Spawn(scope, self.chunk_planner(selected)));
-            }
+    /// The number of chunks.
+    pub(crate) fn len(&self) -> u64 {
+        if self.rows.is_empty() {
+            0
+        } else {
+            self.cuts + 1
         }
-        Ok(PlannerOutput::Done)
+    }
+
+    /// The rows of chunk `index`, which is less than [`len`](Self::len).
+    pub(crate) fn chunk(&self, index: u64) -> Range<u64> {
+        let cut = |cut: u64| self.first + cut * self.step;
+        let start = if index == 0 {
+            self.rows.start
+        } else {
+            cut(index - 1)
+        };
+        let end = if index == self.cuts {
+            self.rows.end
+        } else {
+            cut(index)
+        };
+        start..end
+    }
+
+    /// The rows of chunks `chunks`, which is not empty.
+    pub(crate) fn span(&self, chunks: Range<u64>) -> Range<u64> {
+        self.chunk(chunks.start).start..self.chunk(chunks.end - 1).end
     }
 }

@@ -24,10 +24,14 @@ use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::lit;
 use vortex_expr::root;
+use vortex_io::runtime::IoStream;
 use vortex_io::session::RuntimeSessionExt;
 
 use super::*;
-use crate::execution::driver::ScanDriver;
+use crate::DataSourceScan;
+use crate::PlanScan;
+use crate::execution::MAX_ROWS_PER_CHUNK;
+use crate::execution::pipeline::synthetic::RowSource;
 use crate::plan::LazyPlanRef;
 use crate::row_idx::row_idx;
 use crate::source::ScanSource;
@@ -68,8 +72,12 @@ async fn builder_dtype_tracks_projection_and_row_range_clamps_inverted_bounds() 
         .with_row_offset(42)
         .with_row_indices(StrictSortedBuffer::try_new(Buffer::from(vec![1u64, 4]))?);
     assert_eq!(nonempty.dtype(), row_idx_proj.dtype());
-    let batches: Vec<_> = ScanDriver::new(session.handle(), 1, true)
-        .run(nonempty)
+    let prepared = nonempty.prepare()?;
+    let scheduler = Arc::clone(prepared.scheduler());
+    let stream = Box::new(PlanScan::prepared(prepared)?.with_ordered(true))
+        .open()?
+        .stream();
+    let batches: Vec<_> = IoStream::new(stream, scheduler, session.handle())
         .try_collect()
         .await?;
     let actual = ChunkedArray::try_new(batches, row_idx_proj.dtype().clone())?.into_array();
@@ -203,5 +211,32 @@ fn unfiltered_chunk_rows_scales_only_for_identity_projection() -> VortexResult<(
         .with_projection(get_item("ints", root()).bind(&dtype)?)
         .prepare()?;
     assert_eq!(projected.chunk_rows, MAX_ROWS_PER_CHUNK);
+    Ok(())
+}
+
+/// A scan's parts and chunks are numbered, not listed, so a huge declared row count opens and
+/// returns its first chunk without allocating per-chunk state.
+#[tokio::test]
+async fn huge_row_count_plans_chunks_lazily() -> VortexResult<()> {
+    let plan = RowSource::plan(u64::MAX, Vec::new(), None, false);
+    let session = SESSION.clone().with_tokio();
+    let scan = ScanBuilder::new(
+        session.clone(),
+        ScanInput {
+            dtype: plan.dtype().clone(),
+            root: LazyPlanRef::ready(plan),
+            source: ScanSource::segments(Arc::new(NoSegments), &[]),
+            locations: Arc::new([]),
+            cache: None,
+        },
+    )
+    .prepare()?;
+    let scheduler = Arc::clone(scan.scheduler());
+    let stream = Box::new(PlanScan::prepared(scan)?).open()?.stream();
+    let first = IoStream::new(stream, scheduler, session.handle())
+        .try_next()
+        .await?
+        .ok_or_else(|| vortex_err!("expected a first chunk"))?;
+    assert_eq!(first.len(), MAX_ROWS_PER_CHUNK);
     Ok(())
 }

@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
 
+use futures::TryStreamExt;
 use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
@@ -44,26 +45,30 @@ use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_functions::expr::dynamic;
 use vortex_io::request::IoIntent;
-use vortex_io::runtime::ReadDispatcher;
+use vortex_io::runtime::IoStream;
 use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use crate::exec::ExhaustedFlag;
+use crate::exec::RowLimit;
 use crate::execution::SegmentLocation;
+use crate::execution::parts::ChunksPlan;
+use crate::execution::parts::parts_over;
 use crate::execution::row_chunks;
 use crate::execution::scan_chunks;
 use crate::execution::*;
 use crate::plan::ConcatPlan;
 use crate::plan::PlanRef;
 use crate::plan::ZonedPlan;
-use crate::planning::driver::Batch;
-use crate::planning::driver::Progress;
-use crate::planning::driver::Run;
 use crate::planning::planner::Planner;
 use crate::planning::planner::PlannerOutput;
 use crate::planning::planner::State;
-use crate::planning::planner::WorkScope;
+use crate::planning::tests::scripted::ScriptedUnits;
+use crate::planning::unit::WorkRange;
+use crate::planning::work::Work;
+use crate::planning::worker::Worker;
 use crate::prepare::ScanBuilder;
 use crate::prepare::filtered_rows_per_chunk;
 use crate::row_idx::row_idx;
@@ -200,76 +205,31 @@ fn table_chunk(start: usize) -> VortexResult<ArrayRef> {
     .into_array())
 }
 
-/// Composes a scan's planners the way an engine does: the pruning plans first when there is a filter,
-/// continuing into the chunks of the rows they keep.
-fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Planner> {
-    let chunks = {
-        let scan = Arc::clone(scan);
-        let rows = rows.clone();
-        move |kept: Option<Mask>| -> Box<dyn Planner> {
-            let selection = scan.selection().clone();
-            Box::new(ChunkPlanner::new(scan, rows, selection, kept))
-        }
-    };
-    if scan.filter().is_some() {
-        Box::new(PrunePlanner::new(Arc::clone(scan), rows, Box::new(chunks)))
-    } else {
-        chunks(None)
-    }
+/// Runs `range` on one worker, returning its batches in row order.
+async fn drive(scan: &Arc<PreparedScan>, range: WorkRange) -> VortexResult<Vec<ArrayRef>> {
+    let work = Work::new(range, ExhaustedFlag::new());
+    let worker = Worker::new(work, scan.scheduler(), RowLimit::new(None), true);
+    IoStream::new(
+        worker,
+        Arc::clone(scan.scheduler()),
+        TokioRuntime::current(),
+    )
+    .try_collect()
+    .await
 }
 
-/// Performs the reads `run` waits for on the current runtime, then waits for one to complete.
-async fn wait(run: &mut Run, reads: &ReadDispatcher) -> VortexResult<()> {
-    reads.dispatch();
-    std::future::poll_fn(|cx| run.poll_completion(cx)).await
+/// A range of one unit whose planner is `planner`, reading `scan`'s object.
+fn one_planner(scan: &Arc<PreparedScan>, planner: Box<dyn Planner>) -> WorkRange {
+    WorkRange::new(
+        Some(scan.object()),
+        Arc::new(ScriptedUnits::new(vec![planner])),
+        0..1,
+    )
 }
 
-/// Runs `rows` of a prepared scan on one planning run, every spawned chunk admitted to it, and
-/// returns its batches in row order, each with the rows it stands for.
-async fn run_batches(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Vec<Batch>> {
-    run_planner(scan, compose(scan, rows.clone()), rows).await
-}
-
-/// Runs `planner` over `rows` of a prepared scan on one planning run, every spawned chunk
-/// admitted to it, and returns its batches in row order.
-async fn run_planner(
-    scan: &Arc<PreparedScan>,
-    planner: Box<dyn Planner>,
-    rows: Range<u64>,
-) -> VortexResult<Vec<Batch>> {
-    let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), TokioRuntime::current());
-    let mut run = Run::new(scan.scheduler());
-    run.admit(
-        planner,
-        WorkScope {
-            file_ordinal: 0,
-            rows,
-        },
-        scan.object(),
-    );
-    let mut batches = Vec::new();
-    loop {
-        match run.advance()? {
-            Progress::Batch(batch) => batches.push(batch),
-            Progress::Spawn(scope, chunk) => {
-                run.admit(chunk, scope, scan.object());
-            }
-            Progress::RootDone(_) if run.live_roots() > 0 => {}
-            Progress::RootDone(_) | Progress::Idle => break,
-            Progress::Waiting => wait(&mut run, &reads).await?,
-        }
-    }
-    batches.sort_by_key(|batch| batch.scope.rows.start);
-    Ok(batches)
-}
-
-/// Runs `rows` of a prepared scan and returns its arrays.
+/// Runs `rows` of a prepared scan, part by part, and returns its arrays in row order.
 async fn run_rows(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Vec<ArrayRef>> {
-    Ok(run_batches(scan, rows)
-        .await?
-        .into_iter()
-        .map(|batch| batch.array)
-        .collect())
+    drive(scan, parts_over(Arc::clone(scan), rows)?).await
 }
 
 /// Prepares and runs a whole scan, returning its arrays.
@@ -649,17 +609,12 @@ async fn selected_split_scope_is_bounded_before_projection() -> VortexResult<()>
             .with_row_indices(StrictSortedBuffer::try_new(Buffer::from(vec![7, 2001]))?)
             .prepare()?,
     );
-    let mut chunks = ChunkPlanner::new(
-        Arc::clone(&scan),
-        scan.rows().clone(),
-        scan.selection().clone(),
-        None,
-    );
-    let PlannerOutput::Spawn(scope, _) = chunks.compute()? else {
+    let chunks = ChunksPlan::range(Arc::clone(&scan), scan.rows().clone(), None);
+    assert_eq!(chunks.len(), 1);
+    let Some((scope, _)) = chunks.plan.planner(0) else {
         vortex_bail!("the selected rows were not planned");
     };
     assert_eq!(scope.rows, 7..2002);
-    assert!(matches!(chunks.compute()?, PlannerOutput::Done));
     Ok(())
 }
 
@@ -716,54 +671,32 @@ async fn pruned_rows_get_no_chunk(
             ))
             .prepare()?,
     );
-    let batches = run_batches(&scan, scan.rows().clone()).await?;
+    let batches = run_rows(&scan, scan.rows().clone()).await?;
     assert_eq!(
-        batches
-            .iter()
-            .map(|batch| batch.scope.rows.clone())
-            .collect::<Vec<_>>(),
-        expected.into_iter().collect::<Vec<_>>()
+        batches.iter().map(|batch| batch.len()).collect::<Vec<_>>(),
+        expected
+            .into_iter()
+            .map(|rows| usize::try_from(rows.end - rows.start))
+            .collect::<Result<Vec<_>, _>>()?
     );
     Ok(())
 }
 
 /// Runs only the pruning plans of `scan` over `rows`, returning the rows they kept.
 async fn prune(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Option<Mask>> {
-    let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), TokioRuntime::current());
     let kept = Arc::new(parking_lot::Mutex::new(None));
     let next = {
-        let scan = Arc::clone(scan);
         let kept = Arc::clone(&kept);
-        move |rows_kept: Option<Mask>| -> Box<dyn Planner> {
+        move |rows_kept: Option<Mask>| {
             *kept.lock() = rows_kept;
-            let selection = scan.selection().clone();
-            Box::new(ChunkPlanner::new(scan, 0..0, selection, None))
+            Ok(PlannerOutput::Done)
         }
     };
-    let mut run = Run::new(scan.scheduler());
-    run.admit(
-        Box::new(PrunePlanner::new(
-            Arc::clone(scan),
-            rows.clone(),
-            Box::new(next),
-        )),
-        WorkScope {
-            file_ordinal: 0,
-            rows,
-        },
-        scan.object(),
-    );
-    loop {
-        match run.advance()? {
-            Progress::Batch(_) => vortex_bail!("pruning alone produced a batch"),
-            Progress::Spawn(scope, planner) => {
-                run.admit(planner, scope, scan.object());
-            }
-            Progress::RootDone(_) if run.live_roots() > 0 => {}
-            Progress::RootDone(_) | Progress::Idle => return Ok(kept.lock().take()),
-            Progress::Waiting => wait(&mut run, &reads).await?,
-        }
+    let planner = Box::new(PrunePlanner::new(Arc::clone(scan), rows, Box::new(next)));
+    if !drive(scan, one_planner(scan, planner)).await?.is_empty() {
+        vortex_bail!("pruning alone produced a batch");
     }
+    Ok(kept.lock().take())
 }
 
 /// A scan whose filter is `ints > bound`, a dynamic comparison, over `chunks` table chunks whose
@@ -856,9 +789,10 @@ async fn strings_scan(
     Ok((scan, rows, counted.requests() - before))
 }
 
-/// A dynamic conjunct that keeps every row on enough chunks is switched off: later scans neither
-/// prune its zones nor read its column, so they read no more than an unfiltered scan. A new dynamic
-/// value switches it back on. Without the opt-in it keeps being evaluated.
+/// A dynamic conjunct that keeps every row it evaluates for long enough is switched off: later
+/// scans still prove its zones but no longer read its column, so they read no more than an
+/// unfiltered scan. A new dynamic value switches it back on. Without the opt-in it keeps being
+/// evaluated.
 #[rstest]
 #[case::opted_in(true)]
 #[case::default(false)]
@@ -866,7 +800,7 @@ async fn strings_scan(
 async fn unselective_dynamic_conjuncts_switch_off_until_their_value_changes(
     #[case] skip: bool,
 ) -> VortexResult<()> {
-    // Five filtered chunks per scan.
+    // 600,000 rows, more than the unselective run, in 1,000-row column chunks.
     const TABLE_CHUNKS: usize = 600;
     let session = new_session().with_tokio();
     let (segments, layout) = source_chunks(&session, Strategy::ZonedTable, TABLE_CHUNKS).await?;
@@ -931,7 +865,9 @@ async fn unselective_dynamic_conjuncts_switch_off_until_their_value_changes(
     }
 
     // A tightened bound is a new dynamic value, so the conjunct is evaluated again. It now
-    // rejects half the rows, so it stays switched on.
+    // rejects half the rows, so it stays switched on: its zones prune the first half, and the
+    // 300,000 rows it then keeps fall short of the unselective run, although the fixture's
+    // 1,000-row column chunks cut them into dozens of small parts, each evaluated on its own.
     bound.store(299_999, Ordering::Relaxed);
     let (scan, rows, _) =
         strings_scan(&session, &counted, &layout, shared, Some(&filter), skip).await?;
@@ -941,39 +877,27 @@ async fn unselective_dynamic_conjuncts_switch_off_until_their_value_changes(
     Ok(())
 }
 
-/// A chunk prunes again with a dynamic conjunct whose value changed after its scan was pruned,
+/// A chunk prunes again with a dynamic conjunct whose value changed after its part was pruned,
 /// so the chunks' rows the new value excludes are never read. Without a change, the chunks
 /// evaluate the conjunct over all their rows instead.
 #[tokio::test]
 async fn chunks_prune_again_when_a_dynamic_value_changes() -> VortexResult<()> {
     const TABLE_CHUNKS: usize = 200;
     const BOUND: i32 = 190_999;
-    let count = |batches: &[Batch]| batches.iter().map(|batch| batch.array.len()).sum::<usize>();
+    let count = |arrays: &[ArrayRef]| arrays.iter().map(|array| array.len()).sum::<usize>();
 
-    // The chunk planner is made before the bound tightens, as after a scan's pruning that kept
+    // The chunks plan is made before the bound tightens, as after a part's pruning that kept
     // every row.
     let bound = Arc::new(AtomicI32::new(-1));
     let (scan, changed) = dynamic_scan(TABLE_CHUNKS, &bound).await?;
-    let rows = scan.rows().clone();
-    let chunks = ChunkPlanner::new(
-        Arc::clone(&scan),
-        rows.clone(),
-        scan.selection().clone(),
-        None,
-    );
+    let chunks = ChunksPlan::range(Arc::clone(&scan), scan.rows().clone(), None);
     bound.store(BOUND, Ordering::Relaxed);
-    let pruned_again = run_planner(&scan, Box::new(chunks), rows).await?;
+    let pruned_again = drive(&scan, chunks).await?;
 
-    // The chunk planner is made after the bound tightened.
+    // The chunks plan is made after the bound tightened.
     let (scan, unchanged) = dynamic_scan(TABLE_CHUNKS, &bound).await?;
-    let rows = scan.rows().clone();
-    let chunks = ChunkPlanner::new(
-        Arc::clone(&scan),
-        rows.clone(),
-        scan.selection().clone(),
-        None,
-    );
-    let evaluated = run_planner(&scan, Box::new(chunks), rows).await?;
+    let chunks = ChunksPlan::range(Arc::clone(&scan), scan.rows().clone(), None);
+    let evaluated = drive(&scan, chunks).await?;
 
     let kept = TABLE_CHUNKS * CHUNK_ROWS - (BOUND as usize + 1);
     assert_eq!(count(&pruned_again), kept);
@@ -984,6 +908,75 @@ async fn chunks_prune_again_when_a_dynamic_value_changes() -> VortexResult<()> {
         changed.requests(),
         unchanged.requests()
     );
+    Ok(())
+}
+
+/// Parts claimed while a dynamic conjunct is switched off still honour a bound that tightens
+/// before they run: they read only zone maps, never their data.
+#[tokio::test]
+async fn tightened_dynamic_conjunct_prunes_parts_claimed_while_switched_off() -> VortexResult<()> {
+    const TABLE_CHUNKS: usize = 1200;
+    const HALF: u64 = (TABLE_CHUNKS * CHUNK_ROWS / 2) as u64;
+    let session = new_session().with_tokio();
+    let (segments, layout) = source_chunks(&session, Strategy::ZonedTable, TABLE_CHUNKS).await?;
+    let mut file = scan_input(&segments, &layout)?;
+    file.cache = Some(ScanCache::with_retained_bytes(0));
+    let bound = Arc::new(AtomicI32::new(-1));
+    let ints = get_item("ints", root());
+    let filter = {
+        let bound = Arc::clone(&bound);
+        dynamic(
+            CompareOperator::Gt,
+            move || Some(bound.load(Ordering::Relaxed).into()),
+            ints.return_dtype(layout.dtype())?,
+            true,
+            ints,
+        )
+    };
+    let scan = Arc::new(
+        ScanBuilder::new(session.clone(), file)
+            .with_projection(get_item("strings", root()).bind(layout.dtype())?)
+            .with_some_filter(Some(filter.bind(layout.dtype())?))
+            .with_skip_unselective_dynamic(true)
+            .prepare()?,
+    );
+    let plans = scan.filter().expect("the scan has a filter");
+
+    // The first half keeps every row, which switches the conjunct's row-level evaluation off.
+    let rows: usize = run_rows(&scan, 0..HALF)
+        .await?
+        .iter()
+        .map(|array| array.len())
+        .sum();
+    assert_eq!(rows, usize::try_from(HALF)?);
+    assert!(plans.is_unselective(0));
+
+    // Claim every part of the second half while the conjunct is switched off, then tighten it
+    // past every remaining row before any of those parts runs.
+    let second = parts_over(Arc::clone(&scan), HALF..2 * HALF)?;
+    let planners: Vec<_> = second
+        .units
+        .clone()
+        .filter_map(|unit| second.plan.planner(unit).map(|(_, planner)| planner))
+        .collect();
+    let parts = u32::try_from(planners.len())?;
+    bound.store(i32::try_from(2 * HALF)?, Ordering::Relaxed);
+    assert!(!plans.is_unselective(0));
+
+    let before = segments.requests();
+    let rows = drive(
+        &scan,
+        WorkRange::new(
+            Some(scan.object()),
+            Arc::new(ScriptedUnits::new(planners)),
+            0..parts,
+        ),
+    )
+    .await?;
+    assert!(rows.iter().all(|array| array.is_empty()));
+    // Only zone maps are read: no part reads its filtered or projected column.
+    let reads = segments.requests() - before;
+    assert!(reads <= 1, "{reads} reads over {parts} parts");
     Ok(())
 }
 
@@ -1029,7 +1022,9 @@ async fn shared_cache_prunes_zones_once() -> VortexResult<()> {
 #[tokio::test]
 async fn strict_and_permissive_scans_share_filter_plans() -> VortexResult<()> {
     let session = new_session().with_tokio();
-    let (segments, layout) = source(&session, Strategy::ZonedTable).await?;
+    // More rows than the unselective run, so one permissive scan switches the conjunct off.
+    const TABLE_CHUNKS: usize = 600;
+    let (segments, layout) = source_chunks(&session, Strategy::ZonedTable, TABLE_CHUNKS).await?;
     let cache = ScanCache::default();
     let mut file = scan_input(&segments, &layout)?;
     file.cache = Some(cache.clone());
@@ -1070,7 +1065,7 @@ async fn strict_and_permissive_scans_share_filter_plans() -> VortexResult<()> {
         .iter()
         .map(|array| array.len())
         .sum();
-    assert_eq!(rows, CHUNK_ROWS * CHUNKS - 1);
+    assert_eq!(rows, CHUNK_ROWS * TABLE_CHUNKS - 1);
 
     // Another permissive scan hits the same warm plan and sees the unselective state.
     let hint_again = ScanBuilder::new(session, file)
@@ -1298,34 +1293,15 @@ async fn all_pruned_first_conjunct_short_circuits_second_conjunct_and_continuati
 
     let called = Arc::new(AtomicBool::new(false));
     let next = {
-        let scan = Arc::clone(&scan);
         let called = Arc::clone(&called);
-        move |_mask: Option<Mask>| -> Box<dyn Planner> {
+        move |_mask: Option<Mask>| {
             called.store(true, Ordering::SeqCst);
-            let selection = scan.selection().clone();
-            Box::new(ChunkPlanner::new(scan, 0..0, selection, None))
+            Ok(PlannerOutput::Done)
         }
     };
-    let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), TokioRuntime::current());
-    let mut run = Run::new(scan.scheduler());
-    run.admit(
-        Box::new(PrunePlanner::new(Arc::clone(&scan), 0..16, Box::new(next))),
-        WorkScope {
-            file_ordinal: 0,
-            rows: 0..16,
-        },
-        scan.object(),
-    );
-    loop {
-        match run.advance()? {
-            Progress::Batch(_) => vortex_bail!("pruning alone produced a batch"),
-            Progress::Spawn(scope, planner) => {
-                run.admit(planner, scope, scan.object());
-            }
-            Progress::RootDone(_) if run.live_roots() > 0 => {}
-            Progress::RootDone(_) | Progress::Idle => break,
-            Progress::Waiting => wait(&mut run, &reads).await?,
-        }
+    let planner = Box::new(PrunePlanner::new(Arc::clone(&scan), 0..16, Box::new(next)));
+    if !drive(&scan, one_planner(&scan, planner)).await?.is_empty() {
+        vortex_bail!("pruning alone produced a batch");
     }
     assert!(
         !called.load(Ordering::SeqCst),
@@ -1341,20 +1317,17 @@ fn prune_planner_handles_unprunable_scans_and_prefetches_all_zone_maps() -> Vort
         zoned_two_column_scan(Some(gt(get_item("a", root()), lit(5i32))), false, None)?;
     let kept = Arc::new(parking_lot::Mutex::new(Some(Mask::new_true(0))));
     let next = {
-        let scan = Arc::clone(&unprunable);
         let kept = Arc::clone(&kept);
         Box::new(move |mask| {
             *kept.lock() = mask;
-            let selection = scan.selection().clone();
-            Box::new(ChunkPlanner::new(scan, 0..0, selection, None)) as Box<dyn Planner>
+            Ok(PlannerOutput::Continue)
         })
     };
     let mut planner = PrunePlanner::new(Arc::clone(&unprunable), 0..16, next);
     assert_eq!(planner.state(), State::NeedsCompute);
-    let PlannerOutput::Planner(scope, _) = planner.compute()? else {
+    let PlannerOutput::Continue = planner.compute()? else {
         vortex_bail!("unprunable filter must continue immediately to next planner");
     };
-    assert_eq!(scope.rows, 0..16);
     assert!(kept.lock().is_none());
     assert_eq!(store.requests(), 0);
 

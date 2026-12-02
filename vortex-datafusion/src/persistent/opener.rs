@@ -55,6 +55,7 @@ use vortex::expr::transform::replace;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
 use vortex::io::InstrumentedReadAt;
+use vortex::io::runtime::IoStream;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutReader;
 use vortex::layout::scan::metrics::ScanMetrics;
@@ -67,8 +68,8 @@ use vortex::scalar_fn::builtin::compare::Compare;
 use vortex::scalar_fn::builtin::get_item::GetItem;
 use vortex::scalar_fn::builtin::literal::Literal;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
-use vortex::scan::execution::driver::ChunkBudget;
-use vortex::scan::execution::driver::ScanDriver;
+use vortex::scan::DataSourceScan;
+use vortex::scan::PlanScan;
 use vortex::scan::prepare::ScanCache;
 use vortex::scan::prepare::WeakScanCache;
 use vortex::session::VortexSession;
@@ -147,11 +148,10 @@ pub(crate) struct VortexOpener {
     pub file_metadata_cache: Option<Arc<FileMetadataCache>>,
     /// Whether to enable expression pushdown into the underlying Vortex scan.
     pub projection_pushdown: bool,
+    /// The V1 scan's concurrent row splits per file. The V2 scan ignores it: each DataFusion
+    /// partition is one scan worker.
     pub scan_concurrency: Option<usize>,
     pub scan_v2: bool,
-    /// The chunks in flight that the V2 scans of all partitions share, unless `scan_concurrency`
-    /// bounds each file's scan instead.
-    pub chunk_budget: ChunkBudget,
 }
 
 /// Identifies a dynamic filter of a scan's predicate by its allocation, which the predicate keeps
@@ -285,7 +285,6 @@ impl FileOpener for VortexOpener {
         let file_schemas = Arc::clone(&self.file_schemas);
         let has_output_ordering = self.has_output_ordering;
         let scan_concurrency = self.scan_concurrency;
-        let chunk_budget = self.chunk_budget.clone();
         let scan_v2 = self.scan_v2;
         let file_pruning_cache = (scan_v2 && self.table_schema.table_partition_cols().is_empty())
             .then(|| Arc::clone(&self.file_pruning_cache));
@@ -587,11 +586,25 @@ impl FileOpener for VortexOpener {
                     .spawn_cpu(move || builder.prepare())
                     .await
                     .map_err(|e| exec_datafusion_err!("Failed to plan Vortex scan: {e}"))?;
-                let driver = match scan_concurrency {
-                    Some(concurrency) => ScanDriver::new(handle, concurrency, has_output_ordering),
-                    None => ScanDriver::with_budget(handle, chunk_budget, has_output_ordering),
-                };
-                Ok(driver.run_prepared(scan, map_batch))
+                let scan_limit = native_limit.as_ref().map(|(limit, _)| *limit);
+                // A DataFusion partition is one scan worker, polled on the partition's own task:
+                // DataFusion's partitions are the scan's parallelism, and partitions of one file
+                // each scan their own rows. An ordered partition's worker returns its rows in
+                // order.
+                let scheduler = Arc::clone(scan.scheduler());
+                PlanScan::prepared(scan)
+                    .and_then(|plan| {
+                        Box::new(
+                            plan.with_ordered(has_output_ordering)
+                                .with_limit(scan_limit),
+                        )
+                        .open()
+                    })
+                    .map(|exec| {
+                        IoStream::new(exec.stream(), scheduler, handle)
+                            .map(move |batch| batch.and_then(&map_batch))
+                            .boxed()
+                    })
             } else {
                 // Share V1 layout readers across partitions of the same file generation.
                 let layout_reader = shared_layout_reader(&layout_readers, &file.object_meta, &vxf)?;
@@ -1259,7 +1272,6 @@ mod tests {
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
             scan_caches: Default::default(),
-            chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),
@@ -1724,7 +1736,6 @@ mod tests {
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
             scan_caches: Default::default(),
-            chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),
@@ -1820,7 +1831,6 @@ mod tests {
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
             scan_caches: Default::default(),
-            chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),
@@ -2007,7 +2017,6 @@ mod tests {
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
             scan_caches: Default::default(),
-            chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),
@@ -2076,7 +2085,6 @@ mod tests {
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
             scan_caches: Default::default(),
-            chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),
@@ -2296,7 +2304,6 @@ mod tests {
             df_metrics: ExecutionPlanMetricsSet::new(),
             layout_readers: Default::default(),
             scan_caches: Default::default(),
-            chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),

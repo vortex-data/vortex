@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! When a file's in-memory scan state can be dropped, decided by the work still live in the
-//! driver.
+//! When a file's in-memory scan state can be dropped, decided by the work still live in its
+//! workers.
 //!
-//! A [`Liveness`] tracks which root rows of one file live work may still touch. A [`Run`] that
-//! admits a root with [`admit_with_liveness`] gives every planner and morsel descended from it a
-//! [`RowClaim`] over its scope's rows: the claim is taken when the work is spawned, narrowed to
-//! the work's [`remaining_rows`], and released when the work retires or is cancelled.
+//! A [`Liveness`] tracks which root rows of one file live work may still touch. A worker that
+//! tracks liveness gives every planner and morsel it runs a [`RowClaim`] over its scope's rows:
+//! the claim is taken when the item starts or is emitted, narrowed to the item's
+//! [`remaining_rows`], and released when the item retires or the worker is dropped.
 //!
 //! Anything decoded for those rows, such as arrays, dictionary values, or buffers, can be pinned
 //! to the rows it serves with [`Liveness::pin`]. The pin holds the value until no claim covers
 //! any of its rows, and then drops it. A cache that wants to find such a value again keeps a weak
 //! reference to it: the pin is the only strong reference that keeps it alive.
 //!
-//! [`Run`]: super::Run
-//! [`admit_with_liveness`]: super::Run::admit_with_liveness
 //! [`remaining_rows`]: crate::planning::planner::Planner::remaining_rows
 
 mod coverage;
@@ -181,7 +179,7 @@ impl State {
 
 /// An owned claim on root rows that live work may still touch.
 ///
-/// The driver holds one for every planner and morsel of a root admitted with liveness, so
+/// A worker holds one for every planner and morsel it runs while it tracks liveness, so
 /// planners do not handle claims themselves. An engine can hold one over a whole scan so values
 /// pinned by its first roots survive until its last root is admitted. Dropping the claim releases
 /// its remaining rows.

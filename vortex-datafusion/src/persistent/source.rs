@@ -39,12 +39,10 @@ use vortex::layout::LayoutReader;
 use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::metrics::DefaultMetricsRegistry;
 use vortex::metrics::MetricsRegistry;
-use vortex::scan::execution::driver::ChunkBudget;
 use vortex::scan::prepare::WeakScanCache;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::dash_map::Entry;
-use vortex_utils::parallelism::get_available_parallelism;
 
 use super::cache::CacheScope;
 use super::cache::FileCache;
@@ -212,8 +210,6 @@ pub struct VortexSource {
     /// Per-file caches scoped by [`ObjectStoreUrl`] so reusing a `VortexSource` across stores
     /// never shares entries for the same relative path.
     pub(crate) store_caches: Arc<DashMap<ObjectStoreUrl, StoreCaches>>,
-    /// The chunks in flight that the V2 scans of all partitions share: about four per core.
-    chunk_budget: ChunkBudget,
     /// The Vortex expression of each dynamic filter of the predicate, keyed by the filter.
     dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
     expression_converter: Arc<dyn ExpressionConverter>,
@@ -285,7 +281,6 @@ impl VortexSource {
             vortex_predicate: None,
             df_metrics: Default::default(),
             store_caches: Arc::new(DashMap::default()),
-            chunk_budget: ChunkBudget::new(4 * get_available_parallelism().unwrap_or(1)),
             dynamic_filters: Arc::new(DashMap::default()),
             expression_converter,
             vortex_reader_factory: None,
@@ -458,7 +453,6 @@ impl VortexSource {
             projection_pushdown: self.options.projection_pushdown,
             scan_concurrency: self.options.scan_concurrency,
             scan_v2: self.options.scan_v2,
-            chunk_budget: self.chunk_budget.clone(),
         };
 
         Ok(opener)

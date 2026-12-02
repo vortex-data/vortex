@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Scripted planners, morsels, and a recording IO pump for driver tests.
+//! Scripted planners, morsels, and a recording IO pump for worker tests.
 //!
-//! A scripted object follows its script exactly and panics when the driver calls it against the
-//! protocol, so a driver bug becomes a test failure that names the script position.
+//! A scripted object follows its script exactly and panics when the worker calls it against the
+//! protocol, so a worker bug becomes a test failure that names the script position.
 
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
+use futures::Stream;
 use parking_lot::Mutex;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -22,7 +24,6 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_io::request::ByteRead;
 use vortex_io::request::IoBatch;
@@ -36,15 +37,18 @@ use vortex_io::request::ReadResult;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
-use crate::planning::driver::Batch;
-use crate::planning::driver::Progress;
-use crate::planning::driver::Run;
+use crate::exec::ExhaustedFlag;
+use crate::exec::RowLimit;
 use crate::planning::morsel::Morsel;
 use crate::planning::morsel::MorselOutput;
 use crate::planning::planner::Planner;
 use crate::planning::planner::PlannerOutput;
 use crate::planning::planner::State;
 use crate::planning::planner::WorkScope;
+use crate::planning::unit::UnitPlan;
+use crate::planning::unit::WorkRange;
+use crate::planning::work::Work;
+use crate::planning::worker::Worker;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -76,6 +80,8 @@ pub enum PlannerStep {
     Await(Vec<IoRequestId>),
     /// Reports `Waiting` without having published anything.
     Wait,
+    /// Runs the closure, then continues.
+    Call(Box<dyn FnOnce() + Send>),
 }
 
 /// One scripted morsel step.
@@ -188,6 +194,10 @@ impl Planner for ScriptedPlanner {
         Ok(match step {
             PlannerStep::Done => PlannerOutput::Done,
             PlannerStep::Continue => PlannerOutput::Continue,
+            PlannerStep::Call(call) => {
+                call();
+                PlannerOutput::Continue
+            }
             PlannerStep::NeedsIO(batch) => PlannerOutput::NeedsIO(batch),
             PlannerStep::Planner(scope, script) => {
                 PlannerOutput::Planner(scope, Self::boxed("child", script, &self.log))
@@ -334,10 +344,6 @@ impl RecordingIo {
         &self.scheduler
     }
 
-    pub fn object(&self) -> ObjectId {
-        self.object
-    }
-
     /// Answers a read at `offset` with `bytes`.
     pub fn canned_bytes(&self, offset: u64, bytes: ByteBuffer) {
         self.canned.lock().insert(offset, Canned::Bytes(bytes));
@@ -379,28 +385,80 @@ impl RecordingIo {
         count
     }
 
-    /// Performs the reads `run` waits for and delivers their completions.
-    pub fn wait(&self, run: &mut Run) -> VortexResult<()> {
-        self.pump();
-        match run.poll_completion(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(result) => result,
-            Poll::Pending => Err(vortex_err!("the run waits with nothing to read")),
+    /// The object this source reads.
+    pub fn object(&self) -> ObjectId {
+        self.object
+    }
+
+    /// A worker over `planners`, one unit each, reading this source's object.
+    pub fn worker(&self, planners: Vec<Box<dyn Planner>>, ordered: bool) -> Worker {
+        let work = Work::new(self.range(planners), ExhaustedFlag::new());
+        Worker::new(work, &self.scheduler, RowLimit::new(None), ordered)
+    }
+
+    /// A range of one unit per planner, reading this source's object.
+    pub fn range(&self, planners: Vec<Box<dyn Planner>>) -> WorkRange {
+        let units = u32::try_from(planners.len()).expect("few scripted units");
+        WorkRange::new(
+            Some(self.object),
+            Arc::new(ScriptedUnits::new(planners)),
+            0..units,
+        )
+    }
+
+    /// Polls `worker` once, performing the reads it waits for until it returns something.
+    pub fn next(&self, worker: &mut Worker) -> Option<VortexResult<ArrayRef>> {
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            match Pin::new(&mut *worker).poll_next(&mut cx) {
+                Poll::Ready(next) => return next,
+                Poll::Pending => {
+                    if self.pump() == 0 {
+                        return Some(Err(vortex_err!("the worker waits with nothing to read")));
+                    }
+                }
+            }
         }
     }
 
-    /// Runs a single `root` to completion, returning batches in emission order.
-    pub fn run(&self, root: Box<dyn Planner>, step_limit: usize) -> VortexResult<Vec<Batch>> {
-        let mut run = Run::new(&self.scheduler).with_step_limit(step_limit);
-        run.admit(root, scope(0..0), self.object);
+    /// Drains `worker`, returning its batches in the order it returned them.
+    pub fn drain(&self, worker: &mut Worker) -> VortexResult<Vec<ArrayRef>> {
         let mut batches = Vec::new();
-        loop {
-            match run.advance()? {
-                Progress::Batch(batch) => batches.push(batch),
-                Progress::Spawn(..) => vortex_bail!("a single-root run cannot take a spawned root"),
-                Progress::RootDone(_) | Progress::Idle => return Ok(batches),
-                Progress::Waiting => self.wait(&mut run)?,
-            }
+        while let Some(batch) = self.next(worker) {
+            batches.push(batch?);
         }
+        Ok(batches)
+    }
+
+    /// Runs a single `root` to completion, returning batches in emission order.
+    pub fn run(&self, root: Box<dyn Planner>) -> VortexResult<Vec<ArrayRef>> {
+        self.drain(&mut self.worker(vec![root], false))
+    }
+}
+
+/// One unit per scripted planner, each of weight one, whose planners can be claimed once.
+pub struct ScriptedUnits(Mutex<Vec<Option<Box<dyn Planner>>>>);
+
+impl ScriptedUnits {
+    pub fn new(planners: Vec<Box<dyn Planner>>) -> Self {
+        Self(Mutex::new(planners.into_iter().map(Some).collect()))
+    }
+}
+
+impl UnitPlan for ScriptedUnits {
+    fn planner(&self, unit: u32) -> Option<(WorkScope, Box<dyn Planner>)> {
+        let planner = self.0.lock()[unit as usize]
+            .take()
+            .unwrap_or_else(|| panic!("unit {unit} claimed twice"));
+        Some((scope(u64::from(unit)..u64::from(unit) + 1), planner))
+    }
+
+    fn weight(&self, units: Range<u32>) -> u64 {
+        u64::from(units.end - units.start)
+    }
+
+    fn expands(&self) -> bool {
+        false
     }
 }
 

@@ -13,7 +13,6 @@ use vortex_io::session::IoSchedulerSessionExt;
 use vortex_session::VortexSession;
 
 use crate::analysis::referenced_field_paths;
-pub use crate::execution::ChunkPlanner;
 use crate::execution::FILTERED_ROWS_PER_CHUNK;
 pub use crate::execution::FilterPlans;
 use crate::execution::MAX_ROWS_PER_CHUNK;
@@ -26,6 +25,7 @@ pub use crate::execution::cache::ScanCache;
 pub use crate::execution::cache::WeakScanCache;
 use crate::execution::io::ScanObject;
 use crate::execution::io::ScanSegments;
+pub use crate::execution::parts_range;
 use crate::execution::rows_per_chunk;
 use crate::plan::optimize;
 use crate::plan::plan_row_idx_expression;
@@ -87,8 +87,8 @@ impl ScanBuilder {
     }
 
     /// Allows the scan to switch off a filter conjunct containing dynamic expressions once it has
-    /// kept almost every row on several consecutive chunks, skipping its zone pruning and its
-    /// evaluation until its dynamic values change.
+    /// kept almost every row it evaluated for long enough, skipping its row-level evaluation until
+    /// its dynamic values change. Zone pruning still proves the conjunct's current values.
     ///
     /// The scan may then return rows the conjunct would reject, so only enable this when the
     /// dynamic expressions are hints whose producer applies them again, such as DataFusion's
@@ -124,7 +124,7 @@ impl ScanBuilder {
 
     /// Initializes the source plan and plans the filter and the projection, from the file's cache
     /// where an earlier scan planned them already. Touches no segment. Lowering and optimizing a
-    /// wide file is real CPU, so a driver runs this where it runs compute.
+    /// wide file is real CPU, so a host runs this where it runs compute.
     pub fn prepare(self) -> VortexResult<PreparedScan> {
         let file = self.file;
         let cache = file.cache.unwrap_or_default();

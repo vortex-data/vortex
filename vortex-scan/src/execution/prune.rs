@@ -33,9 +33,9 @@ use crate::planning::planner::PlannerOutput;
 use crate::planning::planner::State;
 use crate::planning::planner::WorkScope;
 
-/// The planner a prune planner continues into, given the rows pruning kept, or `None` when
-/// no pruning plan ran.
-pub type PruneNext = Box<dyn FnOnce(Option<Mask>) -> Box<dyn Planner> + Send>;
+/// What a prune planner finishes with, given the rows pruning kept, or `None` when no pruning plan
+/// ran.
+pub type PruneNext = Box<dyn FnOnce(Option<Mask>) -> VortexResult<PlannerOutput> + Send>;
 
 /// Runs pruning plans one after another over some rows, narrowing the mask of rows no plan has
 /// excluded yet. The zone maps are the only reads, started together on the first compute.
@@ -156,9 +156,9 @@ impl ZonePruning {
     }
 }
 
-/// Evaluates the filter's pruning plans over the scan's rows and emits the planner it was
-/// built to continue into, with the rows no plan pruned. Rows every plan prunes end the scan
-/// here: nothing is emitted. A filter without pruning plans emits the next planner at once.
+/// Evaluates the filter's pruning plans over its rows and finishes with what it was built to
+/// continue into, given the rows no plan pruned. Rows every plan prunes end the planner here with
+/// `Done`. A filter without pruning plans continues at once.
 pub struct PrunePlanner {
     scan: Arc<PreparedScan>,
     /// What to emit once every pruning plan has run, taken when it is.
@@ -171,13 +171,17 @@ pub struct PrunePlanner {
 
 impl PrunePlanner {
     /// The planner of `scan`'s filter's pruning plans over `rows`, continuing into `next`.
+    ///
+    /// Which plans prune depends on the size of the whole scan, not of `rows`, so every part of a
+    /// scan prunes with the same plans.
     pub fn new(scan: Arc<PreparedScan>, rows: Range<u64>, next: PruneNext) -> Self {
+        let scan_rows = scan.rows().end - scan.rows().start;
         let plans: Vec<_> = scan
             .filter
             .iter()
             .flat_map(|filter| {
                 filter
-                    .scan_pruning(rows.end - rows.start, scan.skip_unselective_dynamic)
+                    .scan_pruning(scan_rows, scan.skip_unselective_dynamic)
                     .cloned()
             })
             .collect();
@@ -217,7 +221,7 @@ impl Planner for PrunePlanner {
         if self.pruning.mask.all_false() {
             return Ok(PlannerOutput::Done);
         }
-        // Every pruning plan has run: the planner this one continues into gets the kept rows.
+        // Every pruning plan has run: what this planner continues into gets the kept rows.
         let rows = self.pruning.rows.clone();
         tracing::debug!(
             row_start = rows.start,
@@ -232,13 +236,7 @@ impl Planner for PrunePlanner {
         let kept = self
             .pruned
             .then(|| std::mem::replace(&mut self.pruning.mask, Mask::new_true(0)));
-        Ok(PlannerOutput::Planner(
-            WorkScope {
-                file_ordinal: 0,
-                rows,
-            },
-            next(kept),
-        ))
+        next(kept)
     }
 }
 

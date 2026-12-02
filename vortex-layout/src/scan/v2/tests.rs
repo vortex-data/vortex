@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::collections::BTreeSet;
-use std::future::poll_fn;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
@@ -50,23 +49,16 @@ use vortex_expr::pack;
 use vortex_expr::root;
 use vortex_functions::expr::is_null;
 use vortex_functions::expr::select;
-use vortex_io::runtime::ReadDispatcher;
+use vortex_io::runtime::IoStream;
 use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSessionExt;
-use vortex_mask::Mask;
+use vortex_scan::DataSourceScan;
+use vortex_scan::PlanScan;
 use vortex_scan::execution::SegmentLocation;
-use vortex_scan::planning::driver::Batch;
-use vortex_scan::planning::driver::Progress;
-use vortex_scan::planning::driver::Run;
-use vortex_scan::planning::planner::Planner;
-use vortex_scan::planning::planner::WorkScope;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
-use super::ChunkPlanner;
-use super::PreparedScan;
-use super::PrunePlanner;
 use super::ROW_BLOCK_SIZE;
 use super::ScanBuilder;
 use super::ScanFile;
@@ -223,70 +215,16 @@ fn builder(
     ))
 }
 
-/// Composes a scan's planners the way an engine does: the pruning plans first when there is a filter,
-/// continuing into the chunks of the rows they keep.
-fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Planner> {
-    let chunks = {
-        let scan = Arc::clone(scan);
-        let rows = rows.clone();
-        move |kept: Option<Mask>| -> Box<dyn Planner> {
-            let selection = scan.selection().clone();
-            Box::new(ChunkPlanner::new(scan, rows, selection, kept))
-        }
-    };
-    if scan.filter().is_some() {
-        Box::new(PrunePlanner::new(Arc::clone(scan), rows, Box::new(chunks)))
-    } else {
-        chunks(None)
-    }
-}
-
-/// Runs `rows` of a prepared scan on one planning run, every spawned chunk admitted to it, and
-/// returns its batches in row order, each with the rows it stands for.
-async fn run_batches(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Vec<Batch>> {
-    let reads = ReadDispatcher::new(Arc::clone(scan.scheduler()), TokioRuntime::current());
-    let mut run = Run::new(scan.scheduler());
-    run.admit(
-        compose(scan, rows.clone()),
-        WorkScope {
-            file_ordinal: 0,
-            rows,
-        },
-        scan.object(),
-    );
-    let mut batches = Vec::new();
-    loop {
-        match run.advance()? {
-            Progress::Batch(batch) => batches.push(batch),
-            Progress::Spawn(scope, chunk) => {
-                run.admit(chunk, scope, scan.object());
-            }
-            Progress::RootDone(_) if run.live_roots() > 0 => {}
-            Progress::RootDone(_) | Progress::Idle => break,
-            Progress::Waiting => {
-                reads.dispatch();
-                poll_fn(|cx| run.poll_completion(cx)).await?
-            }
-        }
-    }
-    batches.sort_by_key(|batch| batch.scope.rows.start);
-    Ok(batches)
-}
-
-/// Runs `rows` of a prepared scan and returns its arrays.
-async fn run_rows(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Vec<ArrayRef>> {
-    Ok(run_batches(scan, rows)
-        .await?
-        .into_iter()
-        .map(|batch| batch.array)
-        .collect())
-}
-
-/// Prepares and runs a whole scan, returning its arrays.
+/// Prepares and runs a whole scan on one ordered worker, returning its arrays in row order.
 async fn run_scan(builder: ScanBuilder) -> VortexResult<Vec<ArrayRef>> {
-    let scan = Arc::new(builder.prepare()?);
-    let rows = scan.rows().clone();
-    run_rows(&scan, rows).await
+    let scan = builder.prepare()?;
+    let scheduler = Arc::clone(scan.scheduler());
+    let stream = Box::new(PlanScan::prepared(scan)?.with_ordered(true))
+        .open()?
+        .stream();
+    IoStream::new(stream, scheduler, TokioRuntime::current())
+        .try_collect()
+        .await
 }
 
 async fn collect(

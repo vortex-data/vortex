@@ -11,6 +11,7 @@ use vortex_io::request::IoBatch;
 use vortex_io::request::IoConsumer;
 
 use crate::planning::morsel::Morsel;
+use crate::planning::unit::WorkRange;
 
 /// Logical position carried with work and output for future driver ordering policies.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,13 +50,11 @@ pub enum PlannerOutput {
     Continue,
     /// Requests the planner publishes: fetches it needs, and optional hints.
     NeedsIO(IoBatch),
-    /// A child planner, with the scope it is responsible for.
+    /// A child planner, with the scope it is responsible for, reading the same object.
     Planner(WorkScope, Box<dyn Planner>),
-    /// A child planner independent of this one, with the scope it is responsible for. The run
-    /// hands it to its owner as [`Progress::Spawn`](super::driver::Progress::Spawn) instead of
-    /// running it: the owner may run it anywhere, including on another thread, and this planner
-    /// continues at once.
-    Spawn(WorkScope, Box<dyn Planner>),
+    /// Finishes the planner. The range is every unit it found: the worker queues them in place of
+    /// the planner, where other workers may take them.
+    Expand(WorkRange),
     /// A morsel authorised to produce arrays for the scope.
     Morsel(WorkScope, Box<dyn Morsel>),
 }
@@ -64,7 +63,7 @@ pub enum PlannerOutput {
 ///
 /// It privately owns cursors, selections, and pending inputs. `compute()` advances CPU work
 /// when `state()` reports `NeedsCompute` and may produce one child, one IO batch, a checkpoint,
-/// or finish. A planner moves between threads with the run that owns it.
+/// or finish. A planner moves between threads with the worker that owns it, and is never shared.
 pub trait Planner: IoConsumer + Send {
     /// Reports what the planner needs next without doing work.
     fn state(&self) -> State;
@@ -74,8 +73,8 @@ pub trait Planner: IoConsumer + Send {
 
     /// The rows of its scope this planner, or a child it has yet to emit, may still touch.
     ///
-    /// After every [`compute`](Self::compute), a run that tracks
-    /// [`Liveness`](super::driver::Liveness) narrows the planner's claim to these rows, releasing
+    /// After every [`compute`](Self::compute), a worker that tracks
+    /// [`Liveness`](super::liveness::Liveness) narrows the planner's claim to these rows, releasing
     /// values pinned only to rows it has handed to children or proven it does not need. It may
     /// only shrink. `None`, the default, keeps the planner's current claim until it retires.
     fn remaining_rows(&self) -> Option<Range<u64>> {
@@ -90,7 +89,7 @@ impl fmt::Debug for PlannerOutput {
             Self::Continue => f.write_str("Continue"),
             Self::NeedsIO(batch) => f.debug_tuple("NeedsIO").field(batch).finish(),
             Self::Planner(scope, _) => f.debug_tuple("Planner").field(scope).finish(),
-            Self::Spawn(scope, _) => f.debug_tuple("Spawn").field(scope).finish(),
+            Self::Expand(range) => f.debug_tuple("Expand").field(range).finish(),
             Self::Morsel(scope, _) => f.debug_tuple("Morsel").field(scope).finish(),
         }
     }

@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::task::Poll;
+use std::thread;
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_schema::Field;
+use futures::StreamExt;
 use futures::TryStreamExt;
+use parking_lot::Mutex;
+use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -16,6 +22,8 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
@@ -26,13 +34,18 @@ use vortex_arrow::ExecuteArrowExt;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_err;
 use vortex_expr::Expression;
 use vortex_expr::col;
 use vortex_expr::root;
+use vortex_io::runtime::IoStream;
 use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSession;
 use vortex_layout::scan::v2::ScanBuilder;
 use vortex_layout::session::LayoutSession;
+use vortex_scan::DataSourceScan;
+use vortex_scan::PlanScan;
 use vortex_session::VortexSession;
 
 use super::ScanDriver;
@@ -158,6 +171,7 @@ mod parity {
     use rand::RngExt;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::arrays::ChunkedArray;
@@ -177,10 +191,11 @@ mod parity {
     use vortex_expr::root;
     use vortex_io::CoalesceConfig;
     use vortex_io::VortexReadAt;
+    use vortex_io::runtime::tokio::TokioRuntime;
     use vortex_layout::scan::v2::ScanBuilder;
 
     use super::SESSION;
-    use super::driver;
+    use super::ScanDriver;
     use crate::OpenOptionsSessionExt;
     use crate::WriteOptionsSessionExt;
 
@@ -249,6 +264,7 @@ mod parity {
         bytes: &ByteBuffer,
         projection: Expression,
         filter: Option<Expression>,
+        ordered: bool,
     ) -> VortexResult<(u64, u64, usize)> {
         let reader = CountingReadAt {
             bytes: bytes.clone(),
@@ -264,7 +280,10 @@ mod parity {
         let scan = ScanBuilder::new(SESSION.clone(), scan_file)
             .with_projection(projection.bind(file.dtype())?)
             .with_some_filter(filter.map(|f| f.bind(file.dtype())).transpose()?);
-        let arrays: Vec<ArrayRef> = driver().run(scan).try_collect().await?;
+        let arrays: Vec<ArrayRef> = ScanDriver::new(TokioRuntime::current(), 2, ordered)
+            .run(scan)
+            .try_collect()
+            .await?;
         let rows = arrays.iter().map(|a| a.len()).sum();
         Ok((
             reader.reads.load(Ordering::Relaxed),
@@ -281,9 +300,13 @@ mod parity {
     }
 
     /// A scan through the session's I/O scheduler issues at most the given reads for exactly the
-    /// given bytes, for this file, reader and coalescing.
+    /// given bytes, for this file, reader and coalescing, whether two workers each read one piece
+    /// of the file in order or share it by stealing.
+    #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn reads_coalesce_within_bounds() -> VortexResult<()> {
+    async fn reads_coalesce_within_bounds(
+        #[values(true, false)] ordered: bool,
+    ) -> VortexResult<()> {
         let bytes = file_bytes().await?;
         let cases: Vec<(Expression, Option<Expression>, u64, u64)> = vec![
             (root(), None, 8, 8_389_984),
@@ -299,7 +322,7 @@ mod parity {
         ];
         for (projection, filter, max_reads, expected_bytes) in cases {
             let (reads, read_bytes, rows) =
-                scan_reads(&bytes, projection.clone(), filter.clone()).await?;
+                scan_reads(&bytes, projection.clone(), filter.clone(), ordered).await?;
             assert!(rows > 0);
             assert_eq!(read_bytes, expected_bytes, "{projection} where {filter:?}");
             assert!(
@@ -309,4 +332,134 @@ mod parity {
         }
         Ok(())
     }
+}
+
+/// Several streams of one opened scan balance a single file by stealing: each row is returned
+/// once, and more than one stream returns rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_of_one_file_share_its_work() -> VortexResult<()> {
+    const CHUNKS: u64 = 64;
+    const CHUNK_ROWS: u64 = 16_384;
+    const STREAMS: usize = 4;
+    let ids = ChunkedArray::from_iter((0..CHUNKS).map(|chunk| {
+        PrimitiveArray::from_iter(chunk * CHUNK_ROWS..(chunk + 1) * CHUNK_ROWS).into_array()
+    }))
+    .into_array();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(
+            &mut buf,
+            StructArray::from_fields(&[("id", ids)])?
+                .into_array()
+                .to_array_stream(),
+        )
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let scan = ScanBuilder::new(SESSION.clone(), file.scan_file())
+        .with_projection(col("id").bind(file.dtype())?)
+        .prepare()?;
+    let scheduler = Arc::clone(scan.scheduler());
+    let exec = Box::new(PlanScan::prepared(scan)?).open()?;
+    let mut streams: Vec<_> = (0..STREAMS)
+        .map(|_| {
+            IoStream::new(
+                exec.stream(),
+                Arc::clone(&scheduler),
+                TokioRuntime::current(),
+            )
+        })
+        .collect();
+
+    // Polled in turn on this task, so no stream runs ahead of the others for lack of a thread.
+    let mut rows = vec![Vec::new(); STREAMS];
+    let mut live = [true; STREAMS];
+    while live.iter().any(|live| *live) {
+        for (index, stream) in streams.iter_mut().enumerate() {
+            if !live[index] {
+                continue;
+            }
+            match poll_fn(|cx| Poll::Ready(stream.poll_next_unpin(cx))).await {
+                Poll::Ready(Some(batch)) => {
+                    let batch =
+                        batch?.execute::<PrimitiveArray>(&mut SESSION.create_execution_ctx())?;
+                    rows[index].extend_from_slice(batch.as_slice::<u64>());
+                }
+                Poll::Ready(None) => live[index] = false,
+                Poll::Pending => {}
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+
+    assert!(exec.is_exhausted());
+    let producing = rows.iter().filter(|rows| !rows.is_empty()).count();
+    assert!(
+        producing > 1,
+        "rows per stream: {:?}",
+        rows.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    let mut all: Vec<u64> = rows.into_iter().flatten().collect();
+    all.sort_unstable();
+    assert_eq!(all, (0..CHUNKS * CHUNK_ROWS).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// Per-batch mapping runs on the runner's worker tasks, not on the task polling its stream.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_are_mapped_off_the_polling_thread(
+    #[values(true, false)] ordered: bool,
+) -> VortexResult<()> {
+    let file = file().await?;
+    let polling = thread::current().id();
+    let mapped_on = Arc::new(Mutex::new(Vec::new()));
+    let map_fn = {
+        let mapped_on = Arc::clone(&mapped_on);
+        move |batch: ArrayRef| {
+            mapped_on.lock().push(thread::current().id());
+            Ok(batch)
+        }
+    };
+    let batches: Vec<ArrayRef> = ScanDriver::new(TokioRuntime::current(), 2, ordered)
+        .run_mapped(ScanBuilder::new(SESSION.clone(), file.scan_file()), map_fn)
+        .try_collect()
+        .await?;
+    let mapped_on = mapped_on.lock();
+    assert!(!batches.is_empty());
+    assert_eq!(mapped_on.len(), batches.len());
+    assert!(mapped_on.iter().all(|thread| *thread != polling));
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn map_fn_errors_end_the_stream(#[values(true, false)] ordered: bool) -> VortexResult<()> {
+    let file = file().await?;
+    let error = ScanDriver::new(TokioRuntime::current(), 2, ordered)
+        .run_mapped(
+            ScanBuilder::new(SESSION.clone(), file.scan_file()),
+            |_| -> VortexResult<ArrayRef> { vortex_bail!("mapping failed") },
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .err()
+        .ok_or_else(|| vortex_err!("the mapping error was lost"))?;
+    assert!(error.to_string().contains("mapping failed"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn preparation_errors_are_the_first_item() -> VortexResult<()> {
+    let file = file().await?;
+    let other = DType::struct_(
+        [("missing", DType::Bool(Nullability::NonNullable))],
+        Nullability::NonNullable,
+    );
+    let scan = ScanBuilder::new(SESSION.clone(), file.scan_file())
+        .with_projection(col("missing").bind(&other)?);
+    let mut stream = ScanDriver::new(TokioRuntime::current(), 2, true).run(scan);
+    assert!(stream.next().await.is_some_and(|item| item.is_err()));
+    assert!(stream.next().await.is_none());
+    Ok(())
 }

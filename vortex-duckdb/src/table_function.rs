@@ -38,12 +38,10 @@ use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
 use vortex::expr::col;
 use vortex::expr::proto::ExprSerializeProtoExt;
-use vortex::io::session::IoSchedulerSessionExt;
 #[cfg(target_os = "linux")]
 use vortex::metrics::tracing::get_global_labels;
 use vortex::proto::expr as expr_pb;
 use vortex::scalar::Scalar;
-use vortex::scan::planning::driver::Run;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::SESSION;
@@ -65,6 +63,7 @@ use crate::duckdb::TableInitInput;
 use crate::duckdb::Value;
 use crate::exporter::ArrayExporter;
 use crate::file_reader::FileScanState;
+use crate::file_reader::V2Stream;
 use crate::projection::DuckdbField;
 use crate::projection::Filter;
 use crate::projection::Projection;
@@ -208,8 +207,8 @@ assert_impl_all!(GlobalState: Send, Sync);
 pub enum Split {
     /// A V1 scan task yielding one array, or `None` if the filter removed every row.
     V1(BoxFuture<'static, VortexResult<Option<ArrayRef>>>),
-    /// Chunks of the file's V2 scan, taken by the thread until the scan has none left.
-    V2,
+    /// The thread's worker of the file's V2 scan, polled until it ends.
+    V2(Box<V2Stream>),
 }
 
 /// field position, accumulator
@@ -224,8 +223,6 @@ pub struct LocalState {
     /// Scan states that this thread no longer uses. They are dropped outside
     /// DuckDB's global multi-file lock; see `OpenFileReader`.
     pub(crate) retired_files: Vec<Arc<FileScanState>>,
-    /// The planning run on which this thread runs the chunks of V2 scans.
-    pub(crate) run: Run,
     /// Chunks of a V2 batch that this thread has yet to export, in reverse order.
     pub(crate) pending: Vec<ArrayRef>,
 
@@ -431,7 +428,6 @@ pub fn init_local(bind_data: &BindState, global: &GlobalState) -> LocalState {
         split: None,
         file: None,
         retired_files: Vec::new(),
-        run: Run::new(&SESSION.io_scheduler()),
         pending: Vec::new(),
         finished: false,
     }
