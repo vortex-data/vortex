@@ -12,6 +12,7 @@ permissions:
 
 env:
   RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C force-frame-pointers=yes"
+  CARGO_INCREMENTAL: "1"
   CARGO_MUTANTS_JOBS: 2
   NEXTEST_TEST_THREADS: 2
 
