@@ -301,6 +301,10 @@ impl ScalarFnVTable for VariantGet {
     fn is_strict(&self, _options: &Self::Options) -> bool {
         true
     }
+
+    fn is_infallible(&self, options: &Self::Options) -> bool {
+        options.dtype().is_none_or(has_row_builder)
+    }
 }
 
 /// Returns whether `canonical` only wraps `input` again, as a constant canonicalizes to a Variant

@@ -9,6 +9,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ArraySlots;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::buffer::BufferHandle;
@@ -45,9 +46,6 @@ fn decode(
         &plan.data().array_ctx,
         session,
     )?;
-    if array.dtype().is_variant() {
-        return share_variant_storage(array, session);
-    }
     Ok(array)
 }
 
@@ -57,25 +55,47 @@ fn decode(
 /// Every extraction from an unshredded path decodes the metadata and the value of the storage.
 /// Sharing keeps that lazy: a query that only reads shredded children never decodes them.
 fn share_variant_storage(array: ArrayRef, session: &VortexSession) -> VortexResult<ArrayRef> {
-    let variant = array.execute::<VariantArray>(&mut session.create_execution_ctx())?;
-    let core_storage = variant.core_storage();
+    let ctx = &mut session.create_execution_ctx();
+    let mut variant = array.execute::<VariantArray>(ctx)?;
+    while variant.shredded().is_none() {
+        let storage = variant
+            .core_storage()
+            .clone()
+            .execute::<VariantArray>(ctx)?;
+        if storage.core_storage().encoding_id() == variant.core_storage().encoding_id() {
+            break;
+        }
+        variant = storage;
+    }
+    let core_storage = share_core_storage(variant.core_storage().clone())?;
+    Ok(VariantArray::try_new(core_storage, variant.shredded().cloned())?.into_array())
+}
+
+fn share_core_storage(core_storage: ArrayRef) -> VortexResult<ArrayRef> {
     let slots = core_storage
         .slots()
         .iter()
         .map(|slot| {
-            slot.as_ref().map(|child| {
-                // A Variant child is storage of its own, not a child that decodes.
-                if child.dtype().is_variant() {
-                    child.clone()
-                } else {
-                    Shared::new(child.clone()).into_array()
-                }
-            })
+            slot.as_ref()
+                .map(|child| {
+                    if child.dtype().is_variant() {
+                        if child
+                            .as_opt::<Variant>()
+                            .is_some_and(|variant| variant.shredded().is_some())
+                        {
+                            Ok(child.clone())
+                        } else {
+                            share_core_storage(child.clone())
+                        }
+                    } else {
+                        Ok(Shared::new(child.clone()).into_array())
+                    }
+                })
+                .transpose()
         })
-        .collect::<ArraySlots>();
+        .collect::<VortexResult<ArraySlots>>()?;
     // SAFETY: a shared array has the logical values of its source.
-    let core_storage = unsafe { core_storage.clone().with_slots(slots) }?;
-    Ok(VariantArray::try_new(core_storage, variant.shredded().cloned())?.into_array())
+    unsafe { core_storage.with_slots(slots) }
 }
 
 /// Slices a whole decoded segment to `slice`, then keeps the rows `filter` selects.
@@ -145,10 +165,12 @@ impl Operator for ScanSource {
             .ok_or_else(|| vortex_err!("Segment scan ran without its bytes"))?;
         self.done = true;
         let array = decode(&self.plan, bytes, cx.session())?;
-        Ok(Step::Final(select(
-            array,
-            self.slice.as_ref(),
-            self.filter.as_ref(),
-        )?))
+        let array = select(array, self.slice.as_ref(), self.filter.as_ref())?;
+        let array = if array.dtype().is_variant() && !array.is_empty() {
+            share_variant_storage(array, cx.session())?
+        } else {
+            array
+        };
+        Ok(Step::Final(array))
     }
 }

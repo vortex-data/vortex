@@ -25,6 +25,7 @@ use vortex_expr::mask;
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::RuntimeSession;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_scan::plan::optimize::optimize as optimize_plan;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
@@ -47,6 +48,7 @@ use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::struct_::Struct;
 use crate::layouts::struct_::StructLayout;
 use crate::layouts::struct_::writer::StructStrategy;
+use crate::plan::physical::EvalPlan;
 use crate::segments::SegmentId;
 use crate::segments::TestSegments;
 use crate::sequence::SequenceId;
@@ -118,6 +120,12 @@ fn constant_projection_keeps_its_declared_dtype_over_variant_storage() -> Vortex
     assert_eq!(result.dtype(), expr.dtype());
     let expected = PrimitiveArray::from_option_iter([Some(1i32); 3]);
     assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+
+    let plan = optimize_plan(
+        EvalPlan::try_new(expr.clone(), layout.into_layout().new_plan()?)?.into_plan(),
+        &SESSION,
+    )?;
+    assert_eq!(plan.dtype(), expr.dtype());
     Ok(())
 }
 
@@ -244,21 +252,57 @@ fn variant_rejects_invalid_shredded_dtype() -> VortexResult<()> {
 }
 
 #[test]
+fn variant_rejects_invalid_shredded_is_masked() -> VortexResult<()> {
+    let (_, layout) = layouts()?;
+    let layout = layout.into_layout();
+    let written = SESSION.layout_serialize(layout.as_ref())?;
+    let valid = VariantLayoutMetadata::decode(written.metadata.as_slice())?;
+
+    let incomplete = VariantLayoutMetadata {
+        complete: false,
+        shredded_is_masked: true,
+        ..valid.clone()
+    };
+    assert!(
+        read(
+            Variant.id(),
+            layout.dtype(),
+            &incomplete.encode_to_vec(),
+            layout.children()?,
+        )
+        .is_err()
+    );
+
+    assert!(
+        read(
+            Variant.id(),
+            &DType::Variant(Nullability::NonNullable),
+            &valid.encode_to_vec(),
+            layout.children()?,
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn alternating_completeness_writes_separate_runs() -> VortexResult<()> {
     let (mut ids, eof) = SequenceId::root().split();
     let core = ConstantArray::new(Scalar::variant(Scalar::from(9i32)), 2).into_array();
+    let empty = ConstantArray::new(Scalar::variant(Scalar::from(9i32)), 0).into_array();
     let dtype = core.dtype().clone();
-    let chunks = [true, true, false, true]
-        .into_iter()
-        .map(|complete| {
-            let shredded =
-                PrimitiveArray::from_option_iter([Some(9i32), complete.then_some(9)]).into_array();
-            Ok((
-                ids.advance(),
-                VariantArray::try_new(core.clone(), Some(shredded))?.into_array(),
-            ))
-        })
-        .collect::<VortexResult<Vec<_>>>()?;
+    let mut chunks = Vec::new();
+    for (idx, complete) in [true, true, false, true].into_iter().enumerate() {
+        if idx == 1 {
+            chunks.push((ids.advance(), empty.clone()));
+        }
+        let shredded =
+            PrimitiveArray::from_option_iter([Some(9i32), complete.then_some(9)]).into_array();
+        chunks.push((
+            ids.advance(),
+            VariantArray::try_new(core.clone(), Some(shredded))?.into_array(),
+        ));
+    }
     let input =
         SequentialStreamAdapter::new(dtype, stream::iter(chunks.into_iter().map(Ok))).sendable();
     drop(ids);

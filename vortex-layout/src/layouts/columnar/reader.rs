@@ -508,11 +508,12 @@ impl LayoutReader for ColumnarReader {
     ) -> VortexResult<()> {
         // A field of a projected value can depend on any stored field.
         let all = [FieldMask::All];
-        let field_mask: &[FieldMask] = if matches!(self.root, ColumnRoot::Projected(_)) {
-            &all
-        } else {
-            field_mask
-        };
+        let field_mask: &[FieldMask] =
+            if matches!(self.root, ColumnRoot::Projected(_)) && !field_mask.is_empty() {
+                &all
+            } else {
+                field_mask
+            };
 
         if splits.mode() == BoundaryMode::PositionsOnly {
             if let Some(validity_ref) = self.validity()? {

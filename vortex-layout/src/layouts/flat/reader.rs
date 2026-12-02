@@ -210,6 +210,12 @@ impl LayoutReader for FlatReader {
             .vortex_expect("Row range begin must fit within FlatLayout size")
             ..usize::try_from(row_range.end)
                 .vortex_expect("Row range end must fit within FlatLayout size");
+        if mask.peek().is_some_and(Mask::all_false) {
+            let dtype = expr.dtype().clone();
+            return Ok(
+                async move { Canonical::try_empty(&dtype).map(IntoArray::into_array) }.boxed(),
+            );
+        }
         let name = Arc::clone(&self.name);
         let array = self.array_future(&mask);
         let expr = expr.clone();

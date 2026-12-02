@@ -96,6 +96,9 @@ impl LayoutStrategy for VariantStrategy {
         let mut active = None;
         let mut all_sent = true;
         while let Some((id, chunk)) = stream.try_next().await? {
+            if chunk.is_empty() {
+                continue;
+            }
             let (shredding, array) = storage_chunk(chunk, &mut session.create_execution_ctx())?;
             let sender = match &active {
                 Some((previous, sender)) if previous == &shredding => sender,
