@@ -23,9 +23,10 @@
 //! it.
 
 mod cipher;
+mod layout;
 mod resolver;
+mod strategy;
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
@@ -39,11 +40,12 @@ use vortex_array::dtype::FieldPath;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
-pub use vortex_layout::segments::EncryptionKeyName;
 use zeroize::Zeroize;
 
 pub(crate) use self::cipher::*;
+pub(crate) use self::layout::*;
 pub(crate) use self::resolver::*;
+pub(crate) use self::strategy::*;
 use crate::Footer;
 use crate::flatbuffers::footer as fb;
 
@@ -232,8 +234,7 @@ pub struct FileEncryption {
     footer_key: KeyConfig,
     algorithm: EncryptionAlgorithm,
     aad_prefix: Option<Arc<[u8]>>,
-    named_keys: BTreeMap<EncryptionKeyName, KeyConfig>,
-    field_keys: Vec<(FieldPath, EncryptionKeyName)>,
+    field_keys: Vec<(FieldPath, KeyConfig)>,
 }
 
 impl FileEncryption {
@@ -244,7 +245,6 @@ impl FileEncryption {
             footer_key,
             algorithm: EncryptionAlgorithm::AesGcm,
             aad_prefix: None,
-            named_keys: BTreeMap::new(),
             field_keys: Vec::new(),
         }
     }
@@ -266,46 +266,28 @@ impl FileEncryption {
         self
     }
 
-    /// Register a named key, replacing any key registered under the same name, for segments that
-    /// a layout strategy requires to be encrypted with it, e.g. through
-    /// [`WriteStrategyBuilder::with_field_encryption`](crate::WriteStrategyBuilder::with_field_encryption).
-    pub fn with_named_key(mut self, name: impl Into<EncryptionKeyName>, key: KeyConfig) -> Self {
-        self.named_keys.insert(name.into(), key);
+    /// Encrypt a field, including its statistics and nested fields, with its own key.
+    ///
+    /// The writer stores the data of the field under a `vortex.encrypted` layout of its own, with
+    /// any layout strategy whose struct writers keep the [`LayoutWriterContext`] they are given;
+    /// the write fails if the strategy does not. A reader without the key can still read every
+    /// other field, and does not see the file-level statistics of this one, which are encrypted
+    /// with its key. File-level statistics are stored per top-level field, so the statistics of a
+    /// nested field are encrypted together with those of its top-level field, including its
+    /// other nested fields, and are not available to a reader without the key.
+    ///
+    /// The write fails if `field` is the root, is not a path of struct field names in the file's
+    /// schema, or overlaps another field passed to this method.
+    ///
+    /// [`LayoutWriterContext`]: vortex_layout::LayoutWriterContext
+    pub fn with_field_key(mut self, field: impl Into<FieldPath>, key: KeyConfig) -> Self {
+        self.field_keys.push((field.into(), key));
         self
-    }
-
-    /// Encrypt a field, including its statistics and nested fields, with its own key when writing
-    /// with the default layout strategy.
-    ///
-    /// This registers `key` under `name`, as [`with_named_key`](Self::with_named_key) does. A
-    /// reader without the key can still read every other field, and does not see the file-level
-    /// statistics of this one, which are encrypted with its key. File-level statistics are stored
-    /// per top-level field, so the statistics of a nested field are encrypted together with those
-    /// of its top-level field, including its other nested fields, and are not available to a
-    /// reader without the key.
-    ///
-    /// With a custom strategy configure the field on the strategy instead; the write fails
-    /// otherwise. The write also fails if `field` is the root, contains anything but field names,
-    /// or overlaps another field passed to this method.
-    pub fn with_field_key(
-        mut self,
-        field: impl Into<FieldPath>,
-        name: impl Into<EncryptionKeyName>,
-        key: KeyConfig,
-    ) -> Self {
-        let name = name.into();
-        self.field_keys.push((field.into(), name.clone()));
-        self.with_named_key(name, key)
     }
 
     /// The footer key.
     pub(crate) fn footer_key(&self) -> &KeyConfig {
         &self.footer_key
-    }
-
-    /// The index of the encryption spec whose readers can read the footer: the footer key's.
-    pub(crate) fn footer_spec_index(&self) -> u16 {
-        1
     }
 
     /// Validate the field keys and key metadata before a file is written.
@@ -334,7 +316,7 @@ impl FileEncryption {
 
         // Readers resolve keys by their metadata, so it must identify a single key.
         let keys: Vec<&KeyConfig> = std::iter::once(&self.footer_key)
-            .chain(self.named_keys.values())
+            .chain(self.field_keys.iter().map(|(_, key)| key))
             .collect();
         for (index, key) in keys.iter().enumerate() {
             if keys[..index].iter().any(|other| {
@@ -347,13 +329,11 @@ impl FileEncryption {
         Ok(())
     }
 
-    pub(crate) fn named_keys(&self) -> &BTreeMap<EncryptionKeyName, KeyConfig> {
-        &self.named_keys
-    }
-
-    pub(crate) fn field_keys(&self) -> &[(FieldPath, EncryptionKeyName)] {
+    /// The fields with their own key, and their keys.
+    pub(crate) fn field_keys(&self) -> &[(FieldPath, KeyConfig)] {
         &self.field_keys
     }
+
     /// Create the cipher of `key` for one file.
     pub(crate) fn file_cipher(&self, key: &KeyConfig) -> VortexResult<SegmentCipher> {
         key.file_cipher(self.algorithm, self.aad_prefix.as_deref())

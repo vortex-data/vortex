@@ -4,9 +4,7 @@
 package dev.vortex.api;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -15,20 +13,23 @@ import java.util.Optional;
  *
  * <p>The footer is encrypted with {@link #footerKey()}. Individual fields can be encrypted with dedicated keys via
  * {@link Builder#fieldKey}, hiding both their data segments and their file-level statistics from readers that do not
- * hold the field key; all remaining fields use {@link #footerKey()}.
+ * hold the field key; all remaining fields use {@link #footerKey()}. Readers must supply a matching
+ * {@link FileDecryption}.
+ *
+ * <p>Encrypted files use the {@code vortex.encrypted} layout, which only the unstable edition contains. Enable it on
+ * the writer's session with {@code session.enableEdition("unstable2026.10.0")} before the writer is built, or the build
+ * fails.
  */
 public final class FileEncryption {
     private final KeyConfig footerKey;
     private final byte[] aadPrefix;
-    private final Map<String, KeyConfig> namedKeys;
     private final List<FieldKeyBinding> fieldKeys;
 
-    private record FieldKeyBinding(List<String> path, String keyName, KeyConfig key) {}
+    private record FieldKeyBinding(List<String> path, KeyConfig key) {}
 
     private FileEncryption(Builder builder) {
         this.footerKey = builder.footerKey;
         this.aadPrefix = builder.aadPrefix;
-        this.namedKeys = Map.copyOf(builder.namedKeys);
         this.fieldKeys = List.copyOf(builder.fieldKeys);
     }
 
@@ -66,28 +67,12 @@ public final class FileEncryption {
         return aadPrefix;
     }
 
-    String[] namedKeyNames() {
-        return namedKeys.keySet().toArray(String[]::new);
-    }
-
-    KeyConfig[] namedKeyConfigs() {
-        return namedKeys.values().toArray(KeyConfig[]::new);
-    }
-
     String[][] fieldKeyPaths() {
         String[][] paths = new String[fieldKeys.size()][];
         for (int i = 0; i < fieldKeys.size(); i++) {
             paths[i] = fieldKeys.get(i).path().toArray(String[]::new);
         }
         return paths;
-    }
-
-    String[] fieldKeyNames() {
-        String[] names = new String[fieldKeys.size()];
-        for (int i = 0; i < fieldKeys.size(); i++) {
-            names[i] = fieldKeys.get(i).keyName();
-        }
-        return names;
     }
 
     KeyConfig[] fieldKeyConfigs() {
@@ -102,7 +87,6 @@ public final class FileEncryption {
     public static final class Builder {
         private final KeyConfig footerKey;
         private byte[] aadPrefix;
-        private final Map<String, KeyConfig> namedKeys = new LinkedHashMap<>();
         private final List<FieldKeyBinding> fieldKeys = new ArrayList<>();
 
         private Builder(KeyConfig footerKey) {
@@ -120,31 +104,21 @@ public final class FileEncryption {
             return this;
         }
 
-        /** Register a named key, replacing any key previously registered under {@code name}. */
-        public Builder namedKey(String name, KeyConfig key) {
-            Objects.requireNonNull(name, "name");
-            Objects.requireNonNull(key, "key");
-            namedKeys.put(name, key);
-            return this;
-        }
-
         /** Encrypt top-level {@code fieldName} (its segments, nested fields, and statistics) with {@code key}. */
-        public Builder fieldKey(String fieldName, String keyName, KeyConfig key) {
+        public Builder fieldKey(String fieldName, KeyConfig key) {
             Objects.requireNonNull(fieldName, "fieldName");
-            return fieldKey(List.of(fieldName), keyName, key);
+            return fieldKey(List.of(fieldName), key);
         }
 
         /** Encrypt the field at {@code fieldPath} (its segments, nested fields, and statistics) with {@code key}. */
-        public Builder fieldKey(List<String> fieldPath, String keyName, KeyConfig key) {
+        public Builder fieldKey(List<String> fieldPath, KeyConfig key) {
             Objects.requireNonNull(fieldPath, "fieldPath");
-            Objects.requireNonNull(keyName, "keyName");
             Objects.requireNonNull(key, "key");
             for (String segment : fieldPath) {
                 Objects.requireNonNull(segment, "fieldPath element");
             }
             List<String> copiedPath = List.copyOf(fieldPath);
-            fieldKeys.add(new FieldKeyBinding(copiedPath, keyName, key));
-            namedKeys.put(keyName, key);
+            fieldKeys.add(new FieldKeyBinding(copiedPath, key));
             return this;
         }
 
