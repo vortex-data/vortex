@@ -35,17 +35,24 @@ impl FilterKernel for Zstd {
 
 #[cfg(test)]
 mod tests {
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
+    use vortex_array::ArrayRef;
     use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::filter::FilterKernel;
+    use vortex_array::arrays::slice::SliceReduce;
     use vortex_array::assert_arrays_eq;
     use vortex_array::compute::conformance::filter::test_filter_conformance;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use crate::Zstd;
@@ -76,30 +83,72 @@ mod tests {
         Ok((vbv, compressed))
     }
 
-    #[rstest]
-    #[case::all_valid(false)]
-    #[case::null_run(true)]
-    fn primitive_frames_match_uncompressed(#[case] nullable: bool) -> VortexResult<()> {
+    /// Draws an `i32` or `Utf8` array of 2 to 64 rows, with nulls anywhere when nullable, and
+    /// compresses it into frames of 1 to 16 values. Returns the plain and the compressed array.
+    fn draw_frames(tc: &TestCase, ctx: &mut ExecutionCtx) -> VortexResult<(ArrayRef, ArrayRef)> {
+        let len: usize = tc.draw(gs::integers().min_value(2).max_value(64));
+        let nullable = tc.draw(gs::booleans());
+        let valid: Vec<bool> = if nullable {
+            tc.draw(gs::vecs(gs::booleans()).min_size(len).max_size(len))
+        } else {
+            vec![true; len]
+        };
+        let values_per_frame: usize = tc.draw(gs::integers().min_value(1).max_value(16));
+
+        if tc.draw(gs::booleans()) {
+            let primitive = if nullable {
+                PrimitiveArray::from_option_iter(
+                    (0i32..).zip(&valid).map(|(value, &ok)| ok.then_some(value)),
+                )
+            } else {
+                PrimitiveArray::from_iter((0i32..).take(len))
+            };
+            let compressed = Zstd::from_primitive(&primitive, 3, values_per_frame, ctx)?;
+            return Ok((primitive.into_array(), compressed.into_array()));
+        }
+
+        let values = strings(len);
+        let vbv = VarBinViewArray::from_iter(
+            values
+                .iter()
+                .zip(&valid)
+                .map(|(value, &ok)| ok.then_some(value.as_bytes())),
+            DType::Utf8(Nullability::from(nullable)),
+        );
+        let compressed = Zstd::from_var_bin_view_without_dict(&vbv, 3, values_per_frame, ctx)?;
+        Ok((vbv.into_array(), compressed.into_array()))
+    }
+
+    /// Filters a slice of a drawn array with a drawn mask. The result must equal the same filter
+    /// of the uncompressed array, whether the kernel prunes frames or declines.
+    #[hegel::test(test_cases = 50)]
+    fn hegel_filter_matches_uncompressed(tc: TestCase) {
+        check_filter_matches_uncompressed(&tc).vortex_expect("frame-pruning filter");
+    }
+
+    fn check_filter_matches_uncompressed(tc: &TestCase) -> VortexResult<()> {
         let session = session();
         let mut ctx = session.create_execution_ctx();
-        let values = if nullable {
-            PrimitiveArray::from_option_iter(
-                (0i32..60).map(|i| (!(8..18).contains(&i)).then_some(i)),
-            )
-        } else {
-            PrimitiveArray::from_iter(0i32..60)
-        };
-        let compressed = Zstd::from_primitive(&values, 3, 5, &mut ctx)?;
-        let encoded = compressed.into_array().slice(3..48)?;
-        let plain = values.into_array().slice(3..48)?;
-        for rows in [vec![9], vec![1, 5, 8, 41, 42]] {
-            let mask = vortex_mask::Mask::from_indices(45, rows);
-            assert_arrays_eq!(
-                encoded.clone().filter(mask.clone())?,
-                plain.clone().filter(mask)?,
-                &mut ctx
-            );
+
+        let (plain, compressed) = draw_frames(tc, &mut ctx)?;
+        let len = plain.len();
+        let start: usize = tc.draw(gs::integers().max_value(len - 1));
+        let end: usize = tc.draw(gs::integers().min_value(start + 1).max_value(len));
+        let sliced = <Zstd as SliceReduce>::slice(compressed.as_::<Zstd>(), start..end)?
+            .expect("Zstd slice reduces");
+        let plain = plain.slice(start..end)?;
+
+        let selected: Vec<bool> =
+            tc.draw(gs::vecs(gs::booleans()).min_size(end - start).max_size(end - start));
+        let mask = Mask::from_iter(selected);
+
+        let expected = plain.filter(mask.clone())?;
+        if let Some(pruned) =
+            <Zstd as FilterKernel>::filter(sliced.as_::<Zstd>(), &mask, &mut ctx)?
+        {
+            assert_arrays_eq!(pruned, expected.clone(), &mut ctx);
         }
+        assert_arrays_eq!(sliced.filter(mask)?, expected, &mut ctx);
         Ok(())
     }
 
