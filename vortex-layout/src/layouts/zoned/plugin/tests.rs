@@ -5,19 +5,24 @@ use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use futures::StreamExt;
 use rstest::rstest;
 use vortex_array::ArrayContext;
+use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
+use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::assert_arrays_eq;
 use vortex_array::test_harness::check_metadata;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
@@ -36,14 +41,19 @@ use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
+use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
 use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
+use crate::LayoutWriterContext;
+use crate::VTable;
 use crate::children::layout_children;
+use crate::layouts::chunked::Chunked;
 use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+use crate::layouts::flat::Flat;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::zoned::ZoneMapSpec;
 use crate::layouts::zoned::Zoned;
@@ -60,6 +70,8 @@ use crate::segments::TestSegments;
 use crate::sequence::SequenceId;
 use crate::sequence::SequentialArrayStreamExt;
 use crate::session::LayoutSession;
+
+static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
 /// The fixture column: the integers `0..ROW_COUNT`, in order.
 const ROW_COUNT: u64 = 24;
@@ -90,6 +102,19 @@ fn zone_map_options(
     })
 }
 
+fn fixture() -> VortexResult<Vec<i32>> {
+    Ok((0..i32::try_from(ROW_COUNT)?).collect())
+}
+
+fn chunked_stream(values: &[i32], chunk_len: usize) -> ArrayRef {
+    ChunkedArray::from_iter(
+        values
+            .chunks(chunk_len)
+            .map(|chunk| chunk.iter().copied().collect::<Buffer<i32>>().into_array()),
+    )
+    .into_array()
+}
+
 /// Writes the fixture column with one zone map of `zone_len`-row zones, and returns the data
 /// child with that zone map.
 fn write_zone_map(
@@ -97,38 +122,32 @@ fn write_zone_map(
     zone_len: usize,
     aggregate_fns: Vec<AggregateFnRef>,
 ) -> VortexResult<(LayoutRef, (ZoneMapSpec, LayoutRef))> {
-    let zone_len = NonZeroUsize::new(zone_len).vortex_expect("non zero");
+    write_zone_map_of(segments, &fixture()?, zone_len, aggregate_fns)
+}
+
+/// Writes `values` with the zoned writer and one zone map of `zone_len`-row zones, and returns
+/// the data child with that zone map.
+fn write_zone_map_of(
+    segments: &Arc<TestSegments>,
+    values: &[i32],
+    zone_len: usize,
+    aggregate_fns: Vec<AggregateFnRef>,
+) -> VortexResult<(LayoutRef, (ZoneMapSpec, LayoutRef))> {
     let strategy = ZonedStrategy::new(
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         FlatLayoutStrategy::default(),
         ZonedLayoutOptions {
-            zone_maps: vec![zone_map_options(zone_len.get(), aggregate_fns)?],
+            zone_maps: vec![zone_map_options(zone_len, aggregate_fns)?],
             ..Default::default()
         },
     );
     // One chunk per zone, so no pieces are merged.
-    let values = (0..i32::try_from(ROW_COUNT)?).collect::<Vec<_>>();
-    let stream = ChunkedArray::from_iter(
-        values
-            .chunks(zone_len.get())
-            .map(|chunk| chunk.iter().copied().collect::<Buffer<i32>>().into_array()),
-    )
-    .into_array()
-    .to_array_stream();
-
-    let (ptr, eof) = SequenceId::root().split();
-    let sink = Arc::<TestSegments>::clone(segments);
-    let layout = block_on(|handle| async move {
-        strategy
-            .write_stream(
-                ArrayContext::empty().into(),
-                sink,
-                stream.sequenced(ptr),
-                eof,
-                &session_with_handle(handle),
-            )
-            .await
-    })?;
+    let layout = write(
+        segments,
+        &strategy,
+        chunked_stream(values, zone_len),
+        ArrayContext::empty().into(),
+    )?;
 
     let data = layout
         .slot(0)?
@@ -138,10 +157,70 @@ fn write_zone_map(
         .ok_or_else(|| vortex_err!("zoned layout has no zones child"))?;
     let spec = ZoneMapSpec::try_new(
         layout.dtype(),
-        zone_len,
+        NonZeroUsize::new(zone_len).vortex_expect("non zero"),
         layout.as_::<Zoned>().aggregate_fns(),
     )?;
     Ok((data, (spec, table)))
+}
+
+fn write(
+    segments: &Arc<TestSegments>,
+    strategy: &dyn LayoutStrategy,
+    array: ArrayRef,
+    ctx: LayoutWriterContext,
+) -> VortexResult<LayoutRef> {
+    let (ptr, eof) = SequenceId::root().split();
+    let sink = Arc::<TestSegments>::clone(segments);
+    block_on(|handle| async move {
+        strategy
+            .write_stream(
+                ctx,
+                sink,
+                array.to_array_stream().sequenced(ptr),
+                eof,
+                &session_with_handle(handle),
+            )
+            .await
+    })
+}
+
+/// Writes `values` in chunks of `chunk_len` rows with [`ZonedStrategy`] and one zone map for each
+/// zone length and its aggregates.
+fn write_zone_maps(
+    segments: &Arc<TestSegments>,
+    values: &[i32],
+    chunk_len: usize,
+    zone_maps: Vec<(usize, Vec<AggregateFnRef>)>,
+    ctx: LayoutWriterContext,
+) -> VortexResult<LayoutRef> {
+    let strategy = ZonedStrategy::new(
+        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions {
+            zone_maps: zone_maps
+                .into_iter()
+                .map(|(zone_len, aggregate_fns)| zone_map_options(zone_len, aggregate_fns))
+                .collect::<VortexResult<_>>()?,
+            ..Default::default()
+        },
+    );
+    write(segments, &strategy, chunked_stream(values, chunk_len), ctx)
+}
+
+/// Reads the whole of `table`, the layout of a zone table.
+fn read_table(table: &LayoutRef, segments: Arc<dyn SegmentSource>) -> VortexResult<ArrayRef> {
+    block_on(|handle| async move {
+        let session = session_with_handle(handle);
+        let reader = table.new_reader("".into(), segments, &session, &Default::default())?;
+        let row_count = table.row_count();
+        reader
+            .projection_evaluation(
+                &(0..row_count),
+                &root().bind(reader.dtype())?,
+                MaskFuture::new_true(usize::try_from(row_count)?),
+            )?
+            .await
+    })
 }
 
 /// Builds a zoned layout over the fixture column with one zone map for each zone length and its
@@ -346,5 +425,81 @@ fn layout_needs_a_zone_map() -> VortexResult<()> {
     let (data, _) = write_zone_map(&segments, 4, vec![max()])?;
 
     assert!(ZonedLayout::try_new_zone_maps(data, vec![]).is_err());
+    Ok(())
+}
+
+/// Each zone table is the one written from one chunk per zone, where no pieces are merged,
+/// however the input is chunked: smaller than, larger than, or unaligned with the zones.
+#[rstest]
+fn zone_tables_do_not_depend_on_chunking(
+    #[values(1, 3, 7, 16, 50)] chunk_len: usize,
+) -> VortexResult<()> {
+    // 48 rows, so the final zone of each zone map is short.
+    let values: Vec<i32> = (0..48).map(|i| (i * 37) % 23).collect();
+    let zone_maps = vec![(5, vec![max(), min()]), (8, vec![min()])];
+    let segments = Arc::new(TestSegments::default());
+
+    let layout = write_zone_maps(
+        &segments,
+        &values,
+        chunk_len,
+        zone_maps.clone(),
+        ArrayContext::empty().into(),
+    )?;
+
+    assert!(layout.is::<Zoned>());
+    for (slot, (zone_len, aggregate_fns)) in zone_maps.into_iter().enumerate() {
+        let table = layout
+            .slot(slot + 1)?
+            .ok_or_else(|| vortex_err!("no zone map {slot}"))?;
+        let (_, (_, expected)) = write_zone_map_of(&segments, &values, zone_len, aggregate_fns)?;
+        assert_eq!(table.row_count(), values.len().div_ceil(zone_len) as u64);
+        assert_arrays_eq!(
+            read_table(&table, Arc::<TestSegments>::clone(&segments))?,
+            read_table(&expected, Arc::<TestSegments>::clone(&segments))?,
+            &mut SESSION.create_execution_ctx()
+        );
+    }
+    Ok(())
+}
+
+/// A write that does not permit `vortex.zoned.v2` fails for a column with several zone maps,
+/// and still writes a column with one.
+#[rstest]
+#[case::one_zone_map(vec![(4, vec![max()])], true)]
+#[case::several_zone_maps(vec![(4, vec![max()]), (6, vec![min()])], false)]
+fn several_zone_maps_need_v2(
+    #[case] zone_maps: Vec<(usize, Vec<AggregateFnRef>)>,
+    #[case] written: bool,
+) -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let ctx =
+        LayoutWriterContext::new(ArrayContext::empty()).with_allowed_layouts(HashSet::from_iter([
+            VTable::id(&Zoned),
+            VTable::id(&Chunked),
+            VTable::id(&Flat),
+        ]));
+
+    let result = write_zone_maps(&segments, &fixture()?, 5, zone_maps, ctx);
+
+    match result {
+        Ok(layout) => assert!(written && layout.is::<Zoned>()),
+        Err(error) => assert!(
+            !written && error.to_string().contains("vortex.zoned.v2"),
+            "{error}"
+        ),
+    }
+    Ok(())
+}
+
+#[test]
+fn forbidden_aggregate_fails_the_write() -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let ctx = LayoutWriterContext::new(ArrayContext::empty())
+        .with_allowed_aggregates(HashSet::from_iter([Min.id()]));
+
+    let result = write_zone_maps(&segments, &fixture()?, 5, vec![(4, vec![max()])], ctx);
+
+    assert!(result.is_err());
     Ok(())
 }
