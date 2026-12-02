@@ -16,6 +16,7 @@ use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
 use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar_fn::Arity;
@@ -112,6 +113,13 @@ impl ScalarFnVTable for StatFn {
         stat_dtype(options.aggregate_fn(), &arg_dtypes[0])
     }
 
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        match args {
+            [input] => options.aggregate_fn().state_dtype(input).is_some(),
+            _ => false,
+        }
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
@@ -192,4 +200,60 @@ fn stat_array(
 
     let scalar = Scalar::try_new(dtype, value)?;
     Ok(ConstantArray::new(scalar, len).into_array())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
+    use vortex_array::aggregate_fn::AggregateFnRef;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::aggregate_fn::fns::null_count::NullCount;
+    use vortex_array::aggregate_fn::fns::sum::Sum;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability::NonNullable;
+    use vortex_array::dtype::PType;
+    use vortex_array::optimizer::kernels::ArrayKernelsExt;
+    use vortex_array::scalar_fn::ScalarFnVTableExt;
+    use vortex_session::VortexSession;
+
+    use super::StatFn;
+    use super::StatOptions;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
+
+    fn sum() -> AggregateFnRef {
+        Sum.bind(NumericalAggregateOpts::skip_nans())
+    }
+
+    fn int() -> DType {
+        DType::Primitive(PType::I32, NonNullable)
+    }
+
+    /// `stat` executes any input its aggregate function has a state dtype for.
+    #[rstest]
+    #[case::sum_int(sum(), vec![int()], true)]
+    #[case::sum_utf8(sum(), vec![DType::Utf8(NonNullable)], false)]
+    #[case::null_count_utf8(NullCount.bind(EmptyOptions), vec![DType::Utf8(NonNullable)], true)]
+    #[case::no_input(sum(), vec![], false)]
+    #[case::two_inputs(sum(), vec![int(), int()], false)]
+    fn stat_supports(
+        #[case] aggregate_fn: AggregateFnRef,
+        #[case] args: Vec<DType>,
+        #[case] supported: bool,
+    ) {
+        assert_eq!(
+            SESSION
+                .kernels()
+                .supports(&StatFn.bind(StatOptions::new(aggregate_fn)), &args),
+            supported
+        );
+    }
 }

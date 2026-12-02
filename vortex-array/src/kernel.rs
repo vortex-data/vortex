@@ -19,9 +19,19 @@ use vortex_error::VortexResult;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayView;
 use crate::array::VTable;
+use crate::dtype::DType;
 use crate::matcher::Matcher;
+
+/// Asks whether a parent supports children of these dtypes.
+///
+/// [`ExecuteParentKernel::supports`] and
+/// [`ScalarFnVTable::supports`](crate::scalar_fn::ScalarFnVTable::supports) receive one to ask
+/// about the dtypes nested in their own, such as the elements of a list. It answers from the same snapshot of the session's support
+/// declarations as the question that called it.
+pub type SupportsFn<'a> = &'a dyn Fn(&ArrayDataRef, &[DType]) -> bool;
 
 /// A kernel that allows a child encoding `V` to execute its parent array in a fused manner.
 ///
@@ -45,4 +55,24 @@ pub trait ExecuteParentKernel<V: VTable>: Debug + Send + Sync + 'static {
         child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>>;
+
+    /// Returns whether this kernel executes `parent` for children of these dtypes, one per slot.
+    ///
+    /// Registering the kernel puts this in the session's one map of support declarations,
+    /// beside the scalar functions' own. Implementations must check `children` themselves; a
+    /// kernel on a non-canonical encoding is a fast path, never changes what a parent supports,
+    /// and keeps the default.
+    ///
+    /// `supports` asks about nested dtypes. `parent` is the parent's vtable and data, without
+    /// children. For a scalar function it is
+    /// the `ScalarFn` encoding bound to the function, so a cast reads its target with
+    /// `parent.as_opt::<ScalarFn>()` and then the function's options.
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _parent: &ArrayDataRef,
+        _children: &[DType],
+    ) -> bool {
+        false
+    }
 }

@@ -13,7 +13,6 @@ mod timestamp;
 mod unit;
 
 pub use counts::map_counts;
-pub(crate) use counts::map_scalar_count;
 pub use date::*;
 pub use duration::*;
 pub use matcher::*;

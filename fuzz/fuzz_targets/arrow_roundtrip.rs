@@ -172,13 +172,7 @@ fn arbitrary_time_storage(
     dtype: &DType,
     len: usize,
 ) -> arbitrary::Result<ArrayRef> {
-    let units_per_day: i64 = match unit {
-        TimeUnit::Seconds => 86_400,
-        TimeUnit::Milliseconds => 86_400_000,
-        TimeUnit::Microseconds => 86_400_000_000,
-        TimeUnit::Nanoseconds => 86_400_000_000_000,
-        TimeUnit::Days => unreachable!("Time rejects days"),
-    };
+    let units_per_day = unit.units_per_day();
 
     let mut values = Vec::with_capacity(len);
     let mut valid = Vec::with_capacity(len);
