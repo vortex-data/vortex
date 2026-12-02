@@ -9,10 +9,15 @@ use std::sync::LazyLock;
 
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
+use vortex_error::VortexResult;
 use vortex_session::VortexSession;
+
+use crate::datetime::TimeUnit;
+use crate::datetime::Timestamp;
 
 pub(crate) static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -36,4 +41,17 @@ pub(crate) fn primitive_array<T: NativePType + Copy>(
             PrimitiveArray::from_option_iter(values.iter().copied()).into_array()
         }
     }
+}
+
+pub(crate) fn timestamp_array(
+    zone: &str,
+    unit: TimeUnit,
+    values: &[Option<i64>],
+    nullability: Nullability,
+) -> VortexResult<ArrayRef> {
+    Ok(ExtensionArray::try_new(
+        Timestamp::new_with_tz(unit, Some(zone.into()), nullability).erased(),
+        primitive_array(values, nullability),
+    )?
+    .into_array())
 }
