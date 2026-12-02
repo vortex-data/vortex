@@ -48,6 +48,7 @@ impl Id {
     /// Ids are interned densely from zero, so the index can address a `Vec` with one slot per id.
     /// An implementation detail of session registries, not part of the public API.
     #[doc(hidden)]
+    #[inline]
     pub fn index(&self) -> usize {
         self.0.into_usize()
     }
