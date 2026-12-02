@@ -56,7 +56,7 @@ pub enum ListTransformOptions {
     /// The lambda as written, in an [`Expression`](vortex_expr::Expression).
     Lambda(Lambda),
     /// The lambda bound to the element's dtype, in a
-    /// [`BoundExpression`](vortex_array::expr::BoundExpression) or an array.
+    /// [`BoundExpression`] or an array.
     Bound(BoundLambda),
 }
 
