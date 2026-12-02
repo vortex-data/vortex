@@ -3,9 +3,9 @@
 
 //! Benchmarks for filter evaluation on a flat layout that holds one block of strings.
 //!
-//! Each predicate keeps null paths and the paths inside a number of subtrees, so it references the
-//! block twice per subtree (`=` for the subtree root, `LIKE` for its descendants). Zstd has no
-//! kernel for either function, FSST has one for both, and `VarBinView` is already decoded.
+//! The predicate keeps null paths and the paths inside 16 subtrees, so it references the block
+//! twice per subtree (`=` for the subtree root, `LIKE` for its descendants). The block is Zstd,
+//! which has no kernel for either function, so each reference needs the block decoded.
 
 #![expect(clippy::unwrap_used)]
 
@@ -29,8 +29,6 @@ use vortex_expr::lit;
 use vortex_expr::or;
 use vortex_expr::or_collect;
 use vortex_expr::root;
-use vortex_fsst::fsst_compress;
-use vortex_fsst::fsst_train_compressor;
 use vortex_functions::expr::is_null;
 use vortex_functions::expr::like;
 use vortex_io::runtime::single::block_on as block_on_runtime;
@@ -60,30 +58,17 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .with::<LayoutSession>()
         .with::<RuntimeSession>();
     vortex_functions::initialize(&session);
-    vortex_fsst::initialize(&session);
     vortex_zstd::initialize(&session);
     session
 });
 
-/// Small enough that the most references run in under a millisecond while each decodes the block.
 const ROW_COUNT: usize = 1024;
 
 /// Paths in the block descend from this many roots.
 const ROOT_COUNT: usize = 32;
 
-/// Subtree counts to sweep. One subtree is two references to the block.
-const SUBTREE_COUNTS: &[usize] = &[1, 4];
-
-/// Selecting every eighth row puts the selection below the reader's density threshold, where it
-/// filters the predicate before executing it.
-const SPARSE_SELECTED_ROW_STRIDE: usize = 8;
-
-#[derive(Clone, Copy)]
-enum StringEncoding {
-    VarBinView,
-    Zstd,
-    Fsst,
-}
+/// One subtree is two references to the block.
+const SUBTREE_COUNT: usize = 16;
 
 /// One path component: a timestamp and an identifier, 54 bytes.
 fn path_component(component_index: usize) -> String {
@@ -116,26 +101,16 @@ fn paths() -> Vec<Option<String>> {
         .collect()
 }
 
-fn encode_paths(encoding: StringEncoding) -> ArrayRef {
+fn zstd_paths() -> ArrayRef {
     let mut ctx = SESSION.create_execution_ctx();
     let paths = VarBinViewArray::from_iter(paths(), DType::Utf8(Nullability::Nullable));
-    match encoding {
-        StringEncoding::VarBinView => paths.into_array(),
-        StringEncoding::Zstd => Zstd::from_var_bin_view(&paths, 3, 0, &mut ctx)
-            .unwrap()
-            .into_array(),
-        StringEncoding::Fsst => {
-            let paths = paths.into_array();
-            let compressor = fsst_train_compressor(&paths, &mut ctx).unwrap();
-            fsst_compress(&paths, &compressor, &mut ctx)
-                .unwrap()
-                .into_array()
-        }
-    }
+    Zstd::from_var_bin_view(&paths, 3, 0, &mut ctx)
+        .unwrap()
+        .into_array()
 }
 
 /// Writes the paths as one flat layout and returns a reader over it.
-fn flat_reader(encoding: StringEncoding) -> LayoutReaderRef {
+fn flat_reader() -> LayoutReaderRef {
     block_on_runtime(|handle| async move {
         let session = SESSION.clone().with_handle(handle);
         let segments = Arc::new(TestSegments::default());
@@ -144,7 +119,7 @@ fn flat_reader(encoding: StringEncoding) -> LayoutReaderRef {
             .write_stream(
                 ArrayContext::empty().into(),
                 Arc::<TestSegments>::clone(&segments),
-                encode_paths(encoding).to_array_stream().sequenced(ptr),
+                zstd_paths().to_array_stream().sequenced(ptr),
                 eof,
                 &session,
             )
@@ -156,9 +131,9 @@ fn flat_reader(encoding: StringEncoding) -> LayoutReaderRef {
     })
 }
 
-/// Keeps null paths and the paths inside the first `subtree_count` subtrees.
-fn null_or_subtrees_predicate(subtree_count: usize) -> Expression {
-    let in_any_subtree = or_collect((0..subtree_count).flat_map(|root_index| {
+/// Keeps null paths and the paths inside the first [`SUBTREE_COUNT`] subtrees.
+fn null_or_subtrees_predicate() -> Expression {
+    let in_any_subtree = or_collect((0..SUBTREE_COUNT).flat_map(|root_index| {
         let root_path = root_path(root_index);
         [
             like(root(), lit(format!("{root_path}.%"))),
@@ -169,15 +144,12 @@ fn null_or_subtrees_predicate(subtree_count: usize) -> Expression {
     or(is_null(root()), in_any_subtree)
 }
 
-fn bench_filter(
-    bencher: Bencher,
-    encoding: StringEncoding,
-    predicate: Expression,
-    selected_row_stride: usize,
-) {
-    let reader = flat_reader(encoding);
-    let predicate = predicate.bind(reader.dtype()).unwrap();
-    let selected_rows = Mask::from_iter((0..ROW_COUNT).map(|row| row % selected_row_stride == 0));
+/// Every row is selected, so the reader executes the predicate over the whole block.
+#[divan::bench]
+fn zstd_subtrees(bencher: Bencher) {
+    let reader = flat_reader();
+    let predicate = null_or_subtrees_predicate().bind(reader.dtype()).unwrap();
+    let selected_rows = Mask::new_true(ROW_COUNT);
 
     bencher.bench_local(|| {
         block_on(
@@ -191,65 +163,4 @@ fn bench_filter(
         )
         .unwrap()
     });
-}
-
-/// Neither function has a Zstd kernel, so every reference would decompress the block.
-#[divan::bench(args = SUBTREE_COUNTS)]
-fn zstd_subtrees(bencher: Bencher, subtree_count: usize) {
-    bench_filter(
-        bencher,
-        StringEncoding::Zstd,
-        null_or_subtrees_predicate(subtree_count),
-        1,
-    );
-}
-
-/// The same predicates on a sparse selection, where the reader filters before executing.
-#[divan::bench(args = SUBTREE_COUNTS)]
-fn zstd_subtrees_sparse_selection(bencher: Bencher, subtree_count: usize) {
-    bench_filter(
-        bencher,
-        StringEncoding::Zstd,
-        null_or_subtrees_predicate(subtree_count),
-        SPARSE_SELECTED_ROW_STRIDE,
-    );
-}
-
-/// One reference: nothing is decoded more than once either way.
-#[divan::bench]
-fn zstd_single_comparison(bencher: Bencher) {
-    bench_filter(
-        bencher,
-        StringEncoding::Zstd,
-        eq(root(), lit(root_path(0))),
-        1,
-    );
-}
-
-/// Only validity is read, so the block is never decompressed.
-#[divan::bench]
-fn zstd_is_null(bencher: Bencher) {
-    bench_filter(bencher, StringEncoding::Zstd, is_null(root()), 1);
-}
-
-/// Both functions have an FSST kernel, so the block stays compressed.
-#[divan::bench(args = SUBTREE_COUNTS)]
-fn fsst_subtrees(bencher: Bencher, subtree_count: usize) {
-    bench_filter(
-        bencher,
-        StringEncoding::Fsst,
-        null_or_subtrees_predicate(subtree_count),
-        1,
-    );
-}
-
-/// The block is already decoded.
-#[divan::bench(args = SUBTREE_COUNTS)]
-fn var_bin_view_subtrees(bencher: Bencher, subtree_count: usize) {
-    bench_filter(
-        bencher,
-        StringEncoding::VarBinView,
-        null_or_subtrees_predicate(subtree_count),
-        1,
-    );
 }
