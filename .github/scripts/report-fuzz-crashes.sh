@@ -7,10 +7,7 @@ set -euo pipefail
 shopt -s nullglob
 status=0
 fix_issue=""
-# GitHub's issue listing lags issue creation by several seconds, so a listing made
-# right after this run opens an issue misses it, and the parallel fuzzing jobs'
-# copies of one crash would each open their own issue. Issues this run opens are
-# kept here and always take part in the duplicate check.
+# The issue listing lags issue creation, so dedup also checks issues this run opened.
 echo '[]' > created_issues.json
 for log in logs/fuzz_repro/*.log; do
   crash=$(basename "$log" .log)
