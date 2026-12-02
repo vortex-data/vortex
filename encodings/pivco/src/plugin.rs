@@ -25,6 +25,7 @@ use vortex_session::VortexSession;
 use pivco::DEFAULT_BLOCK_SHIFT;
 use pivco::EMPTY_TREE_BYTES;
 use pivco::MAX_BLOCK_SHIFT;
+use pivco::MAX_SYMS;
 use pivco::MIN_BLOCK_SHIFT;
 use pivco::PivcoBlockOffset;
 use pivco::PivcoTree;
@@ -142,7 +143,7 @@ impl ArrayPlugin for PivcoPlugin {
             );
         }
 
-        let tree = PivcoTree::from_bytes(&metadata.tree_bytes)
+        let tree = PivcoTree::from_bytes_bounded(&metadata.tree_bytes, MAX_SYMS)
             .map_err(|e| vortex_error::vortex_err!("{e}"))?;
 
         let validity = if metadata.has_validity {
