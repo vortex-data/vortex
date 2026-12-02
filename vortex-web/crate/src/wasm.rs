@@ -624,11 +624,7 @@ fn build_layout_tree(
         dtype: layout.dtype().to_string(),
         row_count,
         row_offset: parent_row_offset,
-        // A layout that the session cannot write has no metadata to measure.
-        metadata_bytes: SESSION
-            .layout_serialize(layout.as_ref())
-            .map(|serialized| serialized.metadata.len())
-            .unwrap_or_default(),
+        metadata_bytes: SESSION.layout_serialize(layout.as_ref())?.metadata.len(),
         segment_ids: layout.segment_ids().iter().map(|s| **s).collect(),
         child_type: child_type.clone(),
         children: children_json,
@@ -640,11 +636,7 @@ fn build_layout_tree(
 fn sum_metadata_bytes(layout: &LayoutRef) -> VortexResult<u64> {
     let mut total = 0u64;
     for node in layout.depth_first_traversal() {
-        // A layout that the session cannot write has no metadata to measure.
-        total += SESSION
-            .layout_serialize(node?.as_ref())
-            .map(|serialized| serialized.metadata.len())
-            .unwrap_or_default() as u64;
+        total += SESSION.layout_serialize(node?.as_ref())?.metadata.len() as u64;
     }
     Ok(total)
 }

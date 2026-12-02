@@ -138,7 +138,8 @@ async fn exec_layout_tree(
         let output = footer
             .layout()
             .display_tree_with_segments(vxf.segment_source())
-            .await?;
+            .await?
+            .with_session(session);
         println!("{output}");
     } else {
         // In non-verbose mode, just display layout tree without fetching segments.
@@ -168,11 +169,7 @@ fn layout_to_json(session: &VortexSession, layout: LayoutRef) -> VortexResult<La
         encoding: layout.encoding_id().to_string(),
         dtype: layout.dtype().to_string(),
         row_count: layout.row_count(),
-        // A layout that the session cannot write has no metadata to measure.
-        metadata_bytes: session
-            .layout_serialize(layout.as_ref())
-            .map(|serialized| serialized.metadata.len())
-            .unwrap_or_default(),
+        metadata_bytes: session.layout_serialize(layout.as_ref())?.metadata.len(),
         segment_ids: layout.segment_ids().iter().map(|s| **s).collect(),
         children: children_json,
     })

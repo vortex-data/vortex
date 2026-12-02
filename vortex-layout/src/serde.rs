@@ -339,8 +339,6 @@ mod tests {
         }
     }
 
-    /// Writes a flat layout through `layout_ctx` with `plugin` registered for flat layouts, then
-    /// reads it back.
     /// The metadata that a foreign layout was read with.
     fn foreign_metadata(layout: &LayoutRef) -> Vec<u8> {
         foreign_serialization(layout.as_ref())
@@ -348,6 +346,8 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// Writes a flat layout through `layout_ctx` with `plugin` registered for flat layouts, then
+    /// reads it back.
     fn round_trip(plugin: FlatV0, layout_ctx: &LayoutContext) -> VortexResult<LayoutRef> {
         let session = VortexSession::empty().with::<LayoutSession>();
         let plugin: Arc<dyn LayoutPlugin> = Arc::new(plugin);
