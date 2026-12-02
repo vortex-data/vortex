@@ -198,7 +198,7 @@ The engine drivers differ only in where they put these steps:
 from how it runs. That makes optimization a rewrite of one tree, done once per scan, with rules that
 can cross layout boundaries. Every chunk then runs the same optimized plan.
 
-A plan operator is a `PlanVTable` implementation (`vortex_layout::plan::physical`):
+A plan operator is a `PlanVTable` implementation (`vortex_scan::plan`):
 
 | Item | Contract |
 | --- | --- |

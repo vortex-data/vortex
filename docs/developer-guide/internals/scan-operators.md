@@ -48,7 +48,7 @@ one of its outlets is full. It is re-run when that one condition clears.
 
 ## The contracts
 
-Both traits live in `vortex_layout::plan::physical::operator`.
+Both traits live in `vortex_scan::execution::operator`.
 
 ### Operator
 
