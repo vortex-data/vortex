@@ -356,7 +356,6 @@ mod tests {
     use crate::layouts::repartition::RepartitionWriterOptions;
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
-    use crate::layouts::zoned::writer::ZoneMapOptions;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::segments::TestSegments;
@@ -618,10 +617,7 @@ mod tests {
                 let zoned = ZonedStrategy::new(
                     list_layout,
                     Arc::clone(&stats),
-                    ZonedLayoutOptions {
-                        zone_maps: vec![ZoneMapOptions::new(zone_len)],
-                        ..Default::default()
-                    },
+                    ZonedLayoutOptions::with_zone_len(zone_len),
                 );
                 Arc::new(RepartitionStrategy::new(
                     zoned,

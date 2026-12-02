@@ -31,7 +31,6 @@ use vortex_layout::layouts::list::writer::ListLayoutStrategy;
 use vortex_layout::layouts::repartition::RepartitionStrategy;
 use vortex_layout::layouts::repartition::RepartitionWriterOptions;
 use vortex_layout::layouts::table::TableStrategy;
-use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
 use vortex_session::VortexSession;
@@ -170,10 +169,11 @@ impl WriteStrategyBuilder {
     /// Override the zone maps written for each column.
     ///
     /// By default every column gets one zone map of [`Self::with_row_block_size`] rows holding the
-    /// default pruning aggregates. Field paths are matched after the root struct is split into
-    /// columns, as for [`Self::with_field_writer`].
+    /// default pruning aggregates, as [`ZonedLayoutOptions::with_zone_len`] chooses them. Field
+    /// paths are matched after the root struct is split into columns, as for
+    /// [`Self::with_field_writer`].
     ///
-    /// These options replace that default as a whole, zone length included: a zone map left at
+    /// These options replace that default as a whole, zone length included:
     /// [`ZonedLayoutOptions::default`] has 8,192-row zones whatever the row block size is.
     pub fn with_zoned(mut self, zoned: ZonedLayoutOptions) -> Self {
         self.zoned = Some(zoned);
@@ -303,12 +303,11 @@ impl WriteStrategyBuilder {
         );
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
-        let zoned = self.zoned.unwrap_or_else(|| ZonedLayoutOptions {
-            zone_maps: vec![ZoneMapOptions::new(
+        let zoned = self.zoned.unwrap_or_else(|| {
+            ZonedLayoutOptions::with_zone_len(
                 NonZeroU32::try_from(row_block_size)
                     .vortex_expect("row block size must fit in a u32"),
-            )],
-            ..Default::default()
+            )
         });
 
         // 2. calculate stats for each row group

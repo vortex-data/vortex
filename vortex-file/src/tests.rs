@@ -131,15 +131,14 @@ use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
 use vortex_layout::layouts::zoned::Zoned;
-use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
+use vortex_layout::layouts::zoned::writer::default_zone_maps;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_layout::session::LayoutSession;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
-use vortex_utils::aliases::hash_map::HashMap;
 use vortex_zigzag::ZigZag;
 
 use crate::MAX_METADATA_SEGMENTS;
@@ -3641,18 +3640,17 @@ async fn with_zoned_chooses_each_column_zone_map() -> VortexResult<()> {
     let column = || PrimitiveArray::from_iter((0..64i32).map(|i| (i * 37) % 23)).into_array();
     let array = StructArray::from_fields(&[("a", column()), ("b", column()), ("c", column())])?
         .into_array();
-    let zone_map =
-        |zone_len: u32| ZoneMapOptions::new(NonZeroU32::new(zone_len).vortex_expect("non zero"));
+    let rows = |rows: u32| NonZeroU32::new(rows).vortex_expect("non zero");
     let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
         .with_row_block_size(16)
-        .with_zoned(ZonedLayoutOptions {
-            zone_maps: vec![zone_map(32)],
-            field_overrides: HashMap::from_iter([
-                (FieldPath::from_name("b"), vec![]),
-                (FieldPath::from_name("c"), vec![zone_map(8)]),
-            ]),
-            ..Default::default()
-        })
+        .with_zoned(
+            ZonedLayoutOptions::with_zone_len(rows(32))
+                .override_zone_maps_for_field(FieldPath::from_name("b"), [])
+                .override_zone_maps_for_field(
+                    FieldPath::from_name("c"),
+                    default_zone_maps(column().dtype(), rows(8)),
+                ),
+        )
         .build();
 
     let mut buffer = ByteBufferMut::empty();

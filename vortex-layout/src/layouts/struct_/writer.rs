@@ -288,7 +288,6 @@ mod tests {
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
-    use crate::layouts::zoned::writer::ZoneMapOptions;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::segments::TestSegments;
@@ -305,12 +304,7 @@ mod tests {
             Arc::new(ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                ZonedLayoutOptions {
-                    zone_maps: vec![ZoneMapOptions::new(
-                        NonZeroU32::new(3).vortex_expect("non zero"),
-                    )],
-                    ..Default::default()
-                },
+                ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
             )),
         );
         let is_nullable = validity.nullability().is_nullable();
@@ -347,12 +341,7 @@ mod tests {
             Arc::new(ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                ZonedLayoutOptions {
-                    zone_maps: vec![ZoneMapOptions::new(
-                        NonZeroU32::new(3).vortex_expect("non zero"),
-                    )],
-                    ..Default::default()
-                },
+                ZonedLayoutOptions::with_zone_len(NonZeroU32::new(3).vortex_expect("non zero")),
             )),
         );
         let (ptr, eof) = SequenceId::root().split();

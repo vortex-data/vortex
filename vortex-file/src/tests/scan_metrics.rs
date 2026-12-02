@@ -29,7 +29,6 @@ use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::row_idx::row_idx;
 use vortex_layout::layouts::table::TableStrategy;
-use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
 use vortex_layout::scan::metrics::ScanMetrics;
@@ -61,10 +60,7 @@ async fn scan_file(values: [[i32; 2]; 4]) -> VortexResult<VortexFile> {
         Arc::new(ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                zone_maps: vec![ZoneMapOptions::new(NonZeroU32::new(2).unwrap())],
-                ..Default::default()
-            },
+            ZonedLayoutOptions::with_zone_len(NonZeroU32::new(2).unwrap()),
         )),
     );
     let mut buffer = ByteBufferMut::empty();

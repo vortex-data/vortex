@@ -66,7 +66,6 @@ use crate::layouts::indexed::tests::fixed_superset::FixedSupersetIndex;
 use crate::layouts::indexed::tests::fixed_superset::INDEX_ROWS;
 use crate::layouts::repartition::RepartitionStrategy;
 use crate::layouts::repartition::RepartitionWriterOptions;
-use crate::layouts::zoned::writer::ZoneMapOptions;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
 use crate::scan::scan_builder::ScanBuilder;
@@ -928,12 +927,9 @@ async fn probing_loads_only_the_index_chunks_its_filter_cannot_prune() -> Vortex
         ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                zone_maps: vec![ZoneMapOptions::new(
-                    NonZeroU32::new(2).ok_or_else(|| vortex_err!("non-zero"))?,
-                )],
-                ..Default::default()
-            },
+            ZonedLayoutOptions::with_zone_len(
+                NonZeroU32::new(2).ok_or_else(|| vortex_err!("non-zero"))?,
+            ),
         ),
         RepartitionWriterOptions {
             block_size_minimum: 0,
