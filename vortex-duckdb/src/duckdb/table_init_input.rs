@@ -43,6 +43,11 @@ impl<'a> TableInitInput<'a> {
         }
     }
 
+    /// The client context of the query the scan runs in.
+    pub fn client_context(&self) -> cpp::duckdb_client_context {
+        self.input.client_context
+    }
+
     /// Returns the table filter set for the table function.
     pub fn table_filter_set(&self) -> Option<&TableFilterSetRef> {
         let ptr = self.input.filters;

@@ -10,7 +10,6 @@ use anyhow::Result;
 use geo_types::LineString;
 use geo_types::Polygon;
 use num_traits::AsPrimitive;
-use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 use rstest::rstest;
 use tempfile::NamedTempFile;
@@ -45,6 +44,7 @@ use vortex_spatial::extension::WellKnownBinary;
 use wkb::writer::WriteOptions;
 
 use super::load_spatial;
+use super::lock_scan_mode;
 use crate::RUNTIME;
 use crate::SESSION;
 use crate::cpp;
@@ -566,8 +566,7 @@ struct ScanV2Guard {
 
 impl ScanV2Guard {
     fn acquire() -> Self {
-        static LOCK: Mutex<()> = Mutex::new(());
-        let lock = LOCK.lock();
+        let lock = lock_scan_mode();
         Self {
             previous: crate::scan_v2(),
             _lock: lock,

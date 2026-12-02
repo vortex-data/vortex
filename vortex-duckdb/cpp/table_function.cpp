@@ -332,6 +332,11 @@ static bool projection_expression_pushdown(ClientContext &,
     return ret;
 }
 
+static void vortex_scan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+    const VortexParkScope park_scope(input);
+    MultiFileFunction<VortexReaderInterface>::MultiFileScan(context, input, output);
+}
+
 duckdb_state register_table_function(DatabaseInstance &db, LogicalType parameter, const std::string &name) {
     MultiFileFunction<VortexReaderInterface> fn {Identifier(name)};
     FunctionSignature signature;
@@ -342,6 +347,7 @@ duckdb_state register_table_function(DatabaseInstance &db, LogicalType parameter
             .Add("hive_partitioning", LogicalType::BOOLEAN);
     });
     fn.GetSignature() = std::move(signature);
+    fn.function = vortex_scan;
 
     fn.filter_pushdown = true;
     fn.filter_prune = true;

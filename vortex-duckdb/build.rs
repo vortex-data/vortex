@@ -35,10 +35,11 @@ const EXTRACT_MARKER: &str = ".vx-extract-complete";
 /// Marks a source tree extracted by [`extract_prebuilt_source`].
 const PARTIAL_EXTRACT_MARKER: &str = ".vx-extract-partial-complete";
 
-const SOURCE_FILES: [&str; 9] = [
+const SOURCE_FILES: [&str; 10] = [
     "cpp/vortex_duckdb.cpp",
     "cpp/copy_function.cpp",
     "cpp/expr.cpp",
+    "cpp/file_system.cpp",
     "cpp/spatial_overrides.cpp",
     "cpp/aggregate_fn_pushdown.cpp",
     "cpp/table_filter.cpp",
@@ -193,9 +194,10 @@ const DUCKDB_C_API_FUNCTIONS: [&str; 141] = [
     "duckdb_vector_size",
 ];
 
-const DUCKDB_C_API_HEADERS: [&str; 7] = [
+const DUCKDB_C_API_HEADERS: [&str; 8] = [
     "cpp/include/vortex_duckdb.h",
     "cpp/include/expr.h",
+    "cpp/include/file_system.h",
     "cpp/include/spatial_overrides.h",
     "cpp/include/table_filter.h",
     "cpp/include/vector.h",
@@ -561,6 +563,7 @@ fn bindgen_c2rust(crate_dir: &Path, duckdb_include_dir: &Path) {
         .rustified_enum("DUCKDB_VX_EXPR_CLASS")
         .rustified_enum("DUCKDB_VX_EXPR_TYPE")
         .rustified_enum("DUCKDB_VX_TABLE_FILTER_TYPE")
+        .rustified_enum("duckdb_vx_scan_status")
         .rustified_non_exhaustive_enum("DUCKDB_TYPE")
         .size_t_is_usize(true)
         .clang_arg(format!("-I{}", duckdb_include_dir.display()))

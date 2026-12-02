@@ -38,10 +38,12 @@ use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
 use vortex::expr::col;
 use vortex::expr::proto::ExprSerializeProtoExt;
+use vortex::io::request::IoScheduler;
 #[cfg(target_os = "linux")]
 use vortex::metrics::tracing::get_global_labels;
 use vortex::proto::expr as expr_pb;
 use vortex::scalar::Scalar;
+use vortex::scan::ScanStream;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::SESSION;
@@ -64,6 +66,8 @@ use crate::duckdb::Value;
 use crate::exporter::ArrayExporter;
 use crate::file_reader::FileScanState;
 use crate::file_reader::V2Stream;
+use crate::native_io::DuckDbFileSystem;
+use crate::native_io::DuckDbIo;
 use crate::projection::DuckdbField;
 use crate::projection::Filter;
 use crate::projection::Projection;
@@ -187,6 +191,10 @@ pub struct GlobalState {
     pub file_row_number_column_pos: Option<usize>,
     /// Whether the scan runs on the planner-driven V2 executor.
     pub scan_v2: bool,
+    /// For a V2 scan that reads as DuckDB async tasks, the query's own scheduler and the adapter
+    /// that performs its reads. `None` when a V2 scan reads through `IoStream` on the session's
+    /// scheduler.
+    pub(crate) native_io: Option<DuckDbIo>,
 
     // Following fields are used only in aggregate scans.
     pub aggregate_state: Mutex<AggregateState>,
@@ -209,6 +217,8 @@ pub enum Split {
     V1(BoxFuture<'static, VortexResult<Option<ArrayRef>>>),
     /// The thread's worker of the file's V2 scan, polled until it ends.
     V2(Box<V2Stream>),
+    /// The thread's worker of the file's V2 scan, whose reads run as DuckDB async tasks.
+    Native(Box<ScanStream>),
 }
 
 /// field position, accumulator
@@ -351,6 +361,13 @@ pub fn init_global(init_input: &TableInitInput) -> VortexResult<GlobalState> {
     );
 
     let projection = optimize_and_bind(projection, &bind_data.dtype)?;
+    let scan_v2 = crate::scan_v2();
+    let native_io = (scan_v2 && crate::native_io()).then(|| {
+        // SAFETY: the client context outlives the query's global state, and DuckDB runs or
+        // destroys every task of the query before it ends.
+        let reader = unsafe { DuckDbFileSystem::new(init_input.client_context()) };
+        DuckDbIo::new(IoScheduler::new(), Arc::new(reader))
+    });
     Ok(GlobalState {
         projection,
         filter,
@@ -359,7 +376,8 @@ pub fn init_global(init_input: &TableInitInput) -> VortexResult<GlobalState> {
         aggregate_state: Mutex::new(AggregateState::default()),
         row_count: AtomicU64::new(0),
         file_row_number_column_pos,
-        scan_v2: crate::scan_v2(),
+        scan_v2,
+        native_io,
     })
 }
 

@@ -57,6 +57,20 @@ struct VortexLocalState final : LocalTableFunctionState {
     vector<VortexJoinFilter> join_filters;
 };
 
+/// Lets the Vortex reads scanned during one call of the table function park the calling task,
+/// when DuckDB runs the scan as a task it can reschedule. MultiFileFunction does not pass the
+/// call's input to its readers, so the scope makes it visible to them on this thread.
+class VortexParkScope {
+public:
+    explicit VortexParkScope(const TableFunctionInput &input);
+    ~VortexParkScope();
+    VortexParkScope(const VortexParkScope &) = delete;
+    VortexParkScope &operator=(const VortexParkScope &) = delete;
+
+private:
+    const InterruptState *previous;
+};
+
 struct VortexMultiFileReader final : MultiFileReader {
     inline unique_ptr<MultiFileReader> Copy() const override {
         return make_uniq<VortexMultiFileReader>();

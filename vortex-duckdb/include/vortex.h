@@ -7,6 +7,7 @@
 // clang-format off
 
 #include "duckdb.h"
+#include "file_system.h"
 
 
 #pragma once
@@ -107,11 +108,17 @@ extern bool duckdb_reader_is_aggregate(const void *bind);
 extern bool duckdb_reader_try_initialize_scan(void *local, void *file);
 
 extern
-bool duckdb_reader_scan(const void *file,
-                        const void *global,
-                        void *local,
-                        duckdb_data_chunk chunk,
-                        duckdb_vx_error *error);
+duckdb_vx_scan_status duckdb_reader_scan(const void *file,
+                                         const void *global,
+                                         void *local,
+                                         duckdb_data_chunk chunk,
+                                         duckdb_vx_async_tasks tasks,
+                                         duckdb_vx_interrupt task,
+                                         duckdb_vx_error *error);
+
+extern void duckdb_io_task_execute(void *task, duckdb_vx_error *error);
+
+extern void duckdb_io_task_free(void *task);
 
 extern double duckdb_reader_get_progress_in_file(const void *file);
 
