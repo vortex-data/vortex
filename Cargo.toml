@@ -353,6 +353,7 @@ vortex-cuda = { path = "./vortex-cuda", default-features = false }
 vortex-cuda-driver = { path = "./vortex-cuda/driver" }
 vortex-cuda-macros = { path = "./vortex-cuda/macros" }
 vortex-duckdb = { path = "./vortex-duckdb", default-features = false }
+vortex-table = { path = "./vortex-table" }
 vortex-tui = { path = "./vortex-tui" }
 
 [workspace.lints.rust]

@@ -51,7 +51,9 @@ use vortex_bench::runner::filter_queries;
 use vortex_bench::setup_logging_and_tracing;
 use vortex_bench::v3;
 use vortex_datafusion::metrics::VortexMetricsFinder;
+use vortex_datafusion::v2::ScanForm;
 use vortex_datafusion::v2::VortexTable;
+use vortex_table::TableSource;
 
 /// Common arguments shared across benchmarks
 #[derive(Parser)]
@@ -130,6 +132,18 @@ struct Args {
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     scan_api: bool,
 
+    /// Register Vortex tables as one V2 scan over each table's files (`VortexTable` over a
+    /// `TableSource`, opened once per execution), whose workers every output partition polls,
+    /// stealing across files. Takes precedence over `--scan-api` and `--scan-v1`.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    scan_table: bool,
+
+    /// With the V2 scan, scan all files of an unordered listing-table scan as one table-wide
+    /// scan that every partition joins. Pass `--file-table-scan false` for one scan per opened
+    /// byte range.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    file_table_scan: bool,
+
     #[arg(long = "opt", value_delimiter = ',', value_parser = value_parser!(Opt))]
     options: Vec<Opt>,
 }
@@ -144,6 +158,8 @@ async fn main() -> anyhow::Result<()> {
     let opts = Opts::from(args.options);
     let scan_v2 = !args.scan_v1;
     let scan_api = args.scan_api;
+    let scan_table = args.scan_table;
+    let file_table_scan = args.file_table_scan;
 
     set_join_set_tracer(get_static_tracer())?;
     setup_logging_and_tracing(args.verbose, args.tracing)?;
@@ -203,8 +219,16 @@ async fn main() -> anyhow::Result<()> {
                         session.sql(&sql).await?.collect().await?;
                     }
                     datafusion_bench::make_object_store(&session, benchmark.data_url())?;
-                    register_benchmark_tables(&session, benchmark, format, scan_v2, scan_api)
-                        .await?;
+                    register_benchmark_tables(
+                        &session,
+                        benchmark,
+                        format,
+                        scan_v2,
+                        scan_api,
+                        scan_table,
+                        file_table_scan,
+                    )
+                    .await?;
                     Ok((session, format))
                 }
             },
@@ -266,12 +290,17 @@ async fn register_benchmark_tables<B: Benchmark + ?Sized>(
     format: Format,
     scan_v2: bool,
     scan_api: bool,
+    scan_table: bool,
+    file_table_scan: bool,
 ) -> anyhow::Result<()> {
-    if scan_api && matches!(format, Format::OnDiskVortex | Format::VortexCompact) {
+    let is_vortex = matches!(format, Format::OnDiskVortex | Format::VortexCompact);
+    if scan_table && is_vortex {
+        register_table_scan_tables(session, benchmark, format).await
+    } else if scan_api && is_vortex {
         register_v2_tables(session, benchmark, format).await
     } else {
         let benchmark_base = benchmark.data_url().join(&format!("{}/", format.name()))?;
-        let file_format = format_to_df_format(format, scan_v2)?;
+        let file_format = format_to_df_format(format, scan_v2, file_table_scan)?;
 
         for table in benchmark.table_specs().iter() {
             let pattern = benchmark.pattern(table.name, format);
@@ -341,6 +370,46 @@ async fn register_v2_tables<B: Benchmark + ?Sized>(
         let data_source: DataSourceRef = Arc::new(multi_ds);
 
         let table_provider = Arc::new(VortexTable::new(data_source, SESSION.clone(), arrow_schema));
+        session.register_table(table.name, table_provider)?;
+    }
+
+    Ok(())
+}
+
+/// Register each table as one V2 scan over its files: a `VortexTable` over a `TableSource`,
+/// opened once per execution, every output partition polling a worker of it.
+async fn register_table_scan_tables<B: Benchmark + ?Sized>(
+    session: &SessionContext,
+    benchmark: &B,
+    format: Format,
+) -> anyhow::Result<()> {
+    let benchmark_base = benchmark.data_url().join(&format!("{}/", format.name()))?;
+
+    for table in benchmark.table_specs().iter() {
+        let pattern = benchmark.pattern(table.name, format);
+        let table_url = ListingTableUrl::try_new(benchmark_base.clone(), pattern.clone())?;
+        let store = session
+            .state()
+            .runtime_env()
+            .object_store(table_url.object_store())?;
+        // Files are keyed by their whole path in the store, so tables of different formats or
+        // benchmarks never share a key.
+        let fs: FileSystemRef = Arc::new(ObjectStoreFileSystem::new(
+            Arc::clone(&store),
+            SESSION.handle(),
+        ));
+        let glob = match &pattern {
+            Some(p) => p.as_str().to_string(),
+            None => format!("*.{}", format.ext()),
+        };
+        let glob = format!("{}{glob}", benchmark_base.path().trim_start_matches('/'));
+
+        let source = TableSource::from_glob(SESSION.clone(), fs, &glob).await?;
+        let arrow_schema = Arc::new(SESSION.arrow().to_arrow_schema(source.dtype())?);
+        let table_provider = Arc::new(
+            VortexTable::new(Arc::new(source), SESSION.clone(), arrow_schema)
+                .with_scan_form(ScanForm::Opened),
+        );
         session.register_table(table.name, table_provider)?;
     }
 

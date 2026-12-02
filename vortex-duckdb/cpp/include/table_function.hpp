@@ -18,6 +18,10 @@ static_assert(sizeof(idx_t) == 8);
 
 bool is_vortex_scan(const BoundTableFunction &function);
 
+/// Registers the overload of `vortex_table_scan` taking `parameter`: one Vortex scan over every
+/// file, rather than DuckDB's multi-file scan. See src/table_scan.rs.
+duckdb_state register_table_scan_function(DatabaseInstance &db, LogicalType parameter);
+
 constexpr inline idx_t COUNT_STAR_PROJ_IDX = std::numeric_limits<idx_t>::max();
 
 struct TableFunctionUngroupedAggregateInput {

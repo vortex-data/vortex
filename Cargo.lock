@@ -2709,6 +2709,7 @@ dependencies = [
  "vortex-bench",
  "vortex-datafusion",
  "vortex-metrics",
+ "vortex-table",
 ]
 
 [[package]]
@@ -11571,6 +11572,7 @@ dependencies = [
  "vortex-array",
  "vortex-arrow",
  "vortex-json",
+ "vortex-table",
  "vortex-tensor",
  "vortex-utils",
 ]
@@ -11652,6 +11654,7 @@ dependencies = [
  "vortex-duckdb",
  "vortex-sequence",
  "vortex-spatial",
+ "vortex-table",
  "vortex-utils",
  "wkb",
  "zip",
@@ -12396,6 +12399,7 @@ dependencies = [
 name = "vortex-table"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "futures",
  "object_store 0.14.2",
  "parking_lot 0.12.5",

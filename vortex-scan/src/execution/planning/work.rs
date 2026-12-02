@@ -22,6 +22,8 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -64,6 +66,11 @@ impl Drop for Pending {
 pub(crate) struct Work {
     state: Mutex<State>,
     exhausted: ExhaustedFlag,
+    /// Units claimed so far. Changed under the state lock; read without it.
+    claimed: AtomicUsize,
+    /// Units known so far, which only grows. Changed under the state lock, before the units it
+    /// counts can be claimed; read without it.
+    total: AtomicUsize,
 }
 
 struct State {
@@ -73,8 +80,6 @@ struct State {
     unclaimed: u64,
     /// Claimed units of expanding plans whose chains are live.
     pending: usize,
-    claimed: usize,
-    total: usize,
     /// Workers waiting for a unit to appear.
     waiting: HashMap<WorkerId, Waker>,
 }
@@ -117,11 +122,11 @@ impl Work {
                 deques: Vec::new(),
                 unclaimed: units,
                 pending: 0,
-                claimed: 0,
-                total: usize::try_from(units).unwrap_or(usize::MAX),
                 waiting: HashMap::default(),
             }),
             exhausted,
+            claimed: AtomicUsize::new(0),
+            total: AtomicUsize::new(usize::try_from(units).unwrap_or(usize::MAX)),
         });
         work.settle(&mut work.state.lock());
         work
@@ -155,7 +160,7 @@ impl Work {
         let mut state = self.state.lock();
         let units = range.len();
         state.unclaimed += u64::from(units);
-        state.total = state.total.saturating_add(units as usize);
+        self.total.fetch_add(units as usize, Ordering::Release);
         state.deques[worker.0 as usize]
             .ranges
             .push_front(Keyed { range, prefix });
@@ -201,7 +206,7 @@ impl Work {
             state.deques[own].ranges.pop_front();
         }
         state.unclaimed -= 1;
-        state.claimed += 1;
+        self.claimed.fetch_add(1, Ordering::Release);
         state.waiting.remove(&worker);
         let pending = range.plan.expands().then(|| {
             state.pending += 1;
@@ -243,13 +248,12 @@ impl Work {
         wake_all(&mut state.waiting);
     }
 
-    /// Claimed units out of the units known so far.
+    /// Claimed units out of the units known so far. Takes no lock. `total` is read after
+    /// `claimed` and only grows, so `claimed <= total`.
     pub(crate) fn progress(&self) -> Progress {
-        let state = self.state.lock();
-        Progress {
-            claimed: state.claimed,
-            total: state.total,
-        }
+        let claimed = self.claimed.load(Ordering::Acquire);
+        let total = self.total.load(Ordering::Acquire);
+        Progress { claimed, total }
     }
 
     /// Sets the flag, and wakes every waiting worker, once the scan is exhausted.

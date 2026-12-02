@@ -210,6 +210,14 @@ extensions_options! {
         /// or for one table with `OPTIONS(scan_v2 'true')`. In Rust, set
         /// `VortexTableOptions { scan_v2: true, ..Default::default() }` on the factory.
         pub scan_v2: bool, default = false
+        /// Scan every file of an unordered V2 scan as one table-wide scan that every partition
+        /// joins, so partitions share each file's work until the whole scan ends, rather than
+        /// each partition reading the byte ranges it opened alone. Applies only when the scan has
+        /// no limit, ordering, declared output partitioning, partition columns or access plans;
+        /// files whose dtypes differ are scanned range by range.
+        ///
+        /// Enabled by default.
+        pub file_table_scan: bool, default = true
         /// The number of bytes to read when parsing a file footer.
         ///
         /// Values smaller than `MAX_POSTSCRIPT_SIZE + EOF_SIZE` will be clamped to that minimum

@@ -109,9 +109,14 @@ pub fn make_object_store(
     }
 }
 
-pub fn format_to_df_format(format: Format, scan_v2: bool) -> anyhow::Result<Arc<dyn FileFormat>> {
+pub fn format_to_df_format(
+    format: Format,
+    scan_v2: bool,
+    file_table_scan: bool,
+) -> anyhow::Result<Arc<dyn FileFormat>> {
     let mut options = vortex_table_options();
     options.scan_v2 = scan_v2;
+    options.file_table_scan = file_table_scan;
     Ok(match format {
         Format::Csv => Arc::new(CsvFormat::default()) as _,
         Format::Parquet => Arc::new(ParquetFormat::new()),

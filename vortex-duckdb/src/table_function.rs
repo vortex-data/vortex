@@ -311,7 +311,8 @@ pub fn finish_reading(global: &GlobalState, local: &mut LocalState) {
     agg.active_threads -= 1;
 }
 
-pub fn init_global(init_input: &TableInitInput) -> VortexResult<GlobalState> {
+/// The global state of a scan, which runs on the V2 executor when `scan_v2`.
+pub fn init_global(init_input: &TableInitInput, scan_v2: bool) -> VortexResult<GlobalState> {
     let bind_data = init_input.bind_data();
 
     build_partials(&bind_data.aggregates, &bind_data.columns, &bind_data.dtype)?;
@@ -361,7 +362,6 @@ pub fn init_global(init_input: &TableInitInput) -> VortexResult<GlobalState> {
     );
 
     let projection = optimize_and_bind(projection, &bind_data.dtype)?;
-    let scan_v2 = crate::scan_v2();
     let native_io = (scan_v2 && crate::native_io()).then(|| {
         // SAFETY: the client context outlives the query's global state, and DuckDB runs or
         // destroys every task of the query before it ends.

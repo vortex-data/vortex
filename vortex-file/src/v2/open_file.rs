@@ -17,6 +17,7 @@ use vortex_io::request::IoConsumer;
 use vortex_io::request::IoIntent;
 use vortex_io::request::IoRequest;
 use vortex_io::request::IoRequestId;
+use vortex_io::request::IoScheduler;
 use vortex_io::request::ObjectId;
 use vortex_io::request::ObjectRegistration;
 use vortex_io::request::ObjectSpec;
@@ -78,7 +79,19 @@ impl OpenFilePlanner {
         tail: Option<u32>,
         next: OpenedFile,
     ) -> Self {
-        let object = session.io_scheduler().registration(spec.clone());
+        Self::with_scheduler(session, &session.io_scheduler(), spec, tail, next)
+    }
+
+    /// Opens the file `spec` describes as [`new`](Self::new) does, registering it with
+    /// `scheduler`: the scheduler of the scan the planner runs in, when that is not the session's.
+    pub fn with_scheduler(
+        session: &VortexSession,
+        scheduler: &Arc<IoScheduler>,
+        spec: ObjectSpec,
+        tail: Option<u32>,
+        next: OpenedFile,
+    ) -> Self {
+        let object = scheduler.registration(spec.clone());
         Self {
             session: session.clone(),
             object,

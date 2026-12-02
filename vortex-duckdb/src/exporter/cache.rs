@@ -31,3 +31,17 @@ impl Default for ConversionCache {
         }
     }
 }
+
+impl ConversionCache {
+    /// The conversions the cache holds.
+    pub(crate) fn len(&self) -> usize {
+        self.dict_cache.len() + self.values_cache.len() + self.canonical_cache.len()
+    }
+
+    /// Drops every conversion, and the arrays the cache holds for them.
+    pub(crate) fn clear(&self) {
+        self.dict_cache.clear();
+        self.values_cache.clear();
+        self.canonical_cache.clear();
+    }
+}

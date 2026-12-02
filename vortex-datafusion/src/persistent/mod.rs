@@ -32,6 +32,7 @@ pub mod reader;
 mod sink;
 mod source;
 mod stream;
+mod table_scan;
 
 pub use access_plan::VortexAccessPlan;
 pub use format::VortexFormat;

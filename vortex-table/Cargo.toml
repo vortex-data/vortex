@@ -17,6 +17,7 @@ version = { workspace = true }
 workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 futures = { workspace = true, features = ["std"] }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }

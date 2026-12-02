@@ -33,6 +33,7 @@ mod file_reader;
 mod native_io;
 mod projection;
 mod table_function;
+mod table_scan;
 
 #[rustfmt::skip]
 #[allow(rustdoc::all)]

@@ -179,6 +179,38 @@ bool duckdb_copy_function_get_written_column_statistics(const void *global_data,
                                                         duckdb_vx_written_column_statistics *out,
                                                         duckdb_vx_error *error_out);
 
+extern
+duckdb_vx_data duckdb_table_scan_bind(const char *const *paths,
+                                      const size_t *path_lens,
+                                      size_t count,
+                                      duckdb_bind_result result,
+                                      duckdb_vx_error *error_out);
+
+extern void *duckdb_table_scan_bind_state(void *table);
+
+extern duckdb_vx_data duckdb_table_scan_bind_clone(const void *table);
+
+extern uint64_t duckdb_table_scan_file_count(const void *table);
+
+extern
+duckdb_vx_data duckdb_table_scan_init_global(const void *table,
+                                             const duckdb_vx_tfunc_init_input *init_input,
+                                             duckdb_vx_error *error_out);
+
+extern uint64_t duckdb_table_scan_max_threads(const void *global);
+
+extern double duckdb_table_scan_progress(const void *global);
+
+extern duckdb_vx_data duckdb_table_scan_init_local(const void *table, const void *global);
+
+extern
+duckdb_vx_scan_status duckdb_table_scan_scan(const void *global,
+                                             void *local,
+                                             duckdb_data_chunk chunk,
+                                             duckdb_vx_async_tasks tasks,
+                                             duckdb_vx_interrupt task,
+                                             duckdb_vx_error *error);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

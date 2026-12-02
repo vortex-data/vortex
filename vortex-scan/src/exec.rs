@@ -112,6 +112,17 @@ impl ScanExec {
     pub fn progress(&self) -> Option<Progress> {
         self.progress.as_ref().map(|progress| progress())
     }
+
+    /// Whether a stream created now could claim work at once: the scan is not exhausted and,
+    /// where the source reports progress, some known unit is unclaimed. A scan with nothing to
+    /// claim now may still find more as its planners discover work; the streams already polling it
+    /// take that work. Never blocks.
+    pub fn has_unclaimed(&self) -> bool {
+        !self.is_exhausted()
+            && self
+                .progress()
+                .is_none_or(|progress| progress.claimed < progress.total)
+    }
 }
 
 impl fmt::Debug for ScanExec {

@@ -48,6 +48,7 @@ vortex = { workspace = true, features = [
     "object_store_registry",
 ] }
 vortex-spatial = { workspace = true }
+vortex-table = { workspace = true }
 vortex-utils = { workspace = true, features = ["dashmap"] }
 
 [features]

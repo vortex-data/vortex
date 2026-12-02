@@ -35,7 +35,7 @@ const EXTRACT_MARKER: &str = ".vx-extract-complete";
 /// Marks a source tree extracted by [`extract_prebuilt_source`].
 const PARTIAL_EXTRACT_MARKER: &str = ".vx-extract-partial-complete";
 
-const SOURCE_FILES: [&str; 10] = [
+const SOURCE_FILES: [&str; 11] = [
     "cpp/vortex_duckdb.cpp",
     "cpp/copy_function.cpp",
     "cpp/expr.cpp",
@@ -45,6 +45,7 @@ const SOURCE_FILES: [&str; 10] = [
     "cpp/table_filter.cpp",
     "cpp/multi_file_reader.cpp",
     "cpp/table_function.cpp",
+    "cpp/table_scan.cpp",
     "cpp/vector.cpp",
 ];
 

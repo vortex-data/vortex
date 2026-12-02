@@ -118,6 +118,7 @@ use futures::TryStreamExt;
 use futures::future::try_join_all;
 use futures::lock::Mutex;
 use futures::stream;
+use futures::stream::BoxStream;
 use futures::task::AtomicWaker;
 use tokio::sync::OnceCell;
 use vortex::dtype::DType;
@@ -133,9 +134,12 @@ use vortex::expr::pack;
 use vortex::expr::root;
 use vortex::expr::stats::Precision;
 use vortex::expr::transform::replace;
+use vortex::io::runtime::IoStream;
+use vortex::io::session::IoSchedulerSessionExt;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::scan::DataSourceRef;
 use vortex::scan::PartitionStream;
+use vortex::scan::ScanExec;
 use vortex::scan::ScanRequest;
 use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
@@ -199,6 +203,21 @@ pub struct VortexDataSourceBuilder {
     projection: Option<Vec<usize>>,
     expression_converter: Arc<dyn ExpressionConverter>,
     output_ordering: Option<LexOrdering>,
+    scan_form: ScanForm,
+}
+
+/// How a [`VortexDataSource`] reads the scans of its source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScanForm {
+    /// Output partitions take the scan's [`partitions`](vortex::scan::DataSourceScan::partitions)
+    /// from one shared stream of them.
+    #[default]
+    Partitions,
+    /// The scan is [`open`](vortex::scan::DataSourceScan::open)ed once per execution and every
+    /// output partition polls its own stream of the one [`ScanExec`], so the partitions share
+    /// the scan's work. The source's scans must support `open` and read through the session's
+    /// I/O scheduler.
+    Opened,
 }
 
 impl VortexDataSourceBuilder {
@@ -253,6 +272,12 @@ impl VortexDataSourceBuilder {
     /// The adapter preserves this sequence using one output partition; it does not sort rows.
     pub fn with_output_ordering(mut self, ordering: LexOrdering) -> Self {
         self.output_ordering = Some(ordering);
+        self
+    }
+
+    /// Sets how the source's scans are read. Defaults to [`ScanForm::Partitions`].
+    pub fn with_scan_form(mut self, scan_form: ScanForm) -> Self {
+        self.scan_form = scan_form;
         self
     }
 
@@ -355,6 +380,7 @@ impl VortexDataSourceBuilder {
             limit: None,
             ordered: self.output_ordering.is_some(),
             target_parallelism: get_available_parallelism().unwrap_or(1),
+            scan_form: self.scan_form,
         })
     }
 }
@@ -369,6 +395,7 @@ impl VortexDataSource {
             arrow_schema: None,
             projection: None,
             output_ordering: None,
+            scan_form: ScanForm::default(),
         }
     }
 }
@@ -453,6 +480,7 @@ pub struct VortexDataSource {
     /// Target Arrow conversion concurrency when only one output partition is exposed.
     /// Each unordered output partition opens at most two Scan API partitions concurrently.
     target_parallelism: usize,
+    scan_form: ScanForm,
 }
 
 impl fmt::Debug for VortexDataSource {
@@ -501,46 +529,15 @@ impl VortexDataSource {
                 stream::empty(),
             )) as SendableRecordBatchStream
         } else {
-            let scan_request = ScanRequest {
-                projection: self.projected_projection.clone(),
-                filter: self.filter.clone(),
-                limit: self.limit.map(|l| u64::try_from(l).unwrap_or(u64::MAX)),
-                ordered: self.ordered,
-                ..Default::default()
-            };
-            let data_source = Arc::clone(&self.data_source);
-            let partitions = stream::try_unfold(Arc::clone(&execution), move |execution| {
-                let data_source = Arc::clone(&data_source);
-                let request = scan_request.clone();
-                async move {
-                    // Cancellation may retry initialization, but never runs attempts concurrently.
-                    let partitions = execution
-                        .scan_partitions
-                        .get_or_init(|| async {
-                            data_source
-                                .scan(request)
-                                .await
-                                .map(|scan| Mutex::new(Some(scan.partitions())))
-                        })
-                        .await
-                        .as_ref()
-                        .map_err(Clone::clone)?;
-                    let partition = {
-                        let mut partitions = partitions.lock().await;
-                        let next = match partitions.as_mut() {
-                            Some(partitions) => partitions.try_next().await?,
-                            None => None,
-                        };
-                        if next.is_none() {
-                            drop(partitions.take());
-                        }
-                        next
-                    };
-                    Ok(partition.map(|partition| (partition, execution)))
+            let batches = match self.scan_form {
+                ScanForm::Partitions => {
+                    self.partitions_batch_stream(Arc::clone(&execution), metrics.clone())
                 }
-            })
-            .boxed();
-            match self.batch_stream(partitions, partition, metrics.clone()) {
+                ScanForm::Opened => {
+                    Ok(self.opened_batch_stream(Arc::clone(&execution), metrics.clone()))
+                }
+            };
+            match batches.and_then(|stream| self.finish_batch_stream(stream, partition)) {
                 Ok(stream) => stream,
                 Err(err) => {
                     execution.cancel();
@@ -558,16 +555,143 @@ impl VortexDataSource {
         }))
     }
 
+    fn scan_request(&self) -> ScanRequest {
+        ScanRequest {
+            projection: self.projected_projection.clone(),
+            filter: self.filter.clone(),
+            limit: self.limit.map(|l| u64::try_from(l).unwrap_or(u64::MAX)),
+            ordered: self.ordered,
+            ..Default::default()
+        }
+    }
+
+    /// The output partition's stream of the scan's partitions, which it takes from the stream
+    /// the output partitions share.
+    fn partitions_batch_stream(
+        &self,
+        execution: Arc<ScanExecution>,
+        metrics: BaselineMetrics,
+    ) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
+        let scan_request = self.scan_request();
+        let data_source = Arc::clone(&self.data_source);
+        let partitions = stream::try_unfold(Arc::clone(&execution), move |execution| {
+            let data_source = Arc::clone(&data_source);
+            let request = scan_request.clone();
+            async move {
+                // Cancellation may retry initialization, but never runs attempts concurrently.
+                let partitions = execution
+                    .scan_partitions
+                    .get_or_init(|| async {
+                        data_source
+                            .scan(request)
+                            .await
+                            .map(|scan| Mutex::new(Some(scan.partitions())))
+                    })
+                    .await
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+                let partition = {
+                    let mut partitions = partitions.lock().await;
+                    let next = match partitions.as_mut() {
+                        Some(partitions) => partitions.try_next().await?,
+                        None => None,
+                    };
+                    if next.is_none() {
+                        drop(partitions.take());
+                    }
+                    next
+                };
+                Ok(partition.map(|partition| (partition, execution)))
+            }
+        })
+        .boxed();
+        self.batch_stream(partitions, metrics)
+    }
+
+    /// The output partition's own stream of the scan opened once for the execution. Every stream
+    /// of the one [`ScanExec`] is a worker of its shared work, computing on the polling thread.
+    fn opened_batch_stream(
+        &self,
+        execution: Arc<ScanExecution>,
+        metrics: BaselineMetrics,
+    ) -> BoxStream<'static, DFResult<RecordBatch>> {
+        let scan_request = self.scan_request();
+        let data_source = Arc::clone(&self.data_source);
+        let session = self.session.clone();
+        let target_field = Field::new_struct("", self.projected_schema.fields().clone(), false);
+        stream::once(async move {
+            // Cancellation may retry opening, but never runs attempts concurrently.
+            let exec = execution
+                .scan_exec
+                .get_or_init(|| async { data_source.scan(scan_request).await?.open() })
+                .await
+                .clone()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let batches = IoStream::new(exec.stream(), session.io_scheduler(), session.handle())
+                .map(move |chunk| {
+                    let _timer = metrics.elapsed_compute().timer();
+                    to_record_batch(chunk?, &target_field, &session)
+                })
+                .map_err(|e| DataFusionError::External(Box::new(e)));
+            Ok::<_, DataFusionError>(batches)
+        })
+        .try_flatten()
+        .boxed()
+    }
+
+    /// Applies the limit and the leftover projection to an output partition's batches.
+    fn finish_batch_stream(
+        &self,
+        stream: BoxStream<'static, DFResult<RecordBatch>>,
+        partition: usize,
+    ) -> DFResult<SendableRecordBatchStream> {
+        let projected_schema = Arc::clone(&self.projected_schema);
+        // Pre-build the leftover projector (if any) so we can apply it after batch conversion.
+        let leftover_projector = self
+            .leftover_projection
+            .as_ref()
+            .map(|proj| proj.make_projector(&self.projected_schema))
+            .transpose()?;
+
+        // DataFusion drops its own limit operator once `with_fetch` accepts the limit, so the
+        // fetch must be exact here. Unordered scans share the limit across partitions, but
+        // ordered partitions each apply it locally and rely on this trim.
+        let stream = match self.limit {
+            Some(limit) => LimitStream::new(
+                Box::pin(RecordBatchStreamAdapter::new(projected_schema, stream)),
+                0,
+                Some(limit),
+                BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), partition),
+            )
+            .boxed(),
+            None => stream,
+        };
+
+        // Apply leftover projection (expressions that couldn't be pushed into Vortex).
+        let stream = if let Some(projector) = leftover_projector {
+            stream
+                .map(move |batch_result| {
+                    batch_result.and_then(|batch| projector.project_batch(&batch))
+                })
+                .boxed()
+        } else {
+            stream
+        };
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.leftover_schema),
+            stream,
+        )))
+    }
+
     fn batch_stream(
         &self,
         scan_partitions: PartitionStream,
-        partition: usize,
         metrics: BaselineMetrics,
-    ) -> DFResult<SendableRecordBatchStream> {
-        let projected_schema = Arc::clone(&self.projected_schema);
+    ) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
         let projected_target_field = Arc::new(Field::new_struct(
             "",
-            projected_schema.fields().clone(),
+            self.projected_schema.fields().clone(),
             false,
         ));
         let session = self.session.clone();
@@ -577,14 +701,6 @@ impl VortexDataSource {
             1
         };
         let ordered = self.ordered;
-        let limit = self.limit;
-
-        // Pre-build the leftover projector (if any) so we can apply it after batch conversion.
-        let leftover_projector = self
-            .leftover_projection
-            .as_ref()
-            .map(|proj| proj.make_projector(&self.projected_schema))
-            .transpose()?;
 
         // Defer the async DataSource::scan() call to the first poll of the stream.
         let stream = stream::once(async move {
@@ -616,39 +732,11 @@ impl VortexDataSource {
                 .buffered(conversion_concurrency)
                 .map(|result| result.map_err(|e| DataFusionError::External(Box::new(e))));
 
-            // DataFusion drops its own limit operator once `with_fetch` accepts the limit, so the
-            // fetch must be exact here. Unordered scans share the limit across partitions, but
-            // ordered partitions each apply it locally and rely on this trim.
-            let stream = match limit {
-                Some(limit) => LimitStream::new(
-                    Box::pin(RecordBatchStreamAdapter::new(projected_schema, stream)),
-                    0,
-                    Some(limit),
-                    BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), partition),
-                )
-                .boxed(),
-                None => stream.boxed(),
-            };
-
-            // Apply leftover projection (expressions that couldn't be pushed into Vortex).
-            let stream = if let Some(projector) = leftover_projector {
-                stream
-                    .map(move |batch_result| {
-                        batch_result.and_then(|batch| projector.project_batch(&batch))
-                    })
-                    .boxed()
-            } else {
-                stream.boxed()
-            };
-
             Ok::<_, DataFusionError>(stream)
         })
         .try_flatten();
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            Arc::clone(&self.leftover_schema),
-            stream,
-        )))
+        Ok(stream.boxed())
     }
 }
 
@@ -663,6 +751,8 @@ struct ScanExecution {
     remaining_partitions: AtomicUsize,
     cancelled: AtomicBool,
     scan_partitions: OnceCell<VortexResult<Mutex<Option<PartitionStream>>>>,
+    /// The scan opened for an execution of a [`ScanForm::Opened`] source.
+    scan_exec: OnceCell<VortexResult<ScanExec>>,
 }
 
 impl ScanExecution {
@@ -674,6 +764,7 @@ impl ScanExecution {
             remaining_partitions: AtomicUsize::new(output_partitions),
             cancelled: AtomicBool::new(false),
             scan_partitions: OnceCell::new(),
+            scan_exec: OnceCell::new(),
         }
     }
 

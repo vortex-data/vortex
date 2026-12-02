@@ -4,6 +4,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
@@ -156,8 +158,12 @@ async fn table() -> VortexResult<(
     Ok((manifest, buffers(files.to_vec())))
 }
 
-/// Opens the file of manifest entry `data/part-{i}.vortex` from `files[i]`.
+/// Opens the file of manifest entry `data/part-{i}.vortex` from `files[i]`. Each call keys its
+/// files under a root of their own: the tests share a session, whose scheduler shares the reads
+/// of opens with the same key.
 fn buffers(files: Vec<ByteBuffer>) -> impl Fn(&ManifestEntry) -> VortexResult<Arc<dyn Openable>> {
+    static TABLES: AtomicUsize = AtomicUsize::new(0);
+    let table = TABLES.fetch_add(1, Ordering::Relaxed);
     move |entry: &ManifestEntry| -> VortexResult<Arc<dyn Openable>> {
         let path = entry.path.as_str();
         let i: usize = path
@@ -166,7 +172,7 @@ fn buffers(files: Vec<ByteBuffer>) -> impl Fn(&ManifestEntry) -> VortexResult<Ar
             .parse()
             .map_err(|_| vortex_err!("no file at {path}"))?;
         Ok(Arc::new(ReadAtOpenable::new(
-            path,
+            format!("mem://table-{table}/{path}"),
             Arc::new(files[i].clone()),
         )))
     }
@@ -222,7 +228,7 @@ async fn a_filter_prunes_files_on_their_statistics() -> VortexResult<()> {
     // for its data.
     let opened = opened.lock();
     for pruned in ["data/part-0.vortex", "data/part-1.vortex"] {
-        let opens = opened.iter().filter(|key| key.as_ref() == pruned).count();
+        let opens = opened.iter().filter(|key| key.ends_with(pruned)).count();
         assert_eq!(opens, 1, "{pruned}");
     }
     Ok(())

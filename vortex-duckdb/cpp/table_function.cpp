@@ -423,6 +423,9 @@ extern "C" duckdb_state duckdb_vx_register_table_functions(duckdb_database ffi_d
                 return DuckDBError;
             }
         }
+        if (register_table_scan_function(db, type) == DuckDBError) {
+            return DuckDBError;
+        }
     }
     return DuckDBSuccess;
 }

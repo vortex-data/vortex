@@ -27,6 +27,7 @@ use vortex::expr::stats::Precision as VortexPrecision;
 use vortex::scan::DataSourceRef;
 use vortex::session::VortexSession;
 
+use crate::v2::source::ScanForm;
 use crate::v2::source::VortexDataSource;
 
 /// DataFusion [`TableProvider`] backed by a Vortex
@@ -76,6 +77,7 @@ pub struct VortexTable {
     data_source: DataSourceRef,
     session: VortexSession,
     arrow_schema: SchemaRef,
+    scan_form: ScanForm,
 }
 
 impl fmt::Debug for VortexTable {
@@ -100,7 +102,14 @@ impl VortexTable {
             data_source,
             session,
             arrow_schema,
+            scan_form: ScanForm::default(),
         }
+    }
+
+    /// Sets how the table's scans are read. Defaults to [`ScanForm::Partitions`].
+    pub fn with_scan_form(mut self, scan_form: ScanForm) -> Self {
+        self.scan_form = scan_form;
+        self
     }
 }
 
@@ -125,6 +134,7 @@ impl TableProvider for VortexTable {
         let data_source =
             VortexDataSource::builder(Arc::clone(&self.data_source), self.session.clone())
                 .with_arrow_schema(Arc::clone(&self.arrow_schema))
+                .with_scan_form(self.scan_form)
                 // We push down the projection now since it can make building the physical plan a lot
                 // cheaper, e.g. by only computing stats for the projected columns.
                 .with_some_projection(projection.map(<[usize]>::to_vec))

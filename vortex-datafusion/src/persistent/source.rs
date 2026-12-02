@@ -55,6 +55,7 @@ use crate::persistent::opener::DynamicFilterKey;
 use crate::persistent::pruning::FilePruningCache;
 use crate::persistent::reader::DefaultVortexReaderFactory;
 use crate::persistent::reader::VortexReaderFactory;
+use crate::persistent::table_scan::SharedTableScans;
 
 /// File scan implementation for reading one or more `.vortex` files.
 ///
@@ -236,6 +237,9 @@ pub(crate) struct StoreCaches {
     pub(crate) natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
     /// Shared physical Arrow schemas of each file, keyed by path with their object generation.
     pub(crate) file_schemas: Arc<FileCache<SchemaRef>>,
+    /// The table-wide scans of each file scan configuration's current execution. Kept per store
+    /// scope, so a source reused with another store never joins a scan of the first store's files.
+    pub(crate) shared_table_scans: Arc<SharedTableScans>,
 }
 
 impl StoreCaches {
@@ -246,6 +250,7 @@ impl StoreCaches {
             scan_caches: Arc::default(),
             natural_splits: Arc::default(),
             file_schemas: Arc::default(),
+            shared_table_scans: Arc::default(),
         }
     }
 
@@ -427,6 +432,11 @@ impl VortexSource {
             }
         };
 
+        let table_scan = self
+            .allows_table_scan(base_config)
+            .then(|| caches.shared_table_scans.execution(base_config, partition))
+            .flatten();
+
         let opener = VortexOpener {
             partition,
             session: self.session.clone(),
@@ -447,6 +457,7 @@ impl VortexSource {
             natural_splits: caches.natural_splits,
             file_schemas: caches.file_schemas,
             dynamic_filters: Arc::clone(&self.dynamic_filters),
+            table_scan,
             has_output_ordering: !base_config.output_ordering.is_empty() || self.ordered,
             expression_converter: Arc::clone(&self.expression_converter),
             file_metadata_cache: self.file_metadata_cache.clone(),
@@ -456,6 +467,23 @@ impl VortexSource {
         };
 
         Ok(opener)
+    }
+
+    /// Whether the partitions of `config` may share one table-wide scan of its files: they can
+    /// take each other's unopened files, as DataFusion lets them when they keep no file order and
+    /// declare no output partitioning, and nothing limits or selects the rows a range returns.
+    ///
+    /// DataFusion's `enable_file_stream_work_stealing` setting is not visible to a file source.
+    /// Results are correct without it, as each range then joins the shared scan or returns
+    /// nothing; it only decides which partitions open the ranges.
+    fn allows_table_scan(&self, config: &FileScanConfig) -> bool {
+        self.options.scan_v2
+            && self.options.file_table_scan
+            && !self.ordered
+            && !config.preserves_file_order()
+            && config.output_partitioning.is_none()
+            && config.limit.is_none()
+            && self.table_schema.table_partition_cols().is_empty()
     }
 }
 

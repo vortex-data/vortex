@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -46,6 +47,7 @@ use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::collect;
 use datafusion_physical_plan::display::DisplayableExecutionPlan;
+use datafusion_physical_plan::execution_plan::reset_plan_states;
 use datafusion_physical_plan::filter::FilterExec;
 use insta::assert_snapshot;
 use object_store::ObjectStore;
@@ -1713,5 +1715,139 @@ async fn test_projection_folded_to_literal_keeps_filtered_rows() -> anyhow::Resu
         pretty_format_batches(&expected)?.to_string()
     );
     assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    Ok(())
+}
+
+/// Writes `/table/<name>` with an Int32 `value` column of `values`, in chunks of 1,000 rows, and,
+/// when `with_extra`, a second column.
+async fn write_chunked_file(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    values: Range<i32>,
+    with_extra: bool,
+) -> anyhow::Result<()> {
+    let session = VortexSession::default();
+    let chunks = values.clone().step_by(1_000).map(|start| {
+        let end = (start + 1_000).min(values.end);
+        let len = usize::try_from(end - start).expect("chunk length is positive");
+        let mut names = vec!["value"];
+        let mut fields = vec![Buffer::from_iter(start..end).into_array()];
+        if with_extra {
+            names.push("extra");
+            fields.push(Buffer::from_iter((start..end).map(|value| value * 2)).into_array());
+        }
+        StructArray::try_new(names.into(), fields, len, Validity::NonNullable)
+            .expect("chunk is a valid struct")
+            .into_array()
+    });
+    let table = ChunkedArray::from_iter(chunks).into_array();
+    let strategy: Arc<dyn LayoutStrategy> = Arc::new(TableStrategy::new(
+        Arc::new(FlatLayoutStrategy::default()),
+        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
+    ));
+    let path = object_store::path::Path::parse(format!("/table/{name}"))?;
+    let mut writer = ObjectStoreWrite::new(Arc::clone(store), &path).await?;
+    session
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut writer, table.to_array_stream())
+        .await?;
+    writer.shutdown().await?;
+    Ok(())
+}
+
+/// The sum of `name` over every node of `plan`.
+fn plan_metric(plan: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
+    plan.metrics()
+        .and_then(|metrics| metrics.sum_by_name(name))
+        .map_or(0, |value| value.as_usize())
+        + plan
+            .children()
+            .into_iter()
+            .map(|child| plan_metric(child, name))
+            .sum::<usize>()
+}
+
+/// A multi-file table split into byte ranges over several partitions returns the same rows
+/// whether its partitions share one table-wide scan or each scan their own ranges, including on a
+/// second execution of the same plan.
+#[rstest]
+#[case::same_dtype(false)]
+#[case::schema_evolution(true)]
+#[tokio::test]
+async fn test_file_table_scan_matches_per_range_scan(#[case] evolved: bool) -> anyhow::Result<()> {
+    let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    for (file, start) in [0, 3_500, 7_000, 10_500].into_iter().enumerate() {
+        let with_extra = evolved && file == 3;
+        write_chunked_file(
+            &store,
+            &format!("part-{file}.vortex"),
+            start..start + 3_500,
+            with_extra,
+        )
+        .await?;
+    }
+
+    let queries = [
+        "SELECT value FROM t WHERE value % 7 = 3 ORDER BY value",
+        "SELECT count(*) FROM t WHERE value % 2 = 0",
+        "SELECT sum(CAST(value AS BIGINT)), count(*) FROM t WHERE value > 1234",
+    ];
+    let mut results = Vec::new();
+    for file_table_scan in [false, true] {
+        let factory = Arc::new(VortexFormatFactory::new().with_options(
+            crate::VortexTableOptions {
+                scan_v2: true,
+                file_table_scan,
+                ..Default::default()
+            },
+        ));
+        let config = SessionConfig::new()
+            .with_target_partitions(4)
+            .with_repartition_file_scans(true)
+            .with_repartition_file_min_size(0);
+        let mut state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features()
+            .with_table_factory(
+                factory.get_ext().to_uppercase(),
+                Arc::new(DefaultTableFactory::new()),
+            )
+            .with_object_store(&url::Url::try_from("file://")?, Arc::clone(&store));
+        if let Some(file_formats) = state.file_formats() {
+            file_formats.push(factory as _);
+        }
+        let ctx = SessionContext::new_with_state(state.build());
+        ctx.sql("CREATE EXTERNAL TABLE t STORED AS vortex LOCATION '/table/'")
+            .await?
+            .collect()
+            .await?;
+
+        let mut mode_results = Vec::new();
+        let mut shared_scans = 0;
+        for query in queries {
+            let plan = ctx.sql(query).await?.create_physical_plan().await?;
+            assert!(count_query_partitions(&ctx, query).await? > 1, "{query}");
+            let first = pretty_format_batches(&collect(Arc::clone(&plan), ctx.task_ctx()).await?)?;
+            // DataFusion shares a scan's unopened files through state it resets between
+            // executions.
+            let again = reset_plan_states(Arc::clone(&plan))?;
+            let second =
+                pretty_format_batches(&collect(Arc::clone(&again), ctx.task_ctx()).await?)?;
+            assert_eq!(first.to_string(), second.to_string(), "{query}");
+            shared_scans += plan_metric(&again, "shared_table_scans");
+            mode_results.push(first.to_string());
+        }
+        // Every execution of every query builds one table scan when the files' dtypes match.
+        let expected_shared = if file_table_scan && !evolved {
+            2 * queries.len()
+        } else {
+            0
+        };
+        assert_eq!(shared_scans, expected_shared);
+        results.push(mode_results);
+    }
+    assert_eq!(results[0], results[1]);
+    assert!(results[0][1].contains("7000"), "{}", results[0][1]);
     Ok(())
 }

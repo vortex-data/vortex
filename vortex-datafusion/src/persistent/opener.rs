@@ -56,6 +56,7 @@ use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
 use vortex::io::InstrumentedReadAt;
 use vortex::io::runtime::IoStream;
+use vortex::io::session::IoSchedulerSessionExt;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutReader;
 use vortex::layout::scan::metrics::ScanMetrics;
@@ -94,6 +95,8 @@ use crate::persistent::pruning::FilePruner;
 use crate::persistent::pruning::FilePruningCache;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::stream::PrunableStream;
+use crate::persistent::table_scan::SharedTableScan;
+use crate::persistent::table_scan::TableScanBuild;
 use crate::v2::dynamic_filters::convert_dynamic_filter;
 
 #[derive(Clone)]
@@ -141,6 +144,9 @@ pub(crate) struct VortexOpener {
     /// and partition of the scan. Sharing it lets the scan cache of each file keep the filter's
     /// plans for every partition that scans the file.
     pub dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
+    /// The table-wide scan this execution's opens join instead of scanning their own ranges,
+    /// when the scan allows one.
+    pub table_scan: Option<Arc<SharedTableScan>>,
     /// Whether the query has output ordering specified
     pub has_output_ordering: bool,
 
@@ -269,6 +275,15 @@ impl FileOpener for VortexOpener {
         let (mut filter, dynamic_filters) = self.split_dynamic_filters();
 
         let reader = self.vortex_reader_factory.create_reader(&file, &session)?;
+        let reader_factory = Arc::clone(&self.vortex_reader_factory);
+        // A file outside the configuration, such as one opened directly, scans on its own.
+        let table_scan = self
+            .table_scan
+            .clone()
+            .filter(|scan| scan.includes(&file.object_meta.location));
+        let table_scans_built = MetricBuilder::new(&self.df_metrics)
+            .with_category(MetricCategory::Rows)
+            .global_counter("shared_table_scans");
 
         let reader =
             InstrumentedReadAt::new_with_labels(reader, metrics_registry.as_ref(), labels.clone());
@@ -320,6 +335,10 @@ impl FileOpener for VortexOpener {
         }
 
         Ok(async move {
+            if table_scan.as_ref().is_some_and(|scan| scan.is_exhausted()) {
+                return Ok(stream::empty().boxed());
+            }
+
             let mut file_pruner = file_pruning_predicate.and_then(|predicate| {
                 FilePruner::try_new(
                     predicate,
@@ -553,7 +572,45 @@ impl FileOpener for VortexOpener {
                 .filter(|_| scan_v2 && residual_filter.is_none())
                 .map(|limit| (limit, Arc::clone(&output_schema)));
             let map_batch = move |chunk| to_record_batch(chunk, &stream_target_field, &session);
-            let stream = if scan_v2 {
+            let shared_scan = match &table_scan {
+                Some(table_scan) => {
+                    table_scan
+                        .scan(TableScanBuild {
+                            session: vxf.session().clone(),
+                            reader_factory,
+                            file_metadata_cache: file_metadata_cache.clone(),
+                            cache_scope: cache_scope.clone(),
+                            metrics_registry: Arc::clone(&metrics_registry),
+                            dtype: vxf.dtype().clone(),
+                            projection: scan_projection.clone(),
+                            filter: native_filter.clone(),
+                            built: table_scans_built,
+                        })
+                        .await?
+                }
+                None => None,
+            };
+            let joins_table_scan = shared_scan.is_some();
+            let stream = if let Some(scan) = shared_scan {
+                if scan.is_exhausted() {
+                    return Ok(stream::empty().boxed());
+                }
+                // Every file has the dtype the scan was built for, so every open binds the same
+                // projection.
+                if scan.dtype() != &scan_dtype {
+                    return Err(exec_datafusion_err!(
+                        "{} projects {scan_dtype}, but the table scan returns {}",
+                        file.path(),
+                        scan.dtype()
+                    ));
+                }
+                let session = vxf.session();
+                Ok(
+                    IoStream::new(scan.stream(), session.io_scheduler(), session.handle())
+                        .map(move |batch| batch.and_then(&map_batch))
+                        .boxed(),
+                )
+            } else if scan_v2 {
                 // Partitions of one file share its reads through the session's I/O scheduler, so
                 // a chunk straddling a partition boundary is read once.
                 let mut scan_file = vxf.scan_file();
@@ -694,8 +751,11 @@ impl FileOpener for VortexOpener {
                 stream
             };
 
+            // A worker of the table scan returns other files' rows too, so it must not stop when
+            // this file is pruned.
             if let Some(file_pruner) = file_pruner
                 && file_pruner.is_watching()
+                && !joins_table_scan
             {
                 Ok(PrunableStream::new(file_pruner, stream).boxed())
             } else {
@@ -1275,6 +1335,7 @@ mod tests {
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),
+            table_scan: None,
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
             file_metadata_cache: None,
@@ -1739,6 +1800,7 @@ mod tests {
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),
+            table_scan: None,
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
             file_metadata_cache: None,
@@ -1834,6 +1896,7 @@ mod tests {
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),
+            table_scan: None,
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
             file_metadata_cache: None,
@@ -2020,6 +2083,7 @@ mod tests {
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),
+            table_scan: None,
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
             file_metadata_cache: None,
@@ -2088,6 +2152,7 @@ mod tests {
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),
+            table_scan: None,
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
             file_metadata_cache: None,
@@ -2307,6 +2372,7 @@ mod tests {
             natural_splits: Default::default(),
             file_schemas: Default::default(),
             dynamic_filters: Default::default(),
+            table_scan: None,
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
             file_metadata_cache: None,
@@ -2776,9 +2842,8 @@ mod tests {
                 .get(&ObjectStoreUrl::local_filesystem())
                 .expect("local filesystem store caches");
             assert_eq!(caches.file_schemas.len(), 1);
-            if scan_v2 {
-                assert_eq!(caches.scan_caches.len(), 1);
-            } else {
+            // A V2 scan of whole files shares one table-wide scan, which keeps its own caches.
+            if !scan_v2 {
                 assert_eq!(caches.layout_readers.len(), 1);
             }
         }

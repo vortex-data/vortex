@@ -20,8 +20,13 @@ use arrow_schema::Fields;
 use arrow_schema::Schema;
 use arrow_schema::extension::Json as ArrowJson;
 use arrow_schema::extension::Uuid as ArrowUuid;
+use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::assert_batches_eq;
+use datafusion::datasource::provider::DefaultTableFactory;
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::SessionConfig;
 use datafusion::prelude::SessionContext;
+use datafusion_common::GetExt;
 use datafusion_common::Result as DFResult;
 use datafusion_common::ScalarValue;
 use datafusion_common::arrow::compute::concat_batches;
@@ -44,6 +49,8 @@ use datafusion_physical_plan::expressions::lit as df_lit;
 use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::filter_pushdown::PushedDown;
 use futures::TryStreamExt;
+use object_store::ObjectStore;
+use object_store::memory::InMemory;
 use rstest::rstest;
 use vortex::VortexSessionDefault;
 use vortex::buffer::ByteBufferMut;
@@ -58,13 +65,23 @@ use vortex::expr::Expression;
 use vortex::expr::lit as vortex_lit;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::WriteOptionsSessionExt;
+use vortex::io::VortexWrite;
+use vortex::io::filesystem::FileSystemRef;
+use vortex::io::object_store::ObjectStoreFileSystem;
+use vortex::io::object_store::ObjectStoreWrite;
+use vortex::io::session::RuntimeSessionExt;
+use vortex::scan::DataSource as _;
 use vortex::scan::DataSourceRef;
 use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ext_metadata::encode_arrow_ext_metadata;
+use vortex_table::TableSource;
 
+use super::ScanForm;
 use super::VortexDataSource;
 use super::VortexTable;
+use crate::VortexFormatFactory;
+use crate::VortexTableOptions;
 use crate::common_tests::AnyStorage;
 use crate::convert::ExpressionConverter;
 
@@ -1030,5 +1047,96 @@ async fn dynamic_filter_uses_advisory_conversion_and_keeps_residual() -> anyhow:
     let exact = source.try_pushdown_filters(vec![df_lit(true)], &ConfigOptions::new())?;
     assert!(exact.updated_node.is_none());
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+/// The DataSourceExec at or below `plan`.
+fn find_data_source_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    if plan.downcast_ref::<DataSourceExec>().is_some() {
+        return Some(Arc::clone(plan));
+    }
+    plan.children().into_iter().find_map(find_data_source_exec)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opened_table_scan_matches_listing_table() -> anyhow::Result<()> {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session = VortexSession::default();
+    for file in 0..3 {
+        let a = Int32Array::from_iter_values(file * 1000..(file + 1) * 1000);
+        let b = Int32Array::from_iter_values((file * 1000..(file + 1) * 1000).map(|a| a * 2));
+        let batch = RecordBatch::try_from_iter([
+            ("a", Arc::new(a) as ArrayRef),
+            ("b", Arc::new(b) as ArrayRef),
+        ])?;
+        let array = session
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &batch.schema())?;
+        let mut writer = ObjectStoreWrite::new(
+            Arc::clone(&store),
+            &format!("table/part_{file}.vortex").into(),
+        )
+        .await?;
+        session
+            .write_options()
+            .write(&mut writer, array.to_array_stream())
+            .await?;
+        writer.shutdown().await?;
+    }
+
+    let factory = Arc::new(VortexFormatFactory::new().with_options(VortexTableOptions {
+        scan_v2: true,
+        ..Default::default()
+    }));
+    let mut state = SessionStateBuilder::new()
+        .with_config(SessionConfig::new().with_target_partitions(4))
+        .with_default_features()
+        .with_table_factory(
+            factory.get_ext().to_uppercase(),
+            Arc::new(DefaultTableFactory::new()),
+        )
+        .with_object_store(&url::Url::try_from("file://")?, Arc::clone(&store));
+    if let Some(file_formats) = state.file_formats() {
+        file_formats.push(factory as _);
+    }
+    let ctx = SessionContext::new_with_state(state.build());
+    ctx.sql("CREATE EXTERNAL TABLE listing STORED AS VORTEX LOCATION '/table/'")
+        .await?
+        .collect()
+        .await?;
+
+    let fs: FileSystemRef = Arc::new(ObjectStoreFileSystem::new(store, session.handle()));
+    let source = TableSource::from_glob(session.clone(), fs, "table/*.vortex").await?;
+    let schema = Arc::new(session.arrow().to_arrow_schema(source.dtype())?);
+    ctx.register_table(
+        "files",
+        Arc::new(
+            VortexTable::new(Arc::new(source), session, schema).with_scan_form(ScanForm::Opened),
+        ),
+    )?;
+
+    let plan = ctx
+        .sql("SELECT a FROM files WHERE a % 7 = 3")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let scan = find_data_source_exec(&plan).ok_or_else(|| anyhow!("no DataSourceExec"))?;
+    assert_eq!(scan.properties().output_partitioning().partition_count(), 4);
+
+    for query in [
+        "SELECT a, b FROM {table} WHERE a % 7 = 3 AND b > 100 ORDER BY a",
+        "SELECT count(*) AS n FROM {table} WHERE a < 1500",
+        "SELECT sum(b) AS total FROM {table}",
+    ] {
+        let run = async |table: &str| -> anyhow::Result<String> {
+            let batches = ctx
+                .sql(&query.replace("{table}", table))
+                .await?
+                .collect()
+                .await?;
+            Ok(pretty_format_batches(&batches)?.to_string())
+        };
+        assert_eq!(run("files").await?, run("listing").await?, "{query}");
+    }
     Ok(())
 }
