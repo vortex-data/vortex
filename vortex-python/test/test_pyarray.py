@@ -9,10 +9,10 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from pcodec import (
-    ChunkConfig,  # ty: ignore[import-not-found]
+    ChunkConfig,  # ty: ignore[missing-module-member]
 )
 from pcodec import (
-    wrapped as pco,  # ty: ignore[import-not-found]
+    wrapped as pco,  # ty: ignore[missing-module-member]
 )
 from typing_extensions import override
 
