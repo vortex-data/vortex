@@ -6,6 +6,7 @@ set -euo pipefail
 
 read -r -a FUZZ_ENV <<< "$EXTRA_ENV"
 read -r -a FUZZ_FLAGS <<< "${EXTRA_FLAGS:-}"
+FUZZ_FLAGS+=(--corruption-files=fuzz/corruption_files)
 
 CORPUS_DIR="fuzz/corpus/${FUZZ_NAME}"
 CORPUS_KEY="${FUZZ_NAME}_corpus.tar.zst"
@@ -72,7 +73,7 @@ failing_inputs() {
   find "$ARTIFACTS" -type f ! -name "slow-unit-*"
 }
 
-MAX_ERRORS=10
+MAX_ERRORS=20
 : > fuzz_output.log
 start_fuzzer "$MAX_TIME"
 if [ "${SEED_MERGE_TIMEOUT:-0}" -gt 0 ]; then

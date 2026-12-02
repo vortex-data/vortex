@@ -38,6 +38,7 @@ use crate::patches::Patches;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
+use crate::stats::Stat;
 
 /// Validity information for an array.
 #[derive(Clone)]
@@ -418,23 +419,25 @@ impl Validity {
     /// not validate the values at null rows, such as `VarBin`, must read the validity values
     /// itself before it makes those rows valid.
     #[inline]
-    pub fn into_non_nullable(self, len: usize, ctx: &mut ExecutionCtx) -> Option<Validity> {
-        match self {
+    pub fn into_non_nullable(
+        self,
+        len: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Validity>> {
+        Ok(match self {
             _ if len == 0 => Some(Validity::NonNullable),
             Self::NonNullable => Some(Self::NonNullable),
             Self::AllValid => Some(Self::NonNullable),
             Self::AllInvalid => None,
             Self::Array(is_valid) => {
-                is_valid
+                let min = is_valid
                     .statistics()
-                    .compute_min::<bool>(ctx)
-                    .vortex_expect("validity array must support min")
-                    .then(|| {
-                        // min true => all true
-                        Self::NonNullable
-                    })
+                    .compute_stat(Stat::Min, ctx)?
+                    .vortex_expect("validity array must support min");
+                // min true => all true
+                bool::try_from(&min)?.then_some(Self::NonNullable)
             }
-        }
+        })
     }
 
     /// Convert into a non-nullable variant without running execution.
@@ -476,7 +479,7 @@ impl Validity {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Validity> {
         match nullability {
-            Nullability::NonNullable => self.into_non_nullable(len, ctx).ok_or_else(|| {
+            Nullability::NonNullable => self.into_non_nullable(len, ctx)?.ok_or_else(|| {
                 vortex_err!("Cannot cast array with invalid values to non-nullable type.")
             }),
             Nullability::Nullable => Ok(self.into_nullable()),
@@ -689,11 +692,17 @@ mod tests {
     use vortex_session::VortexSession;
 
     use crate::ArrayRef;
+    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::Bool;
+    use crate::arrays::ConstantArray;
+    use crate::arrays::FixedSizeListArray;
     use crate::arrays::PrimitiveArray;
+    use crate::builtins::ArrayBuiltins;
+    use crate::dtype::DType;
     use crate::dtype::Nullability;
+    use crate::scalar::Scalar;
     use crate::validity::BoolArray;
     use crate::validity::Validity;
 
@@ -963,5 +972,22 @@ mod tests {
         let lhs = Validity::Array(BoolArray::from_iter([true, false]).into_array());
         let rhs = Validity::Array(BoolArray::from_iter([true, false, true]).into_array());
         assert!(lhs.and(rhs).is_err());
+    }
+
+    #[test]
+    fn cast_to_non_nullable_reports_failing_lazy_validity() -> VortexResult<()> {
+        let fsl = FixedSizeListArray::new(buffer![1i32].into_array(), 1, Validity::AllValid, 1)
+            .into_array();
+        let mask = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1)
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let non_nullable = fsl.dtype().as_nonnullable();
+        let cast = fsl.mask(mask)?.cast(non_nullable)?;
+
+        assert!(
+            cast.execute::<Canonical>(&mut SESSION.create_execution_ctx())
+                .is_err()
+        );
+        Ok(())
     }
 }

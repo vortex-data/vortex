@@ -4,16 +4,16 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
+use vortex_array::dtype::extension::ExtDTypeRef;
+use vortex_array::dtype::extension::ExtVTable;
+use vortex_array::dtype::extension::Matcher;
 use vortex_error::VortexResult;
 
-use crate::dtype::extension::ExtDTypeRef;
-use crate::dtype::extension::ExtVTable;
-use crate::dtype::extension::Matcher;
-use crate::extension::datetime::Date;
-use crate::extension::datetime::Duration;
-use crate::extension::datetime::Time;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
+use crate::datetime::Date;
+use crate::datetime::Duration;
+use crate::datetime::Time;
+use crate::datetime::TimeUnit;
+use crate::datetime::Timestamp;
 
 /// Matcher for temporal extension data types.
 pub struct AnyTemporal;

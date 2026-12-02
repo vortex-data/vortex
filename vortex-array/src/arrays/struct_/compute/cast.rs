@@ -35,6 +35,8 @@ pub(crate) fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Cast.id(), Struct, StructCastKernel);
 }
 
+/// Executes [`Cast`] on [`Struct`] arrays by matching target fields by name and casting outer
+/// nullability.
 #[derive(Debug)]
 struct StructCastKernel;
 
@@ -65,16 +67,24 @@ impl ExecuteParentKernel<Struct> for StructCastKernel {
         let (Some(target), [source]) = (cast_target(parent), children) else {
             return false;
         };
-        if source == target {
-            return true;
-        }
+
+        // NB: Unwrap both struct dtypes before checking equality. Support declarations are queried
+        // without a child-encoding filter, so returning early on `source == target` before this
+        // guard would claim identity casts for every dtype, not only structs.
         let (Some(source), Some(target)) =
             (source.as_struct_fields_opt(), target.as_struct_fields_opt())
         else {
             return false;
         };
-        // As `struct_cast_fields`: fields match by name, and a field the source lacks becomes
-        // nulls, so it must be nullable.
+
+        // Identical fields only change outer nullability, which `struct_cast` always handles
+        // without recursing into field casts.
+        if source == target {
+            return true;
+        }
+
+        // Match `struct_cast_fields`: look up each target field by name, allowing missing source
+        // fields only when the target field is nullable so it can be filled with nulls.
         target
             .names()
             .iter()

@@ -15,6 +15,7 @@ use datafusion_datasource::file_groups::FileGroupPartitioner;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::file_stream::FileOpener;
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
+use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_physical_expr::DynamicFilterTracking;
 use datafusion_physical_expr::EquivalenceProperties;
 use datafusion_physical_expr::LexOrdering;
@@ -32,7 +33,6 @@ use datafusion_physical_plan::filter_pushdown::PushedDown;
 use datafusion_physical_plan::filter_pushdown::PushedDownPredicate;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use object_store::ObjectStore;
-use object_store::path::Path;
 use vortex::expr::Expression;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::layout::LayoutReader;
@@ -44,8 +44,11 @@ use vortex::scan::execution::driver::ChunkBudget;
 use vortex::scan::prepare::WeakScanCache;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
+use vortex_utils::aliases::dash_map::Entry;
 use vortex_utils::parallelism::get_available_parallelism;
 
+use super::cache::CacheScope;
+use super::cache::FileCache;
 use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
 use crate::VortexTableOptions;
@@ -207,19 +210,11 @@ pub struct VortexSource {
     pub(crate) vortex_predicate: Option<PhysicalExprRef>,
     /// DataFusion-native metrics exposed through `DataSourceExec`.
     df_metrics: ExecutionPlanMetricsSet,
-    /// Shared layout readers, the source only lives as long as one scan.
-    ///
-    /// Sharing the readers allows us to only read every layout once from the file, even across partitions.
-    layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
-    /// Shared V2 segment sources, keyed by path and alive only while a scan reads the file.
-    segment_sources: Arc<DashMap<Path, Weak<dyn SegmentSource>>>,
-    scan_caches: Arc<DashMap<Path, WeakScanCache>>,
+    /// Per-file caches scoped by [`ObjectStoreUrl`] so reusing a `VortexSource` across stores
+    /// never shares entries for the same relative path.
+    pub(crate) store_caches: Arc<DashMap<ObjectStoreUrl, StoreCaches>>,
     /// The chunks in flight that the V2 scans of all partitions share: about four per core.
     chunk_budget: ChunkBudget,
-    /// Shared full-file natural splits keyed by path.
-    natural_splits: Arc<DashMap<Path, Arc<NaturalSplits>>>,
-    /// Shared physical Arrow schemas of each file, keyed by path.
-    file_schemas: Arc<DashMap<Path, SchemaRef>>,
     /// The Vortex expression of each dynamic filter of the predicate, keyed by the filter.
     dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
     expression_converter: Arc<dyn ExpressionConverter>,
@@ -230,6 +225,42 @@ pub struct VortexSource {
     file_metadata_cache: Option<Arc<FileMetadataCache>>,
     /// Options controlling scan planning and execution behavior.
     options: VortexTableOptions,
+}
+
+/// Per-store file caches shared across partitions and executions of a [`VortexSource`].
+#[derive(Clone)]
+pub(crate) struct StoreCaches {
+    /// Backing reader scope these caches belong to; invalidates if a new store is registered at
+    /// the same [`ObjectStoreUrl`] or a different [`VortexReaderFactory`] is attached.
+    scope: CacheScope,
+    /// Shared layout readers keyed by path with their object generation so replacements overwrite
+    /// stale entries while concurrent partitions of the same file generation share one reader.
+    pub(crate) layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
+    /// Shared V2 segment sources keyed by path with their object generation, alive only while a
+    /// scan reads the file.
+    pub(crate) segment_sources: Arc<FileCache<Weak<dyn SegmentSource>>>,
+    pub(crate) scan_caches: Arc<FileCache<WeakScanCache>>,
+    /// Shared full-file natural splits keyed by path with their object generation.
+    pub(crate) natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
+    /// Shared physical Arrow schemas of each file, keyed by path with their object generation.
+    pub(crate) file_schemas: Arc<FileCache<SchemaRef>>,
+}
+
+impl StoreCaches {
+    fn new(scope: CacheScope) -> Self {
+        Self {
+            scope,
+            layout_readers: Arc::default(),
+            segment_sources: Arc::default(),
+            scan_caches: Arc::default(),
+            natural_splits: Arc::default(),
+            file_schemas: Arc::default(),
+        }
+    }
+
+    fn matches_scope(&self, scope: &CacheScope) -> bool {
+        self.scope.matches(scope)
+    }
 }
 
 impl VortexSource {
@@ -258,12 +289,8 @@ impl VortexSource {
             file_pruning_cache: Arc::default(),
             vortex_predicate: None,
             df_metrics: Default::default(),
-            layout_readers: Arc::new(DashMap::default()),
-            segment_sources: Arc::new(DashMap::default()),
-            scan_caches: Arc::new(DashMap::default()),
+            store_caches: Arc::new(DashMap::default()),
             chunk_budget: ChunkBudget::new(4 * get_available_parallelism().unwrap_or(1)),
-            natural_splits: Arc::new(DashMap::default()),
-            file_schemas: Arc::new(DashMap::default()),
             dynamic_filters: Arc::new(DashMap::default()),
             expression_converter,
             vortex_reader_factory: None,
@@ -382,14 +409,38 @@ impl VortexSource {
             .clone()
             .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory));
 
-        let vortex_reader_factory = self
-            .vortex_reader_factory
-            .clone()
-            .unwrap_or_else(|| Arc::new(DefaultVortexReaderFactory::new(object_store)));
+        let (vortex_reader_factory, cache_scope) = match &self.vortex_reader_factory {
+            Some(factory) => (Arc::clone(factory), CacheScope::reader_factory(factory)),
+            None => (
+                Arc::new(DefaultVortexReaderFactory::new(Arc::clone(&object_store)))
+                    as Arc<dyn VortexReaderFactory>,
+                CacheScope::object_store(&object_store),
+            ),
+        };
+
+        let caches = if let Some(entry) = self.store_caches.get(&base_config.object_store_url)
+            && entry.matches_scope(&cache_scope)
+        {
+            entry.clone()
+        } else {
+            match self
+                .store_caches
+                .entry(base_config.object_store_url.clone())
+            {
+                Entry::Occupied(mut entry) => {
+                    if !entry.get().matches_scope(&cache_scope) {
+                        entry.insert(StoreCaches::new(cache_scope.clone()));
+                    }
+                    entry.get().clone()
+                }
+                Entry::Vacant(entry) => entry.insert(StoreCaches::new(cache_scope.clone())).clone(),
+            }
+        };
 
         let opener = VortexOpener {
             partition,
             session: self.session.clone(),
+            cache_scope,
             vortex_reader_factory,
             projection: self.projection.clone(),
             filter: self.vortex_predicate.clone(),
@@ -401,11 +452,11 @@ impl VortexSource {
             metrics_registry: Arc::clone(&self.vx_metrics_registry),
             scan_metrics: self.scan_metrics.clone(),
             df_metrics: self.df_metrics.clone(),
-            layout_readers: Arc::clone(&self.layout_readers),
-            segment_sources: Arc::clone(&self.segment_sources),
-            scan_caches: Arc::clone(&self.scan_caches),
-            natural_splits: Arc::clone(&self.natural_splits),
-            file_schemas: Arc::clone(&self.file_schemas),
+            layout_readers: caches.layout_readers,
+            segment_sources: caches.segment_sources,
+            scan_caches: caches.scan_caches,
+            natural_splits: caches.natural_splits,
+            file_schemas: caches.file_schemas,
             dynamic_filters: Arc::clone(&self.dynamic_filters),
             has_output_ordering: !base_config.output_ordering.is_empty() || self.ordered,
             expression_converter: Arc::clone(&self.expression_converter),

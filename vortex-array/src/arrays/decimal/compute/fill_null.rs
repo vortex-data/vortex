@@ -45,8 +45,8 @@ impl FillNullKernel for Decimal {
         Ok(Some(result.into_array()))
     }
 
-    fn supports(_supports: SupportsFn<'_>, _input: &DType, _fill: &DType) -> bool {
-        true
+    fn supports(_supports: SupportsFn<'_>, input: &DType, _fill: &DType) -> bool {
+        input.is_decimal()
     }
 }
 

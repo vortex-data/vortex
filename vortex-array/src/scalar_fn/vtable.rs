@@ -160,9 +160,9 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     /// Returns whether this function's own [`execute`](Self::execute) handles arguments of these
     /// dtypes, beside what its execute-parent kernels declare.
     ///
-    /// Register it with
-    /// [`ArrayKernels::register_scalar_fn_supports`](crate::optimizer::kernels::ArrayKernels::register_scalar_fn_supports),
-    /// which puts it in the session's one map of support declarations.
+    /// [`ArrayKernels::register_scalar_fn`](crate::optimizer::kernels::ArrayKernels::register_scalar_fn)
+    /// registers it together with the function's execution, in the session's one map of support
+    /// declarations.
     ///
     /// `supports` asks the same declarations about nested calls, such as a cast of each argument
     /// or a function applied to the elements of a list.

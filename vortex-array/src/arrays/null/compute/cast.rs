@@ -41,8 +41,8 @@ impl CastKernel for Null {
         <Null as CastReduce>::cast(array, dtype)
     }
 
-    fn supports(_supports: SupportsFn<'_>, _source: &DType, target: &DType) -> bool {
-        target.is_nullable()
+    fn supports(_supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
+        matches!(source, DType::Null) && target.is_nullable()
     }
 }
 

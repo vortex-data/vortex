@@ -22,8 +22,7 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::UnionVariants;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::TimeUnit;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::DecimalScalar;
     use crate::scalar::DecimalValue;
     use crate::scalar::PValue;
@@ -218,8 +217,12 @@ mod tests {
         );
         assert_eq!(list_scalar.approx_nbytes(), 12);
 
-        let ext_scalar = Scalar::extension::<Date>(
-            TimeUnit::Days,
+        let ext_dtype = extension_dtype(
+            vec![],
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+        )?;
+        let ext_scalar = Scalar::extension_ref(
+            ext_dtype,
             Scalar::primitive(42i32, Nullability::NonNullable),
         );
         assert_eq!(ext_scalar.approx_nbytes(), 4);
