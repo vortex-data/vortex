@@ -33,7 +33,7 @@ jobs:
               # `compare-benchmark-jsons.py` resolves its baseline by walking `git rev-list HEAD`,
               # which reaches only the tip of a shallow clone.
               fetch-depth: 0
-      - run: source .github/scripts/source-cuda-pixi-env.sh
+      - run: source .github/scripts/cuda-pixi-env.sh
       # Independent installs. cuDF needs uv, so it waits for this group and then installs while
       # the benchmark builds.
       - parallel:

@@ -42,7 +42,7 @@ jobs:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
-      - run: source .github/scripts/source-cuda-pixi-env.sh
+      - run: source .github/scripts/cuda-pixi-env.sh
         if: github.repository == 'vortex-data/vortex' && matrix.runner == 'gpu'
 
       - uses: ./.github/actions/setup-prebuild
