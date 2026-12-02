@@ -366,24 +366,6 @@ jobs:
       - uses: ./.github/actions/check-rebuild
         with:
           command: "cargo test --profile ci --locked --workspace --all-features --no-run --exclude vortex-bench --exclude xtask --exclude vortex-sqllogictest"
-      - name: Install cargo-mutants
-        if: github.event_name != 'push'
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91  # v2
-        with:
-          tool: cargo-mutants
-      - name: Mutants in the diff
-        if: github.event_name != 'push'
-        timeout-minutes: 3
-        continue-on-error: true
-        env:
-          RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C force-frame-pointers=yes"
-        run: |
-          git fetch --depth=2 origin "$GITHUB_SHA"
-          git diff HEAD^ HEAD > "$RUNNER_TEMP/pr.diff"
-          cargo mutants --in-place --cap-lints=true --all-features --baseline skip --timeout 300 --in-diff "$RUNNER_TEMP/pr.diff"
-      - name: Report missed mutants
-        if: github.event_name != 'push'
-        run: .github/scripts/report_mutants.py summary mutants.out >> "$GITHUB_STEP_SUMMARY"
 
   java-changes:
     name: "Detect Java changes"
