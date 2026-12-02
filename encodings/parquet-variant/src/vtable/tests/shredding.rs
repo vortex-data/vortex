@@ -15,6 +15,7 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray as VxStruct;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
@@ -24,6 +25,7 @@ use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::field_path;
+use vortex_array::scalar::Scalar;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::ByteBufferMut;
@@ -37,6 +39,7 @@ use vortex_file::WriteStrategyBuilder;
 use vortex_functions::expr::variant_get;
 use vortex_functions::variant_get::VariantPath;
 use vortex_functions::variant_get::VariantPathElement;
+use vortex_functions::variant_shred::FixedShredding;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_layout::layouts::variant::Variant as VariantLayoutEncoding;
@@ -360,5 +363,70 @@ async fn path_policy_respects_write_edition(
         .write(&mut bytes, input.to_array_stream())
         .await?;
     assert_eq!(calls.load(Ordering::Relaxed), usize::from(allow_layout));
+    Ok(())
+}
+
+#[rstest]
+#[case::inferred(true)]
+#[case::fixed(false)]
+#[tokio::test]
+async fn writer_shreds_parquet_variant_beside_constant_chunks(
+    parquet_variant_file_session: VortexResult<VortexSession>,
+    #[case] inferred: bool,
+) -> VortexResult<()> {
+    let session = parquet_variant_file_session?;
+    crate::initialize(&session);
+    let json: ArrowArrayRef = Arc::new(StringArray::from(WRITER_ROWS.to_vec()));
+    let raw =
+        ParquetVariant::from_arrow_variant_nullable(&json_to_variant(&json)?, &session.arrow())?;
+    let dtype = raw.dtype().clone();
+    let null_run = ConstantArray::new(Scalar::null(dtype.clone()), 2).into_array();
+    let scalar_run =
+        ConstantArray::new(Scalar::variant(Scalar::from(42i32)).cast(&dtype)?, 2).into_array();
+    let input = ChunkedArray::try_new(
+        [null_run, raw.slice(0..1)?, scalar_run, raw.slice(1..3)?],
+        dtype,
+    )?
+    .into_array();
+
+    let builder = WriteStrategyBuilder::from_session(&session);
+    let strategy = if inferred {
+        builder
+            .with_variant_shredding(InferredShredding::default())
+            .build()
+    } else {
+        let schema = DType::struct_(
+            [("kind", DType::Utf8(Nullability::Nullable))],
+            Nullability::Nullable,
+        );
+        builder
+            .with_variant_shredding(FixedShredding::new(schema))
+            .build()
+    };
+
+    let mut bytes = ByteBufferMut::empty();
+    session
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut bytes, input.to_array_stream())
+        .await?;
+
+    let file = session.open_options().open_buffer(bytes)?;
+    assert!(
+        file.footer()
+            .layout()
+            .children()?
+            .iter()
+            .any(|child| child.is::<VariantLayoutEncoding>())
+    );
+    let read = file.scan()?.into_array_stream()?.read_all().await?;
+    let mut ctx = session.create_execution_ctx();
+    assert_eq!(read.len(), input.len());
+    for row in 0..input.len() {
+        assert!(variant_scalars_equal(
+            &read.execute_scalar(row, &mut ctx)?,
+            &input.execute_scalar(row, &mut ctx)?
+        ));
+    }
     Ok(())
 }

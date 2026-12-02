@@ -159,6 +159,20 @@ fn infers_nothing_from_values_without_common_fields() -> VortexResult<()> {
 }
 
 #[test]
+fn does_not_shred_a_mixed_scalar_and_object_field_as_a_struct() -> VortexResult<()> {
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"kind":"push","payload":"plain"}"#,
+        r#"{"kind":"push","payload":"plain"}"#,
+        r#"{"kind":"push","payload":{"sub":"nested"}}"#,
+    ]));
+    let array = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let inferred =
+        InferredShredding::default().infer_schema(&array, &mut SESSION.create_execution_ctx())?;
+    assert_eq!(inferred, Some(object(&[("kind", utf8())])));
+    Ok(())
+}
+
+#[test]
 fn shreds_by_the_given_schema() -> VortexResult<()> {
     let schema = object(&[("kind", utf8())]);
     assert_eq!(shredded_names(shred_into(variants()?, schema)?)?, ["kind"]);

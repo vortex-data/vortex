@@ -8,17 +8,26 @@ use std::collections::BTreeMap;
 use parquet_variant::Variant as PqVariant;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::arrays::Chunked;
+use vortex_array::arrays::VariantArray;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
 use vortex_arrow::ArrowExportOptions;
 use vortex_error::VortexResult;
+use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
 use crate::arrow::prepare_variant_for_export;
+
+/// Caps the total path nodes allocated while sampling, bounding memory on dynamic map keys.
+const MAX_TRACKED_NODES: usize = 16_384;
 
 /// Shreds the object fields that a sample of the values has in common.
 ///
@@ -95,17 +104,30 @@ impl InferredShredding {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<DType>> {
         let sample = array.slice(0..array.len().min(self.max_sampled_rows))?;
-        let storage = prepare_variant_for_export(sample, None, ctx)?;
-        let variants = storage
-            .as_::<ParquetVariant>()
-            .to_arrow(&ArrowExportOptions::default(), ctx)?;
+        let mut chunks = Vec::new();
+        collect_shreddable_chunks(sample, &mut chunks, ctx)?;
+        if chunks.is_empty() {
+            return Ok(None);
+        }
 
         let mut root = Node::default();
         let mut sampled = 0usize;
-        for idx in 0..variants.len() {
-            if variants.is_valid(idx) {
-                sampled += 1;
-                root.observe(&variants.try_value(idx)?, 0, self.max_depth)?;
+        let mut remaining_nodes = MAX_TRACKED_NODES;
+        for chunk in chunks {
+            let storage = prepare_variant_for_export(chunk, None, ctx)?;
+            let variants = storage
+                .as_::<ParquetVariant>()
+                .to_arrow(&ArrowExportOptions::default(), ctx)?;
+            for idx in 0..variants.len() {
+                if variants.is_valid(idx) {
+                    sampled += 1;
+                    root.observe(
+                        &variants.try_value(idx)?,
+                        0,
+                        self.max_depth,
+                        &mut remaining_nodes,
+                    )?;
+                }
             }
         }
 
@@ -162,12 +184,37 @@ impl Shredded {
     }
 }
 
+fn collect_shreddable_chunks(
+    array: ArrayRef,
+    chunks: &mut Vec<ArrayRef>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    if array.is_empty() {
+        return Ok(());
+    }
+    if let Some(chunked) = array.as_opt::<Chunked>() {
+        for chunk in chunked.iter_chunks() {
+            collect_shreddable_chunks(chunk.clone(), chunks, ctx)?;
+        }
+        return Ok(());
+    }
+    let variant = array.execute::<VariantArray>(ctx)?;
+    if variant.shredded().is_none()
+        && VariantShred::can_shred(variant.core_storage(), ctx.session())
+    {
+        chunks.push(variant.into_array());
+    }
+    Ok(())
+}
+
 /// What the sampled rows hold at one path.
 #[derive(Default)]
 struct Node {
     /// How many rows hold a string.
     strings: usize,
-    /// How many rows hold a value of another type, objects included.
+    /// How many rows hold an object.
+    objects: usize,
+    /// How many rows hold a value of any other non-null type.
     others: usize,
     /// The fields of the objects at this path.
     fields: BTreeMap<String, Node>,
@@ -179,21 +226,28 @@ impl Node {
         variant: &PqVariant<'_, '_>,
         depth: usize,
         max_depth: usize,
+        remaining_nodes: &mut usize,
     ) -> VortexResult<()> {
         match variant {
             // A Variant null is in no typed column, and fits beside any.
             PqVariant::Null => {}
             PqVariant::String(_) | PqVariant::ShortString(_) => self.strings += 1,
             PqVariant::Object(object) => {
-                self.others += 1;
+                self.objects += 1;
                 if depth < max_depth {
                     for field in object.iter_try() {
                         let (name, field) = field?;
-                        self.fields.entry(name.to_owned()).or_default().observe(
-                            &field,
-                            depth + 1,
-                            max_depth,
-                        )?;
+                        if let Some(child) = self.fields.get_mut(name) {
+                            child.observe(&field, depth + 1, max_depth, remaining_nodes)?;
+                        } else if *remaining_nodes > 0 {
+                            *remaining_nodes -= 1;
+                            self.fields.entry(name.to_owned()).or_default().observe(
+                                &field,
+                                depth + 1,
+                                max_depth,
+                                remaining_nodes,
+                            )?;
+                        }
                     }
                 }
             }
@@ -210,14 +264,20 @@ impl Node {
         fields: &mut Vec<(Vec<String>, usize)>,
     ) {
         // A path that holds a string in every row that has it. The root is not a field.
-        if !path.is_empty() && self.others == 0 && self.strings >= min_rows {
+        if !path.is_empty() && self.objects == 0 && self.others == 0 && self.strings >= min_rows {
             fields.push((path.clone(), self.strings));
+            return;
         }
 
-        for (name, field) in &self.fields {
-            path.push(name.clone());
-            field.collect(path, min_rows, fields);
-            path.pop();
+        // Only descend into objects when no sampled row at this path holds a scalar or list;
+        // otherwise shredding this path as a struct would force those non-object rows into the
+        // residual and mark the chunk incomplete.
+        if self.strings == 0 && self.others == 0 && self.objects >= min_rows {
+            for (name, field) in &self.fields {
+                path.push(name.clone());
+                field.collect(path, min_rows, fields);
+                path.pop();
+            }
         }
     }
 }

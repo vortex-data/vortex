@@ -15,10 +15,15 @@ use prost::Message;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Masked;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::VariantArray;
+use vortex_array::arrays::masked::MaskedArrayExt;
+use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::dtype as pb;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -55,6 +60,17 @@ impl VariantShred {
     /// Returns an error if `input` is not a Variant.
     pub fn try_new(input: ArrayRef, schema: DType) -> VortexResult<ScalarFnArray> {
         ScalarFnArray::try_new(VariantShred.bind(VariantShredOptions::new(schema)), [input])
+    }
+
+    /// Returns whether `core` can be shredded by a kernel registered in `session`.
+    pub fn can_shred(core: &ArrayRef, session: &VortexSession) -> bool {
+        let mut current = core;
+        while let Some(masked) = current.as_opt::<Masked>() {
+            current = masked.child();
+        }
+        session
+            .kernels()
+            .has_execute_parent(VariantShred.id(), current.encoding_id())
     }
 }
 
@@ -139,6 +155,13 @@ impl ScalarFnVTable for VariantShred {
         );
 
         let core = variant.core_storage();
+        if let Some(masked) = core.as_opt::<Masked>() {
+            let validity = masked.masked_validity().to_array(masked.len());
+            return VariantShred::try_new(masked.child().clone(), options.schema.clone())?
+                .into_array()
+                .mask(validity)?
+                .execute::<ArrayRef>(ctx);
+        }
         if core.encoding_id() == input.encoding_id() {
             vortex_bail!(
                 "Variant storage {} has no kernel to shred it",
