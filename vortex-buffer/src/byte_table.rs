@@ -214,7 +214,7 @@ mod tests {
             .collect()
     }
 
-    #[hegel::test]
+    #[vortex_hegel::test]
     #[cfg_attr(miri, ignore)]
     fn takes_bytes(tc: TestCase) {
         // Tables of up to 16, up to 32 and more bytes take different paths.

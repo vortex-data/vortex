@@ -14,7 +14,6 @@ use vortex_session::VortexSession;
 
 use super::Flat;
 use super::FlatData;
-use super::FlatLayoutMetadata;
 use crate::DynLayout;
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
@@ -23,6 +22,13 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
+
+/// Serialized metadata for the `vortex.flat` layout.
+#[derive(prost::Message)]
+pub struct FlatLayoutMetadata {
+    #[prost(optional, bytes, tag = "1")]
+    pub(crate) array_encoding_tree: Option<Vec<u8>>,
+}
 
 impl LayoutPlugin for Flat {
     fn as_any(&self) -> &dyn Any {

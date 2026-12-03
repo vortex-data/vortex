@@ -7,9 +7,9 @@ pub mod writer;
 
 use std::sync::Arc;
 
+pub use plugin::DictLayoutMetadata;
 use reader::DictReader;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::PType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -165,137 +165,5 @@ impl Layout<Dict> {
     /// Returns whether every dictionary value is known to be referenced.
     pub fn has_all_values_referenced(&self) -> bool {
         self.all_values_referenced
-    }
-}
-
-#[derive(prost::Message)]
-pub struct DictLayoutMetadata {
-    #[prost(int32, tag = "1")]
-    codes_ptype: i32,
-    #[prost(optional, bool, tag = "2")]
-    is_nullable_codes: Option<bool>,
-    #[prost(optional, bool, tag = "3")]
-    pub(crate) all_values_referenced: Option<bool>,
-}
-
-impl DictLayoutMetadata {
-    pub fn new(codes_ptype: PType) -> Self {
-        Self {
-            codes_ptype: codes_ptype as i32,
-            ..Default::default()
-        }
-    }
-
-    fn get_codes_ptype(&self) -> VortexResult<PType> {
-        PType::try_from(self.codes_ptype).map_err(|_| {
-            vortex_err!(
-                "DictLayoutMetadata codes_ptype must be a known PType, got {}",
-                self.codes_ptype
-            )
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use prost::Message;
-    use rstest::rstest;
-    use vortex_array::dtype::DType;
-    use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
-    use vortex_error::VortexResult;
-    use vortex_session::registry::ReadContext;
-
-    use super::Dict;
-    use super::DictLayoutMetadata;
-    use crate::LayoutBuildContext;
-    use crate::LayoutDeserialization;
-    use crate::LayoutPlugin;
-    use crate::LayoutRef;
-    use crate::layout_children;
-    use crate::layouts::flat::FlatLayout;
-    use crate::segments::SegmentId;
-    use crate::test::SESSION;
-
-    fn dummy_child(dtype: DType) -> LayoutRef {
-        FlatLayout::new(0, dtype, SegmentId::from(0), ReadContext::new([])).into_layout()
-    }
-
-    #[rstest]
-    #[case::unknown_codes_ptype(
-        DictLayoutMetadata {
-            codes_ptype: 11,
-            ..Default::default()
-        },
-        vec![],
-        "DictLayoutMetadata codes_ptype must be a known PType, got 11",
-    )]
-    #[case::non_integer_codes_ptype(
-        DictLayoutMetadata::new(PType::F32),
-        vec![],
-        "DictLayout codes must be integers, got f32",
-    )]
-    #[case::nullable_codes_with_non_nullable_dtype(
-        DictLayoutMetadata {
-            codes_ptype: PType::U32 as i32,
-            is_nullable_codes: Some(true),
-            all_values_referenced: None,
-        },
-        vec![
-            dummy_child(DType::Primitive(PType::I32, Nullability::NonNullable)),
-            dummy_child(DType::Primitive(PType::U32, Nullability::Nullable)),
-        ],
-        "DictLayout cannot have nullable codes when dtype is non-nullable",
-    )]
-    #[case::more_values_than_codes_can_address(
-        DictLayoutMetadata::new(PType::U8),
-        vec![
-            FlatLayout::new(
-                257,
-                DType::Primitive(PType::I32, Nullability::NonNullable),
-                SegmentId::from(0),
-                ReadContext::new([]),
-            )
-            .into_layout(),
-            dummy_child(DType::Primitive(PType::U8, Nullability::NonNullable)),
-        ],
-        "DictLayout has 257 values, more than u8 codes can address",
-    )]
-    fn test_build_rejects_invalid_metadata(
-        #[case] metadata: DictLayoutMetadata,
-        #[case] child_layouts: Vec<LayoutRef>,
-        #[case] expected_err: &str,
-    ) -> VortexResult<()> {
-        let encoded = metadata.encode_to_vec();
-        let children = layout_children(child_layouts);
-        let read_ctx = ReadContext::new([]);
-        let build_ctx = LayoutBuildContext {
-            session: &SESSION,
-            array_read_ctx: &read_ctx,
-        };
-        let result = LayoutPlugin::deserialize(
-            &Dict,
-            LayoutDeserialization {
-                serialized_id: LayoutPlugin::id(&Dict),
-                dtype: &DType::Primitive(PType::I32, Nullability::NonNullable),
-                row_count: 0,
-                metadata: &encoded,
-                segment_ids: vec![],
-                children: children.as_ref(),
-            },
-            &build_ctx,
-        );
-        let err = result.expect_err("invalid dict metadata must be rejected");
-        assert!(
-            err.to_string().contains(expected_err),
-            "expected error containing {expected_err:?}, got: {err}"
-        );
-
-        assert_eq!(
-            DictLayoutMetadata::new(PType::U32).get_codes_ptype()?,
-            PType::U32
-        );
-
-        Ok(())
     }
 }

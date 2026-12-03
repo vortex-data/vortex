@@ -23,8 +23,24 @@ use vortex::session::VortexSession;
 
 use super::CudaFlat;
 use super::CudaFlatData;
-use super::CudaFlatLayoutMetadata;
-use super::InlinedBuffer;
+
+/// A buffer inlined into layout metadata for host-side access.
+#[derive(Clone, prost::Message)]
+pub struct InlinedBuffer {
+    #[prost(uint32, tag = "1")]
+    pub(crate) buffer_index: u32,
+    #[prost(bytes, tag = "2")]
+    pub(crate) data: Vec<u8>,
+}
+
+/// Protobuf metadata for [`CudaFlatLayout`](super::CudaFlatLayout).
+#[derive(prost::Message)]
+pub struct CudaFlatLayoutMetadata {
+    #[prost(bytes, tag = "1")]
+    pub(crate) array_encoding_tree: Vec<u8>,
+    #[prost(message, repeated, tag = "2")]
+    pub(crate) host_buffers: Vec<InlinedBuffer>,
+}
 
 /// The metadata of a [`CudaFlat`] layout inlines the array tree and the host buffers.
 impl LayoutPlugin for CudaFlat {

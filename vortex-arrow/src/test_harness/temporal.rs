@@ -171,7 +171,7 @@ mod tests {
         check_generated(tc, array, &field, expected, &mut ctx)
     }
 
-    #[hegel::test(test_cases = 25, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 25, print_blob = true)]
     fn temporal_arrow_transport(tc: TestCase) {
         check_temporal_round_trip(&tc)
             .vortex_expect("temporal Arrow transport must preserve dtype and stored values");

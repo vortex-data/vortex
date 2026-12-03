@@ -4,7 +4,9 @@
 //! [`LayoutPlugin`] implementation for [`Indexed`]: the wire format of the layout.
 
 use std::any::Any;
+use std::sync::Arc;
 
+use prost::Message;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::proto::dtype as pb;
 use vortex_error::VortexExpect;
@@ -18,10 +20,8 @@ use vortex_session::VortexSession;
 use super::IndexId;
 use super::IndexPartitioning;
 use super::IndexSpec;
-use super::IndexSpecProto;
 use super::Indexed;
 use super::IndexedData;
-use super::IndexedMetadata;
 use super::session::IndexSessionExt;
 use crate::DynLayout;
 use crate::LayoutBuildContext;
@@ -31,6 +31,76 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
+
+/// Leading byte of the serialized metadata, so the protobuf can be re-shaped later.
+const INDEXED_METADATA_VERSION: u8 = 1;
+
+/// Serialized indexed-layout metadata: one entry per index child, in child order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexedMetadata {
+    indexes: Arc<[IndexSpecProto]>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct IndexedMetadataProto {
+    #[prost(message, repeated, tag = "1")]
+    indexes: Vec<IndexSpecProto>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct IndexSpecProto {
+    /// Registry id of the index kind, e.g. `vortex.idx.reverse_index`.
+    #[prost(string, tag = "1")]
+    id: String,
+    /// Kind-defined, self-versioned options.
+    #[prost(bytes = "vec", tag = "2")]
+    options: Vec<u8>,
+    /// The dtype of the index child. Layout nodes carry no dtype of their own — it flows top-down
+    /// during deserialization — so an auxiliary child's dtype has to be recorded here.
+    #[prost(message, optional, tag = "3")]
+    index_dtype: Option<pb::DType>,
+    /// Data rows per partition; absent for a single partition over the whole data child.
+    #[prost(uint64, optional, tag = "4")]
+    partition_len: Option<u64>,
+    /// Each partition's exclusive end row in the index child.
+    #[prost(uint64, repeated, tag = "5")]
+    partition_index_ends: Vec<u64>,
+    /// Partitions whose builder declined.
+    #[prost(uint32, repeated, tag = "6")]
+    declined_partitions: Vec<u32>,
+}
+
+impl IndexedMetadata {
+    /// Encodes the metadata of a layout node.
+    pub(super) fn serialize(self) -> Vec<u8> {
+        let proto = IndexedMetadataProto {
+            indexes: self.indexes.to_vec(),
+        };
+        let mut metadata = vec![INDEXED_METADATA_VERSION];
+        metadata.extend(proto.encode_to_vec());
+        metadata
+    }
+}
+
+impl IndexedMetadata {
+    /// Decodes the metadata of a layout node.
+    pub(super) fn deserialize(metadata: &[u8]) -> VortexResult<Self> {
+        let Some((&version, proto_bytes)) = metadata.split_first() else {
+            vortex_bail!("Indexed metadata missing protobuf version");
+        };
+        vortex_ensure!(
+            version == INDEXED_METADATA_VERSION,
+            "Unsupported indexed metadata version: {}",
+            version
+        );
+
+        let proto = IndexedMetadataProto::decode(proto_bytes)
+            .map_err(|err| vortex_err!("Failed to decode indexed metadata: {err}"))?;
+        Ok(Self {
+            indexes: proto.indexes.into(),
+        })
+    }
+}
 
 impl LayoutPlugin for Indexed {
     fn as_any(&self) -> &dyn Any {

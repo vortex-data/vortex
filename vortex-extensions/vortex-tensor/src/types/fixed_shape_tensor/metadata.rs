@@ -473,7 +473,7 @@ mod tests {
         (shape, permutation)
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 100, print_blob = true)]
     #[hegel::explicit_test_case(layout = (Vec::<usize>::new(), Vec::<usize>::new()))]
     #[hegel::explicit_test_case(layout = (vec![3usize, 0, 4], vec![1usize, 2, 0]))]
     fn layout_matches_reference(tc: TestCase) {

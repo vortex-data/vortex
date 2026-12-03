@@ -267,7 +267,7 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(print_blob = true)]
+    #[vortex_hegel::test(print_blob = true)]
     fn test_convert_time_zone_roundtrips_preserved_instants(tc: TestCase) {
         check_convert_time_zone_roundtrip(&tc)
             .vortex_expect("converting timestamp zones must preserve stored instants");
