@@ -11,11 +11,10 @@ use futures::StreamExt;
 use futures::future::join;
 use futures::future::try_join_all;
 use vortex_array::ArrayRef;
-use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::definedness::defined_valid_rows;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::List;
 use vortex_array::arrays::ListArray;
@@ -23,24 +22,17 @@ use vortex_array::arrays::ListView;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListDataParts;
-use vortex_array::arrays::list::element_mask_from_offsets;
 use vortex_array::arrays::listview::list_from_list_view;
-use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::matcher::Matcher;
 use vortex_array::scalar::NumericOperator;
-use vortex_buffer::Buffer;
-use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::session::RuntimeSessionExt;
-use vortex_mask::AllOr;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
@@ -243,6 +235,19 @@ impl LayoutStrategy for ListLayoutStrategy {
 /// sub-streams, rebasing each chunk's local `offsets` to global `u64` positions so the single
 /// `offsets` child indexes into the concatenated `elements` child.
 ///
+/// The elements are written as they are stored, including the elements of null lists. Those
+/// elements are absent from the logical elements column, so the elements' definedness leaves them
+/// out (see [`Definedness::list_elements`]) and aggregates skip them:
+///
+/// ```text
+/// list validity:     [T,        F,     T   ]
+/// stored lists:      [[10, 11], [20],  [30]]
+/// stored elements:   [10, 11, 20, 30]
+/// present elements:  [T,  T,  F,  T ]    <- min=10, max=30, null_count=0
+/// ```
+///
+/// Reading `20` as null instead would report `null_count = 1`.
+///
 /// `first_chunk` establishes nonempty input; `stream` contains the remaining chunks.
 /// `validity_tx` is `Some` exactly when the list is nullable. Errors surface to the caller, which
 /// joins this against the child writers, rather than being hidden as an early channel close.
@@ -262,12 +267,13 @@ async fn transpose_list_column(
         let (sequence_id, array, defined) = chunk?;
         let mut sp = sequence_id.descend();
         let list = canonicalize_to_list(array, &mut exec_ctx)?;
+        let elements_definedness = defined.list_elements(&list, &mut exec_ctx)?;
         let ListDataParts {
             elements,
             offsets,
             validity,
             ..
-        } = drop_absent_elements(list, &defined, &mut exec_ctx)?;
+        } = list.into_data_parts();
         let n_elements = elements.len() as u64;
         let row_count = offsets.len().saturating_sub(1);
         let offsets = global_offsets(offsets, element_base, first, &mut exec_ctx)?;
@@ -275,7 +281,7 @@ async fn transpose_list_column(
         first = false;
 
         if elements_tx
-            .send(Ok(fully_defined(sp.advance(), elements)))
+            .send(Ok((sp.advance(), elements, elements_definedness)))
             .await
             .is_err()
             || offsets_tx
@@ -289,8 +295,10 @@ async fn transpose_list_column(
             let validity = validity
                 .execute_mask(row_count, &mut exec_ctx)?
                 .into_array();
+            // The validity column is absent where the lists are absent.
+            let validity_definedness = Definedness::from_present(defined.present().clone());
             if validity_tx
-                .send(Ok(fully_defined(sp.advance(), validity)))
+                .send(Ok((sp.advance(), validity, validity_definedness)))
                 .await
                 .is_err()
             {
@@ -299,101 +307,6 @@ async fn transpose_list_column(
         }
     }
     Ok(())
-}
-
-/// Drop the elements that do not belong to the logical elements column: those of null lists and
-/// of lists `defined` does not select. Dropped lists become empty.
-///
-/// Unlike struct fields (where undefined rows become null), elements of a null or undefined list
-/// are absent from the logical elements column rather than null, so we compact them out before
-/// writing and aggregating:
-///
-/// ```text
-/// stored lists:      [[10, 11], [20], [30]]
-/// parent validity:   [true,     false, true]
-/// logical lists:     [[10, 11], null,  [30]]
-/// element selection: [true, true, false, true]  -> compacted elements: [10, 11, 30]
-/// ```
-///
-/// Masking `[20]` to null instead would produce `[10, 11, null, 30]` and report `null_count = 1`
-/// instead of `0`.
-///
-/// Filtering is the fallback for lists: it is correct for every aggregate, because the
-/// aggregates see only the logical elements. An aggregate that implements masked aggregation, that
-/// is, it skips the rows a selection mask leaves out in place of reading them as null, does not
-/// need the filtered elements. See [`vortex_array::aggregate_fn::definedness`].
-///
-/// Assumes normalized offsets (from [`canonicalize_to_list`]) so every element is referenced by
-/// some list when all lists are valid and defined.
-fn drop_absent_elements(
-    list: ListArray,
-    defined: &Mask,
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<ListDataParts> {
-    let lists = defined_valid_rows(list.as_ref(), defined, exec_ctx)?;
-    let mut parts = list.into_data_parts();
-    if lists.all_true() {
-        return Ok(parts);
-    }
-    // Execute the offsets one time. Sliced lists can hold a lazy subtraction from `reset_offsets`,
-    // and the element selection and the kept offsets both read the offsets.
-    let stored_offsets = parts.offsets.execute::<PrimitiveArray>(exec_ctx)?;
-    // Offsets are non-negative, so they can be read as unsigned.
-    let offsets = stored_offsets.reinterpret_cast(stored_offsets.ptype().to_unsigned());
-    let elements_len = parts.elements.len();
-    let elements = match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
-        element_mask_from_offsets(offsets.as_slice::<O>(), &lists, 0..elements_len)
-    });
-    if elements.all_true() {
-        parts.offsets = stored_offsets.into_array();
-        return Ok(parts);
-    }
-
-    let kept = match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
-        kept_offsets(offsets.as_slice::<O>(), &lists)
-    });
-
-    // Writers serialize what they receive, so the filter is executed rather than left lazy.
-    parts.elements = parts
-        .elements
-        .filter(elements)?
-        .execute::<Canonical>(exec_ctx)?
-        .into_array();
-    parts.offsets = kept.into_array();
-    Ok(parts)
-}
-
-/// The `u64` offsets of the lists after the elements of the lists that `lists` does not select are
-/// dropped. Those lists become empty.
-fn kept_offsets<O: Copy + Into<u64>>(offsets: &[O], lists: &Mask) -> Buffer<u64> {
-    let mut kept = BufferMut::<u64>::with_capacity(offsets.len());
-    kept.push(0);
-
-    let mut end = 0u64;
-    let mut cursor = 0usize;
-    match lists.slices() {
-        AllOr::All => {
-            for bounds in offsets.windows(2) {
-                end += bounds[1].into() - bounds[0].into();
-                kept.push(end);
-            }
-            cursor = offsets.len() - 1;
-        }
-        AllOr::None => {}
-        AllOr::Some(slices) => {
-            for &(start, stop) in slices {
-                kept.push_n(end, start - cursor);
-                for bounds in offsets[start..=stop].windows(2) {
-                    end += bounds[1].into() - bounds[0].into();
-                    kept.push(end);
-                }
-                cursor = stop;
-            }
-        }
-    }
-    kept.push_n(end, (offsets.len() - 1) - cursor);
-
-    kept.freeze()
 }
 
 /// Canonicalize a list-dtype array into a [`ListArray`].
@@ -467,7 +380,6 @@ mod tests {
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::StructArray;
-    use vortex_array::arrays::list::ListArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -592,10 +504,10 @@ mod tests {
         ))
     }
 
-    /// The elements of a null list are dropped, so the elements' zone map covers only the
-    /// elements of valid lists, and does not count the null list's null element.
+    /// The elements of a null list are stored but absent, so the elements' zone map covers only
+    /// the elements of valid lists, and does not count the null list's null element.
     #[test]
-    fn elements_of_null_lists_are_dropped() -> VortexResult<()> {
+    fn elements_of_null_lists_are_absent() -> VortexResult<()> {
         let list = ListArray::try_new(
             PrimitiveArray::from_option_iter([Some(1i32), Some(100), None, Some(2), Some(3)])
                 .into_array(),
@@ -610,54 +522,36 @@ mod tests {
             list,
         )?;
 
+        // The elements are stored unchanged, in zones `[1, 100, null]` and `[2, 3]`. In the first
+        // zone, only `1` is present.
         let elements = &layout.children()?[0];
-        assert_eq!(elements.row_count(), 3);
+        assert_eq!(elements.row_count(), 5);
         let (min, max) = zone_bounds(elements, &segments)?;
         let null_count = read_zone_stats(elements, &segments, &NullCount.bind(EmptyOptions))?;
         let mut ctx = new_session().create_execution_ctx();
         assert_arrays_eq!(
             min,
-            PrimitiveArray::from_option_iter([Some(1i32)]),
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2)]),
             &mut ctx
         );
         assert_arrays_eq!(
             max,
-            PrimitiveArray::from_option_iter([Some(3i32)]),
+            PrimitiveArray::from_option_iter([Some(1i32), Some(3)]),
             &mut ctx
         );
         assert_arrays_eq!(
             null_count,
-            PrimitiveArray::from_option_iter([Some(0u64)]),
+            PrimitiveArray::from_option_iter([Some(0u64), Some(0)]),
             &mut ctx
-        );
-        Ok(())
-    }
-
-    /// Lists that are already normalised are written unchanged.
-    #[test]
-    fn normalised_lists_keep_their_elements() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let list = ListArray::try_new(
-            buffer![1i32, 2, 3].into_array(),
-            buffer![0u32, 1, 1, 3].into_array(),
-            Validity::from_iter([true, false, true]),
-            &mut ctx,
-        )?;
-        let normalised = drop_absent_elements(list.clone(), &Mask::new_true(3), &mut ctx)?;
-        assert_arrays_eq!(&normalised.elements, list.elements(), &mut ctx);
-        assert_arrays_eq!(&normalised.offsets, list.offsets(), &mut ctx);
-        assert!(
-            normalised
-                .validity
-                .mask_eq(&list.list_validity(), list.len(), &mut ctx)?
         );
         Ok(())
     }
 
     /// A list zoned in its outer-row space under a nullable struct hands the struct's definedness on
-    /// to the list writer, which keeps only the elements of the struct's valid rows.
+    /// to the list writer, whose elements' zone map covers only the elements of the struct's valid
+    /// rows.
     #[test]
-    fn list_under_nullable_struct_keeps_elements_of_valid_rows() -> VortexResult<()> {
+    fn list_under_nullable_struct_aggregates_elements_of_valid_rows() -> VortexResult<()> {
         let list = ListArray::try_new(
             buffer![1i32, 60, 50, 2].into_array(),
             buffer![0u32, 1, 3, 4].into_array(),
@@ -691,18 +585,19 @@ mod tests {
         } else {
             list_layout
         };
-        // The list in the struct's null row is written empty, without its 60 and 50.
-        assert_eq!(list_layout.children()?[0].row_count(), 2);
+        // The list in the struct's null row keeps its 60 and 50, but they are absent. The elements
+        // are in zones `[1, 60, 50]` and `[2]`.
+        assert_eq!(list_layout.children()?[0].row_count(), 4);
         let (min, max) = zone_bounds(&list_layout.children()?[0], &segments)?;
         let mut ctx = new_session().create_execution_ctx();
         assert_arrays_eq!(
             min,
-            PrimitiveArray::from_option_iter([Some(1i32)]),
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2)]),
             &mut ctx
         );
         assert_arrays_eq!(
             max,
-            PrimitiveArray::from_option_iter([Some(2i32)]),
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2)]),
             &mut ctx
         );
         Ok(())

@@ -23,7 +23,6 @@ use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
@@ -262,13 +261,13 @@ impl ZonedStrategy {
                 let session = compute_session.clone();
                 session.handle().spawn_cpu(move || {
                     let (sequence_id, chunk, defined) = item?;
-                    // The legacy stats all describe the logical values, which are null in the
-                    // undefined rows. The masked chunk is temporary, so the stats it caches are
-                    // not cached on the stored chunk.
+                    // The legacy stats all describe the logical values: the present rows, null where
+                    // they are undefined. The logical chunk is temporary, so the stats it caches
+                    // are not cached on the stored chunk.
                     let logical = if defined.all_true() {
                         chunk.clone()
                     } else {
-                        chunk.clone().mask(defined.clone().into_array())?
+                        defined.apply(&chunk)?
                     };
                     let values =
                         legacy_stat_values(&logical, &stats, &mut session.create_execution_ctx())?;
@@ -429,6 +428,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::aggregate_fn::AggregateFnVTable;
+    use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
     use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
     use vortex_array::aggregate_fn::fns::max::Max;
@@ -514,7 +514,7 @@ mod tests {
             buffer![4, 5, 6].into_array(),
             buffer![7, 8, 9].into_array(),
         ];
-        Ok(write_chunks(ctx, chunks.map(|chunk| (chunk, Mask::new_true(3))))?.0)
+        Ok(write_chunks(ctx, chunks.map(|chunk| (chunk, Definedness::new_true(3))))?.0)
     }
 
     fn write_chunk_lens(ctx: LayoutWriterContext, chunk_lens: &[usize]) -> VortexResult<LayoutRef> {
@@ -523,7 +523,7 @@ mod tests {
             let start = next_val;
             next_val += i32::try_from(len).vortex_expect("chunk len fits i32");
             let array = PrimitiveArray::from_iter(start..next_val).into_array();
-            (array, Mask::new_true(len))
+            (array, Definedness::new_true(len))
         });
         Ok(write_chunks(ctx, chunks)?.0)
     }
@@ -532,7 +532,7 @@ mod tests {
     /// returning the resulting layout and the segments it was written to.
     fn write_chunks(
         ctx: LayoutWriterContext,
-        chunks: impl IntoIterator<Item = (ArrayRef, Mask)>,
+        chunks: impl IntoIterator<Item = (ArrayRef, Definedness)>,
     ) -> VortexResult<(LayoutRef, Arc<TestSegments>)> {
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
@@ -574,15 +574,15 @@ mod tests {
             [
                 (
                     PrimitiveArray::from_option_iter([Some(1), Some(2), Some(3)]).into_array(),
-                    Mask::new_true(3),
+                    Definedness::new_true(3),
                 ),
                 (
                     PrimitiveArray::from_option_iter([Some(-40), None, Some(6)]).into_array(),
-                    Mask::from_iter([false, true, true]),
+                    Definedness::from_defined(Mask::from_iter([false, true, true])),
                 ),
                 (
                     PrimitiveArray::from_option_iter([Some(7), Some(80), None]).into_array(),
-                    Mask::from_iter([true, false, false]),
+                    Definedness::from_defined(Mask::from_iter([true, false, false])),
                 ),
             ],
         )?;
@@ -624,15 +624,15 @@ mod tests {
             [
                 (
                     PrimitiveArray::from_option_iter([Some(1), Some(2), Some(3)]).into_array(),
-                    Mask::new_true(3),
+                    Definedness::new_true(3),
                 ),
                 (
                     PrimitiveArray::from_option_iter([Some(-40), None, Some(6)]).into_array(),
-                    Mask::from_iter([false, true, true]),
+                    Definedness::from_defined(Mask::from_iter([false, true, true])),
                 ),
                 (
                     PrimitiveArray::from_option_iter([Some(7), Some(80), None]).into_array(),
-                    Mask::from_iter([true, false, false]),
+                    Definedness::from_defined(Mask::from_iter([true, false, false])),
                 ),
             ],
         )?;

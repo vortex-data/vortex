@@ -11,12 +11,12 @@ use futures::stream;
 use smallvec::SmallVec;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::aggregate_fn::fns::is_constant::is_constant;
 use vortex_array::aggregate_fn::fns::is_constant::supports_is_constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
@@ -65,27 +65,28 @@ struct ConstantRun {
     /// The sequence ID of the most recent chunk in the run.
     sequence_id: SequenceId,
     scalar: Scalar,
-    defined: SmallVec<[Mask; 1]>,
+    defined: SmallVec<[Definedness; 1]>,
 }
 
 impl ConstantRun {
-    fn extend(&mut self, sequence_id: SequenceId, defined: Mask) {
+    fn extend(&mut self, sequence_id: SequenceId, defined: Definedness) {
         self.sequence_id = sequence_id;
-        // Adjacent chunks with the same uniform mask need only a row count.
-        match (self.defined.last_mut(), defined) {
-            (Some(Mask::AllTrue(len)), Mask::AllTrue(n))
-            | (Some(Mask::AllFalse(len)), Mask::AllFalse(n)) => *len += n,
-            (_, mask) => self.defined.push(mask),
+        // Adjacent fully defined chunks need only a row count.
+        match self.defined.last_mut() {
+            Some(last) if last.all_true() && defined.all_true() => {
+                *last = Definedness::new_true(last.len() + defined.len());
+            }
+            _ => self.defined.push(defined),
         }
     }
 
-    fn into_item(self) -> SequentialChunk {
+    fn into_item(self) -> VortexResult<SequentialChunk> {
         let defined = match self.defined.as_slice() {
-            [mask] => mask.clone(),
-            _ => self.defined.into_iter().collect(),
+            [defined] => defined.clone(),
+            _ => Definedness::concat(self.defined.iter())?,
         };
         let array = ConstantArray::new(self.scalar, defined.len()).into_array();
-        (self.sequence_id, array, defined)
+        Ok((self.sequence_id, array, defined))
     }
 }
 
@@ -161,7 +162,7 @@ impl LayoutStrategy for ConstantStrategy {
             };
 
             let constant_stream =
-                SequentialStreamAdapter::new(dtype, stream::iter([Ok(run.into_item())])).sendable();
+                SequentialStreamAdapter::new(dtype, stream::iter([run.into_item()])).sendable();
 
             return self
                 .constant
@@ -171,11 +172,10 @@ impl LayoutStrategy for ConstantStrategy {
 
         // The column is not constant. The child gets the rows read so far, then the rest of the
         // stream.
-        let prefix = run
-            .map(ConstantRun::into_item)
-            .into_iter()
-            .chain([(sequence_id, chunk, defined)])
-            .map(Ok);
+        let prefix =
+            run.map(ConstantRun::into_item)
+                .into_iter()
+                .chain([Ok((sequence_id, chunk, defined))]);
         let replayed =
             SequentialStreamAdapter::new(dtype, stream::iter(prefix).chain(stream)).sendable();
 
@@ -212,6 +212,7 @@ mod tests {
     use vortex_expr::root;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
+    use vortex_mask::Mask;
 
     use super::*;
     use crate::layouts::chunked::Chunked;
@@ -228,31 +229,48 @@ mod tests {
     const BLOCK_LEN: usize = 8192;
 
     #[test]
-    fn constant_run_preserves_definedness_across_chunks() {
+    fn constant_run_preserves_definedness_across_chunks() -> VortexResult<()> {
         let mut sequence = SequenceId::root();
         let mut run = ConstantRun {
             sequence_id: sequence.advance(),
             scalar: Scalar::from(42i64),
-            defined: SmallVec::from_buf([Mask::new_true(2)]),
+            defined: SmallVec::from_buf([Definedness::new_true(2)]),
         };
-        run.extend(sequence.advance(), Mask::new_true(1));
-        run.extend(sequence.advance(), Mask::new_false(1));
-        run.extend(sequence.advance(), Mask::new_false(2));
-        run.extend(sequence.advance(), Mask::from_iter([true, false]));
+        run.extend(sequence.advance(), Definedness::new_true(1));
+        run.extend(
+            sequence.advance(),
+            Definedness::from_defined(Mask::new_false(1)),
+        );
+        run.extend(
+            sequence.advance(),
+            Definedness::from_present(Mask::new_false(2)),
+        );
+        run.extend(
+            sequence.advance(),
+            Definedness::from_defined(Mask::from_iter([true, false])),
+        );
 
-        let (_, array, defined) = run.into_item();
+        let (_, array, defined) = run.into_item()?;
         assert_eq!(array.len(), 8);
         assert_eq!(
             defined,
-            Mask::from_iter([true, true, true, false, false, false, true, false])
+            Definedness::try_new(
+                Mask::from_iter([true, true, true, true, false, false, true, true]),
+                Mask::from_iter([true, true, true, false, true, true, true, false]),
+            )?
         );
+        Ok(())
     }
 
     #[tokio::test]
     async fn stream_rejects_mismatched_constant_chunk_definedness() -> VortexResult<()> {
         let array = ConstantArray::new(42i32, 3).into_array();
         let dtype = array.dtype().clone();
-        let item = (SequenceId::root().advance(), array, Mask::new_true(2));
+        let item = (
+            SequenceId::root().advance(),
+            array,
+            Definedness::new_true(2),
+        );
         let mut stream = SequentialStreamAdapter::new(dtype, stream::iter([Ok(item)]));
         let error = stream
             .next()

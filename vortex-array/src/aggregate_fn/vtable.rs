@@ -245,19 +245,22 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
         Ok(false)
     }
 
-    /// Try to accumulate `batch` under a [definedness](crate::aggregate_fn::definedness) mask,
-    /// handling the rows the mask leaves undefined itself.
+    /// Try to accumulate `batch` under its [definedness](crate::aggregate_fn::definedness),
+    /// handling the absent and undefined rows itself.
     ///
-    /// At least one row is undefined. Returns `true` if the
-    /// batch was handled, or `false` to accumulate it under the default definedness semantics: the
-    /// undefined rows read as null in [`DefinedBatch::logical`]. When returning
-    /// `false`, the partial state must be unchanged.
+    /// Some row is absent or undefined. Returns `true` if the batch was handled, or `false` to
+    /// accumulate [`DefinedBatch::logical`] instead: the present rows, null where they are
+    /// undefined. When returning `false`, the partial state must be unchanged.
     ///
-    /// The default semantics accumulate a masked batch, whose dtype is the input dtype made
-    /// nullable, into the same partial state. An aggregate that keeps them must therefore have the
-    /// same partial and return dtypes for a nullable input as for the non-nullable input. An aggregate
-    /// whose result is not a function of the logical values, such as the size of the stored
-    /// array, overrides this to define its own semantics.
+    /// The logical column is lazy, but it can copy the batch. An aggregate can override this to
+    /// read the stored batch with the masks and so avoid the copy, for example a sum that skips the
+    /// rows that are absent or undefined.
+    ///
+    /// The logical column has the input dtype made nullable when some present row is undefined.
+    /// An aggregate that does not override this must therefore have the same partial and return
+    /// dtypes for a nullable input as for the non-nullable input. An aggregate whose result is not
+    /// a function of the logical values, such as the size of the stored array, overrides this to
+    /// define its own semantics.
     fn try_accumulate_defined(
         &self,
         _args: AggregateArgs<'_, Self::Options>,

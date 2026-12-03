@@ -18,12 +18,12 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use vortex_array::ArrayRef;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::dtype::DType;
 use vortex_array::stream::ArrayStream;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
-use vortex_mask::Mask;
 use vortex_utils::aliases::hash_map::HashMap;
 
 /// A hierarchical sequence identifier that exists within a shared universe.
@@ -287,20 +287,21 @@ impl Drop for WaitSequenceFuture<'_> {
     }
 }
 
-/// A chunk of a [`SequentialStream`]: its position, its rows, and the definedness on its rows.
+/// A chunk of a [`SequentialStream`]: its position, its stored rows, and the
+/// [`Definedness`] on those rows.
 ///
 /// Container writers store their children unmasked: a struct field holds a value even in rows
-/// where the struct is null. The definedness is false in the rows an ancestor nulls out, so that
-/// writers recording statistics aggregate the logical column, null in those rows (see
-/// [`DynAccumulator::accumulate_defined`]). It has the length of the chunk, and is all true
-/// unless an ancestor nulls rows out.
+/// where the struct is null, and a list holds elements for its null lists. The definedness tells
+/// writers that record statistics which logical column to aggregate (see
+/// [`DynAccumulator::accumulate_defined`]). It is never written. It has the length of the chunk,
+/// and is all true unless an ancestor nulls out rows.
 ///
 /// [`DynAccumulator::accumulate_defined`]: vortex_array::aggregate_fn::DynAccumulator::accumulate_defined
-pub type SequentialChunk = (SequenceId, ArrayRef, Mask);
+pub type SequentialChunk = (SequenceId, ArrayRef, Definedness);
 
-/// A chunk whose every row is defined.
+/// A chunk whose every row is present and defined.
 pub fn fully_defined(sequence_id: SequenceId, array: ArrayRef) -> SequentialChunk {
-    let defined = Mask::new_true(array.len());
+    let defined = Definedness::new_true(array.len());
     (sequence_id, array, defined)
 }
 

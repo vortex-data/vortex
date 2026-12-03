@@ -13,6 +13,7 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::arrays::ChunkedArray;
@@ -22,7 +23,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::Backpressure;
 use vortex_io::BackpressureReservation;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
@@ -173,7 +173,7 @@ impl LayoutStrategy for RepartitionStrategy {
                             yield (
                                 sequence_pointer.advance(),
                                 canonical,
-                                Mask::concat(output_defined.iter())?,
+                                Definedness::concat(output_defined.iter())?,
                             )
                         }
 
@@ -197,7 +197,7 @@ impl LayoutStrategy for RepartitionStrategy {
                         yield (
                             sequence_pointer.advance(),
                             canonical,
-                            Mask::concat(flush_defined.iter())?,
+                            Definedness::concat(flush_defined.iter())?,
                         )
                     }
 
@@ -219,7 +219,7 @@ impl LayoutStrategy for RepartitionStrategy {
 }
 
 /// Whole blocks removed from [`ChunksBuffer`], paired with their byte reservations.
-type ExactBlocks = (Vec<(ArrayRef, Mask)>, Vec<BackpressureReservation>);
+type ExactBlocks = (Vec<(ArrayRef, Definedness)>, Vec<BackpressureReservation>);
 
 /// Buffers blocks until they hold enough rows and bytes to emit.
 ///
@@ -230,7 +230,7 @@ struct ChunksBuffer {
     /// snapshot taken at push time.
     /// This avoids accounting mismatches when interior-mutable arrays (e.g. `SharedArray`)
     /// change their reported size after being pushed.
-    data: VecDeque<(ArrayRef, Mask, BackpressureReservation)>,
+    data: VecDeque<(ArrayRef, Definedness, BackpressureReservation)>,
     row_count: usize,
     nbytes: u64,
     block_size_minimum: u64,
@@ -288,7 +288,7 @@ impl ChunksBuffer {
     fn push_back(
         &mut self,
         chunk: ArrayRef,
-        defined: Mask,
+        defined: Definedness,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         let nb = exact_size(&chunk, ctx)?;
@@ -302,7 +302,7 @@ impl ChunksBuffer {
     fn push_front(
         &mut self,
         chunk: ArrayRef,
-        defined: Mask,
+        defined: Definedness,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         let nb = exact_size(&chunk, ctx)?;
@@ -313,7 +313,7 @@ impl ChunksBuffer {
         Ok(())
     }
 
-    fn pop_front(&mut self) -> Option<(ArrayRef, Mask, BackpressureReservation)> {
+    fn pop_front(&mut self) -> Option<(ArrayRef, Definedness, BackpressureReservation)> {
         let res = self.data.pop_front();
         if let Some((chunk, _, reservation)) = res.as_ref() {
             self.row_count -= chunk.len();
@@ -363,6 +363,7 @@ mod tests {
     use vortex_io::Backpressure;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
+    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -674,12 +675,12 @@ mod tests {
 
         buf.push_back(
             buffer![1u64, 2, 3, 4].into_array(),
-            Mask::new_true(4),
+            Definedness::new_true(4),
             &mut ctx,
         )?;
         buf.push_back(
             buffer![5u64, 6, 7, 8].into_array(),
-            Mask::new_true(4),
+            Definedness::new_true(4),
             &mut ctx,
         )?;
         assert_eq!(tracker.pending_bytes(), 64);
@@ -721,7 +722,10 @@ mod tests {
         let s2 = arr.slice(block_len..n)?;
 
         let mut buf = ChunksBuffer::new(0, block_len, Backpressure::new());
-        let (d1, d2) = (Mask::new_true(s1.len()), Mask::new_true(s2.len()));
+        let (d1, d2) = (
+            Definedness::new_true(s1.len()),
+            Definedness::new_true(s2.len()),
+        );
         buf.push_back(s1, d1, &mut ctx)?;
         buf.push_back(s2, d2, &mut ctx)?;
 
@@ -747,20 +751,20 @@ mod tests {
         let mut buf = ChunksBuffer::new(0, 3, Backpressure::new());
         buf.push_back(
             buffer![1i32, 2].into_array(),
-            Mask::from_iter([true, false]),
+            Definedness::from_present(Mask::from_iter([true, false])),
             &mut ctx,
         )?;
         buf.push_back(
             buffer![3i32, 4, 5, 6].into_array(),
-            Mask::from_iter([false, true, true, false]),
+            Definedness::from_present(Mask::from_iter([false, true, true, false])),
             &mut ctx,
         )?;
 
         let (blocks, _reservations) = buf.collect_exact_blocks(&mut ctx)?;
         let defined_masks: Vec<_> = blocks.iter().map(|(_, defined)| defined.clone()).collect();
         assert_eq!(
-            Mask::concat(defined_masks.iter())?,
-            Mask::from_iter([true, false, false, true, true, false])
+            Definedness::concat(defined_masks.iter())?,
+            Definedness::from_present(Mask::from_iter([true, false, false, true, true, false]))
         );
         assert!(
             blocks
@@ -779,12 +783,12 @@ mod tests {
         let mut buf = ChunksBuffer::new(0, 4, tracker.clone());
         buf.push_back(
             buffer![1i32, 2].into_array(),
-            Mask::from_iter([true, false]),
+            Definedness::from_present(Mask::from_iter([true, false])),
             &mut ctx,
         )?;
         buf.push_back(
             buffer![3i32, 4, 5, 6].into_array(),
-            Mask::from_iter([false, true, true, false]),
+            Definedness::from_present(Mask::from_iter([false, true, true, false])),
             &mut ctx,
         )?;
         assert_eq!(tracker.pending_bytes(), 24);
@@ -792,8 +796,8 @@ mod tests {
         let (blocks, reservations) = buf.collect_exact_blocks(&mut ctx)?;
         let defined_masks: Vec<_> = blocks.iter().map(|(_, defined)| defined.clone()).collect();
         assert_eq!(
-            Mask::concat(defined_masks.iter())?,
-            Mask::from_iter([true, false, false, true])
+            Definedness::concat(defined_masks.iter())?,
+            Definedness::from_present(Mask::from_iter([true, false, false, true]))
         );
         assert_eq!(tracker.pending_bytes(), 32);
 
@@ -804,7 +808,10 @@ mod tests {
             .pop_front()
             .vortex_expect("remainder stays in the buffer");
         assert_arrays_eq!(remainder, buffer![5i32, 6].into_array(), &mut ctx);
-        assert_eq!(defined, Mask::from_iter([true, false]));
+        assert_eq!(
+            defined,
+            Definedness::from_present(Mask::from_iter([true, false]))
+        );
 
         drop(reservation);
         assert_eq!(tracker.pending_bytes(), 0);

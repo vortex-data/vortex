@@ -30,6 +30,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::Dict;
@@ -51,7 +52,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_io::session::RuntimeSessionExt;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
@@ -323,7 +323,7 @@ enum DictionaryChunk {
         seq_id: SequenceId,
         codes: ArrayRef,
         /// The definedness on the rows of the codes, which are the rows of the input.
-        defined: Mask,
+        defined: Definedness,
         codes_ptype: PType,
     },
     Values(SequentialChunk),
@@ -386,7 +386,7 @@ impl DictStreamState {
         &mut self,
         labeler: &mut DictChunkLabeler,
         chunk: ArrayRef,
-        defined: Mask,
+        defined: Definedness,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<DictionaryChunk>> {
         let mut res = Vec::new();
@@ -452,7 +452,7 @@ impl DictChunkLabeler {
         Self { sequence_pointer }
     }
 
-    fn codes(&mut self, defined: Mask, chunk: ArrayRef, ptype: PType) -> DictionaryChunk {
+    fn codes(&mut self, defined: Definedness, chunk: ArrayRef, ptype: PType) -> DictionaryChunk {
         DictionaryChunk::Codes {
             seq_id: self.sequence_pointer.advance(),
             codes: chunk,
@@ -796,6 +796,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::DictArray;
@@ -968,7 +969,7 @@ mod tests {
         let value = "x".repeat(49);
         let chunk = VarBinArray::from(vec![value.as_str()]).into_array();
         let mut labeler = DictChunkLabeler::new(SequenceId::root().advance());
-        let defined = Mask::new_true(chunk.len());
+        let defined = Definedness::new_true(chunk.len());
         let encoded = state.encode(
             &mut labeler,
             chunk,
@@ -993,7 +994,7 @@ mod tests {
         let big = "x".repeat(49);
         let chunk = VarBinArray::from(vec!["a", big.as_str(), "b"]).into_array();
         let mut labeler = DictChunkLabeler::new(SequenceId::root().advance());
-        let defined = Mask::from_iter([true, false, true]);
+        let defined = Definedness::from_defined(Mask::from_iter([true, false, true]));
         let encoded = state.encode(
             &mut labeler,
             chunk,
@@ -1009,7 +1010,11 @@ mod tests {
             .collect();
         assert_eq!(
             masks,
-            [Mask::new_true(1), Mask::new_false(1), Mask::new_true(1)]
+            [
+                Definedness::new_true(1),
+                Definedness::from_defined(Mask::new_false(1)),
+                Definedness::new_true(1),
+            ]
         );
         let drained = state.drain_values(&mut labeler);
 
@@ -1285,7 +1290,7 @@ mod tests {
         Ok(DictionaryChunk::Codes {
             seq_id,
             codes: PrimitiveArray::from_iter(codes.iter().copied()).into_array(),
-            defined: Mask::new_true(codes.len()),
+            defined: Definedness::new_true(codes.len()),
             codes_ptype: PType::U8,
         })
     }

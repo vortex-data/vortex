@@ -1,41 +1,52 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Definedness masks for aggregating child arrays beneath nullable ancestors.
+//! Definedness: which rows of a stored batch the logical column holds, and which of those an
+//! ancestor nulls out.
 //!
-//! A nullable struct stores its own validity separately from its fields, so an outer null
-//! shadows the inner field's values and validity:
+//! Nested arrays store their children unmasked. An aggregate over a child must describe the
+//! logical column, not the stored values. Two cases are different:
 //!
-//! ```text
-//! row:              0     1     2     3
-//! struct validity:  T     F     T     T     <- outer validity (definedness for `s.a`)
-//! stored `s.a`:    10   999   null   20
-//! logical `s.a`:   10   null  null   20     <- min=10, max=20, null_count=2
-//! ```
+//! - A nullable struct stores its own validity separately from its fields, so an outer null
+//!   shadows the field's value. That row is still in the logical field column, as a null:
 //!
-//! A *definedness* [`Mask`] carries the combined validity of all ancestors (`defined = false` where
-//! an ancestor is null) into [`DynAccumulator::accumulate_defined`]:
+//!   ```text
+//!   struct validity:  T     F     T     T
+//!   stored `s.a`:    10   999   null   20
+//!   logical `s.a`:   10   null  null   20     <- min=10, max=20, null_count=2
+//!   ```
 //!
-//! - Logical aggregates (the default) treat undefined rows as null, so hidden values like `999`
-//!   above do not pollute min/max or null counts. Aggregates using the default must keep the same
-//!   partial and result dtypes when the input becomes nullable.
-//! - Storage aggregates like [`UncompressedSizeInBytes`] override
-//!   [`AggregateFnVTable::try_accumulate_defined`] to ignore definedness and measure stored bytes.
-//! - Struct fields combine parent and struct validity with [`defined_valid_rows`].
-//! - For lists, elements of null or undefined lists are absent rather than null. A null row
-//!   counts towards `null_count`, an absent element must not, so a definedness mask cannot
-//!   describe them. The fallback is to filter: writers drop the absent elements with the
-//!   selection from [`list_elements_definedness`], and every aggregate then sees only the logical
-//!   elements. This fallback works for all aggregates, but it copies the elements.
+//! - A list stores elements for its null lists too. Those elements are not in the logical
+//!   elements column at all. They are absent, not null:
 //!
-//! An aggregate can avoid the copy if it implements masked aggregation: it accumulates only the
-//! rows a mask selects and skips the others, in place of reading them as null. Min, max and sum
-//! give the same result for skipped rows and null rows. Null count is different, because a
-//! skipped row is not a null row.
+//!   ```text
+//!   list validity:   T         F     T
+//!   stored lists:    [10, 11]  [20]  [30]
+//!   stored elements: 10  11  20  30
+//!   logical elements: 10  11      30          <- min=10, max=30, null_count=0
+//!   ```
+//!
+//! A [`Definedness`] holds one mask for each case. *present* is false in the absent rows, and
+//! *defined* is false in the present rows that an ancestor nulls out. Writers pass it down with
+//! each stored chunk and never write it: it only tells aggregates which column to describe.
+//!
+//! [`DynAccumulator::accumulate_defined`] gives each aggregate a [`DefinedBatch`]:
+//!
+//! - The default reads the logical column, see [`Definedness::apply`]: it filters out the absent
+//!   rows and masks the undefined rows to null. Aggregates over the same rows share this column
+//!   and its cached statistics. Aggregates that use the default must keep the same partial and
+//!   result dtypes when the input becomes nullable.
+//! - An aggregate can override [`AggregateFnVTable::try_accumulate_defined`] to read the stored
+//!   batch with the masks and so avoid the copy, for example a sum that skips the rows that are
+//!   absent or undefined.
+//! - An aggregate that measures the stored batch, such as [`UncompressedSizeInBytes`], overrides
+//!   it to ignore the definedness.
 //!
 //! [`DynAccumulator::accumulate_defined`]: crate::aggregate_fn::DynAccumulator::accumulate_defined
 //! [`AggregateFnVTable::try_accumulate_defined`]: crate::aggregate_fn::AggregateFnVTable::try_accumulate_defined
 //! [`UncompressedSizeInBytes`]: crate::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes
+
+use std::ops::Range;
 
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
@@ -51,90 +62,205 @@ use crate::arrays::list::element_mask_from_offsets;
 use crate::builtins::ArrayBuiltins;
 use crate::match_each_integer_ptype;
 
-/// A stored batch and its ancestor definedness, shared by aggregates over the same rows.
+/// The rows of a stored batch that its logical column holds, and the rows of those that an
+/// ancestor nulls out. See the [module documentation](self).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Definedness {
+    /// False in the rows that are absent from the logical column.
+    present: Mask,
+    /// False in the present rows that are null in the logical column. True in every absent row,
+    /// so that a batch with no undefined rows has an all-true mask.
+    defined: Mask,
+}
+
+impl Definedness {
+    /// Every row is present and defined.
+    pub fn new_true(len: usize) -> Self {
+        Self {
+            present: Mask::new_true(len),
+            defined: Mask::new_true(len),
+        }
+    }
+
+    /// Combine the two masks, which must have the same length.
+    pub fn try_new(present: Mask, defined: Mask) -> VortexResult<Self> {
+        vortex_ensure_eq!(
+            present.len(),
+            defined.len(),
+            "Present and defined masks must have the same length"
+        );
+
+        // Only the present rows can be undefined.
+        let defined = if present.all_true() || defined.all_true() {
+            defined
+        } else {
+            defined | &!&present
+        };
+
+        Ok(Self { present, defined })
+    }
+
+    /// Every row is present, and the rows `defined` leaves out are null.
+    pub fn from_defined(defined: Mask) -> Self {
+        Self {
+            present: Mask::new_true(defined.len()),
+            defined,
+        }
+    }
+
+    /// Every row that `present` selects is defined, and the other rows are absent.
+    pub fn from_present(present: Mask) -> Self {
+        Self {
+            defined: Mask::new_true(present.len()),
+            present,
+        }
+    }
+
+    /// The number of rows.
+    pub fn len(&self) -> usize {
+        self.present.len()
+    }
+
+    /// Whether there are no rows.
+    pub fn is_empty(&self) -> bool {
+        self.present.is_empty()
+    }
+
+    /// False in the rows that are absent from the logical column.
+    pub fn present(&self) -> &Mask {
+        &self.present
+    }
+
+    /// False in the present rows that are null in the logical column.
+    pub fn defined(&self) -> &Mask {
+        &self.defined
+    }
+
+    /// Whether the logical column is the stored batch: every row is present and defined.
+    pub fn all_true(&self) -> bool {
+        self.present.all_true() && self.defined.all_true()
+    }
+
+    /// The definedness on `range` of the rows.
+    pub fn slice(&self, range: Range<usize>) -> Self {
+        Self {
+            present: self.present.slice(range.clone()),
+            defined: self.defined.slice(range),
+        }
+    }
+
+    /// The definedness on the rows of consecutive batches.
+    pub fn concat<'a>(definedness: impl Iterator<Item = &'a Self> + Clone) -> VortexResult<Self> {
+        Ok(Self {
+            present: Mask::concat(definedness.clone().map(|d| &d.present))?,
+            defined: Mask::concat(definedness.map(|d| &d.defined))?,
+        })
+    }
+
+    /// The definedness on the fields of the struct `array`: a field is null where the struct is
+    /// undefined or null.
+    pub fn struct_fields(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        vortex_ensure_eq!(self.len(), array.len());
+        let validity = array.validity()?;
+        if self.defined.all_false() || validity.definitely_no_nulls() {
+            return Ok(self.clone());
+        }
+
+        let defined = &validity.execute_mask(array.len(), ctx)? & &self.defined;
+        Self::try_new(self.present.clone(), defined)
+    }
+
+    /// The definedness on the elements of the list `array`. An element is present if a present,
+    /// defined and valid list holds it. Every present element is defined.
+    ///
+    /// The elements of null lists, and any elements before the first or after the last offset,
+    /// are absent.
+    pub fn list_elements(&self, array: &ListArray, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        vortex_ensure_eq!(self.len(), array.len());
+        let elements_len = array.elements().len();
+        let mut lists = &self.present & &self.defined;
+        let validity = array.as_ref().validity()?;
+        if !lists.all_false() && !validity.definitely_no_nulls() {
+            lists = &validity.execute_mask(array.len(), ctx)? & &lists;
+        }
+
+        if lists.all_false() || elements_len == 0 {
+            return Ok(Self::from_present(Mask::new_false(elements_len)));
+        }
+
+        let offsets = array.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+        let present = match_each_integer_ptype!(offsets.ptype(), |O| {
+            element_mask_from_offsets(offsets.as_slice::<O>(), &lists, 0..elements_len)
+        });
+        Ok(Self::from_present(present))
+    }
+
+    /// The logical column of `stored`: its present rows, null where they are undefined.
+    ///
+    /// The result is lazy. Its dtype is nullable if some present row is undefined.
+    pub fn apply(&self, stored: &ArrayRef) -> VortexResult<ArrayRef> {
+        vortex_ensure_eq!(
+            self.len(),
+            stored.len(),
+            "Definedness length must match the batch length"
+        );
+
+        let mut logical = stored.clone();
+        if !self.defined.all_true() {
+            logical = logical.mask(self.defined.clone().into_array())?;
+        }
+
+        if !self.present.all_true() {
+            logical = logical.filter(self.present.clone())?;
+        }
+
+        Ok(logical)
+    }
+}
+
+/// A stored batch and its [`Definedness`], shared by aggregates over the same rows.
 pub struct DefinedBatch<'a> {
     stored: &'a ArrayRef,
-    defined: &'a Mask,
+    definedness: &'a Definedness,
     logical: Option<ArrayRef>,
 }
 
 impl<'a> DefinedBatch<'a> {
-    /// Bind a mask with one bit per stored row.
-    pub fn try_new(stored: &'a ArrayRef, defined: &'a Mask) -> VortexResult<Self> {
+    /// Bind a definedness with one row for each stored row.
+    pub fn try_new(stored: &'a ArrayRef, definedness: &'a Definedness) -> VortexResult<Self> {
         vortex_ensure_eq!(
-            defined.len(),
+            definedness.len(),
             stored.len(),
-            "Definedness mask length must match the batch length"
+            "Definedness length must match the batch length"
         );
         Ok(Self {
             stored,
-            defined,
+            definedness,
             logical: None,
         })
     }
 
-    /// The stored column, including values hidden by an ancestor.
+    /// The stored batch, including the rows that are absent or undefined.
     pub fn stored(&self) -> &ArrayRef {
         self.stored
     }
 
-    /// The rows that belong to the logical column.
-    pub fn defined(&self) -> &Mask {
-        self.defined
+    /// Which rows of the stored batch the logical column holds.
+    pub fn definedness(&self) -> &Definedness {
+        self.definedness
     }
 
-    /// The logical column, with undefined rows masked to null. Aggregates share its cached statistics.
+    /// The logical column, see [`Definedness::apply`]. Aggregates share its cached statistics.
     pub fn logical(&mut self) -> VortexResult<&ArrayRef> {
-        if self.defined.all_true() {
+        if self.definedness.all_true() {
             return Ok(self.stored);
         }
+
         Ok(match &mut self.logical {
             Some(logical) => logical,
-            slot @ None => slot.insert(
-                self.stored
-                    .clone()
-                    .mask(self.defined.clone().into_array())?,
-            ),
+            slot @ None => slot.insert(self.definedness.apply(self.stored)?),
         })
     }
-}
-
-/// Rows where both the array and its ancestors are valid.
-pub fn defined_valid_rows(
-    array: &ArrayRef,
-    defined: &Mask,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Mask> {
-    vortex_ensure_eq!(defined.len(), array.len());
-    if defined.all_false() {
-        return Ok(defined.clone());
-    }
-    let validity = array.validity()?;
-    if validity.definitely_no_nulls() {
-        return Ok(defined.clone());
-    }
-    Ok(&validity.execute_mask(array.len(), ctx)? & defined)
-}
-
-/// The elements of `array` that belong to its logical elements column: the elements of each list
-/// that `defined` selects and that is valid.
-///
-/// Elements outside such lists, including the elements of null lists and any elements before the
-/// first or after the last offset, are not part of the elements column.
-pub fn list_elements_definedness(
-    array: &ListArray,
-    defined: &Mask,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Mask> {
-    let lists = defined_valid_rows(array.as_ref(), defined, ctx)?;
-    let elements_len = array.elements().len();
-    if lists.all_false() || elements_len == 0 {
-        return Ok(Mask::new_false(elements_len));
-    }
-    let offsets = array.offsets().clone().execute::<PrimitiveArray>(ctx)?;
-    Ok(match_each_integer_ptype!(offsets.ptype(), |O| {
-        element_mask_from_offsets(offsets.as_slice::<O>(), &lists, 0..elements_len)
-    }))
 }
 
 #[cfg(test)]
@@ -199,11 +325,13 @@ mod tests {
     use crate::arrays::FixedSizeListArray;
     use crate::arrays::StructArray;
     use crate::arrays::VarBinViewArray;
+    use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
     use crate::dtype::DecimalDType;
     use crate::dtype::MapDType;
     use crate::dtype::Nullability;
+    use crate::dtype::PType;
     use crate::dtype::UnionVariants;
     use crate::dtype::extension::ExtDType;
     use crate::extension::tests::DivisibleInt;
@@ -277,7 +405,8 @@ mod tests {
         defined: &Mask,
     ) -> VortexResult<()> {
         let mut ctx = ctx();
-        let mut input = DefinedBatch::try_new(batch, defined)?;
+        let definedness = Definedness::from_defined(defined.clone());
+        let mut input = DefinedBatch::try_new(batch, &definedness)?;
         for aggregate_fn in aggregates {
             let mut defined_acc = aggregate_fn.accumulator(batch.dtype())?;
             defined_acc.accumulate_defined(&mut input, &mut ctx)?;
@@ -390,8 +519,11 @@ mod tests {
             let mut defined_acc = aggregate_fn.accumulator(batch.dtype())?;
             let mut logical = aggregate_fn.accumulator(&batch.dtype().as_nullable())?;
             for defined in &defined_masks {
-                defined_acc
-                    .accumulate_defined(&mut DefinedBatch::try_new(&batch, defined)?, &mut ctx)?;
+                let definedness = Definedness::from_defined(defined.clone());
+                defined_acc.accumulate_defined(
+                    &mut DefinedBatch::try_new(&batch, &definedness)?,
+                    &mut ctx,
+                )?;
                 logical.accumulate(&batch.clone().mask(defined.clone().into_array())?, &mut ctx)?;
             }
             assert_eq!(defined_acc.finish()?, logical.finish()?, "{aggregate_fn}");
@@ -417,11 +549,113 @@ mod tests {
 
         acc.accumulate(&first, &mut ctx)?;
         acc.accumulate_defined(
-            &mut DefinedBatch::try_new(&next, &Mask::from_iter([true, false, true]))?,
+            &mut DefinedBatch::try_new(
+                &next,
+                &Definedness::from_defined(Mask::from_iter([true, false, true])),
+            )?,
             &mut ctx,
         )?;
         acc.accumulate(&buffer![0i64].into_array(), &mut ctx)?;
         assert_eq!(acc.finish()?.as_primitive().typed_value::<i64>(), expected);
+        Ok(())
+    }
+
+    /// The aggregate of one batch under `definedness`.
+    fn aggregate_defined(
+        aggregate_fn: &AggregateFnRef,
+        batch: &ArrayRef,
+        definedness: &Definedness,
+    ) -> VortexResult<Scalar> {
+        let mut acc = aggregate_fn.accumulator(batch.dtype())?;
+        acc.accumulate_defined(&mut DefinedBatch::try_new(batch, definedness)?, &mut ctx())?;
+        acc.finish()
+    }
+
+    /// Absent rows are skipped: unlike undefined rows, they do not count as null.
+    #[test]
+    fn absent_rows_are_skipped() -> VortexResult<()> {
+        let batch =
+            PrimitiveArray::from_option_iter([Some(5i32), Some(100), None, Some(3), Some(-7)])
+                .into_array();
+        let absent = Definedness::from_present(Mask::from_iter([true, false, true, true, false]));
+        let undefined =
+            Definedness::from_defined(Mask::from_iter([true, false, true, true, false]));
+
+        let min = Min.bind(NumericalAggregateOpts::default());
+        let max = Max.bind(NumericalAggregateOpts::default());
+        let null_count = NullCount.bind(EmptyOptions);
+        let count = Count.bind(NumericalAggregateOpts::default());
+        for definedness in [&absent, &undefined] {
+            assert_eq!(
+                aggregate_defined(&min, &batch, definedness)?,
+                Scalar::primitive(3i32, Nullability::Nullable)
+            );
+            assert_eq!(
+                aggregate_defined(&max, &batch, definedness)?,
+                Scalar::primitive(5i32, Nullability::Nullable)
+            );
+            assert_eq!(
+                aggregate_defined(&count, &batch, definedness)?,
+                Scalar::primitive(2u64, Nullability::NonNullable)
+            );
+        }
+
+        // The batch's own null, and with undefined rows, the two rows the definedness nulls out.
+        assert_eq!(
+            aggregate_defined(&null_count, &batch, &absent)?,
+            Scalar::primitive(1u64, Nullability::NonNullable)
+        );
+        assert_eq!(
+            aggregate_defined(&null_count, &batch, &undefined)?,
+            Scalar::primitive(3u64, Nullability::NonNullable)
+        );
+        Ok(())
+    }
+
+    /// Rows can be absent and undefined in one batch: the logical column holds the present rows,
+    /// null where they are undefined.
+    #[test]
+    fn absent_and_undefined_rows_combine() -> VortexResult<()> {
+        let batch = buffer![1i32, 50, 9, 4].into_array();
+        let definedness = Definedness::try_new(
+            Mask::from_iter([true, false, true, true]),
+            Mask::from_iter([true, true, false, true]),
+        )?;
+
+        let mut ctx = ctx();
+        assert_arrays_eq!(
+            definedness.apply(&batch)?,
+            PrimitiveArray::from_option_iter([Some(1i32), None, Some(4)]),
+            &mut ctx
+        );
+        assert_eq!(
+            aggregate_defined(
+                &Max.bind(NumericalAggregateOpts::default()),
+                &batch,
+                &definedness
+            )?,
+            Scalar::primitive(4i32, Nullability::Nullable)
+        );
+        assert_eq!(
+            aggregate_defined(&NullCount.bind(EmptyOptions), &batch, &definedness)?,
+            Scalar::primitive(1u64, Nullability::NonNullable)
+        );
+        Ok(())
+    }
+
+    /// Absent rows are always defined, so a batch whose only undefined rows are absent is not
+    /// made nullable.
+    #[test]
+    fn absent_rows_are_defined() -> VortexResult<()> {
+        let definedness = Definedness::try_new(
+            Mask::from_iter([true, false]),
+            Mask::from_iter([true, false]),
+        )?;
+        assert!(definedness.defined().all_true());
+        assert_eq!(
+            definedness.apply(&buffer![1i32, 2].into_array())?.dtype(),
+            &DType::Primitive(PType::I32, Nullability::NonNullable)
+        );
         Ok(())
     }
 
@@ -553,7 +787,11 @@ mod tests {
                 }
                 let mut acc = aggregate.accumulator(stored)?;
                 for defined in defined_masks(batch.len()) {
-                    acc.accumulate_defined(&mut DefinedBatch::try_new(batch, &defined)?, &mut ctx)?;
+                    let definedness = Definedness::from_defined(defined);
+                    acc.accumulate_defined(
+                        &mut DefinedBatch::try_new(batch, &definedness)?,
+                        &mut ctx,
+                    )?;
                     assert_eq!(
                         acc.partial_scalar()?.dtype(),
                         &partial,
@@ -568,7 +806,8 @@ mod tests {
         Ok(())
     }
 
-    /// The uncompressed size measures the stored batch, which definedness does not change.
+    /// The uncompressed size measures the stored batch, which definedness does not change, even
+    /// when some of its rows are absent.
     #[test]
     fn uncompressed_size_ignores_definedness() -> VortexResult<()> {
         let mut ctx = ctx();
@@ -578,7 +817,10 @@ mod tests {
             defined_acc.accumulate_defined(
                 &mut DefinedBatch::try_new(
                     &batch,
-                    &Mask::from_iter((0..batch.len()).map(|i| i % 2 == 0)),
+                    &Definedness::try_new(
+                        Mask::from_iter((0..batch.len()).map(|i| i % 3 != 2)),
+                        Mask::from_iter((0..batch.len()).map(|i| i % 2 == 0)),
+                    )?,
                 )?,
                 &mut ctx,
             )?;
@@ -592,7 +834,8 @@ mod tests {
     #[test]
     fn definedness_length_must_match_batch() -> VortexResult<()> {
         let batch = buffer![1i32, 2, 3].into_array();
-        assert!(DefinedBatch::try_new(&batch, &Mask::new_true(2)).is_err());
+        assert!(DefinedBatch::try_new(&batch, &Definedness::new_true(2)).is_err());
+        assert!(Definedness::try_new(Mask::new_true(2), Mask::new_true(3)).is_err());
         Ok(())
     }
 
@@ -605,7 +848,7 @@ mod tests {
 
         let partially = buffer![5i32, 1, 3].into_array();
         let mut acc = min.accumulator(partially.dtype())?;
-        let defined = Mask::from_iter([true, false, true]);
+        let defined = Definedness::from_defined(Mask::from_iter([true, false, true]));
         let mut input = DefinedBatch::try_new(&partially, &defined)?;
         acc.accumulate_defined(&mut input, &mut ctx)?;
         // Min computes both extrema. The next aggregate sees the same logical array and its cached max.
@@ -632,7 +875,7 @@ mod tests {
 
         let fully = buffer![5i32, 1, 3].into_array();
         acc.accumulate_defined(
-            &mut DefinedBatch::try_new(&fully, &Mask::new_true(3))?,
+            &mut DefinedBatch::try_new(&fully, &Definedness::new_true(3))?,
             &mut ctx,
         )?;
         assert_eq!(
@@ -660,8 +903,8 @@ mod tests {
         }
     }
 
-    /// The defined rows are filtered lazily, and a dictionary filters only its codes, so the
-    /// dictionary's kernel still fires.
+    /// The rows are masked and filtered lazily, and a dictionary masks and filters only its codes,
+    /// so the dictionary's kernel still fires.
     #[test]
     fn definedness_keeps_encoding_kernels() -> VortexResult<()> {
         static KERNEL: SentinelSumKernel = SentinelSumKernel;
@@ -680,7 +923,13 @@ mod tests {
             .bind(NumericalAggregateOpts::default())
             .accumulator(batch.dtype())?;
         acc.accumulate_defined(
-            &mut DefinedBatch::try_new(&batch, &Mask::from_iter([true, false, true]))?,
+            &mut DefinedBatch::try_new(
+                &batch,
+                &Definedness::try_new(
+                    Mask::from_iter([true, true, false]),
+                    Mask::from_iter([true, false, true]),
+                )?,
+            )?,
             &mut ctx,
         )?;
 
@@ -707,7 +956,7 @@ mod tests {
         let logical_field = array.clone().into_array().get_item("a")?;
 
         let field_definedness =
-            defined_valid_rows(array.as_ref(), &Mask::new_true(array.len()), &mut ctx)?;
+            Definedness::new_true(array.len()).struct_fields(array.as_ref(), &mut ctx)?;
         let aggregates = [
             Min.bind(NumericalAggregateOpts::default()),
             Max.bind(NumericalAggregateOpts::default()),
@@ -744,7 +993,11 @@ mod tests {
     fn non_nullable_parents_define_every_row() -> VortexResult<()> {
         let mut ctx = ctx();
         let array = StructArray::try_from_iter([("a", buffer![1i32, 2].into_array())])?;
-        assert!(defined_valid_rows(array.as_ref(), &Mask::new_true(2), &mut ctx)?.all_true());
+        assert!(
+            Definedness::new_true(2)
+                .struct_fields(array.as_ref(), &mut ctx)?
+                .all_true()
+        );
         Ok(())
     }
 
@@ -754,13 +1007,20 @@ mod tests {
             [("a", buffer![1i32, 2, 3, 4].into_array())],
             Validity::from_iter([true, false, true, true]),
         )?;
-        let defined = Mask::from_iter([true, true, false, true]);
+        // The last row is absent, so it stays defined.
+        let definedness = Definedness::try_new(
+            Mask::from_iter([true, true, true, false]),
+            Mask::from_iter([true, true, false, true]),
+        )?;
 
-        let field_definedness = defined_valid_rows(array.as_ref(), &defined, &mut ctx())?;
+        let field_definedness = definedness.struct_fields(array.as_ref(), &mut ctx())?;
 
         assert_eq!(
             field_definedness,
-            Mask::from_iter([true, false, false, true])
+            Definedness::try_new(
+                Mask::from_iter([true, true, true, false]),
+                Mask::from_iter([true, false, false, true]),
+            )?
         );
         Ok(())
     }
@@ -775,12 +1035,13 @@ mod tests {
             &mut SESSION.create_execution_ctx(),
         )?;
 
-        let elements_definedness =
-            list_elements_definedness(&array, &Mask::new_true(3), &mut ctx())?;
+        let elements_definedness = Definedness::new_true(3).list_elements(&array, &mut ctx())?;
 
         assert_eq!(
             elements_definedness,
-            Mask::from_iter([false, true, true, false, true, true, false])
+            Definedness::from_present(Mask::from_iter([
+                false, true, true, false, true, true, false
+            ]))
         );
         Ok(())
     }
@@ -818,8 +1079,10 @@ mod tests {
         let elements_end = *offsets.last().expect("non-empty");
         let ranges: Vec<(u32, u32)> = offsets.windows(2).map(|w| (w[0], w[1])).collect();
         let valid = Mask::from_iter((0..len).map(|_| rng.random_bool(0.7)));
+        let present = Mask::from_iter((0..len).map(|_| rng.random_bool(0.9)));
         let defined = Mask::from_iter((0..len).map(|_| rng.random_bool(0.8)));
-        let expected = reference_elements_definedness(&ranges, &(&valid & &defined), elements_end);
+        let lists = &(&valid & &defined) & &present;
+        let expected = reference_elements_definedness(&ranges, &lists, elements_end);
         let elements: ArrayRef = (0..elements_end).collect::<Buffer<u32>>().into_array();
         let validity = Validity::from_mask(valid, Nullability::Nullable);
 
@@ -834,8 +1097,8 @@ mod tests {
             &mut ctx,
         )?;
         assert_eq!(
-            list_elements_definedness(&list, &defined, &mut ctx)?,
-            expected
+            Definedness::try_new(present, defined)?.list_elements(&list, &mut ctx)?,
+            Definedness::from_present(expected)
         );
         Ok(())
     }

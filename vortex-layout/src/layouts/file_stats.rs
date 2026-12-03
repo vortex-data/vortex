@@ -16,7 +16,7 @@ use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::definedness::DefinedBatch;
-use vortex_array::aggregate_fn::definedness::defined_valid_rows;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
 use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
@@ -42,7 +42,6 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::session::RuntimeSessionExt;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
@@ -405,11 +404,11 @@ impl StatsAccumulator {
         Self { aggregates }
     }
 
-    /// Accumulate `array` as null wherever `defined` is false.
+    /// Accumulate the logical column of `array` under `defined`.
     fn push_chunk(
         &mut self,
         array: &ArrayRef,
-        defined: &Mask,
+        defined: &Definedness,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         let mut batch = DefinedBatch::try_new(array, defined)?;
@@ -708,11 +707,12 @@ impl StatsNode {
     /// `Map` container would need a different extraction here (e.g. flattened elements, or
     /// derived per-row shape arrays), dispatched per child's [`Field`] kind.
     ///
-    /// The chunk is null wherever `defined` is false, i.e. wherever an ancestor struct is null.
+    /// `defined` tells which rows of the chunk its logical column holds, e.g. null wherever an
+    /// ancestor struct is null.
     fn push_chunk(
         &mut self,
         array: &ArrayRef,
-        defined: &Mask,
+        defined: &Definedness,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         match self {
@@ -726,7 +726,7 @@ impl StatsNode {
                 let struct_array = array.clone().execute::<StructArray>(ctx)?;
                 // Fields are stored unmasked, so they are pushed with the struct's validity merged
                 // into the definedness: each field is null wherever the struct or an ancestor is null.
-                let field_definedness = defined_valid_rows(struct_array.as_ref(), defined, ctx)?;
+                let field_definedness = defined.struct_fields(struct_array.as_ref(), ctx)?;
                 for ((_, child), field) in children
                     .iter_mut()
                     .zip_eq(struct_array.iter_unmasked_fields())
@@ -865,7 +865,7 @@ impl FileStatsAccumulator {
     fn chunk_stats(
         &self,
         chunk: &ArrayRef,
-        defined: &Mask,
+        defined: &Definedness,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<StatsNode> {
         let mut node = StatsNode::build_root(
@@ -998,13 +998,13 @@ mod tests {
 
     impl PushAll for StatsAccumulator {
         fn push_all(&mut self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-            self.push_chunk(array, &Mask::new_true(array.len()), ctx)
+            self.push_chunk(array, &Definedness::new_true(array.len()), ctx)
         }
     }
 
     impl PushAll for StatsNode {
         fn push_all(&mut self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-            self.push_chunk(array, &Mask::new_true(array.len()), ctx)
+            self.push_chunk(array, &Definedness::new_true(array.len()), ctx)
         }
     }
 
@@ -1016,7 +1016,7 @@ mod tests {
         chunk: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        acc.merge(acc.chunk_stats(chunk, &Mask::new_true(chunk.len()), ctx)?)
+        acc.merge(acc.chunk_stats(chunk, &Definedness::new_true(chunk.len()), ctx)?)
     }
 
     fn stats_set(acc: &StatsAccumulator) -> VortexResult<StatsSet> {

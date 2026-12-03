@@ -44,6 +44,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AccumulatorRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::definedness::DefinedBatch;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::StructArray;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
@@ -53,7 +54,6 @@ use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
-use vortex_mask::Mask;
 
 use crate::layouts::file_stats::contains_variant;
 use crate::layouts::zoned::schema::aggregate_state_dtype;
@@ -149,7 +149,7 @@ impl AggregateStatsAccumulator {
     pub(crate) fn aggregate_chunk(
         &self,
         chunk: &ArrayRef,
-        defined: &Mask,
+        defined: &Definedness,
         start: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ChunkAggregates> {
@@ -166,7 +166,7 @@ impl AggregateStatsAccumulator {
     fn aggregate_piece(
         &self,
         chunk: &ArrayRef,
-        defined: &Mask,
+        defined: &Definedness,
         range: Range<usize>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ZonePiece> {

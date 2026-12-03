@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::pin_mut;
 use vortex_array::IntoArray;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ChunkedArray;
 use vortex_error::VortexResult;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::LayoutRef;
@@ -69,7 +69,7 @@ impl LayoutStrategy for CollectStrategy {
             };
 
             let collected = ChunkedArray::try_new(chunks, _dtype)?.into_array();
-            yield (sequence_id, collected, Mask::concat(defined_masks.iter())?);
+            yield (sequence_id, collected, Definedness::concat(defined_masks.iter())?);
         };
 
         let adapted = Box::pin(SequentialStreamAdapter::new(dtype, collected_stream));

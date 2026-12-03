@@ -181,8 +181,9 @@ pub trait DynAccumulator: 'static + Send {
     /// Accumulate a new array into the accumulator's state.
     fn accumulate(&mut self, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()>;
 
-    /// Accumulate the batch under its definedness mask. Aggregates over the same rows can
-    /// share a [`DefinedBatch`] and the statistics computed on its logical column.
+    /// Accumulate the logical column of the batch under its
+    /// [definedness](crate::aggregate_fn::definedness). Aggregates over the same rows can share a
+    /// [`DefinedBatch`] and the statistics computed on its logical column.
     fn accumulate_defined(
         &mut self,
         batch: &mut DefinedBatch<'_>,
@@ -296,7 +297,7 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
         batch: &mut DefinedBatch<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        if batch.defined().all_true() {
+        if batch.definedness().all_true() {
             return self.accumulate(batch.stored(), ctx);
         }
         if self.is_saturated() {

@@ -23,6 +23,7 @@ use futures::pin_mut;
 use itertools::Itertools;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
@@ -47,7 +48,6 @@ use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
-use crate::sequence::fully_defined;
 
 /// Writes struct-typed arrays into a [`StructLayout`], one child layout per field.
 ///
@@ -146,13 +146,17 @@ impl LayoutStrategy for StructStrategy {
             let visible = struct_chunk
                 .struct_validity()
                 .execute_mask(struct_chunk.len(), &mut ctx)?;
-            let field_definedness = &defined & &visible;
+            // A field is null where the struct is null, and absent where the struct is absent.
+            let field_definedness =
+                Definedness::try_new(defined.present().clone(), &visible & defined.defined())?;
             let mut columns =
                 Vec::with_capacity(struct_chunk.names().len() + usize::from(is_nullable));
             if is_nullable {
-                columns.push(fully_defined(
+                // The validity column is absent where the struct is absent.
+                columns.push((
                     sequence_pointer.advance(),
                     visible.clone().into_array(),
+                    Definedness::from_present(defined.present().clone()),
                 ));
             }
             for field in struct_chunk.iter_unmasked_fields() {

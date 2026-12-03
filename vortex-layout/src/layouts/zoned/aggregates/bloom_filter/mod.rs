@@ -429,6 +429,7 @@ pub(in crate::layouts::zoned::aggregates::bloom_filter) mod test_utils {
     use vortex_array::aggregate_fn::AggregateDTypes;
     use vortex_array::aggregate_fn::DynAccumulator;
     use vortex_array::aggregate_fn::definedness::DefinedBatch;
+    use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::test_harness::check_metadata;
     use vortex_buffer::buffer;
     use vortex_mask::Mask;
@@ -484,6 +485,7 @@ pub(in crate::layouts::zoned::aggregates::bloom_filter) mod test_utils {
         let expected = DType::Binary(Nullability::NonNullable);
         let mut ctx = setup()?;
         for defined in [Mask::from_iter([true, false]), Mask::new_false(2)] {
+            let defined = Definedness::from_defined(defined);
             acc.accumulate_defined(&mut DefinedBatch::try_new(&batch, &defined)?, &mut ctx)?;
             assert_eq!(acc.partial_scalar()?.dtype(), &expected);
             assert_eq!(acc.finish()?.dtype(), &expected);

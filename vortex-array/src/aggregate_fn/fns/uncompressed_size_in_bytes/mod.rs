@@ -184,8 +184,8 @@ impl AggregateFnVTable for UncompressedSizeInBytes {
         false
     }
 
-    /// The size of the stored batch, which holds a value in every row, defined or not: a
-    /// definedness mask changes which rows are null in the logical column, not the bytes the batch holds.
+    /// The size of the stored batch, which holds a value in every row, absent, undefined or not:
+    /// definedness changes which rows the logical column holds, not the bytes the batch holds.
     fn try_accumulate_defined(
         &self,
         _args: AggregateArgs<'_, Self::Options>,

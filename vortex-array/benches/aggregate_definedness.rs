@@ -19,7 +19,7 @@ use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::definedness::DefinedBatch;
-use vortex_array::aggregate_fn::definedness::list_elements_definedness;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::arrays::ListArray;
@@ -92,7 +92,7 @@ fn masked_field() -> ArrayRef {
     .into_array()
 }
 
-fn run(aggregate_fn: &AggregateFnRef, batch: &ArrayRef, defined: Option<&Mask>) -> Scalar {
+fn run(aggregate_fn: &AggregateFnRef, batch: &ArrayRef, defined: Option<&Definedness>) -> Scalar {
     let mut ctx = SESSION.create_execution_ctx();
     let mut acc = aggregate_fn.accumulator(batch.dtype()).unwrap();
     match defined {
@@ -113,17 +113,18 @@ fn run(aggregate_fn: &AggregateFnRef, batch: &ArrayRef, defined: Option<&Mask>) 
 /// every aggregate. The null count counts the field's own nulls and the rows the struct nulls out.
 fn check_results() {
     let (field, defined) = (field(), definedness());
+    let definedness = Definedness::from_defined(defined.clone());
     for name in AGGREGATES {
         let aggregate_fn = aggregate(name);
         assert_eq!(
-            run(&aggregate_fn, &field, Some(&defined)),
+            run(&aggregate_fn, &field, Some(&definedness)),
             run(&aggregate_fn, &masked_field(), None),
             "{name}"
         );
     }
 
     let expected_nulls = (!&(&field_validity() & &defined)).true_count() as u64;
-    let null_count = run(&aggregate("null_count"), &field, Some(&defined));
+    let null_count = run(&aggregate("null_count"), &field, Some(&definedness));
     assert_eq!(
         null_count.as_primitive().typed_value::<u64>(),
         Some(expected_nulls)
@@ -139,7 +140,7 @@ fn check_results() {
 #[divan::bench(args = AGGREGATES)]
 fn defined(bencher: Bencher, name: &str) {
     let aggregate_fn = aggregate(name);
-    let defined = definedness();
+    let defined = Definedness::from_defined(definedness());
     bencher
         .with_inputs(|| {
             let batch = field();
@@ -206,8 +207,8 @@ fn lists_with_validity(density: f64) -> ListArray {
 #[divan::bench(args = VALID_DENSITIES)]
 fn list_elements_definedness_by_validity(bencher: Bencher, density: f64) {
     let lists = lists_with_validity(density);
-    let defined = Mask::new_true(N);
+    let defined = Definedness::new_true(N);
     bencher
         .with_inputs(|| SESSION.create_execution_ctx())
-        .bench_values(|mut ctx| list_elements_definedness(&lists, &defined, &mut ctx).unwrap());
+        .bench_values(|mut ctx| defined.list_elements(&lists, &mut ctx).unwrap());
 }

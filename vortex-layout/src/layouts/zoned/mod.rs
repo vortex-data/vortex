@@ -532,6 +532,8 @@ fn present_aggregates(schema: &ZoneMapSchema) -> Arc<[String]> {
 /// logical_stats = false:  min 1, max 99, null_count 0, or no zone map
 /// ```
 ///
+/// In the same way, the statistics of a list's elements leave out the elements of null lists.
+///
 /// Files written before this field existed decode it as false. Their zone maps under a nullable
 /// struct either describe the stored values or are absent, so a reader must not use them to prune
 /// such a field. The flag does not change the statistics of a column without a nullable ancestor,
