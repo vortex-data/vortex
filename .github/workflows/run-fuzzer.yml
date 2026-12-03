@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       fuzz_target:
-        description: "The cargo fuzz binary target name (e.g., file_io, array_ops)"
+        description: "The cargo fuzz binary target name (e.g., file_scan_expr, array_ops)"
         required: true
         type: string
       fuzz_name:
@@ -135,6 +135,9 @@ jobs:
       - parallel:
           - uses: runs-on/action@v2
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - run: source .github/scripts/cuda-pixi-env.sh
+        if: github.repository == 'vortex-data/vortex' && inputs.runner == 'gpu'
 
       - uses: ./.github/actions/setup-fuzz-llvm
 

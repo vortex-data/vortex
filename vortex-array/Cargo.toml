@@ -40,7 +40,6 @@ hegeltest = { workspace = true, optional = true }
 humansize = { workspace = true }
 inventory = { workspace = true }
 itertools = { workspace = true }
-jiff = { workspace = true }
 num-traits = { workspace = true }
 num_enum = { workspace = true }
 parking_lot = { workspace = true }
@@ -101,6 +100,10 @@ vortex-array = { path = ".", features = [
 vortex-bench-support = { workspace = true }
 # Path-only to avoid a publish cycle with vortex-functions -> vortex-array.
 vortex-functions = { path = "../vortex-functions" }
+
+[[bench]]
+name = "array_drop"
+harness = false
 
 [[bench]]
 name = "block_program"

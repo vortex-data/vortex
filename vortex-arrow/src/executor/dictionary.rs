@@ -467,14 +467,14 @@ mod tests {
     use vortex_array::dtype::Nullability::NonNullable;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::Duration;
-    use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::builtin::mask::Mask;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
+    use vortex_temporal::datetime::Duration;
+    use vortex_temporal::datetime::TimeUnit;
 
     use crate::ArrowSessionExt;
     use crate::ExecuteArrowExt;
@@ -510,7 +510,11 @@ mod tests {
         Ok(())
     }
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_temporal::initialize(&session);
+        session
+    });
 
     fn dict_type(codes: DataType, values: DataType) -> DataType {
         DataType::Dictionary(Box::new(codes), Box::new(values))

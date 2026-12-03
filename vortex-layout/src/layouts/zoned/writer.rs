@@ -444,8 +444,6 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
     use vortex_buffer::BufferAllocatorRef;
@@ -457,6 +455,8 @@ mod tests {
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
     use vortex_utils::aliases::hash_set::HashSet;
 
     use super::*;

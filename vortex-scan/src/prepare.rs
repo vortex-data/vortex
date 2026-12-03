@@ -135,13 +135,11 @@ impl ScanBuilder {
         let filter = self
             .filter
             .map(|filter| {
-                let skip = self.skip_unselective_dynamic;
-                cache.filter_plans(&filter, skip, || {
+                cache.filter_plans(&filter, || {
                     Ok(Arc::new(FilterPlans::new(
                         filter.clone(),
                         &root,
                         &self.session,
-                        skip,
                     )?))
                 })
             })
@@ -175,6 +173,7 @@ impl ScanBuilder {
             row_offset: self.row_offset,
             values,
             chunk_rows,
+            skip_unselective_dynamic: self.skip_unselective_dynamic,
         })
     }
 }

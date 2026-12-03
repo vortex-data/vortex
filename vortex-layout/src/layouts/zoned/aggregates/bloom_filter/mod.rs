@@ -21,6 +21,7 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -36,6 +37,13 @@ mod scalar_fn;
 pub(in crate::layouts::zoned) mod constant;
 pub use partial::BloomPartial;
 pub use partial::HashFn;
+
+/// Registers the execution of the bloom filter's scalar function with the session.
+pub(crate) fn initialize(session: &VortexSession) {
+    session
+        .kernels()
+        .register_scalar_fn(scalar_fn::BloomContains);
+}
 
 /// The default value is derived from the default `WriteStrategyBuilder::row_block_size`
 const DEFAULT_BLOCKS_COUNT: u32 = 256;

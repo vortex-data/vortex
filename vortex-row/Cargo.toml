@@ -34,6 +34,7 @@ mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-temporal = { workspace = true }
 
 [[bench]]
 name = "row_encode"

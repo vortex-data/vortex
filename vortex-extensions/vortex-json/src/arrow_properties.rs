@@ -8,7 +8,6 @@
 
 mod tests {
     use std::sync::Arc;
-    use std::sync::LazyLock;
 
     use arrow_array::ArrayRef as ArrowArrayRef;
     use arrow_array::LargeStringArray;
@@ -34,15 +33,9 @@ mod tests {
     use vortex_arrow::test_harness::check_generated;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
-    use vortex_session::VortexSession;
 
     use crate::Json;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        session
-    });
+    use crate::SESSION;
 
     /// Exact source text and a semantic value constructed without parsing that text.
     struct JsonValue {

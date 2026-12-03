@@ -205,8 +205,9 @@ mod tests {
     use crate::dtype::MapDType;
     use crate::dtype::Nullability;
     use crate::dtype::UnionVariants;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::dtype::extension::ExtDType;
+    use crate::extension::tests::DivisibleInt;
+    use crate::extension::tests::Divisor;
     use crate::scalar::Scalar;
     use crate::stats::Precision;
     use crate::stats::Stat;
@@ -444,8 +445,8 @@ mod tests {
             buffer![1u64, 2, 9].into_array(),
             VarBinViewArray::from_iter_bin([b"a", b"b", b"c"]).into_array(),
             ExtensionArray::new(
-                Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
-                buffer![100i64, 200, 300].into_array(),
+                ExtDType::<DivisibleInt>::try_new(Divisor(100), Nullability::NonNullable)?.erased(),
+                buffer![100u64, 200, 300].into_array(),
             )
             .into_array(),
             FixedSizeListArray::try_new(
@@ -501,8 +502,8 @@ mod tests {
             SumV2.bind(opts),
             SumV2.bind(nans),
             UncompressedSizeInBytes.bind(EmptyOptions),
-            ExtensionStoragePushdown::new(MinMax, Timestamp).bind(opts),
-            ExtensionStoragePushdown::new(IsSorted, Timestamp)
+            ExtensionStoragePushdown::new(MinMax, DivisibleInt).bind(opts),
+            ExtensionStoragePushdown::new(IsSorted, DivisibleInt)
                 .bind(IsSortedOptions { strict: false }),
         ];
 

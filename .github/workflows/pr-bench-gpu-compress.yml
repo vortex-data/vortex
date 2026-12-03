@@ -33,6 +33,7 @@ jobs:
               # `compare-benchmark-jsons.py` resolves its baseline by walking `git rev-list HEAD`,
               # which reaches only the tip of a shallow clone.
               fetch-depth: 0
+      - run: source .github/scripts/cuda-pixi-env.sh
       # Independent installs. cuDF needs uv, so it waits for this group and then installs while
       # the benchmark builds.
       - parallel:
@@ -66,7 +67,7 @@ jobs:
               uv venv --python 3.12 .venv-cudf
               uv pip install --no-config --python .venv-cudf \
                 --extra-index-url https://pypi.nvidia.com \
-                cudf-cu12 pandas pyarrow
+                cudf-cu13 pandas pyarrow
               echo "$PWD/.venv-cudf/bin" >> "$GITHUB_PATH"
           - name: Build GPU compression benchmark
             shell: bash
