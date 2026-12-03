@@ -300,6 +300,9 @@ jobs:
           TARGET: ${{ steps.extract.outputs.target }}
           WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: |
+          [ "$TARGET" != file_corruption ] ||
+            curl -fsSL https://ci.vortex.dev/file_corruption_files.tar.zst |
+            tar --zstd -x
           # Debug build: faster to compile, and debug assertions catch more.
           if ! cargo +$NIGHTLY_TOOLCHAIN fuzz build --dev --sanitizer=none "$TARGET" 2>&1 | tee "$WORK_DIR/fuzzer_build.log"; then
             echo "::error::Fuzz target $TARGET failed to build"
@@ -318,7 +321,10 @@ jobs:
         run: |
           set +e
           RUST_BACKTRACE=full timeout 120s cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none \
-            "$TARGET" "$CRASH_FILE_PATH" -- -runs=1 "-rss_limit_mb=$RSS_LIMIT_MB" 2>&1 | tee "$WORK_DIR/crash_reproduction.log"
+            "$TARGET" "$CRASH_FILE_PATH" -- -runs=1 \
+            "-rss_limit_mb=$RSS_LIMIT_MB" \
+            --corruption-files=fuzz/corruption_files \
+            2>&1 | tee "$WORK_DIR/crash_reproduction.log"
           exit_code=${PIPESTATUS[0]}
           set -e
 
@@ -420,7 +426,8 @@ jobs:
 
             Before review, confirm these for a fix:
 
-            - `cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none ${{ env.TARGET }} ${{ env.CRASH_FILE_PATH }} -- -runs=1 -rss_limit_mb=${{ env.RSS_LIMIT_MB }}`
+            - `cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none ${{ env.TARGET }} ${{ env.CRASH_FILE_PATH }} -- -runs=1 -rss_limit_mb=${{ env.RSS_LIMIT_MB }}
+              --corruption-files=fuzz/corruption_files`
               no longer crashes.
             - The regression test passes with `cargo test -p <crate> <test name>`.
             - `cargo clippy -p <crate> --all-targets --all-features -- -D warnings` passes
@@ -768,6 +775,10 @@ jobs:
           Crash File: `<crash file name>`
           https://github.com/<owner>/<repo>/actions/runs/<run>/artifacts/<id>
           ```
+
+          Only a pipeline run produces this artifact, so a crash found outside the pipeline
+          (for example, a local `cargo fuzz` run) cannot be fixed here. Please investigate
+          and fix it directly.
           EOF
             )
           elif [ "$CRASH_REPRODUCED" = false ]; then
@@ -777,7 +788,8 @@ jobs:
           \`$GITHUB_SHA\`, so no fix was attempted. It was probably fixed by a recent commit.
 
           \`\`\`bash
-          cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none $TARGET <crash file> -- -runs=1 -rss_limit_mb=$RSS_LIMIT_MB
+          cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none $TARGET <crash file> -- -runs=1 -rss_limit_mb=$RSS_LIMIT_MB \\
+            --corruption-files=fuzz/corruption_files
           \`\`\`
 
           The nightly retest closes this issue if the input keeps passing. If the crash is

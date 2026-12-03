@@ -165,7 +165,7 @@ def test_file_object_reads_are_serialized(path: Path) -> None:
     lock = threading.Lock()
 
     class Tracking(io.FileIO):
-        def readinto(self, buffer: memoryview) -> int | None:  # ty: ignore[invalid-method-override]
+        def readinto(self, buffer: memoryview) -> int | None:  # ty: ignore[incompatible-method-override]
             nonlocal in_flight, max_in_flight
             with lock:
                 in_flight += 1

@@ -57,7 +57,11 @@ impl FixedSizeBinaryBuilder {
             dtype: DType::FixedSizeBinary(byte_width, nullability),
             byte_width: width,
             len: 0,
-            values: ByteBufferMut::with_capacity_in(capacity * width, allocator.clone()),
+            values: FixedSizeBinaryArray::allocate_values(
+                capacity * width,
+                byte_width,
+                allocator.clone(),
+            ),
             nulls: LazyBitBufferBuilder::new(capacity, allocator.clone()),
         }
     }
@@ -275,5 +279,29 @@ mod tests {
     #[should_panic(expected = "fixed-size binary values must have 2 bytes, got 1")]
     fn append_value_checks_width() {
         builder(2, Nullability::NonNullable).append_value(b"a");
+    }
+
+    #[test]
+    fn preserves_required_alignment_across_growth_and_reuse() {
+        let width = 256u32;
+        let allocator = BufferAllocatorRef::statically_allocated();
+        let mut builder = FixedSizeBinaryBuilder::with_capacity_in(
+            0,
+            width,
+            Nullability::NonNullable,
+            &allocator,
+        );
+        let value = [0xABu8; 256];
+        for _ in 0..8 {
+            builder.append_value(value);
+        }
+        let first = builder.finish_into_fixed_size_binary();
+        assert_eq!(first.len(), 8);
+
+        for _ in 0..8 {
+            builder.append_value(value);
+        }
+        let second = builder.finish_into_fixed_size_binary();
+        assert_eq!(second.len(), 8);
     }
 }

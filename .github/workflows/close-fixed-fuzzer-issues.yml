@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [file_io, file_corruption, file_corruption_v2, file_session, file_scan_expr, file_scan_expr_v2, array_ops, compress_roundtrip, row_encode, arrow_roundtrip, variant_file, wire_safety]
+        target: [file_corruption, file_corruption_v2, file_session, file_scan_expr, file_scan_expr_v2, array_ops, compress_roundtrip, row_encode, arrow_roundtrip, variant_file, wire_safety]
         include:
           - target: compress_gpu
             runner: gpu
@@ -42,6 +42,9 @@ jobs:
             with:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - run: source .github/scripts/cuda-pixi-env.sh
+        if: github.repository == 'vortex-data/vortex' && matrix.runner == 'gpu'
 
       - uses: ./.github/actions/setup-prebuild
         if: matrix.runner != 'gpu'

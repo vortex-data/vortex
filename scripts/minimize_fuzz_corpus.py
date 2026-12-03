@@ -140,6 +140,7 @@ async def run_merge(merge: Merge, binary: Path, artifacts: Path, rss_limit_mb: i
             f"-merge_control_file={merge.control}",
             f"-artifact_prefix={artifacts}/",
             f"-rss_limit_mb={rss_limit_mb}",
+            "--corruption-files=fuzz/corruption_files",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=env,

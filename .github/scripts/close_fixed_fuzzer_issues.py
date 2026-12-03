@@ -2,8 +2,8 @@
 """Retest open fuzzer issues and close those whose crashes no longer reproduce.
 
 Usage:
-    python3 close_fixed_fuzzer_issues.py --target file_io
-    python3 close_fixed_fuzzer_issues.py --target file_io --dry-run
+    python3 close_fixed_fuzzer_issues.py --target file_scan_expr
+    python3 close_fixed_fuzzer_issues.py --target file_scan_expr --dry-run
 """
 
 from __future__ import annotations
@@ -329,7 +329,7 @@ def main() -> None:
     parser.add_argument(
         "--target",
         required=True,
-        help="Fuzz target to process (e.g., file_io)",
+        help="Fuzz target to process (e.g., file_scan_expr)",
     )
     parser.add_argument(
         "--repo",
