@@ -5,6 +5,14 @@
 
 use std::sync::Arc;
 
+use pivco::DEFAULT_BLOCK_SHIFT;
+use pivco::EMPTY_TREE_BYTES;
+use pivco::FormatFeatures;
+use pivco::MAX_BLOCK_SHIFT;
+use pivco::MAX_SYMS;
+use pivco::MIN_BLOCK_SHIFT;
+use pivco::PivcoBlockOffset;
+use pivco::PivcoTree;
 use prost::Message as _;
 use vortex_array::ArrayDeserialization;
 use vortex_array::ArrayId;
@@ -21,14 +29,6 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
-
-use pivco::DEFAULT_BLOCK_SHIFT;
-use pivco::EMPTY_TREE_BYTES;
-use pivco::MAX_BLOCK_SHIFT;
-use pivco::MAX_SYMS;
-use pivco::MIN_BLOCK_SHIFT;
-use pivco::PivcoBlockOffset;
-use pivco::PivcoTree;
 
 use crate::array::Pivco;
 use crate::array::PivcoData;
@@ -105,6 +105,10 @@ impl ArrayPlugin for PivcoPlugin {
         );
 
         let metadata = PivcoMetadata::decode(metadata)?;
+        // Check the format features first: an unsupported bit can change how every other field
+        // and buffer is laid out.
+        let features =
+            FormatFeatures::from_bits(metadata.features).map_err(|e| vortex_err!("{e}"))?;
         let block_shift = u8::try_from(metadata.block_shift)?;
         vortex_ensure!(
             (MIN_BLOCK_SHIFT..=MAX_BLOCK_SHIFT).contains(&block_shift),
@@ -168,6 +172,7 @@ impl ArrayPlugin for PivcoPlugin {
             0,
             0,
             Arc::new(tree),
+            features,
             buffers[0].clone(),
             buffers[1].clone(),
             buffers[2].clone(),

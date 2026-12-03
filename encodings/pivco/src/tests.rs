@@ -8,6 +8,14 @@ use std::sync::LazyLock;
 
 use hegel::TestCase;
 use hegel::generators as gs;
+use pivco::DEFAULT_BLOCK_SHIFT;
+use pivco::DecodeWorkspace;
+use pivco::EMPTY_TREE_BYTES;
+use pivco::FormatFeatures;
+use pivco::MAX_SYMS;
+use pivco::PivcoBlockOffset;
+use pivco::PivcoTree;
+use pivco::sym_max_value;
 use prost::Message as _;
 use rand::RngExt;
 use rand::SeedableRng;
@@ -52,14 +60,6 @@ use vortex_zigzag::ZigZag;
 use vortex_zigzag::ZigZagArraySlotsExt;
 use vortex_zigzag::ZigZagSlots;
 use vortex_zigzag::zigzag_encode;
-
-use pivco::DEFAULT_BLOCK_SHIFT;
-use pivco::DecodeWorkspace;
-use pivco::EMPTY_TREE_BYTES;
-use pivco::MAX_SYMS;
-use pivco::PivcoBlockOffset;
-use pivco::PivcoTree;
-use pivco::sym_max_value;
 
 use crate::Pivco;
 use crate::PivcoArrayExt;
@@ -399,9 +399,57 @@ fn test_pivco_metadata_golden() {
             block_shift: 12,
             tree_bytes: vec![1, 0, 0, 0, 1],
             has_validity: true,
+            // The baseline format has no features, and proto3 omits the zero field, so these
+            // bytes match arrays written before the field existed.
+            features: 0,
         }
         .encode_to_vec(),
     );
+}
+
+#[test]
+fn test_deserialize_rejects_unsupported_format_features() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let prim = PrimitiveArray::from_iter((0..2_000u32).map(|i| i % 11));
+    let enc = Pivco::encode(&prim, &mut ctx)?.into_array();
+    let ser = PivcoPlugin
+        .serialize(&enc, &SESSION)?
+        .vortex_expect("serialize");
+    let meta = PivcoMetadata::decode(ser.metadata.as_slice())?;
+    assert_eq!(meta.features, FormatFeatures::NONE.bits());
+    let bufs: Vec<BufferHandle> = ser
+        .buffers
+        .into_iter()
+        .map(BufferHandle::new_host)
+        .collect();
+
+    // A newer writer may set feature bits that change the buffer layout. This reader must refuse
+    // them rather than decode the buffers as the baseline format.
+    for features in [1u64, 1 << 63] {
+        let bad_meta = PivcoMetadata {
+            features,
+            ..meta.clone()
+        };
+        let err = PivcoPlugin
+            .deserialize(
+                ArrayDeserialization::new(
+                    crate::pivco_id(),
+                    enc.dtype(),
+                    enc.len(),
+                    &bad_meta.encode_to_vec(),
+                    &bufs,
+                    &ser.children,
+                ),
+                &SESSION,
+            )
+            .expect_err("unsupported features must be rejected");
+        assert!(
+            err.to_string()
+                .contains("Unsupported PIVCO format features"),
+            "{err}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -848,6 +896,7 @@ fn test_rejects_tree_symbols_exceeding_dtype_width() -> VortexResult<()> {
             block_shift: 10,
             tree_bytes: tree.to_bytes(),
             has_validity: false,
+            features: 0,
         };
         let bufs = [
             BufferHandle::new_host(hdr.freeze()),
@@ -1040,6 +1089,7 @@ fn test_untrimmed_windowed_slice_trims_on_serialize() -> VortexResult<()> {
         0,
         0,
         Arc::clone(enc.data().tree()),
+        FormatFeatures::NONE,
         windowed_headers,
         enc.tree_payload().clone(),
         enc.raw_bits().clone(),
@@ -1082,6 +1132,7 @@ fn test_deserialize_rejects_usize_max_len_without_overflow() -> VortexResult<()>
         block_shift: u32::from(block_shift),
         tree_bytes: EMPTY_TREE_BYTES.to_vec(),
         has_validity: false,
+        features: 0,
     };
     let empty_buf = BufferHandle::new_host(
         ByteBufferMut::with_capacity_aligned(0, Alignment::of::<u64>()).freeze(),
