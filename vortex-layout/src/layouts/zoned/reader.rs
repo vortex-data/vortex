@@ -283,20 +283,17 @@ mod test {
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
-    use vortex_session::registry::ReadContext;
 
-    use crate::LayoutBuildContext;
+    use crate::LayoutParts;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
-    use crate::VTable;
     use crate::children::OwnedLayoutChildren;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
-    use crate::layouts::zoned::LegacyStats;
     use crate::layouts::zoned::LegacyStatsLayoutEncoding;
-    use crate::layouts::zoned::LegacyStatsMetadata;
     use crate::layouts::zoned::ZoneMapSchema;
     use crate::layouts::zoned::Zoned;
+    use crate::layouts::zoned::ZonedData;
     use crate::layouts::zoned::ZonedLayout;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
@@ -492,24 +489,22 @@ mod test {
                 .slot(1)?
                 .vortex_expect("ZonedLayout always has a stats child"),
         ]);
-        let session = VortexSession::empty();
-        let read_ctx = ReadContext::new([]);
-        let build_ctx = LayoutBuildContext {
-            session: &session,
-            array_read_ctx: &read_ctx,
-        };
-        let legacy_layout = <LegacyStats as VTable>::build(
-            &LegacyStatsLayoutEncoding,
-            layout.dtype(),
+        // A legacy layout over an aggregate zone table has no wire form, so it is assembled here
+        // and not read through the plugin.
+        let legacy_layout = LayoutParts::new(
+            LegacyStatsLayoutEncoding,
+            layout.dtype().clone(),
             layout.row_count(),
-            &LegacyStatsMetadata {
-                zone_len,
-                zone_map_schema: zoned_layout.zone_map_schema.clone(),
-            },
             vec![],
-            children.as_ref(),
-            &build_ctx,
-        )?
+            children,
+            ZonedData {
+                zone_len: zone_len as usize,
+                zone_map_schema: zoned_layout.zone_map_schema.clone(),
+                stats_table_dtype: zoned_layout.stats_table_dtype.clone(),
+                logical_stats: false,
+            },
+        )
+        .into_typed()
         .into_layout();
 
         block_on(|handle| async {

@@ -184,7 +184,11 @@ fn convert_temporal_scalar(scalar: &Scalar, dtype: &DType) -> PyVortexResult<Opt
             TemporalRounding::Exact,
         )),
         (TemporalMetadata::Date(_), TemporalMetadata::Timestamp(_, None)) => {
-            Some(expr::date_to_timestamp(root(), target_unit))
+            let midnight = Scalar::extension::<Time>(
+                TimeUnit::Seconds,
+                Scalar::primitive(0i32, Nullability::NonNullable),
+            );
+            Some(expr::date_at_time(root(), expr::lit(midnight), target_unit))
         }
         _ => None,
     };

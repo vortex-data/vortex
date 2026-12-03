@@ -39,6 +39,7 @@ rand = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-expr = { workspace = true }
+vortex-hegel = { workspace = true }
 
 [[bench]]
 name = "fsst_compress"
