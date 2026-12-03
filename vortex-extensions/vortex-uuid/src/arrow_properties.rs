@@ -228,13 +228,13 @@ mod tests {
         }
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 100, print_blob = true)]
     fn native_and_order(tc: TestCase) {
         check_native_and_order(&tc)
             .vortex_expect("UUID native values and aggregates must agree with source bytes");
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 100, print_blob = true)]
     fn arrow_transport(tc: TestCase) {
         check_uuid_round_trip(&tc)
             .vortex_expect("Arrow transport must preserve dtype and stored values");

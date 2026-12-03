@@ -58,7 +58,7 @@ copy_fuzzer() {
 
 TARGETS=(
   array_ops arrow_roundtrip compress_roundtrip file_corruption
-  file_corruption_v2 file_io file_scan_expr file_scan_expr_v2 file_session
+  file_corruption_v2 file_scan_expr file_scan_expr_v2 file_session
   row_encode variant_file wire_safety
 )
 if [ -n "${FUZZ_TARGET:-}" ]; then

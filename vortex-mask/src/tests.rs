@@ -174,13 +174,13 @@ fn assert_values_match(mask: &Mask, bits: &[bool], indices: &[usize], slices: &[
     assert_eq!((0..len).map(|i| values.value(i)).collect::<Vec<_>>(), bits);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask(tc: TestCase) {
     let (mask, bits) = draw_mask(&tc);
     assert_matches_model(&mask, &bits);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_eq(tc: TestCase) {
     let (lhs, lhs_bits) = draw_mask(&tc);
     let rhs_bits = if tc.draw(gs::booleans()) {
@@ -216,7 +216,7 @@ fn test_adjacent_slices_coalesce_canonically() {
     assert_eq!(from_buffer.slices(), canonical.slices());
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_slice(tc: TestCase) {
     let (mask, bits) = draw_mask(&tc);
     let end = tc.draw(gs::integers::<usize>().max_value(bits.len()));
@@ -224,7 +224,7 @@ fn mask_slice(tc: TestCase) {
     assert_matches_model(&mask.slice(start..end), &bits[start..end]);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_limit(tc: TestCase) {
     let (mask, bits) = draw_mask(&tc);
     let limit = tc.draw(gs::integers::<usize>().max_value(bits.len() + 2));
@@ -242,7 +242,7 @@ fn mask_limit(tc: TestCase) {
     assert_matches_model(&mask.limit(limit), &expected);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_bitops(tc: TestCase) {
     let len = draw_len(&tc);
     let (lhs, lhs_bits) = draw_mask_of_len(&tc, len);
@@ -269,7 +269,7 @@ fn mask_bitops(tc: TestCase) {
     assert_matches_model(&!lhs, &not);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_concat(tc: TestCase) {
     let count = tc.draw(gs::integers::<usize>().max_value(4));
     let (masks, bits): (Vec<Mask>, Vec<Vec<bool>>) = (0..count)
@@ -284,7 +284,7 @@ fn mask_concat(tc: TestCase) {
     assert_matches_model(&Mask::from_iter(masks), &expected);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_from_excluded(tc: TestCase) {
     let len = draw_len(&tc);
     let bits = draw_bits(&tc, len);
@@ -299,7 +299,7 @@ fn mask_from_excluded(tc: TestCase) {
     assert_matches_model(&Mask::from_excluded_indices(len, excluded), &bits);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_from_intersection(tc: TestCase) {
     let len = draw_len(&tc);
     let lhs = draw_bits(&tc, len);
@@ -313,7 +313,7 @@ fn mask_from_intersection(tc: TestCase) {
     assert_matches_model(&mask, &expected);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_valid_counts(tc: TestCase) {
     let (mask, bits) = draw_mask(&tc);
     let mut indices: Vec<usize> =
@@ -326,7 +326,7 @@ fn mask_valid_counts(tc: TestCase) {
     assert_eq!(mask.valid_counts_for_indices(&indices), expected);
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn mask_intersect_by_rank(tc: TestCase) {
     let (mask, bits) = draw_mask(&tc);
     let (rank, rank_bits) = draw_mask_of_len(&tc, mask.true_count());

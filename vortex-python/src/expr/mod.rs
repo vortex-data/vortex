@@ -25,7 +25,6 @@ use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::list_contains::ListContainsOptions;
 use vortex::functions::merge::DuplicateHandling;
-use vortex::functions::replace_time_zone::ReplaceTimeZoneOptions;
 use vortex::functions::variant_get::VariantPath;
 use vortex::functions::variant_get::VariantPathElement;
 use vortex::proto::expr as pb;
@@ -36,6 +35,7 @@ use vortex::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::scalar_fn::builtin::operators::CompareMode;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex::scalar_fn::builtin::operators::FloatOrder;
+use vortex::temporal::replace_time_zone::ReplaceTimeZoneOptions;
 
 use crate::dtype::PyDType;
 use crate::error::PyVortexResult;
@@ -101,7 +101,7 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
 
     // Temporal
     m.add_function(wrap_pyfunction!(change_time_unit, &m)?)?;
-    m.add_function(wrap_pyfunction!(date_to_timestamp, &m)?)?;
+    m.add_function(wrap_pyfunction!(date_at_time, &m)?)?;
     m.add_function(wrap_pyfunction!(replace_time_zone, &m)?)?;
 
     // Conditionals and misc
@@ -1566,20 +1566,23 @@ pub fn change_time_unit(child: PyIntoExpr, unit: &str, rounding: &str) -> PyResu
     })
 }
 
-/// Convert a date expression to an unzoned timestamp at the start of each day.
+/// This function uses a date and a time of day to give a timestamp without a time zone.
 ///
-/// The unit accepts "ns", "us", "ms", or "s".
+/// The ``time`` argument can be an expression that gives a time of day or a ``datetime.time``
+/// literal.
+/// The possible values of ``unit`` are ``"ns"``, ``"us"``, ``"ms"``, and ``"s"``.
+///
+/// The function gives an error during execution if the specified unit makes rounding necessary.
 #[pyfunction]
-pub fn date_to_timestamp(child: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
+pub fn date_at_time(date: PyIntoExpr, time: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
     let unit = parse_temporal_time_unit(unit)?;
     if unit == TimeUnit::Days {
         return Err(PyValueError::new_err(
-            "Expected date_to_timestamp unit 'ns', 'us', 'ms', or 's', got 'days'",
+            "The date_at_time unit must be 'ns', 'us', 'ms', or 's'. The unit is 'days'.",
         ));
     }
-
     Ok(PyExpr {
-        inner: expr::date_to_timestamp(child.into_inner(), unit),
+        inner: expr::date_at_time(date.into_inner(), time.into_inner(), unit),
     })
 }
 

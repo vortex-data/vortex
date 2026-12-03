@@ -4,7 +4,7 @@
 use pyo3::Bound;
 use pyo3::PyResult;
 use pyo3::prelude::*;
-use vortex::array::session::ArraySessionExt;
+use vortex::array::session::SessionRegisterExt;
 
 use crate::arrays::py::PythonVTable;
 use crate::arrays::py::id_from_obj;
@@ -29,6 +29,6 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
 #[pyfunction]
 pub(crate) fn register(cls: &Bound<PyAny>) -> PyVortexResult<()> {
     let id = id_from_obj(cls)?;
-    session().arrays().register(PythonVTable { id });
+    session().register_array(PythonVTable { id }, PythonVTable { id });
     Ok(())
 }

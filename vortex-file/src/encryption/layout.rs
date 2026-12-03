@@ -8,9 +8,11 @@
 //! segments of the child's subtree as an explicit step of the read: the layout's reader reads the
 //! child through a segment source that decrypts with the layout's key.
 
+use std::any::Any;
+use std::fmt;
 use std::sync::Arc;
 
-use vortex_array::ProstMetadata;
+use prost::Message;
 use vortex_array::dtype::DType;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -19,14 +21,18 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
+use vortex_layout::DynLayout;
 use vortex_layout::Layout;
+use vortex_layout::LayoutBuildContext;
 use vortex_layout::LayoutChildType;
-use vortex_layout::LayoutDeserializeArgs;
+use vortex_layout::LayoutDeserialization;
 use vortex_layout::LayoutId;
 use vortex_layout::LayoutParts;
+use vortex_layout::LayoutPlugin;
 use vortex_layout::LayoutReaderContext;
 use vortex_layout::LayoutReaderRef;
 use vortex_layout::LayoutRef;
+use vortex_layout::LayoutSerialization;
 use vortex_layout::VTable;
 use vortex_layout::layout_children;
 use vortex_layout::plan::physical::PlanRef;
@@ -53,6 +59,12 @@ pub(crate) struct EncryptedData {
     /// The index of the key's spec in the footer's
     /// [encryption specs](crate::Footer::encryption_specs).
     pub(super) spec: u16,
+}
+
+impl fmt::Display for EncryptedData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "spec: {}", self.spec)
+    }
 }
 
 /// The serialized metadata of a `vortex.encrypted` layout.
@@ -85,47 +97,10 @@ impl Encrypted {
 
 impl VTable for Encrypted {
     type LayoutData = EncryptedData;
-    type Metadata = ProstMetadata<EncryptedMetadata>;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new(ENCRYPTED_LAYOUT_ID);
         *ID
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        ProstMetadata(EncryptedMetadata {
-            spec: u32::from(layout.spec),
-        })
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &EncryptedMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        let spec = u16::try_from(metadata.spec).map_err(|_| {
-            vortex_err!(
-                "Encrypted layout refers to encryption spec {}, beyond the u16 range",
-                metadata.spec
-            )
-        })?;
-        vortex_ensure!(
-            args.segment_ids.is_empty(),
-            "Encrypted layout must not own segments, but owns {}",
-            args.segment_ids.len()
-        );
-        // Readers ignore trailing children, so that a later writer can append auxiliary ones.
-        vortex_ensure!(
-            args.children.nchildren() >= 1,
-            "Encrypted layout requires its data child"
-        );
-        let child = args.children.child(0, args.dtype)?;
-        vortex_ensure_eq!(
-            child.row_count(),
-            args.row_count,
-            "Encrypted layout's child row count does not match the layout"
-        );
-        Ok(EncryptedData { spec })
     }
 
     fn nslots(_layout: &Layout<Self>) -> usize {
@@ -163,6 +138,78 @@ impl VTable for Encrypted {
 
     fn new_plan(_layout: &Layout<Self>) -> VortexResult<PlanRef> {
         vortex_bail!("Scans with the planner-driven executor do not support encrypted layouts yet")
+    }
+}
+
+/// The metadata of a `vortex.encrypted` layout names the encryption spec of its key.
+impl LayoutPlugin for Encrypted {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn id(&self) -> LayoutId {
+        VTable::id(self)
+    }
+
+    fn serialize(
+        &self,
+        layout: &dyn DynLayout,
+        _session: &VortexSession,
+    ) -> VortexResult<LayoutSerialization> {
+        let Some(layout) = layout.as_opt::<Self>() else {
+            vortex_bail!(
+                "{} plugin cannot serialize a layout of another encoding",
+                LayoutPlugin::id(self)
+            );
+        };
+        let metadata = EncryptedMetadata {
+            spec: u32::from(layout.spec),
+        };
+        Ok(LayoutSerialization {
+            serialized_id: LayoutPlugin::id(self),
+            metadata: metadata.encode_to_vec(),
+        })
+    }
+
+    fn deserialize(
+        &self,
+        parts: LayoutDeserialization<'_>,
+        _ctx: &LayoutBuildContext<'_>,
+    ) -> VortexResult<LayoutRef> {
+        vortex_ensure_eq!(
+            parts.serialized_id,
+            LayoutPlugin::id(self),
+            "{} plugin does not recognize the serialized ID",
+            LayoutPlugin::id(self)
+        );
+        let metadata = EncryptedMetadata::decode(parts.metadata)?;
+        let spec = u16::try_from(metadata.spec).map_err(|_| {
+            vortex_err!(
+                "Encrypted layout refers to encryption spec {}, beyond the u16 range",
+                metadata.spec
+            )
+        })?;
+        vortex_ensure!(
+            parts.segment_ids.is_empty(),
+            "Encrypted layout must not own segments, but owns {}",
+            parts.segment_ids.len()
+        );
+        // Readers ignore trailing children, so that a later writer can append auxiliary ones.
+        vortex_ensure!(
+            parts.children.nchildren() >= 1,
+            "Encrypted layout requires its data child"
+        );
+        let child = parts.children.child(0, parts.dtype)?;
+        vortex_ensure_eq!(
+            child.row_count(),
+            parts.row_count,
+            "Encrypted layout's child row count does not match the layout"
+        );
+        Ok(parts.into_layout(self, EncryptedData { spec }))
+    }
+
+    fn is_indivisible(&self) -> bool {
+        VTable::is_indivisible(self)
     }
 }
 
@@ -263,6 +310,7 @@ impl DecryptionContext {
 
 #[cfg(test)]
 mod tests {
+    use prost::Message;
     use rstest::rstest;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
@@ -270,9 +318,10 @@ mod tests {
     use vortex_array::test_harness::check_metadata;
     use vortex_error::VortexResult;
     use vortex_layout::Layout;
-    use vortex_layout::LayoutDeserializeArgs;
+    use vortex_layout::LayoutBuildContext;
+    use vortex_layout::LayoutDeserialization;
+    use vortex_layout::LayoutPlugin;
     use vortex_layout::LayoutRef;
-    use vortex_layout::VTable;
     use vortex_layout::layout_children;
     use vortex_layout::layouts::flat::Flat;
     use vortex_layout::segments::SegmentId;
@@ -308,26 +357,33 @@ mod tests {
         let array_read_ctx = ReadContext::new(Vec::<Id>::new());
         let dtype = dtype();
         let children = layout_children(children);
-        let data = Encrypted.deserialize(
-            &LayoutDeserializeArgs {
-                session: &session,
-                array_read_ctx: &array_read_ctx,
+        let metadata = EncryptedMetadata { spec }.encode_to_vec();
+        let layout = Encrypted.deserialize(
+            LayoutDeserialization {
+                serialized_id: LayoutPlugin::id(&Encrypted),
                 dtype: &dtype,
                 row_count: ROWS,
+                metadata: &metadata,
                 segment_ids,
                 children: children.as_ref(),
             },
-            &EncryptedMetadata { spec },
+            &LayoutBuildContext {
+                session: &session,
+                array_read_ctx: &array_read_ctx,
+            },
         )?;
-        Ok(data.spec)
+        Ok(layout.as_::<Encrypted>().spec)
     }
 
     #[test]
-    fn metadata() {
-        check_metadata(
-            "encrypted.metadata",
-            &Encrypted::wrap(flat(ROWS), 7).metadata(),
-        );
+    fn metadata() -> VortexResult<()> {
+        let serialized = LayoutPlugin::serialize(
+            &Encrypted,
+            Encrypted::wrap(flat(ROWS), 7).as_ref(),
+            &VortexSession::empty(),
+        )?;
+        check_metadata("encrypted.metadata", &serialized.metadata);
+        Ok(())
     }
 
     #[test]

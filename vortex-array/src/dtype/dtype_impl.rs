@@ -596,10 +596,7 @@ mod tests {
     use crate::dtype::PType;
     use crate::dtype::UnionVariants;
     use crate::dtype::decimal::DecimalDType;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::Time;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype;
 
     fn hash_ignore_nullability(dtype: &DType) -> u64 {
         let mut hasher = DefaultHasher::new();
@@ -608,19 +605,27 @@ mod tests {
     }
 
     #[test]
-    fn test_ext_dtype_eq_ignore_nullability() {
-        let d1 = DType::Extension(Time::new(TimeUnit::Seconds, Nullable).erased());
-        let d2 = DType::Extension(Time::new(TimeUnit::Seconds, NonNullable).erased());
+    fn test_ext_dtype_eq_ignore_nullability() -> VortexResult<()> {
+        let d1 = DType::Extension(extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I64, Nullable),
+        )?);
+        let d2 = DType::Extension(extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I64, NonNullable),
+        )?);
         assert!(d1.eq_ignore_nullability(&d2));
 
-        let t1 = DType::Extension(
-            Timestamp::new_with_tz(TimeUnit::Seconds, Some("UTC".into()), Nullable).erased(),
-        );
-        let t2 = DType::Extension(
-            Timestamp::new_with_tz(TimeUnit::Seconds, Some("America/New_York".into()), Nullable)
-                .erased(),
-        );
+        let t1 = DType::Extension(extension_dtype(
+            vec![1],
+            DType::Primitive(PType::I64, Nullable),
+        )?);
+        let t2 = DType::Extension(extension_dtype(
+            vec![2],
+            DType::Primitive(PType::I64, Nullable),
+        )?);
         assert!(!t1.eq_ignore_nullability(&t2));
+        Ok(())
     }
 
     #[test]
@@ -753,7 +758,11 @@ mod tests {
     #[test]
     fn element_size_extension() {
         assert_eq!(
-            DType::Extension(Date::new(TimeUnit::Days, NonNullable).erased()).element_size(),
+            DType::Extension(
+                extension_dtype(vec![], DType::Primitive(PType::I32, NonNullable),)
+                    .expect("build foreign extension dtype"),
+            )
+            .element_size(),
             Some(4)
         );
     }

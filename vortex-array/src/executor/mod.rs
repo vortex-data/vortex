@@ -30,6 +30,8 @@ use vortex_error::vortex_ensure_eq;
 use vortex_session::SessionExt;
 use vortex_session::SessionVar;
 use vortex_session::VortexSession;
+use vortex_utils::aliases::hash_map::HashMap;
+use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::AnyCanonical;
 use crate::ArrayRef;
@@ -37,6 +39,8 @@ use crate::IntoArray;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::aggregate_fn::session::AggregateKernels;
 use crate::array::ArrayId;
+use crate::array::ExecuteFn;
+use crate::arrays::Filter;
 use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::block::BlockOp;
@@ -50,8 +54,10 @@ use crate::dtype::DType;
 use crate::matcher::Matcher;
 use crate::memory::BufferAllocatorRef;
 use crate::memory::MemorySessionExt;
+use crate::optimizer::ArrayByPtr;
 use crate::optimizer::Optimizer;
 use crate::optimizer::kernels::ArrayKernelsExt;
+use crate::optimizer::kernels::ExecuteKernels;
 use crate::optimizer::kernels::ParentExecutionKernels;
 use crate::optimizer::kernels::ParentReduceKernels;
 use crate::optimizer::kernels::execute_parent_key;
@@ -224,6 +230,10 @@ impl ArrayRef {
         drop(self);
         let mut current_builder: Option<Box<dyn ArrayBuilder>> = None;
         let mut stack: Vec<StackFrame> = Vec::new();
+        // An expression applied to an array places the same array under every reference it
+        // makes, so a filter such as `x = 'a' OR x LIKE 'a.%'` reaches one encoded `x` from
+        // several parents. This reuses the result of executing it for the first of them.
+        let mut shared_results = SharedResults::default();
         // Whether `current_array` was rewritten since its parent was suspended, so its
         // parent-reduce rules have not yet seen it under that parent.
         let mut child_rewritten = false;
@@ -445,6 +455,28 @@ impl ArrayRef {
                 }
             }
 
+            // Another parent of the tree may already have executed this array, or may reach it
+            // after this one.
+            let mut keep_result_of = None;
+            if current_builder.is_none()
+                && let Some(frame) = stack.last()
+                && shared_results.applies(&frame.parent_array, &current_array)
+            {
+                if let Some(result) = shared_results.get(&current_array) {
+                    trace_op!(record_execute_slot_cached(
+                        frame.slot_idx,
+                        &frame.parent_array,
+                        &result
+                    ));
+                    current_array = result;
+                    child_rewritten = true;
+                    continue;
+                }
+                if shared_results.other_parents(&stack, &current_array) > 0 {
+                    keep_result_of = Some(current_array.clone());
+                }
+            }
+
             let expected_len = current_array.len();
             // Only the debug postcondition compares dtypes, so skip the clone otherwise.
             let expected_dtype = cfg!(debug_assertions).then(|| current_array.dtype().clone());
@@ -535,6 +567,9 @@ impl ArrayRef {
                     // Kernels build their results with lazy constructors, such as a cast that only
                     // changes nullability. Reduce them before execute-parent kernels see them.
                     current_array = optimizer.optimize_array(&current_array)?;
+                    if let Some(executed) = keep_result_of {
+                        shared_results.insert(executed, current_array.clone());
+                    }
                     child_rewritten = !stack.is_empty();
                 }
             }
@@ -676,6 +711,84 @@ fn push_frame(
     Ok((optimizer.optimize_array(&child)?, None))
 }
 
+/// The results of executing arrays that several parents of one execution's tree hold.
+#[derive(Default)]
+struct SharedResults {
+    /// The results, keyed by the executed array, which the key keeps alive so that no other
+    /// array can take its address.
+    executed: HashMap<ArrayByPtr, ArrayRef>,
+    /// For each array of the tree, by address, the parents that have not yet reached it.
+    ///
+    /// Counted once, when execution first meets a shared array. Addresses hold no reference, so
+    /// counting cannot make an array shared. An array built after the count has none, so its
+    /// result is not kept.
+    remaining_parents: Option<HashMap<usize, usize>>,
+}
+
+impl SharedResults {
+    /// Whether `array`, about to execute for `parent`, may have its result reused.
+    ///
+    /// An expression places the same array under each of its references, and a filter pushed
+    /// below it places the array under each pushed-down filter, so only those parents look for an
+    /// array that another parent also holds. Checking every parent would cost each execution of
+    /// an array that its caller keeps, where every array is shared.
+    fn applies(&self, parent: &ArrayRef, array: &ArrayRef) -> bool {
+        (parent.is::<ScalarFn>() || parent.is::<Filter>()) && array.is_shared()
+    }
+
+    fn get(&self, array: &ArrayRef) -> Option<ArrayRef> {
+        if self.executed.is_empty() {
+            return None;
+        }
+        self.executed.get(&ArrayByPtr(array.clone())).cloned()
+    }
+
+    fn insert(&mut self, executed: ArrayRef, result: ArrayRef) {
+        self.executed.insert(ArrayByPtr(executed), result);
+    }
+
+    /// The parents of the tree that still hold `array`, other than the suspended parent on top of
+    /// `stack`, from which `array` was detached.
+    ///
+    /// When the other owners are outside the tree, such as a caller that keeps the array, a kept
+    /// result would only be shared, and its parent could no longer decode into it in place.
+    fn other_parents(&mut self, stack: &[StackFrame], array: &ArrayRef) -> usize {
+        let addr = array.addr();
+        let Some(remaining) = &mut self.remaining_parents else {
+            // Every other array of the tree hangs below a suspended parent or `array` itself. The
+            // edge from the parent on top of `stack` to `array` was detached, so it is not
+            // counted.
+            let roots = stack.iter().map(|frame| &frame.parent_array).chain([array]);
+            let remaining = count_parents(roots);
+            let others = remaining.get(&addr).copied().unwrap_or(0);
+            self.remaining_parents = Some(remaining);
+            return others;
+        };
+        remaining.get_mut(&addr).map_or(0, |count| {
+            *count = count.saturating_sub(1);
+            *count
+        })
+    }
+}
+
+/// How many slots of the trees below `roots` hold each array, by address. Each array's own slots
+/// are counted once, however many parents hold it.
+fn count_parents<'a>(roots: impl Iterator<Item = &'a ArrayRef>) -> HashMap<usize, usize> {
+    let mut parents: HashMap<usize, usize> = HashMap::new();
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut unvisited: Vec<&ArrayRef> = roots.collect();
+    while let Some(array) = unvisited.pop() {
+        if !visited.insert(array.addr()) {
+            continue;
+        }
+        for child in array.slots().iter().flatten() {
+            *parents.entry(child.addr()).or_default() += 1;
+            unvisited.push(child);
+        }
+    }
+    parents
+}
+
 struct StackFrame {
     parent_array: ArrayRef,
     parent_builder: Option<Box<dyn ArrayBuilder>>,
@@ -699,6 +812,7 @@ struct StackFrame {
 struct ContextKernels {
     execute_parent: Arc<ParentExecutionKernels>,
     reduce_parent: Arc<ParentReduceKernels>,
+    execute: Arc<ExecuteKernels>,
 }
 
 /// Execution context for batch CPU compute.
@@ -717,6 +831,12 @@ pub struct ExecutionCtx {
 }
 
 impl ExecutionCtx {
+    /// The `execute` registered for the encoding `id`, if any. See
+    /// [`ArrayKernels::register_execute`](crate::optimizer::kernels::ArrayKernels::register_execute).
+    pub(crate) fn registered_execute(&self, id: ArrayId) -> Option<ExecuteFn> {
+        self.kernels.execute.get(id.index()).copied().flatten()
+    }
+
     /// Create a new execution context with the given session.
     ///
     /// This captures a snapshot of the session's execute-parent and parent-reduce kernel
@@ -727,6 +847,7 @@ impl ExecutionCtx {
         let kernels = Arc::new(ContextKernels {
             execute_parent: session_kernels.execute_parent_snapshot(),
             reduce_parent: session_kernels.reduce_parent_snapshot(),
+            execute: session_kernels.execute_snapshot(),
         });
         drop(session_kernels);
         Self {

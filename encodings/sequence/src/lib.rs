@@ -24,12 +24,12 @@ use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
 use vortex_array::aggregate_fn::fns::min_max::MinMax;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-use vortex_array::session::ArraySessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
 
 /// Initialize sequence encoding in the given session.
 pub fn initialize(session: &VortexSession) {
-    session.arrays().register(Sequence);
+    session.register_array(Sequence, Sequence);
     kernel::initialize(session);
 
     // Register the Sequence-specific aggregate kernels.
