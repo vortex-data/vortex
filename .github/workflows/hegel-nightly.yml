@@ -4,14 +4,14 @@
 # `VORTEX_HEGEL_SCALE`. This workflow sets the scale and runs each test of the crates that use the
 # macro once, split across shards with `--partition`, so no test runs twice in one night.
 #
-# Pull request CI derandomizes Hegel, because hegeltest detects the `CI` and `GITHUB_ACTIONS`
-# variables. This workflow unsets them, so every test process draws its own random seed and the
-# cases differ between nights.
+# On CI, hegeltest's `ci` profile fixes each test's seed and disables its example database.
+# `HEGEL_DERANDOMIZE=false` gives every test process a random seed, so the cases differ between
+# nights, and `HEGEL_DATABASE` turns the database back on.
 #
-# hegeltest saves each failing example to `.hegel/examples` in the crate directory, and replays
-# saved examples before generating new ones. Passing examples are not saved. The cache below
-# carries each shard's database from one run to the next, and `--partition hash:` keeps a test on
-# the same shard, so a failure found one night is retried first every night until it is fixed.
+# hegeltest saves each failing example to the database and replays saved examples before
+# generating new ones. Passing examples are not saved. The cache below carries each shard's
+# database from one run to the next, and `--partition hash:` keeps a test on the same shard, so a
+# failure found one night is retried first every night until it is fixed.
 
 name: Hegel Nightly
 
@@ -53,6 +53,9 @@ jobs:
           || 'ubuntu-24.04-arm' }}
     env:
       VORTEX_HEGEL_SCALE: ${{ github.event_name == 'pull_request' && 2 || inputs.scale || 50 }}
+      HEGEL_DERANDOMIZE: "false"
+      # One database for every crate: hegeltest keys each test by its module path.
+      HEGEL_DATABASE: ${{ github.workspace }}/.hegel/nightly
     steps:
       - parallel:
           - uses: runs-on/action@v2
@@ -68,10 +71,10 @@ jobs:
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91  # v2
         with:
           tool: nextest
-      - name: Restore Hegel example databases
+      - name: Restore the Hegel example database
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          path: "**/.hegel"
+          path: ${{ env.HEGEL_DATABASE }}
           key: hegel-db-${{ matrix.shard }}-${{ github.run_id }}
           restore-keys: hegel-db-${{ matrix.shard }}-
       - name: Find the crates that use vortex-hegel
@@ -82,26 +85,25 @@ jobs:
       - name: Build tests
         run: cargo nextest run --cargo-profile ci --locked --all-features $HEGEL_PACKAGES --no-run
       - name: Run tests with VORTEX_HEGEL_SCALE=${{ env.VORTEX_HEGEL_SCALE }}
-        # Without CI and GITHUB_ACTIONS, hegeltest draws a random seed and uses its database.
         run: |
-          env -u CI -u GITHUB_ACTIONS cargo nextest run --cargo-profile ci --locked --all-features \
+          cargo nextest run --cargo-profile ci --locked --all-features \
             $HEGEL_PACKAGES --profile hegel-nightly --partition "hash:${{ matrix.shard }}/4" --no-fail-fast
-      - name: Keep the cache in step with the databases
+      - name: Keep the cache in step with the database
         if: always()
-        # An empty entry at the root makes the save below replace an older cache even when no
-        # failures remain, so fixed failures stop being restored.
-        run: mkdir -p .hegel
-      - name: Save Hegel example databases
+        # An empty directory makes the save below replace an older cache even when no failures
+        # remain, so fixed failures stop being restored.
+        run: mkdir -p "$HEGEL_DATABASE"
+      - name: Save the Hegel example database
         if: always()
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          path: "**/.hegel"
+          path: ${{ env.HEGEL_DATABASE }}
           key: hegel-db-${{ matrix.shard }}-${{ github.run_id }}
-      - name: Upload Hegel example databases
+      - name: Upload the Hegel example database
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: hegel-db-${{ matrix.shard }}
-          path: "**/.hegel"
+          path: ${{ env.HEGEL_DATABASE }}
           include-hidden-files: true
           if-no-files-found: ignore

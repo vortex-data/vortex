@@ -41,7 +41,8 @@ Control it with:
 - The `hegel-nightly` profile in `.config/nextest.toml`: how long one test may run.
 - The `shard` matrix: how many machines share the tests. Change the `hash:` partition total with it.
 
-The run unsets `CI` and `GITHUB_ACTIONS` so hegeltest draws random seeds and keeps its example
-database, and caches each shard's `.hegel` directories so saved failures replay the next night.
-To reproduce a failure locally, run the test with the `#[hegel::reproduce_failure(...)]` line
-its log prints, or download the shard's `hegel-db-<shard>` artifact into the crate directory.
+The run sets `HEGEL_DERANDOMIZE=false` so hegeltest draws random seeds despite its `ci` profile,
+and `HEGEL_DATABASE` to `.hegel/nightly`, which each shard caches so saved failures replay the
+next night. To reproduce a failure locally, run the test with the `#[hegel::reproduce_failure(...)]`
+line its log prints, or download the shard's `hegel-db-<shard>` artifact and point
+`HEGEL_DATABASE` at it.
