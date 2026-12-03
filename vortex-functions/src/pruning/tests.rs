@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 
 use hegel::DefaultGenerator;
 use hegel::Generator;
+use hegel::PrintableGenerator;
 use hegel::TestCase;
 use hegel::generators as gs;
 use rstest::rstest;
@@ -325,7 +326,7 @@ enum PredicateKind {
     Not,
 }
 
-fn f32_gen() -> impl Generator<f32> {
+fn f32_gen() -> impl PrintableGenerator<f32> {
     const SPECIAL: &[f32] = &[
         -0.0,
         0.0,
@@ -347,28 +348,28 @@ fn f32_gen() -> impl Generator<f32> {
     )
 }
 
-fn f64_gen() -> impl Generator<f64> {
+fn f64_gen() -> impl PrintableGenerator<f64> {
     hegel::one_of!(
         gs::sampled_from(&[1.0e50, -1.0e50]),
         f32_gen().map(f64::from),
     )
 }
 
-fn i32_gen() -> impl Generator<i32> {
+fn i32_gen() -> impl PrintableGenerator<i32> {
     hegel::one_of!(
         gs::sampled_from(&[i32::MIN, i32::MAX, 0, -1, 1]),
         gs::integers::<i32>().min_value(-25).max_value(25),
     )
 }
 
-fn decimal_i32_gen() -> impl Generator<i32> {
+fn decimal_i32_gen() -> impl PrintableGenerator<i32> {
     hegel::one_of!(
         gs::sampled_from(&[-999_999_999, 999_999_999, 0, -100, 100]),
         gs::integers::<i32>().min_value(-5000).max_value(5000),
     )
 }
 
-fn str_gen() -> impl Generator<&'static str> {
+fn str_gen() -> impl PrintableGenerator<&'static str> {
     const SPECIAL: &[&str] = &[
         "",
         "A",

@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[hegel::composite]
-    fn draw_layout(tc: TestCase) -> (Vec<usize>, Vec<usize>) {
+    fn draw_layout(tc: &TestCase) -> (Vec<usize>, Vec<usize>) {
         let shape = tc.draw(gs::vecs(gs::integers::<usize>().max_value(16)).max_size(6));
         let mut remaining: Vec<_> = (0..shape.len()).collect();
         let mut permutation = Vec::with_capacity(shape.len());
