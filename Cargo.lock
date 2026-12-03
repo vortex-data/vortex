@@ -11332,6 +11332,7 @@ dependencies = [
  "codspeed-divan-compat",
  "fearless_simd",
  "fearless_simd_macros",
+ "half",
  "hegeltest",
  "itertools 0.14.0",
  "memmap2",
