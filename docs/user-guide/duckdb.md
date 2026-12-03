@@ -46,34 +46,12 @@ files by default, so if Vortex extension wasn't loaded prior to `COPY`,
 you can use `COPY ... TO 'output.vortex' (FORMAT vortex)` syntax instead which
 will fail if Vortex is not loaded.
 
-## Infinite dates and timestamps
-
 :::{warning}
-DuckDB reads two finite Vortex timestamps as `infinity` and `-infinity`, and it writes its own
-infinities to Vortex as those same finite timestamps. The same applies to dates. Query results
-such as `isfinite(ts)` and casts to `VARCHAR` change without an error.
+DuckDB reserves `±i64::MAX` in timestamps and `±i32::MAX` in dates as `infinity` and `-infinity`.
+Vortex has no infinite values, so DuckDB reads Vortex values stored at those integers as
+infinities, and `COPY` writes DuckDB infinities as those finite values. For example,
+`pandas.Timestamp.max` (`2262-04-11 23:47:16.854775807`) reads as `infinity`.
 :::
-
-DuckDB stores a timestamp as a 64-bit integer count of seconds, milliseconds, microseconds, or
-nanoseconds since the Unix epoch, and a date as a 32-bit integer count of days. It reserves the
-largest value of each integer type and its negation as markers for `infinity` and `-infinity`.
-Vortex timestamps and dates have no infinity, like those in Arrow and Parquet, so the same
-integers are ordinary finite values in Vortex.
-
-The Vortex extension passes the stored integers through unchanged in both directions, which
-matches how DuckDB reads Arrow and Parquet. The affected values are:
-
-| Type      | Vortex storage | Read by DuckDB as `infinity` | Read by DuckDB as `-infinity` |
-| --------- | -------------- | ---------------------------- | ----------------------------- |
-| Timestamp | `i64`          | `9223372036854775807`        | `-9223372036854775807`        |
-| Date      | `i32`          | `2147483647`                 | `-2147483647`                 |
-
-The timestamp values are the same for every time unit, with or without a time zone. For example,
-`pandas.Timestamp.max` is `2262-04-11 23:47:16.854775807`, the largest nanosecond timestamp.
-DuckDB reads that value from a Vortex file as `infinity`, so `isfinite(ts)` returns `false`, while
-Vortex reads the same file back as the original finite timestamp. In the other direction, a `COPY`
-of `'infinity'::TIMESTAMP_NS` stores that same integer, so any other reader of the file sees a
-finite timestamp in 2262 instead of an infinity.
 
 ## Python client
 
