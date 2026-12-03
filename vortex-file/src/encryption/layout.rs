@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt;
 use vortex_array::ProstMetadata;
 use vortex_array::dtype::DType;
 use vortex_error::VortexExpect;
@@ -32,12 +33,15 @@ use vortex_layout::layout_children;
 use vortex_layout::plan::physical::PlanRef;
 use vortex_layout::segments::SegmentCache;
 use vortex_layout::segments::SegmentCacheSourceAdapter;
+use vortex_layout::segments::SegmentFuture;
+use vortex_layout::segments::SegmentId;
 use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::Footer;
 use crate::encryption::CipherResolver;
+use crate::encryption::EncryptionSpec;
 use crate::segments::DecryptingSegmentSource;
 
 /// The ID of the `vortex.encrypted` layout.
@@ -246,10 +250,21 @@ impl DecryptionContext {
         let decrypting: Arc<dyn SegmentSource> = Arc::new(DecryptingSegmentSource::data(
             Arc::clone(&self.source),
             &self.footer,
-            encryption,
+            encryption.clone(),
             &self.resolver,
         ));
-        Ok(self.cached(decrypting))
+        if self.plaintext_cache.is_none() {
+            return Ok(decrypting);
+        }
+
+        // The plaintext cache can outlive the file, and readers with other keys can share it.
+        // Retrieve the key before a cached segment is returned, so that a reader without the key
+        // cannot read its segments from the cache.
+        Ok(Arc::new(KeyGatedSegmentSource {
+            inner: self.cached(decrypting),
+            spec: encryption,
+            resolver: Arc::clone(&self.resolver),
+        }))
     }
 
     /// Cache the segments that `source` returns in the plaintext cache, if there is one.
@@ -258,6 +273,29 @@ impl DecryptionContext {
             Some(cache) => Arc::new(SegmentCacheSourceAdapter::new(Arc::clone(cache), source)),
             None => source,
         }
+    }
+}
+
+/// A [`SegmentSource`] that returns a segment only after it retrieved the key of `spec`.
+struct KeyGatedSegmentSource {
+    inner: Arc<dyn SegmentSource>,
+    spec: EncryptionSpec,
+    resolver: Arc<CipherResolver>,
+}
+
+impl SegmentSource for KeyGatedSegmentSource {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        let spec = self.spec.clone();
+        let resolver = Arc::clone(&self.resolver);
+        let read = self.inner.request(id);
+        async move {
+            resolver
+                .cipher(&spec)
+                .await
+                .map_err(|err| vortex_err!("Cannot decrypt segment {}: {err}", *id))?;
+            read.await
+        }
+        .boxed()
     }
 }
 

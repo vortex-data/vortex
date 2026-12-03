@@ -7,12 +7,13 @@
 //! footer, and user metadata segments referenced by the postscript. The postscript itself stays in
 //! plaintext, since it only records segment locations and the [`EncryptionSpec`] of each.
 //!
-//! Writers configure a [`FileEncryption`] with a footer key. Keys are never written to the file.
-//! Each key's opaque key metadata is stored instead, so that readers configured with a
-//! [`FileDecryption`] can resolve the key again through a [`KeyRetriever`].
+//! Writers configure a [`FileEncryption`] with a footer key, and optionally keys for individual
+//! fields. Keys are never written to the file. Each key's opaque key metadata is stored instead,
+//! so that readers configured with a [`FileDecryption`] can resolve the key again through a
+//! [`KeyRetriever`].
 //!
-//! Every segment, including the footer, is encrypted with the footer key, which also hides the
-//! schema.
+//! The footer is encrypted with the footer key, which also hides the schema. Fields without their
+//! own key are encrypted with the footer key.
 //!
 //! Segments are encrypted with AES-GCM. The additional authenticated data binds every segment to its
 //! file, through random per-file bytes, and to its position in the file, so that segments cannot
@@ -34,6 +35,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use flatbuffers::FlatBufferBuilder;
 use flatbuffers::WIPOffset;
+use vortex_array::dtype::Field;
+use vortex_array::dtype::FieldPath;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -117,7 +120,9 @@ impl Debug for EncryptionKey {
 ///
 /// Implementations typically look the key up in a key management service. Each key is retrieved
 /// at most once per opened file: the keys of the footer and of encrypted file statistics when the
-/// footer is read, and other keys when a segment encrypted with them is first read.
+/// footer is read, unless the reader opts out with
+/// [`FileDecryption::without_field_key_statistics`], and other keys when a segment encrypted with
+/// them is first read.
 /// Implementations must return an error if the key is unknown. A wrong key is detected when the
 /// first segment fails to decrypt. An error is kept for the rest of the opened file, so every
 /// segment that needs the key fails with it, and a transient failure, such as an unavailable key
@@ -229,15 +234,18 @@ pub struct FileEncryption {
     footer_key: KeyConfig,
     algorithm: EncryptionAlgorithm,
     aad_prefix: Option<Arc<[u8]>>,
+    field_keys: Vec<(FieldPath, KeyConfig)>,
 }
 
 impl FileEncryption {
-    /// Encrypt every segment of the file, including the footer, with `footer_key`.
+    /// Encrypt the file with `footer_key`, which encrypts the footer and every field that has no
+    /// key of its own.
     pub fn new(footer_key: KeyConfig) -> Self {
         Self {
             footer_key,
             algorithm: EncryptionAlgorithm::AesGcm,
             aad_prefix: None,
+            field_keys: Vec::new(),
         }
     }
 
@@ -258,16 +266,72 @@ impl FileEncryption {
         self
     }
 
+    /// Encrypt a field, including its statistics and nested fields, with its own key.
+    ///
+    /// The writer stores the data of the field under a `vortex.encrypted` layout of its own, with
+    /// any layout strategy whose struct writers keep the [`LayoutWriterContext`] they are given;
+    /// the write fails if the strategy does not. A reader without the key can still read every
+    /// other field, and does not see the file-level statistics of this one, which are encrypted
+    /// with its key. File-level statistics are stored per top-level field, so the statistics of a
+    /// nested field are encrypted together with those of its top-level field, including its
+    /// other nested fields, and are not available to a reader without the key.
+    ///
+    /// The write fails if `field` is the root, is not a path of struct field names in the file's
+    /// schema, or overlaps another field passed to this method.
+    ///
+    /// [`LayoutWriterContext`]: vortex_layout::LayoutWriterContext
+    pub fn with_field_key(mut self, field: impl Into<FieldPath>, key: KeyConfig) -> Self {
+        self.field_keys.push((field.into(), key));
+        self
+    }
+
     /// The footer key.
     pub(crate) fn footer_key(&self) -> &KeyConfig {
         &self.footer_key
     }
 
+    /// Validate the field keys and key metadata before a file is written.
     pub(crate) fn validate(&self) -> VortexResult<()> {
         if self.algorithm == EncryptionAlgorithm::None {
             vortex_bail!("EncryptionAlgorithm::None cannot be used to encrypt a file");
         }
+        for (index, (path, _)) in self.field_keys.iter().enumerate() {
+            if path.is_root() {
+                vortex_bail!("Cannot encrypt the root field with a field key");
+            }
+            if !path
+                .parts()
+                .iter()
+                .all(|part| matches!(part, Field::Name(_)))
+            {
+                vortex_bail!("Encrypted field path {path} must consist of field names");
+            }
+            if let Some((other, _)) = self.field_keys[..index]
+                .iter()
+                .find(|(other, _)| other.overlap(path))
+            {
+                vortex_bail!("Field keys of {path} and {other} overlap");
+            }
+        }
+
+        // Readers resolve keys by their metadata, so it must identify a single key.
+        let keys: Vec<&KeyConfig> = std::iter::once(&self.footer_key)
+            .chain(self.field_keys.iter().map(|(_, key)| key))
+            .collect();
+        for (index, key) in keys.iter().enumerate() {
+            if keys[..index].iter().any(|other| {
+                other.key_metadata() == key.key_metadata()
+                    && other.key().as_bytes() != key.key().as_bytes()
+            }) {
+                vortex_bail!("Different encryption keys share the same key metadata");
+            }
+        }
         Ok(())
+    }
+
+    /// The fields with their own key, and their keys.
+    pub(crate) fn field_keys(&self) -> &[(FieldPath, KeyConfig)] {
+        &self.field_keys
     }
 
     /// Create the cipher of `key` for one file.
@@ -302,6 +366,7 @@ pub struct FileDecryption {
     pub(crate) aad_prefix: Option<Arc<[u8]>>,
     pub(crate) allow_plaintext_files: bool,
     pub(crate) cache_plaintext: bool,
+    pub(crate) field_key_statistics: bool,
 }
 
 impl FileDecryption {
@@ -312,6 +377,7 @@ impl FileDecryption {
             aad_prefix: None,
             allow_plaintext_files: false,
             cache_plaintext: false,
+            field_key_statistics: true,
         }
     }
 
@@ -345,6 +411,19 @@ impl FileDecryption {
         self
     }
 
+    /// Do not retrieve field keys when the file is opened, to read the file statistics of fields
+    /// encrypted with their own key.
+    ///
+    /// By default, opening a file retrieves the key of every field whose statistics are encrypted
+    /// with it, even if no scan reads the field, so that its statistics are available for pruning.
+    /// With a key management service, this calls the service for every such key on every open,
+    /// and fails, unseen, for keys the reader may not use. With this option, field keys are only
+    /// retrieved when a field's segments are read, and the statistics of such fields are empty.
+    pub fn without_field_key_statistics(mut self) -> Self {
+        self.field_key_statistics = false;
+        self
+    }
+
     /// Allow reading files that are not encrypted.
     ///
     /// By default, a reader configured for decryption rejects unencrypted files, so that an
@@ -373,6 +452,7 @@ impl Debug for FileDecryption {
             .field("aad_prefix", &self.aad_prefix)
             .field("allow_plaintext_files", &self.allow_plaintext_files)
             .field("cache_plaintext", &self.cache_plaintext)
+            .field("field_key_statistics", &self.field_key_statistics)
             .finish_non_exhaustive()
     }
 }

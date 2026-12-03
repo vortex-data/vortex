@@ -17,8 +17,14 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Field;
+use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::flatbuffers::ReadFlatBuffer;
 use vortex_array::flatbuffers::WriteFlatBufferExt;
+use vortex_array::stream::ArrayStreamExt;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
@@ -26,11 +32,20 @@ use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_expr::root;
+use vortex_functions::expr::select;
 use vortex_io::session::RuntimeSession;
+use vortex_layout::LayoutStrategy;
+use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex_layout::layouts::flat::FlatLayout;
+use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex_layout::layouts::struct_::StructLayout;
+use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::segments::SegmentCache;
 use vortex_layout::segments::SegmentId;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
+use vortex_session::registry::ReadContext;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use super::*;
@@ -41,6 +56,7 @@ use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
 use crate::WriteOptionsSessionExt;
 use crate::WriteStrategyBuilder;
+use crate::encryption::Encrypted;
 use crate::flatbuffers::footer as fb;
 use crate::footer::postscript::Postscript;
 use crate::footer::postscript::PostscriptSegment;
@@ -55,6 +71,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 });
 
 const FOOTER_KEY_METADATA: &[u8] = b"kms://keys/footer";
+const COLUMN_KEY_METADATA: &[u8] = b"kms://keys/pii";
 const SECRET: &str = "a-secret-string-value";
 const SECRET_COLUMN: &str = "secret_column_name";
 const VISIBLE: &str = "a-visible-string-value";
@@ -64,16 +81,21 @@ fn footer_key() -> KeyConfig {
     KeyConfig::new(EncryptionKey::from([42; 32]), FOOTER_KEY_METADATA)
 }
 
-/// Resolves the footer key.
-fn keys() -> Arc<dyn KeyRetriever> {
+fn column_key() -> KeyConfig {
+    KeyConfig::new(EncryptionKey::from([7; 32]), COLUMN_KEY_METADATA)
+}
+
+/// Resolves the footer key, and the column key only if `with_column_key`.
+fn keys(with_column_key: bool) -> Arc<dyn KeyRetriever> {
     Arc::new(move |key_metadata: &[u8]| match key_metadata {
         FOOTER_KEY_METADATA => Ok(footer_key().key().clone()),
+        COLUMN_KEY_METADATA if with_column_key => Ok(column_key().key().clone()),
         _ => vortex_bail!("access denied to key {key_metadata:?}"),
     })
 }
 
 fn decryption() -> FileDecryption {
-    FileDecryption::new(keys())
+    FileDecryption::new(keys(true))
 }
 
 fn array() -> VortexResult<ArrayRef> {
@@ -86,6 +108,11 @@ fn array() -> VortexResult<ArrayRef> {
         ("numbers", numbers),
     ])?
     .into_array())
+}
+
+/// Encrypt the secret column with its own key.
+fn with_column_key(encryption: FileEncryption) -> FileEncryption {
+    encryption.with_field_key(FieldPath::from_name(SECRET_COLUMN), column_key())
 }
 
 async fn write(encryption: Option<FileEncryption>) -> VortexResult<ByteBuffer> {
@@ -113,6 +140,17 @@ async fn read_all(file: &VortexFile) -> VortexResult<ArrayRef> {
     Ok(ChunkedArray::try_new(chunks, file.dtype().clone())?.into_array())
 }
 
+async fn read_field(file: &VortexFile, field: &str) -> VortexResult<ArrayRef> {
+    let projection = select([field], root())
+        .bind(file.dtype())?
+        .optimize_recursive()?;
+    file.scan()?
+        .with_projection(projection)
+        .into_array_stream()?
+        .read_all()
+        .await
+}
+
 /// Deserialize a standalone footer, retrieving its keys when asked to.
 async fn deserialize_footer(bytes: &[u8], decryption: FileDecryption) -> VortexResult<Footer> {
     let mut deserializer = Footer::deserializer(ByteBuffer::copy_from(bytes), SESSION.clone())
@@ -121,7 +159,7 @@ async fn deserialize_footer(bytes: &[u8], decryption: FileDecryption) -> VortexR
     loop {
         match deserializer.deserialize()? {
             DeserializeStep::NeedKeys => deserializer.resolve_keys().await,
-            DeserializeStep::Done(footer) => return Ok(footer),
+            DeserializeStep::Done(footer) => return Ok(*footer),
             step => vortex_bail!("standalone footer needs no {step:?}"),
         }
     }
@@ -211,6 +249,54 @@ async fn roundtrip() -> VortexResult<()> {
     assert_reads_all(&file).await
 }
 
+/// The writer checks that every data segment is encrypted with the key of its nearest
+/// `vortex.encrypted` layout, that every field key has its layout, and that no field with its own
+/// key inlines its array encoding tree, which the footer would reveal.
+#[rstest]
+#[case::accepted(true, false, [Some(1), Some(0)], None)]
+#[case::inline_array_tree(true, true, [Some(1), Some(0)], Some("inline their array encoding tree"))]
+#[case::footer_key_in_field(true, false, [Some(0), Some(0)], Some("not encrypted with the key"))]
+#[case::plaintext_segment(true, false, [Some(1), None], Some("not encrypted with the key"))]
+#[case::missing_field_layout(false, false, [Some(0), Some(0)], Some("did not write every field"))]
+fn check_layout(
+    #[case] wrap_field: bool,
+    #[case] inline_array_tree: bool,
+    #[case] segment_keys: [Option<u16>; 2],
+    #[case] expected_error: Option<&str>,
+) -> VortexResult<()> {
+    let int = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let dtype = DType::struct_(
+        [("a", int.clone()), ("b", int.clone())],
+        Nullability::NonNullable,
+    );
+    let flat = |segment: u32, array_tree: Option<ByteBuffer>| {
+        FlatLayout::new_with_metadata(
+            2,
+            int.clone(),
+            SegmentId::from(segment),
+            ReadContext::new([]),
+            array_tree,
+        )
+        .into_layout()
+    };
+
+    let mut a = flat(0, inline_array_tree.then(|| ByteBuffer::copy_from(b"tree")));
+    if wrap_field {
+        a = Encrypted::wrap(a, 1);
+    }
+    let table = StructLayout::new(2, dtype.clone(), vec![a, flat(1, None)]).into_layout();
+    let layout = Encrypted::wrap(table, 0);
+
+    let encryption =
+        FileEncryption::new(footer_key()).with_field_key(FieldPath::from_name("a"), column_key());
+    let result = DataEncryption::new(&encryption, &dtype)?.check_layout(&layout, &segment_keys);
+    match expected_error {
+        None => assert_eq!(result?, [(FieldPath::from_name("a"), 1)]),
+        Some(expected) => expect_err(result, expected),
+    }
+    Ok(())
+}
+
 /// The writer wraps the layout of any strategy in a `vortex.encrypted` layout of the footer key.
 #[rstest]
 #[case::default_strategy(false)]
@@ -293,7 +379,7 @@ async fn open_with_cache(
 /// By default the segment cache holds ciphertext; with a plaintext cache it holds plaintext.
 #[tokio::test]
 async fn plaintext_cache() -> VortexResult<()> {
-    let bytes = write(Some(FileEncryption::new(footer_key()))).await?;
+    let bytes = write(Some(with_column_key(FileEncryption::new(footer_key())))).await?;
     // The cache keeps the plaintext of a segment under its id with the top bit set.
     let cached_data_segment = |file: &VortexFile, cache: &RecordingCache, cache_id: u32| {
         let segment = file.footer().segment_map()[0];
@@ -321,7 +407,41 @@ async fn plaintext_cache() -> VortexResult<()> {
     assert_eq!(cached.len() + NONCE_TAG_LEN, ciphertext.len());
     assert_ne!(cached.as_slice(), &ciphertext[..cached.len()]);
     // A second scan is served from the plaintext cache.
-    assert_reads_all(&file).await
+    assert_reads_all(&file).await?;
+
+    // Without the column key, its segments stay out of the plaintext cache and the other
+    // fields remain readable.
+    let (file, _) = open_with_cache(
+        bytes,
+        FileDecryption::new(keys(false)).with_plaintext_cache(),
+    )
+    .await?;
+    read_field(&file, "numbers").await?;
+    expect_err(read_field(&file, SECRET_COLUMN).await, "access denied");
+    Ok(())
+}
+
+/// A reader without a field key cannot read the field from a plaintext cache that a reader with
+/// the key filled.
+#[tokio::test]
+async fn plaintext_cache_requires_field_key() -> VortexResult<()> {
+    let bytes = write(Some(with_column_key(FileEncryption::new(footer_key())))).await?;
+    let cache: Arc<dyn SegmentCache> = Arc::new(RecordingCache::default());
+    let open = |decryption: FileDecryption| {
+        SESSION
+            .open_options()
+            .with_decryption(decryption.with_plaintext_cache())
+            .with_segment_cache(Arc::clone(&cache))
+            .open_read(bytes.clone())
+    };
+
+    let file = open(decryption()).await?;
+    read_field(&file, SECRET_COLUMN).await?;
+
+    let file = open(FileDecryption::new(keys(false))).await?;
+    read_field(&file, "numbers").await?;
+    expect_err(read_field(&file, SECRET_COLUMN).await, "access denied");
+    Ok(())
 }
 
 /// A file that opens again with its footer and the same cache, but with the other cache mode,
@@ -512,9 +632,226 @@ async fn standalone_footer() -> VortexResult<()> {
     assert_reads_all(&file).await
 }
 
+/// A standalone footer keeps the statistics of a column-keyed field under that key.
+#[tokio::test]
+async fn standalone_footer_with_field_key() -> VortexResult<()> {
+    let encryption = with_column_key(FileEncryption::new(footer_key()));
+    let bytes = write(Some(encryption.clone())).await?;
+    let footer = open(bytes, Some(decryption()))?.footer().clone();
+
+    let footer_bytes = footer
+        .into_serializer(&SESSION)
+        .with_encryption(&encryption)?
+        .serialize()?
+        .iter()
+        .flat_map(|buffer| buffer.as_slice().iter().copied())
+        .collect::<Vec<u8>>();
+    for (with_column_key, expect_secret_stats) in [(true, true), (false, false)] {
+        let footer =
+            deserialize_footer(&footer_bytes, FileDecryption::new(keys(with_column_key))).await?;
+        assert_eq!(footer.statistics_encryption().as_ref(), [(0, 1)]);
+        let stats = footer.statistics().vortex_expect("file statistics");
+        assert_eq!(!stats.aggregates()[0].is_empty(), expect_secret_stats);
+        assert!(!stats.aggregates()[2].is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn field_key() -> VortexResult<()> {
+    let bytes = write(Some(with_column_key(FileEncryption::new(footer_key())))).await?;
+    for value in [SECRET, SECRET_COLUMN, VISIBLE] {
+        assert!(!contains(&bytes, value.as_bytes()), "{value}");
+    }
+
+    let file = open(bytes, Some(decryption()))?;
+    let footer = file.footer();
+    let key_metadata: Vec<&[u8]> = footer
+        .encryption_specs()
+        .iter()
+        .map(|spec| spec.key_metadata())
+        .collect();
+    assert_eq!(key_metadata, [FOOTER_KEY_METADATA, COLUMN_KEY_METADATA]);
+
+    // The footer key encrypts the data at the root, and the column key the secret column, which
+    // is the first field of the struct under the root.
+    let root = footer
+        .layout()
+        .as_opt::<Encrypted>()
+        .vortex_expect("encrypted root");
+    assert_eq!(root.spec, 0);
+    let table = root.slot(0)?.vortex_expect("root data");
+    let secret_field = table.slot(1)?.vortex_expect("secret column");
+    assert_eq!(
+        secret_field
+            .as_opt::<Encrypted>()
+            .vortex_expect("encrypted secret column")
+            .spec,
+        1
+    );
+    let visible_field = table.slot(2)?.vortex_expect("visible column");
+    assert!(visible_field.as_opt::<Encrypted>().is_none());
+
+    // The secret column's statistics are encrypted with its key, in a segment of their own.
+    assert_eq!(footer.statistics_encryption().as_ref(), [(0, 1)]);
+    let stats = footer.statistics().vortex_expect("file statistics");
+    assert!(stats.aggregates().iter().all(|stats| !stats.is_empty()));
+
+    assert_reads_all(&file).await
+}
+
+#[tokio::test]
+async fn column_key_unavailable() -> VortexResult<()> {
+    let bytes = write(Some(with_column_key(FileEncryption::new(footer_key())))).await?;
+    let file = open(bytes, Some(FileDecryption::new(keys(false))))?;
+
+    // Without the column key, the secret column's statistics are unavailable too.
+    let stats = file.footer().statistics().vortex_expect("file statistics");
+    assert!(stats.aggregates()[0].is_empty());
+    assert!(!stats.aggregates()[2].is_empty());
+
+    // Columns encrypted with the footer key remain readable.
+    let expected = StructArray::from_fields(&[("numbers", buffer![1u32, 2, 3, 4].into_array())])?;
+    assert_arrays_eq!(
+        read_field(&file, "numbers").await?,
+        expected,
+        &mut SESSION.create_execution_ctx()
+    );
+    expect_err(read_field(&file, SECRET_COLUMN).await, "access denied");
+    Ok(())
+}
+
+/// Statistics are merged by field path, so a field key keeps a field's statistics whether the
+/// file holds nested statistics, where the field's entry sits after its predecessors' nested
+/// entries, or only the legacy top-level ones.
+#[rstest]
+#[case::legacy(false)]
+#[case::nested(true)]
+#[tokio::test]
+async fn field_key_statistics_by_path(#[case] nested: bool) -> VortexResult<()> {
+    let inner = StructArray::from_fields(&[
+        ("x", buffer![1i32, 2].into_array()),
+        ("y", buffer![3i32, 4].into_array()),
+    ])?
+    .into_array();
+    let array = StructArray::from_fields(&[("b", inner), ("c", buffer![5i32, 6].into_array())])?
+        .into_array();
+    let mut options = SESSION.write_options().with_encryption(
+        FileEncryption::new(footer_key()).with_field_key(FieldPath::from_name("c"), column_key()),
+    );
+    if nested {
+        options = options.include_nested_statistics();
+    }
+    let mut buf = ByteBufferMut::empty();
+    options.write(&mut buf, array.to_array_stream()).await?;
+    let bytes = buf.freeze();
+
+    let c = FieldPath::from_name("c");
+    let x = FieldPath::from_name("b").push(Field::Name("x".into()));
+    for (with_column_key, expect_c_stats) in [(true, true), (false, false)] {
+        let file = open(
+            bytes.clone(),
+            Some(FileDecryption::new(keys(with_column_key))),
+        )?;
+        assert_eq!(file.footer().statistics_encryption().as_ref(), [(1, 1)]);
+        let stats = file.footer().statistics().vortex_expect("file statistics");
+        let (c_stats, _) = stats.get_by_path(&c).vortex_expect("statistics of c");
+        assert_eq!(!c_stats.is_empty(), expect_c_stats);
+        assert_eq!(
+            stats
+                .get_by_path(&x)
+                .is_some_and(|(stats, _)| !stats.is_empty()),
+            nested
+        );
+    }
+    Ok(())
+}
+
+/// A custom strategy that keeps the writer context gets the same field encryption and
+/// statistics protection as the default strategy.
+#[tokio::test]
+async fn custom_strategy_field_key() -> VortexResult<()> {
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(WriteStrategyBuilder::from_session(&SESSION).build())
+        .with_encryption(with_column_key(FileEncryption::new(footer_key())))
+        .write(&mut buf, array()?.to_array_stream())
+        .await?;
+    let bytes = buf.freeze();
+    assert!(!contains(&bytes, SECRET.as_bytes()));
+
+    let file = open(bytes.clone(), Some(FileDecryption::new(keys(false))))?;
+    assert_eq!(file.footer().statistics_encryption().as_ref(), [(0, 1)]);
+    let stats = file.footer().statistics().vortex_expect("file statistics");
+    assert!(stats.aggregates()[0].is_empty());
+    assert!(!stats.aggregates()[1].is_empty());
+    expect_err(read_field(&file, SECRET_COLUMN).await, "access denied");
+
+    let file = open(bytes, Some(decryption()))?;
+    let stats = file.footer().statistics().vortex_expect("file statistics");
+    assert!(stats.aggregates().iter().all(|stats| !stats.is_empty()));
+    assert_reads_all(&file).await
+}
+
+/// A strategy that writes the table once per chunk has a `vortex.encrypted` layout per chunk for
+/// each field with its own key.
+#[tokio::test]
+async fn field_key_in_every_chunk() -> VortexResult<()> {
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let strategy = ChunkedLayoutStrategy::new(TableStrategy::new(Arc::clone(&flat), flat));
+    let chunks = ChunkedArray::try_new(vec![array()?, array()?], array()?.dtype().clone())?;
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(Arc::new(strategy))
+        .with_encryption(with_column_key(FileEncryption::new(footer_key())))
+        .write(&mut buf, chunks.into_array().to_array_stream())
+        .await?;
+    let bytes = buf.freeze();
+    assert!(!contains(&bytes, SECRET.as_bytes()));
+
+    let file = open(bytes, Some(FileDecryption::new(keys(false))))?;
+    read_field(&file, "numbers").await?;
+    expect_err(read_field(&file, SECRET_COLUMN).await, "access denied");
+    Ok(())
+}
+
+/// A strategy that does not write the fields through a struct writer cannot encrypt them with
+/// their own key, so the write fails instead of using the footer key for them.
+#[tokio::test]
+async fn field_key_requires_struct_writer() -> VortexResult<()> {
+    let result = SESSION
+        .write_options()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .with_encryption(with_column_key(FileEncryption::new(footer_key())))
+        .write(ByteBufferMut::empty(), array()?.to_array_stream())
+        .await;
+    expect_err(result, "did not write every field with its own key");
+    Ok(())
+}
+
+/// Field keys must name struct fields of the file.
+#[rstest]
+#[case::missing(FieldPath::from_name("missing"), "is not a field of the file")]
+#[case::through_primitive(
+    FieldPath::from_name("numbers").push(Field::Name("x".into())),
+    "must be a path of struct fields"
+)]
+#[tokio::test]
+async fn rejects_field_keys_outside_the_schema(
+    #[case] field: FieldPath,
+    #[case] expected: &str,
+) -> VortexResult<()> {
+    let encryption = FileEncryption::new(footer_key()).with_field_key(field, column_key());
+    expect_err(write(Some(encryption)).await, expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn aad_prefix() -> VortexResult<()> {
-    let encryption = FileEncryption::new(footer_key()).with_aad_prefix(AAD);
+    let encryption = with_column_key(FileEncryption::new(footer_key()).with_aad_prefix(AAD));
     let bytes = write(Some(encryption)).await?;
     assert!(!contains(&bytes, AAD));
 
@@ -785,6 +1122,86 @@ async fn encrypted_standalone_footer_of_plaintext_file() -> VortexResult<()> {
     assert_reads_all(&file).await
 }
 
+/// Swapping the fields of encrypted statistics would attribute one field's statistics to
+/// another, and prune wrongly.
+#[tokio::test]
+async fn rejects_swapped_statistics_fields() -> VortexResult<()> {
+    let encryption = FileEncryption::new(footer_key())
+        .with_field_key(FieldPath::from_name(SECRET_COLUMN), column_key())
+        .with_field_key(FieldPath::from_name("visible"), column_key());
+    let bytes = write(Some(encryption)).await?;
+    assert_eq!(
+        open(bytes.clone(), Some(decryption()))?
+            .footer()
+            .statistics_encryption()
+            .as_ref(),
+        [(0, 1), (1, 1)]
+    );
+    let swapped = edit_postscript(&bytes, |postscript| {
+        postscript.encrypted_statistics[0].fields.reverse();
+    })?;
+    expect_err(open(swapped, Some(decryption())), "Failed to decrypt");
+    Ok(())
+}
+
+/// Invalid field keys fail the write instead of panicking.
+#[rstest]
+#[case::root(FieldPath::root(), FieldPath::from_name("numbers"), "root field")]
+#[case::overlap(
+    FieldPath::from_name(SECRET_COLUMN),
+    FieldPath::from_name(SECRET_COLUMN),
+    "overlap"
+)]
+#[tokio::test]
+async fn rejects_invalid_field_keys(
+    #[case] first: FieldPath,
+    #[case] second: FieldPath,
+    #[case] expected: &str,
+) -> VortexResult<()> {
+    let encryption = FileEncryption::new(footer_key())
+        .with_field_key(first, column_key())
+        .with_field_key(second, column_key());
+    expect_err(write(Some(encryption)).await, expected);
+    Ok(())
+}
+
+/// Readers resolve keys by their metadata, so it must not identify two different keys.
+#[tokio::test]
+async fn rejects_shared_key_metadata() -> VortexResult<()> {
+    let other = KeyConfig::new(EncryptionKey::from([9; 32]), COLUMN_KEY_METADATA);
+    let encryption = with_column_key(FileEncryption::new(footer_key()))
+        .with_field_key(FieldPath::from_name("visible"), other);
+    expect_err(write(Some(encryption)).await, "share the same key metadata");
+    Ok(())
+}
+
+/// The footer authenticates the encrypted statistics entries of the postscript.
+#[tokio::test]
+async fn rejects_dropped_encrypted_statistics() -> VortexResult<()> {
+    let bytes = write(Some(with_column_key(FileEncryption::new(footer_key())))).await?;
+    let edited = edit_postscript(&bytes, |postscript| postscript.encrypted_statistics.clear())?;
+    expect_err(open(edited, Some(decryption())), "Failed to decrypt Footer");
+    Ok(())
+}
+
+/// Readers can open a file without retrieving field keys, until they read the field.
+#[tokio::test]
+async fn field_keys_are_retrieved_on_demand() -> VortexResult<()> {
+    let bytes = write(Some(with_column_key(FileEncryption::new(footer_key())))).await?;
+    let counting = Arc::new(CountingKeys(Mutex::default()));
+    let file = open(
+        bytes,
+        Some(FileDecryption::new(Arc::clone(&counting) as _).without_field_key_statistics()),
+    )?;
+    assert_eq!(counting.0.lock().get(COLUMN_KEY_METADATA), None);
+    let stats = file.footer().statistics().vortex_expect("file statistics");
+    assert!(stats.aggregates()[0].is_empty());
+
+    assert_reads_all(&file).await?;
+    assert_eq!(counting.0.lock().get(COLUMN_KEY_METADATA), Some(&1));
+    Ok(())
+}
+
 /// A [`KeyRetriever`] counting the keys it retrieves.
 struct CountingKeys(Mutex<HashMap<Vec<u8>, usize>>);
 
@@ -792,14 +1209,14 @@ struct CountingKeys(Mutex<HashMap<Vec<u8>, usize>>);
 impl KeyRetriever for CountingKeys {
     async fn retrieve_key(&self, key_metadata: &[u8]) -> VortexResult<EncryptionKey> {
         *self.0.lock().entry(key_metadata.to_vec()).or_default() += 1;
-        keys().retrieve_key(key_metadata).await
+        keys(true).retrieve_key(key_metadata).await
     }
 }
 
 /// The footer and the segments share key resolution, so each key is retrieved once per open.
 #[tokio::test]
 async fn retrieves_each_key_once() -> VortexResult<()> {
-    let bytes = write(Some(FileEncryption::new(footer_key()))).await?;
+    let bytes = write(Some(with_column_key(FileEncryption::new(footer_key())))).await?;
     let counting = Arc::new(CountingKeys(Mutex::default()));
     let file = SESSION
         .open_options()
@@ -811,6 +1228,7 @@ async fn retrieves_each_key_once() -> VortexResult<()> {
     assert_reads_all(&file).await?;
     let counts = counting.0.lock();
     assert_eq!(counts.get(FOOTER_KEY_METADATA), Some(&1));
+    assert_eq!(counts.get(COLUMN_KEY_METADATA), Some(&1));
     Ok(())
 }
 

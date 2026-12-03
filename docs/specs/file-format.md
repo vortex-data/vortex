@@ -119,10 +119,10 @@ Encryption is described as follows:
 - `SegmentSpec` stores no encryption, so files written before encryption existed remain valid.
 - The `vortex.encrypted` layout belongs to the `unstable` edition, so writers must enable that edition.
 - The postscript itself is not authenticated, so readers configured for decryption reject an encrypted file whose
-  `DType`, layout, statistics, or footer segment is not encrypted with the footer key's spec, or whose user metadata
-  segment is not encrypted with the footer key's spec. Otherwise an attacker could strip the protection of these
-  segments and forge their content. The footer, which is authenticated, records the `vortex.encrypted` layouts, so an
-  attacker cannot remove the encryption of data segments either.
+  `DType`, layout, statistics, footer, or user metadata segment is not encrypted with the footer key's spec, or whose
+  encrypted statistics segment uses a field key spec that the footer does not list. Otherwise an attacker could strip
+  the protection of these segments and forge their content. The footer, which is authenticated, records the
+  `vortex.encrypted` layouts, so an attacker cannot remove the encryption of data segments either.
 - Keys are never stored in the file. The opaque `key_metadata` of an `EncryptionSpec` identifies the key to the
   reader, for example by a key management service key id.
 - AES-128, AES-192, and AES-256 are supported, selected by the length of the key.
@@ -147,14 +147,17 @@ The additional authenticated data (AAD) is the concatenation of these bytes:
    | 3   | Statistics segment | None.                                                       |
    | 4   | Footer segment     | The postscript binding, as given below.                     |
    | 5   | Metadata segment   | The UTF-8 bytes of its key, without a length.               |
+   | 6   | Per-key statistics | Its position as a little-endian `uint16`, then its field indices as little-endian `uint32`s. |
 
 A segment moved within or between files fails to decrypt.
 
-The postscript binding of the footer segment binds the postscript entries that the footer does not list. It is a byte
-whose bit 0 is set if the postscript has a `DType` segment and whose bit 1 is set if it has a statistics segment,
-followed by the number of metadata segments as a little-endian `uint64` and, for each in postscript order, the length
-of its key as a little-endian `uint64` and the key's UTF-8 bytes. An attacker who drops or reorders postscript entries
-therefore makes the footer fail to decrypt.
+The identifier of the footer segment also binds the postscript entries that the footer does not list: a byte whose bit
+0 is set if the postscript has a `DType` segment and whose bit 1 is set if it has a statistics segment, followed by
+the number of metadata segments as a little-endian `uint64` and, for each in postscript order, the length of its key
+as a little-endian `uint64` and the key's UTF-8 bytes, then the number of `encrypted_statistics` entries as a
+little-endian `uint64` and, for each in postscript order, the number of its fields as a little-endian `uint64` and the
+fields as little-endian `uint32` values. An attacker who drops or reorders postscript entries therefore makes the footer
+fail to decrypt.
 
 The AAD prefix is optional and application-defined, such as the file's path, and binds the file to an identity the
 reader knows, so that it cannot be replaced by another file encrypted with the same key. It is never stored in the
@@ -163,6 +166,22 @@ its length is 0.
 
 The footer is encrypted with the footer key, which hides the schema, layout, and statistics. Readers need the footer
 key to open the file.
+
+### Field keys
+
+Fields can be encrypted with their own keys, each recorded as a separate `EncryptionSpec` after the footer key's. The
+writer wraps the layout of such a field in a `vortex.encrypted` layout of its key, so every segment of the field,
+including its zone maps and dictionaries, uses the field's key. A reader without that key can still read every other
+field. Fields without their own key are encrypted with the footer key, through the `vortex.encrypted` layout at the
+root. Fields that share a key share its spec.
+
+File-level statistics are protected like the fields they describe. The `statistics` segment, encrypted with the footer
+key, holds the statistics of the top-level fields that contain no `vortex.encrypted` layout of a field key.
+The statistics of every other field are stored in a segment per key, listed in the postscript's `encrypted_statistics`
+and encrypted with that key, and left empty in the `statistics` segment. The additional authenticated data of such a
+segment identifies it by its position in `encrypted_statistics` and by its field indices, as little-endian `uint16` and
+`uint32` values, so that its statistics cannot be attributed to other fields. A reader without a field's key therefore
+sees neither its data nor its statistics.
 
 ## Reified File Example
 

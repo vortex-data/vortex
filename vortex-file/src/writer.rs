@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::io;
 use std::io::Write;
@@ -28,6 +29,7 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldPath;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::iter::ArrayIteratorExt;
@@ -73,9 +75,9 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::Footer;
 use crate::MAGIC_BYTES;
 use crate::WriteStrategyBuilder;
+use crate::encryption::DataEncryption;
 use crate::encryption::ENCRYPTED_LAYOUT_ID;
 use crate::encryption::Encrypted;
-use crate::encryption::EncryptingStrategy;
 use crate::encryption::FileEncryption;
 use crate::footer::FileStatistics;
 use crate::footer::MAX_METADATA_KEY_BYTES;
@@ -178,10 +180,15 @@ impl VortexWriteOptions {
 
     /// Encrypt the file as configured by `encryption`.
     ///
-    /// Every segment, including the footer, is encrypted with the footer key, and only
+    /// By default every segment, including the footer, is encrypted with the footer key, and only
     /// the postscript, which records segment locations and key metadata, is stored in plaintext.
     /// Readers must be opened with a matching
     /// [`FileDecryption`](crate::encryption::FileDecryption).
+    ///
+    /// The file-level statistics of a field are protected like its segments: encrypted with the
+    /// field's own key when it has one, and with the footer key otherwise. A reader only sees the
+    /// statistics of the fields it can decrypt. This holds for custom strategies too, since the
+    /// keys are taken from the segments each field wrote.
     pub fn with_encryption(mut self, encryption: FileEncryption) -> Self {
         self.encryption = Some(encryption);
         self
@@ -394,17 +401,9 @@ impl VortexWriteOptions {
         } else {
             ctx
         };
-        let strategy = match self.strategy {
-            Some(strategy) => strategy,
-            None => {
-                let mut compressor = BtrBlocksCompressorBuilder::from_session(&self.session);
-                if !enforce_editions {
-                    compressor = compressor.disable_editions();
-                }
-                WriteStrategyBuilder::from_session(&self.session)
-                    .with_btrblocks_builder(compressor)
-                    .build()
-            }
+        let strategy = match &self.strategy {
+            Some(strategy) => Arc::clone(strategy),
+            None => self.default_strategy(enforce_editions),
         };
         let dtype = stream.dtype().clone();
         if enforce_editions {
@@ -463,20 +462,20 @@ impl VortexWriteOptions {
             Arc::new(BufferedSegmentSink::new(send, self.backpressure.clone()));
 
         // The footer key encrypts the footer, and the data through a `vortex.encrypted` layout
-        // at the root, whatever the strategy.
-        let cipher = self
+        // at the root, whatever the strategy. Field keys encrypt their fields through
+        // `vortex.encrypted` layouts that the struct writers insert.
+        let data_encryption = self
             .encryption
             .as_ref()
-            .map(|encryption| encryption.file_cipher(encryption.footer_key()))
+            .map(|encryption| DataEncryption::new(encryption, &dtype))
             .transpose()?;
-        let strategy: Arc<dyn LayoutStrategy> = match &cipher {
-            None => strategy,
-            Some(cipher) => Arc::new(EncryptingStrategy::new(strategy, cipher.clone(), 0)),
+        let (strategy, ctx2) = match &data_encryption {
+            None => (strategy, ctx.clone()),
+            Some(encryption) => encryption.wrap(strategy, ctx.clone()),
         };
 
         // We spawn the layout future so it is driven in the background while we write the
         // buffer stream, so we don't need to poll it until all buffers have been drained.
-        let ctx2 = ctx.clone();
         let session = self.session.clone();
         let layout_fut = self.session.handle().spawn_nested(move |_| async move {
             strategy
@@ -519,6 +518,11 @@ impl VortexWriteOptions {
 
         let layout = layout_fut.await?;
         let segment_specs: Arc<[SegmentSpec]> = segment_specs.into();
+        let encrypted_fields = data_encryption
+            .as_ref()
+            .map(|encryption| encryption.check_layout(&layout, &encryption.segment_keys()))
+            .transpose()?
+            .unwrap_or_default();
 
         // The input stream has ended, so the deferred segments are complete.
         let mut metadata = self.metadata;
@@ -526,6 +530,7 @@ impl VortexWriteOptions {
         validate_metadata_segments(&metadata)?;
 
         // Assemble the Footer object now that we have all the segments.
+        let statistics_encryption = StatisticsEncryption::new(&encrypted_fields, &dtype)?;
         let statistics = if omit_statistics {
             None
         } else if write_nested_statistics {
@@ -539,21 +544,33 @@ impl VortexWriteOptions {
                 file_stats.legacy_aggregate_stats()?.into(),
                 &dtype,
             ))
-        };
+        }
+        .map(|statistics| {
+            statistics.with_field_stats(&statistics_encryption.omitted, None, &dtype)
+        });
         let mut footer = Footer::new(
             Arc::clone(&layout),
             segment_specs,
             statistics,
             ReadContext::new(ctx.array_ctx().to_ids()),
         );
-        if let Some(cipher) = &cipher {
-            footer = footer.with_encryption_specs(vec![cipher.spec().clone()].into())?;
+        if let Some(encryption) = &data_encryption {
+            footer = footer
+                .with_encryption_specs(encryption.specs().into())?
+                .with_statistics_encryption(statistics_encryption.keyed)?;
         }
 
         // Emit the footer buffers and EOF.
         let mut serializer = footer.clone().into_serializer(&self.session);
-        if let Some(cipher) = cipher {
-            serializer = serializer.with_cipher(cipher);
+        if let Some(encryption) = &data_encryption {
+            serializer = serializer
+                .with_cipher(encryption.footer_cipher().clone())
+                .with_key_ciphers(
+                    encryption
+                        .field_ciphers()
+                        .map(|(index, cipher)| (index, cipher.clone()))
+                        .collect(),
+                );
         }
         let (footer_buffers, metadata, approx_byte_size) = serializer
             .with_layout_context(new_layout_context(&self.session, enforce_editions))
@@ -575,6 +592,17 @@ impl VortexWriteOptions {
             footer,
             size: write.position(),
         })
+    }
+
+    /// The default layout strategy.
+    fn default_strategy(&self, enforce_editions: bool) -> Arc<dyn LayoutStrategy> {
+        let mut compressor = BtrBlocksCompressorBuilder::from_session(&self.session);
+        if !enforce_editions {
+            compressor = compressor.disable_editions();
+        }
+        WriteStrategyBuilder::from_session(&self.session)
+            .with_btrblocks_builder(compressor)
+            .build()
     }
 
     /// Create a push-based [`Writer`] that can be used to incrementally write arrays to the file.
@@ -630,6 +658,62 @@ impl VortexWriteOptions {
     }
 }
 
+/// Where the file-level statistics of each top-level field are stored, so that no reader sees
+/// the statistics of a field it cannot decrypt.
+struct StatisticsEncryption {
+    /// Fields whose statistics are encrypted with the key at the given encryption spec index,
+    /// in a segment of their own.
+    keyed: Vec<(u32, u16)>,
+    /// Fields whose statistics are omitted, because their data uses several field keys.
+    omitted: Vec<u32>,
+}
+
+impl StatisticsEncryption {
+    /// Route the statistics of each top-level field by the field keys of the
+    /// `vortex.encrypted` layouts in it, given as their field and the index of their key's spec.
+    ///
+    /// A field without a field key keeps its statistics in the shared statistics segment, which
+    /// the footer key encrypts. A field with one field key, at the field or nested in it, has its
+    /// statistics encrypted with that key.
+    fn new(encrypted_fields: &[(FieldPath, u16)], dtype: &DType) -> VortexResult<Self> {
+        let mut result = Self {
+            keyed: Vec::new(),
+            omitted: Vec::new(),
+        };
+        let Some(fields) = dtype.as_struct_fields_opt() else {
+            return Ok(result);
+        };
+
+        let mut field_keys: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); fields.nfields()];
+        for (path, key) in encrypted_fields {
+            let Some(Field::Name(name)) = path.parts().first() else {
+                continue;
+            };
+            if let Some(index) = fields.find(name) {
+                field_keys[index].insert(*key);
+            }
+        }
+
+        for (index, mut keys) in field_keys.into_iter().enumerate() {
+            let field = u32::try_from(index)?;
+            match keys.len() {
+                0 => {}
+                1 => result
+                    .keyed
+                    .push((field, keys.pop_first().vortex_expect("one key"))),
+                _ => {
+                    tracing::warn!(
+                        "Omitting the file statistics of field {} as its data is encrypted with \
+                         several field keys",
+                        fields.names()[index]
+                    );
+                    result.omitted.push(field);
+                }
+            }
+        }
+        Ok(result)
+    }
+}
 fn new_array_context(session: &VortexSession, enforce_editions: bool) -> ArrayContext {
     // NOTE(os): Set up an array context with all eligible serialized IDs pre-populated.
     // This is preferred for now over having an empty context here, because only the

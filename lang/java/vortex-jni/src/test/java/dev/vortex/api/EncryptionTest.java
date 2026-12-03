@@ -338,4 +338,86 @@ public final class EncryptionTest {
         assertThrows(IllegalArgumentException.class, () -> KeyConfig.of(new byte[15]));
         assertThrows(IllegalArgumentException.class, () -> FileDecryption.of(new byte[31]));
     }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void perFieldKeysAndPartialProjection(boolean compact) throws IOException {
+        byte[] footerKey = makeKey(32, 0x05);
+        byte[] secretKey = makeKey(32, 0x50);
+        byte[] footerId = "footer".getBytes(UTF_8);
+        byte[] secretId = "secret".getBytes(UTF_8);
+
+        FileEncryption encryption = FileEncryption.builder(KeyConfig.of(footerKey, footerId))
+                .fieldKey("secret", KeyConfig.of(secretKey, secretId))
+                .build();
+
+        BufferAllocator alloc = ArrowAllocation.rootAllocator();
+        Session session = encryptingSession();
+        MemoryWritable writable = new MemoryWritable();
+        try (VortexWriter writer = VortexWriter.builder(session, writable, sampleSchema(), alloc)
+                .compact(compact)
+                .encryption(encryption)
+                .build()) {
+            writeSampleBatch(writer, alloc, 100, List.of("ssn-1", "ssn-2"));
+            writer.close();
+        }
+
+        MemoryReadable readable = new MemoryReadable("mem://field-keys-" + compact, writable.bytes());
+
+        // Reader holding only the footer key can project non-PII columns when opting out of field-key statistics,
+        // and fails if it tries to read the PII column.
+        FileDecryption footerOnly = FileDecryption.builder(metadata -> {
+                    if (Arrays.equals(metadata, footerId)) {
+                        return footerKey;
+                    }
+                    throw new IOException("unauthorized field key");
+                })
+                .fieldKeyStatistics(false)
+                .build();
+
+        try (DataSource ds = DataSource.open(session, readable, footerOnly)) {
+            Expression idOnly = Expression.pack(new String[] {"id"}, new Expression[] {Expression.column("id")}, false);
+            Scan scan = ds.scan(ScanOptions.builder().projection(idOnly).build());
+            List<Integer> ids = new ArrayList<>();
+            while (scan.hasNext()) {
+                Partition p = scan.next();
+                try (ArrowReader reader = p.scanArrow(alloc)) {
+                    while (reader.loadNextBatch()) {
+                        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+                        IntVector vec = (IntVector) root.getVector("id");
+                        for (int i = 0; i < root.getRowCount(); i++) {
+                            ids.add(vec.get(i));
+                        }
+                    }
+                }
+            }
+            assertEquals(List.of(100, 101), ids);
+            assertThrows(IOException.class, () -> readRows(ds, alloc, ScanOptions.of()));
+        }
+
+        // Reader holding both keys reads all columns and statistics.
+        FileDecryption fullDecryption = FileDecryption.of(metadata -> {
+            if (Arrays.equals(metadata, footerId)) {
+                return footerKey;
+            }
+            if (Arrays.equals(metadata, secretId)) {
+                return secretKey;
+            }
+            throw new IOException("unknown key");
+        });
+        assertEquals(
+                2, NativeFiles.readStatistics(session, readable, fullDecryption).size());
+        try (DataSource ds = DataSource.open(session, readable, fullDecryption)) {
+            assertEquals(List.of("100:ssn-1", "101:ssn-2"), readRows(ds, alloc, ScanOptions.of()));
+        }
+
+        // Synchronous validation rejects duplicate key metadata at build() before any batch is written.
+        FileEncryption conflictingMetadata = FileEncryption.builder(KeyConfig.of(footerKey, footerId))
+                .fieldKey("secret", KeyConfig.of(secretKey, footerId))
+                .build();
+        assertThrows(IOException.class, () -> VortexWriter.builder(session, new MemoryWritable(), sampleSchema(), alloc)
+                .compact(compact)
+                .encryption(conflictingMetadata)
+                .build());
+    }
 }

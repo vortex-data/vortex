@@ -75,6 +75,9 @@ pub struct Footer {
     // The specs of the keys that encrypt data segments, the footer key's first. Empty if the file is
     // not encrypted.
     encryption_specs: Arc<[EncryptionSpec]>,
+    // The top-level fields whose statistics are stored in a separate segment encrypted with the
+    // key at the given index of `encryption_specs`, sorted by field.
+    statistics_encryption: Arc<[(u32, u16)]>,
     // The specific arrays used within the file, in the order they were registered.
     array_read_ctx: ReadContext,
     // The approximate size of the footer in bytes, used for caching and memory management.
@@ -96,9 +99,38 @@ impl Footer {
             statistics,
             metadata: Arc::from([]),
             encryption_specs: Arc::from([]),
+            statistics_encryption: Arc::from([]),
             array_read_ctx,
             approx_byte_size: None,
         }
+    }
+
+    /// Store the statistics of the given top-level fields in separate segments, each encrypted
+    /// with the key at the given index of the [encryption specs](Self::encryption_specs), so that
+    /// only readers with that key see them.
+    ///
+    /// Call after [`with_encryption_specs`](Self::with_encryption_specs).
+    pub(crate) fn with_statistics_encryption(
+        mut self,
+        statistics_encryption: impl Into<Arc<[(u32, u16)]>>,
+    ) -> VortexResult<Self> {
+        let mut statistics_encryption: Vec<(u32, u16)> = statistics_encryption.into().to_vec();
+        statistics_encryption.sort_unstable();
+        let nfields = self
+            .dtype()
+            .as_struct_fields_opt()
+            .map(|fields| fields.nfields());
+        for (position, &(field, key)) in statistics_encryption.iter().enumerate() {
+            if nfields.is_none_or(|nfields| field as usize >= nfields) {
+                vortex_bail!("Statistics encryption refers to missing field {field}");
+            }
+            if position > 0 && statistics_encryption[position - 1].0 == field {
+                vortex_bail!("Statistics of field {field} are encrypted with more than one key");
+            }
+            check_statistics_key(&self.encryption_specs, field, key)?;
+        }
+        self.statistics_encryption = statistics_encryption.into();
+        Ok(self)
     }
 
     /// Set the specs of the keys that encrypt data segments, the footer key's first.
@@ -123,6 +155,7 @@ impl Footer {
         dtype: DType,
         statistics: Option<FileStatistics>,
         metadata: Vec<(String, SegmentSpec, EncryptionSpec)>,
+        encrypted_statistics: Vec<(Vec<u32>, EncryptionSpec)>,
         session: &VortexSession,
     ) -> VortexResult<Self> {
         let metadata_bytes: usize = metadata
@@ -193,10 +226,17 @@ impl Footer {
             })
             .collect::<VortexResult<_>>()?;
 
+        // Encrypted statistics segments carry their spec inline too.
+        let mut statistics_encryption = Vec::new();
+        for (fields, encryption) in encrypted_statistics {
+            let key = statistics_spec_index(&encryption_specs, &encryption, &fields)?;
+            statistics_encryption.extend(fields.into_iter().map(|field| (field, key)));
+        }
+
         let segments_with_metadata = segments_with_metadata(&segments, &metadata);
         let encryption_specs: Arc<[EncryptionSpec]> = encryption_specs.into();
 
-        Ok(Self {
+        Self {
             root_layout,
             segments_end: segments_end(&segments_with_metadata),
             segments_with_metadata,
@@ -204,9 +244,11 @@ impl Footer {
             statistics,
             metadata,
             encryption_specs,
+            statistics_encryption: Arc::from([]),
             array_read_ctx,
             approx_byte_size: Some(approx_byte_size),
-        })
+        }
+        .with_statistics_encryption(statistics_encryption)
     }
 
     /// Returns the root [`LayoutRef`] of the file.
@@ -244,6 +286,15 @@ impl Footer {
     /// key's. Each `vortex.encrypted` layout refers to the spec of its key by index.
     pub fn encryption_specs(&self) -> &Arc<[EncryptionSpec]> {
         &self.encryption_specs
+    }
+
+    /// Returns the top-level fields whose statistics are stored in a separate segment, encrypted
+    /// with the key at the given index of the [encryption specs](Self::encryption_specs).
+    ///
+    /// [`statistics`](Self::statistics) holds empty statistics for such a field when the reader
+    /// could not retrieve its key.
+    pub fn statistics_encryption(&self) -> &Arc<[(u32, u16)]> {
+        &self.statistics_encryption
     }
 
     /// Returns the encryption spec of the user-defined metadata segments, which an encrypted file
@@ -365,6 +416,41 @@ fn check_metadata_encryption(
             "The metadata segment {key} of an encrypted file is not encrypted with the footer key"
         ),
     }
+}
+
+/// The index of the spec of an encrypted statistics segment in the footer's `specs`.
+///
+/// The postscript is not authenticated, so the spec must be one that the footer lists. Otherwise
+/// an attacker could remove the encryption of the segment, or point it at a key of their choice.
+fn statistics_spec_index(
+    specs: &[EncryptionSpec],
+    spec: &EncryptionSpec,
+    fields: &[u32],
+) -> VortexResult<u16> {
+    let index = specs
+        .iter()
+        .position(|candidate| candidate == spec)
+        .ok_or_else(|| {
+            vortex_err!(
+                "The statistics of fields {fields:?} are encrypted with a spec the footer does \
+                 not list"
+            )
+        })?;
+    Ok(u16::try_from(index)?)
+}
+
+/// Check that the statistics of `field` refer to a field key: a spec after the footer key's.
+///
+/// The fields of the footer key keep their statistics in the shared statistics segment.
+fn check_statistics_key(specs: &[EncryptionSpec], field: u32, key: u16) -> VortexResult<()> {
+    if key == 0 || usize::from(key) >= specs.len() {
+        vortex_bail!(
+            "The statistics of field {field} refer to encryption spec {key}, but the footer has \
+             only {} field key specs",
+            specs.len().saturating_sub(1)
+        );
+    }
+    Ok(())
 }
 
 /// Validate that every spec encrypts, and that a `u16` index can address every spec.
