@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::iter;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -42,6 +43,8 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
@@ -325,6 +328,32 @@ impl AggregateStats {
             }
         }
         stats_set
+    }
+}
+
+impl ProjectRetainedSize for AggregateStat {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        self.aggregate_fn.visit_retained(size);
+        if let Some(partial) = &self.partial {
+            partial.visit_retained(size);
+        }
+        match self.value.as_ref() {
+            Precision::Exact(value) | Precision::Inexact(value) => value.visit_retained(size),
+            Precision::Absent => {}
+        }
+    }
+}
+
+impl ProjectRetainedSize for AggregateStats {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.add_bytes(
+            self.aggregates
+                .capacity()
+                .saturating_mul(size_of::<AggregateStat>()),
+        );
+        for aggregate in &self.aggregates {
+            aggregate.visit_retained(size);
+        }
     }
 }
 

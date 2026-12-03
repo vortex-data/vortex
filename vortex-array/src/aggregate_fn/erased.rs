@@ -13,6 +13,8 @@ use std::sync::Arc;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_utils::debug_with::DebugWith;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 
 use crate::aggregate_fn::AccumulatorRef;
 use crate::aggregate_fn::AggregateFnId;
@@ -31,8 +33,15 @@ use crate::dtype::DType;
 ///
 /// Use [`super::AggregateFn::new()`] to construct, and [`super::AggregateFn::erased()`] to
 /// obtain an [`AggregateFnRef`].
+/// Projection does not inspect heap allocations owned by the bound options.
 #[derive(Clone)]
 pub struct AggregateFnRef(pub(super) Arc<dyn DynAggregateFn>);
+
+impl ProjectRetainedSize for AggregateFnRef {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.0, |_, _| {});
+    }
+}
 
 impl AggregateFnRef {
     /// Returns the ID of this aggregate function.

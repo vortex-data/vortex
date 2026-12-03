@@ -10,9 +10,12 @@
 use core::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use itertools::Itertools;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::dtype::DType;
@@ -212,6 +215,17 @@ impl FieldPath {
     }
 }
 
+impl ProjectRetainedSize for FieldPath {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.add_bytes(self.0.capacity().saturating_mul(size_of::<Field>()));
+        for field in &self.0 {
+            if let Field::Name(name) = field {
+                name.visit_retained(size);
+            }
+        }
+    }
+}
+
 impl FromIterator<Field> for FieldPath {
     fn from_iter<T: IntoIterator<Item = Field>>(iter: T) -> Self {
         FieldPath(iter.into_iter().collect())
@@ -330,6 +344,20 @@ mod tests {
         let vec_path = FieldPath::from(fields);
         assert_eq!(vec_path.to_string(), "$A.$B.$C");
         assert_eq!(path, vec_path);
+    }
+
+    #[test]
+    fn test_field_path_projection_counts_selector_capacity() {
+        let name: Arc<str> = Arc::from("shared");
+        let short = FieldPath::from_name(Arc::clone(&name));
+        let long = FieldPath::from_name(name).push(Field::ElementType);
+        let mut size = RetainedSize::new();
+
+        short.visit_retained(&mut size);
+        let short_bytes = size.total_bytes();
+        long.visit_retained(&mut size);
+
+        assert!(size.total_bytes() > short_bytes);
     }
 
     #[test]
