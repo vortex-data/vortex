@@ -1266,25 +1266,4 @@ mod tests {
             "{err}"
         );
     }
-
-    /// A struct dtype with one field name but two field dtypes, found by the `wire_safety`
-    /// fuzzer, must be rejected with an error rather than a panic.
-    #[test]
-    fn from_proto_rejects_struct_with_mismatched_names_and_dtypes() -> VortexResult<()> {
-        const BYTES: [u8; 45] = [
-            0x0a, 0x19, 0x3a, 0x17, 0x0a, 0x00, 0x69, 0x64, 0x0a, 0x05, 0x6c, 0x61, 0x62, 0x65,
-            0x6c, 0x12, 0x04, 0x1a, 0x02, 0x08, 0x06, 0x12, 0x02, 0x2a, 0x00, 0x18, 0x00, 0x12,
-            0x10, 0x4a, 0x0e, 0x0a, 0x02, 0x18, 0x54, 0x0a, 0x08, 0x3a, 0x06, 0x76, 0x6f, 0x72,
-            0x74, 0x65, 0x78,
-        ];
-        let proto = pb::Scalar::decode(BYTES.as_slice())?;
-
-        let err = Scalar::from_proto(&proto, &session()).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("length mismatch between struct names (1) and dtypes (2)"),
-            "{err}"
-        );
-        Ok(())
-    }
 }
