@@ -58,6 +58,15 @@ use vortex_expr::Expression;
 use vortex_expr::root;
 use vortex_session::VortexSession;
 
+/// Registers this crate's array kernels with `session`.
+///
+/// Scalar functions over a [`Shared`](arrays::shared::Shared) array, such as a predicate over
+/// shared dictionary values, then run the kernels registered for its source's encoding until the
+/// shared value is computed.
+pub fn initialize(session: &VortexSession) {
+    arrays::shared::initialize(session);
+}
+
 /// A sendable stream of partitions.
 pub type PartitionStream = BoxStream<'static, VortexResult<PartitionRef>>;
 

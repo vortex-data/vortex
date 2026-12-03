@@ -30,9 +30,10 @@ use crate::plan::PlanVTable;
 /// [`SharedArray`](crate::arrays::shared::SharedArray) that the split's later scans reuse.
 ///
 /// Dictionary values sit under a share. An expression the optimizer pushes onto the values stays
-/// above it, so the expression runs over values canonicalized once, and the projection reading the
-/// same dictionary finds them already canonical, rather than each evaluating over the encoded
-/// values.
+/// above it. A scalar function with a kernel for the values' encoding, such as `LIKE` over
+/// compressed strings, runs that kernel over the encoded values while the share is uncomputed.
+/// Otherwise the values are canonicalized once, and every later expression and the projection
+/// reading the same dictionary reuse that canonical form.
 #[derive(Clone, Debug)]
 pub struct Share;
 
