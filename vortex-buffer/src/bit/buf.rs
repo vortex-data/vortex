@@ -37,6 +37,7 @@ use crate::bit::select::bit_select_unset;
 /// An immutable bitset stored as a packed byte buffer.
 #[derive(Debug, Clone, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "BitBufferSerde"))]
 pub struct BitBuffer {
     buffer: ByteBuffer,
     /// Represents the offset of the bit buffer into the first byte.
@@ -44,6 +45,48 @@ pub struct BitBuffer {
     /// This is always less than 8 (for when the bit buffer is not aligned to a byte).
     offset: usize,
     len: usize,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(rename = "BitBuffer")]
+struct BitBufferSerde {
+    buffer: ByteBuffer,
+    offset: usize,
+    len: usize,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<BitBufferSerde> for BitBuffer {
+    type Error = String;
+
+    fn try_from(raw: BitBufferSerde) -> Result<Self, Self::Error> {
+        if raw.offset >= 8 {
+            return Err(format!("BitBuffer offset must be < 8, got {}", raw.offset));
+        }
+        let end_bit = raw
+            .offset
+            .checked_add(raw.len)
+            .ok_or_else(|| "BitBuffer offset + len overflow".to_string())?;
+        let available_bits = raw
+            .buffer
+            .len()
+            .checked_mul(8)
+            .ok_or_else(|| "BitBuffer byte length * 8 overflow".to_string())?;
+        if end_bit > available_bits {
+            return Err(format!(
+                "ByteBuffer (len={}) not large enough to back BitBuffer with offset {} and len {}",
+                raw.buffer.len(),
+                raw.offset,
+                raw.len
+            ));
+        }
+        Ok(Self {
+            buffer: raw.buffer.aligned(Alignment::none()),
+            offset: raw.offset,
+            len: raw.len,
+        })
+    }
 }
 
 const LIMIT_LEN: usize = 16;
@@ -101,7 +144,7 @@ impl BitBuffer {
     #[inline]
     pub fn new(buffer: ByteBuffer, len: usize) -> Self {
         assert!(
-            buffer.len() * 8 >= len,
+            len.div_ceil(8) <= buffer.len(),
             "provided ByteBuffer not large enough to back BoolBuffer with len {len}"
         );
 
@@ -122,7 +165,9 @@ impl BitBuffer {
     #[inline]
     pub fn new_with_offset(buffer: ByteBuffer, len: usize, offset: usize) -> Self {
         assert!(
-            len.saturating_add(offset) <= buffer.len().saturating_mul(8),
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end.div_ceil(8) <= buffer.len()),
             "provided ByteBuffer (len={}) not large enough to back BoolBuffer with offset {offset} len {len}",
             buffer.len()
         );
@@ -1362,5 +1407,196 @@ mod tests {
         assert_eq!(shrunk.offset(), offset % 8);
         assert_eq!(shrunk.inner().len(), (offset % 8 + len).div_ceil(8));
         assert_eq!(shrunk.iter().collect::<Vec<_>>(), bits);
+    }
+
+    #[cfg(feature = "serde")]
+    mod serde_tests {
+        use serde::Deserialize;
+        use serde::Serialize;
+        use serde::de::IntoDeserializer;
+        use serde::de::value::BytesDeserializer;
+        use serde::de::value::Error as ValueError;
+        use serde::de::value::MapDeserializer;
+        use serde::ser::SerializeStruct;
+
+        use crate::BitBuffer;
+
+        #[derive(Clone, Debug)]
+        enum FieldVal {
+            Bytes(Vec<u8>),
+            Usize(usize),
+        }
+
+        impl<'de> IntoDeserializer<'de, ValueError> for FieldVal {
+            type Deserializer = FieldValDeserializer;
+
+            fn into_deserializer(self) -> Self::Deserializer {
+                FieldValDeserializer(self)
+            }
+        }
+
+        struct FieldValDeserializer(FieldVal);
+
+        impl<'de> serde::Deserializer<'de> for FieldValDeserializer {
+            type Error = ValueError;
+
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    FieldVal::Bytes(b) => BytesDeserializer::new(&b).deserialize_bytes(visitor),
+                    FieldVal::Usize(n) => visitor.visit_u64(n as u64),
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        struct CaptureStruct(Vec<(&'static str, FieldVal)>);
+
+        macro_rules! unsupported_ser {
+            ($($name:ident($($arg:ty),*) -> $ret:ty;)*) => {
+                $(fn $name(self, $(_: $arg),*) -> Result<$ret, ValueError> {
+                    Err(serde::ser::Error::custom("unsupported"))
+                })*
+            };
+        }
+
+        impl serde::Serializer for &mut CaptureStruct {
+            type Ok = ();
+            type Error = ValueError;
+            type SerializeSeq = serde::ser::Impossible<(), ValueError>;
+            type SerializeTuple = serde::ser::Impossible<(), ValueError>;
+            type SerializeTupleStruct = serde::ser::Impossible<(), ValueError>;
+            type SerializeTupleVariant = serde::ser::Impossible<(), ValueError>;
+            type SerializeMap = serde::ser::Impossible<(), ValueError>;
+            type SerializeStruct = Self;
+            type SerializeStructVariant = serde::ser::Impossible<(), ValueError>;
+
+            fn serialize_bytes(self, v: &[u8]) -> Result<(), ValueError> {
+                self.0.push(("", FieldVal::Bytes(v.to_vec())));
+                Ok(())
+            }
+            fn serialize_u64(self, v: u64) -> Result<(), ValueError> {
+                let n = usize::try_from(v).map_err(serde::ser::Error::custom)?;
+                self.0.push(("", FieldVal::Usize(n)));
+                Ok(())
+            }
+            fn serialize_struct(
+                self,
+                _name: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeStruct, ValueError> {
+                Ok(self)
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), ValueError> {
+                Err(serde::ser::Error::custom("unsupported"))
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), ValueError> {
+                Err(serde::ser::Error::custom("unsupported"))
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), ValueError> {
+                Err(serde::ser::Error::custom("unsupported"))
+            }
+            unsupported_ser! {
+                serialize_bool(bool) -> ();
+                serialize_i8(i8) -> ();
+                serialize_i16(i16) -> ();
+                serialize_i32(i32) -> ();
+                serialize_i64(i64) -> ();
+                serialize_u8(u8) -> ();
+                serialize_u16(u16) -> ();
+                serialize_u32(u32) -> ();
+                serialize_f32(f32) -> ();
+                serialize_f64(f64) -> ();
+                serialize_char(char) -> ();
+                serialize_str(&str) -> ();
+                serialize_none() -> ();
+                serialize_unit() -> ();
+                serialize_unit_struct(&'static str) -> ();
+                serialize_unit_variant(&'static str, u32, &'static str) -> ();
+                serialize_seq(Option<usize>) -> Self::SerializeSeq;
+                serialize_tuple(usize) -> Self::SerializeTuple;
+                serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+                serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant;
+                serialize_map(Option<usize>) -> Self::SerializeMap;
+                serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant;
+            }
+        }
+
+        impl SerializeStruct for &mut CaptureStruct {
+            type Ok = ();
+            type Error = ValueError;
+
+            fn serialize_field<T: ?Sized + Serialize>(
+                &mut self,
+                key: &'static str,
+                value: &T,
+            ) -> Result<(), ValueError> {
+                value.serialize(&mut **self)?;
+                if let Some(last) = self.0.last_mut() {
+                    last.0 = key;
+                }
+                Ok(())
+            }
+
+            fn end(self) -> Result<(), ValueError> {
+                Ok(())
+            }
+        }
+
+        fn deserialize_raw(
+            bytes: Vec<u8>,
+            offset: usize,
+            len: usize,
+        ) -> Result<BitBuffer, ValueError> {
+            BitBuffer::deserialize(MapDeserializer::new(
+                [
+                    ("buffer", FieldVal::Bytes(bytes)),
+                    ("offset", FieldVal::Usize(offset)),
+                    ("len", FieldVal::Usize(len)),
+                ]
+                .into_iter(),
+            ))
+        }
+
+        #[test]
+        fn test_bitbuffer_serde_round_trip_and_rejects_invalid() -> Result<(), ValueError> {
+            for original in [
+                BitBuffer::empty(),
+                BitBuffer::new_set(13),
+                BitBuffer::from_iter((0..24).map(|i| i % 3 == 0)).slice(3..19),
+            ] {
+                let mut captured = CaptureStruct(Vec::new());
+                original.serialize(&mut captured)?;
+                let decoded = BitBuffer::deserialize(MapDeserializer::new(captured.0.into_iter()))?;
+                assert_eq!(decoded, original);
+                assert!(decoded.offset() < 8);
+            }
+
+            // Unnormalized offset >= 8 must fail.
+            assert!(deserialize_raw(vec![0xFF, 0xFF], 8, 4).is_err());
+            // offset + len exceeding backing bit capacity must fail.
+            assert!(deserialize_raw(vec![0xFF], 0, 9).is_err());
+            assert!(deserialize_raw(vec![0xFF], 5, 4).is_err());
+            // Overflowing offset + len must fail.
+            assert!(deserialize_raw(vec![0xFF], 1, usize::MAX).is_err());
+            Ok(())
+        }
     }
 }
