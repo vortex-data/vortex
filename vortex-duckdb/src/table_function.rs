@@ -100,6 +100,8 @@ pub(crate) struct BindState {
     pub aggregates: Vec<ColumnAggregate>,
     // Any of files present in scan lack a footer
     pub no_footer_caches: bool,
+    // Captured at bind time on the query thread so parallel scans see a consistent setting.
+    pub scan_v2: bool,
 }
 assert_impl_all!(BindState: Send, Clone);
 
@@ -113,6 +115,7 @@ impl BindState {
             has_non_optional_filter: AtomicBool::new(false),
             aggregates: vec![],
             no_footer_caches: true,
+            scan_v2: crate::scan_v2(),
         }
     }
 }
@@ -129,6 +132,7 @@ impl Clone for BindState {
             ),
             aggregates: self.aggregates.clone(),
             no_footer_caches: self.no_footer_caches,
+            scan_v2: self.scan_v2,
         }
     }
 }
@@ -361,7 +365,7 @@ pub fn init_global(init_input: &TableInitInput) -> VortexResult<GlobalState> {
         aggregate_state: Mutex::new(AggregateState::default()),
         row_count: AtomicU64::new(0),
         file_row_number_column_pos,
-        scan_v2: crate::scan_v2(),
+        scan_v2: bind_data.scan_v2,
     })
 }
 

@@ -43,10 +43,19 @@ unsafe impl Send for Inner {}
 
 pub struct DuckDB {
     inner: Arc<Inner>,
+    scan_v2: bool,
 }
 
 impl DuckDB {
     pub fn try_new(threads: Option<usize>) -> Result<Self, DuckDBTestError> {
+        Self::try_new_with_scan_v2(threads, false)
+    }
+
+    /// Opens an in-memory DuckDB instance with the Vortex extension and the given Scan V2 setting.
+    pub fn try_new_with_scan_v2(
+        threads: Option<usize>,
+        scan_v2: bool,
+    ) -> Result<Self, DuckDBTestError> {
         let threads = threads.map(|threads| threads.to_string());
         let mut options = vec![("async_threads", "1")];
         if let Some(threads) = &threads {
@@ -60,6 +69,7 @@ impl DuckDB {
 
         Ok(Self {
             inner: Arc::new(Inner { conn, _db: db }),
+            scan_v2,
         })
     }
 
@@ -209,6 +219,7 @@ impl AsyncDB for DuckDB {
     type ColumnType = DFColumnType;
 
     async fn run(&mut self, sql: &str) -> Result<DBOutput<Self::ColumnType>, Self::Error> {
+        let _scan_v2 = vortex_duckdb::with_scan_v2_override(self.scan_v2);
         let r = self.inner.conn.query(sql)?;
 
         if r.column_count() == 0 && r.row_count() == 0 {
