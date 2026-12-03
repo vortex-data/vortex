@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
@@ -107,13 +107,13 @@ impl DType {
                 map.nullable.into(),
             )),
             DtypeType::Struct(s) => {
-                if s.names.len() != s.dtypes.len() {
-                    vortex_bail!(
-                        "Struct field names and dtypes must have the same length, got {} names and {} dtypes",
-                        s.names.len(),
-                        s.dtypes.len()
-                    );
-                }
+                vortex_ensure_eq!(
+                    s.names.len(),
+                    s.dtypes.len(),
+                    "Struct field names and dtypes must have the same length, got {} names and {} dtypes",
+                    s.names.len(),
+                    s.dtypes.len()
+                );
 
                 Ok(Self::Struct(
                     StructFields::new(

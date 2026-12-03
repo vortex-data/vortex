@@ -28,6 +28,7 @@ use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSiz
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::DTypeFootprint;
 use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
@@ -272,6 +273,20 @@ impl AggregateStat {
     pub fn value(&self) -> &Precision<Scalar> {
         &self.value
     }
+
+    fn add_to_footprint<'a>(&'a self, footprint: &mut DTypeFootprint<'a>) -> usize {
+        footprint
+            .add_aggregate_fn(&self.aggregate_fn)
+            .saturating_add(
+                self.partial
+                    .as_ref()
+                    .map_or(0, |partial| footprint.add(partial.dtype())),
+            )
+            .saturating_add(match &self.value {
+                Precision::Absent => 0,
+                Precision::Exact(value) | Precision::Inexact(value) => footprint.add(value.dtype()),
+            })
+    }
 }
 
 /// The aggregates recorded for one file statistics entry.
@@ -283,6 +298,22 @@ pub struct AggregateStats {
 impl AggregateStats {
     pub fn new(aggregates: Vec<AggregateStat>) -> Self {
         Self { aggregates }
+    }
+
+    /// Adds this collection's entry-buffer capacity, aggregate functions, and scalar dtypes to a
+    /// shared footprint.
+    ///
+    /// Dtypes and aggregate functions are deduplicated across collection roots. Scalar-value
+    /// payloads are not included and must be accounted separately.
+    pub fn add_to_footprint<'a>(&'a self, footprint: &mut DTypeFootprint<'a>) -> usize {
+        self.aggregates
+            .iter()
+            .fold(
+                self.aggregates
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<AggregateStat>()),
+                |total, stat| total.saturating_add(stat.add_to_footprint(footprint)),
+            )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1022,6 +1053,32 @@ mod tests {
     fn agg(stat: Stat) -> AggregateFnRef {
         stat.aggregate_fn()
             .vortex_expect("test only uses stats with an aggregate fn")
+    }
+
+    #[test]
+    fn aggregate_stats_share_aggregate_function_footprint() {
+        let aggregate_fn = BoundedMin.bind(BoundedMinOptions {
+            max_bytes: NonZeroUsize::new(8).vortex_expect("non-zero"),
+        });
+        let first = AggregateStats::new(vec![AggregateStat::from_value(
+            aggregate_fn.clone(),
+            Precision::exact(Scalar::utf8("first", Nullability::NonNullable)),
+        )]);
+        let second = AggregateStats::new(vec![AggregateStat::from_value(
+            aggregate_fn,
+            Precision::exact(Scalar::utf8("other", Nullability::NonNullable)),
+        )]);
+
+        let mut first_footprint = DTypeFootprint::default();
+        let mut second_footprint = DTypeFootprint::default();
+        let separately_counted = first.add_to_footprint(&mut first_footprint)
+            + second.add_to_footprint(&mut second_footprint);
+
+        let mut shared_footprint = DTypeFootprint::default();
+        let shared_counted = first.add_to_footprint(&mut shared_footprint)
+            + second.add_to_footprint(&mut shared_footprint);
+
+        assert!(shared_counted < separately_counted);
     }
 
     /// The footer can't tell an untruncated bound from a truncated one, so bounded min/max are
