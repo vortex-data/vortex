@@ -53,5 +53,9 @@ fn has_negative_min<P>(array: &PrimitiveArray, ctx: &mut ExecutionCtx) -> Vortex
 where
     P: NativePType + PartialOrd + for<'a> TryFrom<&'a Scalar, Error = VortexError>,
 {
-    Ok(array.statistics().compute_min::<P>(ctx)?.unwrap_or_default() < P::zero())
+    Ok(array
+        .statistics()
+        .compute_min::<P>(ctx)?
+        .unwrap_or_default()
+        < P::zero())
 }

@@ -50,7 +50,9 @@ macro_rules! primitive_scalar {
             fn try_from(value: &ScalarValue) -> VortexResult<Self> {
                 match value {
                     ScalarValue::Primitive(pv) => pv.cast::<$T>(),
-                    _ => Err(vortex_err!("Expected primitive scalar value, found {value}")),
+                    _ => Err(vortex_err!(
+                        "Expected primitive scalar value, found {value}"
+                    )),
                 }
             }
         }
@@ -161,7 +163,9 @@ impl TryFrom<&ScalarValue> for usize {
 
     fn try_from(value: &ScalarValue) -> VortexResult<Self> {
         let ScalarValue::Primitive(pv) = value else {
-            return Err(vortex_err!("Expected primitive scalar value, found {value}"));
+            return Err(vortex_err!(
+                "Expected primitive scalar value, found {value}"
+            ));
         };
         let val = pv.cast::<u64>()?;
         Ok(usize::try_from(val)?)
