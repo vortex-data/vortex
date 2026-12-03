@@ -119,6 +119,11 @@ impl FieldPath {
         &self.0
     }
 
+    /// Returns the number of selector slots reserved for this path.
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
     /// Returns whether this path is a root path.
     pub fn is_root(&self) -> bool {
         self.0.is_empty()
