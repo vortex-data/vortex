@@ -16,6 +16,8 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
+pub use plugin::CudaFlatLayoutMetadata;
+pub use plugin::InlinedBuffer;
 use vortex::array::ArrayRef;
 use vortex::array::ArrayVTable;
 use vortex::array::MaskFuture;
@@ -81,24 +83,6 @@ use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 use vortex::session::registry::ReadContext;
 use vortex::utils::aliases::hash_map::HashMap;
-
-/// A buffer inlined into layout metadata for host-side access.
-#[derive(Clone, prost::Message)]
-pub struct InlinedBuffer {
-    #[prost(uint32, tag = "1")]
-    pub(crate) buffer_index: u32,
-    #[prost(bytes, tag = "2")]
-    pub(crate) data: Vec<u8>,
-}
-
-/// Protobuf metadata for [`CudaFlatLayout`].
-#[derive(prost::Message)]
-pub struct CudaFlatLayoutMetadata {
-    #[prost(bytes, tag = "1")]
-    pub(crate) array_encoding_tree: Vec<u8>,
-    #[prost(message, repeated, tag = "2")]
-    pub(crate) host_buffers: Vec<InlinedBuffer>,
-}
 
 /// CUDA flat layout vtable.
 #[derive(Clone, Debug)]
