@@ -131,6 +131,7 @@ impl Default for Mask {
 
 /// Represents the values of a [`Mask`] that contains some true and some false elements.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "MaskValuesSerde"))]
 pub struct MaskValues {
     buffer: BitBuffer,
 
@@ -145,6 +146,50 @@ pub struct MaskValues {
     true_count: usize,
     // i.e., the fraction of values that are true
     density: f64,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(rename = "MaskValues")]
+struct MaskValuesSerde {
+    buffer: BitBuffer,
+    true_count: usize,
+    density: f64,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<MaskValuesSerde> for MaskValues {
+    type Error = String;
+
+    fn try_from(raw: MaskValuesSerde) -> Result<Self, Self::Error> {
+        let len = raw.buffer.len();
+        let actual_true_count = raw.buffer.true_count();
+        if raw.true_count != actual_true_count {
+            return Err(format!(
+                "MaskValues true_count ({}) does not match BitBuffer true_count ({actual_true_count})",
+                raw.true_count
+            ));
+        }
+        if actual_true_count == 0 || actual_true_count == len {
+            return Err(format!(
+                "MaskValues must have 0 < true_count < len, got true_count={actual_true_count}, len={len}"
+            ));
+        }
+        let expected_density = actual_true_count as f64 / len as f64;
+        if !raw.density.is_finite() || (raw.density - expected_density).abs() > 1e-12 {
+            return Err(format!(
+                "MaskValues density ({}) does not match true_count / len ({expected_density})",
+                raw.density
+            ));
+        }
+        Ok(Self {
+            buffer: raw.buffer,
+            indices: OnceLock::new(),
+            slices: OnceLock::new(),
+            true_count: actual_true_count,
+            density: expected_density,
+        })
+    }
 }
 
 /// A shared reference to [`MaskValues`].
@@ -215,12 +260,51 @@ impl Mask {
     ///
     /// `slices` must be sorted, non-overlapping `(start, end)` ranges that cover exactly the set
     /// bits of `buffer`. Adjacent ranges are coalesced so cached slices contain one range per
-    /// maximal true run. This is only checked in debug builds.
+    /// maximal true run.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any range in `slices` is empty, inverted, out of bounds, unsorted, or
+    /// overlapping, or if `slices` do not cover every set bit of `buffer` and only set bits.
     pub fn from_buffer_with_slices(buffer: BitBuffer, slices: Vec<(usize, usize)>) -> Self {
         let len = buffer.len();
+        Self::check_slices(len, &slices);
+        for &(start, end) in &slices {
+            assert_eq!(
+                buffer.count_range(start, end),
+                end - start,
+                "Slice ({start}, {end}) is not fully set in the buffer"
+            );
+        }
+
+        let true_count: usize = slices.iter().map(|(start, end)| end - start).sum();
+        assert_eq!(
+            true_count,
+            buffer.true_count(),
+            "Slices must cover every set bit of the buffer"
+        );
+
+        Self::build_from_buffer_and_slices(buffer, slices, true_count)
+    }
+
+    /// Create a new [`Mask`] from a [`BitBuffer`] and the ranges of its set bits without
+    /// validating `slices` against `buffer` in release builds.
+    ///
+    /// Adjacent ranges are coalesced so cached slices contain one range per maximal true run.
+    ///
+    /// # Safety
+    ///
+    /// * Every `(start, end)` in `slices` must satisfy `start < end <= buffer.len()`.
+    /// * `slices` must be sorted and non-overlapping (`prev.1 <= next.0` for consecutive ranges).
+    /// * `slices` must cover exactly the set bits of `buffer`: every bit within each `(start, end)`
+    ///   is `true`, and every bit outside all ranges in `slices` is `false`.
+    pub unsafe fn from_buffer_with_slices_unchecked(
+        buffer: BitBuffer,
+        slices: Vec<(usize, usize)>,
+    ) -> Self {
         #[cfg(debug_assertions)]
         {
-            Self::check_slices(len, &slices);
+            Self::check_slices(buffer.len(), &slices);
             for &(start, end) in &slices {
                 assert_eq!(
                     buffer.count_range(start, end),
@@ -230,13 +314,22 @@ impl Mask {
             }
         }
 
-        let true_count = slices.iter().map(|(start, end)| end - start).sum();
+        let true_count: usize = slices.iter().map(|(start, end)| end - start).sum();
         debug_assert_eq!(
             true_count,
             buffer.true_count(),
             "Slices must cover every set bit of the buffer"
         );
 
+        Self::build_from_buffer_and_slices(buffer, slices, true_count)
+    }
+
+    fn build_from_buffer_and_slices(
+        buffer: BitBuffer,
+        slices: Vec<(usize, usize)>,
+        true_count: usize,
+    ) -> Self {
+        let len = buffer.len();
         if true_count == 0 {
             return Self::AllFalse(len);
         }
@@ -485,8 +578,20 @@ impl Mask {
     #[inline]
     pub fn value(&self, idx: usize) -> bool {
         match self {
-            Mask::AllTrue(_) => true,
-            Mask::AllFalse(_) => false,
+            Mask::AllTrue(len) => {
+                assert!(
+                    idx < *len,
+                    "index {idx} out of bounds for mask of length {len}"
+                );
+                true
+            }
+            Mask::AllFalse(len) => {
+                assert!(
+                    idx < *len,
+                    "index {idx} out of bounds for mask of length {len}"
+                );
+                false
+            }
             Mask::Values(values) => values.buffer.value(idx),
         }
     }
@@ -683,7 +788,20 @@ impl Mask {
     ///
     /// This is O(n_rows), but the per-gap counts are computed with a SIMD
     /// popcount over the underlying bit buffer rather than walking bit-by-bit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `indices` is not sorted in non-decreasing order or if any index exceeds
+    /// `self.len()`.
     pub fn valid_counts_for_indices(&self, indices: &[usize]) -> Vec<usize> {
+        assert!(
+            indices.is_sorted(),
+            "Row indices must be sorted in non-decreasing order"
+        );
+        assert!(
+            indices.last().is_none_or(|&idx| idx <= self.len()),
+            "Row indices exceed array length"
+        );
         match self {
             Self::AllTrue(_) => indices.to_vec(),
             Self::AllFalse(_) => vec![0; indices.len()],
@@ -693,7 +811,6 @@ impl Mask {
                 let mut valid_count = 0;
                 let mut prev = 0;
                 for &next_idx in indices {
-                    assert!(next_idx <= buffer.len(), "Row indices exceed array length");
                     // `indices` is monotonically increasing, so each gap is counted once;
                     // the total work across all gaps scans the prefix `[0, last_idx)` once.
                     if next_idx > prev {
