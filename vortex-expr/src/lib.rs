@@ -80,12 +80,12 @@ pub use vortex_array::expr::ExactBoundExpr;
 pub use vortex_array::expr::ExactIdentity;
 pub use vortex_array::expr::ExactKey;
 pub use vortex_array::expr::WeakBoundExprKey;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
 
 use crate::stats::stat_fn::StatFn;
 
 /// Register the scalar functions this crate defines with the session.
 pub fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(StatFn);
+    session.register_scalar_fn(StatFn);
 }

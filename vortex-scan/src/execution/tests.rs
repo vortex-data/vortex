@@ -217,10 +217,20 @@ fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Planner> {
 /// Runs `rows` of a prepared scan on one planning run, every spawned chunk admitted to it, and
 /// returns its batches in row order, each with the rows it stands for.
 async fn run_batches(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Vec<Batch>> {
+    run_planner(scan, compose(scan, rows.clone()), rows).await
+}
+
+/// Runs `planner` over `rows` of a prepared scan on one planning run, every spawned chunk
+/// admitted to it, and returns its batches in row order.
+async fn run_planner(
+    scan: &Arc<PreparedScan>,
+    planner: Box<dyn Planner>,
+    rows: Range<u64>,
+) -> VortexResult<Vec<Batch>> {
     let io = scan.io();
     let mut run = Run::new();
     run.admit(
-        compose(scan, rows.clone()),
+        planner,
         WorkScope {
             file_ordinal: 0,
             rows,
@@ -364,19 +374,25 @@ fn fixed_row_chunks(#[case] rows: Range<u64>, #[case] expected: Vec<Range<u64>>)
 /// A scan joins a chunk at either edge of its rows that is under half a chunk to its neighbour,
 /// so a partition whose edges fall off the chunk grid plans no sliver of a chunk.
 #[rstest]
-#[case::partition_tail(0..90_112, 81_920, vec![0..90_112])]
-#[case::partition_head(90_112..180_224, 81_920, vec![90_112..180_224])]
 #[case::long_head_kept(10..140_000, 65_536, vec![10..65_536, 65_536..140_000])]
 #[case::both_edges(60_000..140_000, 65_536, vec![60_000..140_000])]
 #[case::interior_kept(60_000..270_000, 65_536, vec![60_000..131_072, 131_072..196_608, 196_608..270_000])]
-#[case::single(5..100, 65_536, vec![5..100])]
+#[case::single_near_max(u64::MAX - 100..u64::MAX, 65_536, vec![u64::MAX - 100..u64::MAX])]
+#[case::near_max(
+    u64::MAX - 100_000..u64::MAX,
+    65_536,
+    vec![u64::MAX - 100_000..u64::MAX - 65_535, u64::MAX - 65_535..u64::MAX],
+)]
 #[case::empty(5..5, 65_536, vec![])]
 fn scans_join_short_edge_chunks(
     #[case] rows: Range<u64>,
     #[case] rows_per_chunk: usize,
     #[case] expected: Vec<Range<u64>>,
 ) {
-    assert_eq!(scan_chunks(rows, rows_per_chunk), expected);
+    assert_eq!(
+        scan_chunks(rows, rows_per_chunk).collect::<Vec<_>>(),
+        expected
+    );
 }
 
 #[rstest]
@@ -488,6 +504,31 @@ async fn chunks_sharing_a_segment_read_it_once(
         run_rows(&scan, rows).await?;
     }
     assert_eq!(counted.requests(), CHUNKS * reads_per_segment);
+    Ok(())
+}
+
+/// Retained segments belong to one scan: a second scan through the same cache reads every
+/// segment again.
+#[tokio::test]
+async fn scans_sharing_a_cache_do_not_share_segments() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Flat).await?;
+    let counted = Arc::clone(&segments);
+    let cache = ScanCache::default();
+    let projection = get_item("ints", root()).bind(layout.dtype())?;
+    for scans in 1..=2 {
+        let mut file = scan_input(&segments, &layout)?;
+        file.cache = Some(cache.clone());
+        let scan = Arc::new(
+            ScanBuilder::new(session.clone(), file)
+                .with_projection(projection.clone())
+                .prepare()?,
+        );
+        for rows in row_chunks(scan.rows().clone(), scan.chunk_rows) {
+            run_rows(&scan, rows).await?;
+        }
+        assert_eq!(counted.requests(), CHUNKS * scans);
+    }
     Ok(())
 }
 
@@ -857,8 +898,9 @@ async fn unselective_dynamic_conjuncts_switch_off_until_their_value_changes(
     .await?;
     assert_eq!(rows, all);
     assert!(first_reads > unfiltered_reads);
+    // Every scan records how selective the conjunct was; only an opted-in scan acts on it.
     let plans = scan.filter().expect("the scan has a filter");
-    assert_eq!(plans.is_switched_off(0), skip);
+    assert!(plans.is_unselective(0));
 
     let (_, rows, reads) = strings_scan(
         &session,
@@ -885,7 +927,53 @@ async fn unselective_dynamic_conjuncts_switch_off_until_their_value_changes(
         strings_scan(&session, &counted, &layout, shared, Some(&filter), skip).await?;
     assert_eq!(rows, all - 300_000);
     let plans = scan.filter().expect("the scan has a filter");
-    assert!(!plans.is_switched_off(0));
+    assert!(!plans.is_unselective(0));
+    Ok(())
+}
+
+/// A chunk prunes again with a dynamic conjunct whose value changed after its scan was pruned,
+/// so the chunks' rows the new value excludes are never read. Without a change, the chunks
+/// evaluate the conjunct over all their rows instead.
+#[tokio::test]
+async fn chunks_prune_again_when_a_dynamic_value_changes() -> VortexResult<()> {
+    const TABLE_CHUNKS: usize = 200;
+    const BOUND: i32 = 190_999;
+    let count = |batches: &[Batch]| batches.iter().map(|batch| batch.array.len()).sum::<usize>();
+
+    // The chunk planner is made before the bound tightens, as after a scan's pruning that kept
+    // every row.
+    let bound = Arc::new(AtomicI32::new(-1));
+    let (scan, changed) = dynamic_scan(TABLE_CHUNKS, &bound).await?;
+    let rows = scan.rows().clone();
+    let chunks = ChunkPlanner::new(
+        Arc::clone(&scan),
+        rows.clone(),
+        scan.selection().clone(),
+        None,
+    );
+    bound.store(BOUND, Ordering::Relaxed);
+    let pruned_again = run_planner(&scan, Box::new(chunks), rows).await?;
+
+    // The chunk planner is made after the bound tightened.
+    let (scan, unchanged) = dynamic_scan(TABLE_CHUNKS, &bound).await?;
+    let rows = scan.rows().clone();
+    let chunks = ChunkPlanner::new(
+        Arc::clone(&scan),
+        rows.clone(),
+        scan.selection().clone(),
+        None,
+    );
+    let evaluated = run_planner(&scan, Box::new(chunks), rows).await?;
+
+    let kept = TABLE_CHUNKS * CHUNK_ROWS - (BOUND as usize + 1);
+    assert_eq!(count(&pruned_again), kept);
+    assert_eq!(count(&evaluated), kept);
+    assert!(
+        changed.requests() < unchanged.requests(),
+        "{} >= {}",
+        changed.requests(),
+        unchanged.requests()
+    );
     Ok(())
 }
 
@@ -916,7 +1004,7 @@ async fn shared_cache_prunes_zones_once() -> VortexResult<()> {
         assert_eq!(actual.len(), 1_000);
         reads.push(counted.requests() - before);
     }
-    let plans = cache.filter_plans(&filter()?, false, || {
+    let plans = cache.filter_plans(&filter()?, || {
         vortex_bail!("the first scan should have kept its filter plans")
     })?;
     assert_eq!(plans.pruning().count(), 1);
@@ -926,9 +1014,10 @@ async fn shared_cache_prunes_zones_once() -> VortexResult<()> {
 }
 
 /// Strict (`skip_unselective_dynamic = false`) and permissive (`skip_unselective_dynamic = true`)
-/// scans sharing a `ScanCache` keep separate filter plans even under a cold-miss insertion race.
+/// scans sharing a `ScanCache` reuse one `FilterPlans`, while only the permissive scan acts on
+/// its learned unselective state.
 #[tokio::test]
-async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexResult<()> {
+async fn strict_and_permissive_scans_share_filter_plans() -> VortexResult<()> {
     let session = new_session().with_tokio();
     let (segments, layout) = source(&session, Strategy::ZonedTable).await?;
     let cache = ScanCache::default();
@@ -944,7 +1033,7 @@ async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexRes
     )
     .bind(layout.dtype())?;
 
-    // A permissive scan populates the cache and learns to switch off the dynamic conjunct.
+    // A permissive scan populates the cache and learns that the dynamic conjunct is unselective.
     let hint = Arc::new(
         ScanBuilder::new(session.clone(), file.clone())
             .with_some_filter(Some(filter.clone()))
@@ -954,20 +1043,18 @@ async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexRes
     for _ in 0..5 {
         drop(run_rows(&hint, hint.rows().clone()).await?);
     }
-    assert!(hint.filter().expect("hint filter").is_switched_off(0));
+    assert!(hint.filter().expect("hint filter").is_unselective(0));
 
-    // A cold strict lookup must initialize its own plan even when the permissive plan is warm.
-    let strict_plans = Arc::new(FilterPlans::new(filter.clone(), &layout, &session, false)?);
-    let inserted = cache.filter_plans(&filter, false, || Ok(Arc::clone(&strict_plans)))?;
-    assert!(Arc::ptr_eq(&inserted, &strict_plans));
-    assert!(!inserted.skips_unselective_dynamic());
-
+    // A strict scan shares the cached plans, yet still evaluates the dynamic conjunct.
     let strict = Arc::new(
         ScanBuilder::new(session.clone(), file.clone())
             .with_some_filter(Some(filter.clone()))
             .prepare()?,
     );
-    assert!(!strict.filter().expect("strict filter").is_switched_off(0));
+    assert!(std::ptr::eq(
+        hint.filter().expect("hint filter"),
+        strict.filter().expect("strict filter")
+    ));
     let rows: usize = run_rows(&strict, strict.rows().clone())
         .await?
         .iter()
@@ -975,13 +1062,12 @@ async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexRes
         .sum();
     assert_eq!(rows, CHUNK_ROWS * CHUNKS - 1);
 
-    // Preparing another permissive scan after both entries exist still hits the warm permissive
-    // plan rather than the strict one.
+    // Another permissive scan hits the same warm plan and sees the unselective state.
     let hint_again = ScanBuilder::new(session, file)
         .with_some_filter(Some(filter))
         .with_skip_unselective_dynamic(true)
         .prepare()?;
-    assert!(hint_again.filter().expect("hint filter").is_switched_off(0));
+    assert!(hint_again.filter().expect("hint filter").is_unselective(0));
     Ok(())
 }
 

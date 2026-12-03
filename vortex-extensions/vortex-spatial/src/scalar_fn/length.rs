@@ -20,6 +20,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -187,6 +188,13 @@ impl ScalarFnVTable for SpatialLength {
     fn return_dtype(&self, _: &Self::Options, dtypes: &[DType]) -> VortexResult<DType> {
         validate_length_operands(dtypes)?;
         Ok(DType::Primitive(PType::F64, dtypes[0].nullability()))
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, _: &Self::Options, args: &[DType]) -> bool {
+        match args {
+            [_] => validate_length_operands(args).is_ok(),
+            _ => false,
+        }
     }
 
     fn execute(

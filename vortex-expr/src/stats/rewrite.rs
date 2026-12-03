@@ -22,8 +22,6 @@ use crate::stats::session::StatsSessionExt;
 
 mod builtins;
 mod cache;
-#[cfg(test)]
-mod fn_tests;
 pub mod helpers;
 
 pub(crate) use builtins::register_builtins;

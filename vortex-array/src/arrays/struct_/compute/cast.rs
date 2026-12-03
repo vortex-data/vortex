@@ -24,6 +24,7 @@ use crate::kernel::ExecuteParentKernel;
 use crate::kernel::SupportsFn;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::scalar::Scalar;
+use crate::scalar::map_struct_cast_fields;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::cast::cast_supported;
@@ -34,6 +35,8 @@ pub(crate) fn initialize(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Cast.id(), Struct, StructCastKernel);
 }
 
+/// Executes [`Cast`] on [`Struct`] arrays by matching target fields by name and casting outer
+/// nullability.
 #[derive(Debug)]
 struct StructCastKernel;
 
@@ -64,16 +67,24 @@ impl ExecuteParentKernel<Struct> for StructCastKernel {
         let (Some(target), [source]) = (cast_target(parent), children) else {
             return false;
         };
-        if source == target {
-            return true;
-        }
+
+        // NB: Unwrap both struct dtypes before checking equality. Support declarations are queried
+        // without a child-encoding filter, so returning early on `source == target` before this
+        // guard would claim identity casts for every dtype, not only structs.
         let (Some(source), Some(target)) =
             (source.as_struct_fields_opt(), target.as_struct_fields_opt())
         else {
             return false;
         };
-        // As `struct_cast_fields`: fields match by name, and a field the source lacks becomes
-        // nulls, so it must be nullable.
+
+        // Identical fields only change outer nullability, which `struct_cast` always handles
+        // without recursing into field casts.
+        if source == target {
+            return true;
+        }
+
+        // Match `struct_cast_fields`: look up each target field by name, allowing missing source
+        // fields only when the target field is nullable so it can be filled with nulls.
         target
             .names()
             .iter()
@@ -131,8 +142,11 @@ pub(crate) fn struct_cast_fields(
             cast_fields.push(cast_field);
         }
     } else {
-        for (target_name, target_type) in target_type.names().iter().zip_eq(target_type.fields()) {
-            match source_sdtype.find(target_name) {
+        for (src_field_idx, target_type) in map_struct_cast_fields(source_sdtype, target_type)
+            .into_iter()
+            .zip_eq(target_type.fields())
+        {
+            match src_field_idx {
                 None => {
                     // No source field with this name => evolve the schema compatibly.
                     // If the field is nullable, we add a new ConstantArray field with the type.

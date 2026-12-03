@@ -20,6 +20,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::bool::BoolSlots;
 use vortex_array::arrays::decimal::DecimalSlots;
+use vortex_array::arrays::fixed_size_binary::FixedSizeBinarySlots;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
@@ -126,7 +127,8 @@ impl CascadingCompressor {
             .into_array())
     }
 
-    /// Compresses the validity bitmap of a bool, primitive, decimal or string leaf in place.
+    /// Compresses the validity bitmap of a bool, primitive, decimal, string, or fixed-size binary
+    /// leaf in place.
     ///
     /// The compressor calls this for leaves that no scheme encoded, since no scheme registered
     /// their validity. The leaf is unchanged when the bitmap does not get smaller. A known
@@ -147,6 +149,9 @@ impl CascadingCompressor {
             Canonical::Primitive(array) => (PrimitiveSlots::VALIDITY_CHILD, array.as_ref()),
             Canonical::Decimal(array) => (DecimalSlots::VALIDITY_CHILD, array.as_ref()),
             Canonical::VarBinView(array) => (VarBinViewSlots::VALIDITY_CHILD, array.as_ref()),
+            Canonical::FixedSizeBinary(array) => {
+                (FixedSizeBinarySlots::VALIDITY_CHILD, array.as_ref())
+            }
             _ => return Ok(canonical),
         };
         let Some(validity) = &array.slots()[slot] else {

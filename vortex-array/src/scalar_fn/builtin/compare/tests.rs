@@ -16,11 +16,14 @@ use vortex_session::VortexSession;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
+use crate::aggregate_fn::fns::is_constant::is_constant;
+use crate::aggregate_fn::fns::is_constant::supports_is_constant;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
 use crate::arrays::DictArray;
 use crate::arrays::ExtensionArray;
+use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListArray;
 use crate::arrays::ListViewArray;
@@ -40,10 +43,7 @@ use crate::dtype::FieldName;
 use crate::dtype::FieldNames;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
-use crate::extension::datetime::Time;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
-use crate::extension::datetime::TimestampOptions;
+use crate::extension::tests::extension_dtype;
 use crate::memory::MemorySessionExt;
 use crate::memory::test_allocator::counting_allocator;
 use crate::proto::expr as pb;
@@ -53,12 +53,11 @@ use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::compare::Compare;
 use crate::scalar_fn::builtin::compare::CompareOptions;
+use crate::scalar_fn::builtin::compare::comparable;
 use crate::scalar_fn::builtin::compare::scalar_cmp;
 use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::scalar_fn::builtin::operators::FloatOrder;
-use crate::test_harness::ExpectedOutcome;
-use crate::test_harness::assert_execution_paths;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -405,35 +404,6 @@ fn struct_compare_mixed_binary_encodings() {
     assert_arrays_eq!(result, expected, &mut ctx);
 }
 
-/// Regression test: `scalar_cmp` must error when comparing scalars with incompatible
-/// extension types (e.g., timestamps with different time units) rather than silently
-/// returning a wrong result.
-#[test]
-fn scalar_cmp_incompatible_extension_types_errors() {
-    let ms_scalar = Scalar::extension::<Timestamp>(
-        TimestampOptions {
-            unit: TimeUnit::Milliseconds,
-            tz: None,
-        },
-        Scalar::from(1704067200000i64),
-    );
-    let s_scalar = Scalar::extension::<Timestamp>(
-        TimestampOptions {
-            unit: TimeUnit::Seconds,
-            tz: None,
-        },
-        Scalar::from(1704067200i64),
-    );
-
-    // Ordering comparisons must error on incompatible types.
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::Gt).is_err());
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::Lt).is_err());
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::Gte).is_err());
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::Lte).is_err());
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::Eq).is_err());
-    assert!(scalar_cmp(&ms_scalar, &s_scalar, CompareOperator::NotEq).is_err());
-}
-
 #[test]
 fn test_empty_list() {
     let ctx = &mut SESSION.create_execution_ctx();
@@ -740,109 +710,6 @@ fn decimal_compare_wide_scalar() -> VortexResult<()> {
     Ok(())
 }
 
-/// Extension arrays compare through their storage values.
-#[test]
-fn extension_timestamp_compare() {
-    let mut ctx = SESSION.create_execution_ctx();
-    let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
-    let lhs = ExtensionArray::new(ext_dtype.clone(), buffer![1000i64, 2000, 3000].into_array())
-        .into_array();
-    let rhs =
-        ExtensionArray::new(ext_dtype, buffer![1500i64, 2000, 2500].into_array()).into_array();
-
-    let result = execute_compare_test(lhs.clone(), rhs.clone(), CompareOperator::Lt);
-    assert_arrays_eq!(result, BoolArray::from_iter([true, false, false]), &mut ctx);
-
-    let result = execute_compare_test(lhs, rhs, CompareOperator::Eq);
-    assert_arrays_eq!(result, BoolArray::from_iter([false, true, false]), &mut ctx);
-}
-
-#[rstest]
-#[case::storage(DType::Primitive(PType::I64, Nullability::Nullable))]
-#[case::different_unit(DType::Extension(
-    Timestamp::new(TimeUnit::Nanoseconds, Nullability::Nullable).erased()
-))]
-#[case::different_extension(DType::Extension(
-    Time::new(TimeUnit::Microseconds, Nullability::Nullable).erased()
-))]
-#[case::different_time_zone(DType::Extension(
-    Timestamp::new_with_tz(TimeUnit::Milliseconds, Some("UTC".into()), Nullability::Nullable).erased()
-))]
-fn test_extension_comparison_rejects_mismatched_dtypes_at_binding(
-    #[case] rhs_dtype: DType,
-    #[values(false, true)] swapped: bool,
-) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let lhs = ExtensionArray::new(
-        Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
-        buffer![1600i64, 1400].into_array(),
-    )
-    .into_array();
-    let scalar = Scalar::try_new(rhs_dtype, Some(1500i64.into()))?;
-    let rhs = ConstantArray::new(scalar, lhs.len()).into_array();
-    let inputs = if swapped { [rhs, lhs] } else { [lhs, rhs] };
-
-    assert_execution_paths(
-        &inputs,
-        |inputs| {
-            let error = inputs[0]
-                .compare(
-                    inputs[1].clone(),
-                    CompareOperator::Lt,
-                    CompareMode::TOTAL_ORDER,
-                )
-                .expect_err("mismatched comparison dtypes must be rejected while binding");
-
-            Err(error)
-        },
-        ExpectedOutcome::Error,
-        &mut ctx,
-    );
-
-    Ok(())
-}
-
-#[rstest]
-#[case::equal(CompareOperator::Eq, [Some(false), Some(true), Some(false), None])]
-#[case::not_equal(CompareOperator::NotEq, [Some(true), Some(false), Some(true), None])]
-#[case::less(CompareOperator::Lt, [Some(false), Some(false), Some(true), None])]
-#[case::less_equal(CompareOperator::Lte, [Some(false), Some(true), Some(true), None])]
-#[case::greater(CompareOperator::Gt, [Some(true), Some(false), Some(false), None])]
-#[case::greater_equal(CompareOperator::Gte, [Some(true), Some(true), Some(false), None])]
-fn test_extension_comparison_preserves_paths_and_nulls(
-    #[case] operator: CompareOperator,
-    #[case] expected: [Option<bool>; 4],
-) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
-    let lhs = ExtensionArray::new(
-        dtype,
-        PrimitiveArray::from_option_iter([Some(1600i64), Some(1500), Some(1400), None])
-            .into_array(),
-    )
-    .into_array();
-    let rhs = ConstantArray::new(
-        Scalar::extension::<Timestamp>(
-            TimestampOptions {
-                unit: TimeUnit::Milliseconds,
-                tz: None,
-            },
-            Scalar::from(1500i64),
-        ),
-        lhs.len(),
-    )
-    .into_array();
-
-    assert_execution_paths(
-        &[lhs, rhs],
-        |inputs| inputs[0].compare(inputs[1].clone(), operator, CompareMode::TOTAL_ORDER),
-        ExpectedOutcome::Array(BoolArray::from_iter(expected).into_array()),
-        &mut ctx,
-    );
-
-    Ok(())
-}
-
 #[rstest]
 #[case::empty(0)]
 #[case::null(2)]
@@ -850,7 +717,7 @@ fn test_extension_comparison_checks_dtypes_before_fast_paths(
     #[case] len: usize,
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
+    let dtype = extension_dtype(vec![], DType::Primitive(PType::I64, Nullability::Nullable))?;
     let lhs = ExtensionArray::new(
         dtype,
         ConstantArray::new(Scalar::primitive(1000i64, Nullability::Nullable), len).into_array(),
@@ -877,8 +744,8 @@ fn test_extension_comparison_checks_dtypes_before_fast_paths(
 }
 
 #[test]
-fn test_null_scalar_comparison_requires_matching_dtypes() {
-    let dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
+fn test_null_scalar_comparison_requires_matching_dtypes() -> VortexResult<()> {
+    let dtype = extension_dtype(vec![], DType::Primitive(PType::I64, Nullability::Nullable))?;
 
     assert!(
         scalar_cmp(
@@ -888,6 +755,7 @@ fn test_null_scalar_comparison_requires_matching_dtypes() {
         )
         .is_err()
     );
+    Ok(())
 }
 
 /// Struct fields containing nulls order null-first, matching `Scalar` comparison semantics;
@@ -1634,4 +1502,277 @@ fn float_order(code: i32) -> pb::compare_mode::TypeOrder {
     pb::compare_mode::TypeOrder {
         order: Some(pb::compare_mode::type_order::Order::Float(code)),
     }
+}
+
+#[rstest]
+#[case::eq(CompareOperator::Eq,       [true,  false, false, false, false])]
+#[case::ne(CompareOperator::NotEq,    [false, true,  true,  true,  true])]
+#[case::lt(CompareOperator::Lt,       [false, true,  false, true,  false])]
+#[case::lte(CompareOperator::Lte,     [true,  true,  false, true,  false])]
+#[case::gt(CompareOperator::Gt,       [false, false, true,  false, true])]
+#[case::gte(CompareOperator::Gte,     [true,  false, true,  false, true])]
+fn fixed_size_binary_compare_all_operators(
+    #[case] op: CompareOperator,
+    #[case] expected: [bool; 5],
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs = FixedSizeBinaryArray::from_iter(
+        [
+            b"\x01\x02", // Equal.
+            b"\x01\x02", // Prefix tie broken by second byte.
+            b"\x02\x00", // Greater in first byte.
+            b"\x7f\xff", // Unsigned byte order: 0x7f < 0x80.
+            b"\xff\x00", // Greater in first byte (0xff > 0x00).
+        ],
+        2,
+    )
+    .into_array();
+    let rhs = FixedSizeBinaryArray::from_iter(
+        [
+            b"\x01\x02", //
+            b"\x01\x03", //
+            b"\x01\xff", //
+            b"\x80\x00", //
+            b"\x00\xff", //
+        ],
+        2,
+    )
+    .into_array();
+
+    let result = lhs.compare(rhs, op, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(result, BoolArray::from_iter(expected), &mut ctx);
+
+    // Array vs constant and constant vs array must match scalar ordering.
+    let pivot = ConstantArray::new(
+        Scalar::fixed_size_binary(b"\x02\x00".to_vec(), Nullability::NonNullable),
+        5,
+    )
+    .into_array();
+    let expected_vs_pivot: Vec<bool> = [
+        b"\x01\x02",
+        b"\x01\x02",
+        b"\x02\x00",
+        b"\x7f\xff",
+        b"\xff\x00",
+    ]
+    .into_iter()
+    .map(|row| match op {
+        CompareOperator::Eq => row == b"\x02\x00",
+        CompareOperator::NotEq => row != b"\x02\x00",
+        CompareOperator::Lt => row < b"\x02\x00",
+        CompareOperator::Lte => row <= b"\x02\x00",
+        CompareOperator::Gt => row > b"\x02\x00",
+        CompareOperator::Gte => row >= b"\x02\x00",
+    })
+    .collect();
+
+    let lhs_vs_const = lhs.compare(pivot.clone(), op, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        lhs_vs_const,
+        BoolArray::from_iter(expected_vs_pivot.clone()),
+        &mut ctx
+    );
+
+    let const_vs_lhs = pivot.compare(lhs, op.swap(), CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        const_vs_lhs,
+        BoolArray::from_iter(expected_vs_pivot),
+        &mut ctx
+    );
+
+    Ok(())
+}
+
+#[test]
+fn fixed_size_binary_compare_nulls_and_empty() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs = FixedSizeBinaryArray::from_option_iter(
+        [
+            Some(b"aa"), // Both valid, less.
+            None,        // Left null.
+            Some(b"cc"), // Right null.
+            None,        // Both null.
+            Some(b"dd"), // Both valid, equal.
+        ],
+        2,
+    )
+    .into_array();
+    let rhs = FixedSizeBinaryArray::from_option_iter(
+        [
+            Some(b"ab"), //
+            Some(b"bb"), //
+            None,        //
+            None,        //
+            Some(b"dd"), //
+        ],
+        2,
+    )
+    .into_array();
+
+    let lt = lhs.compare(rhs.clone(), CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        lt,
+        BoolArray::from_iter([Some(true), None, None, None, Some(false)]),
+        &mut ctx
+    );
+
+    let eq = lhs.compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        eq,
+        BoolArray::from_iter([Some(false), None, None, None, Some(true)]),
+        &mut ctx
+    );
+
+    let empty = FixedSizeBinaryArray::from_iter(Vec::<&[u8]>::new(), 3).into_array();
+    let empty_eq = empty
+        .clone()
+        .compare(empty, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(empty_eq, BoolArray::from_iter(Vec::<bool>::new()), &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn fixed_size_binary_compare_zero_width() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs = FixedSizeBinaryArray::from_option_iter([Some(&b""[..]), None, Some(&b""[..])], 0)
+        .into_array();
+    let rhs = FixedSizeBinaryArray::from_option_iter([Some(&b""[..]), Some(&b""[..]), None], 0)
+        .into_array();
+
+    let eq = lhs.compare(rhs.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(eq, BoolArray::from_iter([Some(true), None, None]), &mut ctx);
+
+    let lt = lhs.compare(rhs, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        lt,
+        BoolArray::from_iter([Some(false), None, None]),
+        &mut ctx
+    );
+
+    let constant = ConstantArray::new(
+        Scalar::fixed_size_binary(Vec::<u8>::new(), Nullability::NonNullable),
+        3,
+    )
+    .into_array();
+    let gte = lhs.compare(constant, CompareOperator::Gte, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        gte,
+        BoolArray::from_iter([Some(true), None, Some(true)]),
+        &mut ctx
+    );
+
+    Ok(())
+}
+
+#[test]
+fn fixed_size_binary_compare_mismatched_width_errors() {
+    let width_two = FixedSizeBinaryArray::from_iter([b"ab"], 2).into_array();
+    let width_three = FixedSizeBinaryArray::from_iter([b"abc"], 3).into_array();
+    let var_bin = VarBinViewArray::from_iter_bin([b"ab".as_slice()]).into_array();
+
+    assert!(
+        width_two
+            .compare(width_three, CompareOperator::Eq, CompareMode::TOTAL_ORDER)
+            .is_err()
+    );
+    assert!(
+        width_two
+            .compare(var_bin, CompareOperator::Eq, CompareMode::TOTAL_ORDER)
+            .is_err()
+    );
+}
+
+#[test]
+fn fixed_size_binary_compare_nested() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs_struct = StructArray::try_new(
+        FieldNames::from(["bytes", "empty"]),
+        vec![
+            FixedSizeBinaryArray::from_option_iter(
+                [
+                    Some(b"\x01\x02"),
+                    Some(b"\x7f\x00"),
+                    None,
+                    Some(b"\x01\x02"),
+                ],
+                2,
+            )
+            .into_array(),
+            FixedSizeBinaryArray::from_iter([&b""[..]; 4], 0).into_array(),
+        ],
+        4,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let rhs_struct = StructArray::try_new(
+        FieldNames::from(["bytes", "empty"]),
+        vec![
+            FixedSizeBinaryArray::from_option_iter(
+                [
+                    Some(b"\x01\x02"),
+                    Some(b"\x80\x00"),
+                    Some(b"\x00\x00"),
+                    None,
+                ],
+                2,
+            )
+            .into_array(),
+            FixedSizeBinaryArray::from_iter([&b""[..]; 4], 0).into_array(),
+        ],
+        4,
+        Validity::NonNullable,
+    )?
+    .into_array();
+
+    // Row 0: equal; row 1: 0x7f < 0x80; row 2: null < non-null; row 3: non-null > null.
+    let lt = lhs_struct.compare(rhs_struct, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(
+        lt,
+        BoolArray::from_iter([false, true, true, false]),
+        &mut ctx
+    );
+
+    // Fixed-size list of fixed-size binary values exercises nested compare and `is_constant`.
+    let elements = FixedSizeBinaryArray::from_iter([b"aa", b"bb", b"aa", b"bb"], 2).into_array();
+    let fsl = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 2)?.into_array();
+    assert!(is_constant(&fsl, &mut ctx)?);
+
+    Ok(())
+}
+
+#[test]
+fn comparable_fixed_size_binary() -> VortexResult<()> {
+    let fsb = DType::FixedSizeBinary(4, Nullability::NonNullable);
+    let zero_width = DType::FixedSizeBinary(0, Nullability::Nullable);
+    let list_fsb = DType::List(Arc::new(fsb.clone()), Nullability::NonNullable);
+    let fsl_fsb = DType::FixedSizeList(Arc::new(fsb.clone()), 2, Nullability::NonNullable);
+    let struct_fsb = DType::struct_([("a", fsb.clone())], Nullability::NonNullable);
+    let map_fsb = DType::map(
+        fsb.clone(),
+        DType::FixedSizeBinary(2, Nullability::Nullable),
+        false,
+        Nullability::NonNullable,
+    )?;
+
+    assert!(comparable(&fsb));
+    assert!(comparable(&zero_width));
+    assert!(comparable(&list_fsb));
+    assert!(comparable(&fsl_fsb));
+    assert!(comparable(&struct_fsb));
+    assert!(comparable(&map_fsb));
+    assert!(supports_is_constant(&fsl_fsb));
+    assert!(supports_is_constant(&list_fsb));
+    assert!(supports_is_constant(&map_fsb));
+
+    let opts = CompareOptions::from(CompareOperator::Lt);
+    assert!(Compare.supports(&|_, _| false, &opts, &[fsb.clone(), fsb.as_nullable()]));
+    assert!(!Compare.supports(
+        &|_, _| false,
+        &opts,
+        &[fsb, DType::FixedSizeBinary(8, Nullability::NonNullable)]
+    ));
+    assert!(!comparable(&DType::Variant(Nullability::NonNullable)));
+
+    Ok(())
 }

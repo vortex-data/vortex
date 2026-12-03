@@ -15,8 +15,10 @@ use crate::array::ArrayView;
 use crate::array::VTable;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
+use crate::arrays::Extension;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::dict::DictArraySlotsExt;
+use crate::block::MAX_UNFUSED_LEN;
 use crate::kernel::ExecuteParentKernel;
 use crate::matcher::Matcher;
 use crate::optimizer::rules::ArrayParentReduceRule;
@@ -201,6 +203,12 @@ where
         if let Some(result) = short_circuit::<V>(array, &codes) {
             return Ok(Some(result));
         }
+        // Dict::execute handles this lookup at the root. Leaving the dictionary intact lets
+        // a waiting spine parent consume the lookup block by block.
+        if parent.len() > MAX_UNFUSED_LEN && super::block::can_source(parent.codes(), array.array())
+        {
+            return Ok(None);
+        }
         let result = <V as TakeExecute>::take(array, &codes, ctx)?;
         if let Some(taken) = &result {
             propagate_take_stats(array.array(), taken, &codes)?;
@@ -263,12 +271,16 @@ impl ExecuteParentKernel<Constant> for DictConstantCodesKernel {
             return Ok(None);
         }
         let value = match array.scalar().as_primitive().as_::<usize>() {
-            Some(code) => parent
-                .values()
-                .execute_scalar(code, ctx)?
-                .cast(parent.dtype())?,
+            Some(code) => match parent.values().execute_scalar(code, ctx) {
+                Ok(scalar) => scalar.cast(parent.dtype())?,
+                // Invalid extension values must not prevent storage access or structural
+                // operations.
+                Err(_) if parent.values().is::<Extension>() => return Ok(None),
+                Err(err) => return Err(err),
+            },
             None => Scalar::null(parent.dtype().as_nullable()),
         };
+
         Ok(Some(ConstantArray::new(value, parent.len()).into_array()))
     }
 }

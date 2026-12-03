@@ -34,3 +34,4 @@ hegeltest = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-arrow = { workspace = true, features = ["_test-harness-hegel"] }
+vortex-temporal = { workspace = true }

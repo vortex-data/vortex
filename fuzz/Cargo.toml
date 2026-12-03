@@ -85,6 +85,7 @@ vortex-cuda = { workspace = true, optional = true }
 
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [lints]
 workspace = true
@@ -130,6 +131,22 @@ bench = false
 doc = false
 name = "file_session"
 path = "fuzz_targets/file_session.rs"
+test = false
+required-features = ["native"]
+
+[[bin]]
+bench = false
+doc = false
+name = "file_scan_expr"
+path = "fuzz_targets/file_scan_expr.rs"
+test = false
+required-features = ["native"]
+
+[[bin]]
+bench = false
+doc = false
+name = "file_scan_expr_v2"
+path = "fuzz_targets/file_scan_expr_v2.rs"
 test = false
 required-features = ["native"]
 

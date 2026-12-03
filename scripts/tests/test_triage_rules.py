@@ -26,8 +26,11 @@ def assess(target, verdict=None) -> Any:
 @pytest.mark.parametrize(
     ("target", "category"),
     [
-        # The fuzzer label wins, even on an issue that a bot opened.
-        (item(author="fuzz-bot", author_bot=True, labels=["fuzzer"]), Category.FUZZER),
+        # Fuzzer issues are never tracked, even when they also carry `bug` or an external comment.
+        (item(author="fuzz-bot", author_bot=True, labels=["bug", "fuzzer"]), None),
+        (item(author=TEAMMATE, labels=["bug", "fuzzer"]), None),
+        (item(labels=["bug", "fuzzer"]), None),
+        (item(author=TEAMMATE, labels=["fuzzer"], events=[event(ago(days=1))]), None),
         (item(author="renovate", author_bot=True), None),
         # A bug that a teammate or a bot opened is tracked, but another team or bot issue is not.
         (item(author=TEAMMATE, labels=["bug"]), Category.INTERNAL_BUG),
@@ -43,7 +46,6 @@ def assess(target, verdict=None) -> Any:
             item(kind="pr", author=TEAMMATE, events=[event(ago(days=1), kind="review", state="COMMENTED")]),
             Category.EXTERNAL_COMMENT,
         ),
-        # Only an issue can be a fuzzer issue.
         (item(kind="pr", author=TEAMMATE, labels=["fuzzer"]), None),
     ],
 )
@@ -51,12 +53,9 @@ def test_categorize(target, category):
     assert rules.categorize(target) == category
 
 
-def test_fuzzer_issues_always_wait_on_vortex():
-    target = item(author="fuzz-bot", author_bot=True, labels=["fuzzer"], created=ago(days=3))
-    result = assess(target)
-    assert (result.owes, result.tier, result.owed_since) == (Owes.VORTEX, Tier.HIGH, NOW - timedelta(days=3))
-    verdict = rules.Verdict(Owes.CONTRIBUTOR, "no", ago(days=1), NOW)
-    assert not assess(target, verdict).from_claude
+def test_fuzzer_issues_are_not_assessed():
+    target = item(author="fuzz-bot", author_bot=True, labels=["bug", "fuzzer"], created=ago(days=3))
+    assert rules.assess(target, NOW) is None
 
 
 def test_new_item_waits_on_vortex_since_it_opened():

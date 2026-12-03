@@ -20,7 +20,6 @@ use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::session::ArraySessionExt;
 use vortex_compute::lane_kernels::for_each_mask_word;
 use vortex_mask::MaskValues;
@@ -115,13 +114,7 @@ pub(crate) fn sample_valid_values<T: Copy>(
 
 /// Initialize ALP encoding in the given session.
 pub fn initialize(session: &VortexSession) {
-    // If we're using the experimental Patched encoding, register a shim
-    // for ALP with interior patches to decode as Patched array.
-    if use_experimental_patches() {
-        session.arrays().register(ALPPatchedPlugin);
-    } else {
-        session.arrays().register(ALP);
-    }
+    session.arrays().register(ALP);
     session.arrays().register(ALPRD);
     alp::initialize(session);
     alp_rd::initialize(session);

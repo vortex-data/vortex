@@ -11,6 +11,9 @@ These rules apply to array plugins, layouts, and any other serialized component 
 children. Apply them before a format leaves the [unstable edition](editions.md#unstable): after it
 is frozen, the contract can no longer change.
 
+For array encodings, choose which data types a reader must support under each ID. See
+[Data type families and array wire IDs](array-wire-ids.md).
+
 ## Locating children
 
 The position of every child must follow from the metadata and data type alone:

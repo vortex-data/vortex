@@ -23,6 +23,7 @@ use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr as pb;
 use vortex_array::proto::expr::variant_path_element;
 use vortex_array::scalar::DecimalValue;
@@ -37,7 +38,7 @@ use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::display::ExprDisplay;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
@@ -50,7 +51,7 @@ use crate::variant_pack::VariantPack;
 
 /// Registers [`VariantGet`] and its kernels.
 pub(crate) fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(VariantGet);
+    session.register_scalar_fn(VariantGet);
     lazy::initialize(session);
     variant::initialize(session);
 }
@@ -149,6 +150,10 @@ impl ScalarFnVTable for VariantGet {
         Ok(options
             .dtype()
             .map_or(DType::Variant(Nullability::Nullable), DType::as_nullable))
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        matches!(args, [DType::Variant(_)]) && options.dtype().is_none_or(has_row_builder)
     }
 
     fn execute(
@@ -539,6 +544,25 @@ fn variant_path_scalar(
     }
 
     Ok(variant_payload(current))
+}
+
+// Whether `builder_with_capacity_in` can build `dtype`, which `execute` appends requested values
+// to: it panics on FixedSizeBinary and Union, at any depth.
+fn has_row_builder(dtype: &DType) -> bool {
+    match dtype {
+        DType::FixedSizeBinary(..) | DType::Union(..) => false,
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => has_row_builder(element),
+        DType::Map(map, _) => has_row_builder(&map.entries_dtype()),
+        DType::Struct(fields, _) => fields.fields().all(|field| has_row_builder(&field)),
+        DType::Extension(ext) => has_row_builder(ext.storage_dtype()),
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_)
+        | DType::Variant(_) => true,
+    }
 }
 
 fn variant_payload(scalar: Scalar) -> Option<Scalar> {

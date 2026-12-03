@@ -20,7 +20,6 @@ use vortex_array::ExecutionResult;
 use vortex_array::IntoArray;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::block::BlockOp;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -37,9 +36,11 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
+use vortex_temporal::arrays::TemporalArray;
 
 use crate::TemporalParts;
 use crate::block::days_block_op;
+use crate::block::time_block_op;
 use crate::canonical::decode_to_temporal;
 use crate::split_temporal;
 
@@ -135,6 +136,20 @@ impl VTable for DateTimeParts {
     }
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
+        // With a single day and one constant time component, only one column needs decoding.
+        // Its validity is also the result's, since both constants are non-null.
+        let array = if array.days().as_constant().is_some_and(|day| !day.is_null()) {
+            if array.seconds().as_constant().is_some() {
+                require_spine!(array, array.subseconds(), DateTimePartsSlots::SUBSECONDS => AnyColumnar)
+            } else if array.subseconds().as_constant().is_some() {
+                require_spine!(array, array.seconds(), DateTimePartsSlots::SECONDS => AnyColumnar)
+            } else {
+                array
+            }
+        } else {
+            array
+        };
+
         // Seconds and subseconds are often constant, so they stay constant to keep the decode
         // fast path.
         let array =
@@ -162,15 +177,29 @@ impl VTable for DateTimeParts {
         child_dtype: &DType,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Box<dyn BlockOp>>> {
-        if slot_idx != DateTimePartsSlots::DAYS {
-            return Ok(None);
-        }
-        Ok(days_block_op(
-            array.dtype(),
-            child_dtype,
-            array.seconds(),
-            array.subseconds(),
-        ))
+        Ok(match slot_idx {
+            DateTimePartsSlots::DAYS => days_block_op(
+                array.dtype(),
+                child_dtype,
+                array.seconds(),
+                array.subseconds(),
+            ),
+            DateTimePartsSlots::SECONDS => time_block_op(
+                array.dtype(),
+                child_dtype,
+                array.days(),
+                array.subseconds(),
+                true,
+            ),
+            DateTimePartsSlots::SUBSECONDS => time_block_op(
+                array.dtype(),
+                child_dtype,
+                array.days(),
+                array.seconds(),
+                false,
+            ),
+            _ => None,
+        })
     }
 }
 

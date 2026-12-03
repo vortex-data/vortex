@@ -26,6 +26,7 @@ use crate::dtype::DType;
 use crate::dtype::FieldName;
 use crate::executor::DonePredicate;
 use crate::expr::BoundExpression;
+use crate::kernel::SupportsFn;
 use crate::matcher::Matcher;
 use crate::scalar::Scalar;
 use crate::scalar_fn::ScalarFnId;
@@ -159,10 +160,18 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     /// Returns whether this function's own [`execute`](Self::execute) handles arguments of these
     /// dtypes, beside what its execute-parent kernels declare.
     ///
-    /// Register it with
-    /// [`ArrayKernels::register_scalar_fn_supports`](crate::optimizer::kernels::ArrayKernels::register_scalar_fn_supports),
-    /// which puts it in the session's one map of support declarations.
-    fn supports(&self, _options: &Self::Options, _args: &[DType]) -> bool {
+    /// [`ArrayKernels::register_scalar_fn`](crate::optimizer::kernels::ArrayKernels::register_scalar_fn)
+    /// registers it together with the function's execution, in the session's one map of support
+    /// declarations.
+    ///
+    /// `supports` asks the same declarations about nested calls, such as a cast of each argument
+    /// or a function applied to the elements of a list.
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        _args: &[DType],
+    ) -> bool {
         false
     }
 
