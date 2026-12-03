@@ -25,7 +25,6 @@ use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::list_contains::ListContainsOptions;
 use vortex::functions::merge::DuplicateHandling;
-use vortex::functions::replace_time_zone::ReplaceTimeZoneOptions;
 use vortex::functions::variant_get::VariantPath;
 use vortex::functions::variant_get::VariantPathElement;
 use vortex::proto::expr as pb;
@@ -36,6 +35,7 @@ use vortex::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::scalar_fn::builtin::operators::CompareMode;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex::scalar_fn::builtin::operators::FloatOrder;
+use vortex::temporal::replace_time_zone::ReplaceTimeZoneOptions;
 
 use crate::dtype::PyDType;
 use crate::error::PyVortexResult;

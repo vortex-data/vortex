@@ -4,22 +4,26 @@
 use std::sync::LazyLock;
 
 use rstest::rstest;
+use vortex_array::ArrayEq;
+use vortex_array::EqMode;
+use vortex_array::IntoArray;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::assert_arrays_eq;
+use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
 use vortex_session::VortexSession;
 
-use crate::EqMode;
-use crate::IntoArray;
-use crate::VortexSessionExecute;
-use crate::arrays::PrimitiveArray;
-use crate::arrays::datetime::TemporalData;
-use crate::assert_arrays_eq;
-use crate::extension::datetime::TemporalMetadata;
-use crate::extension::datetime::TimeUnit;
-use crate::hash::ArrayEq;
-use crate::validity::Validity;
+use crate::arrays::TemporalData;
+use crate::datetime::TemporalMetadata;
+use crate::datetime::TimeUnit;
 
-static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    crate::initialize(&session);
+    session
+});
 
 macro_rules! test_temporal_roundtrip {
     ($prim:ty, $constructor:expr, $unit:expr) => {{

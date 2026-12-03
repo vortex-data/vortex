@@ -11042,6 +11042,7 @@ dependencies = [
  "mimalloc",
  "parquet 60.2.0",
  "rand 0.10.4",
+ "rstest",
  "serde_json",
  "tokio",
  "tracing",
@@ -11075,6 +11076,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
+ "vortex-temporal",
  "vortex-utils",
  "vortex-uuid",
  "vortex-zigzag",
@@ -11098,6 +11100,7 @@ dependencies = [
  "rstest",
  "vortex-array",
  "vortex-buffer",
+ "vortex-compute",
  "vortex-error",
  "vortex-fastlanes",
  "vortex-functions",
@@ -11129,7 +11132,6 @@ dependencies = [
  "insta",
  "inventory",
  "itertools 0.14.0",
- "jiff 1.0.3",
  "mimalloc",
  "num-traits",
  "num_enum",
@@ -11207,6 +11209,7 @@ dependencies = [
  "vortex-onpair",
  "vortex-scan",
  "vortex-session",
+ "vortex-temporal",
  "vortex-zstd",
 ]
 
@@ -11315,6 +11318,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
+ "vortex-temporal",
  "vortex-utils",
  "vortex-zigzag",
  "vortex-zstd",
@@ -11411,6 +11415,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -11431,6 +11436,7 @@ dependencies = [
  "vortex-error",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
  "vortex-utils",
 ]
 
@@ -11594,6 +11600,7 @@ dependencies = [
  "vortex-mask",
  "vortex-session",
  "vortex-sparse",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -11822,6 +11829,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
+ "vortex-temporal",
  "vortex-tensor",
  "vortex-utils",
  "vortex-zigzag",
@@ -11859,7 +11867,6 @@ dependencies = [
  "hegeltest",
  "insta",
  "itertools 0.14.0",
- "jiff 1.0.3",
  "memchr",
  "mimalloc",
  "num-traits",
@@ -11878,6 +11885,7 @@ dependencies = [
  "vortex-expr",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
  "vortex-utils",
 ]
 
@@ -11916,6 +11924,7 @@ dependencies = [
  "vortex-row",
  "vortex-session",
  "vortex-spatial",
+ "vortex-temporal",
  "vortex-tensor",
  "vortex-utils",
  "vortex-uuid",
@@ -12076,6 +12085,7 @@ dependencies = [
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
+ "vortex-temporal",
  "vortex-utils",
  "vortex-zstd",
 ]
@@ -12164,6 +12174,7 @@ dependencies = [
  "vortex-layout",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
  "vortex-uuid",
 ]
 
@@ -12253,6 +12264,7 @@ dependencies = [
  "vortex-error",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -12335,6 +12347,7 @@ dependencies = [
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -12411,6 +12424,27 @@ dependencies = [
  "vortex-layout",
  "vortex-session",
  "vortex-utils",
+]
+
+[[package]]
+name = "vortex-temporal"
+version = "0.1.0"
+dependencies = [
+ "codspeed-divan-compat",
+ "hegeltest",
+ "jiff 1.0.3",
+ "mimalloc",
+ "num_enum",
+ "prost 0.14.6",
+ "rstest",
+ "serde",
+ "serde_json",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-mask",
+ "vortex-session",
 ]
 
 [[package]]
@@ -12510,6 +12544,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]

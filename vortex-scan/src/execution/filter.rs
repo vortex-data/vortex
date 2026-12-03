@@ -66,11 +66,12 @@ pub struct FilterPlans {
     conjuncts: Vec<Conjunct>,
 }
 
-/// One conjunct of a filter: its plan, its pruning plan, and what is known of its dynamic values.
+/// One conjunct of a filter: its plan, its pruning plans, and what is known of its dynamic values.
 struct Conjunct {
     predicate: PlanRef,
-    /// A metadata-only pruning plan, where the conjunct has one.
-    pruning: Option<PlanRef>,
+    /// The metadata-only pruning plans of the original conjuncts grouped into this one, for those
+    /// that have one.
+    pruning: Vec<PlanRef>,
     /// Set when the conjunct contains dynamic expressions.
     dynamic: Option<DynamicConjunct>,
 }
@@ -128,19 +129,22 @@ impl FilterPlans {
                     plan_row_idx_expression(expr.clone(), root.clone(), session)?,
                     session,
                 )?;
-                let pruning = expr
-                    .falsify(session)?
-                    .map(|pruning| {
-                        optimize(
-                            plan_row_idx_expression(pruning, root.clone(), session)?,
-                            session,
-                        )
-                    })
-                    .transpose()?;
-                let pruning = match pruning {
-                    Some(plan) if metadata_only(&plan)? => Some(plan),
-                    _ => None,
-                };
+                // Pruning runs per original conjunct rather than per unit: a unit is false
+                // wherever any member is, and a member's metadata-only plan must not be lost to a
+                // sibling's.
+                let mut pruning = Vec::new();
+                for member in expression.members(idx) {
+                    let Some(falsified) = member.falsify(session)? else {
+                        continue;
+                    };
+                    let plan = optimize(
+                        plan_row_idx_expression(falsified, root.clone(), session)?,
+                        session,
+                    )?;
+                    if metadata_only(&plan)? {
+                        pruning.push(plan);
+                    }
+                }
                 Ok(Conjunct {
                     predicate,
                     pruning,
@@ -185,9 +189,7 @@ impl FilterPlans {
     /// The pruning plans of every conjunct that has one.
     #[cfg(test)]
     pub(crate) fn pruning(&self) -> impl Iterator<Item = &PlanRef> {
-        self.conjuncts
-            .iter()
-            .filter_map(|conjunct| conjunct.pruning.as_ref())
+        self.conjuncts.iter().flat_map(|conjunct| &conjunct.pruning)
     }
 
     /// The pruning plans worth running once before a scan of `rows` rows is cut into chunks.
@@ -210,7 +212,7 @@ impl FilterPlans {
                 conjunct.dynamic.is_none()
                     || !(small || skip_unselective_dynamic && self.is_unselective(*idx))
             })
-            .filter_map(|(_, conjunct)| conjunct.pruning.as_ref())
+            .flat_map(|(_, conjunct)| &conjunct.pruning)
     }
 
     /// The pruning plans of the dynamic conjuncts whose values changed since `versions`, from
@@ -229,7 +231,7 @@ impl FilterPlans {
                     && self.dynamic_version(*idx) != versions[*idx]
                     && !(skip_unselective_dynamic && self.is_unselective(*idx))
             })
-            .filter_map(|(_, conjunct)| conjunct.pruning.clone())
+            .flat_map(|(_, conjunct)| conjunct.pruning.iter().cloned())
             .collect()
     }
 
@@ -237,7 +239,7 @@ impl FilterPlans {
     pub(crate) fn has_dynamic_pruning(&self) -> bool {
         self.conjuncts
             .iter()
-            .any(|conjunct| conjunct.dynamic.is_some() && conjunct.pruning.is_some())
+            .any(|conjunct| conjunct.dynamic.is_some() && !conjunct.pruning.is_empty())
     }
 }
 

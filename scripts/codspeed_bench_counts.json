@@ -28,7 +28,7 @@
     "chunked_fsl_canonicalize": 6,
     "chunked_nested_canonicalize": 10,
     "compare": 9,
-    "compare_sorted": 3,
+    "compare_sorted": 2,
     "copy_to_canonical_width": 0,
     "dict_compare": 16,
     "dict_compress": 31,
@@ -215,6 +215,9 @@
     "cosine_similarity": 9,
     "inner_product": 6,
     "l2_norm": 6
+  },
+  "vortex-temporal": {
+    "timestamp_compare": 1
   },
   "vortex-zigzag": {
     "zigzag_decode": 1

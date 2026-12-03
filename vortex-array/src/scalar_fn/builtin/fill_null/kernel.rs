@@ -237,8 +237,7 @@ mod tests {
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::PType;
     use crate::dtype::UnionVariants;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::TimeUnit;
+    use crate::extension::tests::extension_dtype;
     use crate::optimizer::kernels::ArrayKernelsExt;
     use crate::optimizer::kernels::KernelSession;
     use crate::scalar_fn::EmptyOptions;
@@ -256,8 +255,11 @@ mod tests {
         DType::Decimal(DecimalDType::new(10, 2), nullability)
     }
 
-    fn date(nullability: Nullability) -> DType {
-        DType::Extension(Date::new(TimeUnit::Days, nullability).erased())
+    fn extension(nullability: Nullability) -> DType {
+        DType::Extension(
+            extension_dtype(vec![0], DType::Primitive(PType::I64, nullability))
+                .expect("build generic extension dtype"),
+        )
     }
 
     fn union() -> DType {
@@ -278,12 +280,12 @@ mod tests {
     #[case::utf8(vec![DType::Utf8(Nullable), DType::Utf8(NonNullable)], true)]
     #[case::decimal(vec![decimal(Nullable), decimal(NonNullable)], true)]
     #[case::bool(vec![DType::Bool(Nullable), DType::Bool(NonNullable)], true)]
-    #[case::date(vec![date(Nullable), date(NonNullable)], true)]
+    #[case::extension(vec![extension(Nullable), extension(NonNullable)], true)]
     #[case::null(vec![DType::Null, DType::Null], false)]
     #[case::union(vec![union(), union()], false)]
     #[case::variant(vec![DType::Variant(Nullable), DType::Variant(NonNullable)], false)]
     #[case::base_type_mismatch(vec![int(Nullable), DType::Primitive(PType::I64, NonNullable)], false)]
-    #[case::date_with_storage_fill(vec![date(Nullable), int(NonNullable)], false)]
+    #[case::extension_with_storage_fill(vec![extension(Nullable), int(NonNullable)], false)]
     #[case::struct_without_functions(vec![struct_(Nullable), struct_(NonNullable)], false)]
     #[case::wrong_arity(vec![int(Nullable)], false)]
     fn fill_null_supports(#[case] args: Vec<DType>, #[case] supported: bool) {
