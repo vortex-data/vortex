@@ -37,8 +37,8 @@ async fn test_filter_with_schema_evolution(
 ) -> anyhow::Result<()> {
     let ctx = TestSessionContext::new_with_factory(Arc::new(
         VortexFormatFactory::new().with_options(VortexTableOptions {
-            projection_pushdown,
             scan_v2,
+            projection_pushdown,
             ..Default::default()
         }),
     ));
@@ -108,8 +108,8 @@ async fn test_filter_schema_evolution_order(
 ) -> anyhow::Result<()> {
     let ctx = TestSessionContext::new_with_factory(Arc::new(
         VortexFormatFactory::new().with_options(VortexTableOptions {
-            projection_pushdown,
             scan_v2,
+            projection_pushdown,
             ..Default::default()
         }),
     ));
