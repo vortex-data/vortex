@@ -1247,7 +1247,7 @@ mod tests {
         assert_eq!(partial_bytes.as_ptr(), value_bytes.as_ptr());
         let shared_stats = AggregateStats::new(vec![rebuilt.clone()]);
         let inexact_payload = match shared_stats.to_stats_set().get(stat) {
-            Precision::Inexact(payload) => payload.clone(),
+            Precision::Inexact(payload) => payload,
             Precision::Exact(_) => vortex_panic!("truncated bounded stat should be inexact"),
             Precision::Absent => vortex_panic!("bounded stat should have a value"),
         };
