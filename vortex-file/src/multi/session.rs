@@ -180,6 +180,7 @@ mod tests {
             session.footer_cache.weighted_size(),
             u64::try_from(footer_bytes + "key".len() + "value".len())?
         );
+
         Ok(())
     }
 
