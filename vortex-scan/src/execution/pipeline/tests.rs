@@ -774,9 +774,9 @@ fn varbin_values(len: usize, dtype: DType) -> ArrayRef {
     .into_array()
 }
 
-/// Every dictionary batch carries the kept values bare, in their own encoding, registered with
-/// the value cache's canonical slots, so later scans sharing the cache reuse the same values and
-/// whatever needs them canonical decodes them once between those scans.
+/// A sparse string take carries the kept values bare, in their own encoding, so the take kernel
+/// decodes only the rows it takes. A dense take carries the values decoded once in the value
+/// cache's canonical slots, which every later batch and scan sharing the cache reuses.
 #[test]
 fn dict_batches_share_registered_values() -> VortexResult<()> {
     let store = Store::default();
@@ -790,13 +790,9 @@ fn dict_batches_share_registered_values() -> VortexResult<()> {
     );
     let cache = ValueCache::default();
     let slots = cache.canonical_slots().clone();
-    let ctx = || {
-        SESSION
-            .create_execution_ctx()
-            .with_canonical_slots(slots.clone())
-    };
 
-    let first = run_with_values(
+    // 4 codes * 16 < 1024 values: sparse.
+    let sparse = run_with_values(
         &store,
         &plan,
         0..4,
@@ -804,17 +800,37 @@ fn dict_batches_share_registered_values() -> VortexResult<()> {
         cache.clone(),
         delivery(Delivery::Fifo),
     )?;
-    assert_eq!(reads(&first.events), 2);
-    let first_values = first.arrays[0].as_::<Dict>().values().clone();
-    assert!(first_values.is::<VarBin>());
-    assert!(slots.is_registered(&first_values));
+    assert_eq!(reads(&sparse.events), 2);
+    let registered = sparse.arrays[0].as_::<Dict>().values().clone();
+    assert!(registered.is::<VarBin>());
+    assert!(slots.is_registered(&registered));
+    // The dictionary's take kernel gathers from the encoded values and leaves the slot empty.
+    let mut ctx = SESSION
+        .create_execution_ctx()
+        .with_canonical_slots(slots.clone());
+    sparse.arrays[0].clone().execute::<Canonical>(&mut ctx)?;
+    assert!(slots.get(&registered).is_none());
 
-    // A parent kernel over the values' own encoding runs before their slot is used: the
-    // dictionary's take kernel gathers from the encoded values and leaves the slot empty.
-    first.arrays[0].clone().execute::<Canonical>(&mut ctx())?;
-    assert!(slots.get(&first_values).is_none());
+    // 64 codes * 16 == 1024 values: dense, so the values are decoded into their slot.
+    let dense = run_with_values(
+        &store,
+        &plan,
+        4..68,
+        Mask::new_true(64),
+        cache.clone(),
+        delivery(Delivery::Fifo),
+    )?;
+    assert_eq!(reads(&dense.events), 1, "only the codes are read again");
+    let canonical = slots
+        .get(&registered)
+        .vortex_expect("the dense take decodes the values into their slot");
+    assert!(ArrayRef::ptr_eq(
+        dense.arrays[0].as_::<Dict>().values(),
+        &canonical
+    ));
 
-    let second = run_with_values(
+    // A later dense scan sharing the cache reuses the decoded values.
+    let again = run_with_values(
         &store,
         &plan,
         4..68,
@@ -822,15 +838,10 @@ fn dict_batches_share_registered_values() -> VortexResult<()> {
         cache,
         delivery(Delivery::Fifo),
     )?;
-    assert_eq!(reads(&second.events), 1, "only the codes are read again");
-    let second_values = second.arrays[0].as_::<Dict>().values().clone();
-    assert!(ArrayRef::ptr_eq(&first_values, &second_values));
-
-    // Decoding the values themselves, as an engine exporting a dictionary does, fills the slot
-    // once for every split.
-    let decoded = ArrayRef::from(first_values.execute::<Canonical>(&mut ctx())?);
-    let again = ArrayRef::from(second_values.execute::<Canonical>(&mut ctx())?);
-    assert!(ArrayRef::ptr_eq(&decoded, &again));
+    assert!(ArrayRef::ptr_eq(
+        again.arrays[0].as_::<Dict>().values(),
+        &canonical
+    ));
 
     // Empty selection on a dictionary reads nothing and emits no batches.
     let empty_run = run_with_values(
@@ -849,8 +860,8 @@ fn dict_batches_share_registered_values() -> VortexResult<()> {
         dtype,
     )
     .into_array();
-    let mut combined = first.arrays;
-    combined.extend(second.arrays);
+    let mut combined = sparse.arrays;
+    combined.extend(dense.arrays);
     assert_view(&expected, &(0..68), &Mask::new_true(68), combined)
 }
 
