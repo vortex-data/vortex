@@ -12047,6 +12047,7 @@ dependencies = [
  "flatbuffers",
  "futures",
  "goldenfile",
+ "hegeltest",
  "insta",
  "itertools 0.14.0",
  "mimalloc",
