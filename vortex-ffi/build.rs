@@ -9,6 +9,8 @@ use std::process::Command;
 use std::process::exit;
 
 use vortex_edition::EDITION_DECLARATIONS;
+use vortex_edition::declarations::DEFAULT_CORE_EDITION;
+use vortex_edition::declarations::DEFAULT_PREVIEW_EDITION;
 use vortex_edition::declarations::core;
 use vortex_edition::declarations::preview;
 
@@ -66,15 +68,15 @@ fn main() {
     for declaration in EDITION_DECLARATIONS {
         let id = declaration.edition.id;
         if id.family == core::FAMILY.name || id.family == preview::FAMILY.name {
-            writeln!(
-                header,
-                "#define VX_EDITION_{}_{:04}_{:02}_{} \"{id}\"",
-                id.family.to_ascii_uppercase(),
-                id.year,
-                id.month,
-                id.version
-            )
-            .unwrap();
+            let family = id.family.to_ascii_uppercase();
+            let name = format!(
+                "VX_EDITION_{family}_{:04}_{:02}_{}",
+                id.year, id.month, id.version
+            );
+            writeln!(header, "#define {name} \"{id}\"").unwrap();
+            if id == DEFAULT_CORE_EDITION || id == DEFAULT_PREVIEW_EDITION {
+                writeln!(header, "#define VX_EDITION_DEFAULT_{family} {name}").unwrap();
+            }
         }
     }
 
