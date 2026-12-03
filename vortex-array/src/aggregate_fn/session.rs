@@ -59,10 +59,6 @@ use crate::arrays::runend::compute::min_max::RunEndMinMaxKernel;
 use crate::arrays::runend::compute::sum::RunEndSumKernel;
 use crate::arrays::widen::compute::aggregate::WidenArrayAggregate;
 use crate::dtype::extension::ExtVTable;
-use crate::extension::datetime::Date;
-use crate::extension::datetime::Duration;
-use crate::extension::datetime::Time;
-use crate::extension::datetime::Timestamp;
 
 /// Session state for aggregate functions and encoding-specific aggregate kernels.
 ///
@@ -133,13 +129,6 @@ impl Default for AggregateFnSession {
         this.register(SumV2);
         this.register(UncompressedSizeInBytes);
 
-        // Temporal extension types compare like their integer storage, so comparison-based
-        // aggregates are pushed down into it.
-        this.register_storage_ordered(Date);
-        this.register_storage_ordered(Duration);
-        this.register_storage_ordered(Time);
-        this.register_storage_ordered(Timestamp);
-
         // Register the built-in aggregate kernels.
         this.register_aggregate_kernel(Chunked.id(), None::<AggregateFnId>, &ChunkedArrayAggregate);
         this.register_aggregate_kernel(Dict.id(), Some(MinMax.id()), &DictMinMaxKernel);
@@ -197,7 +186,7 @@ impl AggregateFnSession {
     /// extension type `ext`, through [`ExtensionStoragePushdown`].
     ///
     /// Only call this when comparing two values of `ext` is the same as comparing their storage,
-    /// as for the temporal types and for UUIDs, which are stored big-endian. See
+    /// as for types whose storage preserves their value ordering. See
     /// [`ExtensionStoragePushdown`] for how to check.
     pub fn register_storage_ordered<E: ExtVTable>(&self, ext: E) {
         self.register(ExtensionStoragePushdown::new(IsSorted, ext.clone()));

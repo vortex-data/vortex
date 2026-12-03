@@ -775,6 +775,10 @@ jobs:
           Crash File: `<crash file name>`
           https://github.com/<owner>/<repo>/actions/runs/<run>/artifacts/<id>
           ```
+
+          Only a pipeline run produces this artifact, so a crash found outside the pipeline
+          (for example, a local `cargo fuzz` run) cannot be fixed here. Please investigate
+          and fix it directly.
           EOF
             )
           elif [ "$CRASH_REPRODUCED" = false ]; then

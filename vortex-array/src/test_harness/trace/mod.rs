@@ -665,6 +665,16 @@ pub(crate) fn record_execute_slot(
     });
 }
 
+/// A shared slot child that this execution already executed, reused instead of executing it again.
+pub(crate) fn record_execute_slot_cached(slot_idx: usize, parent: &ArrayRef, cached: &ArrayRef) {
+    record(TraceEvent::SlotTransition {
+        step: "ExecuteSlotCached",
+        slot_idx,
+        parent: ArraySummary::new(parent),
+        child: ArraySummary::new(cached),
+    });
+}
+
 pub(crate) fn record_fuse_start(array: &ArrayRef) {
     record(TraceEvent::FuseStart {
         array: ArraySummary::new(array),

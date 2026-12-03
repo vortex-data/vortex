@@ -12,16 +12,6 @@ use prost::Message;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
-use vortex_array::extension::datetime::AnyTemporal;
-use vortex_array::extension::datetime::Date;
-use vortex_array::extension::datetime::Duration;
-use vortex_array::extension::datetime::TemporalMetadata;
-use vortex_array::extension::datetime::TemporalRounding;
-use vortex_array::extension::datetime::Time;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
-use vortex_array::extension::datetime::check_time_of_day;
-use vortex_array::extension::datetime::map_counts;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr as pb;
 use vortex_array::proto::expr::change_time_unit_opts::Rounding as PbRounding;
@@ -37,6 +27,17 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+
+use crate::datetime::AnyTemporal;
+use crate::datetime::Date;
+use crate::datetime::Duration;
+use crate::datetime::TemporalMetadata;
+use crate::datetime::TemporalRounding;
+use crate::datetime::Time;
+use crate::datetime::TimeUnit;
+use crate::datetime::Timestamp;
+use crate::datetime::check_time_of_day;
+use crate::datetime::map_counts;
 
 /// Options for [`ChangeTimeUnit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -219,12 +220,6 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDTypeRef;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::Duration;
-    use vortex_array::extension::datetime::TemporalRounding;
-    use vortex_array::extension::datetime::Time;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::optimizer::kernels::ArrayKernelsExt;
     use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::test_harness::ExpectedOutcome;
@@ -241,9 +236,15 @@ mod tests {
 
     use super::ChangeTimeUnit;
     use super::ChangeTimeUnitOptions;
+    use crate::datetime::Date;
+    use crate::datetime::Duration;
+    use crate::datetime::TemporalRounding;
+    use crate::datetime::Time;
+    use crate::datetime::TimeUnit;
+    use crate::datetime::Timestamp;
     use crate::expr::change_time_unit;
-    use crate::tests::SESSION;
-    use crate::tests::primitive_array;
+    use crate::tests::common::SESSION;
+    use crate::tests::common::primitive_array;
 
     const NON_NULLABLE: Nullability = Nullability::NonNullable;
     const NANOS_PER_DAY: i128 = 86_400_000_000_000;
