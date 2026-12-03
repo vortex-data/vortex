@@ -7,9 +7,9 @@ use std::ops::Index;
 use std::sync::Arc;
 
 use itertools::Itertools;
-use vortex_utils::aliases::StringEscape;
 use vortex_utils::ProjectRetainedSize;
 use vortex_utils::RetainedSize;
+use vortex_utils::aliases::StringEscape;
 
 /// Field name reserved for a nullable struct's own validity when expressions over the struct
 /// are partitioned by field. Structs must not contain a field with this name.

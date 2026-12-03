@@ -149,9 +149,8 @@ impl MapDType {
             Nullability::NonNullable,
         )
     }
-}
 
-impl MapDType {
+    /// Returns the size of the Arc-owned map payload.
     pub(crate) fn projected_bytes() -> usize {
         size_of::<MapDTypeInner>()
     }

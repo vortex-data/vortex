@@ -16,14 +16,15 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
-use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::ProjectRetainedSize;
 use vortex_utils::RetainedSize;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::dtype::DType;
 use crate::dtype::FieldName;
 use crate::dtype::FieldNames;
 use crate::dtype::PType;
+use crate::dtype::footprint::visit_serialized_dtype;
 use crate::dtype::serde::flatbuffers::ViewedDType;
 
 /// DType of a struct's field, either owned or a pointer to an underlying flatbuffer.
@@ -121,6 +122,7 @@ impl FieldDType {
         self.inner.value()
     }
 
+    /// Returns an owned or cached dtype without parsing a lazy field.
     pub(crate) fn parsed(&self) -> Option<&DType> {
         match &self.inner {
             FieldDTypeInner::Owned(dtype) => Some(dtype),
@@ -155,11 +157,11 @@ impl ProjectRetainedSize for FieldDType {
             FieldDTypeInner::Owned(dtype) => dtype.visit_retained(size),
             FieldDTypeInner::View(view, lock) => {
                 size.visit_buffer(view.buffer().as_ref());
-                size.visit_arc(lock, |lock, size| {
-                    if let Some(dtype) = lock.get() {
+                size.visit_arc(lock, |_, size| {
+                    if let Some(dtype) = self.parsed() {
                         dtype.visit_retained(size);
                     } else {
-                        crate::dtype::footprint::visit_serialized_dtype(view.flatbuffer(), size);
+                        visit_serialized_dtype(view.flatbuffer(), size);
                     }
                 });
             }
@@ -299,15 +301,6 @@ impl StructFieldsInner {
     }
 }
 
-impl StructFields {
-    pub(crate) fn projected_bytes_for_fields(field_count: usize) -> usize {
-        size_of::<StructFieldsInner>()
-            .saturating_add(field_count.saturating_mul(size_of::<FieldDType>()))
-            .saturating_add(field_count.saturating_mul(size_of::<FieldName>()))
-            .saturating_add(field_count.saturating_mul(size_of::<(FieldName, usize)>()))
-    }
-}
-
 impl ProjectRetainedSize for StructFields {
     fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
         size.visit_arc(&self.0, |inner, size| {
@@ -419,6 +412,14 @@ impl StructFields {
             names,
             dtypes.into(),
         )))
+    }
+
+    /// Returns projected bytes for a struct-field owner with this many fields.
+    pub(crate) fn projected_bytes_for_fields(field_count: usize) -> usize {
+        size_of::<StructFieldsInner>()
+            .saturating_add(field_count.saturating_mul(size_of::<FieldDType>()))
+            .saturating_add(field_count.saturating_mul(size_of::<FieldName>()))
+            .saturating_add(field_count.saturating_mul(size_of::<(FieldName, usize)>()))
     }
 
     /// Get the names of the fields in the struct
@@ -590,12 +591,14 @@ where
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use std::sync::Arc;
 
     use insta::assert_snapshot;
     use itertools::Itertools;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_bail;
+    use vortex_session::VortexSession;
 
     use super::FieldDTypeInner;
     use crate::dtype::DType;
@@ -603,6 +606,8 @@ mod test {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::StructFields;
+    use crate::dtype::extension::ExtId;
+    use crate::dtype::extension::ForeignExtDType;
     use crate::dtype::test::SESSION;
     use crate::flatbuffers::FlatBuffer;
     use crate::flatbuffers::WriteFlatBufferExt;
@@ -699,6 +704,35 @@ mod test {
             panic!("field must parse to a struct");
         };
         assert!(Arc::ptr_eq(&first.0, &second.0));
+        Ok(())
+    }
+
+    #[test]
+    fn test_lazy_unknown_extension_projection_does_not_resolve_the_field() -> VortexResult<()> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "constructing a test extension ID"
+        )]
+        let id = ExtId::new("test.unknown-retained-size");
+        let extension = ForeignExtDType::from_parts(id, vec![1; 4096], DType::Null)?;
+        let dtype = DType::struct_(
+            [("unread", DType::Extension(extension))],
+            Nullability::NonNullable,
+        );
+        let buffer = dtype.write_flatbuffer_bytes()?;
+        let session = VortexSession::empty();
+        session.allow_unknown();
+        let parsed = DType::from_flatbuffer(buffer, &session)?;
+        let DType::Struct(fields, _) = &parsed else {
+            vortex_bail!("expected a struct dtype to parse as a struct, got {parsed}");
+        };
+        let field = &fields.0.dtypes[0];
+        assert!(field.parsed().is_none());
+
+        let estimate = parsed.projected_retained_bytes();
+
+        assert!(estimate > 4096);
+        assert!(field.parsed().is_none());
         Ok(())
     }
 

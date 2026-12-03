@@ -30,10 +30,32 @@ pub trait ProjectRetainedSize {
 /// [`Self::visit_arc`] counts each Arc payload once, excluding its control block. Its callback
 /// visits only additional owned allocations, including their capacities, and must not count the
 /// payload again.
-/// [`Self::visit_buffer`] counts the longest visible slice for each start address. It does not
-/// suppress traversal of values represented by those bytes.
-/// Arc and buffer identities are tracked separately; callers must not visit the same allocation
+///
+/// Buffer visits count the longest visible slice for each start address. They do not suppress
+/// traversal of values represented by those bytes.
+///
+/// Arc and buffer identities use separate tables. Callers must not visit the same allocation
 /// through both paths.
+///
+/// The borrow lifetime prevents an owner from being dropped while its address remains in the
+/// accumulator.
+///
+/// ```compile_fail
+/// use std::sync::Arc;
+///
+/// use vortex_utils::RetainedSize;
+///
+/// fn project<'a>(root: &'a Arc<usize>) -> RetainedSize<'a> {
+///     let mut size = RetainedSize::new();
+///     size.visit_arc(root, |_, _| {});
+///     size
+/// }
+///
+/// let root = Arc::new(1);
+/// let size = project(&root);
+/// drop(root);
+/// let _ = size.total_bytes();
+/// ```
 pub struct RetainedSize<'a> {
     bytes: usize,
     shared_allocations: HashSet<usize>,
@@ -97,6 +119,12 @@ impl<'a> RetainedSize<'a> {
     }
 }
 
+impl<'a> Default for RetainedSize<'a> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::mem::size_of_val;
@@ -105,7 +133,7 @@ mod tests {
     use super::RetainedSize;
 
     #[test]
-    fn arc_payload_is_counted_before_its_contents_once() {
+    fn test_visit_arc_counts_payload_before_contents_once() {
         let value: Arc<[u8]> = Arc::from(vec![1, 2, 3]);
         let shared = Arc::clone(&value);
         let mut size = RetainedSize::new();
@@ -126,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_but_distinct_arc_owners_are_visited_separately() {
+    fn test_visit_arc_visits_equal_but_distinct_owners_separately() {
         let first = Arc::new(());
         let second = Arc::new(());
         assert!(!Arc::ptr_eq(&first, &second));
@@ -145,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn same_start_buffer_views_add_only_the_maximum_length() {
+    fn test_visit_buffer_tracks_maximum_length_at_same_start() {
         let bytes = [0; 8];
         let mut short_then_long = RetainedSize::new();
         short_then_long.visit_buffer(&bytes[..3]);
@@ -161,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn byte_totals_saturate() {
+    fn test_add_bytes_saturates() {
         let mut size = RetainedSize::new();
         size.add_bytes(usize::MAX - 1);
         size.add_bytes(2);

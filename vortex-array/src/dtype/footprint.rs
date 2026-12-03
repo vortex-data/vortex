@@ -3,9 +3,8 @@
 
 //! Projects heap-owned bytes retained by dtype graphs.
 //!
-//! Lazy fields are projected from their FlatBuffer views without resolving them. Buffer bytes are
-//! counted once by visible length, while each field's projected dtype allocations are visited.
-//! Arc control blocks, allocator bookkeeping, and opaque extension-owned allocations are omitted.
+//! This module routes dtype variants and reads lazy child types from verified FlatBuffer views.
+//! Each owner type accounts for its allocations through [ProjectRetainedSize].
 
 use std::mem::size_of;
 use std::sync::OnceLock;
@@ -24,8 +23,18 @@ use crate::flatbuffers::dtype as fbd;
 impl DType {
     /// Projects heap-owned bytes retained by this dtype without resolving lazy fields.
     ///
-    /// This excludes the inline bytes of this root dtype. Arc control blocks and opaque extension
-    /// allocations are omitted, and FlatBuffer bytes are counted by visible slice length.
+    /// This excludes the inline bytes of this root dtype. FlatBuffer bytes use visible slice
+    /// lengths, not backing allocation capacity.
+    ///
+    /// A lazy extension field adds its serialized metadata length. After resolution, that
+    /// contribution is replaced by the erased Arc payload, which includes inline extension
+    /// metadata and storage dtype. The storage dtype's reachable allocations are visited too.
+    /// [`ExtDTypePlugin`](crate::dtype::extension::ExtDTypePlugin) has no retained-size hook for
+    /// heap allocations owned by extension metadata. The estimate reflects the current resolution
+    /// state and can change when a field resolves.
+    ///
+    /// A struct field lookup creates a cached name index. Before lookup, this method estimates one
+    /// entry per field. After lookup, it uses the allocated capacity, so the estimate can change.
     pub fn projected_retained_bytes(&self) -> usize {
         let mut size = RetainedSize::new();
         self.visit_retained(&mut size);
@@ -55,6 +64,7 @@ impl ProjectRetainedSize for DType {
     }
 }
 
+/// Adds projected heap bytes for a serialized dtype without materializing its children.
 pub(crate) fn visit_serialized_dtype<'a>(dtype: fbd::DType<'a>, size: &mut RetainedSize<'a>) {
     match dtype.type_type() {
         fbd::Type::Struct_ => {
@@ -123,9 +133,13 @@ pub(crate) fn visit_serialized_dtype<'a>(dtype: fbd::DType<'a>, size: &mut Retai
         | fbd::Type::FixedSizeBinary
         | fbd::Type::Variant
         | fbd::Type::NONE => {}
+        _ => unreachable!(
+            "DTypeVerifier rejects unknown dtype tags before visiting serialized tables."
+        ),
     }
 }
 
+/// Adds projected storage for serialized field names and types that appear in both vectors.
 fn visit_serialized_named_fields<'a>(
     names: Option<Vector<'a, ForwardsUOffset<&'a str>>>,
     dtypes: Option<Vector<'a, ForwardsUOffset<fbd::DType<'a>>>>,
@@ -152,7 +166,6 @@ mod tests {
     use std::sync::Arc;
 
     use vortex_error::VortexResult;
-    use vortex_error::vortex_bail;
     use vortex_session::VortexSession;
 
     use super::ProjectRetainedSize;
@@ -165,12 +178,10 @@ mod tests {
     use crate::dtype::PType;
     use crate::dtype::StructFields;
     use crate::dtype::UnionVariants;
-    use crate::dtype::extension::ExtId;
-    use crate::dtype::extension::ForeignExtDType;
     use crate::flatbuffers::WriteFlatBufferExt;
 
     #[test]
-    fn list_payload_is_counted_without_counting_the_root_dtype() {
+    fn test_list_payload_excludes_the_root_dtype() {
         let dtype = DType::List(
             Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
             Nullability::NonNullable,
@@ -180,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_and_distinct_equal_arc_dtype_owners_are_counted_by_identity() {
+    fn test_shared_and_distinct_equal_arc_dtype_owners_use_identity() {
         let child = DType::Primitive(PType::I32, Nullability::NonNullable);
         let shared = Arc::new(child.clone());
         let left = DType::List(Arc::clone(&shared), Nullability::NonNullable);
@@ -202,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_struct_fields_owner_is_counted_once() {
+    fn test_shared_struct_fields_owner_is_counted_once() {
         let names = FieldNames::from([FieldName::from("field")]);
         let fields = StructFields::new(names.clone(), vec![DType::Null]);
         let left = DType::Struct(fields.clone(), Nullability::NonNullable);
@@ -229,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_field_names_are_counted_once_across_struct_owners() {
+    fn test_shared_field_names_are_counted_once_across_struct_owners() {
         let name = FieldName::from("field");
         let shared_names = FieldNames::from([name.clone()]);
         let left = DType::Struct(
@@ -263,16 +274,17 @@ mod tests {
     }
 
     #[test]
-    fn map_and_union_owner_visits_deduplicate_clones() -> VortexResult<()> {
+    fn test_map_and_union_owner_visits_deduplicate_clones() -> VortexResult<()> {
         let map = MapDType::try_new(
             DType::Primitive(PType::I32, Nullability::NonNullable),
             DType::Utf8(Nullability::Nullable),
             false,
         )?;
-        let map_root = DType::Map(map.clone(), Nullability::NonNullable);
+        let map_root = DType::Map(map, Nullability::NonNullable);
         let mut map_size = RetainedSize::new();
         map_root.visit_retained(&mut map_size);
-        map_root.clone().visit_retained(&mut map_size);
+        let map_root_clone = map_root.clone();
+        map_root_clone.visit_retained(&mut map_size);
         assert_eq!(map_size.total_bytes(), map_root.projected_retained_bytes());
 
         let variants = UnionVariants::new(
@@ -285,7 +297,8 @@ mod tests {
         let union_root = DType::Union(variants, Nullability::NonNullable);
         let mut union_size = RetainedSize::new();
         union_root.visit_retained(&mut union_size);
-        union_root.clone().visit_retained(&mut union_size);
+        let union_root_clone = union_root.clone();
+        union_root_clone.visit_retained(&mut union_size);
         assert_eq!(
             union_size.total_bytes(),
             union_root.projected_retained_bytes()
@@ -295,35 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_unknown_extension_projection_does_not_resolve_the_field() -> VortexResult<()> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "constructing a test extension ID"
-        )]
-        let id = ExtId::new("test.unknown-retained-size");
-        let extension = ForeignExtDType::from_parts(id, vec![1; 4096], DType::Null)?;
-        let dtype = DType::struct_(
-            [("unread", DType::Extension(extension))],
-            Nullability::NonNullable,
-        );
-        let buffer = dtype.write_flatbuffer_bytes()?;
-        let session = VortexSession::empty();
-        session.allow_unknown();
-        let parsed = DType::from_flatbuffer(buffer, &session)?;
-        let DType::Struct(fields, _) = &parsed else {
-            vortex_bail!("expected a struct dtype to parse as a struct, got {parsed}");
-        };
-        assert!(fields.raw_fields()[0].parsed().is_none());
-
-        let estimate = parsed.projected_retained_bytes();
-
-        assert!(estimate > 4096);
-        assert!(fields.raw_fields()[0].parsed().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn lazy_fields_sharing_a_buffer_are_each_projected() -> VortexResult<()> {
+    fn test_lazy_fields_sharing_a_buffer_are_each_projected() -> VortexResult<()> {
         let retained_without_wire = |name: &str| -> VortexResult<usize> {
             let child = DType::struct_([(name, DType::Null)], Nullability::NonNullable);
             let dtype = DType::struct_(

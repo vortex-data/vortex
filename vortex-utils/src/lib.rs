@@ -12,6 +12,7 @@ pub mod dyn_traits;
 pub mod iter;
 pub mod parallelism;
 pub mod retained_size;
-pub mod tree;
+pub use retained_size::ProjectRetainedSize;
+pub use retained_size::RetainedSize;
 
-pub use retained_size::{ProjectRetainedSize, RetainedSize};
+pub mod tree;

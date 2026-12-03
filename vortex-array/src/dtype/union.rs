@@ -362,9 +362,8 @@ impl UnionVariants {
     pub fn child_index_to_tag(&self, index: usize) -> u8 {
         self.0.type_ids[index]
     }
-}
 
-impl UnionVariants {
+    /// Returns projected bytes for a union-variant owner with this many variants.
     pub(crate) fn projected_bytes_for_variants(variant_count: usize) -> usize {
         size_of::<UnionVariantsInner>()
             .saturating_add(variant_count.saturating_mul(size_of::<FieldDType>()))

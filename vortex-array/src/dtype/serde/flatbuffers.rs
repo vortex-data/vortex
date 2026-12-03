@@ -64,6 +64,9 @@ impl ViewedDType {
 
     /// The viewed [`fbd::DType`] instance.
     pub(crate) fn flatbuffer(&self) -> fbd::DType<'_> {
+        // SAFETY: Production offsets come from `verify_dtype`'s verified root or its child tables.
+        // Test offsets come from `flatbuffers::root`, which verifies the constructed table. This
+        // view owns the buffer, so the table remains valid for this borrow.
         unsafe { fbd::DType::follow(self.flatbuffer.as_ref(), self.flatbuffer_loc) }
     }
 
