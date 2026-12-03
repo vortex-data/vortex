@@ -23,7 +23,7 @@ use crate::flatbuffers::dtype as fbd;
 impl DType {
     /// Projects heap-owned bytes retained by this dtype without resolving lazy fields.
     ///
-    /// Excludes the root's inline bytes. Lazy extensions use plugin size hints; unregistered IDs
+    /// Excludes the root's inline bytes. Lazy extensions use plugin size hints, while unregistered IDs
     /// use the foreign wrapper and metadata length. Plugin metadata heap and buffer capacity are
     /// omitted. The session's current plugin registry and initialized struct-index capacity apply.
     pub fn projected_retained_bytes(&self) -> usize {

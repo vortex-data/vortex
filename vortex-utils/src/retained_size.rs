@@ -18,9 +18,9 @@ pub trait ProjectRetainedSize {
 
 /// Accumulates bytes while borrowed owners remain alive.
 ///
-/// Arc payloads are counted once before callbacks; buffer views count the longest visible slice at
+/// Arc payloads are counted once before callbacks. Buffer views count the longest visible slice at
 /// each start address without suppressing traversal. Arc control blocks and buffer capacity are
-/// omitted.
+/// omitted. Do not count the same allocation through both Arc and buffer visits.
 ///
 /// ```compile_fail
 /// use vortex_utils::RetainedSize;
