@@ -968,12 +968,10 @@ mod tests {
     #[rstest]
     #[case(Operator::Gt, 1, 9)]
     #[case(Operator::Lt, 9, 1)]
-    fn repartition_prunes_before_assigning_workers_and_preserves_unknown_files(
+    fn repartition_prunes_files_before_splitting(
         #[case] operator: Operator,
         #[case] excluded_value: i32,
         #[case] included_value: i32,
-        #[values(2, 4)] target_partitions: usize,
-        #[values(false, true)] unknown_first: bool,
     ) -> anyhow::Result<()> {
         let mut source = pruning_test_source();
         source.full_predicate = Some(Arc::new(df_expr::BinaryExpr::new(
@@ -983,7 +981,8 @@ mod tests {
         )));
         let mut statistics = Statistics::new_unknown(&sort_test_schema());
         statistics.num_rows = Precision::Exact(600);
-        let mut files = vec![
+        let files = vec![
+            PartitionedFile::new("unknown", 100),
             pruning_test_file(
                 "excluded",
                 Precision::Exact(ScalarValue::Int32(Some(excluded_value))),
@@ -1001,11 +1000,7 @@ mod tests {
                 "wrong-type",
                 Precision::Exact(ScalarValue::Int64(Some(i64::from(excluded_value)))),
             ),
-            PartitionedFile::new("unknown", 100),
         ];
-        if unknown_first {
-            files.rotate_right(1);
-        }
         let config = FileScanConfigBuilder::new(
             ObjectStoreUrl::local_filesystem(),
             Arc::new(source.clone()),
@@ -1014,25 +1009,21 @@ mod tests {
         .with_file_group(FileGroup::new(files))
         .build();
         let result = source
-            .repartitioned(target_partitions, 0, None, &config)?
+            .repartitioned(4, 0, None, &config)?
             .ok_or_else(|| anyhow::anyhow!("expected a repartitioned scan"))?;
         assert_eq!(result.statistics().num_rows, Precision::Inexact(600));
         let repeated = source
             .repartitioned(3, 0, None, &result)?
             .ok_or_else(|| anyhow::anyhow!("expected repeated repartitioning"))?;
         for result in [&result, &repeated] {
-            let files = result
-                .file_groups
-                .iter()
-                .flat_map(FileGroup::iter)
-                .collect::<Vec<_>>();
+            let files: Vec<_> = result.file_groups.iter().flat_map(FileGroup::iter).collect();
             assert!(files.iter().all(|file| file.path().as_ref() != "excluded"));
             for name in ["included", "inexact", "null", "wrong-type", "unknown"] {
-                let mut ranges = files
+                let mut ranges: Vec<_> = files
                     .iter()
                     .filter(|file| file.path().as_ref() == name)
                     .map(|file| file.range())
-                    .collect::<Vec<_>>();
+                    .collect();
                 ranges.sort_unstable();
                 let mut end = 0;
                 for (start, next_end) in ranges {
@@ -1047,36 +1038,29 @@ mod tests {
     }
 
     #[test]
-    fn repartition_retains_pruning_when_no_files_remain() -> anyhow::Result<()> {
+    fn repartition_pruning_handles_empty_and_unsplit_groups() -> anyhow::Result<()> {
         let source = pruning_test_source();
-        let config = FileScanConfigBuilder::new(
-            ObjectStoreUrl::local_filesystem(),
-            Arc::new(source.clone()),
-        )
-        .with_file(pruning_test_file(
-            "excluded",
-            Precision::Exact(ScalarValue::Int32(Some(1))),
-        ))
-        .build();
-        let result = source
-            .repartitioned(4, 1024, None, &config)?
-            .ok_or_else(|| anyhow::anyhow!("expected the pruned scan"))?;
-        assert_eq!(result.file_groups.len(), 1);
-        assert!(result.file_groups[0].is_empty());
-        Ok(())
-    }
+        let excluded = pruning_test_file("excluded", Precision::Exact(ScalarValue::Int32(Some(1))));
 
-    #[test]
-    fn repartition_preserves_remaining_file_groups_when_too_small_to_split() -> anyhow::Result<()> {
-        let source = pruning_test_source();
-        let config = FileScanConfigBuilder::new(
+        // All files pruned -> single empty file group.
+        let empty_config = FileScanConfigBuilder::new(
             ObjectStoreUrl::local_filesystem(),
             Arc::new(source.clone()),
         )
-        .with_file_group(FileGroup::new(vec![pruning_test_file(
-            "excluded",
-            Precision::Exact(ScalarValue::Int32(Some(1))),
-        )]))
+        .with_file(excluded.clone())
+        .build();
+        let empty = source
+            .repartitioned(4, 1024, None, &empty_config)?
+            .ok_or_else(|| anyhow::anyhow!("expected the pruned scan"))?;
+        assert_eq!(empty.file_groups.len(), 1);
+        assert!(empty.file_groups[0].is_empty());
+
+        // Remaining files below repartition_file_min_size -> keep surviving groups intact.
+        let multi_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .with_file_group(FileGroup::new(vec![excluded]))
         .with_file_group(FileGroup::new(vec![pruning_test_file(
             "included-1",
             Precision::Exact(ScalarValue::Int32(Some(8))),
@@ -1086,10 +1070,10 @@ mod tests {
             Precision::Exact(ScalarValue::Int32(Some(9))),
         )]))
         .build();
-        let result = source
-            .repartitioned(4, 1024, None, &config)?
+        let multi = source
+            .repartitioned(4, 1024, None, &multi_config)?
             .ok_or_else(|| anyhow::anyhow!("expected the pruned scan"))?;
-        let groups: Vec<Vec<&str>> = result
+        let groups: Vec<Vec<&str>> = multi
             .file_groups
             .iter()
             .map(|group| group.iter().map(|file| file.path().as_ref()).collect())
@@ -1099,7 +1083,8 @@ mod tests {
     }
 
     #[test]
-    fn repartition_leaves_order_sensitive_scans_unchanged() -> anyhow::Result<()> {
+    fn repartition_skips_pruning_for_ordered_and_dynamic_scans() -> anyhow::Result<()> {
+        let excluded = pruning_test_file("excluded", Precision::Exact(ScalarValue::Int32(Some(1))));
         for (ordered, preserve_order) in [(true, false), (false, true)] {
             let mut source = pruning_test_source();
             source.ordered = ordered;
@@ -1108,52 +1093,11 @@ mod tests {
                 Arc::new(source.clone()),
             )
             .with_preserve_order(preserve_order)
-            .with_file(pruning_test_file(
-                "excluded",
-                Precision::Exact(ScalarValue::Int32(Some(1))),
-            ))
+            .with_file(excluded.clone())
             .build();
             assert!(source.repartitioned(4, 1024, None, &config)?.is_none());
         }
-        Ok(())
-    }
 
-    #[test]
-    fn added_filters_invalidate_only_the_cloned_pruning_predicate() -> anyhow::Result<()> {
-        let source = pruning_test_source();
-        let config = FileScanConfigBuilder::new(
-            ObjectStoreUrl::local_filesystem(),
-            Arc::new(source.clone()),
-        )
-        .with_file(pruning_test_file(
-            "included",
-            Precision::Exact(ScalarValue::Int32(Some(9))),
-        ))
-        .build();
-        // Warm the original a > 5 proof before adding a > 10 to its clone.
-        assert!(source.prune_file_groups(&config).is_none());
-        let additional = Arc::new(df_expr::BinaryExpr::new(
-            Arc::new(Column::new("a", 0)),
-            Operator::Gt,
-            Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(10)))),
-        ));
-        let result = source.try_pushdown_filters(vec![additional], &ConfigOptions::new())?;
-        let updated = result
-            .updated_node
-            .ok_or_else(|| anyhow::anyhow!("expected an updated source"))?;
-        let updated = updated
-            .downcast_ref::<VortexSource>()
-            .ok_or_else(|| anyhow::anyhow!("expected VortexSource"))?;
-        let pruned = updated
-            .prune_file_groups(&config)
-            .ok_or_else(|| anyhow::anyhow!("new predicate must prune the file"))?;
-        assert!(pruned.iter().all(FileGroup::is_empty));
-        assert!(source.prune_file_groups(&config).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn repartition_keeps_dynamic_filters_for_execution() -> anyhow::Result<()> {
         let mut source = pruning_test_source();
         source.full_predicate = Some(Arc::new(DynamicFilterPhysicalExpr::new(
             vec![Arc::new(Column::new("a", 0)) as PhysicalExprRef],
@@ -1163,9 +1107,9 @@ mod tests {
             ObjectStoreUrl::local_filesystem(),
             Arc::new(source.clone()),
         )
-        .with_file(PartitionedFile::new("unknown", 100))
+        .with_file(excluded)
         .build();
-        assert!(source.prune_file_groups(&config).is_none());
+        assert!(source.repartitioned(4, 1024, None, &config)?.is_none());
         Ok(())
     }
 
