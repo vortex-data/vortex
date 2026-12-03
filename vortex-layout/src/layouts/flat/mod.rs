@@ -9,6 +9,7 @@ use std::env;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+pub use plugin::FlatLayoutMetadata;
 use vortex_array::dtype::DType;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -153,10 +154,4 @@ impl Layout<Flat> {
     pub fn array_tree(&self) -> Option<&ByteBuffer> {
         self.array_tree.as_ref()
     }
-}
-
-#[derive(prost::Message)]
-pub struct FlatLayoutMetadata {
-    #[prost(optional, bytes, tag = "1")]
-    pub(crate) array_encoding_tree: Option<Vec<u8>>,
 }
