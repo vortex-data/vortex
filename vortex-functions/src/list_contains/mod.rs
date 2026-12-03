@@ -40,6 +40,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::Nullability;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
@@ -54,11 +55,12 @@ use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::compare::comparable;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::is_not_null_node;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -75,9 +77,8 @@ use crate::list_contains::normalize::FloatNormalization;
 /// Registers [`ListContains`], [`PreparedSet`] and the element rules of [`ListContains`] for
 /// chunked, dictionary and run-end needles.
 pub(crate) fn initialize(session: &VortexSession) {
-    let scalar_fns = session.scalar_fns();
-    scalar_fns.register(ListContains);
-    scalar_fns.register(PreparedSet);
+    session.register_scalar_fn(ListContains);
+    session.register_scalar_fn(PreparedSet);
 
     let kernels = session.kernels();
     kernels.register_reduce_parent_rule(
@@ -320,6 +321,20 @@ impl ScalarFnVTable for ListContains {
         Ok(DType::Bool(
             options.result_nullability(list_dtype, needle_dtype),
         ))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        match args {
+            [DType::List(element, _), needle] => {
+                element.eq_ignore_nullability(needle) && comparable(element)
+            }
+            _ => false,
+        }
     }
 
     fn execute(

@@ -300,6 +300,9 @@ jobs:
           TARGET: ${{ steps.extract.outputs.target }}
           WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: |
+          [ "$TARGET" != file_corruption ] ||
+            curl -fsSL https://ci.vortex.dev/file_corruption_files.tar.zst |
+            tar --zstd -x
           # Debug build: faster to compile, and debug assertions catch more.
           if ! cargo +$NIGHTLY_TOOLCHAIN fuzz build --dev --sanitizer=none "$TARGET" 2>&1 | tee "$WORK_DIR/fuzzer_build.log"; then
             echo "::error::Fuzz target $TARGET failed to build"
@@ -318,7 +321,10 @@ jobs:
         run: |
           set +e
           RUST_BACKTRACE=full timeout 120s cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none \
-            "$TARGET" "$CRASH_FILE_PATH" -- -runs=1 "-rss_limit_mb=$RSS_LIMIT_MB" 2>&1 | tee "$WORK_DIR/crash_reproduction.log"
+            "$TARGET" "$CRASH_FILE_PATH" -- -runs=1 \
+            "-rss_limit_mb=$RSS_LIMIT_MB" \
+            --corruption-files=fuzz/corruption_files \
+            2>&1 | tee "$WORK_DIR/crash_reproduction.log"
           exit_code=${PIPESTATUS[0]}
           set -e
 
@@ -420,7 +426,8 @@ jobs:
 
             Before review, confirm these for a fix:
 
-            - `cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none ${{ env.TARGET }} ${{ env.CRASH_FILE_PATH }} -- -runs=1 -rss_limit_mb=${{ env.RSS_LIMIT_MB }}`
+            - `cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none ${{ env.TARGET }} ${{ env.CRASH_FILE_PATH }} -- -runs=1 -rss_limit_mb=${{ env.RSS_LIMIT_MB }}
+              --corruption-files=fuzz/corruption_files`
               no longer crashes.
             - The regression test passes with `cargo test -p <crate> <test name>`.
             - `cargo clippy -p <crate> --all-targets --all-features -- -D warnings` passes
@@ -620,6 +627,7 @@ jobs:
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
           ISSUE_TITLE: ${{ steps.fetch_issue.outputs.issue_title }}
+          REVIEW_FILE: ${{ runner.temp }}/fuzz-fix/review.json
         run: |
           # claude-code-action only auto-creates a branch when it has an issue/PR
           # event to anchor to. This workflow runs via workflow_dispatch /
@@ -630,16 +638,21 @@ jobs:
           branch="fuzzer-fix/issue-${ISSUE_NUMBER}"
           git checkout -b "$branch"
 
-          crash_desc="${ISSUE_TITLE#Fuzzing Crash: }"
+          pr_title="$(jq -r '(.title | strings // "") | gsub("^\\s+|\\s+$"; "") | split("\n")[0] // ""' "$REVIEW_FILE" | tr -d '\r\n')"
+          if [[ -z "$pr_title" ]]; then
+            crash_desc="${ISSUE_TITLE#Fuzzing Crash: }"
+            pr_title="Fix $crash_desc (#$ISSUE_NUMBER)"
+          fi
           git commit -s \
-            -m "fix(fuzz): $crash_desc (#$ISSUE_NUMBER)" \
-            -m "Automated fix for fuzzer issue #$ISSUE_NUMBER, approved by the fuzz-fix-review skill."
+            -m "$pr_title" \
+            -m "Tracking Issue: #$ISSUE_NUMBER"
 
           git push --force \
             "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" \
             "HEAD:refs/heads/$branch"
 
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "title=$pr_title" >> "$GITHUB_OUTPUT"
 
       - name: Open draft pull request for fix branch
         id: pr
@@ -651,10 +664,8 @@ jobs:
           REPO: ${{ github.repository }}
           BASE_BRANCH: ${{ github.event.repository.default_branch }}
           BRANCH_NAME: ${{ steps.commit.outputs.branch }}
-          TARGET: ${{ steps.extract.outputs.target }}
-          CRASH_FILE: ${{ steps.extract.outputs.crash_file }}
+          PR_TITLE: ${{ steps.commit.outputs.title }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
-          ISSUE_TITLE: ${{ steps.fetch_issue.outputs.issue_title }}
           REVIEW_FILE: ${{ runner.temp }}/fuzz-fix/review.json
           WORK_DIR: ${{ runner.temp }}/fuzz-fix
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -670,36 +681,18 @@ jobs:
             exit 0
           fi
 
-          # Fuzzer issue titles look like "Fuzzing Crash: <variant> in <target>".
-          # Drop that prefix so the PR title reads "fix(fuzz): <variant> in <target>"
-          # instead of doubling up the "Fuzzing Crash:" wording.
-          crash_desc="${ISSUE_TITLE#Fuzzing Crash: }"
-          pr_title="fix(fuzz): $crash_desc (#$ISSUE_NUMBER)"
-
-          # Deliberately no "Closes #N": the nightly close-fixed-fuzzer-issues
-          # workflow re-runs the crash and closes the issue only once it no longer
-          # reproduces, so merging this PR should not close the issue on its own.
+          # Deliberately "Tracking Issue" rather than "Closes": the nightly
+          # close-fixed-fuzzer-issues workflow re-runs the crash and closes the
+          # issue only once it no longer reproduces.
+          summary="$(jq -r '(.summary | strings // "") | gsub("^\\s+|\\s+$"; "")' "$REVIEW_FILE")"
           {
-            echo "Automated draft fix for fuzzer issue #$ISSUE_NUMBER."
+            echo "- Tracking Issue: #$ISSUE_NUMBER"
+            if [[ -n "$summary" ]]; then
+              echo
+              echo "$summary"
+            fi
             echo
-            echo "- **Target**: \`$TARGET\`"
-            echo "- **Crash file**: \`$CRASH_FILE\`"
-            echo
-            echo "Claude reproduced the crash, fixed it, and added a regression test. The"
-            echo "\`fuzz-fix-review\` skill then re-ran the crash, the test and clippy, and"
-            echo "approved the change. The full analysis is on issue #$ISSUE_NUMBER."
-            echo
-            echo "### Automated review"
-            echo
-            jq -r '.summary // ""' "$REVIEW_FILE"
-            echo
-            jq -r "$FINDINGS_JQ" "$REVIEW_FILE"
-            echo
-            echo "This is a **draft**: please review carefully before marking it ready. The"
-            echo "linked issue is closed automatically by the nightly retest workflow once"
-            echo "the crash no longer reproduces, so this PR does not close it on merge."
-            echo
-            echo "[View Claude run]($RUN_URL)"
+            echo "AI assistance: Claude ([run]($RUN_URL))."
           } > "$WORK_DIR/pr-body.md"
 
           # changelog/fix satisfies the required changelog-label check; create the owned fuzzer-fix label if missing so a fresh repo/fork doesn't error.
@@ -714,13 +707,24 @@ jobs:
               --draft \
               --base "$BASE_BRANCH" \
               --head "$BRANCH_NAME" \
-              --title "$pr_title" \
+              --title "$PR_TITLE" \
               --body-file "$WORK_DIR/pr-body.md" \
               --label "fuzzer-fix" \
               --label "changelog/fix"
           )"
           echo "Created draft pull request: $pr_url"
           echo "url=$pr_url" >> "$GITHUB_OUTPUT"
+
+          findings="$(jq -r "$FINDINGS_JQ" "$REVIEW_FILE")"
+          if [[ -n "$findings" ]]; then
+            {
+              echo "Review nits from \`fuzz-fix-review\`:"
+              echo
+              echo "$findings"
+            } > "$WORK_DIR/pr-nits.md"
+            gh pr comment "$pr_url" --repo "$REPO" --body-file "$WORK_DIR/pr-nits.md" \
+              || echo "::warning::Could not post review findings on $pr_url"
+          fi
 
       # Runs after every outcome, cancellation included, so the status comment
       # never stays at "started". The first matching case wins.
@@ -771,6 +775,10 @@ jobs:
           Crash File: `<crash file name>`
           https://github.com/<owner>/<repo>/actions/runs/<run>/artifacts/<id>
           ```
+
+          Only a pipeline run produces this artifact, so a crash found outside the pipeline
+          (for example, a local `cargo fuzz` run) cannot be fixed here. Please investigate
+          and fix it directly.
           EOF
             )
           elif [ "$CRASH_REPRODUCED" = false ]; then
@@ -780,7 +788,8 @@ jobs:
           \`$GITHUB_SHA\`, so no fix was attempted. It was probably fixed by a recent commit.
 
           \`\`\`bash
-          cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none $TARGET <crash file> -- -runs=1 -rss_limit_mb=$RSS_LIMIT_MB
+          cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none $TARGET <crash file> -- -runs=1 -rss_limit_mb=$RSS_LIMIT_MB \\
+            --corruption-files=fuzz/corruption_files
           \`\`\`
 
           The nightly retest closes this issue if the input keeps passing. If the crash is

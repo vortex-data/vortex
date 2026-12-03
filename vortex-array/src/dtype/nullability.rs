@@ -8,6 +8,10 @@ use std::ops::BitOrAssign;
 
 /// Whether an instance of a DType can be `null or not
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(test, feature = "_test-harness-hegel"),
+    derive(hegel::DefaultGenerator)
+)]
 pub enum Nullability {
     /// Instances of this DType are guaranteed to be non-nullable
     #[default]

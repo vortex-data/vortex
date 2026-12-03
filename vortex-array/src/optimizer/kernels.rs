@@ -41,10 +41,11 @@ use vortex_utils::aliases::hash_map::HashMap;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::array::ArrayDataRef;
+use crate::array::ExecuteFn;
 use crate::array::VTable;
+use crate::array::execute_registered;
 use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::AnyScalarFn;
-use crate::canonical_encoding_id;
 use crate::dtype::DType;
 use crate::kernel::ExecuteParentKernel;
 use crate::kernel::SupportsFn;
@@ -221,7 +222,7 @@ impl DynExecuteParentKernel for ExecuteParentFnKernel {
 
 #[derive(Debug)]
 struct RegisteredExecuteParentKernel<V, K> {
-    _child: V,
+    _child: PhantomData<V>,
     kernel: K,
 }
 
@@ -259,10 +260,7 @@ where
         parent: &ArrayDataRef,
         children: &[DType],
     ) -> bool {
-        // Only a kernel on the canonical encoding of the first child declares support. Kernels
-        // on other encodings are fast paths.
-        children.first().and_then(canonical_encoding_id) == Some(self._child.id())
-            && self.kernel.supports(supports, parent, children)
+        self.kernel.supports(supports, parent, children)
     }
 }
 
@@ -288,14 +286,14 @@ impl<F: ScalarFnVTable> Debug for ScalarFnSupports<F> {
 impl<F: ScalarFnVTable> DynSupports for ScalarFnSupports<F> {
     fn supports(
         &self,
-        _supports: SupportsFn<'_>,
+        supports: SupportsFn<'_>,
         parent: &ArrayDataRef,
         children: &[DType],
     ) -> bool {
         parent
             .as_opt::<ScalarFn>()
             .and_then(|data| data.scalar_fn().as_opt::<F>())
-            .is_some_and(|options| self.0.supports(options, children))
+            .is_some_and(|options| self.0.supports(supports, options, children))
     }
 }
 
@@ -364,7 +362,14 @@ pub struct ArrayKernels {
     execute_parent: Arc<ArcSwap<ParentExecutionKernels>>,
     /// The only place support is read from: every declaration, by parent id.
     supports: Arc<ArcSwap<SupportDeclarations>>,
+    /// Each encoding's own `execute`, indexed by encoding id. A scalar function's is registered
+    /// under the function's id, which is the id of a `ScalarFnArray` bound to it.
+    execute: Arc<ArcSwap<ExecuteKernels>>,
 }
+
+/// Each encoding's own `execute`, indexed by [`Id::index`]: ids are interned densely, so this is a
+/// `Vec` with an empty slot for every id that registered no `execute`.
+pub(crate) type ExecuteKernels = Vec<Option<ExecuteFn>>;
 
 impl Default for ArrayKernels {
     fn default() -> ArrayKernels {
@@ -379,6 +384,7 @@ impl ArrayKernels {
             reduce_parent: Arc::default(),
             execute_parent: Arc::default(),
             supports: Arc::default(),
+            execute: Arc::default(),
         }
     }
 
@@ -455,6 +461,9 @@ impl ArrayKernels {
     ///
     /// If functions have already been registered for the same pair, these functions are appended
     /// after them.
+    ///
+    /// Registers execution functions only; use [`Self::register_execute_parent_kernel`] to also
+    /// declare dtype support.
     pub fn register_execute_parent(&self, parent: Id, child: Id, fns: &[ExecuteParentFn]) {
         let kernels: Vec<ExecuteParentKernelRef> = fns
             .iter()
@@ -479,7 +488,7 @@ impl ArrayKernels {
     {
         let child_id = child.id();
         let registered = Arc::new(RegisteredExecuteParentKernel {
-            _child: child,
+            _child: PhantomData::<V>,
             kernel,
         });
         self.push_supports(parent, Arc::clone(&registered) as Arc<dyn DynSupports>);
@@ -487,11 +496,51 @@ impl ArrayKernels {
         self.push_execute_parent(parent, child_id, &[kernel]);
     }
 
-    /// Register [`ScalarFnVTable::supports`] of `scalar_fn`: the arguments its own `execute`
-    /// handles, beside those its execute-parent kernels declare.
-    pub fn register_scalar_fn_supports<F: ScalarFnVTable>(&self, scalar_fn: F) {
+    /// Register the `execute` of the encoding `encoding`, which the executor then runs from this
+    /// registry for arrays of that encoding.
+    pub fn register_execute<V: VTable>(&self, encoding: V) {
+        self.push_execute(encoding.id(), execute_registered::<V>);
+    }
+
+    /// Register the scalar function `scalar_fn`: the execution of a `ScalarFnArray` bound to it,
+    /// which runs the function's own `execute`, and the function's own
+    /// [`ScalarFnVTable::supports`], so that one call records both.
+    pub fn register_scalar_fn<F: ScalarFnVTable>(&self, scalar_fn: F) {
         let id = ScalarFnVTable::id(&scalar_fn);
+        self.push_execute(id, execute_registered::<ScalarFn>);
         self.push_supports(id, Arc::new(ScalarFnSupports(scalar_fn)));
+    }
+
+    /// Register `execute` for the encoding `id` in place of the encoding's own, so a test can see
+    /// which one the executor runs.
+    #[cfg(test)]
+    pub(crate) fn register_execute_fn(&self, id: Id, execute: ExecuteFn) {
+        self.push_execute(id, execute);
+    }
+
+    /// Returns true when an `execute` is registered for the encoding or scalar function `id`.
+    pub fn has_execute(&self, id: Id) -> bool {
+        self.execute
+            .load()
+            .get(id.index())
+            .is_some_and(Option::is_some)
+    }
+
+    fn push_execute(&self, id: Id, execute: ExecuteFn) {
+        let index = id.index();
+        self.execute.rcu(|current| {
+            let mut next = ExecuteKernels::clone(current);
+            if next.len() <= index {
+                next.resize(index + 1, None);
+            }
+            next[index] = Some(execute);
+            next
+        });
+    }
+
+    /// Return the currently published `execute` snapshot.
+    pub(crate) fn execute_snapshot(&self) -> Arc<ExecuteKernels> {
+        self.execute.load_full()
     }
 
     fn push_supports(&self, parent: Id, declaration: Arc<dyn DynSupports>) {
@@ -529,10 +578,9 @@ impl ArrayKernels {
 
     /// Returns whether `parent` can execute children of these dtypes, one per slot.
     ///
-    /// Every support declaration lives in one map on the session, keyed by parent id: those of
-    /// the execute-parent kernels, registered with them, and those of scalar functions,
-    /// registered with [`Self::register_scalar_fn_supports`]. The children are supported if any
-    /// declaration for the parent says so.
+    /// Returns `true` if any declaration for the parent accepts these dtypes. Register declarations
+    /// through [`Self::register_execute_parent_kernel`] or [`Self::register_scalar_fn`]. Execution
+    /// can still fail on specific values, for example when a cast overflows.
     ///
     /// `parent` is anything that converts into its vtable and data, without children: a bound
     /// scalar function, which is the `ScalarFn` encoding bound to it, or an existing array. So
@@ -652,6 +700,7 @@ impl KernelSession {
         this.kernels
             .supports
             .store(self.kernels.supports.load_full());
+        this.kernels.execute.store(self.kernels.execute.load_full());
         this
     }
 }
@@ -700,14 +749,19 @@ impl<S: SessionExt> ArrayKernelsExt for S {}
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
     use std::sync::LazyLock;
 
     use vortex_error::VortexResult;
+    use vortex_error::vortex_bail;
     use vortex_session::VortexSession;
+    use vortex_session::registry::CachedId;
 
     use super::ArrayKernelsExt;
     use super::KernelSession;
+    use crate::ArrayRef;
     use crate::ArrayVTable;
+    use crate::ExecutionCtx;
     use crate::IntoArray;
     use crate::array::ArrayDataRef;
     use crate::arrays::Bool;
@@ -715,8 +769,12 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::PType;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype_with_id;
+    use crate::kernel::SupportsFn;
+    use crate::scalar_fn::Arity;
+    use crate::scalar_fn::ChildName;
+    use crate::scalar_fn::ExecutionArgs;
+    use crate::scalar_fn::ScalarFnId;
     use crate::scalar_fn::ScalarFnVTable;
     use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::boolean::Boolean;
@@ -742,19 +800,87 @@ mod tests {
 
         let kernels = SESSION.kernels();
         // The identity cast, which `Cast` itself declares.
-        assert!(kernels.supports(&lifted, std::slice::from_ref(&i32)));
-        assert!(kernels.supports(&existing, std::slice::from_ref(&i32)));
+        assert!(kernels.supports(&lifted, slice::from_ref(&i32)));
+        assert!(kernels.supports(&existing, slice::from_ref(&i32)));
         // Nothing declares a cast from i32 to Utf8.
-        assert!(!kernels.supports(&Cast.bind(utf8), std::slice::from_ref(&i32)));
-        // `Cast` declares the temporal casts it executes itself.
-        let timestamp = |unit| DType::Extension(Timestamp::new(unit, NonNullable).erased());
-        assert!(kernels.supports(
-            &Cast.bind(timestamp(TimeUnit::Nanoseconds)),
-            &[timestamp(TimeUnit::Milliseconds)]
+        assert!(!kernels.supports(&Cast.bind(utf8), slice::from_ref(&i32)));
+        // Core casts do not reinterpret values between extension types.
+        let generic_extension = |id| {
+            DType::Extension(
+                extension_dtype_with_id(id, vec![], DType::Primitive(PType::I64, NonNullable))
+                    .expect("build generic extension dtype"),
+            )
+        };
+        assert!(!kernels.supports(
+            &Cast.bind(generic_extension("test.target")),
+            &[generic_extension("test.source")]
         ));
-        // FixedSizeBinary has no canonical encoding, so no kernel answers for it.
+        // FixedSizeBinary only casts to the same width, not to i32.
         assert!(!kernels.supports(&Cast.bind(i32), &[DType::FixedSizeBinary(16, NonNullable)]));
         Ok(())
+    }
+
+    /// Casts its one argument to the target in its options, declaring support by asking the
+    /// session about that nested cast.
+    #[derive(Clone)]
+    struct CastArg;
+
+    impl ScalarFnVTable for CastArg {
+        type Options = DType;
+
+        fn id(&self) -> ScalarFnId {
+            static ID: CachedId = CachedId::new("test.cast_arg");
+            *ID
+        }
+
+        fn arity(&self, _options: &Self::Options) -> Arity {
+            Arity::Exact(1)
+        }
+
+        fn child_name(&self, _options: &Self::Options, _child_idx: usize) -> ChildName {
+            ChildName::from("input")
+        }
+
+        fn return_dtype(&self, target: &DType, _args: &[DType]) -> VortexResult<DType> {
+            Ok(target.clone())
+        }
+
+        fn supports(&self, supports: SupportsFn<'_>, target: &DType, args: &[DType]) -> bool {
+            match args {
+                [arg] => supports(
+                    &ArrayDataRef::from(&Cast.bind(target.clone())),
+                    slice::from_ref(arg),
+                ),
+                _ => false,
+            }
+        }
+
+        fn execute(
+            &self,
+            _target: &DType,
+            _args: &dyn ExecutionArgs,
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<ArrayRef> {
+            vortex_bail!("CastArg only declares support")
+        }
+    }
+
+    /// A scalar function's own declaration answers from the cast declarations it asks about.
+    #[test]
+    fn scalar_fn_supports_asks_nested_questions() {
+        let session = VortexSession::empty().with::<KernelSession>();
+        let i32 = DType::Primitive(PType::I32, NonNullable);
+        let i64 = DType::Primitive(PType::I64, NonNullable);
+        let fsb = DType::FixedSizeBinary(16, NonNullable);
+
+        let kernels = session.kernels();
+        assert!(!kernels.supports(&CastArg.bind(i64.clone()), slice::from_ref(&i32)));
+
+        kernels.register_scalar_fn(CastArg);
+        assert!(kernels.supports(&CastArg.bind(i64.clone()), slice::from_ref(&i32)));
+        // Nothing declares a cast from FixedSizeBinary.
+        assert!(!kernels.supports(&CastArg.bind(i64.clone()), &[fsb]));
+        assert!(!kernels.supports(&CastArg.bind(i64), &[]));
     }
 
     #[test]

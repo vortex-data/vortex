@@ -56,7 +56,7 @@ def extract_panic_location(log_content: str) -> str:
         return match.group(1)
 
     # Look for "panicked at 'msg', file:line" pattern (older Rust format)
-    match = re.search(r"panicked at [^,]+, ([^:]+:\d+)", log_content)
+    match = re.search(r"panicked at [^,\n]+, ([^:\n]+:\d+)", log_content)
     if match and not _is_noise_path(match.group(1)):
         return match.group(1)
 
@@ -304,9 +304,21 @@ def extract_stack_frames(log_content: str) -> list[str]:
 _MAX_RAW_TRACE_LINES = 40
 
 
+def _drop_panic_frames(lines: list[str]) -> list[str]:
+    for index, line in enumerate(lines):
+        if "rust_begin_unwind" not in line:
+            continue
+        rest = lines[index + 1 :]
+        while rest and rest[0].lstrip().startswith("at "):
+            rest = rest[1:]
+        header = [first for first in lines[:1] if first.rstrip().endswith(":")]
+        return header + rest
+    return lines
+
+
 def _truncate_trace(raw: str) -> str:
     """Truncate a raw stack trace to _MAX_RAW_TRACE_LINES."""
-    lines = textwrap.dedent(raw).splitlines()
+    lines = _drop_panic_frames(textwrap.dedent(raw).splitlines())
     kept = lines[:_MAX_RAW_TRACE_LINES]
     if len(lines) > _MAX_RAW_TRACE_LINES:
         kept.append(f"... ({len(lines) - _MAX_RAW_TRACE_LINES} more frames truncated)")
@@ -398,7 +410,7 @@ def normalize_message(message: str) -> str:
 
 def extract_crash_info(log_path: str | Path, crash_path: str | Path | None = None) -> CrashInfo:
     """Extract crash information from log file and optional crash seed."""
-    log_content = Path(log_path).read_text()
+    log_content = Path(log_path).read_text(encoding="utf-8", errors="replace")
 
     panic_location = extract_panic_location(log_content)
     crash_location = extract_crash_location(log_content)
@@ -409,10 +421,18 @@ def extract_crash_info(log_path: str | Path, crash_path: str | Path | None = Non
     debug_output = extract_debug_output(log_content)
     harness = re.search(r"^Running: .*\n((?:.*\n)*?)thread .* panicked at", log_content, re.M)
 
-    # Compute hashes
-    stack_trace_hash = compute_hash("\n".join(stack_frames[:5]))
+    # Compute hashes, preserving "unknown" sentinels instead of hashing them
+    stack_trace_hash = (
+        "unknown"
+        if not stack_frames or stack_frames == ["unknown"]
+        else compute_hash("\n".join(stack_frames[:5]))
+    )
     normalized_msg = normalize_message(panic_message)
-    message_hash = compute_hash(normalized_msg)
+    message_hash = (
+        "unknown"
+        if not panic_message or panic_message == "unknown" or normalized_msg == "unknown"
+        else compute_hash(normalized_msg)
+    )
 
     # Compute seed hash if crash file provided
     seed_hash = "unknown"

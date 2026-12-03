@@ -55,7 +55,7 @@ impl CastReduce for VarBinView {
 impl CastKernel for VarBinView {
     fn supports(_supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
         // Only a change of nullability: Utf8 and Binary do not convert into each other.
-        source.eq_ignore_nullability(target)
+        (source.is_utf8() || source.is_binary()) && source.eq_ignore_nullability(target)
     }
 
     fn cast(

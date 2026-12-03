@@ -16,7 +16,7 @@
 //! writers reject them for now. [`initialize`] registers them in a session.
 #![deny(missing_docs)]
 
-use vortex_array::session::ArraySessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
 
 mod elias_fano;
@@ -36,8 +36,8 @@ pub use unary::unary_encode;
 
 /// Register this crate's encodings in `session`.
 pub fn initialize(session: &VortexSession) {
-    session.arrays().register(EliasFano);
-    session.arrays().register(Unary);
+    session.register_array(EliasFano, EliasFano);
+    session.register_array(Unary, Unary);
 }
 
 #[cfg(test)]

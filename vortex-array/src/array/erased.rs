@@ -97,6 +97,12 @@ impl ArrayRef {
         &self.0.data
     }
 
+    /// Takes the slots of this array when nothing else holds it, for the iterative drop of deep
+    /// trees.
+    pub(crate) fn take_slots_if_unique(&mut self) -> Option<ArraySlots> {
+        Arc::get_mut(&mut self.0).map(|inner| std::mem::take(&mut *inner.slots))
+    }
+
     /// Returns a mutable reference to the inner if this is the sole owner.
     ///
     /// The caller may change the array, so it is no longer known to be optimized.
@@ -181,7 +187,7 @@ impl ArrayHash for ArrayRef {
         self.0.dtype.hash(state);
         self.0.encoding_id.hash(state);
         self.0.slots.len().hash(state);
-        for slot in &self.0.slots {
+        for slot in self.0.slots.iter() {
             slot.array_hash(state, accuracy);
         }
         self.0
@@ -748,7 +754,12 @@ impl ArrayRef {
         // step runs and possibly drops the last reference. Moving `self` in without an extra
         // `Arc` clone preserves uniqueness, so execute-time metadata cursors can use
         // `Arc::get_mut`.
-        let execute = self.0.data.execute_fn();
+        // The session's registry of `execute` steps first.
+        let execute = ctx
+            .registered_execute(self.0.encoding_id)
+            // TODO(joe): temporary until every encoding and scalar function registers its
+            // `execute` with the session; then an unregistered id becomes an error.
+            .unwrap_or_else(|| self.0.data.execute_fn());
         execute(self, ctx)
     }
 

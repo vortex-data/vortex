@@ -16,6 +16,7 @@ use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
 use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar_fn::Arity;
@@ -112,7 +113,7 @@ impl ScalarFnVTable for StatFn {
         stat_dtype(options.aggregate_fn(), &arg_dtypes[0])
     }
 
-    fn supports(&self, options: &Self::Options, args: &[DType]) -> bool {
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
         match args {
             [input] => options.aggregate_fn().state_dtype(input).is_some(),
             _ => false,

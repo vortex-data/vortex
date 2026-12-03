@@ -19,9 +19,9 @@ VariantPath: TypeAlias = str | int | Sequence[str | int]
 @final
 class Expr:
     @override
-    def __eq__(self, other: IntoExpr) -> Expr: ...  # ty: ignore[invalid-method-override]
+    def __eq__(self, other: IntoExpr) -> Expr: ...  # ty: ignore[incompatible-method-override]
     @override
-    def __ne__(self, other: IntoExpr) -> Expr: ...  # ty: ignore[invalid-method-override]
+    def __ne__(self, other: IntoExpr) -> Expr: ...  # ty: ignore[incompatible-method-override]
     def __lt__(self, other: IntoExpr) -> Expr: ...
     def __le__(self, other: IntoExpr) -> Expr: ...
     def __gt__(self, other: IntoExpr) -> Expr: ...
@@ -122,6 +122,21 @@ def in_list(value: IntoExpr, list: IntoExpr) -> Expr: ...
 def list_length(child: IntoExpr) -> Expr: ...
 def list_sum(child: IntoExpr, *, skip_nans: bool = True) -> Expr: ...
 
+# Temporal
+def change_time_unit(
+    child: IntoExpr,
+    unit: Literal["ns", "us", "ms", "s", "days"],
+    rounding: Literal["exact", "toward_zero", "floor", "nearest_ties_away_from_zero"] = "exact",
+) -> Expr: ...
+def date_at_time(date: IntoExpr, time: IntoExpr, unit: Literal["ns", "us", "ms", "s"]) -> Expr: ...
+def replace_time_zone(
+    child: IntoExpr,
+    time_zone: str | None,
+    *,
+    ambiguous: IntoExpr = "raise",
+    non_existent: Literal["raise", "null"] = "raise",
+) -> Expr: ...
+
 # Conditionals and misc
 def case_when(
     when_then: Iterable[tuple[IntoExpr, IntoExpr]],
@@ -135,10 +150,3 @@ def variant_get(child: IntoExpr, path: VariantPath, dtype: DType | None = None) 
 
 # Serialization
 def deserialize(data: bytes) -> Expr: ...
-def replace_time_zone(
-    child: IntoExpr,
-    time_zone: str | None,
-    *,
-    ambiguous: IntoExpr = "raise",
-    non_existent: Literal["raise", "null"] = "raise",
-) -> Expr: ...

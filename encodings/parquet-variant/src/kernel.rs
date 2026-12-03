@@ -21,6 +21,7 @@ use parquet_variant_compute::ShreddedSchemaBuilder;
 use parquet_variant_compute::VariantArray as ArrowVariantArray;
 use parquet_variant_compute::shred_variant;
 use parquet_variant_compute::variant_get as arrow_variant_get;
+use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayVTable;
 use vortex_array::ArrayView;
@@ -49,6 +50,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::kernel::ExecuteParentKernel;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
@@ -312,6 +314,18 @@ impl ExecuteParentKernel<Extension> for JsonExtensionToVariantKernel {
             return Ok(None);
         }
         json_strings_to_variant(array.storage_array().clone(), parent, ctx).map(Some)
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _parent: &ArrayDataRef,
+        children: &[DType],
+    ) -> bool {
+        match children {
+            [input] => input.as_extension_opt().is_some_and(|ext| ext.is::<Json>()),
+            _ => false,
+        }
     }
 }
 
@@ -1860,7 +1874,7 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(test_cases = 300)]
+    #[vortex_hegel::test(test_cases = 300)]
     fn shredded_strings_convert_to_decimals_as_arrow_does(tc: TestCase) {
         check_strings_convert_to_decimals_as_arrow_does(&tc)
             .vortex_expect("shredded strings must convert to decimals as Arrow converts them");
@@ -1927,7 +1941,7 @@ mod tests {
 
     /// The typed values of each shredded type convert through Vortex, the unshredded values
     /// through Arrow.
-    #[hegel::test(test_cases = 300)]
+    #[vortex_hegel::test(test_cases = 300)]
     fn shredded_values_convert_to_decimals_as_arrow_does(tc: TestCase) {
         check_values_convert_to_decimals_as_arrow_does(&tc)
             .vortex_expect("shredded values must convert to decimals as Arrow converts them");

@@ -23,7 +23,7 @@ use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
-use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr as pb;
 use vortex_array::proto::expr::variant_path_element;
 use vortex_array::scalar::DecimalValue;
@@ -38,7 +38,7 @@ use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::display::ExprDisplay;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
@@ -51,8 +51,7 @@ use crate::variant_pack::VariantPack;
 
 /// Registers [`VariantGet`] and its kernels.
 pub(crate) fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(VariantGet);
-    session.kernels().register_scalar_fn_supports(VariantGet);
+    session.register_scalar_fn(VariantGet);
     lazy::initialize(session);
     variant::initialize(session);
 }
@@ -153,7 +152,7 @@ impl ScalarFnVTable for VariantGet {
             .map_or(DType::Variant(Nullability::Nullable), DType::as_nullable))
     }
 
-    fn supports(&self, options: &Self::Options, args: &[DType]) -> bool {
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
         matches!(args, [DType::Variant(_)]) && options.dtype().is_none_or(has_row_builder)
     }
 
@@ -267,10 +266,10 @@ impl ScalarFnVTable for VariantGet {
     }
 }
 
-/// Returns whether `canonical` only wraps `input` again, as a constant canonicalizes to a Variant
-/// array over itself. Extracting from it would build the same extraction again.
+/// Returns whether canonical only wraps input again, as constant canonicalizes
+/// to a Variant array over itself
 fn wraps_input(canonical: &VariantArray, input: &ArrayRef) -> bool {
-    canonical.shredded().is_none() && ArrayRef::ptr_eq(canonical.core_storage(), input)
+    canonical.shredded().is_none() && canonical.core_storage().encoding_id() == input.encoding_id()
 }
 
 fn variant_get_scalar(

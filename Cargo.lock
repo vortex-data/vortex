@@ -891,9 +891,9 @@ checksum = "5d2050892d4691cf110586070786712b504985a4d37ed64a9cd8a402718e1706"
 
 [[package]]
 name = "asyncband"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e53c31fb18f42e765610b2146531390e56966f601d8ffca530d292a34fe4218"
+checksum = "5f8bb6c71aaeab1228c642815ce997b9a9a6ae8fe37f774afcf22361acbd349e"
 
 [[package]]
 name = "atoi"
@@ -2566,20 +2566,22 @@ dependencies = [
 
 [[package]]
 name = "dashu-base"
-version = "0.4.3"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993b95dc1b248e3f5747dcb017a41d6e75853a2e5ee4504f7d537c5b8dffdae4"
+checksum = "861a614e79388a4c72aa66b0bdabc91e3a4f30d53e0c8d962953e207d75884d0"
+dependencies = [
+ "num-modular",
+]
 
 [[package]]
 name = "dashu-int"
-version = "0.4.3"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49c05a0d5cb0b39fcc87c46432fdac24b90dce239857c7f6b798be4ffc3c42c6"
+checksum = "64a0490b40a6a3f6427970035f17f76fd59c01d3cd9f9140809672863a0d64c8"
 dependencies = [
  "cfg-if",
  "dashu-base",
  "num-modular",
- "rustversion",
  "static_assertions",
 ]
 
@@ -4061,7 +4063,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4604,14 +4606,12 @@ dependencies = [
 
 [[package]]
 name = "generator"
-version = "0.8.12"
+version = "0.8.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea6c6a73cd1aa4f4f00c02b109fa55d3a9d6ecc2fc4f53177b74ed6ee23b0c53"
+checksum = "66831419d9074e766421508dff218bf79d99616bc5e56e34599d3b433714a4a4"
 dependencies = [
- "cc",
  "libc",
  "log",
- "rustversion",
  "windows-core 0.100.0",
  "windows-sys 0.61.2",
 ]
@@ -5008,43 +5008,38 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hegeltest"
-version = "0.28.8"
+version = "0.54.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0adb40fccb35b662e60694e7438765ae816cfa27acd3afce47f461a693219bda"
+checksum = "b57f84ef31994e38062c17c56aadc7385c1ec578f1d50e96e55d905c6b5edb4d"
 dependencies = [
- "crc32fast",
- "dashu-int",
  "hegeltest-c",
  "hegeltest-macros",
- "miniz_oxide 0.8.9",
  "parking_lot 0.12.5",
- "paste",
- "rand 0.10.4",
- "rustc-hash",
- "tempfile",
 ]
 
 [[package]]
 name = "hegeltest-c"
-version = "0.30.5"
+version = "0.53.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7758b5ad120822e6f65428bce008564b7d574d666ef03b6e915fb9dae90552a4"
+checksum = "52c23bad5c185038d68771fb7c14f31a6e4eeccaf2a4c319b3cb7570f94c98c3"
 dependencies = [
  "dashu-int",
  "hashbrown 0.17.2",
  "libm",
  "miniz_oxide 0.8.9",
- "parking_lot 0.12.5",
+ "once_cell",
  "rand 0.10.4",
  "rustc-hash",
- "tempfile",
+ "rustix",
+ "toml 1.2.3+spec-1.1.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "hegeltest-macros"
-version = "0.28.8"
+version = "0.54.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b21c727be5d17c6fb655bdd5a054772e0d4bc10834c6ac476bdffbcff138ff5f"
+checksum = "14529f5a2186e22b0a8704e3fff7dd62974167757d1ae6239860c8885d8480e0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5571,9 +5566,9 @@ dependencies = [
 
 [[package]]
 name = "io-uring"
-version = "0.7.16"
+version = "0.7.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "878c26bc5e45fe089ce2ca25689260c152a87ce1d7de2ca86101efeea6973932"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -9000,7 +8995,7 @@ version = "3.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "163fc123fc7cf763a7c7f00f56825100e5dba5002c682eaa46f0bcd789d01bcd"
 dependencies = [
- "asyncband 0.8.0",
+ "asyncband 0.8.1",
  "bytes",
  "form_urlencoded",
  "futures",
@@ -9040,7 +9035,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1eb4e857da46e242365c17ad0bc8ed2899d7c04b38add449c21a309b8776786"
 dependencies = [
  "anyhow",
- "asyncband 0.8.0",
+ "asyncband 0.8.1",
  "base64 0.23.1",
  "bytes",
  "hex",
@@ -9680,9 +9675,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -10258,7 +10253,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -11044,6 +11039,7 @@ dependencies = [
  "mimalloc",
  "parquet 60.2.0",
  "rand 0.10.4",
+ "rstest",
  "serde_json",
  "tokio",
  "tracing",
@@ -11077,6 +11073,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
+ "vortex-temporal",
  "vortex-utils",
  "vortex-uuid",
  "vortex-zigzag",
@@ -11100,9 +11097,11 @@ dependencies = [
  "rstest",
  "vortex-array",
  "vortex-buffer",
+ "vortex-compute",
  "vortex-error",
  "vortex-fastlanes",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -11131,7 +11130,6 @@ dependencies = [
  "insta",
  "inventory",
  "itertools 0.14.0",
- "jiff 1.0.3",
  "mimalloc",
  "num-traits",
  "num_enum",
@@ -11162,6 +11160,7 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-utils",
@@ -11205,10 +11204,12 @@ dependencies = [
  "vortex-expr",
  "vortex-fsst",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-onpair",
  "vortex-scan",
  "vortex-session",
+ "vortex-temporal",
  "vortex-zstd",
 ]
 
@@ -11317,6 +11318,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
+ "vortex-temporal",
  "vortex-utils",
  "vortex-zigzag",
  "vortex-zstd",
@@ -11344,6 +11346,7 @@ dependencies = [
  "tracing",
  "vortex-bench-support",
  "vortex-error",
+ "vortex-hegel",
 ]
 
 [[package]]
@@ -11413,6 +11416,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -11433,6 +11437,7 @@ dependencies = [
  "vortex-error",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
  "vortex-utils",
 ]
 
@@ -11542,6 +11547,7 @@ dependencies = [
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
  "async-trait",
+ "codspeed-divan-compat",
  "datafusion 56.0.0",
  "datafusion-catalog 56.0.0",
  "datafusion-common 56.0.0",
@@ -11559,6 +11565,7 @@ dependencies = [
  "futures",
  "insta",
  "itertools 0.14.0",
+ "mimalloc",
  "object_store 0.14.2",
  "parking_lot 0.12.5",
  "rstest",
@@ -11594,6 +11601,7 @@ dependencies = [
  "vortex-mask",
  "vortex-session",
  "vortex-sparse",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -11614,6 +11622,7 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -11742,6 +11751,7 @@ dependencies = [
  "vortex-expr",
  "vortex-fastlanes",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-sparse",
@@ -11822,6 +11832,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
+ "vortex-temporal",
  "vortex-tensor",
  "vortex-utils",
  "vortex-zigzag",
@@ -11846,6 +11857,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -11859,7 +11871,6 @@ dependencies = [
  "hegeltest",
  "insta",
  "itertools 0.14.0",
- "jiff 1.0.3",
  "memchr",
  "mimalloc",
  "num-traits",
@@ -11876,8 +11887,10 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-expr",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
  "vortex-utils",
 ]
 
@@ -11916,9 +11929,19 @@ dependencies = [
  "vortex-row",
  "vortex-session",
  "vortex-spatial",
+ "vortex-temporal",
  "vortex-tensor",
  "vortex-utils",
  "vortex-uuid",
+]
+
+[[package]]
+name = "vortex-hegel"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -12011,6 +12034,7 @@ dependencies = [
  "arrow-schema 60.2.0",
  "hegeltest",
  "prost 0.14.6",
+ "serde",
  "serde_json",
  "vortex-array",
  "vortex-arrow",
@@ -12018,6 +12042,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-session",
 ]
 
@@ -12075,7 +12100,9 @@ dependencies = [
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
+ "vortex-temporal",
  "vortex-utils",
+ "vortex-zstd",
 ]
 
 [[package]]
@@ -12092,6 +12119,7 @@ dependencies = [
  "vortex-bench-support",
  "vortex-buffer",
  "vortex-error",
+ "vortex-hegel",
 ]
 
 [[package]]
@@ -12157,11 +12185,13 @@ dependencies = [
  "vortex-expr",
  "vortex-file",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-io",
  "vortex-json",
  "vortex-layout",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
  "vortex-uuid",
 ]
 
@@ -12249,8 +12279,10 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -12300,6 +12332,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -12333,6 +12366,7 @@ dependencies = [
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -12360,6 +12394,7 @@ dependencies = [
  "vortex-expr",
  "vortex-file",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-io",
  "vortex-layout",
  "vortex-mask",
@@ -12412,6 +12447,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "vortex-temporal"
+version = "0.1.0"
+dependencies = [
+ "codspeed-divan-compat",
+ "hegeltest",
+ "jiff 1.0.3",
+ "mimalloc",
+ "num_enum",
+ "prost 0.14.6",
+ "rstest",
+ "serde",
+ "serde_json",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-hegel",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
 name = "vortex-tensor"
 version = "0.1.0"
 dependencies = [
@@ -12434,6 +12491,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-edition",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-uuid",
@@ -12507,7 +12565,9 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
+ "vortex-hegel",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -12880,6 +12940,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-numerics"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12961,6 +13027,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

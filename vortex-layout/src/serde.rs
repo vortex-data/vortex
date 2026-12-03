@@ -65,58 +65,97 @@ pub fn layout_from_flatbuffer_with_options(
     session: &VortexSession,
     allow_unknown: bool,
 ) -> VortexResult<LayoutRef> {
-    let layout_session = session.layouts();
-    let layouts = layout_session.registry();
-    let fb_layout = root_with_opts::<layout::Layout>(&LAYOUT_VERIFIER, &flatbuffer)?;
-    let encoding_id = layout_ctx
-        .resolve(fb_layout.encoding())
-        .ok_or_else(|| vortex_err!("Invalid encoding ID: {}", fb_layout.encoding()))?;
-    let encoding = layouts.get(&encoding_id);
-
-    if encoding.is_none() && allow_unknown {
-        return foreign_layout_from_fb(fb_layout, dtype, layout_ctx);
-    }
-    let encoding =
-        encoding.ok_or_else(|| vortex_err!("Invalid encoding ID: {}", fb_layout.encoding()))?;
-
-    // SAFETY: we validate the flatbuffer above in the `root` call, and extract a loc.
-    let viewed_children = unsafe {
-        ViewedLayoutChildren::new_unchecked(
-            flatbuffer.clone(),
-            fb_layout._tab.loc(),
-            ctx.clone(),
-            layout_ctx.clone(),
-            layouts.clone(),
-            allow_unknown,
-            session.clone(),
-        )
-    };
-
-    let build_ctx = LayoutBuildContext {
+    VerifiedLayout::try_new(flatbuffer, layout_ctx.clone())?.deserialize(
+        dtype,
+        ctx,
         session,
-        array_read_ctx: ctx,
-    };
-    let layout = encoding.deserialize(
-        LayoutDeserialization {
-            serialized_id: encoding_id,
-            dtype,
-            row_count: fb_layout.row_count(),
-            metadata: fb_layout
-                .metadata()
-                .map(|m| m.bytes())
-                .unwrap_or_else(|| &[]),
-            segment_ids: fb_layout
-                .segments()
-                .unwrap_or_default()
-                .iter()
-                .map(SegmentId::from)
-                .collect(),
-            children: &viewed_children,
-        },
-        &build_ctx,
-    )?;
+        allow_unknown,
+    )
+}
 
-    Ok(layout)
+/// A verified [`FlatBuffer`] and the [`ReadContext`] used to resolve its encoding IDs.
+#[derive(Clone, Debug)]
+pub struct VerifiedLayout {
+    flatbuffer: FlatBuffer,
+    layout_ctx: ReadContext,
+}
+
+impl VerifiedLayout {
+    /// Verifies the root layout before it can be used for deserialization.
+    pub fn try_new(flatbuffer: FlatBuffer, layout_ctx: ReadContext) -> VortexResult<Self> {
+        root_with_opts::<layout::Layout>(&LAYOUT_VERIFIER, &flatbuffer)?;
+
+        Ok(Self {
+            flatbuffer,
+            layout_ctx,
+        })
+    }
+
+    fn root(&self) -> layout::Layout<'_> {
+        // SAFETY: `try_new` verified this immutable buffer.
+        unsafe { flatbuffers::root_unchecked::<layout::Layout>(&self.flatbuffer) }
+    }
+
+    /// Deserializes the root layout, leaving children lazy where the encoding permits it.
+    pub fn deserialize(
+        &self,
+        dtype: &DType,
+        ctx: &ReadContext,
+        session: &VortexSession,
+        allow_unknown: bool,
+    ) -> VortexResult<LayoutRef> {
+        let layout_session = session.layouts();
+        let layouts = layout_session.registry();
+        let fb_layout = self.root();
+        let encoding_id = self
+            .layout_ctx
+            .resolve(fb_layout.encoding())
+            .ok_or_else(|| vortex_err!("Invalid encoding ID: {}", fb_layout.encoding()))?;
+        let encoding = layouts.get(&encoding_id);
+
+        if encoding.is_none() && allow_unknown {
+            return foreign_layout_from_fb(fb_layout, dtype, &self.layout_ctx);
+        }
+        let encoding =
+            encoding.ok_or_else(|| vortex_err!("Invalid encoding ID: {}", fb_layout.encoding()))?;
+
+        // SAFETY: `try_new` verified the immutable buffer that `fb_layout` points into.
+        let viewed_children = unsafe {
+            ViewedLayoutChildren::new_unchecked(
+                self.flatbuffer.clone(),
+                fb_layout._tab.loc(),
+                ctx.clone(),
+                self.layout_ctx.clone(),
+                layouts.clone(),
+                allow_unknown,
+                session.clone(),
+            )
+        };
+
+        let build_ctx = LayoutBuildContext {
+            session,
+            array_read_ctx: ctx,
+        };
+        encoding.deserialize(
+            LayoutDeserialization {
+                serialized_id: encoding_id,
+                dtype,
+                row_count: fb_layout.row_count(),
+                metadata: fb_layout
+                    .metadata()
+                    .map(|m| m.bytes())
+                    .unwrap_or_else(|| &[]),
+                segment_ids: fb_layout
+                    .segments()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(SegmentId::from)
+                    .collect(),
+                children: &viewed_children,
+            },
+            &build_ctx,
+        )
+    }
 }
 
 fn foreign_layout_from_fb(
@@ -278,6 +317,8 @@ mod tests {
     use crate::layouts::chunked::Chunked;
     use crate::layouts::flat::Flat;
     use crate::layouts::flat::FlatLayout;
+    use crate::layouts::foreign::foreign_serialization;
+    use crate::layouts::foreign::new_foreign_layout;
     use crate::segments::SegmentId;
     use crate::session::LayoutSession;
     use crate::session::LayoutSessionExt;
@@ -314,11 +355,12 @@ mod tests {
         fn serialize(
             &self,
             layout: &dyn DynLayout,
-            _session: &VortexSession,
+            session: &VortexSession,
         ) -> VortexResult<LayoutSerialization> {
+            // Both IDs share the flat wire format.
             Ok(LayoutSerialization {
                 serialized_id: flat_v0_id(),
-                metadata: layout.metadata(),
+                ..LayoutPlugin::serialize(&Flat, layout, session)?
             })
         }
 
@@ -337,6 +379,17 @@ mod tests {
                 ctx,
             )
         }
+
+        fn is_indivisible(&self) -> bool {
+            LayoutPlugin::is_indivisible(&Flat)
+        }
+    }
+
+    /// The metadata that a foreign layout was read with.
+    fn foreign_metadata(layout: &LayoutRef) -> Vec<u8> {
+        foreign_serialization(layout.as_ref())
+            .map(|serialization| serialization.metadata)
+            .unwrap_or_default()
     }
 
     /// Writes a flat layout through `layout_ctx` with `plugin` registered for flat layouts, then
@@ -362,6 +415,26 @@ mod tests {
             &ReadContext::new([]),
             &session,
         )
+    }
+
+    /// A foreign node keeps its wire ID, so a session that has a plugin for that ID must still
+    /// write the node back as it was read rather than hand it to the plugin.
+    #[test]
+    fn foreign_layout_is_written_back_despite_a_registered_plugin() -> VortexResult<()> {
+        let session = VortexSession::empty().with::<LayoutSession>();
+        let foreign = new_foreign_layout(
+            VTable::id(&Flat),
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            10,
+            vec![1, 2, 3],
+            vec![SegmentId::from(0)],
+            vec![],
+        );
+
+        let serialization = session.layout_serialize(foreign.as_ref())?;
+        assert_eq!(serialization.serialized_id, VTable::id(&Flat));
+        assert_eq!(serialization.metadata, vec![1, 2, 3]);
+        Ok(())
     }
 
     #[test]
@@ -455,7 +528,7 @@ mod tests {
 
         assert_eq!(layout.encoding_id().as_ref(), "vortex.test.foreign_layout");
         assert_eq!(layout.row_count(), 10);
-        assert_eq!(layout.metadata(), vec![1, 2, 3]);
+        assert_eq!(foreign_metadata(&layout), vec![1, 2, 3]);
         assert_eq!(layout.segment_ids().len(), 1);
         assert_eq!(*layout.segment_ids()[0], 7);
         assert_eq!(layout.nchildren(), 1);
@@ -465,7 +538,7 @@ mod tests {
             child.encoding_id().as_ref(),
             "vortex.test.foreign_child_layout"
         );
-        assert_eq!(child.metadata(), vec![9]);
+        assert_eq!(foreign_metadata(&child), vec![9]);
     }
 
     fn unknown_leaf_id() -> LayoutId {

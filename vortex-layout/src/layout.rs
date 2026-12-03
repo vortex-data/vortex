@@ -9,7 +9,6 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use itertools::Itertools;
-use vortex_array::SerializeMetadata;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_error::VortexExpect;
@@ -269,11 +268,11 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     /// Returns the relationship of the child in logical `slot`, or `None` if the slot is absent.
     fn dyn_slot_type(&self, slot: usize) -> Option<LayoutChildType>;
 
-    /// Serializes layout-specific metadata.
-    fn dyn_metadata(&self) -> Vec<u8>;
-
     /// Returns directly referenced segment IDs.
     fn dyn_segment_ids(&self) -> Vec<SegmentId>;
+
+    /// Formats a human-readable description of the layout-specific data.
+    fn dyn_metadata_fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result;
 
     /// Constructs a reader.
     fn dyn_new_reader(
@@ -358,12 +357,12 @@ impl<V: VTable> DynLayout for Layout<V> {
         Layout::slot_type(self, slot)
     }
 
-    fn dyn_metadata(&self) -> Vec<u8> {
-        V::metadata(self).serialize()
-    }
-
     fn dyn_segment_ids(&self) -> Vec<SegmentId> {
         self.inner.segment_ids.clone()
+    }
+
+    fn dyn_metadata_fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self.data(), f)
     }
 
     fn dyn_new_reader(
@@ -490,14 +489,16 @@ impl dyn DynLayout + '_ {
         self.dyn_slot_type(slot)
     }
 
-    /// Returns serialized layout-specific metadata.
-    pub fn metadata(&self) -> Vec<u8> {
-        self.dyn_metadata()
-    }
-
     /// Returns directly referenced segment IDs.
     pub fn segment_ids(&self) -> Vec<SegmentId> {
         self.dyn_segment_ids()
+    }
+
+    /// Formats a human-readable description of the layout-specific data.
+    ///
+    /// This describes the in-memory layout, not the metadata that its plugin writes.
+    pub fn metadata_fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        self.dyn_metadata_fmt(f)
     }
 
     /// Visits this layout and every layout below it, depth first in slot order.

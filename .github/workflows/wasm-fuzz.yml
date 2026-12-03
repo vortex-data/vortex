@@ -57,7 +57,7 @@ jobs:
       - uses: ./.github/actions/setup-fuzz-linker
 
       - name: Install wasmfuzz
-        run: cargo install --git https://github.com/CISPA-SysSec/wasmfuzz --locked
+        run: cargo install --git https://github.com/CISPA-SysSec/wasmfuzz --locked wasmfuzz
 
       - name: Run wasmfuzz
         id: fuzz

@@ -41,9 +41,21 @@ use crate::zip::Zip;
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_execute_parent_kernel(FillNull.id(), Struct, StructFillNullKernel);
-    kernels.register_execute_parent_kernel(FillNull.id(), ListView, ZipFillNullKernel);
-    kernels.register_execute_parent_kernel(FillNull.id(), FixedSizeList, ZipFillNullKernel);
-    kernels.register_execute_parent_kernel(FillNull.id(), Map, ZipFillNullKernel);
+    kernels.register_execute_parent_kernel(
+        FillNull.id(),
+        ListView,
+        ZipFillNullKernel(|d| matches!(d, DType::List(..))),
+    );
+    kernels.register_execute_parent_kernel(
+        FillNull.id(),
+        FixedSizeList,
+        ZipFillNullKernel(|d| matches!(d, DType::FixedSizeList(..))),
+    );
+    kernels.register_execute_parent_kernel(
+        FillNull.id(),
+        Map,
+        ZipFillNullKernel(|d| matches!(d, DType::Map(..))),
+    );
 }
 
 /// Fills null struct rows with the fields of a struct scalar.
@@ -116,7 +128,7 @@ impl ExecuteParentKernel<Struct> for StructFillNullKernel {
         _parent: &ArrayDataRef,
         children: &[DType],
     ) -> bool {
-        supports_fill(children)
+        supports_fill(children, |d| matches!(d, DType::Struct(..)))
     }
 }
 
@@ -124,8 +136,8 @@ impl ExecuteParentKernel<Struct> for StructFillNullKernel {
 ///
 /// Reuses `zip` instead of rebuilding offsets here. The zip result is nullable like the input, so
 /// a cast gives it the nullability of the fill value. The result is lazy.
-#[derive(Default, Debug)]
-struct ZipFillNullKernel;
+#[derive(Debug)]
+struct ZipFillNullKernel(fn(&DType) -> bool);
 
 impl<V: VTable> ExecuteParentKernel<V> for ZipFillNullKernel {
     type Parent = ExactScalarFn<FillNull>;
@@ -173,14 +185,18 @@ impl<V: VTable> ExecuteParentKernel<V> for ZipFillNullKernel {
         _parent: &ArrayDataRef,
         children: &[DType],
     ) -> bool {
-        supports_fill(children)
+        supports_fill(children, self.0)
     }
 }
 
 /// The fills that [`StructFillNullKernel`] and [`ZipFillNullKernel`] execute.
-fn supports_fill(children: &[DType]) -> bool {
+fn supports_fill(children: &[DType], matches_dtype: impl FnOnce(&DType) -> bool) -> bool {
     match children {
-        [input, fill] => fill_dtype_matches(input, fill) && FillNull::supports_dtype(input),
+        [input, fill] => {
+            matches_dtype(input)
+                && fill_dtype_matches(input, fill)
+                && FillNull::supports_dtype(input)
+        }
         _ => false,
     }
 }

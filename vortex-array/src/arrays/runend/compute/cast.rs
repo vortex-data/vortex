@@ -12,18 +12,11 @@ use crate::arrays::runend::array::RunEndArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::scalar_fn::builtin::cast::CastReduce;
+use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 
 impl CastReduce for RunEnd {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
-        // TODO: Expose a shared predicate for whether a cast is infallible given the source and
-        // target dtypes and the known validity of the input.
-        let safe_for_unused_values = match (array.dtype(), dtype) {
-            (DType::Primitive(from, _), DType::Primitive(to, _)) => {
-                to.is_float() || from.casts_losslessly_to(*to)
-            }
-            (from, to) => from.as_nullable() == to.as_nullable(),
-        };
-        if !safe_for_unused_values
+        if !cast_is_infallible_for_values(array.dtype(), dtype)
             || (!dtype.is_nullable() && !array.values().validity()?.definitely_no_nulls())
         {
             return Ok(None);
@@ -61,19 +54,19 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
+    use crate::extension::tests::extension_dtype;
     use crate::test_harness::ExpectedOutcome;
     use crate::test_harness::assert_execution_paths;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
-    fn test_cast_runend_ignores_unreferenced_null_timestamp() -> VortexResult<()> {
+    fn test_cast_runend_ignores_unreferenced_null_extension() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let timestamp = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
+        let ext_dtype =
+            extension_dtype(vec![0], DType::Primitive(PType::I64, Nullability::Nullable))?;
         let values = ExtensionArray::try_new(
-            timestamp,
+            ext_dtype,
             PrimitiveArray::from_option_iter([None, Some(5i64)]).into_array(),
         )?;
         let runs = RunEnd::try_new_offset_length(
@@ -83,7 +76,10 @@ mod tests {
             1,
             &mut ctx,
         )?;
-        let target = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
+        let target = extension_dtype(
+            vec![0],
+            DType::Primitive(PType::I64, Nullability::NonNullable),
+        )?;
         let expected = ExtensionArray::try_new(target.clone(), buffer![5i64].into_array())?;
         assert_execution_paths(
             &[runs.into_array()],

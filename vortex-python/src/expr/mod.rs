@@ -19,11 +19,12 @@ use vortex::expr::ScalarFnExprExt;
 use vortex::expr::binary;
 use vortex::expr::lit;
 use vortex::expr::proto::ExprSerializeProtoExt;
+use vortex::extension::datetime::TemporalRounding;
+use vortex::extension::datetime::TimeUnit;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::list_contains::ListContainsOptions;
 use vortex::functions::merge::DuplicateHandling;
-use vortex::functions::replace_time_zone::ReplaceTimeZoneOptions;
 use vortex::functions::variant_get::VariantPath;
 use vortex::functions::variant_get::VariantPathElement;
 use vortex::proto::expr as pb;
@@ -34,6 +35,7 @@ use vortex::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::scalar_fn::builtin::operators::CompareMode;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex::scalar_fn::builtin::operators::FloatOrder;
+use vortex::temporal::replace_time_zone::ReplaceTimeZoneOptions;
 
 use crate::dtype::PyDType;
 use crate::error::PyVortexResult;
@@ -98,6 +100,8 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(list_sum, &m)?)?;
 
     // Temporal
+    m.add_function(wrap_pyfunction!(change_time_unit, &m)?)?;
+    m.add_function(wrap_pyfunction!(date_at_time, &m)?)?;
     m.add_function(wrap_pyfunction!(replace_time_zone, &m)?)?;
 
     // Conditionals and misc
@@ -1535,4 +1539,62 @@ pub fn replace_time_zone(
             },
         ),
     })
+}
+
+/// Change a temporal expression's unit.
+///
+/// The unit accepts "ns", "us", "ms", "s", or "days". Rounding defaults to "exact" and also
+/// accepts "toward_zero", "floor", and "nearest_ties_away_from_zero".
+#[pyfunction]
+#[pyo3(signature = (child, unit, rounding = "exact"))]
+pub fn change_time_unit(child: PyIntoExpr, unit: &str, rounding: &str) -> PyResult<PyExpr> {
+    let unit = parse_temporal_time_unit(unit)?;
+    let rounding = match rounding {
+        "exact" => TemporalRounding::Exact,
+        "toward_zero" => TemporalRounding::TowardZero,
+        "floor" => TemporalRounding::Floor,
+        "nearest_ties_away_from_zero" => TemporalRounding::NearestTiesAwayFromZero,
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "Expected rounding 'exact', 'toward_zero', 'floor', or 'nearest_ties_away_from_zero', got '{rounding}'"
+            )));
+        }
+    };
+
+    Ok(PyExpr {
+        inner: expr::change_time_unit(child.into_inner(), unit, rounding),
+    })
+}
+
+/// This function uses a date and a time of day to give a timestamp without a time zone.
+///
+/// The ``time`` argument can be an expression that gives a time of day or a ``datetime.time``
+/// literal.
+/// The possible values of ``unit`` are ``"ns"``, ``"us"``, ``"ms"``, and ``"s"``.
+///
+/// The function gives an error during execution if the specified unit makes rounding necessary.
+#[pyfunction]
+pub fn date_at_time(date: PyIntoExpr, time: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
+    let unit = parse_temporal_time_unit(unit)?;
+    if unit == TimeUnit::Days {
+        return Err(PyValueError::new_err(
+            "The date_at_time unit must be 'ns', 'us', 'ms', or 's'. The unit is 'days'.",
+        ));
+    }
+    Ok(PyExpr {
+        inner: expr::date_at_time(date.into_inner(), time.into_inner(), unit),
+    })
+}
+
+fn parse_temporal_time_unit(unit: &str) -> PyResult<TimeUnit> {
+    match unit {
+        "ns" => Ok(TimeUnit::Nanoseconds),
+        "us" => Ok(TimeUnit::Microseconds),
+        "ms" => Ok(TimeUnit::Milliseconds),
+        "s" => Ok(TimeUnit::Seconds),
+        "days" => Ok(TimeUnit::Days),
+        _ => Err(PyValueError::new_err(format!(
+            "Expected unit 'ns', 'us', 'ms', 's', or 'days', got '{unit}'"
+        ))),
+    }
 }

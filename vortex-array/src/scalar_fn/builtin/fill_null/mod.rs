@@ -26,6 +26,7 @@ use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::VarBinView;
 use crate::dtype::DType;
+use crate::kernel::SupportsFn;
 use crate::optimizer::ArrayOptimizer;
 use crate::require_input;
 use crate::scalar::Scalar;
@@ -112,6 +113,16 @@ impl ScalarFnVTable for FillNull {
 
     fn return_dtype(&self, _options: &Self::Options, arg_dtypes: &[DType]) -> VortexResult<DType> {
         Self::output_dtype(&arg_dtypes[0], &arg_dtypes[1])
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        _args: &[DType],
+    ) -> bool {
+        // Canonical encodings' FillNullKernel impls declare support.
+        false
     }
 
     fn execute(
@@ -284,7 +295,10 @@ fn fill_null_canonical(
                 arr.dtype()
             )
         }
-        CanonicalView::Null(_) | CanonicalView::Union(_) | CanonicalView::Variant(_) => {
+        CanonicalView::Null(_)
+        | CanonicalView::FixedSizeBinary(_)
+        | CanonicalView::Union(_)
+        | CanonicalView::Variant(_) => {
             vortex_bail!("fill_null is not supported for {} arrays", arr.dtype())
         }
     }
