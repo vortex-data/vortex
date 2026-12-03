@@ -224,7 +224,7 @@ paste = "1.0.15"
 pco = "1.1.0"
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.15"
-pivco = { git = "https://github.com/spiraldb/pivco", rev = "e6ca7eea3af794b3886cf23e3d501b2ae1c3a841", features = ["std"] }
+pivco = { git = "https://github.com/spiraldb/pivco", rev = "b4843efe44ff96b278072afdb061bd0195f68fa7", features = ["std"] }
 primitive-types = { version = "0.14.0" }
 proc-macro2 = "1.0.95"
 prost = "0.14"
