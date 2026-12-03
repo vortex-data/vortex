@@ -22,9 +22,9 @@ use crate::layouts::dict::Dict;
 use crate::layouts::flat::Flat;
 use crate::layouts::foreign::foreign_serialization;
 use crate::layouts::indexed::Indexed;
+use crate::layouts::legacy_stats::LegacyStats;
 use crate::layouts::list::List;
 use crate::layouts::struct_::Struct;
-use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::Zoned;
 
 /// Registry of layout encodings.

@@ -34,7 +34,7 @@ use vortex::array::arrays::StructArray;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::error::VortexExpect;
 use vortex::layout::layouts::flat::Flat;
-use vortex::layout::layouts::zoned::LegacyStats;
+use vortex::layout::layouts::legacy_stats::LegacyStats;
 use vortex::layout::layouts::zoned::Zoned;
 
 use crate::browse::app::AppState;

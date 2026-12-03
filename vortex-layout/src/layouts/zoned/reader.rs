@@ -53,7 +53,7 @@ pub struct ZonedReader {
 }
 
 impl ZonedReader {
-    pub(super) fn try_new<V: VTable>(
+    pub(crate) fn try_new<V: VTable>(
         layout: Layout<V>,
         zone_count: usize,
         spec: ZoneMapSpec,
@@ -299,19 +299,13 @@ mod test {
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
-    use vortex_utils::aliases::hash_set::HashSet;
 
-    use crate::LayoutParts;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
     use crate::LayoutWriterContext;
-    use crate::VTable;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
-    use crate::layouts::zoned::LegacyStats;
-    use crate::layouts::zoned::ZoneMapSchema;
     use crate::layouts::zoned::Zoned;
-    use crate::layouts::zoned::ZonedData;
     use crate::layouts::zoned::ZonedLayout;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
@@ -491,72 +485,6 @@ mod test {
         })
     }
 
-    /// A legacy `vortex.stats` layout prunes with its `Stat`-named zone table, unless the file
-    /// records a zero zone length, as older files may.
-    #[rstest]
-    #[case::zero_zone_len(0, [true; 9])]
-    #[case::zoned_reader(
-        3,
-        [false, false, false, false, false, false, true, true, true]
-    )]
-    fn test_legacy_zoned_reader(
-        #[case] zone_len: u32,
-        #[case] expected: [bool; 9],
-    ) -> VortexResult<()> {
-        let ctx = LayoutWriterContext::from(ArrayContext::empty())
-            .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]));
-        let (segments, layout) = write_stats_layout(ctx);
-        let legacy = layout.as_::<LegacyStats>();
-        // The plugin reads a zero zone length as it is, so the layout is rebuilt with `zone_len`.
-        let legacy_layout = LayoutParts::new(
-            LegacyStats,
-            layout.dtype().clone(),
-            layout.row_count(),
-            vec![],
-            Arc::clone(legacy.children()),
-            ZonedData {
-                zone_len: zone_len as usize,
-                ..legacy.data().clone()
-            },
-        )
-        .into_typed()
-        .into_layout();
-
-        block_on(|handle| async {
-            let row_count = legacy_layout.row_count();
-            let session = session_with_handle(handle);
-            let reader =
-                legacy_layout.new_reader("".into(), segments, &session, &Default::default())?;
-
-            let expr = gt(root(), lit(7)).bind(reader.dtype())?;
-            let result = reader
-                .pruning_evaluation(
-                    &(0..row_count),
-                    &expr,
-                    Mask::new_true(row_count.try_into().unwrap()),
-                )?
-                .await?;
-
-            assert_eq!(result, Mask::from_iter(expected));
-
-            let root = root().bind(reader.dtype())?;
-            let projected = reader
-                .projection_evaluation(
-                    &(0..row_count),
-                    &root,
-                    MaskFuture::new_true(row_count.try_into().unwrap()),
-                )?
-                .await?;
-            let mut ctx = SESSION.create_execution_ctx();
-            assert_arrays_eq!(
-                projected,
-                buffer![1i32, 2, 3, 4, 5, 6, 7, 8, 9].into_array(),
-                &mut ctx
-            );
-            Ok(())
-        })
-    }
-
     /// A zone map whose zone count disagrees with `row_count` / `zone_len` is
     /// rejected on open. The fixture has 9 rows and 3 zones, so zone lengths 2 and 5 are invalid.
     #[rstest]
@@ -567,15 +495,11 @@ mod test {
         #[from(stats_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
         #[case] zone_len: usize,
     ) {
-        let zoned = layout.as_::<Zoned>();
-        let ZoneMapSchema::AggregateFns(aggregate_fns) = &zoned.zone_map_schema else {
-            unreachable!("ZonedStrategy writes aggregate functions")
-        };
         let invalid_layout = ZonedLayout::try_new(
             layout.slot(0).unwrap().vortex_expect("data child"),
             layout.slot(1).unwrap().vortex_expect("zones child"),
             NonZeroUsize::new(zone_len).vortex_expect("non zero"),
-            Arc::clone(aggregate_fns),
+            layout.as_::<Zoned>().aggregate_fns(),
         )
         .unwrap()
         .into_layout();

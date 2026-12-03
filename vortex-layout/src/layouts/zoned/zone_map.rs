@@ -48,8 +48,8 @@ use vortex_expr::stats::bind::bind_stats;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use crate::layouts::legacy_stats::legacy_stats_table_dtype;
 use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
-use crate::layouts::zoned::schema::legacy_stats_table_dtype;
 
 /// A zone map containing statistics for a column.
 /// Each row of the zone map corresponds to a chunk of the column.
@@ -382,8 +382,8 @@ mod tests {
     use vortex_functions::expr::is_null;
     use vortex_mask::Mask;
 
-    use crate::layouts::zoned::schema::legacy_stats_table_dtype;
-    use crate::layouts::zoned::schema::legacy_stats_to_aggregates;
+    use crate::layouts::legacy_stats::legacy_stats_table_dtype;
+    use crate::layouts::legacy_stats::legacy_stats_to_aggregates;
     use crate::layouts::zoned::zone_map::ZoneMap;
     use crate::test::SESSION;
 
