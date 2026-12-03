@@ -342,21 +342,27 @@ fn finishing_host_slice_guard_binds_context() -> Result<(), DriverError> {
 /// slice can be reused right away.
 #[test]
 fn page_locked_slices_are_read_before_copies_return() -> Result<(), DriverError> {
-    let Some((_context, stream, _)) = streams() else {
+    let Some((_context, stream, writer)) = streams() else {
         return Ok(());
     };
     let len = 1 << 20;
     // SAFETY: The context is current after `streams`, and the memory is freed below.
     let pointer = unsafe { memory::malloc_host(len, 0) }?;
-    // SAFETY: The allocation holds `len` bytes, initialized below.
-    let host = unsafe { std::slice::from_raw_parts_mut(pointer.cast::<u8>(), len) };
-    host.fill(1);
+    // SAFETY: We exclusively own `len` bytes and initialize them before forming the slice.
+    let host = unsafe {
+        pointer.cast::<u8>().write_bytes(1, len);
+        std::slice::from_raw_parts_mut(pointer.cast::<u8>(), len)
+    };
     let mut device = stream.alloc_zeros::<u8>(len)?;
     stream.memcpy_htod(&*host, &mut device)?;
     host.fill(2);
     assert!(stream.clone_dtoh(&device)?.iter().all(|byte| *byte == 1));
+
+    // Reading on the allocation stream must also follow a borrowed upload on a different stream.
+    writer.memcpy_htod_borrowed(host, &mut device)?;
+    host.fill(3);
     stream.memcpy_dtoh(&device, host)?;
-    assert!(host.iter().all(|byte| *byte == 1));
+    assert!(host.iter().all(|byte| *byte == 2));
     // SAFETY: The copies accessing the memory completed.
     unsafe { memory::free_host(pointer) }?;
     Ok(())
