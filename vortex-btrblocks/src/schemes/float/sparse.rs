@@ -121,6 +121,8 @@ impl Scheme for NullDominatedSparseScheme {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::FRAC_1_PI;
+
     #[cfg(feature = "pco")]
     use rand::RngExt;
     #[cfg(feature = "pco")]
@@ -151,9 +153,12 @@ mod tests {
     #[test]
     fn test_float_sparse_compresses_patch_values() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let input = PrimitiveArray::from_option_iter((0..65_536usize).map(|i| {
-            (i % 20 == 0).then_some((i / 20) as f64 * 0.25 + ((i * 7) % 13) as f64 * 0.01)
-        }))
+        // 95%-null non-ALP-encodable floats sharing upper mantissa bits: Sparse beats dense float
+        // schemes and cascades its non-null patch values (e.g. via ALP-RD).
+        let input = PrimitiveArray::from_option_iter(
+            (0..65_536usize)
+                .map(|i| (i % 20 == 0).then_some(1.0 + (i / 20) as f64 * FRAC_1_PI * 1e-12)),
+        )
         .into_array();
 
         let compressed = BtrBlocksCompressorBuilder::from_session(&SESSION)
