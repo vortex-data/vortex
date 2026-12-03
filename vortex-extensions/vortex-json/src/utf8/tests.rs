@@ -6,6 +6,7 @@ use std::error::Error;
 use hegel::TestCase;
 use hegel::generators as gs;
 use hegel::generators::Generator;
+use hegel::generators::PrintableGenerator;
 use prost::encoding::uint64;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -73,7 +74,7 @@ fn check_preserves_text(utf8: ArrayRef) -> VortexResult<()> {
 ///
 /// The nested documents go deeper than the default recursion limit of `serde_json`, which is 128,
 /// and their number is outside the `f64` range. Validation must accept both.
-fn json_documents() -> impl Generator<String> {
+fn json_documents() -> impl PrintableGenerator<String> {
     hegel::one_of!(
         gs::sampled_from(&["null", "true", "false", "[]", "{}"]).map(str::to_owned),
         gs::integers::<i64>().map(|value| value.to_string()),
