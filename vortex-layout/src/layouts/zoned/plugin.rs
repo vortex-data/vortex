@@ -426,6 +426,7 @@ mod tests {
             VTable::id(layout.vtable()),
             layout.dtype(),
         );
+
         Ok(())
     }
 

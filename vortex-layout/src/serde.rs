@@ -65,6 +65,9 @@ pub fn layout_from_flatbuffer(
     layout_from_flatbuffer_with_options(flatbuffer, dtype, layout_ctx, ctx, session, false)
 }
 
+/// Projects retained bytes for serialized layout roots without building child layouts.
+///
+/// The caller supplies `buffer_bytes` so shared FlatBuffers can be counted once across subtrees.
 pub(crate) fn projected_layout_bytes<'a>(
     roots: impl IntoIterator<Item = layout::Layout<'a>>,
     buffer_bytes: usize,
@@ -112,6 +115,7 @@ pub(crate) fn projected_layout_bytes<'a>(
         if encoding_id == Some(chunked_id) {
             chunk_offsets = chunk_offsets.saturating_add(child_count.saturating_add(1));
         }
+
         if let Some(node_children) = node_children {
             pending.extend(node_children.iter());
         }
@@ -606,6 +610,7 @@ mod tests {
         let separate = retained_bytes(Arc::clone(&second_children[1]));
 
         assert_eq!(separate - shared, len);
+
         Ok(())
     }
 
@@ -658,6 +663,7 @@ mod tests {
             with_chunk_offsets,
             without_chunk_offsets + 2 * size_of::<u64>()
         );
+
         Ok(())
     }
 

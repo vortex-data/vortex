@@ -272,7 +272,7 @@ impl Footer {
 
     /// Projects retained bytes for the footer, layout, statistics, and segment metadata.
     ///
-    /// Parsed layouts are projected as if lazy children had been expanded; this does not measure
+    /// Parsed layouts are projected as if lazy children had been expanded. This does not measure
     /// current process memory. Their FlatBuffers and UTF-8/binary scalar payload buffers are
     /// charged by visible length, so slices may retain a larger backing allocation. Clones share
     /// the computed estimate. Allocator bookkeeping, registry bookkeeping, plugin-owned heap
@@ -290,6 +290,7 @@ impl Footer {
     fn estimate_projected_retained_bytes(&self) -> usize {
         let mut statistics_footprint = StatisticsFootprint::default();
         let root_dtype_bytes = statistics_footprint.add_dtype(self.root_layout.dtype());
+
         let mut layout_footprint = LayoutFootprint::default();
         let layout_bytes = match &self.verified_layout {
             Some(layout) => layout
@@ -299,6 +300,7 @@ impl Footer {
                 .root_layout
                 .projected_retained_bytes(&mut statistics_footprint, &mut layout_footprint),
         };
+
         let statistics_bytes = self.statistics.as_ref().map_or(0, |statistics| {
             statistics.projected_retained_bytes(&mut statistics_footprint)
         });

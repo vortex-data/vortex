@@ -344,6 +344,7 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     ) -> usize {
         size_of_val(self)
     }
+
     /// Constructs a reader.
     fn dyn_new_reader(
         &self,
@@ -429,6 +430,7 @@ impl<V: VTable> DynLayout for Layout<V> {
             )
             .saturating_add(self.children().projected_retained_bytes(pending, footprint))
     }
+
     fn dyn_new_reader(
         &self,
         name: Arc<str>,
@@ -668,7 +670,7 @@ impl dyn DynLayout + '_ {
 
 /// Returns the heap bytes of the [`VTable::LayoutData`] of a built-in encoding.
 ///
-/// The generic [`DynLayout::dyn_projected_retained_bytes`] counts only the inline size of the layout
+/// The generic [`DynLayout::dyn_projected_retained_bytes`] counts only the inline size of layout
 /// data, because it cannot see inside `V::LayoutData`. Every other encoding returns zero: the other
 /// built-in encodings keep no heap state in their layout data, and plugin encodings are not known
 /// here.
