@@ -10,9 +10,9 @@ use num_traits::Bounded;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::generate::primitive_arrays;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
-use vortex_array::compute::conformance::hegel::draw_primitive_array;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
@@ -82,7 +82,7 @@ fn clear_sign_bits<T: NativePType + Bounded + BitAnd<Output = T> + Copy>(
 
 fn check_bitpacked(tc: &TestCase) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let prim = draw_primitive_array(tc, &INT_PTYPES, FL_MAX_LEN);
+    let prim = tc.draw(primitive_arrays(&INT_PTYPES, FL_MAX_LEN));
     let ptype = prim.ptype();
     // BitPacked requires non-negative signed values.
     let prim = if ptype.is_signed_int() {
@@ -118,7 +118,7 @@ fn check_bitpacked(tc: &TestCase) -> VortexResult<()> {
 
 fn check_delta(tc: &TestCase) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let prim = draw_primitive_array(tc, &INT_PTYPES, FL_MAX_LEN);
+    let prim = tc.draw(primitive_arrays(&INT_PTYPES, FL_MAX_LEN));
     let encoded = Delta::try_from_primitive_array(&prim, &mut ctx)?.into_array();
 
     check_encoding_roundtrip_and_ops(
@@ -132,7 +132,7 @@ fn check_delta(tc: &TestCase) -> VortexResult<()> {
 
 fn check_for(tc: &TestCase) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let prim = draw_primitive_array(tc, &INT_PTYPES, FL_MAX_LEN);
+    let prim = tc.draw(primitive_arrays(&INT_PTYPES, FL_MAX_LEN));
     let ptype = prim.ptype();
     let has_valid = prim
         .validity()?
@@ -160,7 +160,7 @@ fn check_for(tc: &TestCase) -> VortexResult<()> {
 
 fn check_rle(tc: &TestCase) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let prim = draw_primitive_array(tc, &RLE_PTYPES, FL_MAX_LEN);
+    let prim = tc.draw(primitive_arrays(&RLE_PTYPES, FL_MAX_LEN));
     let encoded = RLE::encode(prim.as_view(), &mut ctx)?.into_array();
 
     check_encoding_roundtrip_and_ops(

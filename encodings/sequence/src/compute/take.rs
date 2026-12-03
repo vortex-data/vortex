@@ -141,8 +141,8 @@ mod test {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::generate::validities;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::compute::conformance::hegel::draw_validity;
     use vortex_array::compute::conformance::take::test_take_conformance;
     use vortex_array::dtype::IntegerPType;
     use vortex_array::dtype::Nullability;
@@ -309,7 +309,7 @@ mod test {
         let index_validity = if tc.draw(gs::booleans()) {
             Validity::NonNullable
         } else {
-            draw_validity(tc, indices.len())
+            tc.draw(validities(Nullability::Nullable, indices.len()))
         };
         let index_ptype = tc.draw(gs::sampled_from(&INDEX_PTYPES));
         let indices = match_each_integer_ptype!(index_ptype, |I| {

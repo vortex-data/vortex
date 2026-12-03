@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Hegel generators for dtype property tests.
+//! Reusable Hegel generators for dtypes.
+//!
+//! Downstream crates enable `vortex-array`'s `_test-harness-hegel` feature in `[dev-dependencies]`
+//! and draw from these generators with `tc.draw(...)`. Array generators live in
+//! [`crate::arrays::generate`].
 
 use std::sync::Arc;
 
@@ -15,7 +19,8 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::UnionVariants;
 
-const PTYPES: [PType; 11] = [
+/// Every [`PType`].
+pub const PTYPES: [PType; 11] = [
     PType::U8,
     PType::U16,
     PType::U32,
@@ -29,16 +34,22 @@ const PTYPES: [PType; 11] = [
     PType::F64,
 ];
 
-/// Draws any [`PType`].
-pub(crate) fn draw_ptype(tc: &TestCase) -> PType {
-    PTYPES[tc.draw(gs::integers::<usize>().max_value(PTYPES.len() - 1))]
+/// Generates any [`PType`].
+#[hegel::composite]
+pub fn ptypes(tc: TestCase) -> PType {
+    tc.draw(gs::sampled_from(PTYPES.as_slice()))
 }
 
-/// Draws a [`DType`] with at most `depth` levels of nested containers.
+/// Generates a [`DType`] with at most `depth` levels of nested containers.
 ///
 /// Structs and unions have one to three children. Map keys are non-nullable child dtypes.
 /// Extension dtypes are not drawn, because they need a registered extension.
-pub(crate) fn draw_dtype(tc: &TestCase, depth: u8) -> DType {
+#[hegel::composite]
+pub fn dtypes(tc: TestCase, depth: u8) -> DType {
+    draw_dtype(&tc, depth)
+}
+
+fn draw_dtype(tc: &TestCase, depth: u8) -> DType {
     let kinds = if depth == 0 { 8 } else { 13 };
     let nullability = tc.draw(gs::default::<Nullability>());
     let child = || draw_dtype(tc, depth - 1);
@@ -47,7 +58,7 @@ pub(crate) fn draw_dtype(tc: &TestCase, depth: u8) -> DType {
     match tc.draw(gs::integers::<u8>().max_value(kinds - 1)) {
         0 => DType::Null,
         1 => DType::Bool(nullability),
-        2 => DType::Primitive(draw_ptype(tc), nullability),
+        2 => DType::Primitive(tc.draw(ptypes()), nullability),
         3 => {
             let precision = tc.draw(gs::integers::<u8>().min_value(1).max_value(76));
             let scale = tc.draw(gs::integers::<i8>().max_value(precision.cast_signed()));

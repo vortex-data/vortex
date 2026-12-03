@@ -10,11 +10,11 @@ use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::generate::primitive_arrays;
 use vortex_array::assert_arrays_eq;
 use vortex_array::assert_nth_scalar;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
-use vortex_array::compute::conformance::hegel::draw_primitive_array;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -199,7 +199,7 @@ const PCO_PTYPES: [PType; 9] = [
 #[hegel::test(test_cases = 30, print_blob = true)]
 fn test_pco_hegel_encoding_harness(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
-    let prim = draw_primitive_array(&tc, &PCO_PTYPES, 200);
+    let prim = tc.draw(primitive_arrays(&PCO_PTYPES, 200));
     let level = tc.draw(gs::integers::<usize>().max_value(3));
     let values_per_chunk = tc.draw(gs::sampled_from(&[0usize, 16, 33]));
     let values_per_page = tc.draw(gs::sampled_from(&[0usize, 8, 17]));

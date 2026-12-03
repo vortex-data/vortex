@@ -24,7 +24,12 @@ _test-harness = [
     "dep:arrow-ord",
     "dep:arrow-select",
 ]
-_test-harness-hegel = ["_test-harness", "dep:hegeltest", "dep:half"]
+_test-harness-hegel = [
+    "_test-harness",
+    "vortex-array/_test-harness-hegel",
+    "dep:hegeltest",
+    "dep:half",
+]
 
 [dependencies]
 arrow-array = { workspace = true, features = ["ffi"] }

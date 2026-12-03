@@ -224,8 +224,8 @@ pub mod flatbuffers {
     pub use crate::flatbuffers::dtype::*;
 }
 
-#[cfg(test)]
-pub(crate) mod generate;
+#[cfg(any(test, feature = "_test-harness-hegel"))]
+pub mod generate;
 
 #[cfg(test)]
 mod test {

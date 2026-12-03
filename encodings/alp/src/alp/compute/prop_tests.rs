@@ -17,11 +17,11 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::generate::primitive_arrays;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
-use vortex_array::compute::conformance::hegel::draw_primitive_array;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::patches::Patches;
@@ -405,7 +405,7 @@ fn check_alp_harness<F: BoundaryFloat + ALPRDFloat>(tc: &TestCase) -> VortexResu
         let (alp, canonical) = draw_boundary_alp::<F>(tc, exponents, anchor, &mut ctx)?;
         (alp.into_array(), canonical.into_array())
     } else {
-        let prim = draw_primitive_array(tc, &[F::PTYPE], 140);
+        let prim = tc.draw(primitive_arrays(&[F::PTYPE], 140));
         let alp = alp_encode(prim.as_view(), None, &mut ctx)?.into_array();
         (alp, prim.into_array())
     };
@@ -421,7 +421,7 @@ fn check_alp_harness<F: BoundaryFloat + ALPRDFloat>(tc: &TestCase) -> VortexResu
 
 fn check_alprd_harness<F: BoundaryFloat + ALPRDFloat>(tc: &TestCase) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let prim = draw_primitive_array(tc, &[F::PTYPE], 140);
+    let prim = tc.draw(primitive_arrays(&[F::PTYPE], 140));
     let values = prim.as_slice::<F>();
     let fallback = [F::zero()];
     let sample = if values.is_empty() {

@@ -24,9 +24,9 @@ use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::VarBinArray;
+use vortex_array::arrays::generate::validities;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::builder_with_capacity_in;
-use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::NativePType;
@@ -482,7 +482,7 @@ fn wrap_encoded_array(
                     .max_size(codes_len),
             );
             let codes_validity = if canonical.dtype().is_nullable() {
-                draw_validity_for(tc, Nullability::Nullable, codes_len)
+                tc.draw(validities(Nullability::Nullable, codes_len))
             } else {
                 Validity::NonNullable
             };
@@ -561,7 +561,9 @@ fn draw_values(
     len: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ArrayRef, Vec<Option<OracleVal>>)> {
-    let mask = draw_validity_for(tc, nullability, len).execute_mask(len, ctx)?;
+    let mask = tc
+        .draw(validities(nullability, len))
+        .execute_mask(len, ctx)?;
     let vals: Vec<Option<OracleVal>> = (0..len)
         .map(|row| mask.value(row).then(|| draw_oracle_val(tc, spec)))
         .collect();
@@ -604,7 +606,7 @@ fn build_variable_haystack(
     len: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ArrayRef, Vec<OracleList>)> {
-    let list_validity = draw_validity_for(tc, list_nullability, len);
+    let list_validity = tc.draw(validities(list_nullability, len));
     let list_mask = list_validity.execute_mask(len, ctx)?;
 
     match tc.draw(gs::integers::<u8>().max_value(4)) {

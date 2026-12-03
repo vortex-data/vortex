@@ -173,9 +173,9 @@ mod tests {
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::ScalarFn;
+    use vortex_array::arrays::generate::validities;
     use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::compute::conformance::hegel::draw_validity_for;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::NativePType;
     use vortex_array::dtype::Nullability;
@@ -358,7 +358,7 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let ptype = crate::prop_tests::draw_int_ptype(&tc);
         let len = tc.draw(gs::integers::<usize>().max_value(64));
-        let validity = draw_validity_for(&tc, Nullability::from(tc.draw(gs::booleans())), len);
+        let validity = tc.draw(validities(Nullability::from(tc.draw(gs::booleans())), len));
         let list_has_null = tc.draw(gs::booleans());
         let elem_nullability = Nullability::from(list_has_null);
         let set_len = tc.draw(gs::integers::<usize>().max_value(6));

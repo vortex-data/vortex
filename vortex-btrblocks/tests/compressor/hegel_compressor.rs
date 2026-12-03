@@ -26,10 +26,10 @@ use vortex_array::arrays::MapArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::generate::bool_patterns;
+use vortex_array::arrays::generate::validities;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
-use vortex_array::compute::conformance::hegel::draw_bool_pattern;
-use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::display::EncodingSummaryExtractor;
 use vortex_array::display::MetadataExtractor;
 use vortex_array::display::TreeContext;
@@ -190,7 +190,7 @@ fn draw_leaf_array(
     nullability: Nullability,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let validity = draw_validity_for(tc, nullability, len);
+    let validity = tc.draw(validities(nullability, len));
     let mask = validity.execute_mask(len, ctx)?;
     match tc.draw(gs::integers::<u8>().max_value(5)) {
         // Structured integers (arithmetic sequence, runs, sparse outliers, signed small, or random)
@@ -235,7 +235,7 @@ fn draw_leaf_array(
         }
         // Bool
         2 => {
-            let bits = draw_bool_pattern(tc, len);
+            let bits = tc.draw(bool_patterns(len));
             Ok(BoolArray::new(BitBuffer::from_iter(bits), validity).into_array())
         }
         // Decimal
@@ -296,7 +296,7 @@ fn draw_nested_array(
         return draw_leaf_array(tc, len, nullability, ctx);
     }
 
-    let validity = draw_validity_for(tc, nullability, len);
+    let validity = tc.draw(validities(nullability, len));
     match tc.draw(gs::integers::<u8>().max_value(4)) {
         // Struct (1..=2 fields)
         0 => {
