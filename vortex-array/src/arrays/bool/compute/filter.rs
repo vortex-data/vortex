@@ -111,15 +111,18 @@ pub fn filter_bitbuffer_by_mask(
     true_count: usize,
 ) -> BitBuffer {
     type FilterKernel = unsafe fn(&BitBuffer, &BitBuffer, usize) -> BitBuffer;
-    static KERNEL: CpuKernel<FilterKernel> = CpuKernel::new(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("bmi2") {
-                return filter_pext_bmi2;
+    // SAFETY: `FilterKernel` is a higher-ranked thin `unsafe fn` pointer.
+    static KERNEL: CpuKernel<FilterKernel> = unsafe {
+        CpuKernel::new(|| {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("bmi2") {
+                    return filter_pext_bmi2;
+                }
             }
-        }
-        filter_pext_fallback
-    });
+            filter_pext_fallback
+        })
+    };
     // SAFETY: the selector only returns kernels that are safe or whose required CPU
     // features were probed before selection.
     unsafe { KERNEL.get()(src, mask_buf, true_count) }

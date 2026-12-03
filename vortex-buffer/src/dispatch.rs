@@ -47,11 +47,11 @@ use core::sync::atomic::Ordering;
 
 /// A function pointer selected by CPU-feature detection once, on first use.
 ///
-/// `F` must be a plain function-pointer type (`fn(...) -> ...`). The selector passed
-/// to [`new`](Self::new) runs at most once per process (once per racing thread in the
-/// worst case), on the first [`get`](Self::get), and its result is cached.
-/// Non-capturing closures coerce to function pointers, so the selector can be written
-/// inline in the `static`, like `LazyLock`.
+/// `F` must be a thin function-pointer type (`fn(...) -> ...` or `unsafe fn(...) -> ...`). The
+/// selector passed to [`new`](Self::new) runs at most once per process (once per racing thread in
+/// the worst case), on the first [`get`](Self::get), and its result is cached. Non-capturing
+/// closures coerce to function pointers, so the selector can be written inline in the `static`,
+/// like `LazyLock`.
 ///
 /// # Example
 ///
@@ -60,21 +60,32 @@ use core::sync::atomic::Ordering;
 ///
 /// /// Sums a slice, using the best kernel for the current CPU.
 /// fn sum(values: &[u64]) -> u64 {
-///     static KERNEL: CpuKernel<fn(&[u64]) -> u64> = CpuKernel::new(|| {
-///         // Compile-time arm per architecture; runtime probes inside it.
-///         #[cfg(target_arch = "x86_64")]
-///         {
-///             if std::arch::is_x86_feature_detected!("avx2") {
-///                 // return |values| unsafe { sum_avx2(values) };
+///     // SAFETY: `fn(&[u64]) -> u64` is a thin function pointer.
+///     static KERNEL: CpuKernel<fn(&[u64]) -> u64> = unsafe {
+///         CpuKernel::new(|| {
+///             // Compile-time arm per architecture; runtime probes inside it.
+///             #[cfg(target_arch = "x86_64")]
+///             {
+///                 if std::arch::is_x86_feature_detected!("avx2") {
+///                     // return |values| unsafe { sum_avx2(values) };
+///                 }
 ///             }
-///         }
-///         // Portable default: plain tail, no cfg(not(...)) needed.
-///         |values| values.iter().sum()
-///     });
+///             // Portable default: plain tail, no cfg(not(...)) needed.
+///             |values| values.iter().sum()
+///         })
+///     };
 ///     KERNEL.get()(values)
 /// }
 ///
 /// assert_eq!(sum(&[1, 2, 3]), 6);
+/// ```
+///
+/// Constructing a [`CpuKernel`] requires `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use vortex_buffer::CpuKernel;
+///
+/// static KERNEL: CpuKernel<fn() -> u64> = CpuKernel::new(|| || 0);
 /// ```
 pub struct CpuKernel<F> {
     selected: AtomicPtr<()>,
@@ -84,7 +95,18 @@ pub struct CpuKernel<F> {
 impl<F: Copy> CpuKernel<F> {
     /// Create a kernel slot whose kernel is chosen by `select` on the first
     /// [`get`](Self::get).
-    pub const fn new(select: fn() -> F) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `F` must be a thin function-pointer type (`fn(...) -> ...` or `unsafe fn(...) -> ...`,
+    /// with any ABI or higher-ranked lifetimes). Specifically:
+    ///
+    /// * Every value of `F` has no uninitialized padding bytes, is non-null, and rounds-trips
+    ///   losslessly through `*mut ()` via bitwise copy (preserving `ptr::null_mut()` as an
+    ///   unambiguous unselected sentinel).
+    /// * `F` is safe to copy, share, and invoke across threads, as `static CpuKernel<F>` caches
+    ///   and returns `F` to any calling thread.
+    pub const unsafe fn new(select: fn() -> F) -> Self {
         assert!(
             size_of::<F>() == size_of::<*mut ()>(),
             "CpuKernel requires a function-pointer type"
@@ -104,17 +126,19 @@ impl<F: Copy> CpuKernel<F> {
         if fn_ptr.is_null() {
             return self.select_slow();
         }
-        // SAFETY: non-null values in `selected` are always the bits of an `F` stored
-        // by `select_slow`, and `F` is pointer-sized (asserted in `new`). Function
-        // pointers are never null, so the null sentinel stays unambiguous.
+        // SAFETY: `CpuKernel::new`'s caller guarantees `F` is a thin function pointer that
+        // round-trips through `*mut ()` and is safe to share across threads. Non-null values in
+        // `selected` are always the bits of an `F` stored by `select_slow`, and function pointers
+        // are never null, so the null sentinel stays unambiguous.
         unsafe { transmute_copy::<*mut (), F>(&fn_ptr) }
     }
 
     #[cold]
     fn select_slow(&self) -> F {
         let kernel = (self.select)();
-        // SAFETY: `F` is pointer-sized (asserted in `new`); a bitwise copy into a raw
-        // pointer preserves the function pointer for the transmute back in `get`.
+        // SAFETY: `CpuKernel::new`'s caller guarantees `F` is a pointer-sized thin function
+        // pointer with no uninitialized padding bytes; a bitwise copy into `*mut ()` preserves it
+        // for the transmute back in `get`.
         let fn_ptr = unsafe { transmute_copy::<F, *mut ()>(&kernel) };
         self.selected.store(fn_ptr, Ordering::Relaxed);
         kernel
@@ -131,10 +155,13 @@ mod tests {
     static SELECT_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     fn add_one(x: u64) -> u64 {
-        static KERNEL: CpuKernel<fn(u64) -> u64> = CpuKernel::new(|| {
-            SELECT_CALLS.fetch_add(1, Ordering::Relaxed);
-            |x| x + 1
-        });
+        // SAFETY: `fn(u64) -> u64` is a thin function pointer.
+        static KERNEL: CpuKernel<fn(u64) -> u64> = unsafe {
+            CpuKernel::new(|| {
+                SELECT_CALLS.fetch_add(1, Ordering::Relaxed);
+                |x| x + 1
+            })
+        };
         KERNEL.get()(x)
     }
 
@@ -150,13 +177,16 @@ mod tests {
 
     #[test]
     fn supports_reference_arguments() {
-        static KERNEL: CpuKernel<XorFn> = CpuKernel::new(|| {
-            |input, output| {
-                for (o, i) in output.iter_mut().zip(input) {
-                    *o ^= *i;
+        // SAFETY: `XorFn` is a higher-ranked thin function pointer.
+        static KERNEL: CpuKernel<XorFn> = unsafe {
+            CpuKernel::new(|| {
+                |input, output| {
+                    for (o, i) in output.iter_mut().zip(input) {
+                        *o ^= *i;
+                    }
                 }
-            }
-        });
+            })
+        };
         let selected = KERNEL.get();
         let input = [1, 2, 3, 4];
         let mut output = [0, 0, 0, 0];
