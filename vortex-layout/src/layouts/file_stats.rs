@@ -1056,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_stats_share_aggregate_function_footprint() {
+    fn test_aggregate_stats_share_aggregate_function_footprint() {
         let aggregate_fn = BoundedMin.bind(BoundedMinOptions {
             max_bytes: NonZeroUsize::new(8).vortex_expect("non-zero"),
         });

@@ -110,9 +110,7 @@ impl DType {
                 vortex_ensure_eq!(
                     s.names.len(),
                     s.dtypes.len(),
-                    "Struct field names and dtypes must have the same length, got {} names and {} dtypes",
-                    s.names.len(),
-                    s.dtypes.len()
+                    "Struct field names and dtypes must have the same length"
                 );
 
                 Ok(Self::Struct(
