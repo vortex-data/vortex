@@ -20,7 +20,7 @@ use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-use vortex_array::session::ArraySessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_compute::lane_kernels::for_each_mask_word;
 use vortex_mask::MaskValues;
 use vortex_session::VortexSession;
@@ -114,8 +114,8 @@ pub(crate) fn sample_valid_values<T: Copy>(
 
 /// Initialize ALP encoding in the given session.
 pub fn initialize(session: &VortexSession) {
-    session.arrays().register(ALP);
-    session.arrays().register(ALPRD);
+    session.register_array(ALP, ALP);
+    session.register_array(ALPRD, ALPRD);
     alp::initialize(session);
     alp_rd::initialize(session);
 
