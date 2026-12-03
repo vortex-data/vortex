@@ -947,7 +947,7 @@ mod tests {
         session
     });
 
-    #[hegel::test(test_cases = 50, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 50, print_blob = true)]
     fn test_dict_array_passes_hegel_encoding_harness(tc: TestCase) {
         let mut ctx = SESSION.create_execution_ctx();
         let values_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
@@ -1110,7 +1110,7 @@ mod tests {
         (values_arr, canonical)
     }
 
-    #[hegel::test(test_cases = 50, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 50, print_blob = true)]
     fn test_runend_array_passes_hegel_encoding_harness(tc: TestCase) {
         let mut ctx = SESSION.create_execution_ctx();
         let num_runs = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));

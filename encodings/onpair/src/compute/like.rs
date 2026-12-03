@@ -262,7 +262,7 @@ mod tests {
     /// Differential property test for OnPair `Like` pushdown covering escaped `\%`/`\_`/`\\`,
     /// cross-symbol substring boundaries, long `ContainsScan` patterns, sliced/nullable inputs,
     /// and negated/case-insensitive options against canonical `Utf8` `Like`.
-    #[hegel::test(test_cases = 30, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 30, print_blob = true)]
     #[cfg_attr(miri, ignore)]
     fn test_onpair_like_hegel_differential(tc: TestCase) {
         const PIECES: [&str; 9] = [

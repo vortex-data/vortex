@@ -789,7 +789,7 @@ fn check_variable_haystack_oracle(tc: &TestCase) -> VortexResult<()> {
     Ok(())
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn hegel_list_contains_variable_haystack_oracle(tc: TestCase) {
     check_variable_haystack_oracle(&tc).vortex_expect("variable haystack oracle failed");
 }
@@ -934,7 +934,7 @@ fn check_prepared_set_oracle(tc: &TestCase) -> VortexResult<()> {
     Ok(())
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn hegel_list_contains_prepared_set_oracle(tc: TestCase) {
     check_prepared_set_oracle(&tc).vortex_expect("prepared set oracle failed");
 }

@@ -1127,7 +1127,7 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(test_cases = 30, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 30, print_blob = true)]
     fn test_integer_stats_matches_naive_reference(tc: TestCase) {
         const INT_PTYPES: [PType; 8] = [
             PType::U8,

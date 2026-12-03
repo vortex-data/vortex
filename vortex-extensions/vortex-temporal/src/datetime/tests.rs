@@ -46,7 +46,7 @@ fn assert_temporal_dtype_roundtrip(dtype: &DType) -> VortexResult<()> {
     Ok(())
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn test_temporal_dtype_serde_roundtrips_registered_metadata(tc: TestCase) {
     let dtype = tc.draw(temporal_dtypes());
     assert_temporal_dtype_roundtrip(&dtype)

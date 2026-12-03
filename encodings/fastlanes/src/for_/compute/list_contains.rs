@@ -353,7 +353,7 @@ mod tests {
         (prim, members)
     }
 
-    #[hegel::test(test_cases = 30, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 30, print_blob = true)]
     fn test_for_list_contains_differential(tc: TestCase) {
         let mut ctx = SESSION.create_execution_ctx();
         let ptype = crate::prop_tests::draw_int_ptype(&tc);

@@ -361,7 +361,7 @@ fn fused_decode_sliced(
 /// Fused decode over a BitPacked child equals `encoded.wrapping_add(reference)` per element, for
 /// every integer type, with references anywhere in the type's range, with or without patches,
 /// nulls, per-chunk references and per-block bit widths.
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn fused_decode_is_wrapping_add(tc: TestCase) {
     match tc.draw(gs::integers::<u8>().max_value(7)) {
         0 => check_fused_decode::<u8>(&tc),

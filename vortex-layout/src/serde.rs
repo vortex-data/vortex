@@ -272,6 +272,8 @@ mod tests {
     use crate::flatbuffers::layout as fbl;
     use crate::layouts::flat::Flat;
     use crate::layouts::flat::FlatLayout;
+    use crate::layouts::foreign::foreign_serialization;
+    use crate::layouts::foreign::new_foreign_layout;
     use crate::segments::SegmentId;
     use crate::session::LayoutSession;
     use crate::session::LayoutSessionExt;
@@ -308,11 +310,12 @@ mod tests {
         fn serialize(
             &self,
             layout: &dyn DynLayout,
-            _session: &VortexSession,
+            session: &VortexSession,
         ) -> VortexResult<LayoutSerialization> {
+            // Both IDs share the flat wire format.
             Ok(LayoutSerialization {
                 serialized_id: flat_v0_id(),
-                metadata: layout.metadata(),
+                ..LayoutPlugin::serialize(&Flat, layout, session)?
             })
         }
 
@@ -331,6 +334,17 @@ mod tests {
                 ctx,
             )
         }
+
+        fn is_indivisible(&self) -> bool {
+            LayoutPlugin::is_indivisible(&Flat)
+        }
+    }
+
+    /// The metadata that a foreign layout was read with.
+    fn foreign_metadata(layout: &LayoutRef) -> Vec<u8> {
+        foreign_serialization(layout.as_ref())
+            .map(|serialization| serialization.metadata)
+            .unwrap_or_default()
     }
 
     /// Writes a flat layout through `layout_ctx` with `plugin` registered for flat layouts, then
@@ -356,6 +370,26 @@ mod tests {
             &ReadContext::new([]),
             &session,
         )
+    }
+
+    /// A foreign node keeps its wire ID, so a session that has a plugin for that ID must still
+    /// write the node back as it was read rather than hand it to the plugin.
+    #[test]
+    fn foreign_layout_is_written_back_despite_a_registered_plugin() -> VortexResult<()> {
+        let session = VortexSession::empty().with::<LayoutSession>();
+        let foreign = new_foreign_layout(
+            VTable::id(&Flat),
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            10,
+            vec![1, 2, 3],
+            vec![SegmentId::from(0)],
+            vec![],
+        );
+
+        let serialization = session.layout_serialize(foreign.as_ref())?;
+        assert_eq!(serialization.serialized_id, VTable::id(&Flat));
+        assert_eq!(serialization.metadata, vec![1, 2, 3]);
+        Ok(())
     }
 
     #[test]
@@ -451,7 +485,7 @@ mod tests {
 
         assert_eq!(layout.encoding_id().as_ref(), "vortex.test.foreign_layout");
         assert_eq!(layout.row_count(), 10);
-        assert_eq!(layout.metadata(), vec![1, 2, 3]);
+        assert_eq!(foreign_metadata(&layout), vec![1, 2, 3]);
         assert_eq!(layout.segment_ids().len(), 1);
         assert_eq!(*layout.segment_ids()[0], 7);
         assert_eq!(layout.nchildren(), 1);
@@ -461,6 +495,6 @@ mod tests {
             child.encoding_id().as_ref(),
             "vortex.test.foreign_child_layout"
         );
-        assert_eq!(child.metadata(), vec![9]);
+        assert_eq!(foreign_metadata(&child), vec![9]);
     }
 }

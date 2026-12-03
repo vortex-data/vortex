@@ -45,6 +45,7 @@ vortex-array = { workspace = true, features = ["_test-harness-hegel"] }
 vortex-arrow = { workspace = true, features = ["_test-harness-hegel"] }
 vortex-expr = { workspace = true }
 vortex-file = { workspace = true, features = ["tokio"] }
+vortex-hegel = { workspace = true }
 vortex-io = { workspace = true, features = ["tokio"] }
 vortex-layout = { workspace = true }
 vortex-uuid = { workspace = true }

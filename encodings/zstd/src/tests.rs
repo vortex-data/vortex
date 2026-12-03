@@ -616,7 +616,7 @@ fn test_zstd_empty_single_frame() -> VortexResult<()> {
 }
 const ZSTD_PTYPES: [PType; 5] = [PType::U8, PType::I32, PType::U64, PType::F32, PType::F64];
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_zstd_hegel_encoding_harness(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let values_per_frame = tc.draw(gs::sampled_from(&[0usize, 8, 25]));
@@ -655,7 +655,7 @@ fn test_zstd_hegel_encoding_harness(tc: TestCase) {
     .vortex_expect("Zstd harness check");
 }
 
-#[hegel::test(test_cases = 25, print_blob = true)]
+#[vortex_hegel::test(test_cases = 25, print_blob = true)]
 fn test_zstd_buffers_hegel_encoding_harness(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let canonical: ArrayRef = match tc.draw(gs::integers::<u8>().max_value(3)) {

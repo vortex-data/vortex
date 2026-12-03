@@ -34,12 +34,20 @@ use crate::table_function::ColumnAggregate;
 
 // See MultiFileReader for constants
 
-/// "file_row_number" virtual column
-pub(crate) static FILE_ROW_NUMBER_COLUMN_IDX: u64 = 9223372036854775809;
+// SAFETY: The C++ bridge statically initializes both symbols. DuckDB's idx_t is u64,
+// and the reference points to DuckDB's immutable virtual column threshold.
+unsafe extern "C" {
+    /// "file_row_number" virtual column
+    #[link_name = "DUCKDB_VX_FILE_ROW_NUMBER_COLUMN_ID"]
+    pub(crate) safe static FILE_ROW_NUMBER_COLUMN_IDX: u64;
+
+    #[link_name = "DUCKDB_VX_VIRTUAL_COLUMN_START_REF"]
+    safe static VIRTUAL_COLUMN_START: &'static u64;
+}
 
 /// See duckdb/src/common/constants.cpp
 pub(crate) fn is_virtual_column(id: u64) -> bool {
-    id >= 9223372036854775808u64
+    id >= *VIRTUAL_COLUMN_START
 }
 
 #[derive(Debug, Clone)]

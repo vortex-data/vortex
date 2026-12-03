@@ -15,11 +15,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fuzz_target: [file_io, file_corruption, file_corruption_v2, file_session, file_scan_expr, file_scan_expr_v2, array_ops, row_encode, compress_roundtrip, arrow_roundtrip, variant_file, wire_safety]
+        fuzz_target: [file_corruption, file_corruption_v2, file_session, file_scan_expr, file_scan_expr_v2, array_ops, row_encode, compress_roundtrip, arrow_roundtrip, variant_file, wire_safety]
     uses: ./.github/workflows/minimize_fuzz_corpus_workflow.yml
     with:
       fuzz_target: ${{ matrix.fuzz_target }}
       shards: 8
+      # file_corruption uses only seed from corpus, large corpus is useless.
+      # Other fuzzers tend to enlarge copora without this adding many new
+      # coverage properties
+      max_corpus_files: ${{ matrix.fuzz_target == 'file_corruption' && 30 || 2000 }}
+      max_failed_fraction: ${{ matrix.fuzz_target == 'file_corruption' && '0.5' || '0.01' }}
       fuzzer_artifact: ${{ needs.build_cpu_fuzzers.outputs.artifact_name }}
     secrets:
       R2_FUZZ_ACCESS_KEY_ID: ${{ secrets.R2_FUZZ_ACCESS_KEY_ID }}
@@ -34,6 +39,7 @@ jobs:
       extra_env: "ASAN_OPTIONS=protect_shadow_gap=0"
       shards: 1
       rss_limit_mb: 0
+      max_failed_fraction: "0.1"
     secrets:
       R2_FUZZ_ACCESS_KEY_ID: ${{ secrets.R2_FUZZ_ACCESS_KEY_ID }}
       R2_FUZZ_SECRET_ACCESS_KEY: ${{ secrets.R2_FUZZ_SECRET_ACCESS_KEY }}

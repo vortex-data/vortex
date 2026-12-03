@@ -415,7 +415,7 @@ fn draw_sparse_listview(
     Ok((patch_lv, fill_scalar))
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_sparse_hegel_primitive_bool_decimal(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let (encoded, canonical) = match tc.draw(gs::integers::<u8>().max_value(3)) {
@@ -477,7 +477,7 @@ fn test_sparse_hegel_primitive_bool_decimal(tc: TestCase) {
     .vortex_expect("Sparse primitive/bool/decimal harness check");
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_sparse_hegel_utf8_and_binary_varbin_modes(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let is_binary = tc.draw(gs::booleans());
@@ -499,7 +499,7 @@ fn test_sparse_hegel_utf8_and_binary_varbin_modes(tc: TestCase) {
     .vortex_expect("Sparse utf8/binary harness check");
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_sparse_hegel_nested_struct_fsl_listview(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let s = draw_sparse_shape(&tc);

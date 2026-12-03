@@ -2566,20 +2566,22 @@ dependencies = [
 
 [[package]]
 name = "dashu-base"
-version = "0.4.3"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993b95dc1b248e3f5747dcb017a41d6e75853a2e5ee4504f7d537c5b8dffdae4"
+checksum = "861a614e79388a4c72aa66b0bdabc91e3a4f30d53e0c8d962953e207d75884d0"
+dependencies = [
+ "num-modular",
+]
 
 [[package]]
 name = "dashu-int"
-version = "0.4.3"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49c05a0d5cb0b39fcc87c46432fdac24b90dce239857c7f6b798be4ffc3c42c6"
+checksum = "64a0490b40a6a3f6427970035f17f76fd59c01d3cd9f9140809672863a0d64c8"
 dependencies = [
  "cfg-if",
  "dashu-base",
  "num-modular",
- "rustversion",
  "static_assertions",
 ]
 
@@ -5006,43 +5008,38 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hegeltest"
-version = "0.28.8"
+version = "0.54.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0adb40fccb35b662e60694e7438765ae816cfa27acd3afce47f461a693219bda"
+checksum = "b57f84ef31994e38062c17c56aadc7385c1ec578f1d50e96e55d905c6b5edb4d"
 dependencies = [
- "crc32fast",
- "dashu-int",
  "hegeltest-c",
  "hegeltest-macros",
- "miniz_oxide 0.8.9",
  "parking_lot 0.12.5",
- "paste",
- "rand 0.10.4",
- "rustc-hash",
- "tempfile",
 ]
 
 [[package]]
 name = "hegeltest-c"
-version = "0.30.5"
+version = "0.53.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7758b5ad120822e6f65428bce008564b7d574d666ef03b6e915fb9dae90552a4"
+checksum = "52c23bad5c185038d68771fb7c14f31a6e4eeccaf2a4c319b3cb7570f94c98c3"
 dependencies = [
  "dashu-int",
  "hashbrown 0.17.2",
  "libm",
  "miniz_oxide 0.8.9",
- "parking_lot 0.12.5",
+ "once_cell",
  "rand 0.10.4",
  "rustc-hash",
- "tempfile",
+ "rustix",
+ "toml 1.2.3+spec-1.1.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "hegeltest-macros"
-version = "0.28.8"
+version = "0.54.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b21c727be5d17c6fb655bdd5a054772e0d4bc10834c6ac476bdffbcff138ff5f"
+checksum = "14529f5a2186e22b0a8704e3fff7dd62974167757d1ae6239860c8885d8480e0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10256,7 +10253,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -11104,6 +11101,7 @@ dependencies = [
  "vortex-error",
  "vortex-fastlanes",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -11162,6 +11160,7 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-utils",
@@ -11205,6 +11204,7 @@ dependencies = [
  "vortex-expr",
  "vortex-fsst",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-onpair",
  "vortex-scan",
@@ -11312,6 +11312,7 @@ dependencies = [
  "vortex-error",
  "vortex-fastlanes",
  "vortex-fsst",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-onpair",
  "vortex-parquet-variant",
@@ -11347,6 +11348,7 @@ dependencies = [
  "tracing",
  "vortex-bench-support",
  "vortex-error",
+ "vortex-hegel",
 ]
 
 [[package]]
@@ -11362,6 +11364,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-compute",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -11437,6 +11440,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-compute",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
@@ -11601,6 +11605,7 @@ dependencies = [
  "vortex-error",
  "vortex-fastlanes",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-sparse",
@@ -11625,6 +11630,7 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -11692,6 +11698,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-fastlanes",
+ "vortex-hegel",
  "vortex-session",
 ]
 
@@ -11754,6 +11761,7 @@ dependencies = [
  "vortex-expr",
  "vortex-fastlanes",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-sparse",
@@ -11859,6 +11867,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -11888,6 +11897,7 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-expr",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
@@ -11933,6 +11943,15 @@ dependencies = [
  "vortex-tensor",
  "vortex-utils",
  "vortex-uuid",
+]
+
+[[package]]
+name = "vortex-hegel"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -12033,6 +12052,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-session",
 ]
 
@@ -12109,6 +12129,7 @@ dependencies = [
  "vortex-bench-support",
  "vortex-buffer",
  "vortex-error",
+ "vortex-hegel",
 ]
 
 [[package]]
@@ -12146,6 +12167,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -12175,6 +12197,7 @@ dependencies = [
  "vortex-expr",
  "vortex-file",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-io",
  "vortex-json",
  "vortex-layout",
@@ -12199,6 +12222,7 @@ dependencies = [
  "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-zigzag",
@@ -12269,6 +12293,7 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
@@ -12321,6 +12346,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -12353,6 +12379,7 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
@@ -12383,6 +12410,7 @@ dependencies = [
  "vortex-expr",
  "vortex-file",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-io",
  "vortex-layout",
  "vortex-mask",
@@ -12451,6 +12479,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -12478,6 +12507,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-edition",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-uuid",
@@ -12551,6 +12581,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
+ "vortex-hegel",
  "vortex-session",
  "vortex-temporal",
 ]
@@ -12588,6 +12619,7 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-fastlanes",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "zigzag",
@@ -12606,6 +12638,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-edition",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "zstd 0.14.5",

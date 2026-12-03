@@ -36,7 +36,7 @@ pub const PTYPES: [PType; 11] = [
 
 /// Generates any [`PType`].
 #[hegel::composite]
-pub fn ptypes(tc: TestCase) -> PType {
+pub fn ptypes(tc: &TestCase) -> PType {
     tc.draw(gs::sampled_from(PTYPES.as_slice()))
 }
 
@@ -45,8 +45,8 @@ pub fn ptypes(tc: TestCase) -> PType {
 /// Structs and unions have one to three children. Map keys are non-nullable child dtypes.
 /// Extension dtypes are not drawn, because they need a registered extension.
 #[hegel::composite]
-pub fn dtypes(tc: TestCase, depth: u8) -> DType {
-    draw_dtype(&tc, depth)
+pub fn dtypes(tc: &TestCase, depth: u8) -> DType {
+    draw_dtype(tc, depth)
 }
 
 fn draw_dtype(tc: &TestCase, depth: u8) -> DType {

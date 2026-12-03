@@ -1321,7 +1321,7 @@ mod test {
 
     /// A corrupt dtype nested in random valid containers must fail `from_flatbuffer`, including
     /// below lazily parsed fields.
-    #[hegel::test(test_cases = 500)]
+    #[vortex_hegel::test(test_cases = 500)]
     fn nested_corruption_fails_up_front(tc: TestCase) {
         let (corrupt, message) =
             CORRUPTIONS[tc.draw(gs::integers::<usize>().max_value(CORRUPTIONS.len() - 1))];
@@ -1351,7 +1351,7 @@ mod test {
 
     /// Every bit flip of a serialized struct dtype that `from_flatbuffer` accepts must parse
     /// completely, including its lazily parsed fields.
-    #[hegel::test(test_cases = 1000)]
+    #[vortex_hegel::test(test_cases = 1000)]
     fn accepted_corruptions_parse_completely(tc: TestCase) {
         let nfields = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
         let dtype = DType::struct_(

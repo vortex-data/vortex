@@ -172,22 +172,22 @@ fn check_rle(tc: &TestCase) -> VortexResult<()> {
     )
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_bitpacked_hegel_encoding_harness(tc: TestCase) {
     check_bitpacked(&tc).vortex_expect("BitPacked harness check");
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_delta_hegel_encoding_harness(tc: TestCase) {
     check_delta(&tc).vortex_expect("Delta harness check");
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_for_hegel_encoding_harness(tc: TestCase) {
     check_for(&tc).vortex_expect("FoR harness check");
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_rle_hegel_encoding_harness(tc: TestCase) {
     check_rle(&tc).vortex_expect("RLE harness check");
 }

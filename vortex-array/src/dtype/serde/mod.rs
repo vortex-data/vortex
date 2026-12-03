@@ -79,7 +79,7 @@ mod coherence_tests {
     }
 
     /// Every generated DType must roundtrip identically across FlatBuffers, Proto, and JSON.
-    #[hegel::test(test_cases = 200)]
+    #[vortex_hegel::test(test_cases = 200)]
     fn dtype_serde_roundtrip_coherence(tc: TestCase) {
         let dtype = draw_roundtrip_dtype(&tc);
         assert_roundtrip_coherence(&dtype);
@@ -614,6 +614,9 @@ mod tests {
         let err = DTypeSerde::<DType>::new(&SESSION)
             .deserialize(&mut de)
             .unwrap_err();
-        assert!(err.to_string().contains("does not match"), "{err}");
+        assert!(
+            err.to_string().contains("names.len() == dtypes.len()"),
+            "{err}"
+        );
     }
 }

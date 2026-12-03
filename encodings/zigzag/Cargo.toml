@@ -28,6 +28,7 @@ mimalloc = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness-hegel"] }
 vortex-fastlanes = { workspace = true }
+vortex-hegel = { workspace = true }
 
 [[bench]]
 name = "zigzag_decode"

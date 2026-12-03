@@ -27,7 +27,7 @@ use crate::validity::Validity;
 /// Generates a boolean pattern of exact length `len` mixing constant masks, single-bit pulses,
 /// short-pattern cycling (for periodic/word-boundary coverage), and dense random draws.
 #[hegel::composite]
-pub fn bool_patterns(tc: TestCase, len: usize) -> Vec<bool> {
+pub fn bool_patterns(tc: &TestCase, len: usize) -> Vec<bool> {
     if len == 0 {
         return Vec::new();
     }
@@ -55,7 +55,7 @@ pub fn bool_patterns(tc: TestCase, len: usize) -> Vec<bool> {
 
 /// Generates a [`Mask`] of length `len` from [`bool_patterns`].
 #[hegel::composite]
-pub fn masks(tc: TestCase, len: usize) -> Mask {
+pub fn masks(tc: &TestCase, len: usize) -> Mask {
     Mask::from_iter(tc.draw(bool_patterns(len)))
 }
 
@@ -63,7 +63,7 @@ pub fn masks(tc: TestCase, len: usize) -> Mask {
 ///
 /// Nullable validity covers `AllValid`, `AllInvalid`, and [`bool_patterns`] bitmaps.
 #[hegel::composite]
-pub fn validities(tc: TestCase, nullability: Nullability, len: usize) -> Validity {
+pub fn validities(tc: &TestCase, nullability: Nullability, len: usize) -> Validity {
     match nullability {
         Nullability::NonNullable => Validity::NonNullable,
         Nullability::Nullable => match tc.draw(gs::integers::<u8>().max_value(4)) {
@@ -77,7 +77,7 @@ pub fn validities(tc: TestCase, nullability: Nullability, len: usize) -> Validit
 /// Generates a length in `0..=max_len`, biased towards short arrays with occasional lengths past
 /// one 64-element word and near `max_len`.
 #[hegel::composite]
-pub fn biased_lens(tc: TestCase, max_len: usize) -> usize {
+pub fn biased_lens(tc: &TestCase, max_len: usize) -> usize {
     if max_len <= 64 {
         tc.draw(gs::integers::<usize>().max_value(max_len))
     } else {
@@ -176,7 +176,7 @@ fn draw_float_primitive<T: NativePType + Copy>(
 /// Covers edge/finite/NaN floats, narrow and full-range integers, run and small-alphabet value
 /// clustering, occasional sorting, and [`validities`] of either nullability.
 #[hegel::composite]
-pub fn primitive_arrays(tc: TestCase, ptypes: &[PType], max_len: usize) -> PrimitiveArray {
+pub fn primitive_arrays(tc: &TestCase, ptypes: &[PType], max_len: usize) -> PrimitiveArray {
     let ptype = tc.draw(gs::sampled_from(ptypes));
     let len = tc.draw(biased_lens(max_len));
     let validity = tc.draw(validities(tc.draw(gs::default::<Nullability>()), len));
@@ -267,7 +267,7 @@ pub fn primitive_arrays(tc: TestCase, ptypes: &[PType], max_len: usize) -> Primi
 /// Mixes empty, inline (`<= 12` bytes), and out-of-line (`> 12` bytes) values with run/dictionary
 /// clustering, occasional sorting, and [`validities`] of either nullability.
 #[hegel::composite]
-pub fn varbinview_arrays(tc: TestCase, is_binary: bool, max_len: usize) -> VarBinViewArray {
+pub fn varbinview_arrays(tc: &TestCase, is_binary: bool, max_len: usize) -> VarBinViewArray {
     const SAMPLES: [&str; 7] = [
         "",
         "a",
@@ -278,7 +278,7 @@ pub fn varbinview_arrays(tc: TestCase, is_binary: bool, max_len: usize) -> VarBi
         "utf8_日本語_🚀_long_payload",
     ];
     let len = tc.draw(biased_lens(max_len));
-    let mut values = fill_clustered(&tc, len, |tc| tc.draw(gs::sampled_from(&SAMPLES)));
+    let mut values = fill_clustered(tc, len, |tc| tc.draw(gs::sampled_from(&SAMPLES)));
     if tc.draw(gs::integers::<u8>().max_value(3)) == 0 {
         values.sort_unstable();
     }

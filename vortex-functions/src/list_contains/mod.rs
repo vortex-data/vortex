@@ -60,7 +60,6 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::is_not_null_node;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
@@ -79,7 +78,7 @@ use crate::list_contains::normalize::FloatNormalization;
 /// chunked, dictionary and run-end needles.
 pub(crate) fn initialize(session: &VortexSession) {
     session.register_scalar_fn(ListContains);
-    session.scalar_fns().register(PreparedSet);
+    session.register_scalar_fn(PreparedSet);
 
     let kernels = session.kernels();
     kernels.register_reduce_parent_rule(

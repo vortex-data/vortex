@@ -244,7 +244,7 @@ mod tests {
 
     /// The `i128` and `i256` passes agree with the integer pass on the same values, across chunk
     /// boundaries, runs, nulls, and mid-byte mask offsets.
-    #[hegel::test(test_cases = 30, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 30, print_blob = true)]
     fn test_wide_passes_match_integer_pass(tc: TestCase) {
         let mut ctx = SESSION.create_execution_ctx();
         let len = match tc.draw(gs::integers::<u8>().max_value(3)) {

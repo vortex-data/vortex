@@ -304,7 +304,7 @@ fn test_elias_fano_metadata() {
     );
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_elias_fano_hegel_encoding_harness(tc: TestCase) {
     const UNSIGNED_PTYPES: [PType; 4] = [PType::U8, PType::U16, PType::U32, PType::U64];
 

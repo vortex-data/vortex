@@ -605,16 +605,18 @@ jobs:
             run: |
               cargo run --profile ci -p xtask -- generate-flatbuffers
               cargo run --profile ci -p xtask -- generate-proto
-          - name: "regenerate FFI header"
-            env:
-              # Nightly regenerates cinclude/vortex.h with cbindgen in build.rs; the unified
-              # sanitizer build below skips cbindgen under -Zsanitizer=address.
-              RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY_TOOLCHAIN }}
-              CARGO_TARGET_DIR: ${{ runner.temp }}/ffi-header-target
-            run: cargo check --profile ci --locked -p vortex-ffi --lib
           # Populate the registry cache for the lockfile-selected offline fixtures.
           - name: Fetch Cargo dependencies for offline fixtures
             run: cargo fetch --locked
+      # After the bindings: it compiles vortex-array, whose generated sources the step above
+      # rewrites, so running the two in parallel can read a file mid-write.
+      - name: "regenerate FFI header"
+        env:
+          # Nightly regenerates cinclude/vortex.h with cbindgen in build.rs; the unified
+          # sanitizer build below skips cbindgen under -Zsanitizer=address.
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY_TOOLCHAIN }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/ffi-header-target
+        run: cargo check --profile ci --locked -p vortex-ffi --lib
       - name: "regenerate the edition records"
         run: |
           cargo run --profile ci -p xtask -- generate-editions

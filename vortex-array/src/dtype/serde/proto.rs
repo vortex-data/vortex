@@ -106,13 +106,13 @@ impl DType {
                 map.nullable.into(),
             )),
             DtypeType::Struct(s) => Ok(Self::Struct(
-                StructFields::new(
+                StructFields::try_new(
                     s.names.iter().map(|s| s.as_str()).collect(),
                     s.dtypes
                         .iter()
                         .map(|dt| DType::from_proto(dt, session))
                         .collect::<VortexResult<Vec<_>>>()?,
-                ),
+                )?,
                 s.nullable.into(),
             )),
             DtypeType::Union(u) => {

@@ -359,7 +359,7 @@ fn check_case_when_differential(tc: &TestCase) -> VortexResult<()> {
     Ok(())
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn hegel_case_when_differential_oracle(tc: TestCase) {
     check_case_when_differential(&tc).vortex_expect("case_when differential oracle failed");
 }
@@ -517,7 +517,7 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
     Ok(())
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn hegel_case_when_coalesce_simplify_oracle(tc: TestCase) {
     check_coalesce_simplify_equivalence(&tc).vortex_expect("COALESCE simplify oracle failed");
 }

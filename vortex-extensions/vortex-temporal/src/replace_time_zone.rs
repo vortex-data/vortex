@@ -491,7 +491,7 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(print_blob = true)]
+    #[vortex_hegel::test(print_blob = true)]
     fn test_replace_time_zone_roundtrips_unambiguous_wall_times(tc: TestCase) {
         check_replace_time_zone_roundtrip(&tc)
             .vortex_expect("unambiguous wall-time replacement must roundtrip across zones");

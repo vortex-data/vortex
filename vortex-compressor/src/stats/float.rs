@@ -365,7 +365,7 @@ mod tests {
         }
     }
 
-    #[hegel::test(test_cases = 30, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 30, print_blob = true)]
     fn test_float_stats_matches_naive_reference(tc: TestCase) {
         const POOL: [f64; 8] = [
             0.0,

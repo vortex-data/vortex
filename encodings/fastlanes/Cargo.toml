@@ -45,6 +45,7 @@ vortex-array = { workspace = true, features = ["_test-harness-hegel"] }
 vortex-bench-support = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-fastlanes = { path = ".", features = ["_test-harness"] }
+vortex-hegel = { workspace = true }
 vortex-sparse = { workspace = true }
 
 [features]

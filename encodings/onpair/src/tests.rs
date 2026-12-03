@@ -749,7 +749,7 @@ fn draw_onpair_strings(tc: &TestCase, len: usize) -> Vec<String> {
         .collect()
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 #[cfg_attr(miri, ignore)]
 fn test_onpair_hegel_encoding_harness(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
@@ -796,7 +796,7 @@ fn test_onpair_hegel_encoding_harness(tc: TestCase) {
 }
 
 /// Dense repeated `Dict(codes, OnPair)` takes across nullable/sliced/repeated codes (#10422).
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 #[cfg_attr(miri, ignore)]
 fn test_onpair_dict_dense_repeated_takes(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();

@@ -107,7 +107,7 @@ fn empty_arrow_transport(#[values(false, true)] nullable: bool) -> VortexResult<
     check_containers(empty, &mut ctx)
 }
 
-#[hegel::test(test_cases = 100, print_blob = true)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn arrow_transport(tc: TestCase) {
     check_variant_round_trip(&tc)
         .vortex_expect("Arrow transport must preserve Variant dtype and values");
@@ -170,7 +170,7 @@ fn draw_shredded_variant(
     Ok((encoded, canonical))
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn variant_hegel_encoding_harness(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let (encoded, canonical) = draw_shredded_variant(&tc, &SESSION).vortex_expect("draw variant");

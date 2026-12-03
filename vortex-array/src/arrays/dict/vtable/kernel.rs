@@ -4,7 +4,6 @@
 use vortex_session::VortexSession;
 
 use crate::ArrayVTable;
-use crate::arrays::Chunked;
 use crate::arrays::Constant;
 use crate::arrays::Dict;
 use crate::arrays::Filter;
@@ -25,7 +24,6 @@ use crate::scalar_fn::builtin::mask::MaskExecuteAdaptor;
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_execute_parent_kernel(Compare.id(), Dict, CompareExecuteAdaptor(Dict));
-    kernels.register_execute_parent_kernel(Dict.id(), Chunked, TakeExecuteAdaptor(Chunked));
     kernels.register_execute_parent_kernel(Dict.id(), Constant, DictConstantCodesKernel);
     kernels.register_execute_parent_kernel(Dict.id(), Dict, TakeExecuteAdaptor(Dict));
     kernels.register_execute_parent_kernel(Filter.id(), Dict, FilterExecuteAdaptor(Dict));

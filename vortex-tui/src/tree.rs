@@ -17,6 +17,7 @@ use vortex::expr::lit;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
 use vortex::layout::LayoutRef;
+use vortex::layout::session::LayoutSessionExt;
 use vortex::scan::ScanRequest;
 use vortex::session::VortexSession;
 
@@ -128,7 +129,7 @@ async fn exec_layout_tree(
     let footer = vxf.footer();
 
     if json {
-        let tree = layout_to_json(Arc::clone(footer.layout()))?;
+        let tree = layout_to_json(session, Arc::clone(footer.layout()))?;
         let json_output = serde_json::to_string_pretty(&tree)
             .map_err(|e| vortex::error::vortex_err!("Failed to serialize JSON: {e}"))?;
         println!("{json_output}");
@@ -137,7 +138,8 @@ async fn exec_layout_tree(
         let output = footer
             .layout()
             .display_tree_with_segments(vxf.segment_source())
-            .await?;
+            .await?
+            .with_session(session);
         println!("{output}");
     } else {
         // In non-verbose mode, just display layout tree without fetching segments.
@@ -147,7 +149,7 @@ async fn exec_layout_tree(
     Ok(())
 }
 
-fn layout_to_json(layout: LayoutRef) -> VortexResult<LayoutTreeNode> {
+fn layout_to_json(session: &VortexSession, layout: LayoutRef) -> VortexResult<LayoutTreeNode> {
     let children = layout.children()?;
     let child_names: Vec<_> = layout.child_names().collect();
 
@@ -155,7 +157,7 @@ fn layout_to_json(layout: LayoutRef) -> VortexResult<LayoutTreeNode> {
         .into_iter()
         .zip(child_names)
         .map(|(child, name)| {
-            let node = layout_to_json(child)?;
+            let node = layout_to_json(session, child)?;
             Ok(LayoutTreeNodeWithName {
                 name: name.to_string(),
                 node,
@@ -167,7 +169,7 @@ fn layout_to_json(layout: LayoutRef) -> VortexResult<LayoutTreeNode> {
         encoding: layout.encoding_id().to_string(),
         dtype: layout.dtype().to_string(),
         row_count: layout.row_count(),
-        metadata_bytes: layout.metadata().len(),
+        metadata_bytes: session.layout_serialize(layout.as_ref())?.metadata.len(),
         segment_ids: layout.segment_ids().iter().map(|s| **s).collect(),
         children: children_json,
     })

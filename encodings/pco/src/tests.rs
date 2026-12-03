@@ -196,7 +196,7 @@ const PCO_PTYPES: [PType; 9] = [
     PType::F64,
 ];
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_pco_hegel_encoding_harness(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let prim = tc.draw(primitive_arrays(&PCO_PTYPES, 200));

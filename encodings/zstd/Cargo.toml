@@ -34,3 +34,4 @@ zstd = { workspace = true }
 hegeltest = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness-hegel"] }
+vortex-hegel = { workspace = true }

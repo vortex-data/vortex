@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       fuzz_target:
-        description: "The cargo fuzz target name (e.g., file_io, array_ops, compress_roundtrip)"
+        description: "The cargo fuzz target name (e.g., file_scan_expr, array_ops, compress_roundtrip)"
         required: true
         type: string
       fuzz_name:
@@ -37,6 +37,16 @@ on:
         required: false
         type: number
         default: 2048
+      max_failed_fraction:
+        description: "Largest input fraction minimization may drop without failing"
+        required: false
+        type: string
+        default: "0.01"
+      max_corpus_files:
+        description: "Largest corpus minimization keeps, 0 to disable"
+        required: false
+        type: number
+        default: 2000
       fuzzer_artifact:
         description: "Precompiled CPU fuzzers; builds locally when omitted"
         required: false
@@ -120,6 +130,8 @@ jobs:
           EXTRA_ENV: ${{ inputs.extra_env }}
           MINIMIZE_SHARDS: ${{ inputs.shards }}
           RSS_LIMIT_MB: ${{ inputs.rss_limit_mb }}
+          MAX_FAILED_FRACTION: ${{ inputs.max_failed_fraction }}
+          MAX_CORPUS_FILES: ${{ inputs.max_corpus_files }}
           # This fuzzer generates many slow (>10 for each) files
           MINIMIZE_DEADLINE: ${{ startsWith(inputs.fuzz_target, 'file_corruption') && '12600' || 'inf' }}
         run: .github/scripts/minimize-fuzz-corpus.sh

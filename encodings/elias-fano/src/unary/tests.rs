@@ -428,7 +428,7 @@ fn test_lazy_slice() -> VortexResult<()> {
     check_access(&sliced, &expected, 0x51CE)
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_unary_hegel_encoding_harness(tc: TestCase) {
     const UNSIGNED_PTYPES: [PType; 4] = [PType::U8, PType::U16, PType::U32, PType::U64];
 

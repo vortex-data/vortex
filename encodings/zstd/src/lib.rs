@@ -23,7 +23,7 @@
 
 pub use array::*;
 use vortex_array::dtype::proto::dtype as pb;
-use vortex_array::session::ArraySessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_edition::EditionSessionExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -45,8 +45,8 @@ mod tests;
 
 /// Register the Zstd encodings and their optional edition declaration with a Vortex session.
 pub fn initialize(session: &VortexSession) {
-    session.arrays().register(Zstd);
-    session.arrays().register(ZstdBuffers);
+    session.register_array(Zstd, Zstd);
+    session.register_array(ZstdBuffers, ZstdBuffers);
     if session.editions().find(&editions::ZSTD_2026_02).is_none() {
         session
             .editions()
