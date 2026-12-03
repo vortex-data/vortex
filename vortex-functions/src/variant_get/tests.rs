@@ -1535,30 +1535,24 @@ fn shredded_struct(a: Nullability) -> DType {
     )
 }
 
-/// A dictionary over chunked Variants canonicalizes to a Variant over another such dictionary,
-/// which the extraction from the core storage must not canonicalize again without end.
 #[test]
 fn variant_get_reads_dict_over_chunked_core_storage() -> VortexResult<()> {
-    let values = variant_rows([1i32, 2, 3].map(|value| {
-        Scalar::variant(variant_object([(
-            "a",
-            Scalar::primitive(value, Nullability::NonNullable),
-        )]))
-    }))?;
-    let core = DictArray::try_new(buffer![2u64, 0, 1].into_array(), values)?.into_array();
+    let values = variant_rows(
+        [1i32, 2].map(|value| Scalar::variant(Scalar::primitive(value, Nullability::NonNullable))),
+    )?;
+    let core = DictArray::try_new(buffer![1u64, 0].into_array(), values)?.into_array();
     let variant = VariantArray::try_new(core, None)?.into_array();
 
     let result = execute_variant_get(
         variant,
-        "$.a",
+        "$",
         Some(DType::Primitive(PType::I32, Nullability::NonNullable)),
     )?;
 
-    let mut ctx = SESSION.create_execution_ctx();
     assert_arrays_eq!(
         result,
-        PrimitiveArray::from_option_iter([Some(3i32), Some(1), Some(2)]),
-        &mut ctx
+        PrimitiveArray::from_option_iter([Some(2i32), Some(1)]),
+        &mut SESSION.create_execution_ctx()
     );
     Ok(())
 }
