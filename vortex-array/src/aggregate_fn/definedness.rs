@@ -21,9 +21,17 @@
 //!   partial and result dtypes when the input becomes nullable.
 //! - Storage aggregates like [`UncompressedSizeInBytes`] override
 //!   [`AggregateFnVTable::try_accumulate_defined`] to ignore definedness and measure stored bytes.
-//! - For lists, elements of null or undefined lists are absent rather than null, so writers drop
-//!   them using [`list_elements_definedness`]; struct fields combine parent and struct validity
-//!   with [`defined_valid_rows`].
+//! - Struct fields combine parent and struct validity with [`defined_valid_rows`].
+//! - For lists, elements of null or undefined lists are absent rather than null. A null row
+//!   counts towards `null_count`, an absent element must not, so a definedness mask cannot
+//!   describe them. The fallback is to filter: writers drop the absent elements with the
+//!   selection from [`list_elements_definedness`], and every aggregate then sees only the logical
+//!   elements. This fallback works for all aggregates, but it copies the elements.
+//!
+//! An aggregate can avoid the copy if it implements masked aggregation: it accumulates only the
+//! rows a mask selects and skips the others, in place of reading them as null. Min, max and sum
+//! give the same result for skipped rows and null rows. Null count is different, because a
+//! skipped row is not a null row.
 //!
 //! [`DynAccumulator::accumulate_defined`]: crate::aggregate_fn::DynAccumulator::accumulate_defined
 //! [`AggregateFnVTable::try_accumulate_defined`]: crate::aggregate_fn::AggregateFnVTable::try_accumulate_defined

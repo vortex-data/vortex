@@ -318,6 +318,11 @@ async fn transpose_list_column(
 /// Masking `[20]` to null instead would produce `[10, 11, null, 30]` and report `null_count = 1`
 /// instead of `0`.
 ///
+/// Filtering is the fallback for lists: it is correct for every aggregate, because the
+/// aggregates see only the logical elements. An aggregate that implements masked aggregation, that
+/// is, it skips the rows a selection mask leaves out in place of reading them as null, does not
+/// need the filtered elements. See [`vortex_array::aggregate_fn::definedness`].
+///
 /// Assumes normalized offsets (from [`canonicalize_to_list`]) so every element is referenced by
 /// some list when all lists are valid and defined.
 fn drop_absent_elements(

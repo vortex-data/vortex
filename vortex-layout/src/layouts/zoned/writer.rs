@@ -425,6 +425,7 @@ mod tests {
     use rstest::rstest;
     use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
+    use vortex_array::DeserializeMetadata;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::aggregate_fn::AggregateFnVTable;
@@ -464,6 +465,7 @@ mod tests {
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::zoned::LegacyStats;
     use crate::layouts::zoned::Zoned;
+    use crate::layouts::zoned::ZonedMetadata;
     use crate::layouts::zoned::schema::aggregate_state_dtype;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
@@ -585,6 +587,8 @@ mod tests {
             ],
         )?;
         assert!(layout.is::<Zoned>());
+        // The metadata tells readers that the zone statistics describe the logical column.
+        assert!(ZonedMetadata::deserialize(&layout.metadata())?.logical_stats);
 
         let mut exec_ctx = VortexSession::empty().create_execution_ctx();
         let min = read_zone_stats(&layout, &segments, &Min.bind(Default::default()))?;
