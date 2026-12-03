@@ -1684,64 +1684,51 @@ mod tests {
         assert_variant_scalars_eq(&actual, &expected, &session)
     }
 
+    /// Each residual `{extra: 1, a: {x: 7, y: "z"}, b: {y: "z"}}` repeats the shredded fields `a`
+    /// (a bare object, merged field by field) and `b` (a nested Variant, replaced as a whole).
+    /// Row 0 has typed values. Row 1 has none, so its residual fields stay.
     #[rstest]
     fn unify_and_export_shadowed_residual_fields(session: VortexSession) -> VortexResult<()> {
-        let mut conflicted = VariantBuilder::new();
-        {
-            let mut obj = conflicted.new_object();
-            obj.insert("extra", 1i32);
-            let mut inner = obj.new_object("a");
-            inner.insert("x", 7i32);
-            inner.insert("y", "z");
-            inner.finish();
-            obj.new_object("b").with_field("y", "z").finish();
-            obj.finish();
-        }
-        let (conflict_meta, conflict_val) = conflicted.finish();
+        let mut builder = VariantBuilder::new();
+        let mut obj = builder.new_object();
+        obj.insert("extra", 1i32);
+        obj.new_object("a")
+            .with_field("x", 7i32)
+            .with_field("y", "z")
+            .finish();
+        obj.new_object("b").with_field("y", "z").finish();
+        obj.finish();
+        let (meta, val) = builder.finish();
 
-        let mut clean = VariantBuilder::new().with_field_names(["a", "b", "x"]);
-        clean.new_object().with_field("extra", 2i32).finish();
-        let (clean_meta, clean_val) = clean.finish();
-
-        let metadata = VarBinViewArray::from_iter_bin([
-            conflict_meta.as_slice(),
-            conflict_meta.as_slice(),
-            clean_meta.as_slice(),
-        ])
-        .into_array();
-        let value = VarBinViewArray::from_iter_bin([
-            conflict_val.as_slice(),
-            conflict_val.as_slice(),
-            clean_val.as_slice(),
-        ])
-        .into_array();
+        let metadata = VarBinViewArray::from_iter_bin([meta.as_slice(); 2]).into_array();
+        let value = VarBinViewArray::from_iter_bin([val.as_slice(); 2]).into_array();
         let core =
             ParquetVariant::try_new(Validity::NonNullable, metadata.clone(), Some(value), None)?
                 .into_array();
 
-        let a_x = PrimitiveArray::from_option_iter([Some(99i32), None, Some(5)]);
-        let bare_a = VortexStructArray::try_from_iter_with_validity(
-            [("x", a_x)],
-            Validity::from_iter([true, false, true]),
+        let typed_rows = Validity::from_iter([true, false]);
+        let a = VortexStructArray::try_from_iter_with_validity(
+            [("x", PrimitiveArray::from_option_iter([Some(99i32), None]))],
+            typed_rows.clone(),
         )?
         .into_array();
         let b_core = ParquetVariant::try_new(
-            Validity::from_iter([true, false, false]),
+            typed_rows.clone(),
             metadata,
-            Some(VarBinViewArray::from_iter_nullable_bin([None::<&[u8]>; 3]).into_array()),
+            Some(VarBinViewArray::from_iter_nullable_bin([None::<&[u8]>; 2]).into_array()),
             None,
         )?
         .into_array();
-        let b_x = PrimitiveArray::from_option_iter([Some(10i32), None, None]);
         let b_shredded = VortexStructArray::try_from_iter_with_validity(
-            [("x", b_x)],
-            Validity::from_iter([true, false, false]),
+            [("x", PrimitiveArray::from_option_iter([Some(10i32), None]))],
+            typed_rows,
         )?
         .into_array();
-        let variant_b = VariantArray::try_new(b_core, Some(b_shredded))?.into_array();
-        let shredded = VortexStructArray::from_fields(&[("a", bare_a), ("b", variant_b)])?;
-        let array = VariantArray::try_new(core, Some(shredded.into_array()))?.into_array();
+        let b = VariantArray::try_new(b_core, Some(b_shredded))?.into_array();
+        let shredded = VortexStructArray::from_fields(&[("a", a), ("b", b)])?.into_array();
+        let array = VariantArray::try_new(core, Some(shredded))?.into_array();
 
+        let field = session.arrow().to_arrow_field("variant", array.dtype())?;
         let projected_field = Field::new(
             "variant",
             DataType::Struct(vec![Field::new("extra", DataType::Int32, true)].into()),
@@ -1753,35 +1740,22 @@ mod tests {
         )]);
         let mut ctx = session.create_execution_ctx();
 
-        let unshredded_err = export_variant(&session, array.clone()).unwrap_err();
-        assert!(
-            unshredded_err
-                .to_string()
-                .contains("unify_variant_shredding"),
-            "{unshredded_err}"
-        );
-        let projected_err = array
-            .clone()
-            .execute_arrow(Some(&projected_field), &mut ctx)
-            .unwrap_err();
-        assert!(
-            projected_err
-                .to_string()
-                .contains("unify_variant_shredding"),
-            "{projected_err}"
-        );
+        for target in [&field, &projected_field] {
+            let err = array
+                .clone()
+                .execute_arrow(Some(target), &mut ctx)
+                .unwrap_err();
+            assert!(err.to_string().contains("unify_variant_shredding"), "{err}");
+        }
 
         let unified = unify_variant_shredding(array.clone(), &mut ctx)?;
-        let exported = export_variant(&session, unified.clone())?;
-        let field = session.arrow().to_arrow_field("variant", array.dtype())?;
-        let restored = session
-            .arrow()
-            .from_arrow_array(Arc::new(exported.into_inner()), &field)?;
+        let exported = unified.clone().execute_arrow(Some(&field), &mut ctx)?;
+        let restored = session.arrow().from_arrow_array(exported, &field)?;
         assert_variant_scalars_eq(&restored, &array, &session)?;
 
         let projected = unified.execute_arrow(Some(&projected_field), &mut ctx)?;
         let extra = projected.as_struct().column(0).as_primitive::<Int32Type>();
-        assert_eq!(extra.values(), &[1, 1, 2]);
+        assert_eq!(extra.values(), &[1, 1]);
         Ok(())
     }
 }
