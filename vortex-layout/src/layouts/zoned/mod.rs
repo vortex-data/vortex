@@ -18,6 +18,7 @@ mod plugin;
 mod pruning;
 mod reader;
 mod schema;
+mod spec;
 pub mod writer;
 pub mod zone_map;
 
@@ -33,6 +34,7 @@ pub use schema::MAX_IS_TRUNCATED;
 pub use schema::MIN_IS_TRUNCATED;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 pub(crate) use schema::legacy_stats_to_aggregates;
+pub use spec::ZoneMapSpec;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::stats::Stat;
@@ -75,12 +77,11 @@ pub struct LegacyStats;
 pub use LegacyStats as LegacyStatsLayoutEncoding;
 pub use Zoned as ZonedLayoutEncoding;
 
-/// Zoned-layout-specific data.
+/// Zoned-layout-specific data: the zone maps of the layout. There is at least one, and zone map
+/// `i` is child `i + 1`.
 #[derive(Clone, Debug)]
 pub struct ZonedData {
-    zone_len: usize,
-    zone_map_schema: ZoneMapSchema,
-    stats_table_dtype: DType,
+    zone_maps: Arc<[ZoneMapSpec]>,
 }
 
 impl std::fmt::Display for ZonedData {
@@ -88,8 +89,8 @@ impl std::fmt::Display for ZonedData {
         write!(
             f,
             "zone_len: {}, aggregates: [{}]",
-            self.zone_len,
-            present_aggregates(&self.zone_map_schema).join(", ")
+            self.zone_len(),
+            present_aggregates(&self.first_zone_map().schema).join(", ")
         )
     }
 }
@@ -108,11 +109,7 @@ impl VTable for Zoned {
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
-        match idx {
-            0 => Ok(layout.dtype().clone()),
-            1 => Ok(layout.stats_table_dtype.clone()),
-            _ => vortex_bail!("Invalid child index: {idx}"),
-        }
+        ZonedData::child_dtype(layout, idx)
     }
 
     fn child_type(_layout: &Layout<Self>, idx: usize) -> LayoutChildType {
@@ -147,11 +144,7 @@ impl VTable for LegacyStats {
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
-        match idx {
-            0 => Ok(layout.dtype().clone()),
-            1 => Ok(layout.stats_table_dtype.clone()),
-            _ => vortex_bail!("Invalid child index: {idx}"),
-        }
+        ZonedData::child_dtype(layout, idx)
     }
 
     fn child_type(_layout: &Layout<Self>, idx: usize) -> LayoutChildType {
@@ -189,7 +182,7 @@ fn zoned_plan<V: VTable<LayoutData = ZonedData>>(layout: &Layout<V>) -> VortexRe
         .stats_table_dtype()
         .as_struct_fields_opt()
         .is_none_or(|fields| fields.nfields() == 0);
-    if metadata.zone_len() == 0 || no_stats {
+    if !metadata.first_zone_map().is_readable() || no_stats {
         let data = layout
             .slot(0)?
             .ok_or_else(|| vortex_err!("Zoned layout has no data child"))?;
@@ -246,11 +239,11 @@ impl LegacyStatsLayout {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(vec![data, zones]),
-            ZonedData {
+            ZonedData::new(ZoneMapSpec {
                 zone_len: zone_len.get(),
-                zone_map_schema: ZoneMapSchema::LegacyStats(stats),
-                stats_table_dtype: expected_dtype,
-            },
+                schema: ZoneMapSchema::LegacyStats(stats),
+                table_dtype: expected_dtype,
+            }),
         )
         .into_typed())
     }
@@ -262,7 +255,7 @@ impl LegacyStatsLayout {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        if self.zone_len == 0 {
+        if !self.first_zone_map().is_readable() {
             return self
                 .slot(0)?
                 .vortex_expect("ZonedLayout always has a data child")
@@ -286,13 +279,16 @@ impl LegacyStatsLayout {
 
     /// Returns display names for the zone-map aggregates stored by this layout.
     pub fn present_aggregates(&self) -> Arc<[String]> {
-        present_aggregates(&self.zone_map_schema)
+        present_aggregates(&self.first_zone_map().schema)
     }
 }
 
+/// What the table of a zone map stores for each zone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ZoneMapSchema {
+    /// The fixed statistics of a legacy `vortex.stats` table.
     LegacyStats(Arc<[Stat]>),
+    /// The partials of aggregates that the session knows.
     AggregateFns(Arc<[AggregateFnRef]>),
 }
 
@@ -321,22 +317,23 @@ impl ZonedLayout {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(vec![data, zones]),
-            ZonedData {
+            ZonedData::new(ZoneMapSpec {
                 zone_len: zone_len.get(),
-                zone_map_schema: ZoneMapSchema::AggregateFns(aggregate_fns),
-                stats_table_dtype: expected_dtype,
-            },
+                schema: ZoneMapSchema::AggregateFns(aggregate_fns),
+                table_dtype: expected_dtype,
+            }),
         )
         .into_typed())
     }
 
+    /// The zone length of the first zone map. See [`Self::zone_maps`] for all of them.
     pub fn zone_len(&self) -> usize {
-        self.zone_len
+        self.first_zone_map().zone_len
     }
 
     /// Returns display names for the zone-map aggregates stored by this layout.
     pub fn present_aggregates(&self) -> Arc<[String]> {
-        present_aggregates(&self.zone_map_schema)
+        present_aggregates(&self.first_zone_map().schema)
     }
 
     /// Builds a reader for a zoned layout, bypassing [`ZonedReader`] when the zone map is empty
@@ -350,7 +347,7 @@ impl ZonedLayout {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        if self.zone_len == 0 {
+        if !self.first_zone_map().is_readable() {
             return self
                 .slot(0)?
                 .vortex_expect("ZonedLayout always has a data child")
@@ -374,25 +371,60 @@ impl ZonedLayout {
 }
 
 impl ZonedData {
-    /// The stats a legacy zone table stores, or `None` when its fields are aggregate states.
+    /// The data of a zoned layout with one zone map, which is all that `vortex.zoned` and
+    /// `vortex.stats` can hold.
+    pub(crate) fn new(zone_map: ZoneMapSpec) -> Self {
+        Self {
+            zone_maps: Arc::new([zone_map]),
+        }
+    }
+
+    /// The zone maps. Zone map `i` is child `i + 1`.
+    pub(crate) fn zone_maps(&self) -> &[ZoneMapSpec] {
+        &self.zone_maps
+    }
+
+    /// The first zone map, which is all that a `vortex.zoned` or `vortex.stats` layout holds.
+    pub(crate) fn first_zone_map(&self) -> &ZoneMapSpec {
+        &self.zone_maps[0]
+    }
+
+    /// The dtype of child `idx`: the data, or the table of zone map `idx - 1`.
+    fn child_dtype<V: VTable<LayoutData = Self>>(
+        layout: &Layout<V>,
+        idx: usize,
+    ) -> VortexResult<DType> {
+        if idx == 0 {
+            return Ok(layout.dtype().clone());
+        }
+        match layout.zone_maps.get(idx - 1) {
+            Some(zone_map) => Ok(zone_map.table_dtype.clone()),
+            None => vortex_bail!("Invalid child index: {idx}"),
+        }
+    }
+
+    /// The stats that the first zone table stores if it is a legacy one, or `None` when its
+    /// fields are aggregate states.
     pub(crate) fn legacy_stats(&self) -> Option<&Arc<[Stat]>> {
-        match &self.zone_map_schema {
+        match &self.first_zone_map().schema {
             ZoneMapSchema::LegacyStats(stats) => Some(stats),
             ZoneMapSchema::AggregateFns(_) => None,
         }
     }
 
+    /// The zone length of the first zone map.
     pub(crate) fn zone_len(&self) -> usize {
-        self.zone_len
+        self.first_zone_map().zone_len
     }
 
-    /// The dtype of the zone table.
+    /// The dtype of the first zone table.
     pub(crate) fn stats_table_dtype(&self) -> &DType {
-        &self.stats_table_dtype
+        &self.first_zone_map().table_dtype
     }
 
+    /// The aggregates of the first zone map.
     pub(crate) fn aggregate_fns(&self) -> Arc<[AggregateFnRef]> {
-        match &self.zone_map_schema {
+        match &self.first_zone_map().schema {
             ZoneMapSchema::LegacyStats(stats) => stats
                 .iter()
                 .filter_map(Stat::aggregate_fn)

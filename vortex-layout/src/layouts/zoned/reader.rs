@@ -28,6 +28,7 @@ use crate::LazyReaderChildren;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::VTable;
+use crate::layouts::zoned::ZoneMapSpec;
 use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::pruning::PruningState;
 use crate::segments::SegmentSource;
@@ -35,7 +36,7 @@ use crate::segments::SegmentSource;
 pub struct ZonedReader {
     dtype: DType,
     row_count: u64,
-    zone_len: usize,
+    zone_map: ZoneMapSpec,
     name: Arc<str>,
     lazy_children: Arc<LazyReaderChildren>,
     pruning: PruningState,
@@ -54,7 +55,7 @@ impl ZonedReader {
         V: VTable<LayoutData = ZonedData>,
     {
         let aggregate_fns = layout.aggregate_fns();
-        let dtypes = vec![layout.dtype().clone(), layout.stats_table_dtype.clone()];
+        let dtypes = vec![layout.dtype().clone(), layout.stats_table_dtype().clone()];
         let names = vec![Arc::clone(&name), format!("{}.zones", name).into()];
         let lazy_children = Arc::new(LazyReaderChildren::new(
             Arc::clone(layout.children()),
@@ -66,18 +67,18 @@ impl ZonedReader {
         ));
         let dtype = layout.dtype().clone();
         let row_count = layout.row_count();
-        let zone_len = layout.zone_len;
+        let zone_map = layout.first_zone_map().clone();
 
         // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
         vortex_ensure!(
-            zone_len > 0,
+            zone_map.is_readable(),
             "zoned layout reader requires a non-zero zone length"
         );
-        let expected_zones = row_count.div_ceil(zone_len as u64);
         vortex_ensure_eq!(
             zone_count as u64,
-            expected_zones,
-            "zoned layout zone count must cover {row_count} rows of {zone_len}-row zones"
+            zone_map.zone_count(row_count),
+            "zoned layout zone count must cover {row_count} rows of {}-row zones",
+            zone_map.zone_len()
         );
 
         Ok(Self {
@@ -90,7 +91,7 @@ impl ZonedReader {
             ),
             dtype,
             row_count,
-            zone_len,
+            zone_map,
             name,
             lazy_children,
         })
@@ -102,21 +103,13 @@ impl ZonedReader {
 
     /// Get the range of zone IDs containing a row range.
     pub(crate) fn zone_range(&self, row_range: &Range<u64>) -> Range<u64> {
-        // Callers rely on `zone_len > 0`. `new_reader` never constructs a `ZonedReader` for a
-        // zero-length zone map (it reads the data child directly), so this holds by construction.
-        debug_assert!(self.zone_len > 0, "zone_len must be > 0");
-
-        let zone_len_u64 = self.zone_len as u64;
-        let zone_start = row_range.start / zone_len_u64;
-        let zone_end = row_range.end.div_ceil(zone_len_u64);
-        zone_start..zone_end
+        // `try_new` rejects a zone map that is not readable, so its zone length is not zero.
+        self.zone_map.zone_range(row_range)
     }
 
     /// Get the row index for the first row in a zone with the given `zone_index`.
     pub(crate) fn first_row_offset(&self, zone_idx: u64) -> u64 {
-        zone_idx
-            .saturating_mul(self.zone_len as u64)
-            .min(self.row_count)
+        self.zone_map.first_row_offset(zone_idx, self.row_count)
     }
 }
 
@@ -292,6 +285,7 @@ mod test {
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::zoned::LegacyStatsLayoutEncoding;
     use crate::layouts::zoned::ZoneMapSchema;
+    use crate::layouts::zoned::ZoneMapSpec;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::ZonedData;
     use crate::layouts::zoned::ZonedLayout;
@@ -497,11 +491,10 @@ mod test {
             layout.row_count(),
             vec![],
             children,
-            ZonedData {
+            ZonedData::new(ZoneMapSpec {
                 zone_len: zone_len as usize,
-                zone_map_schema: zoned_layout.zone_map_schema.clone(),
-                stats_table_dtype: zoned_layout.stats_table_dtype.clone(),
-            },
+                ..zoned_layout.first_zone_map().clone()
+            }),
         )
         .into_typed()
         .into_layout();
@@ -552,7 +545,7 @@ mod test {
         #[case] zone_len: usize,
     ) {
         let zoned = layout.as_::<Zoned>();
-        let ZoneMapSchema::AggregateFns(aggregate_fns) = &zoned.zone_map_schema else {
+        let ZoneMapSchema::AggregateFns(aggregate_fns) = &zoned.first_zone_map().schema else {
             unreachable!("ZonedStrategy writes aggregate functions")
         };
         let invalid_layout = ZonedLayout::try_new(

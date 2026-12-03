@@ -22,6 +22,7 @@ use vortex_session::VortexSession;
 
 use super::LegacyStats;
 use super::ZoneMapSchema;
+use super::ZoneMapSpec;
 use super::Zoned;
 use super::ZonedData;
 use crate::DynLayout;
@@ -157,9 +158,10 @@ impl LayoutPlugin for Zoned {
                 LayoutPlugin::id(self)
             );
         };
+        let zone_map = layout.first_zone_map();
         let metadata = ZonedMetadata {
-            zone_len: u32::try_from(layout.zone_len).vortex_expect("Invalid zone length"),
-            aggregate_specs: match &layout.zone_map_schema {
+            zone_len: u32::try_from(zone_map.zone_len).vortex_expect("Invalid zone length"),
+            aggregate_specs: match &zone_map.schema {
                 ZoneMapSchema::AggregateFns(aggregate_fns) => {
                     aggregate_specs_from_fns(aggregate_fns).vortex_expect(
                         "aggregate functions should be validated as serializable during build",
@@ -199,22 +201,18 @@ impl LayoutPlugin for Zoned {
         else {
             // The session does not know one of the aggregates, so the zone map cannot be read.
             parts.children.child(0, parts.dtype)?;
-            let data = ZonedData {
-                zone_len: 0,
-                zone_map_schema: ZoneMapSchema::AggregateFns(Arc::new([])),
-                stats_table_dtype: aggregate_stats_table_dtype(parts.dtype, &[]),
-            };
+            let data = ZonedData::new(ZoneMapSpec::unreadable(parts.dtype));
             return Ok(parts.into_layout(self, data));
         };
         aggregate_specs_from_fns(&aggregate_fns)?;
         let stats_table_dtype = aggregate_stats_table_dtype(parts.dtype, &aggregate_fns);
         parts.children.child(0, parts.dtype)?;
         parts.children.child(1, &stats_table_dtype)?;
-        let data = ZonedData {
+        let data = ZonedData::new(ZoneMapSpec {
             zone_len: metadata.zone_len as usize,
-            zone_map_schema: ZoneMapSchema::AggregateFns(aggregate_fns),
-            stats_table_dtype,
-        };
+            schema: ZoneMapSchema::AggregateFns(aggregate_fns),
+            table_dtype: stats_table_dtype,
+        });
         Ok(parts.into_layout(self, data))
     }
 
@@ -243,9 +241,10 @@ impl LayoutPlugin for LegacyStats {
                 LayoutPlugin::id(self)
             );
         };
+        let zone_map = layout.first_zone_map();
         let metadata = LegacyStatsMetadata {
-            zone_len: u32::try_from(layout.zone_len).vortex_expect("Invalid zone length"),
-            zone_map_schema: layout.zone_map_schema.clone(),
+            zone_len: u32::try_from(zone_map.zone_len).vortex_expect("Invalid zone length"),
+            zone_map_schema: zone_map.schema.clone(),
         };
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
@@ -278,11 +277,11 @@ impl LayoutPlugin for LegacyStats {
         };
         parts.children.child(0, parts.dtype)?;
         parts.children.child(1, &stats_table_dtype)?;
-        let data = ZonedData {
+        let data = ZonedData::new(ZoneMapSpec {
             zone_len: metadata.zone_len as usize,
-            zone_map_schema: metadata.zone_map_schema,
-            stats_table_dtype,
-        };
+            schema: metadata.zone_map_schema,
+            table_dtype: stats_table_dtype,
+        });
         Ok(parts.into_layout(self, data))
     }
 
@@ -469,7 +468,7 @@ mod tests {
             &build_ctx,
         )?;
 
-        assert_eq!(layout.zone_len, 0);
+        assert_eq!(layout.zone_len(), 0);
         Ok(())
     }
 
@@ -532,7 +531,7 @@ mod tests {
 
         // An unknown aggregate disables zoned pruning (`zone_len == 0`) while leaving the data
         // child readable, so the index is ignored rather than turned into a hard read error.
-        assert_eq!(layout.zone_len, 0);
+        assert_eq!(layout.zone_len(), 0);
         Ok(())
     }
 
