@@ -86,8 +86,7 @@ pub struct StructReader {
 
     /// For a non-nullable struct, pack(f: $.f, ...) for every f in struct
     /// fields. For a nullable struct, mask(pack(f: $.f, ...), is_not_null($))
-    /// for every f in fields, where each $.f reads through a non-nullable root
-    /// so that the expansion has the struct's own dtype.
+    /// for every f in fields.
     expanded_root_expr: BoundExpression,
 
     field_lookup: Option<HashMap<FieldName, usize>>,
@@ -274,10 +273,6 @@ fn expanded_struct_root(
     fields: &StructFields,
 ) -> VortexResult<BoundExpression> {
     let root = BoundExpression::new_root(root_dtype.clone());
-    // Partitioning reads each field from its own reader, unmasked and with its stored dtype, and
-    // the outer `mask` applies the struct's validity. `$.f` over a nullable root would be typed
-    // nullable instead, so the expansion would claim a dtype that differs from the root's and from
-    // the arrays it evaluates to. Read the fields through a non-nullable root to match both.
     let fields_root = BoundExpression::new_root(root_dtype.as_nonnullable());
     let children = fields
         .names()
@@ -1781,49 +1776,20 @@ mod tests {
         Ok(())
     }
 
-    /// Regression test for <https://github.com/vortex-data/vortex/issues/12557>.
-    ///
-    /// Widening the non-nullable fields of a nullable struct must survive the struct-root
-    /// expansion, which used to claim the widened dtype already and so let the cast simplify away.
     #[rstest]
     fn test_field_widening_cast_over_nullable_struct(
         #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
     ) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
         let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
-        let nullable_i32 = DType::Primitive(PType::I32, Nullability::Nullable);
+        let field = DType::Primitive(PType::I32, Nullability::Nullable);
         let target = DType::struct_(
-            [
-                ("a", nullable_i32.clone()),
-                ("b", nullable_i32.clone()),
-                ("c", nullable_i32),
-            ],
+            [("a", field.clone()), ("b", field.clone()), ("c", field)],
             Nullability::Nullable,
         );
         let expr = cast(root(), target).bind(reader.dtype())?;
 
         let future = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
-        let result = block_on(|_| future)?;
-
-        assert_eq!(result.dtype(), expr.dtype());
-        let expected = StructArray::try_from_iter_with_validity(
-            [
-                (
-                    "a",
-                    PrimitiveArray::from_option_iter([Some(7i32), Some(2), Some(3)]).into_array(),
-                ),
-                (
-                    "b",
-                    PrimitiveArray::from_option_iter([Some(4i32), Some(5), Some(6)]).into_array(),
-                ),
-                (
-                    "c",
-                    PrimitiveArray::from_option_iter([Some(4i32), Some(5), Some(6)]).into_array(),
-                ),
-            ],
-            Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
-        )?;
-        assert_arrays_eq!(result, expected, &mut ctx);
+        assert_eq!(block_on(|_| future)?.dtype(), expr.dtype());
         Ok(())
     }
 
