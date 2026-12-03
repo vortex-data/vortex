@@ -30,9 +30,11 @@ use crate::timestamp_to_time::TimestampToTime;
 ///
 /// A finer unit scales counts with checked multiplication. A coarser unit applies the requested
 /// [`TemporalRounding`]. For example, `change_time_unit(ts, TimeUnit::Milliseconds,
-/// TemporalRounding::Floor)` converts a `Timestamp(Nanoseconds)` into a
-/// `Timestamp(Milliseconds)` in the same time zone. A [`Time`] fails if rounding reaches midnight.
-/// Use [`date_at_time`] to combine a date and a time of day into a timestamp.
+/// TemporalRounding::Floor)` changes a `Timestamp(Nanoseconds)` to a
+/// `Timestamp(Milliseconds)` in the same time zone.
+/// The function gives an error if rounding changes a [`Time`] value to midnight.
+///
+/// The [`date_at_time`] function uses a date and a time of day to give a timestamp.
 ///
 /// [`Time`]: crate::datetime::Time
 /// [`Timestamp`]: crate::datetime::Timestamp
@@ -44,11 +46,15 @@ pub fn change_time_unit(
     ChangeTimeUnit.new_expr(ChangeTimeUnitOptions { unit, rounding }, [input])
 }
 
-/// Combine a [`Date`] and a [`Time`] of day into an unzoned [`Timestamp`] in the requested unit.
+/// This function uses a [`Date`] and a [`Time`] to give a [`Timestamp`] without a time zone.
 ///
-/// The date must represent a whole day and the time must fall within that day.
-/// A null date or time yields null. Execution fails if the result cannot be represented
-/// exactly in the requested unit or exceeds the timestamp's `i64` range.
+/// The timestamp uses the specified time unit.
+/// The date value in milliseconds must be a multiple of 86,400,000.
+/// The time of day must be at or after 00:00 and before 24:00.
+/// If the date or time is null, the result is null.
+///
+/// The function gives an error if the specified unit makes rounding necessary.
+/// The function also gives an error if the result is out of the `i64` range.
 ///
 /// [`Date`]: crate::datetime::Date
 /// [`Time`]: crate::datetime::Time

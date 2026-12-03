@@ -1566,17 +1566,19 @@ pub fn change_time_unit(child: PyIntoExpr, unit: &str, rounding: &str) -> PyResu
     })
 }
 
-/// Combine a date and a time of day into a timestamp without a time zone.
+/// This function uses a date and a time of day to give a timestamp without a time zone.
 ///
-/// The time can be a time-valued expression or a ``datetime.time`` literal. The unit
-/// accepts "ns", "us", "ms", or "s". A time that cannot be represented exactly in
-/// that unit raises an error during execution.
+/// The ``time`` argument can be an expression that gives a time of day or a ``datetime.time``
+/// literal.
+/// The possible values of ``unit`` are ``"ns"``, ``"us"``, ``"ms"``, and ``"s"``.
+///
+/// The function gives an error during execution if the specified unit makes rounding necessary.
 #[pyfunction]
 pub fn date_at_time(date: PyIntoExpr, time: PyIntoExpr, unit: &str) -> PyResult<PyExpr> {
     let unit = parse_temporal_time_unit(unit)?;
     if unit == TimeUnit::Days {
         return Err(PyValueError::new_err(
-            "Expected date_at_time unit 'ns', 'us', 'ms', or 's', got 'days'",
+            "The date_at_time unit must be 'ns', 'us', 'ms', or 's'. The unit is 'days'.",
         ));
     }
     Ok(PyExpr {

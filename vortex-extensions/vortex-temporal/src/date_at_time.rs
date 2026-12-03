@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Combine a calendar date and a time of day into an unzoned timestamp.
+//! This module has a function that uses a date and a time of day to give a timestamp without a
+//! time zone.
 
 use prost::Message;
 use vortex_array::ArrayRef;
@@ -38,9 +39,9 @@ use crate::datetime::Timestamp;
 use crate::datetime::check_time_of_day;
 use crate::datetime::map_counts;
 
-/// Combine a [`Date`] and a [`Time`] into an unzoned [`Timestamp`].
+/// This function uses a [`Date`] and a [`Time`] to give a [`Timestamp`] without a time zone.
 ///
-/// See [`date_at_time`](crate::expr::date_at_time) for the contract.
+/// Refer to [`date_at_time`](crate::expr::date_at_time) for the input limits.
 #[derive(Clone)]
 pub struct DateAtTime;
 
@@ -72,13 +73,13 @@ impl ScalarFnVTable for DateAtTime {
         match child_idx {
             0 => ChildName::from("date"),
             1 => ChildName::from("time"),
-            _ => unreachable!("Invalid child index {child_idx} for date_at_time()"),
+            _ => unreachable!("The date_at_time() child index {child_idx} must be 0 or 1."),
         }
     }
 
     fn return_dtype(&self, options: &Self::Options, arg_dtypes: &[DType]) -> VortexResult<DType> {
         let [date, time] = arg_dtypes else {
-            vortex_bail!("date_at_time() requires a date and a time");
+            vortex_bail!("The date_at_time() function must have a date and a time.");
         };
         input_units(date, time)?;
         let nullability = date.nullability() | time.nullability();
@@ -160,7 +161,7 @@ impl ScalarFnVTable for DateAtTime {
                 &mask,
                 combine,
             )?,
-            _ => vortex_bail!("Expected i32 or i64 date and time storage"),
+            _ => vortex_bail!("Each input must use i32 or i64 storage."),
         };
         let storage = PrimitiveArray::new(values, validity).into_array();
         Ok(ExtensionArray::try_new(ext, storage)?.into_array())
@@ -176,12 +177,12 @@ fn input_units(date: &DType, time: &DType) -> VortexResult<(TimeUnit, TimeUnit)>
         .as_extension_opt()
         .and_then(|ext| ext.metadata_opt::<Date>())
         .copied()
-        .ok_or_else(|| vortex_err!("Expected a date dtype, got {date}"))?;
+        .ok_or_else(|| vortex_err!("The date input must have a date type. Its type is {date}."))?;
     let time = time
         .as_extension_opt()
         .and_then(|ext| ext.metadata_opt::<Time>())
         .copied()
-        .ok_or_else(|| vortex_err!("Expected a time dtype, got {time}"))?;
+        .ok_or_else(|| vortex_err!("The time input must have a time type. Its type is {time}."))?;
     Ok((date, time))
 }
 
@@ -199,11 +200,11 @@ fn combine_counts(
             vortex_ensure_eq!(
                 date % units_per_day,
                 0,
-                "Expected a date of whole days in milliseconds, got {date}"
+                "A date in milliseconds must be a multiple of {units_per_day}. The value is {date}."
             );
             date / units_per_day
         }
-        _ => vortex_bail!("Expected a date unit of days or milliseconds, got {date_unit}"),
+        _ => vortex_bail!("The date unit must be days or milliseconds. The unit is {date_unit}."),
     };
     check_time_of_day(time, time_unit)?;
     let time_ns = time * time_unit.nanos_per_unit();
@@ -211,14 +212,14 @@ fn combine_counts(
     vortex_ensure_eq!(
         time_ns % unit_ns,
         0,
-        "Time of day {time}{time_unit} cannot be represented exactly in {unit}"
+        "The time of day {time} {time_unit} has no value in {unit} without rounding."
     );
 
-    // Midnight of the earliest representable date can overflow even when the final time fits.
+    // The timestamp can be in the i64 range when the count at midnight is less than i64::MIN.
     let timestamp =
         i128::from(days) * i128::from(unit.units_per_day()) + i128::from(time_ns / unit_ns);
     i64::try_from(timestamp)
-        .map_err(|_| vortex_err!("Date and time must fit in an i64 timestamp in {unit}"))
+        .map_err(|_| vortex_err!("The timestamp in {unit} is out of the i64 range."))
 }
 
 fn zip_counts<D: Copy + Into<i64>, T: Copy + Into<i64>>(
@@ -261,9 +262,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::misaligned_date(1, TimeUnit::Milliseconds, 0, TimeUnit::Seconds, "whole days")]
+    #[case::misaligned_date(1, TimeUnit::Milliseconds, 0, TimeUnit::Seconds, "multiple of")]
     #[case::past_end_of_day(0, TimeUnit::Days, 86_400, TimeUnit::Seconds, "time of day")]
-    #[case::inexact_time(0, TimeUnit::Days, 1, TimeUnit::Nanoseconds, "exactly")]
+    #[case::inexact_time(0, TimeUnit::Days, 1, TimeUnit::Nanoseconds, "without rounding")]
     fn rejects_invalid_or_inexact_input(
         #[case] date: i64,
         #[case] date_unit: TimeUnit,
