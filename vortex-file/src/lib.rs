@@ -103,6 +103,7 @@
 //! when it needs more bytes or a file size, and returns [`Footer`] once all required footer segments
 //! are available. [`VortexOpenOptions`] drives this state machine for ordinary file opens.
 
+pub mod encryption;
 mod file;
 pub mod flatbuffers;
 mod footer;
@@ -127,6 +128,8 @@ pub use strategy::*;
 use vortex_array::arrays::Patched;
 use vortex_array::session::ArraySessionExt;
 pub use vortex_io::CountingVortexWrite;
+use vortex_layout::LayoutPlugin;
+use vortex_layout::session::LayoutSessionExt;
 use vortex_session::VortexSession;
 pub use writer::*;
 
@@ -206,6 +209,11 @@ pub fn register_default_encodings(session: &VortexSession) {
 
     #[cfg(feature = "tensor")]
     vortex_tensor::initialize(session);
+
+    // Readers of encrypted files need the layout that the writer inserts for encryption.
+    session
+        .layouts()
+        .register(&encryption::Encrypted as &dyn LayoutPlugin);
 }
 
 #[cfg(test)]
@@ -217,7 +225,6 @@ pub(crate) fn enable_all_registered_array_encodings(session: &VortexSession) {
     use vortex_edition::EditionInclusion;
     use vortex_edition::EditionSessionExt;
     use vortex_error::VortexExpect;
-    use vortex_layout::session::LayoutSessionExt;
 
     const TEST_EDITION: EditionId = EditionId::new("test", 2026, 7, 0);
 

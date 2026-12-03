@@ -39,5 +39,6 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         EditionMember::array(&"vortex.patched.float"),
         EditionMember::array(&"vortex.patched.integer"),
         EditionMember::dtype(&"vortex.duration"),
+        EditionMember::layout(&"vortex.encrypted"),
     ],
 };

@@ -55,8 +55,10 @@ use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::LayoutContext;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::LayoutWriterContext;
+use vortex_layout::VTable;
 use vortex_layout::layouts::file_stats::FileStatsSelection;
 use vortex_layout::layouts::file_stats::accumulate_stats;
+use vortex_layout::segments::SegmentSinkRef;
 use vortex_layout::sequence::SequenceId;
 use vortex_layout::sequence::SequentialStreamAdapter;
 use vortex_layout::sequence::SequentialStreamExt;
@@ -66,13 +68,19 @@ use vortex_session::registry::Id;
 use vortex_session::registry::ReadContext;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
+use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::Footer;
 use crate::MAGIC_BYTES;
 use crate::WriteStrategyBuilder;
+use crate::encryption::ENCRYPTED_LAYOUT_ID;
+use crate::encryption::Encrypted;
+use crate::encryption::EncryptingStrategy;
+use crate::encryption::FileEncryption;
 use crate::footer::FileStatistics;
 use crate::footer::MAX_METADATA_KEY_BYTES;
 use crate::footer::MAX_METADATA_SEGMENTS;
+use crate::footer::SegmentSpec;
 use crate::segments::writer::BufferedSegmentSink;
 
 /// Configure a new writer, which can eventually be used to write an [`ArrayStream`] into a sink
@@ -98,6 +106,7 @@ pub struct VortexWriteOptions {
     write_legacy_statistics: bool,
     metadata: HashMap<String, ByteBuffer>,
     deferred_metadata: DeferredMetadata,
+    encryption: Option<FileEncryption>,
 }
 
 /// Extension trait for constructing [`VortexWriteOptions`] from a session.
@@ -123,6 +132,7 @@ impl VortexWriteOptions {
             write_legacy_statistics: true,
             metadata: HashMap::default(),
             deferred_metadata: DeferredMetadata::default(),
+            encryption: None,
         }
     }
 
@@ -163,6 +173,17 @@ impl VortexWriteOptions {
     //  read-time is sane? I guess most layouts will have some reasonable validation.
     pub fn exclude_dtype(mut self) -> Self {
         self.exclude_dtype = true;
+        self
+    }
+
+    /// Encrypt the file as configured by `encryption`.
+    ///
+    /// Every segment, including the footer, is encrypted with the footer key, and only
+    /// the postscript, which records segment locations and key metadata, is stored in plaintext.
+    /// Readers must be opened with a matching
+    /// [`FileDecryption`](crate::encryption::FileDecryption).
+    pub fn with_encryption(mut self, encryption: FileEncryption) -> Self {
+        self.encryption = Some(encryption);
         self
     }
 
@@ -262,6 +283,26 @@ impl VortexWriteOptions {
         validate_metadata_segments(&self.metadata)
     }
 
+    /// Check the configured [`FileEncryption`] before any bytes are written.
+    ///
+    /// Encrypted files use the `vortex.encrypted` layout, so unless editions are disabled, the
+    /// session must enable an edition that contains it, such as the `unstable` edition.
+    pub fn validate_encryption(&self) -> VortexResult<()> {
+        let Some(encryption) = &self.encryption else {
+            return Ok(());
+        };
+        encryption.validate()?;
+        if !self.disable_editions
+            && !edition_filter(&self.session, ComponentKind::Layout).contains(&Encrypted.id())
+        {
+            vortex_bail!(
+                "Encrypted files use the {ENCRYPTED_LAYOUT_ID} layout, which no enabled edition \
+                 contains; enable the unstable edition on the session"
+            );
+        }
+        Ok(())
+    }
+
     /// Returns a handle that adds metadata segments while the write runs.
     ///
     /// The write reads the handle after the input stream ends, immediately before the footer.
@@ -340,6 +381,7 @@ impl VortexWriteOptions {
         stream: SendableArrayStream,
     ) -> VortexResult<WriteSummary> {
         validate_metadata_segments(&self.metadata)?;
+        self.validate_encryption()?;
 
         let enforce_editions = !self.disable_editions;
         // The array context is built here, rather than when the options were constructed, so that
@@ -407,45 +449,76 @@ impl VortexWriteOptions {
         let mut write = Cursor::new(self.backpressure.track_output(write));
         write.write_all(ByteBuffer::copy_from(MAGIC_BYTES)).await?;
 
-        // Create a channel to send buffers from the segment sink to the output stream.
-        let (send, recv_stream) = bounded(1);
+        // Create a channel to send buffers from the segment sink to the output stream. Encrypted
+        // segments are sent before they are encrypted, so the channel's capacity bounds how many
+        // are encrypted in parallel.
+        let capacity = if self.encryption.is_some() {
+            get_available_parallelism().unwrap_or(1)
+        } else {
+            1
+        };
+        let (send, recv_stream) = bounded(capacity);
 
-        let segments = Arc::new(BufferedSegmentSink::new(
-            send,
-            write.position(),
-            self.backpressure.clone(),
-        ));
+        let segments: SegmentSinkRef =
+            Arc::new(BufferedSegmentSink::new(send, self.backpressure.clone()));
+
+        // The footer key encrypts the footer, and the data through a `vortex.encrypted` layout
+        // at the root, whatever the strategy.
+        let cipher = self
+            .encryption
+            .as_ref()
+            .map(|encryption| encryption.file_cipher(encryption.footer_key()))
+            .transpose()?;
+        let strategy: Arc<dyn LayoutStrategy> = match &cipher {
+            None => strategy,
+            Some(cipher) => Arc::new(EncryptingStrategy::new(strategy, cipher.clone(), 0)),
+        };
 
         // We spawn the layout future so it is driven in the background while we write the
         // buffer stream, so we don't need to poll it until all buffers have been drained.
         let ctx2 = ctx.clone();
         let session = self.session.clone();
         let layout_fut = self.session.handle().spawn_nested(move |_| async move {
-            let layout = strategy
-                .write_stream(
-                    ctx2,
-                    Arc::<BufferedSegmentSink>::clone(&segments),
-                    stream,
-                    eof,
-                    &session,
-                )
-                .await?;
-            Ok::<_, VortexError>((layout, segments.segment_specs()))
+            strategy
+                .write_stream(ctx2, segments, stream, eof, &session)
+                .await
         });
 
-        // Flush buffers as they arrive
+        // Write segments as they arrive, and record where each one is.
+        let mut segment_specs = Vec::new();
         pin_mut!(recv_stream);
         while let Some(segment_buffer) = recv_stream.next().await {
-            let (buffer, reservation) = segment_buffer.into_parts();
-            if !buffer.is_empty() {
-                write.write_all(buffer).await?;
+            let segment = segment_buffer.resolve().await?;
+
+            // Add any padding required to align the segment.
+            let position = write.position();
+            let padding = position.next_multiple_of(segment.alignment.as_usize() as u64) - position;
+            if padding > 0 {
+                write
+                    .write_all(ByteBuffer::zeroed(usize::try_from(padding)?))
+                    .await?;
             }
 
+            let offset = write.position();
+            for buffer in segment.buffers {
+                if !buffer.is_empty() {
+                    write.write_all(buffer).await?;
+                }
+            }
+            let length = u32::try_from(write.position() - offset)
+                .map_err(|_| vortex_err!("segment buffer length exceeds maximum u32"))?;
+            segment_specs.push(SegmentSpec {
+                offset,
+                length,
+                alignment: segment.alignment,
+            });
+
             // The bytes are in the bytes written now, so they stop counting as buffered.
-            drop(reservation);
+            drop(segment.reservation);
         }
 
-        let (layout, segment_specs) = layout_fut.await?;
+        let layout = layout_fut.await?;
+        let segment_specs: Arc<[SegmentSpec]> = segment_specs.into();
 
         // The input stream has ended, so the deferred segments are complete.
         let mut metadata = self.metadata;
@@ -473,11 +546,16 @@ impl VortexWriteOptions {
             statistics,
             ReadContext::new(ctx.array_ctx().to_ids()),
         );
+        if let Some(cipher) = &cipher {
+            footer = footer.with_encryption_specs(vec![cipher.spec().clone()].into())?;
+        }
 
         // Emit the footer buffers and EOF.
-        let (footer_buffers, metadata, approx_byte_size) = footer
-            .clone()
-            .into_serializer(&self.session)
+        let mut serializer = footer.clone().into_serializer(&self.session);
+        if let Some(cipher) = cipher {
+            serializer = serializer.with_cipher(cipher);
+        }
+        let (footer_buffers, metadata, approx_byte_size) = serializer
             .with_layout_context(new_layout_context(&self.session, enforce_editions))
             .with_metadata_segments(metadata)
             .with_offset(write.position())

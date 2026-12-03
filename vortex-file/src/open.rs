@@ -32,10 +32,15 @@ use crate::DeserializeStep;
 use crate::EOF_SIZE;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::VortexFile;
+use crate::encryption::CipherResolver;
+use crate::encryption::FileDecryption;
+use crate::encryption::LayoutDecryption;
 use crate::footer::Footer;
 use crate::segments::BufferSegmentSource;
+use crate::segments::DecryptingSegmentSource;
 use crate::segments::FileSegmentSource;
 use crate::segments::InitialReadSegmentCache;
+use crate::segments::PlaintextSegmentCache;
 use crate::segments::RequestMetrics;
 
 const INITIAL_READ_SIZE: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
@@ -74,6 +79,8 @@ pub struct VortexOpenOptions {
     labels: Vec<Label>,
     /// Whether to cache file's LayoutReader between scans
     cache_layout_reader: bool,
+    /// Decrypts encrypted files.
+    decryption: Option<FileDecryption>,
 }
 
 /// Extension trait for constructing [`VortexOpenOptions`] from a session.
@@ -93,6 +100,7 @@ pub trait OpenOptionsSessionExt:
             metrics_registry: None,
             labels: Vec::default(),
             cache_layout_reader: false,
+            decryption: None,
         }
     }
 }
@@ -184,6 +192,10 @@ impl VortexOpenOptions {
         self
     }
 
+    pub(crate) fn decryption(&self) -> Option<&FileDecryption> {
+        self.decryption.as_ref()
+    }
+
     /// Include user-defined metadata segments when opening the file.
     ///
     /// By default, opening a file reads only the metadata required to interpret the layout.
@@ -206,6 +218,17 @@ impl VortexOpenOptions {
     /// Whether opening the file loads its user-defined metadata segments.
     pub(crate) fn includes_metadata(&self) -> bool {
         self.include_metadata
+    }
+
+    /// Decrypt encrypted files with `decryption`.
+    ///
+    /// Opening a file with an encrypted footer fails without it. Segments are decrypted as they
+    /// are read, after the segment cache, so that the cache only holds ciphertext. Files that
+    /// are not encrypted are rejected, unless allowed by
+    /// [`FileDecryption::with_plaintext_files_allowed`].
+    pub fn with_decryption(mut self, decryption: FileDecryption) -> Self {
+        self.decryption = Some(decryption);
+        self
     }
 
     /// Configure a custom [`MetricsRegistry`] implementation.
@@ -245,7 +268,10 @@ impl VortexOpenOptions {
     /// This uses a `BufferSegmentSource` that resolves segments synchronously
     /// by slicing the buffer directly, bypassing the async I/O pipeline.
     ///
-    /// Segment cache and metrics registry settings are ignored for this path.
+    /// Segment cache and metrics registry settings are ignored for this path. The keys of an
+    /// encrypted footer are retrieved by blocking the calling thread, so with a
+    /// [`KeyRetriever`](crate::encryption::KeyRetriever) that needs the async runtime, use
+    /// [`open_read`](Self::open_read) instead.
     pub fn open_buffer<B: Into<ByteBuffer>>(self, buffer: B) -> VortexResult<VortexFile> {
         let buffer: ByteBuffer = buffer.into();
 
@@ -260,20 +286,29 @@ impl VortexOpenOptions {
         let include_metadata = self.include_metadata;
         let mut opts = self.with_initial_read_size(0);
 
+        let resolver = CipherResolver::new(opts.decryption.clone());
         let footer = match opts.footer.take() {
             Some(footer) => footer,
-            None => block_on(opts.read_footer(&buffer))?.footer,
+            None => block_on(opts.read_footer(&buffer, &resolver))?.footer,
         };
         footer.validate_file_size(buffer.len() as u64)?;
 
-        let segment_source: Arc<dyn SegmentSource> =
-            Arc::new(BufferSegmentSource::new(buffer, footer.segment_locations()));
+        let segment_source = DecryptingSegmentSource::wrap_metadata(
+            Arc::new(BufferSegmentSource::new(buffer, footer.segment_locations())),
+            &footer,
+            &resolver,
+        )?;
         let metadata = if include_metadata {
             block_on(resolve_metadata(&footer, Arc::clone(&segment_source)))?
         } else {
             Arc::new(HashMap::new())
         };
+        let decryption = layout_decryption(&footer, resolver, None);
         let file = VortexFile::new(footer, segment_source, opts.session).with_metadata(metadata);
+        let file = match decryption {
+            Some(decryption) => file.with_decryption(decryption),
+            None => file,
+        };
         Ok(if cache_layout_reader {
             file.with_caching()
         } else {
@@ -295,6 +330,8 @@ impl VortexOpenOptions {
             .clone()
             .unwrap_or_else(|| Arc::new(DefaultMetricsRegistry::default()));
 
+        // One resolver serves the footer and the segments, so each key is retrieved at most once.
+        let resolver = CipherResolver::new(self.decryption.clone());
         let FooterRead {
             footer,
             initial_segments,
@@ -307,14 +344,44 @@ impl VortexOpenOptions {
                 initial_segments: HashMap::default(),
             }
         } else {
-            self.read_footer(&reader).await?
+            self.read_footer(&reader, &resolver).await?
         };
+
+        let metrics = RequestMetrics::new(metrics_registry.as_ref(), self.labels.clone());
+
+        // Create a segment source backed by the VortexRead implementation.
+        let file_source: Arc<dyn SegmentSource> = Arc::new(FileSegmentSource::open(
+            footer.segment_locations(),
+            reader,
+            self.session.handle(),
+            metrics,
+        ));
+
+        // Encrypted layouts decrypt their data segments after they leave the segment cache, so
+        // that it only holds ciphertext. With a plaintext cache, the layouts cache what they
+        // decrypt instead, and the file's own cache only serves the segments of the initial read.
+        let cache_plaintext = !footer.encryption_specs().is_empty()
+            && self
+                .decryption
+                .as_ref()
+                .is_some_and(|decryption| decryption.cache_plaintext);
+        let (segment_cache, plaintext_cache): (_, Option<Arc<dyn SegmentCache>>) =
+            if cache_plaintext {
+                // The cache keeps the plaintext apart from the ciphertext, because opens of the
+                // same file with the other cache mode can share it.
+                (
+                    Arc::new(NoOpSegmentCache) as Arc<dyn SegmentCache>,
+                    Some(Arc::new(PlaintextSegmentCache::new(segment_cache))),
+                )
+            } else {
+                (segment_cache, None)
+            };
 
         // With a segment cache, also store the segments that the footer read covered, so that a
         // later open given this footer finds them there, instead of reading them again. Keep them
         // in the initial map too: the cache can evict them, or not admit them at all, and the
         // buffers are shared, not copied.
-        if self.segment_cache.is_some() {
+        if self.segment_cache.is_some() && plaintext_cache.is_none() {
             for (id, buffer) in &initial_segments {
                 segment_cache.put(*id, buffer.clone()).await?;
             }
@@ -329,29 +396,25 @@ impl VortexOpenOptions {
             self.labels.clone(),
         ));
 
-        let metrics = RequestMetrics::new(metrics_registry.as_ref(), self.labels);
-
-        // Create a segment source backed by the VortexRead implementation.
-        let segment_source = Arc::new(FileSegmentSource::open(
-            footer.segment_locations(),
-            reader,
-            self.session.handle(),
-            metrics,
-        ));
-
         // Wrap up the segment source to first resolve segments from the initial read cache.
-        let segment_source: Arc<dyn SegmentSource> = Arc::new(SegmentCacheSourceAdapter::new(
-            segment_cache,
-            segment_source,
-        ));
+        let segment_source = DecryptingSegmentSource::wrap_metadata(
+            Arc::new(SegmentCacheSourceAdapter::new(segment_cache, file_source)),
+            &footer,
+            &resolver,
+        )?;
 
         let metadata = if self.include_metadata {
             resolve_metadata(&footer, Arc::clone(&segment_source)).await?
         } else {
             Arc::new(HashMap::new())
         };
+        let decryption = layout_decryption(&footer, resolver, plaintext_cache);
         let file =
             VortexFile::new(footer, segment_source, self.session.clone()).with_metadata(metadata);
+        let file = match decryption {
+            Some(decryption) => file.with_decryption(decryption),
+            None => file,
+        };
         Ok(if self.cache_layout_reader {
             file.with_caching()
         } else {
@@ -359,7 +422,11 @@ impl VortexOpenOptions {
         })
     }
 
-    async fn read_footer(&self, read: &dyn VortexReadAt) -> VortexResult<FooterRead> {
+    async fn read_footer(
+        &self,
+        read: &dyn VortexReadAt,
+        resolver: &Arc<CipherResolver>,
+    ) -> VortexResult<FooterRead> {
         // Fetch the file size and perform the initial read.
         let file_size = match self.file_size {
             None => read.size().await?,
@@ -382,7 +449,8 @@ impl VortexOpenOptions {
 
         let mut deserializer = Footer::deserializer(initial_read, self.session.clone())
             .with_size(file_size)
-            .with_some_dtype(self.dtype.clone());
+            .with_some_dtype(self.dtype.clone())
+            .with_resolver(Arc::clone(resolver));
 
         let footer = loop {
             match deserializer.deserialize()? {
@@ -395,6 +463,7 @@ impl VortexOpenOptions {
                     deserializer.prefix_data(more_data);
                 }
                 DeserializeStep::NeedFileSize => unreachable!("We passed file_size above"),
+                DeserializeStep::NeedKeys => deserializer.resolve_keys().await,
                 DeserializeStep::Done(footer) => break Ok::<_, VortexError>(footer),
             }
         }?;
@@ -456,6 +525,17 @@ impl VortexOpenOptions {
 
         Ok(initial_read_segments)
     }
+}
+
+/// How the encrypted layouts of a file with `footer` decrypt their data segments, or `None` if the
+/// file is not encrypted.
+fn layout_decryption(
+    footer: &Footer,
+    resolver: Arc<CipherResolver>,
+    plaintext_cache: Option<Arc<dyn SegmentCache>>,
+) -> Option<LayoutDecryption> {
+    (!footer.encryption_specs().is_empty())
+        .then(|| LayoutDecryption::new(resolver, plaintext_cache))
 }
 
 async fn resolve_metadata(
@@ -835,7 +915,7 @@ mod tests {
             .await?;
         let footer = session
             .open_options()
-            .read_footer(&ByteBuffer::from(buf))
+            .read_footer(&ByteBuffer::from(buf), &CipherResolver::new(None))
             .await?
             .footer;
 
