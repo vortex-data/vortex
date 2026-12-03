@@ -114,9 +114,7 @@ pub struct DisplayLayoutTree {
     verbose: bool,
 }
 
-/// Displays the layout-specific data of a layout, as [`DynLayout::metadata_fmt`] formats it.
-///
-/// [`DynLayout::metadata_fmt`]: crate::DynLayout::metadata_fmt
+/// Displays the layout-specific data of a layout, as `metadata_fmt` formats it.
 struct MetadataDisplay<'a>(&'a LayoutRef);
 
 impl std::fmt::Display for MetadataDisplay<'_> {
