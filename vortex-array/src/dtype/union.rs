@@ -13,7 +13,9 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 
 use crate::dtype::DType;
+use crate::dtype::DTypeFootprint;
 use crate::dtype::FieldDType;
+use crate::dtype::FieldName;
 use crate::dtype::FieldNames;
 
 /// Type information for a union array.
@@ -143,6 +145,37 @@ impl Hash for UnionVariantsInner {
 }
 
 impl UnionVariants {
+    /// Returns the variant dtypes without resolving lazy variants.
+    pub(crate) fn raw_variants(&self) -> &[FieldDType] {
+        &self.0.dtypes
+    }
+
+    /// Records the shared allocation that owns these variants.
+    pub(crate) fn record_footprint<'a>(&'a self, footprint: &mut DTypeFootprint<'a>) -> bool {
+        footprint.record_owner(&self.0)
+    }
+
+    /// Returns the bytes of the shared allocation and its variant and tag slices.
+    ///
+    /// The [`FieldNames`] allocation and heap state of names and variant dtypes are counted
+    /// separately.
+    pub(crate) fn footprint_bytes(&self) -> usize {
+        let nvariants = self.0.dtypes.len();
+
+        size_of::<UnionVariantsInner>()
+            .saturating_add(nvariants.saturating_mul(size_of::<FieldDType>()))
+            .saturating_add(nvariants.saturating_mul(size_of::<u8>()))
+    }
+
+    /// Returns the bytes of a projected union container with `nvariants` variants, including its
+    /// per-occurrence name slots.
+    pub(crate) fn projected_footprint_bytes(nvariants: usize) -> usize {
+        size_of::<UnionVariantsInner>()
+            .saturating_add(nvariants.saturating_mul(size_of::<FieldDType>()))
+            .saturating_add(nvariants.saturating_mul(size_of::<FieldName>()))
+            .saturating_add(nvariants.saturating_mul(size_of::<u8>()))
+    }
+
     /// Check if these union variants are equal, ignoring variant dtype nullability recursively.
     pub fn eq_ignore_nullability(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)

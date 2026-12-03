@@ -15,6 +15,7 @@ use vortex_error::vortex_err;
 
 use crate::dtype::Claims;
 use crate::dtype::DType;
+use crate::dtype::DTypeFootprint;
 use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDType;
 use crate::dtype::extension::ExtId;
@@ -38,6 +39,19 @@ use crate::scalar::ScalarValue;
 pub struct ExtDTypeRef(pub(super) Arc<dyn DynExtDType>);
 
 impl ExtDTypeRef {
+    /// Records the allocation that clones of this extension type share.
+    pub(crate) fn record_footprint<'a>(&'a self, footprint: &mut DTypeFootprint<'a>) -> bool {
+        footprint.record_extension(&self.0)
+    }
+
+    /// Returns the inline bytes of the erased extension type and its metadata.
+    ///
+    /// Heap allocations that the metadata owns are not included, because the erased type cannot
+    /// see them. The heap state of the storage dtype is counted separately.
+    pub(crate) fn footprint_bytes(&self) -> usize {
+        size_of_val(self.0.as_ref())
+    }
+
     /// Returns the [`ExtId`] identifying this extension type.
     pub fn id(&self) -> ExtId {
         self.0.id()

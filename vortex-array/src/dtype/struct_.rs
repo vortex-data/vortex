@@ -18,6 +18,7 @@ use vortex_error::vortex_panic;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::dtype::DType;
+use crate::dtype::DTypeFootprint;
 use crate::dtype::FieldName;
 use crate::dtype::FieldNames;
 use crate::dtype::PType;
@@ -116,6 +117,30 @@ impl FieldDType {
     #[inline]
     pub fn value(&self) -> VortexResult<DType> {
         self.inner.value()
+    }
+
+    /// Returns the dtype if it is owned or already resolved, without resolving a lazy field.
+    pub(crate) fn parsed(&self) -> Option<&DType> {
+        match &self.inner {
+            FieldDTypeInner::Owned(dtype) => Some(dtype),
+            FieldDTypeInner::View(_, parsed) => parsed.get(),
+        }
+    }
+
+    /// Returns the serialized form of a lazy field, or `None` for an owned dtype.
+    pub(crate) fn view(&self) -> Option<&ViewedDType> {
+        match &self.inner {
+            FieldDTypeInner::Owned(_) => None,
+            FieldDTypeInner::View(view, _) => Some(view),
+        }
+    }
+
+    /// Records the owned dtype or shared lazy cell in the footprint.
+    pub(crate) fn record_footprint<'a>(&'a self, footprint: &mut DTypeFootprint<'a>) -> bool {
+        match &self.inner {
+            FieldDTypeInner::Owned(_) => footprint.record_field(self),
+            FieldDTypeInner::View(_, parsed) => footprint.record_field_cell(parsed),
+        }
     }
 }
 
@@ -369,6 +394,44 @@ impl StructFields {
     /// Get the names of the fields in the struct
     pub fn names(&self) -> &FieldNames {
         &self.0.names
+    }
+
+    /// Returns the field dtypes without resolving lazy fields.
+    pub(crate) fn raw_fields(&self) -> &[FieldDType] {
+        &self.0.dtypes
+    }
+
+    /// Records the shared allocation that owns these fields.
+    pub(crate) fn record_footprint<'a>(&'a self, footprint: &mut DTypeFootprint<'a>) -> bool {
+        footprint.record_owner(&self.0)
+    }
+
+    /// Returns the bytes of the shared allocation, its field slice, and its name index.
+    ///
+    /// The [`FieldNames`] allocation and heap state of names and field dtypes are counted
+    /// separately. The index is counted before it is built because the first lookup by name
+    /// builds it.
+    pub(crate) fn footprint_bytes(&self) -> usize {
+        size_of::<StructFieldsInner>()
+            .saturating_add(self.0.dtypes.len().saturating_mul(size_of::<FieldDType>()))
+            .saturating_add(
+                self.0
+                    .indices
+                    .get()
+                    .map_or(self.0.dtypes.len(), |indices| {
+                        self.0.dtypes.len().max(indices.capacity())
+                    })
+                    .saturating_mul(size_of::<(FieldName, usize)>()),
+            )
+    }
+
+    /// Returns the bytes of a projected struct container with `nfields` fields, including its
+    /// per-occurrence name slots.
+    pub(crate) fn projected_footprint_bytes(nfields: usize) -> usize {
+        size_of::<StructFieldsInner>()
+            .saturating_add(nfields.saturating_mul(size_of::<FieldDType>()))
+            .saturating_add(nfields.saturating_mul(size_of::<FieldName>()))
+            .saturating_add(nfields.saturating_mul(size_of::<(FieldName, usize)>()))
     }
 
     /// Returns the number of fields in the struct

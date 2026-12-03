@@ -11,6 +11,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
 use crate::dtype::DType;
+use crate::dtype::DTypeFootprint;
 use crate::dtype::FieldDType;
 use crate::dtype::Nullability;
 
@@ -77,6 +78,28 @@ impl Hash for MapDTypeInner {
 }
 
 impl MapDType {
+    /// Returns the key and value fields without resolving them.
+    pub(crate) fn raw_key_value(&self) -> (&FieldDType, &FieldDType) {
+        (&self.0.key, &self.0.value)
+    }
+
+    /// Records the shared allocation that owns this map type.
+    pub(crate) fn record_footprint<'a>(&'a self, footprint: &mut DTypeFootprint<'a>) -> bool {
+        footprint.record_owner(&self.0)
+    }
+
+    /// Returns the bytes of the shared allocation. The heap state of the key and value dtypes is
+    /// not included.
+    pub(crate) fn footprint_bytes(&self) -> usize {
+        Self::projected_footprint_bytes()
+    }
+
+    /// Returns the bytes that a parsed map type allocates, before its key and value dtypes are
+    /// resolved.
+    pub(crate) fn projected_footprint_bytes() -> usize {
+        size_of::<MapDTypeInner>()
+    }
+
     pub(crate) fn eq_ignore_nullability(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
             || (self.key_dtype().eq_ignore_nullability(&other.key_dtype())
