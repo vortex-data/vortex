@@ -769,7 +769,7 @@ mod test {
     use crate::dtype::StructFields;
     use crate::dtype::UnionVariants;
     use crate::dtype::flatbuffers as fb;
-    use crate::dtype::generate::draw_dtype;
+    use crate::dtype::generate::dtypes;
     use crate::dtype::nullability::Nullability;
     use crate::dtype::serde::flatbuffers::ViewedDType;
     use crate::dtype::test::SESSION;
@@ -1227,7 +1227,7 @@ mod test {
         let nsiblings = tc.draw(gs::integers::<usize>().max_value(2));
         let mut dtypes: Vec<_> = (0..nsiblings)
             .map(|_| {
-                draw_dtype(tc, 1)
+                tc.draw(dtypes(1))
                     .write_flatbuffer(fbb)
                     .vortex_expect("serialize dtype")
             })
@@ -1355,7 +1355,7 @@ mod test {
     fn accepted_corruptions_parse_completely(tc: TestCase) {
         let nfields = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
         let dtype = DType::struct_(
-            (0..nfields).map(|i| (format!("f{i}"), draw_dtype(&tc, 2))),
+            (0..nfields).map(|i| (format!("f{i}"), tc.draw(dtypes(2)))),
             Nullability::NonNullable,
         );
         let mut bytes = dtype

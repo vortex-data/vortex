@@ -9,9 +9,9 @@ use hegel::generators as gs;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::generate::validities;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
-use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::dtype::Nullability;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
@@ -82,7 +82,7 @@ fn check_datetime_parts(tc: &TestCase) -> VortexResult<()> {
         _ => Some(Arc::from("America/New_York")),
     };
     let len = tc.draw(gs::integers::<usize>().max_value(64));
-    let validity = draw_validity_for(tc, Nullability::from(tc.draw(gs::booleans())), len);
+    let validity = tc.draw(validities(Nullability::from(tc.draw(gs::booleans())), len));
     let values = draw_timestamp_values(tc, len, unit);
     let prim = PrimitiveArray::new(Buffer::from(values), validity).into_array();
     let temporal = TemporalArray::new_timestamp(prim, unit, tz);

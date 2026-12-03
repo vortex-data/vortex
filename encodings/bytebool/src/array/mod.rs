@@ -285,9 +285,9 @@ mod tests {
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::generate::validities;
     use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
     use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
-    use vortex_array::compute::conformance::hegel::draw_validity_for;
     use vortex_array::dtype::Nullability;
     use vortex_buffer::BitBuffer;
     use vortex_error::VortexExpect;
@@ -324,7 +324,7 @@ mod tests {
             bytes.sort_by_key(|&b| b != 0);
         }
 
-        let validity = draw_validity_for(&tc, Nullability::from(tc.draw(gs::booleans())), len);
+        let validity = tc.draw(validities(Nullability::from(tc.draw(gs::booleans())), len));
         let encoded = ByteBool::new(
             BufferHandle::new_host(ByteBuffer::from(bytes.clone())),
             validity.clone(),

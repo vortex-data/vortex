@@ -109,10 +109,10 @@ mod tests {
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::generate::primitive_arrays;
     use vortex_array::assert_arrays_eq;
     use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
     use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
-    use vortex_array::compute::conformance::hegel::draw_primitive_array;
     use vortex_array::dtype::PType;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_session::VortexSession;
@@ -203,7 +203,10 @@ mod tests {
     #[hegel::test(test_cases = 30, print_blob = true)]
     fn test_zigzag_hegel_encoding_harness(tc: TestCase) {
         let mut ctx = SESSION.create_execution_ctx();
-        let prim = draw_primitive_array(&tc, &[PType::I8, PType::I16, PType::I32, PType::I64], 140);
+        let prim = tc.draw(primitive_arrays(
+            &[PType::I8, PType::I16, PType::I32, PType::I64],
+            140,
+        ));
         let len = prim.len();
 
         // Exercise owned in-place decode (#12048) on a uniquely owned encoded buffer.

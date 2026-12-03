@@ -27,7 +27,7 @@ mod coherence_tests {
 
     use crate::dtype::DType;
     use crate::dtype::Nullability;
-    use crate::dtype::generate::draw_dtype;
+    use crate::dtype::generate::dtypes;
     use crate::dtype::proto::dtype as pb;
     #[cfg(feature = "serde")]
     use crate::dtype::serde::DTypeSerde;
@@ -45,11 +45,11 @@ mod coherence_tests {
         if tc.draw(gs::booleans()) {
             let metadata = vec![tc.draw(gs::integers::<u8>())];
             DType::Extension(
-                extension_dtype(metadata, draw_dtype(tc, 2))
+                extension_dtype(metadata, tc.draw(dtypes(2)))
                     .vortex_expect("build foreign extension dtype"),
             )
         } else {
-            draw_dtype(tc, 2)
+            tc.draw(dtypes(2))
         }
     }
 

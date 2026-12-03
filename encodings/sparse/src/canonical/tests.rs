@@ -28,6 +28,10 @@ use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
+use vortex_array::arrays::generate::bool_patterns;
+use vortex_array::arrays::generate::primitive_arrays;
+use vortex_array::arrays::generate::validities;
+use vortex_array::arrays::generate::varbinview_arrays;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::assert_arrays_eq;
@@ -35,10 +39,6 @@ use vortex_array::builders::VarBinBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
-use vortex_array::compute::conformance::hegel::draw_bool_pattern;
-use vortex_array::compute::conformance::hegel::draw_primitive_array;
-use vortex_array::compute::conformance::hegel::draw_validity_for;
-use vortex_array::compute::conformance::hegel::draw_varbinview_array;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldNames;
@@ -203,7 +203,7 @@ fn draw_sparse_shape_for(tc: &TestCase, len: usize, nullability: Nullability) ->
     };
     let fill_is_null = nullability == Nullable && tc.draw(gs::booleans());
     let (positions, indices_arr) = draw_patch_indices(tc, len, offset);
-    let patch_validity = draw_validity_for(tc, nullability, positions.len());
+    let patch_validity = tc.draw(validities(nullability, positions.len()));
     SparseShape {
         len,
         offset,
@@ -420,9 +420,9 @@ fn test_sparse_hegel_primitive_bool_decimal(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let (encoded, canonical) = match tc.draw(gs::integers::<u8>().max_value(3)) {
         0 | 1 => {
-            let mut source = draw_primitive_array(&tc, &SPARSE_PTYPES, 128);
+            let mut source = tc.draw(primitive_arrays(&SPARSE_PTYPES, 128));
             if source.is_empty() {
-                let validity = draw_validity_for(&tc, source.dtype().nullability(), 1);
+                let validity = tc.draw(validities(source.dtype().nullability(), 1));
                 source = match_each_native_ptype!(source.ptype(), |T| {
                     PrimitiveArray::new(Buffer::from(vec![T::default()]), validity)
                 });
@@ -433,7 +433,7 @@ fn test_sparse_hegel_primitive_bool_decimal(tc: TestCase) {
         2 => {
             let s = draw_sparse_shape(&tc);
             let fill = tc.draw(gs::booleans());
-            let vals = draw_bool_pattern(&tc, s.positions.len());
+            let vals = tc.draw(bool_patterns(s.positions.len()));
             let fill_scalar = if s.fill_is_null {
                 Scalar::null(DType::Bool(Nullable))
             } else {
@@ -481,7 +481,7 @@ fn test_sparse_hegel_primitive_bool_decimal(tc: TestCase) {
 fn test_sparse_hegel_utf8_and_binary_varbin_modes(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let is_binary = tc.draw(gs::booleans());
-    let mut source = draw_varbinview_array(&tc, is_binary, 128);
+    let mut source = tc.draw(varbinview_arrays(is_binary, 128));
     if source.is_empty() {
         source = VarBinViewArray::from_iter([Some(b"".as_slice())], source.dtype().clone());
     }

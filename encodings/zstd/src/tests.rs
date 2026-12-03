@@ -21,6 +21,10 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::generate::bool_patterns;
+use vortex_array::arrays::generate::primitive_arrays;
+use vortex_array::arrays::generate::validities;
+use vortex_array::arrays::generate::varbinview_arrays;
 use vortex_array::assert_arrays_eq;
 use vortex_array::assert_nth_scalar;
 use vortex_array::builders::VarBinBuilder;
@@ -29,10 +33,6 @@ use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
-use vortex_array::compute::conformance::hegel::draw_bool_pattern;
-use vortex_array::compute::conformance::hegel::draw_primitive_array;
-use vortex_array::compute::conformance::hegel::draw_validity_for;
-use vortex_array::compute::conformance::hegel::draw_varbinview_array;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
@@ -623,7 +623,7 @@ fn test_zstd_hegel_encoding_harness(tc: TestCase) {
     let with_dict = tc.draw(gs::booleans());
 
     let (encoded, canonical) = if tc.draw(gs::booleans()) {
-        let prim = draw_primitive_array(&tc, &ZSTD_PTYPES, 180);
+        let prim = tc.draw(primitive_arrays(&ZSTD_PTYPES, 180));
         let encoded = if with_dict {
             Zstd::from_primitive(&prim, 0, values_per_frame, &mut ctx)
         } else {
@@ -634,7 +634,7 @@ fn test_zstd_hegel_encoding_harness(tc: TestCase) {
         .into_array();
         (encoded, prim.into_array())
     } else {
-        let vbv = draw_varbinview_array(&tc, tc.draw(gs::booleans()), 120);
+        let vbv = tc.draw(varbinview_arrays(tc.draw(gs::booleans()), 120));
         let encoded = if with_dict {
             Zstd::from_var_bin_view(&vbv, 0, values_per_frame, &mut ctx)
         } else {
@@ -659,17 +659,19 @@ fn test_zstd_hegel_encoding_harness(tc: TestCase) {
 fn test_zstd_buffers_hegel_encoding_harness(tc: TestCase) {
     let mut ctx = SESSION.create_execution_ctx();
     let canonical: ArrayRef = match tc.draw(gs::integers::<u8>().max_value(3)) {
-        0 => draw_primitive_array(&tc, &ZSTD_PTYPES, 180).into_array(),
-        1 => draw_varbinview_array(&tc, tc.draw(gs::booleans()), 120).into_array(),
+        0 => tc.draw(primitive_arrays(&ZSTD_PTYPES, 180)).into_array(),
+        1 => tc
+            .draw(varbinview_arrays(tc.draw(gs::booleans()), 120))
+            .into_array(),
         2 => {
             let len = tc.draw(gs::integers::<usize>().max_value(64));
-            let validity = draw_validity_for(&tc, Nullability::from(tc.draw(gs::booleans())), len);
-            let bits = BitBuffer::from_iter(draw_bool_pattern(&tc, len));
+            let validity = tc.draw(validities(Nullability::from(tc.draw(gs::booleans())), len));
+            let bits = BitBuffer::from_iter(tc.draw(bool_patterns(len)));
             BoolArray::new(bits, validity).into_array()
         }
         _ => {
             let len = tc.draw(gs::integers::<usize>().max_value(48));
-            let validity = draw_validity_for(&tc, Nullability::from(tc.draw(gs::booleans())), len);
+            let validity = tc.draw(validities(Nullability::from(tc.draw(gs::booleans())), len));
             let values: Vec<i32> = tc.draw(
                 gs::vecs(gs::integers::<i32>().min_value(-999_999).max_value(999_999))
                     .min_size(len)

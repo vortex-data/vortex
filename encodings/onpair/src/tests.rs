@@ -19,6 +19,7 @@ use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::dict::TakeExecute;
 use vortex_array::arrays::filter::FilterKernel;
+use vortex_array::arrays::generate::validities;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::VarBinBuilder;
@@ -27,7 +28,6 @@ use vortex_array::compute::conformance::consistency::test_array_consistency;
 use vortex_array::compute::conformance::filter::test_filter_conformance;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
-use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::compute::conformance::take::test_take_conformance;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -769,7 +769,7 @@ fn test_onpair_hegel_encoding_harness(tc: TestCase) {
     } else {
         DType::Utf8(nullability)
     };
-    let validity = draw_validity_for(&tc, nullability, len);
+    let validity = tc.draw(validities(nullability, len));
     let mask = validity
         .execute_mask(len, &mut ctx)
         .vortex_expect("validity mask");
@@ -813,7 +813,7 @@ fn test_onpair_dict_dense_repeated_takes(tc: TestCase) {
     } else {
         Nullability::NonNullable
     };
-    let val_validity = draw_validity_for(&tc, val_nullability, raw_len);
+    let val_validity = tc.draw(validities(val_nullability, raw_len));
     let val_mask = val_validity
         .execute_mask(raw_len, &mut ctx)
         .vortex_expect("values mask");
@@ -895,7 +895,7 @@ fn test_onpair_dict_dense_repeated_takes(tc: TestCase) {
     } else {
         Nullability::NonNullable
     };
-    let codes_validity = draw_validity_for(&tc, codes_nullability, codes_len);
+    let codes_validity = tc.draw(validities(codes_nullability, codes_len));
     let codes = match code_width {
         0 => PrimitiveArray::new(
             Buffer::from_iter(

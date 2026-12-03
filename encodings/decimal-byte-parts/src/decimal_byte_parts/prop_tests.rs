@@ -13,10 +13,10 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::generate::validities;
 use vortex_array::assert_arrays_eq;
 use vortex_array::compute::conformance::hegel::EncodingCheckOptions;
 use vortex_array::compute::conformance::hegel::check_encoding_roundtrip_and_ops;
-use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::compute::conformance::hegel::serialize_and_decode;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::DecimalType;
@@ -84,7 +84,7 @@ fn draw_i64_decimal(tc: &TestCase, ctx: &mut ExecutionCtx) -> DecimalArray {
             .min_size(len)
             .max_size(len),
     );
-    let validity = draw_validity_for(tc, draw_nullability(tc), len);
+    let validity = tc.draw(validities(draw_nullability(tc), len));
     DecimalArray::new(
         Buffer::from(values),
         DecimalDType::new(18, 2),
@@ -106,7 +106,7 @@ fn draw_i128_decimal(tc: &TestCase, ctx: &mut ExecutionCtx) -> DecimalArray {
         .min_size(len)
         .max_size(len),
     );
-    let validity = draw_validity_for(tc, draw_nullability(tc), len);
+    let validity = tc.draw(validities(draw_nullability(tc), len));
     DecimalArray::new(
         Buffer::from(values),
         DecimalDType::new(38, 2),
@@ -133,7 +133,7 @@ fn draw_i256_decimal(tc: &TestCase, ctx: &mut ExecutionCtx) -> DecimalArray {
         .into_iter()
         .map(|(high, low)| i256::from_parts(low, high))
         .collect();
-    let validity = draw_validity_for(tc, draw_nullability(tc), len);
+    let validity = tc.draw(validities(draw_nullability(tc), len));
     DecimalArray::new(
         Buffer::from(values),
         DecimalDType::new(76, 2),
@@ -243,7 +243,7 @@ fn draw_encoded_with_oracle(
 
     let decimal_dtype = DecimalDType::new(precision, 2);
     let len = draw_len(tc);
-    let validity = draw_validity_for(tc, draw_nullability(tc), len);
+    let validity = tc.draw(validities(draw_nullability(tc), len));
 
     // Draw either a full `i64` MSP or a `Widen`-wrapped narrower signed MSP.
     let (msp_values, msp_array): (Vec<i64>, ArrayRef) = match tc

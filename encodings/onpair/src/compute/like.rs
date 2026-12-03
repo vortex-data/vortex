@@ -129,8 +129,8 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::generate::validities;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::compute::conformance::hegel::draw_validity_for;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::optimizer::ArrayOptimizer;
@@ -284,7 +284,7 @@ mod tests {
         } else {
             Nullability::NonNullable
         };
-        let validity = draw_validity_for(&tc, nullability, len);
+        let validity = tc.draw(validities(nullability, len));
         let mask = validity
             .execute_mask(len, &mut ctx)
             .vortex_expect("validity mask");
