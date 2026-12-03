@@ -439,15 +439,16 @@ fn statistics_spec_index(
     Ok(u16::try_from(index)?)
 }
 
-/// Check that the statistics of `field` refer to a field key: a spec after the footer key's.
+/// Check that the statistics of `field` refer to a spec of the footer.
 ///
-/// The fields of the footer key keep their statistics in the shared statistics segment.
+/// With an encrypted footer, these are the specs of field keys. With a plaintext footer, the
+/// footer key also encrypts the statistics of the fields it encrypts.
 fn check_statistics_key(specs: &[EncryptionSpec], field: u32, key: u16) -> VortexResult<()> {
-    if key == 0 || usize::from(key) >= specs.len() {
+    if usize::from(key) >= specs.len() {
         vortex_bail!(
             "The statistics of field {field} refer to encryption spec {key}, but the footer has \
-             only {} field key specs",
-            specs.len().saturating_sub(1)
+             only {} specs",
+            specs.len()
         );
     }
     Ok(())

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::io;
 use std::io::Write;
@@ -29,7 +28,6 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldPath;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::iter::ArrayIteratorExt;
@@ -79,6 +77,7 @@ use crate::encryption::DataEncryption;
 use crate::encryption::ENCRYPTED_LAYOUT_ID;
 use crate::encryption::Encrypted;
 use crate::encryption::FileEncryption;
+use crate::encryption::StatisticsEncryption;
 use crate::footer::FileStatistics;
 use crate::footer::MAX_METADATA_KEY_BYTES;
 use crate::footer::MAX_METADATA_SEGMENTS;
@@ -186,9 +185,10 @@ impl VortexWriteOptions {
     /// [`FileDecryption`](crate::encryption::FileDecryption).
     ///
     /// The file-level statistics of a field are protected like its segments: encrypted with the
-    /// field's own key when it has one, and with the footer key otherwise. A reader only sees the
-    /// statistics of the fields it can decrypt. This holds for custom strategies too, since the
-    /// keys are taken from the segments each field wrote.
+    /// field's own key when it has one, with the footer key otherwise, and stored in plaintext for
+    /// a plaintext field of a file with a plaintext footer. A reader only sees the statistics of
+    /// the fields it can decrypt. This holds for custom strategies too, since the keys are taken
+    /// from the `vortex.encrypted` layouts of each field.
     pub fn with_encryption(mut self, encryption: FileEncryption) -> Self {
         self.encryption = Some(encryption);
         self
@@ -518,11 +518,14 @@ impl VortexWriteOptions {
 
         let layout = layout_fut.await?;
         let segment_specs: Arc<[SegmentSpec]> = segment_specs.into();
-        let encrypted_fields = data_encryption
-            .as_ref()
-            .map(|encryption| encryption.check_layout(&layout, &encryption.segment_keys()))
-            .transpose()?
-            .unwrap_or_default();
+
+        // Route the statistics of each field by the keys of its data.
+        let statistics_encryption = match &data_encryption {
+            None => StatisticsEncryption::default(),
+            Some(encryption) => encryption
+                .check_layout(&layout, &encryption.segment_keys())?
+                .statistics(&dtype, encryption.footer_key())?,
+        };
 
         // The input stream has ended, so the deferred segments are complete.
         let mut metadata = self.metadata;
@@ -530,8 +533,7 @@ impl VortexWriteOptions {
         validate_metadata_segments(&metadata)?;
 
         // Assemble the Footer object now that we have all the segments.
-        let statistics_encryption = StatisticsEncryption::new(&encrypted_fields, &dtype)?;
-        let statistics = if omit_statistics {
+        let statistics = if omit_statistics || statistics_encryption.omit_all {
             None
         } else if write_nested_statistics {
             Some(FileStatistics::new_with_dtype(
@@ -562,15 +564,13 @@ impl VortexWriteOptions {
 
         // Emit the footer buffers and EOF.
         let mut serializer = footer.clone().into_serializer(&self.session);
-        if let Some(encryption) = &data_encryption {
+        if let (Some(encryption), Some(data_encryption)) = (&self.encryption, &data_encryption) {
             serializer = serializer
-                .with_cipher(encryption.footer_cipher().clone())
-                .with_key_ciphers(
-                    encryption
-                        .field_ciphers()
-                        .map(|(index, cipher)| (index, cipher.clone()))
-                        .collect(),
-                );
+                .with_cipher(
+                    data_encryption.footer_cipher().clone(),
+                    encryption.is_plaintext_footer(),
+                )
+                .with_key_ciphers(data_encryption.ciphers()?);
         }
         let (footer_buffers, metadata, approx_byte_size) = serializer
             .with_layout_context(new_layout_context(&self.session, enforce_editions))
@@ -658,62 +658,6 @@ impl VortexWriteOptions {
     }
 }
 
-/// Where the file-level statistics of each top-level field are stored, so that no reader sees
-/// the statistics of a field it cannot decrypt.
-struct StatisticsEncryption {
-    /// Fields whose statistics are encrypted with the key at the given encryption spec index,
-    /// in a segment of their own.
-    keyed: Vec<(u32, u16)>,
-    /// Fields whose statistics are omitted, because their data uses several field keys.
-    omitted: Vec<u32>,
-}
-
-impl StatisticsEncryption {
-    /// Route the statistics of each top-level field by the field keys of the
-    /// `vortex.encrypted` layouts in it, given as their field and the index of their key's spec.
-    ///
-    /// A field without a field key keeps its statistics in the shared statistics segment, which
-    /// the footer key encrypts. A field with one field key, at the field or nested in it, has its
-    /// statistics encrypted with that key.
-    fn new(encrypted_fields: &[(FieldPath, u16)], dtype: &DType) -> VortexResult<Self> {
-        let mut result = Self {
-            keyed: Vec::new(),
-            omitted: Vec::new(),
-        };
-        let Some(fields) = dtype.as_struct_fields_opt() else {
-            return Ok(result);
-        };
-
-        let mut field_keys: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); fields.nfields()];
-        for (path, key) in encrypted_fields {
-            let Some(Field::Name(name)) = path.parts().first() else {
-                continue;
-            };
-            if let Some(index) = fields.find(name) {
-                field_keys[index].insert(*key);
-            }
-        }
-
-        for (index, mut keys) in field_keys.into_iter().enumerate() {
-            let field = u32::try_from(index)?;
-            match keys.len() {
-                0 => {}
-                1 => result
-                    .keyed
-                    .push((field, keys.pop_first().vortex_expect("one key"))),
-                _ => {
-                    tracing::warn!(
-                        "Omitting the file statistics of field {} as its data is encrypted with \
-                         several field keys",
-                        fields.names()[index]
-                    );
-                    result.omitted.push(field);
-                }
-            }
-        }
-        Ok(result)
-    }
-}
 fn new_array_context(session: &VortexSession, enforce_editions: bool) -> ArrayContext {
     // NOTE(os): Set up an array context with all eligible serialized IDs pre-populated.
     // This is preferred for now over having an empty context here, because only the

@@ -12,8 +12,10 @@
 //! so that readers configured with a [`FileDecryption`] can resolve the key again through a
 //! [`KeyRetriever`].
 //!
-//! The footer is encrypted with the footer key, which also hides the schema. Fields without their
-//! own key are encrypted with the footer key.
+//! The footer is either encrypted, which also hides the schema, or stored in plaintext and signed
+//! with the footer key, so that readers without encryption support can still read the fields that
+//! are not encrypted. Fields without their own key are encrypted with the footer key, or stored in
+//! plaintext.
 //!
 //! Segments are encrypted with AES-GCM. The additional authenticated data binds every segment to its
 //! file, through random per-file bytes, and to its position in the file, so that segments cannot
@@ -26,6 +28,7 @@ mod cipher;
 mod layout;
 mod resolver;
 mod strategy;
+mod tree;
 
 use std::fmt;
 use std::fmt::Debug;
@@ -46,6 +49,7 @@ pub(crate) use self::cipher::*;
 pub(crate) use self::layout::*;
 pub(crate) use self::resolver::*;
 pub(crate) use self::strategy::*;
+pub(crate) use self::tree::*;
 use crate::Footer;
 use crate::flatbuffers::footer as fb;
 
@@ -233,17 +237,21 @@ impl KeyConfig {
 pub struct FileEncryption {
     footer_key: KeyConfig,
     algorithm: EncryptionAlgorithm,
+    plaintext_footer: bool,
+    plaintext_fields: bool,
     aad_prefix: Option<Arc<[u8]>>,
     field_keys: Vec<(FieldPath, KeyConfig)>,
 }
 
 impl FileEncryption {
-    /// Encrypt the file with `footer_key`, which encrypts the footer and every field that has no
-    /// key of its own.
+    /// Encrypt the file with `footer_key`, which encrypts or signs the footer, and encrypts every
+    /// field that has no key of its own.
     pub fn new(footer_key: KeyConfig) -> Self {
         Self {
             footer_key,
             algorithm: EncryptionAlgorithm::AesGcm,
+            plaintext_footer: false,
+            plaintext_fields: false,
             aad_prefix: None,
             field_keys: Vec::new(),
         }
@@ -253,6 +261,30 @@ impl FileEncryption {
     /// [`EncryptionAlgorithm::AesGcm`].
     pub fn with_algorithm(mut self, algorithm: EncryptionAlgorithm) -> Self {
         self.algorithm = algorithm;
+        self
+    }
+
+    /// Store the footer, layout, dtype, and statistics in plaintext, signed with the footer key.
+    ///
+    /// Readers without encryption support, or without the footer key, can then read the fields
+    /// that are stored in plaintext, and readers with the footer key verify the signature. The
+    /// schema and layout tree are visible to anyone, as are the file statistics of plaintext
+    /// fields; those of encrypted fields are encrypted with the field's key. User metadata segments
+    /// stay encrypted.
+    ///
+    /// The layout tree reveals the row count, and the number and sizes of the segments, of every
+    /// field, encrypted ones included, which can hint at their cardinality or compressibility.
+    /// The footer also lists every array encoding used in the file, including those of encrypted
+    /// fields.
+    pub fn with_plaintext_footer(mut self) -> Self {
+        self.plaintext_footer = true;
+        self
+    }
+
+    /// Store fields without a key of their own in plaintext instead of encrypting them with the
+    /// footer key.
+    pub fn with_plaintext_fields(mut self) -> Self {
+        self.plaintext_fields = true;
         self
     }
 
@@ -327,6 +359,16 @@ impl FileEncryption {
             }
         }
         Ok(())
+    }
+
+    /// Whether the footer is stored in plaintext and signed.
+    pub(crate) fn is_plaintext_footer(&self) -> bool {
+        self.plaintext_footer
+    }
+
+    /// Whether fields without a key of their own are stored in plaintext.
+    pub(crate) fn is_plaintext_fields(&self) -> bool {
+        self.plaintext_fields
     }
 
     /// The fields with their own key, and their keys.
