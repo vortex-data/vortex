@@ -719,6 +719,7 @@ mod tests {
 
             let mut footprint = StatisticsFootprint::default();
             footprint.add_dtype(&file_dtype);
+
             statistics.projected_retained_bytes(&mut footprint)
         };
 

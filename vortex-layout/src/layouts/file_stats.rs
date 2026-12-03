@@ -1277,6 +1277,7 @@ mod tests {
         .projected_retained_bytes(&mut StatisticsFootprint::default());
 
         assert_eq!(shared.saturating_add(value_bytes.len()), separate);
+
         Ok(())
     }
 
