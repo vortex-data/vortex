@@ -46,8 +46,9 @@ public final class NativeExpression {
     public static native long between(
             long valuePointer, long lowerPointer, long upperPointer, boolean lowerStrict, boolean upperStrict);
 
-    public static native long listContains(
-            long listPointer, long needlePointer, boolean sqlNullSemantics, byte floatOrder);
+    public static native long listContains(long listPointer, long needlePointer, byte floatOrder);
+
+    public static native long inList(long valuePointer, long listPointer, byte floatOrder);
 
     public static native long literalBool(boolean value, boolean isNull);
 

@@ -1175,8 +1175,9 @@ pub fn merge(exprs: &Bound<'_, PyAny>, duplicate_handling: &str) -> PyResult<PyE
 
 /// True where the list contains the given value.
 ///
-/// By default, null elements never match. A null value produces null, except against an empty
-/// list, where it produces false. A null list always produces null.
+/// Null elements never match. A null value produces null, except against an empty list, where it
+/// produces false. A null list always produces null. Use :func:`.in_list` for SQL ``IN``
+/// three-valued null semantics.
 ///
 /// Parameters
 /// ----------
@@ -1184,11 +1185,6 @@ pub fn merge(exprs: &Bound<'_, PyAny>, duplicate_handling: &str) -> PyResult<PyE
 ///     A list expression.
 /// value : :class:`Any`
 ///     The value to search for.
-/// sql_null_semantics : :class:`bool`
-///     If ``True``, use SQL null rules, as :func:`.in_list` does. A non-match against a list
-///     containing null produces null, and a null value produces null even against an empty list.
-///     With the default ``float_order``, the result is the same expression as :func:`.in_list`.
-///     Defaults to ``False``.
 /// float_order : :class:`str`
 ///     How the value and the elements compare floats, as for :func:`.compare`.
 ///
@@ -1196,26 +1192,15 @@ pub fn merge(exprs: &Bound<'_, PyAny>, duplicate_handling: &str) -> PyResult<PyE
 /// -------
 /// :class:`vortex.Expr`
 #[pyfunction]
-#[pyo3(signature = (
-    child,
-    value,
-    *,
-    sql_null_semantics = false,
-    float_order = "total_order"
-))]
-pub fn list_contains(
-    child: PyIntoExpr,
-    value: PyIntoExpr,
-    sql_null_semantics: bool,
-    float_order: &str,
-) -> PyResult<PyExpr> {
-    let mode = compare_mode(float_order)?;
-    let inner = if sql_null_semantics {
-        expr::in_list_with_mode(value.into_inner(), child.into_inner(), mode)
-    } else {
-        expr::list_contains_with_mode(child.into_inner(), value.into_inner(), mode)
-    };
-    Ok(PyExpr { inner })
+#[pyo3(signature = (child, value, *, float_order = "total_order"))]
+pub fn list_contains(child: PyIntoExpr, value: PyIntoExpr, float_order: &str) -> PyResult<PyExpr> {
+    Ok(PyExpr {
+        inner: expr::list_contains_with_mode(
+            child.into_inner(),
+            value.into_inner(),
+            compare_mode(float_order)?,
+        ),
+    })
 }
 
 /// SQL ``value IN (list)`` with SQL null semantics.
@@ -1230,6 +1215,8 @@ pub fn list_contains(
 /// list : :class:`Any`
 ///     A list expression or a Python list. Use :func:`.literal` with an explicit list dtype for
 ///     empty or null lists and for element types other than the inferred Python scalar types.
+/// float_order : :class:`str`
+///     How the value and the elements compare floats, as for :func:`.compare`.
 ///
 /// Returns
 /// -------
@@ -1244,11 +1231,15 @@ pub fn list_contains(
 /// <vortex.Expr object at ...>
 /// ```
 #[pyfunction]
-#[pyo3(signature = (value, list))]
-pub fn in_list(value: PyIntoExpr, list: PyIntoExpr) -> PyExpr {
-    PyExpr {
-        inner: expr::in_list(value.into_inner(), list.into_inner()),
-    }
+#[pyo3(signature = (value, list, *, float_order = "total_order"))]
+pub fn in_list(value: PyIntoExpr, list: PyIntoExpr, float_order: &str) -> PyResult<PyExpr> {
+    Ok(PyExpr {
+        inner: expr::in_list_with_mode(
+            value.into_inner(),
+            list.into_inner(),
+            compare_mode(float_order)?,
+        ),
+    })
 }
 
 /// The number of elements in each list, akin to SQL ``CARDINALITY()``.

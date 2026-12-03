@@ -275,35 +275,22 @@ public final class Expression {
      * column on the right this is a set-membership test that a constant-set kernel answers in one pass over the column,
      * however large the set.
      *
-     * @see #listContains(Expression, Expression, boolean)
+     * @see #listContains(Expression, Expression, FloatOrder)
      * @see #in(Expression, Expression)
      */
     public static Expression listContains(Expression list, Expression needle) {
-        return listContains(list, needle, /* sqlNullSemantics= */ false);
+        return listContains(list, needle, FloatOrder.TOTAL_ORDER);
     }
 
     /**
-     * {@link #listContains(Expression, Expression)} with a choice of null rules.
-     *
-     * @param sqlNullSemantics {@code false} for Vortex's rules, where a null element never matches; {@code true} for
-     *     SQL's three-valued {@code IN}, where a null element is an unknown value, so a needle that matches no element
-     *     is {@code null} rather than {@code false} whenever the list holds a null. A null needle is null, except
-     *     against an empty list with Vortex's default rules, where the result is {@code false}.
+     * {@link #listContains(Expression, Expression)} where the needle and the elements compare floats in {@code order}.
+     * The lookup stays one pass over the needles, however large the list.
      */
-    public static Expression listContains(Expression list, Expression needle, boolean sqlNullSemantics) {
-        return listContains(list, needle, sqlNullSemantics, FloatOrder.TOTAL_ORDER);
-    }
-
-    /**
-     * {@link #listContains(Expression, Expression, boolean)} where the needle and the elements compare floats in
-     * {@code order}. The lookup stays one pass over the needles, however large the list.
-     */
-    public static Expression listContains(
-            Expression list, Expression needle, boolean sqlNullSemantics, FloatOrder order) {
+    public static Expression listContains(Expression list, Expression needle, FloatOrder order) {
         Objects.requireNonNull(order, "order");
         try {
-            return new Expression(NativeExpression.listContains(
-                    list.nativePointer(), needle.nativePointer(), sqlNullSemantics, order.code()));
+            return new Expression(
+                    NativeExpression.listContains(list.nativePointer(), needle.nativePointer(), order.code()));
         } finally {
             Reference.reachabilityFence(list);
             Reference.reachabilityFence(needle);
@@ -311,9 +298,9 @@ public final class Expression {
     }
 
     /**
-     * SQL {@code value IN (list)}: {@link #listContains(Expression, Expression, boolean)} with SQL null semantics and
-     * the operands in SQL order. A null {@code value} is null, and so is a non-match against a list that holds a null;
-     * both filter the row out of a scan.
+     * SQL {@code value IN (list)} with SQL three-valued null semantics and the operands in SQL order. A null
+     * {@code value} is null, and so is a non-match against a list that holds a null; both filter the row out of a
+     * scan.
      */
     public static Expression in(Expression value, Expression list) {
         return in(value, list, FloatOrder.TOTAL_ORDER);
@@ -324,7 +311,13 @@ public final class Expression {
      * example {@link FloatOrder#CANONICAL}.
      */
     public static Expression in(Expression value, Expression list, FloatOrder order) {
-        return listContains(list, value, /* sqlNullSemantics= */ true, order);
+        Objects.requireNonNull(order, "order");
+        try {
+            return new Expression(NativeExpression.inList(value.nativePointer(), list.nativePointer(), order.code()));
+        } finally {
+            Reference.reachabilityFence(value);
+            Reference.reachabilityFence(list);
+        }
     }
 
     /**
