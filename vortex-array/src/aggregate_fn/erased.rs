@@ -8,10 +8,12 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_utils::aliases::hash_set::HashSet;
 use vortex_utils::debug_with::DebugWith;
 
 use crate::aggregate_fn::AccumulatorRef;
@@ -33,6 +35,32 @@ use crate::dtype::DType;
 /// obtain an [`AggregateFnRef`].
 #[derive(Clone)]
 pub struct AggregateFnRef(pub(super) Arc<dyn DynAggregateFn>);
+
+/// Tracks retained allocations shared by aggregate-function roots.
+///
+/// The tracker borrows each root for `'a`, so a counted allocation remains alive while its identity
+/// is stored.
+#[derive(Default)]
+pub struct AggregateFnFootprint<'a> {
+    borrowed: PhantomData<&'a AggregateFnRef>,
+    allocations: HashSet<*const ()>,
+}
+
+impl<'a> AggregateFnFootprint<'a> {
+    /// Adds `aggregate_fn` and returns its inline allocation bytes if not already counted.
+    ///
+    /// Heap allocations owned indirectly by plugin options are not included.
+    pub fn add(&mut self, aggregate_fn: &'a AggregateFnRef) -> usize {
+        if self
+            .allocations
+            .insert(Arc::as_ptr(&aggregate_fn.0) as *const ())
+        {
+            size_of_val(aggregate_fn.0.as_ref())
+        } else {
+            0
+        }
+    }
+}
 
 impl AggregateFnRef {
     /// Returns the ID of this aggregate function.

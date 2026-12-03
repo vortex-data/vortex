@@ -17,6 +17,7 @@ use prost::encoding::encode_varint;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldPath;
 use vortex_array::flatbuffers::FlatBufferRoot;
 use vortex_array::flatbuffers::WriteFlatBuffer;
@@ -31,6 +32,7 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_layout::layouts::file_stats::AggregateStat;
 use vortex_layout::layouts::file_stats::AggregateStats;
+use vortex_layout::layouts::file_stats::StatisticsFootprint;
 use vortex_layout::layouts::file_stats::postorder_stats_layout;
 use vortex_layout::layouts::file_stats::try_postorder_stats_layout;
 use vortex_session::VortexSession;
@@ -67,6 +69,57 @@ pub struct FileStatistics {
 }
 
 impl FileStatistics {
+    /// Projects retained heap bytes for these statistics, deduplicating shared dtypes, aggregate
+    /// functions, and scalar payloads through `footprint`.
+    ///
+    /// Field names in parsed paths are shared with the file dtype and are not counted.
+    pub fn projected_retained_bytes<'a>(
+        &'a self,
+        footprint: &mut StatisticsFootprint<'a>,
+    ) -> usize {
+        let dtype_bytes = self
+            .dtypes
+            .iter()
+            .map(|dtype| footprint.add_dtype(dtype))
+            .fold(
+                self.dtypes.len().saturating_mul(size_of::<DType>()),
+                usize::saturating_add,
+            );
+
+        // `new_legacy_only` shares one aggregate list between both fields, so it is counted once.
+        let legacy = if Arc::ptr_eq(&self.aggregates, &self.legacy_aggregates) {
+            &[]
+        } else {
+            self.legacy_aggregates.as_ref()
+        };
+        let aggregate_bytes = self
+            .aggregates
+            .iter()
+            .chain(legacy)
+            .fold(0usize, |bytes, stats| {
+                bytes
+                    .saturating_add(size_of::<AggregateStats>())
+                    .saturating_add(stats.projected_retained_bytes(footprint))
+            });
+
+        // Each path is stored twice: in `paths` and as a key of `path_index`.
+        let path_bytes = self.paths.iter().map(field_path_selector_bytes).fold(
+            self.paths.len().saturating_mul(size_of::<FieldPath>()),
+            usize::saturating_add,
+        );
+        let path_index_bytes = self.path_index.keys().map(field_path_selector_bytes).fold(
+            self.path_index
+                .capacity()
+                .saturating_mul(size_of::<(FieldPath, usize)>()),
+            usize::saturating_add,
+        );
+
+        dtype_bytes
+            .saturating_add(aggregate_bytes)
+            .saturating_add(path_bytes)
+            .saturating_add(path_index_bytes)
+    }
+
     /// Builds `path_index` from `paths` and assembles the final struct. The single place that
     /// constructs a [`FileStatistics`], so `path_index` can't drift out of sync with `paths`.
     fn from_parts(
@@ -333,6 +386,10 @@ impl FileStatistics {
             .get(path)
             .map(|&idx| (&self.aggregates[idx], &self.dtypes[idx]))
     }
+}
+
+fn field_path_selector_bytes(path: &FieldPath) -> usize {
+    path.capacity().saturating_mul(size_of::<Field>())
 }
 
 /// The aggregates a legacy [`ArrayStats`] over a field of `dtype` holds, for the stats that have an
@@ -638,6 +695,37 @@ mod tests {
         let fb = flatbuffers::root::<fb::FileStatistics>(bytes.as_ref())
             .vortex_expect("valid flatbuffer");
         FileStatistics::from_flatbuffer(&fb, file_dtype, &VortexSession::empty())
+    }
+
+    /// The statistics share their dtypes and field names with the file dtype, so once the file
+    /// dtype is counted, longer field names add nothing.
+    #[test]
+    fn test_projected_retained_bytes_shares_field_names_with_file_dtype() {
+        let statistics_bytes = |field_name: &str, nested_name: &str| {
+            let element_dtype =
+                DType::struct_([(nested_name, i32_dtype())], Nullability::NonNullable);
+            let file_dtype = DType::struct_(
+                [(
+                    field_name,
+                    DType::list(element_dtype, Nullability::NonNullable),
+                )],
+                Nullability::NonNullable,
+            );
+            let statistics = FileStatistics::new_with_dtype(
+                Arc::from([AggregateStats::default()]),
+                Arc::from([]),
+                &file_dtype,
+            );
+
+            let mut footprint = StatisticsFootprint::default();
+            footprint.add_dtype(&file_dtype);
+            statistics.projected_retained_bytes(&mut footprint)
+        };
+
+        assert_eq!(
+            statistics_bytes("x", "a"),
+            statistics_bytes("longer_field_name", "longer_nested_name")
+        );
     }
 
     #[test]

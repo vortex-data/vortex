@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::iter;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -11,6 +12,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AccumulatorRef;
+use vortex_array::aggregate_fn::AggregateFnFootprint;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnSatisfaction;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -28,11 +30,13 @@ use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSiz
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::DTypeFootprint;
 use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar::ScalarValue;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
 use vortex_array::stats::StatsSet;
@@ -50,6 +54,30 @@ use crate::layouts::zoned::default_bounded_stat_max_bytes;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
+
+/// Tracks retained allocations shared across file statistics roots.
+#[derive(Default)]
+pub struct StatisticsFootprint<'a> {
+    dtypes: DTypeFootprint<'a>,
+    aggregate_fns: AggregateFnFootprint<'a>,
+    scalar_payloads: ScalarPayloadFootprint<'a>,
+}
+
+impl<'a> StatisticsFootprint<'a> {
+    /// Adds a dtype and returns the heap bytes not already counted by this footprint.
+    pub fn add_dtype(&mut self, dtype: &'a DType) -> usize {
+        self.dtypes.add(dtype)
+    }
+
+    /// Adds an aggregate function and returns its inline bytes if not already counted.
+    pub fn add_aggregate_fn(&mut self, aggregate_fn: &'a AggregateFnRef) -> usize {
+        self.aggregate_fns.add(aggregate_fn)
+    }
+
+    fn add_payload(&mut self, bytes: &'a [u8]) -> usize {
+        self.scalar_payloads.add_buffer(bytes)
+    }
+}
 
 /// Selects which aggregates file statistics record for each field.
 ///
@@ -272,6 +300,20 @@ impl AggregateStat {
     pub fn value(&self) -> &Precision<Scalar> {
         &self.value
     }
+
+    fn projected_retained_bytes<'a>(&'a self, footprint: &mut StatisticsFootprint<'a>) -> usize {
+        footprint
+            .add_aggregate_fn(&self.aggregate_fn)
+            .saturating_add(self.partial.as_ref().map_or(0, |partial| {
+                scalar_projected_retained_bytes(partial, footprint)
+            }))
+            .saturating_add(match &self.value {
+                Precision::Absent => 0,
+                Precision::Exact(value) | Precision::Inexact(value) => {
+                    scalar_projected_retained_bytes(value, footprint)
+                }
+            })
+    }
 }
 
 /// The aggregates recorded for one file statistics entry.
@@ -291,6 +333,24 @@ impl AggregateStats {
 
     pub fn iter(&self) -> impl Iterator<Item = &AggregateStat> {
         self.aggregates.iter()
+    }
+
+    /// Projects this collection's retained bytes, including entry-buffer capacity, aggregate
+    /// functions, scalar dtypes, and scalar payloads.
+    ///
+    /// Dtypes, aggregate functions, and scalar payloads are deduplicated by `footprint` across
+    /// roots. For UTF-8 and binary payload views with the same start address, only the longest
+    /// visible length is charged, so slices may retain a larger backing allocation.
+    pub fn projected_retained_bytes<'a>(
+        &'a self,
+        footprint: &mut StatisticsFootprint<'a>,
+    ) -> usize {
+        self.aggregates.iter().fold(
+            self.aggregates
+                .capacity()
+                .saturating_mul(size_of::<AggregateStat>()),
+            |total, stat| total.saturating_add(stat.projected_retained_bytes(footprint)),
+        )
     }
 
     /// Returns the value of `requested`, from the recorded aggregate that best satisfies it, the
@@ -325,6 +385,62 @@ impl AggregateStats {
             }
         }
         stats_set
+    }
+}
+
+/// Tracks largest visible payload lengths by start address. Payloads are borrowed for `'a`.
+#[derive(Default)]
+struct ScalarPayloadFootprint<'a> {
+    borrowed: PhantomData<&'a ScalarValue>,
+    buffers: HashMap<*const u8, usize>,
+}
+
+impl<'a> ScalarPayloadFootprint<'a> {
+    fn add_buffer(&mut self, bytes: &'a [u8]) -> usize {
+        let len = bytes.len();
+        let counted_len = self.buffers.entry(bytes.as_ptr()).or_default();
+        let additional_bytes = len.saturating_sub(*counted_len);
+        *counted_len = (*counted_len).max(len);
+        additional_bytes
+    }
+}
+
+fn scalar_projected_retained_bytes<'a>(
+    scalar: &'a Scalar,
+    footprint: &mut StatisticsFootprint<'a>,
+) -> usize {
+    footprint
+        .add_dtype(scalar.dtype())
+        .saturating_add(scalar.value().map_or(0, |value| {
+            scalar_value_projected_retained_bytes(value, footprint)
+        }))
+}
+
+fn scalar_value_projected_retained_bytes<'a>(
+    value: &'a ScalarValue,
+    footprint: &mut StatisticsFootprint<'a>,
+) -> usize {
+    match value {
+        ScalarValue::Utf8(value) => footprint.add_payload(value.inner().as_ref()),
+        ScalarValue::Binary(value) => footprint.add_payload(value.as_ref()),
+        ScalarValue::Tuple(values) => values
+            .capacity()
+            .saturating_mul(size_of::<Option<ScalarValue>>())
+            .saturating_add(
+                values
+                    .iter()
+                    .flatten()
+                    .map(|value| scalar_value_projected_retained_bytes(value, footprint))
+                    .fold(0usize, usize::saturating_add),
+            ),
+        ScalarValue::Union(value) => value.child_value().map_or(0, |child| {
+            size_of::<ScalarValue>()
+                .saturating_add(scalar_value_projected_retained_bytes(child, footprint))
+        }),
+        ScalarValue::Variant(value) => {
+            size_of::<Scalar>().saturating_add(scalar_projected_retained_bytes(value, footprint))
+        }
+        _ => 0,
     }
 }
 
@@ -985,8 +1101,8 @@ mod tests {
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::UnionVariants;
     use vortex_array::scalar::PValue;
-    use vortex_array::scalar::ScalarValue;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -1022,6 +1138,229 @@ mod tests {
     fn agg(stat: Stat) -> AggregateFnRef {
         stat.aggregate_fn()
             .vortex_expect("test only uses stats with an aggregate fn")
+    }
+
+    #[test]
+    fn test_aggregate_stats_share_aggregate_function_footprint() {
+        let aggregate_fn = BoundedMin.bind(BoundedMinOptions {
+            max_bytes: NonZeroUsize::new(8).vortex_expect("non-zero"),
+        });
+        let first = AggregateStats::new(vec![AggregateStat::from_value(
+            aggregate_fn.clone(),
+            Precision::exact(Scalar::utf8("first", Nullability::NonNullable)),
+        )]);
+        let second = AggregateStats::new(vec![AggregateStat::from_value(
+            aggregate_fn,
+            Precision::exact(Scalar::utf8("other", Nullability::NonNullable)),
+        )]);
+
+        let mut first_footprint = StatisticsFootprint::default();
+        let mut second_footprint = StatisticsFootprint::default();
+        let separately_counted = first.projected_retained_bytes(&mut first_footprint)
+            + second.projected_retained_bytes(&mut second_footprint);
+
+        let mut shared_footprint = StatisticsFootprint::default();
+        let shared_counted = first.projected_retained_bytes(&mut shared_footprint)
+            + second.projected_retained_bytes(&mut shared_footprint);
+
+        assert!(shared_counted < separately_counted);
+    }
+
+    #[test]
+    fn test_aggregate_stats_projected_retained_bytes_counts_scalar_payload() {
+        let aggregate_fn = NullCount.bind(EmptyOptions);
+        let retained_bytes = |value: &str| {
+            AggregateStats::new(vec![AggregateStat::from_value(
+                aggregate_fn.clone(),
+                Precision::exact(Scalar::utf8(value, Nullability::NonNullable)),
+            )])
+            .projected_retained_bytes(&mut StatisticsFootprint::default())
+        };
+
+        assert_eq!(retained_bytes("long payload") - retained_bytes("x"), 11);
+    }
+
+    fn binary_chunk(values: &[&[u8]]) -> ArrayRef {
+        let dtype = DType::Binary(Nullability::NonNullable);
+        let mut builder = VarBinViewBuilder::with_capacity_in(
+            dtype,
+            values.len(),
+            vortex_buffer::BufferAllocatorRef::statically_allocated(),
+        );
+        for value in values {
+            builder.append_value(*value);
+        }
+        builder.finish()
+    }
+
+    fn scalar_payload_bytes(scalar: &Scalar) -> &[u8] {
+        match scalar.value().vortex_expect("scalar payload is present") {
+            ScalarValue::Utf8(value) => value.inner().as_ref(),
+            ScalarValue::Binary(value) => value.as_ref(),
+            _ => vortex_panic!("test scalar must have a UTF-8 or binary payload"),
+        }
+    }
+
+    #[track_caller]
+    fn assert_shared_bounded_payload_is_counted_once(
+        aggregate_fn: AggregateFnRef,
+        dtype: DType,
+        chunk: ArrayRef,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut accumulator =
+            StatsAccumulator::new(&dtype, Some(std::slice::from_ref(&aggregate_fn)), &|_| true);
+        accumulator.push_chunk(&chunk, &mut ctx)?;
+        let recorded_stats = accumulator.aggregate_stats(|_| true)?;
+        let recorded = recorded_stats
+            .iter()
+            .next()
+            .vortex_expect("bounded aggregate was recorded");
+        let stat = if aggregate_fn.is::<BoundedMin>() {
+            Stat::Min
+        } else {
+            Stat::Max
+        };
+        let partial = recorded
+            .partial()
+            .vortex_expect("accumulated aggregate has a partial")
+            .clone();
+        let rebuilt =
+            AggregateStat::try_from_partial(recorded.aggregate_fn().clone(), partial, &dtype)?;
+        let partial = rebuilt
+            .partial()
+            .vortex_expect("rebuilt aggregate has a partial");
+        let value = match rebuilt.value() {
+            Precision::Exact(value) | Precision::Inexact(value) => value,
+            Precision::Absent => vortex_panic!("rebuilt bounded aggregate has no value"),
+        };
+        let partial_value = if partial.dtype().is_struct() {
+            partial
+                .as_struct()
+                .field_by_idx(0)
+                .vortex_expect("bounded max partial has a bound")
+        } else {
+            partial.clone()
+        };
+        let partial_bytes = scalar_payload_bytes(&partial_value);
+        let value_bytes = scalar_payload_bytes(value);
+        assert_eq!(partial_bytes.as_ptr(), value_bytes.as_ptr());
+        let shared_stats = AggregateStats::new(vec![rebuilt.clone()]);
+        let inexact_payload = match shared_stats.to_stats_set().get(stat) {
+            Precision::Inexact(payload) => payload.clone(),
+            Precision::Exact(_) => vortex_panic!("truncated bounded stat should be inexact"),
+            Precision::Absent => vortex_panic!("bounded stat should have a value"),
+        };
+        let inexact_value = Scalar::try_new(value.dtype().clone(), Some(inexact_payload))?;
+        assert_eq!(
+            partial_bytes.as_ptr(),
+            scalar_payload_bytes(&inexact_value).as_ptr()
+        );
+
+        let nullability = value.dtype().nullability();
+        let separate_value = match value.value().vortex_expect("scalar payload is present") {
+            ScalarValue::Utf8(payload) => Scalar::utf8(payload.as_str().to_owned(), nullability),
+            ScalarValue::Binary(payload) => Scalar::binary(payload.as_ref().to_vec(), nullability),
+            _ => vortex_panic!("test scalar must have a UTF-8 or binary payload"),
+        };
+        let shared = AggregateStats::new(vec![AggregateStat {
+            aggregate_fn: rebuilt.aggregate_fn.clone(),
+            partial: rebuilt.partial.clone(),
+            value: Precision::inexact(inexact_value),
+        }])
+        .projected_retained_bytes(&mut StatisticsFootprint::default());
+        let separate = AggregateStats::new(vec![AggregateStat {
+            aggregate_fn: rebuilt.aggregate_fn.clone(),
+            partial: rebuilt.partial.clone(),
+            value: Precision::inexact(separate_value),
+        }])
+        .projected_retained_bytes(&mut StatisticsFootprint::default());
+
+        assert_eq!(shared.saturating_add(value_bytes.len()), separate);
+        Ok(())
+    }
+
+    #[test]
+    fn test_scalar_payload_footprint_counts_max_view_length_independent_of_order() {
+        let payload = b"shared payload";
+        let shorter = &payload[..3];
+        let longer = &payload[..];
+
+        let mut shorter_first = ScalarPayloadFootprint::default();
+        let shorter_first_bytes =
+            shorter_first.add_buffer(shorter) + shorter_first.add_buffer(longer);
+        let mut longer_first = ScalarPayloadFootprint::default();
+        let longer_first_bytes = longer_first.add_buffer(longer) + longer_first.add_buffer(shorter);
+
+        assert_eq!(shorter_first_bytes, longer.len());
+        assert_eq!(longer_first_bytes, longer.len());
+    }
+
+    #[rstest]
+    #[case::bounded_min_utf8(
+        BoundedMin.bind(BoundedMinOptions {
+            max_bytes: NonZeroUsize::new(8).vortex_expect("non-zero"),
+        }),
+        DType::Utf8(Nullability::NonNullable),
+        utf8_chunk(&["a payload longer than the bound"]),
+    )]
+    #[case::bounded_min_binary(
+        BoundedMin.bind(BoundedMinOptions {
+            max_bytes: NonZeroUsize::new(8).vortex_expect("non-zero"),
+        }),
+        DType::Binary(Nullability::NonNullable),
+        binary_chunk(&[b"a payload longer than the bound"]),
+    )]
+    #[case::bounded_max_utf8(
+        BoundedMax.bind(BoundedMaxOptions {
+            max_bytes: NonZeroUsize::new(8).vortex_expect("non-zero"),
+        }),
+        DType::Utf8(Nullability::NonNullable),
+        utf8_chunk(&["a payload longer than the bound"]),
+    )]
+    #[case::bounded_max_binary(
+        BoundedMax.bind(BoundedMaxOptions {
+            max_bytes: NonZeroUsize::new(8).vortex_expect("non-zero"),
+        }),
+        DType::Binary(Nullability::NonNullable),
+        binary_chunk(&[b"a payload longer than the bound"]),
+    )]
+    fn test_bounded_min_max_shared_scalar_payloads_are_counted_once(
+        #[case] aggregate_fn: AggregateFnRef,
+        #[case] dtype: DType,
+        #[case] chunk: ArrayRef,
+    ) -> VortexResult<()> {
+        assert_shared_bounded_payload_is_counted_once(aggregate_fn, dtype, chunk)
+    }
+
+    #[test]
+    fn test_scalar_value_projected_retained_bytes_counts_tuple_slots_and_payload() {
+        let values = vec![Some(ScalarValue::Utf8("variable payload".into())), None];
+        let expected = values
+            .capacity()
+            .saturating_mul(size_of::<Option<ScalarValue>>())
+            .saturating_add("variable payload".len());
+        let value = ScalarValue::Tuple(values);
+
+        assert!(
+            scalar_value_projected_retained_bytes(&value, &mut StatisticsFootprint::default(),)
+                >= expected
+        );
+    }
+
+    #[test]
+    fn test_union_scalar_projected_retained_bytes_counts_boxed_child() -> VortexResult<()> {
+        let name = "payload";
+        let child = Scalar::utf8(name, Nullability::NonNullable);
+        let variants = UnionVariants::new(["text"].into(), vec![child.dtype().clone()])?;
+        let union = Scalar::union(variants, 0, child, Nullability::NonNullable)?;
+
+        assert_eq!(
+            scalar_projected_retained_bytes(&union, &mut StatisticsFootprint::default(),)
+                - union.dtype().projected_retained_bytes(),
+            size_of::<ScalarValue>() + name.len()
+        );
+        Ok(())
     }
 
     /// The footer can't tell an untruncated bound from a truncated one, so bounded min/max are
