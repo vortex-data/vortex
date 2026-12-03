@@ -5,6 +5,8 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use fsst::Decompressor;
+use fsst::ESCAPE_CODE;
+use fsst::Symbol;
 use num_traits::AsPrimitive;
 use num_traits::ToPrimitive;
 use vortex_array::ArrayRef;
@@ -29,6 +31,7 @@ use vortex_mask::AllOr;
 use vortex_mask::Mask;
 
 use crate::FSST;
+use crate::FSST_SYMBOL_TABLE_LEN;
 use crate::FSSTArraySlotsExt;
 
 /// Decodes an FSST array into a `VarBinViewArray`.
@@ -40,7 +43,12 @@ pub(super) fn canonicalize_fsst(
 ) -> VortexResult<ArrayRef> {
     let offsets = array.codes_offsets().as_::<Primitive>();
     let lengths = array.uncompressed_lengths().clone().downcast::<Primitive>();
-    let plan = FsstDecodePlan::new(array.codes_bytes(), offsets, lengths)?;
+    let plan = FsstDecodePlan::new(
+        array.codes_bytes(),
+        array.padded_symbol_lengths(),
+        offsets,
+        lengths,
+    )?;
     let (uncompressed_bytes, uncompressed_lens) = decode_bytes(&array.decompressor(), plan)?;
     let validity = array.validity()?;
     if matches!(array.dtype(), DType::Utf8(_)) {
@@ -161,9 +169,44 @@ pub(crate) fn total_uncompressed_len(lengths: &PrimitiveArray) -> VortexResult<u
     .ok_or_else(|| vortex_err!("FSST uncompressed lengths are negative or overflow"))
 }
 
-/// Everything needed to decode an FSST array's values in one bulk `decompress_into` call.
+/// The fewest code bytes that [`FsstDecodePlan::decode_into`] hands the decoder in one bounded
+/// prefix; it counts the exact decoded length of codes left past that point instead.
+const MIN_BOUNDED_PREFIX: usize = 64;
+
+/// Returns whether `codes`, which start at a code, end in an escape code without its literal byte.
+///
+/// The byte before a trailing run of `ESCAPE_CODE` bytes ends a code, so the run alternates
+/// between escape codes and escaped `ESCAPE_CODE` literals, starting with an escape code.
+fn ends_in_escape(codes: &[u8]) -> bool {
+    codes
+        .iter()
+        .rev()
+        .take_while(|&&code| code == ESCAPE_CODE)
+        .count()
+        % 2
+        == 1
+}
+
+/// Returns the number of bytes that [`Decompressor::decompress_into`] writes for `codes`, or
+/// `None` if they end in an escape code without its literal byte.
+fn decoded_len(codes: &[u8], code_lengths: &[u8; 256]) -> Option<usize> {
+    let mut len = 0usize;
+    let mut codes = codes.iter();
+    while let Some(&code) = codes.next() {
+        if code == ESCAPE_CODE {
+            codes.next()?;
+        }
+        len += usize::from(code_lengths[usize::from(code)]);
+    }
+    Some(len)
+}
+
+/// Everything needed to bulk-decode an FSST array's values with `decompress_into`.
 pub(crate) struct FsstDecodePlan {
     codes: ByteBuffer,
+    /// Bytes that each code decodes to, as in the decompressor: the padded symbol lengths, then one
+    /// literal byte for the escape code.
+    code_lengths: [u8; 256],
     /// Per-row uncompressed lengths, zero for null rows.
     pub(crate) lengths: PrimitiveArray,
     /// Total decoded size, i.e. the sum of `lengths`.
@@ -188,13 +231,19 @@ impl FsstDecodePlan {
             .clone()
             .execute::<PrimitiveArray>(ctx)?;
 
-        Self::new(fsst_array.codes_bytes(), offsets.as_view(), lengths)
+        Self::new(
+            fsst_array.codes_bytes(),
+            fsst_array.padded_symbol_lengths(),
+            offsets.as_view(),
+            lengths,
+        )
     }
 
-    /// Builds the plan from the codes bytes and the primitive codes offsets and uncompressed
-    /// lengths.
+    /// Builds the plan from the codes bytes, the padded symbol lengths that the decompressor reads,
+    /// and the primitive codes offsets and uncompressed lengths.
     fn new(
         codes: &ByteBuffer,
+        padded_symbol_lengths: &[u8],
         offsets: ArrayView<'_, Primitive>,
         lengths: PrimitiveArray,
     ) -> VortexResult<Self> {
@@ -229,8 +278,12 @@ impl FsstDecodePlan {
             codes.len()
         );
 
+        let mut code_lengths = [1u8; 256];
+        code_lengths[..FSST_SYMBOL_TABLE_LEN].copy_from_slice(padded_symbol_lengths);
+
         Ok(Self {
             codes,
+            code_lengths,
             lengths,
             total_size,
         })
@@ -247,7 +300,40 @@ impl FsstDecodePlan {
         decompressor: &Decompressor<'_>,
         out: &mut [MaybeUninit<u8>],
     ) -> VortexResult<usize> {
-        let len = decompressor.decompress_into(self.codes.as_slice(), out);
+        // `decompress_into` panics, rather than failing, if the codes decode past `out` or end in
+        // an escape code, and only the stored lengths, which corrupt codes can disagree with,
+        // size `out`. No code byte decodes to more than 8 bytes, so decode the codes in prefixes
+        // whose worst case fits the space left, and count the exact length of the last few before
+        // decoding them. Checking the lengths against all the codes up front would cost a second
+        // pass over them.
+        let mut codes = self.codes.as_slice();
+        let mut len = 0;
+        loop {
+            let max_codes = (out.len() - len) / size_of::<Symbol>();
+            if codes.len() <= max_codes {
+                break;
+            }
+            if max_codes < MIN_BOUNDED_PREFIX {
+                let rest_len = decoded_len(codes, &self.code_lengths).ok_or_else(|| {
+                    vortex_err!("FSST codes end in an escape code without its literal byte")
+                })?;
+                vortex_ensure!(
+                    rest_len <= out.len() - len && codes.len() / 2 <= out.len() - len,
+                    "FSST codes decode to more bytes than the uncompressed lengths record"
+                );
+                break;
+            }
+            // A prefix that ends in an escape code leaves its literal for the next prefix.
+            let prefix_len = max_codes - usize::from(ends_in_escape(&codes[..max_codes]));
+            let (prefix, rest) = codes.split_at(prefix_len);
+            len += decompressor.decompress_into(prefix, &mut out[len..]);
+            codes = rest;
+        }
+        vortex_ensure!(
+            !ends_in_escape(codes),
+            "FSST codes end in an escape code without its literal byte"
+        );
+        len += decompressor.decompress_into(codes, &mut out[len..]);
         vortex_ensure_eq!(len, self.total_size, "FSST decoded length mismatch");
         Ok(len)
     }
@@ -276,7 +362,10 @@ fn decode_bytes(
 mod tests {
     use std::sync::LazyLock;
 
+    use fsst::ESCAPE_CODE;
     use fsst::Symbol;
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rand::RngExt;
     use rand::SeedableRng;
     use rand::prelude::StdRng;
@@ -298,6 +387,7 @@ mod tests {
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::ByteBuffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -580,6 +670,112 @@ mod tests {
             assert!(fsst_decode_bytes(invalid.as_view(), &mut ctx).is_err());
         }
         Ok(())
+    }
+
+    /// The stored lengths size the decode buffer, so codes that decode to more bytes than they
+    /// record, or that end in an escape code, must be rejected before decoding.
+    #[rstest]
+    #[case::decodes_past_lengths(vec![0u8; 16], 8u32)]
+    #[case::decodes_past_lengths_after_bounded_prefixes(vec![0u8; 1000], 1000u32)]
+    #[case::trailing_escape(vec![0xFFu8], 1u32)]
+    fn test_rejects_codes_that_disagree_with_lengths(
+        #[case] code_bytes: Vec<u8>,
+        #[case] uncompressed_len: u32,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let codes_len = u32::try_from(code_bytes.len())?;
+        let codes = VarBinArray::new(
+            PrimitiveArray::from_iter([0u32, codes_len]).into_array(),
+            ByteBuffer::from(code_bytes),
+            DType::Binary(Nullability::NonNullable),
+            Validity::NonNullable,
+            &mut ctx,
+        );
+        let array = FSST::try_new(
+            DType::Binary(Nullability::NonNullable),
+            Buffer::from(vec![Symbol::from_slice(b"abcdefgh")]),
+            Buffer::from(vec![8u8]),
+            codes,
+            PrimitiveArray::from_iter([uncompressed_len]).into_array(),
+            &mut ctx,
+        )?
+        .into_array();
+
+        assert!(array.clone().execute::<VarBinViewArray>(&mut ctx).is_err());
+
+        let mut view_builder = VarBinViewBuilder::with_capacity_in(
+            array.dtype().clone(),
+            array.len(),
+            ctx.allocator().clone(),
+        );
+        assert!(
+            array
+                .append_to_builder(&mut view_builder, &mut ctx)
+                .is_err()
+        );
+
+        let mut bin_builder = VarBinBuilder::<i32>::with_capacity_in(
+            array.dtype().clone(),
+            array.len(),
+            ctx.allocator(),
+        );
+        assert!(array.append_to_builder(&mut bin_builder, &mut ctx).is_err());
+        Ok(())
+    }
+
+    /// Bounded prefixes of the codes must split them between whole codes, also inside runs of
+    /// escape codes and escaped `0xFF` literals.
+    #[hegel::test(test_cases = 20)]
+    fn hegel_decodes_escape_runs_across_prefixes(tc: TestCase) {
+        let rows: Vec<Vec<u8>> = tc.draw(
+            gs::vecs(
+                gs::vecs(gs::sampled_from(&[ESCAPE_CODE, ESCAPE_CODE, 0, b'a']))
+                    .min_size(300)
+                    .max_size(600),
+            )
+            .min_size(1)
+            .max_size(4),
+        );
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DType::Binary(Nullability::NonNullable);
+        let expected =
+            VarBinViewArray::from_iter(rows.iter().map(|row| Some(row.as_slice())), dtype.clone());
+
+        // Escape every byte, so the codes hold long runs of `ESCAPE_CODE` bytes.
+        let mut code_bytes = Vec::new();
+        let mut offsets = vec![0u32];
+        for row in &rows {
+            for &byte in row {
+                code_bytes.extend([ESCAPE_CODE, byte]);
+            }
+            offsets.push(u32::try_from(code_bytes.len()).vortex_expect("codes fit in u32"));
+        }
+        let codes = VarBinArray::new(
+            PrimitiveArray::from_iter(offsets).into_array(),
+            ByteBuffer::from(code_bytes),
+            dtype.clone(),
+            Validity::NonNullable,
+            &mut ctx,
+        );
+        let escaped = FSST::try_new(
+            dtype,
+            Buffer::empty(),
+            Buffer::empty(),
+            codes,
+            PrimitiveArray::from_iter(
+                rows.iter()
+                    .map(|row| u32::try_from(row.len()).vortex_expect("row length fits in u32")),
+            )
+            .into_array(),
+            &mut ctx,
+        )
+        .vortex_expect("valid FSST array");
+        assert_arrays_eq!(escaped, expected, &mut ctx);
+
+        let input = expected.clone().into_array();
+        let compressor = fsst_train_compressor(&input, &mut ctx).vortex_expect("trains");
+        let trained = fsst_compress(&input, &compressor, &mut ctx).vortex_expect("compresses");
+        assert_arrays_eq!(trained, expected, &mut ctx);
     }
 
     fn assert_utf8_err<T>(result: VortexResult<T>) {
