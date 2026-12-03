@@ -38,6 +38,8 @@ impl DType {
     /// The estimate includes lazy-field backing buffers but excludes the root `DType` value. It
     /// omits allocator bookkeeping, some Arc control blocks, extension-owned heap allocations,
     /// and sharing with other roots. It is not a measurement of current process memory.
+    /// FlatBuffer buffers are counted by visible length, so a slice may retain more backing memory
+    /// than this estimate includes.
     pub fn projected_retained_bytes(&self) -> usize {
         DTypeFootprint::default().add(self)
     }
