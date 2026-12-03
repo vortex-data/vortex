@@ -20,6 +20,10 @@ jobs:
     with:
       fuzz_target: ${{ matrix.fuzz_target }}
       shards: 8
+      # file_corruption uses only seed from corpus, large corpus is useless.
+      # Other fuzzers tend to enlarge copora without this adding many new
+      # coverage properties
+      max_corpus_files: ${{ matrix.fuzz_target == 'file_corruption' && 30 || 2000 }}
       fuzzer_artifact: ${{ needs.build_cpu_fuzzers.outputs.artifact_name }}
     secrets:
       R2_FUZZ_ACCESS_KEY_ID: ${{ secrets.R2_FUZZ_ACCESS_KEY_ID }}

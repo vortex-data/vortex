@@ -56,7 +56,7 @@ def extract_panic_location(log_content: str) -> str:
         return match.group(1)
 
     # Look for "panicked at 'msg', file:line" pattern (older Rust format)
-    match = re.search(r"panicked at [^,]+, ([^:]+:\d+)", log_content)
+    match = re.search(r"panicked at [^,\n]+, ([^:\n]+:\d+)", log_content)
     if match and not _is_noise_path(match.group(1)):
         return match.group(1)
 
