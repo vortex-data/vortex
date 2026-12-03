@@ -91,6 +91,14 @@ pub unsafe fn memcpy_dtoh_sync<T>(
         .result()
 }
 
+fn assert_same_context(stream: &CudaStream, owner: &CudaStream) {
+    assert_eq!(
+        stream.context().cu_ctx(),
+        owner.context().cu_ctx(),
+        "CUDA memory accessed from a stream of another context"
+    );
+}
+
 /// An event recorded on a stream after an access, owned by the access state.
 #[derive(Clone, Copy)]
 struct Recorded {
@@ -147,11 +155,7 @@ impl Access {
         let context = stream.context();
         // Access events come from the accessing stream's context and return to the pool of
         // whichever context later releases them, and events record only on their own context.
-        assert_eq!(
-            context.cu_ctx(),
-            owner.context().cu_ctx(),
-            "CUDA memory accessed from a stream of another context"
-        );
+        assert_same_context(stream, owner);
         stream.bind()?;
         let mut state = self.state.lock();
         let id = stream.id();
@@ -1238,7 +1242,7 @@ impl CudaStream {
     ///
     /// # Panics
     ///
-    /// Panics if `target` is shorter than `source`.
+    /// Panics if `target` is shorter than `source` or belongs to another CUDA context.
     pub fn memcpy_htod_borrowed<T: DeviceRepr, Target: DevicePtrMut<T>>(
         self: &Arc<Self>,
         source: &[T],
@@ -1247,6 +1251,7 @@ impl CudaStream {
         assert!(target.len() >= source.len());
         let bytes = size_of_val(source);
         if bytes == 0 {
+            assert_same_context(self, target.stream());
             return Ok(());
         }
         let Some(copy) = sys::borrowed_htod_copy() else {
