@@ -371,5 +371,9 @@ fn prune_file(
     }
 }
 
+mod statistics;
+
+pub(super) use statistics::FilePruningStatistics;
+
 #[cfg(test)]
 mod tests;

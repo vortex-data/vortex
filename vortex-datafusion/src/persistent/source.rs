@@ -57,12 +57,12 @@ use super::cache::CacheScope;
 use super::cache::FileCache;
 use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
-use super::pruning_statistics::FilePruningStatistics;
 use crate::VortexTableOptions;
 use crate::convert::exprs::DefaultExpressionConverter;
 use crate::convert::exprs::ExpressionConverter;
 use crate::persistent::opener::DynamicFilterKey;
 use crate::persistent::pruning::FilePruningCache;
+use crate::persistent::pruning::FilePruningStatistics;
 use crate::persistent::reader::DefaultVortexReaderFactory;
 use crate::persistent::reader::VortexReaderFactory;
 
@@ -414,6 +414,14 @@ impl VortexSource {
         if !self.file_pruning_cache.is_static(predicate) {
             return None;
         }
+        let files = config
+            .file_groups
+            .iter()
+            .flat_map(FileGroup::iter)
+            .collect::<Vec<_>>();
+        if files.is_empty() {
+            return None;
+        }
         let errors = MetricBuilder::new(&self.df_metrics)
             .with_category(MetricCategory::Rows)
             .global_counter("num_predicate_creation_errors");
@@ -422,11 +430,6 @@ impl VortexSource {
             self.table_schema.file_schema(),
             &errors,
         )?;
-        let files = config
-            .file_groups
-            .iter()
-            .flat_map(FileGroup::iter)
-            .collect::<Vec<_>>();
         let unknown = Arc::new(Statistics::new_unknown(self.table_schema.file_schema()));
         let statistics = files
             .iter()
@@ -449,13 +452,24 @@ impl VortexSource {
         if keep.len() != files.len() || keep.iter().all(|keep| *keep) {
             return None;
         }
-        let files = files
-            .into_iter()
-            .zip(keep)
-            .filter(|(_, keep)| *keep)
-            .map(|(file, _)| file.clone())
+        let mut keep = keep.into_iter();
+        let groups: Vec<FileGroup> = config
+            .file_groups
+            .iter()
+            .filter_map(|group| {
+                let kept: Vec<_> = group
+                    .iter()
+                    .filter(|_| keep.next().unwrap_or(true))
+                    .cloned()
+                    .collect();
+                (!kept.is_empty()).then(|| FileGroup::new(kept))
+            })
             .collect();
-        Some(vec![FileGroup::new(files)])
+        if groups.is_empty() {
+            Some(vec![FileGroup::new(vec![])])
+        } else {
+            Some(groups)
+        }
     }
 
     fn create_vortex_opener(
@@ -1049,6 +1063,38 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("expected the pruned scan"))?;
         assert_eq!(result.file_groups.len(), 1);
         assert!(result.file_groups[0].is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn repartition_preserves_remaining_file_groups_when_too_small_to_split() -> anyhow::Result<()> {
+        let source = pruning_test_source();
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .with_file_group(FileGroup::new(vec![pruning_test_file(
+            "excluded",
+            Precision::Exact(ScalarValue::Int32(Some(1))),
+        )]))
+        .with_file_group(FileGroup::new(vec![pruning_test_file(
+            "included-1",
+            Precision::Exact(ScalarValue::Int32(Some(8))),
+        )]))
+        .with_file_group(FileGroup::new(vec![pruning_test_file(
+            "included-2",
+            Precision::Exact(ScalarValue::Int32(Some(9))),
+        )]))
+        .build();
+        let result = source
+            .repartitioned(4, 1024, None, &config)?
+            .ok_or_else(|| anyhow::anyhow!("expected the pruned scan"))?;
+        let groups: Vec<Vec<&str>> = result
+            .file_groups
+            .iter()
+            .map(|group| group.iter().map(|file| file.path().as_ref()).collect())
+            .collect();
+        assert_eq!(groups, vec![vec!["included-1"], vec!["included-2"]]);
         Ok(())
     }
 

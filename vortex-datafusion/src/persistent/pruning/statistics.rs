@@ -16,14 +16,14 @@ use datafusion_common::stats::Precision;
 
 /// Preserve known bounds when other files have unknown statistics. DataFusion's adapter uses
 /// untyped nulls for unknown bounds, which cannot be combined with typed values in an Arrow array.
-pub(super) struct FilePruningStatistics<'a> {
+pub struct FilePruningStatistics<'a> {
     statistics: &'a [Arc<Statistics>],
     schema: SchemaRef,
     inner: PrunableStatistics,
 }
 
 impl<'a> FilePruningStatistics<'a> {
-    pub(super) fn new(statistics: &'a [Arc<Statistics>], schema: SchemaRef) -> Self {
+    pub fn new(statistics: &'a [Arc<Statistics>], schema: SchemaRef) -> Self {
         let inner = PrunableStatistics::new(statistics.to_vec(), Arc::clone(&schema));
         Self {
             statistics,
