@@ -30,3 +30,18 @@ the list, on `develop` and on pull requests. Each region needs a RunsOn stack.
 Every benchmark job launches its own metal host, and one region's spot pool is only a few hosts
 deep. For the same reason `BENCH_MAX_PARALLEL` caps the SQL hosts that a develop run holds at once
 (default 4). Without `BENCH_NVME_REGIONS`, every benchmark job runs in `us-east-1`.
+
+`hegel-nightly.yml` runs the Hegel property tests of every crate that dev-depends on
+`vortex-hegel`, once per night, split across four shards with `cargo nextest --partition`.
+Control it with:
+
+- `VORTEX_HEGEL_SCALE`: how many times each test's `test_cases` to run, 50 by default. A manual
+  run takes it as the `scale` input; pull requests that change the workflow, the
+  `hegel-nightly` nextest profile or `vortex-hegel` run it at 2.
+- The `hegel-nightly` profile in `.config/nextest.toml`: how long one test may run.
+- The `shard` matrix: how many machines share the tests. Change the `hash:` partition total with it.
+
+The run unsets `CI` and `GITHUB_ACTIONS` so hegeltest draws random seeds and keeps its example
+database, and caches each shard's `.hegel` directories so saved failures replay the next night.
+To reproduce a failure locally, run the test with the `#[hegel::reproduce_failure(...)]` line
+its log prints, or download the shard's `hegel-db-<shard>` artifact into the crate directory.

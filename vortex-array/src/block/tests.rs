@@ -287,7 +287,7 @@ fn draw_mask(tc: &TestCase, len: usize) -> Mask {
 /// over any length, block grid and validity, and with or without a source that decodes into the
 /// output, gives the values and validity of applying it row by row, and the source is asked for
 /// the program's blocks: consecutive, at most `BLOCK_LEN` rows, and cut on the source's grid.
-#[hegel::test]
+#[vortex_hegel::test]
 fn programs_match_row_by_row(tc: TestCase) {
     let len = tc.draw(gs::integers::<usize>().max_value(3 * BLOCK_LEN + 100));
     let block_offset = tc.draw(gs::integers::<usize>().max_value(BLOCK_LEN - 1));
@@ -342,7 +342,7 @@ fn programs_match_row_by_row(tc: TestCase) {
 
 /// Ops that null rows one at a time, or intersect a block's validity a word at a time, give the
 /// source's validity with every op's nulls, whatever the grid and source validity.
-#[hegel::test]
+#[vortex_hegel::test]
 fn validity_edits_match_row_by_row(tc: TestCase) {
     let len = tc.draw(gs::integers::<usize>().max_value(3 * BLOCK_LEN + 100));
     let block_offset = tc.draw(gs::integers::<usize>().max_value(BLOCK_LEN - 1));

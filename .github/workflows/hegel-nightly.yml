@@ -1,36 +1,36 @@
-# Nightly Hegel property tests with fresh random seeds.
+# Nightly Hegel property tests: many more cases than pull requests run, with fresh random seeds.
 #
-# Pull request CI runs every Hegel test with the same derandomized seed, because hegeltest
-# detects CI through the `CI` and `GITHUB_ACTIONS` variables. This workflow unsets them, so every
-# test process draws its own random 64-bit seed. Several shards run in parallel, and each reruns
-# only the `#[hegel::test]` functions (found by `scripts/hegel-test-filter.py`) until its time
-# budget runs out, so the cases differ between rounds, shards and nights.
+# Every property test uses `#[vortex_hegel::test]`, which multiplies its `test_cases` by
+# `VORTEX_HEGEL_SCALE`. This workflow sets the scale and runs each test of the crates that use the
+# macro once, split across shards with `--partition`, so no test runs twice in one night.
+#
+# Pull request CI derandomizes Hegel, because hegeltest detects the `CI` and `GITHUB_ACTIONS`
+# variables. This workflow unsets them, so every test process draws its own random seed and the
+# cases differ between nights.
 #
 # hegeltest saves each failing example to `.hegel/examples` in the crate directory, and replays
 # saved examples before generating new ones. Passing examples are not saved. The cache below
-# carries each shard's database from one run to the next, so a failure found one night is
-# retried first every night until it is fixed.
-#
-# Newer hegeltest releases read `HEGEL_DEFAULT_PROFILE`, `HEGEL_DATABASE` and `HEGEL_TEST_CASES`,
-# which would replace unsetting the CI variables. The pinned release reads none of them.
+# carries each shard's database from one run to the next, and `--partition hash:` keeps a test on
+# the same shard, so a failure found one night is retried first every night until it is fixed.
 
 name: Hegel Nightly
 
 on:
-  # A short run checks changes to this workflow and its test filter.
+  # A short run checks changes to this workflow and the macro.
   pull_request:
     paths:
       - .github/workflows/hegel-nightly.yml
-      - scripts/hegel-test-filter.py
+      - .config/nextest.toml
+      - vortex-hegel/**
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
-      budget_minutes:
-        description: "Minutes to keep starting new rounds of the Hegel tests"
+      scale:
+        description: "Multiply each Hegel test's test_cases by this"
         required: false
         type: number
-        default: 120
+        default: 50
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -41,8 +41,8 @@ permissions:
 
 jobs:
   hegel:
-    name: "Hegel property tests (shard ${{ matrix.shard }})"
-    timeout-minutes: 200
+    name: "Hegel property tests (shard ${{ matrix.shard }}/4)"
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -52,7 +52,7 @@ jobs:
           && format('runs-on={0}/runner=arm64-ci-test/image=ubuntu26-full-arm64-pre-v2/extras=s3-cache/tag=hegel-nightly-{1}', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), matrix.shard)
           || 'ubuntu-24.04-arm' }}
     env:
-      BUDGET_MINUTES: ${{ github.event_name == 'pull_request' && 5 || inputs.budget_minutes || 120 }}
+      VORTEX_HEGEL_SCALE: ${{ github.event_name == 'pull_request' && 2 || inputs.scale || 50 }}
     steps:
       - parallel:
           - uses: runs-on/action@v2
@@ -74,31 +74,18 @@ jobs:
           path: "**/.hegel"
           key: hegel-db-${{ matrix.shard }}-${{ github.run_id }}
           restore-keys: hegel-db-${{ matrix.shard }}-
-      - name: Find Hegel tests
+      - name: Find the crates that use vortex-hegel
         run: |
-          echo "HEGEL_PACKAGES=$(python3 scripts/hegel-test-filter.py --packages)" >> "$GITHUB_ENV"
-          echo "HEGEL_FILTER=$(python3 scripts/hegel-test-filter.py)" >> "$GITHUB_ENV"
+          packages=$(cargo tree --locked -i vortex-hegel -e dev --depth 1 --prefix none --all-features \
+            | tail -n +2 | awk '{printf "-p %s ", $1}')
+          echo "HEGEL_PACKAGES=$packages" >> "$GITHUB_ENV"
       - name: Build tests
         run: cargo nextest run --cargo-profile ci --locked --all-features $HEGEL_PACKAGES --no-run
-      - name: Run Hegel tests until the budget runs out
+      - name: Run tests with VORTEX_HEGEL_SCALE=${{ env.VORTEX_HEGEL_SCALE }}
+        # Without CI and GITHUB_ACTIONS, hegeltest draws a random seed and uses its database.
         run: |
-          deadline=$(( $(date +%s) + BUDGET_MINUTES * 60 ))
-          round=0
-          while [ "$(date +%s)" -lt "$deadline" ]; do
-            round=$((round + 1))
-            echo "::group::Round $round"
-            # Without CI and GITHUB_ACTIONS, hegeltest draws a random seed and uses its database.
-            if ! env -u CI -u GITHUB_ACTIONS cargo nextest run --cargo-profile ci --locked \
-                --all-features $HEGEL_PACKAGES -E "$HEGEL_FILTER" --no-fail-fast; then
-              echo "::endgroup::"
-              echo "::error::Hegel tests failed in round $round"
-              echo "Hegel tests failed in round $round. The failing examples are in the" \
-                "hegel-db-${{ matrix.shard }} artifact and are replayed first in the next run." >> "$GITHUB_STEP_SUMMARY"
-              exit 1
-            fi
-            echo "::endgroup::"
-          done
-          echo "Hegel tests passed $round rounds with random seeds on shard ${{ matrix.shard }}." >> "$GITHUB_STEP_SUMMARY"
+          env -u CI -u GITHUB_ACTIONS cargo nextest run --cargo-profile ci --locked --all-features \
+            $HEGEL_PACKAGES --profile hegel-nightly --partition "hash:${{ matrix.shard }}/4" --no-fail-fast
       - name: Keep the cache in step with the databases
         if: always()
         # An empty entry at the root makes the save below replace an older cache even when no

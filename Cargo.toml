@@ -2,6 +2,7 @@
 members = [
     # Core crates in dependency order
     "vortex-array-macros",
+    "vortex-hegel",
     "vortex-error",
     "vortex-buffer",
     "vortex-compute",
@@ -307,6 +308,8 @@ vortex = { version = "0.1.0", path = "./vortex" }
 vortex-alp = { version = "0.1.0", path = "./encodings/alp", default-features = false }
 vortex-array = { version = "0.1.0", path = "./vortex-array", default-features = false }
 vortex-array-macros = { version = "0.1.0", path = "./vortex-array-macros" }
+# Path-only: a test-only, unpublished crate, stripped from published dev-dependencies.
+vortex-hegel = { path = "./vortex-hegel" }
 vortex-arrow = { version = "0.1.0", path = "./vortex-arrow", default-features = false }
 vortex-btrblocks = { version = "0.1.0", path = "./vortex-btrblocks", default-features = false }
 vortex-buffer = { version = "0.1.0", path = "./vortex-buffer", default-features = false }

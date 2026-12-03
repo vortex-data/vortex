@@ -204,6 +204,12 @@ These CI checks are the ones most often missed when adding files rather than edi
 - Test observable properties and behavior rather than internal implementation details. Prefer
   property tests with `hegeltest` plus focused corner cases, and `.slt` tests over Rust unit tests
   when testing DuckDB or DataFusion SQL behavior.
+- Write Hegel property tests with `#[vortex_hegel::test(...)]`, never `#[hegel::test]`. It takes
+  the same arguments and multiplies `test_cases` (default 100) by `VORTEX_HEGEL_SCALE`, which
+  pull request CI leaves unset and the nightly run raises. Set `test_cases` to what a pull request
+  can afford; the nightly run supplies the volume. A crate that adds Hegel tests needs
+  `vortex-hegel = { workspace = true }` in its `[dev-dependencies]`, which also puts it in the
+  nightly run.
 - Keep test additions bounded: if a change adds more than 20 test cases or a parameterized test
   monomorphizes to more than 20 cases, justify it or reduce it.
 - Prefer test functions that return `VortexResult<()>` and use `?` instead of `unwrap`.

@@ -11104,6 +11104,7 @@ dependencies = [
  "vortex-error",
  "vortex-fastlanes",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -11162,6 +11163,7 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-utils",
@@ -11205,6 +11207,7 @@ dependencies = [
  "vortex-expr",
  "vortex-fsst",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-onpair",
  "vortex-scan",
@@ -11346,6 +11349,7 @@ dependencies = [
  "tracing",
  "vortex-bench-support",
  "vortex-error",
+ "vortex-hegel",
 ]
 
 [[package]]
@@ -11621,6 +11625,7 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -11749,6 +11754,7 @@ dependencies = [
  "vortex-expr",
  "vortex-fastlanes",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-sparse",
@@ -11854,6 +11860,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -11883,6 +11890,7 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-expr",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
@@ -11928,6 +11936,15 @@ dependencies = [
  "vortex-tensor",
  "vortex-utils",
  "vortex-uuid",
+]
+
+[[package]]
+name = "vortex-hegel"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -12028,6 +12045,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-session",
 ]
 
@@ -12104,6 +12122,7 @@ dependencies = [
  "vortex-bench-support",
  "vortex-buffer",
  "vortex-error",
+ "vortex-hegel",
 ]
 
 [[package]]
@@ -12169,6 +12188,7 @@ dependencies = [
  "vortex-expr",
  "vortex-file",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-io",
  "vortex-json",
  "vortex-layout",
@@ -12262,6 +12282,7 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
@@ -12314,6 +12335,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -12375,6 +12397,7 @@ dependencies = [
  "vortex-expr",
  "vortex-file",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-io",
  "vortex-layout",
  "vortex-mask",
@@ -12443,6 +12466,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]
@@ -12470,6 +12494,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-edition",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "vortex-uuid",
@@ -12543,6 +12568,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
+ "vortex-hegel",
  "vortex-session",
  "vortex-temporal",
 ]

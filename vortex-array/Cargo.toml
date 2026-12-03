@@ -100,6 +100,7 @@ vortex-array = { path = ".", features = [
 vortex-bench-support = { workspace = true }
 # Path-only to avoid a publish cycle with vortex-functions -> vortex-array.
 vortex-functions = { path = "../vortex-functions" }
+vortex-hegel = { workspace = true }
 
 [[bench]]
 name = "array_drop"
