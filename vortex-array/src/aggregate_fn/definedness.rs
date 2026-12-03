@@ -1,46 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Definedness: which rows of a stored batch the logical column holds, and which of those an
-//! ancestor nulls out.
+//! Definedness masks tell an aggregate which stored values in a batch belong to the logical
+//! column that it should describe.
 //!
-//! Nested arrays store their children unmasked. An aggregate over a child must describe the
-//! logical column, not the stored values. Two cases are different:
+//! Vortex stores the children of nested arrays without applying their parents' nulls. When a
+//! writer computes statistics, such as zone maps, for a child column, it cannot simply aggregate
+//! the stored values, because some of them are not part of the column that a reader sees. This
+//! happens in two ways.
 //!
-//! - A nullable struct stores its own validity separately from its fields, so an outer null
-//!   shadows the field's value. That row is still in the logical field column, as a null:
+//! **Fields of a nullable struct.** A struct stores its validity separately from its fields. When
+//! a struct row is null, each field still stores some value in that row, but a reader sees null.
+//! Here the struct is null in row 1, where the field `s.a` stores `999`:
 //!
-//!   ```text
-//!   struct validity:  T     F     T     T
-//!   stored `s.a`:    10   999   null   20
-//!   logical `s.a`:   10   null  null   20     <- min=10, max=20, null_count=2
-//!   ```
+//! ```text
+//! row:              0      1      2      3
+//! struct validity:  valid  null   valid  valid
+//! stored `s.a`:     10     999    null   20
+//! logical `s.a`:    10     null   null   20
+//! ```
 //!
-//! - A list stores elements for its null lists too. Those elements are not in the logical
-//!   elements column at all. They are absent, not null:
+//! The statistics of `s.a` must be min 10, max 20 and null count 2. Aggregating the stored values
+//! instead gives max 999 and null count 1.
 //!
-//!   ```text
-//!   list validity:   T         F     T
-//!   stored lists:    [10, 11]  [20]  [30]
-//!   stored elements: 10  11  20  30
-//!   logical elements: 10  11      30          <- min=10, max=30, null_count=0
-//!   ```
+//! **Elements of a null list.** A list column stores the elements of all its lists in one flat
+//! child array, and a null list can still own elements there. Those elements are not part of the
+//! elements column at all: a reader never sees them, not even as nulls. Here the list in row 1 is
+//! null but owns the element `999`:
 //!
-//! A [`Definedness`] holds one mask for each case. *present* is false in the absent rows, and
-//! *defined* is false in the present rows that an ancestor nulls out. Writers pass it down with
-//! each stored chunk and never write it: it only tells aggregates which column to describe.
+//! ```text
+//! list validity:     valid     null   valid
+//! stored lists:      [10, 11]  [999]  [30]
+//! stored elements:   10  11  999  30
+//! logical elements:  10  11       30
+//! ```
 //!
-//! [`DynAccumulator::accumulate_defined`] gives each aggregate a [`DefinedBatch`]:
+//! The statistics of the elements must be min 10, max 30 and null count 0. Aggregating the stored
+//! elements gives max 999, and reading `999` as null instead gives null count 1.
 //!
-//! - The default reads the logical column, see [`Definedness::apply`]: it filters out the absent
-//!   rows and masks the undefined rows to null. Aggregates over the same rows share this column
-//!   and its cached statistics. Aggregates that use the default must keep the same partial and
-//!   result dtypes when the input becomes nullable.
+//! A [`Definedness`] describes both cases for one stored batch, with one mask for each (see its
+//! fields). Writers pass it to the aggregates along with each stored chunk. It is never written to
+//! the file.
+//!
+//! [`DynAccumulator::accumulate_defined`] passes it to each aggregate in a [`DefinedBatch`]. An
+//! aggregate can use it in three ways:
+//!
+//! - By default, the aggregate runs on the logical column that [`Definedness::apply`] builds: it
+//!   removes the stored rows that are not part of the column and replaces the rows hidden by a
+//!   null ancestor with nulls. Aggregates over the same batch share this column and its cached
+//!   statistics. Because the logical column can be nullable when the stored batch is not, an
+//!   aggregate that relies on the default must have the same partial and result dtypes for
+//!   nullable and non-nullable input.
 //! - An aggregate can override [`AggregateFnVTable::try_accumulate_defined`] to read the stored
-//!   batch with the masks and so avoid the copy, for example a sum that skips the rows that are
-//!   absent or undefined.
-//! - An aggregate that measures the stored batch, such as [`UncompressedSizeInBytes`], overrides
-//!   it to ignore the definedness.
+//!   batch and the masks directly, which avoids building the logical column. For example, a sum
+//!   can skip the rows that either mask excludes.
+//! - An aggregate that measures the stored data rather than the logical values, such as
+//!   [`UncompressedSizeInBytes`], overrides it to ignore the definedness.
 //!
 //! [`DynAccumulator::accumulate_defined`]: crate::aggregate_fn::DynAccumulator::accumulate_defined
 //! [`AggregateFnVTable::try_accumulate_defined`]: crate::aggregate_fn::AggregateFnVTable::try_accumulate_defined
@@ -66,10 +81,20 @@ use crate::match_each_integer_ptype;
 /// ancestor nulls out. See the [module documentation](self).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Definedness {
-    /// False in the rows that are absent from the logical column.
+    /// Whether each stored row is part of the logical column at all.
+    ///
+    /// False for the elements of a list that is null, either itself or because an ancestor is
+    /// null. Aggregates skip these rows entirely: they count neither as values nor as nulls. In the
+    /// list example in the [module documentation](self), `present` is `[T, T, F, T]`.
     present: Mask,
-    /// False in the present rows that are null in the logical column. True in every absent row,
-    /// so that a batch with no undefined rows has an all-true mask.
+    /// Whether each present row keeps its stored value in the logical column.
+    ///
+    /// False in the rows of a struct field where the struct or another ancestor is null.
+    /// Aggregates treat these rows as null, whatever value is stored in them. In the struct example
+    /// in the [module documentation](self), `defined` is `[T, F, T, T]`.
+    ///
+    /// Always true in the rows that are not present, so that a batch where no ancestor hides a row
+    /// has an all-true mask.
     defined: Mask,
 }
 

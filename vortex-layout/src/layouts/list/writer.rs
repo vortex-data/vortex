@@ -234,18 +234,20 @@ impl LayoutStrategy for ListLayoutStrategy {
 /// sub-streams, rebasing each chunk's local `offsets` to global `u64` positions so the single
 /// `offsets` child indexes into the concatenated `elements` child.
 ///
-/// The elements are written as they are stored, including the elements of null lists. Those
-/// elements are absent from the logical elements column, so the elements' definedness leaves them
-/// out (see [`Definedness::list_elements`]) and aggregates skip them:
+/// The elements are written as they are stored, including the elements of null lists. A reader
+/// never sees those elements, so the elements' definedness marks them as not present (see
+/// [`Definedness::list_elements`]) and aggregates skip them. Here the null list in row 1 owns the
+/// element `999`:
 ///
 /// ```text
-/// list validity:     [T,        F,     T   ]
-/// stored lists:      [[10, 11], [20],  [30]]
-/// stored elements:   [10, 11, 20, 30]
-/// present elements:  [T,  T,  F,  T ]    <- min=10, max=30, null_count=0
+/// list validity:     [valid,    null,   valid]
+/// stored lists:      [[10, 11], [999],  [30] ]
+/// stored elements:   [10, 11, 999, 30]
+/// present elements:  [T,  T,  F,   T ]
 /// ```
 ///
-/// Reading `20` as null instead would report `null_count = 1`.
+/// The elements' statistics are then min 10, max 30 and null count 0. Aggregating the stored
+/// elements would report max 999, and reading `999` as null would report null count 1.
 ///
 /// `first_chunk` establishes nonempty input; `stream` contains the remaining chunks.
 /// `validity_tx` is `Some` exactly when the list is nullable. Errors surface to the caller, which
