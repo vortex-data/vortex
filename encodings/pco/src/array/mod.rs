@@ -48,6 +48,7 @@ use vortex_array::vtable::child_to_validity;
 use vortex_array::vtable::validity_to_child;
 use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
+use vortex_buffer::ByteRepr;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -578,7 +579,7 @@ impl PcoData {
         ))
     }
 
-    fn decompress_values_typed<T: Number>(
+    fn decompress_values_typed<T: Number + ByteRepr>(
         &self,
         unsliced_validity: &Validity,
         ctx: &mut ExecutionCtx,

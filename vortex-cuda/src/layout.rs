@@ -674,7 +674,9 @@ mod tests {
         let codes = VarBinArray::from_bytes(vec![b"\xff!"]);
         Ok(FSST::try_new(
             codes.dtype().clone(),
-            Buffer::from_byte_buffer(symbols.into_byte_buffer()),
+            // SAFETY: `fsst::Symbol` is an 8-byte, 8-byte-aligned union over `[u8; 8]` and `u64`,
+            // so every `u64` bit pattern is a valid `Symbol`.
+            unsafe { symbols.transmute() },
             lengths,
             codes,
             PrimitiveArray::from_iter([1u32]).into_array(),
