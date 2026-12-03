@@ -539,3 +539,229 @@ fn test_stack_execute_parent_reattaches_slot_before_kernel(
     assert_arrays_eq!(output, expected, &mut ctx);
     Ok(())
 }
+
+#[derive(Clone, Debug)]
+struct BadExecuteData {
+    declared_dtype: DType,
+    declared_len: usize,
+    returned: ArrayRef,
+}
+
+impl Display for BadExecuteData {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("bad-execute")
+    }
+}
+
+impl ArrayHash for BadExecuteData {
+    fn array_hash<H: Hasher>(&self, state: &mut H, eq_mode: EqMode) {
+        self.returned.array_hash(state, eq_mode);
+    }
+}
+
+impl ArrayEq for BadExecuteData {
+    fn array_eq(&self, other: &Self, eq_mode: EqMode) -> bool {
+        self.declared_dtype == other.declared_dtype
+            && self.declared_len == other.declared_len
+            && self.returned.array_eq(&other.returned, eq_mode)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BadExecuteEncoding;
+
+impl ValidityVTable<BadExecuteEncoding> for BadExecuteEncoding {
+    fn validity(array: ArrayView<'_, BadExecuteEncoding>) -> VortexResult<Validity> {
+        Ok(Validity::from(array.dtype().nullability()))
+    }
+}
+
+impl VTable for BadExecuteEncoding {
+    type TypedArrayData = BadExecuteData;
+    type OperationsVTable = NotSupported;
+    type ValidityVTable = Self;
+
+    fn id(&self) -> ArrayId {
+        static ID: CachedId = CachedId::new("vortex.test.bad-execute-encoding");
+        *ID
+    }
+
+    fn validate(
+        &self,
+        data: &Self::TypedArrayData,
+        dtype: &DType,
+        len: usize,
+        slots: &[Option<ArrayRef>],
+    ) -> VortexResult<()> {
+        vortex_ensure_eq!(&data.declared_dtype, dtype);
+        vortex_ensure_eq!(data.declared_len, len);
+        vortex_ensure!(slots.is_empty(), "BadExecuteEncoding must not have slots");
+        Ok(())
+    }
+
+    fn nbuffers(_array: ArrayView<'_, Self>) -> usize {
+        0
+    }
+
+    fn buffer(_array: ArrayView<'_, Self>, idx: usize) -> BufferHandle {
+        vortex_panic!("BadExecuteEncoding buffer index {idx} out of bounds")
+    }
+
+    fn buffer_name(_array: ArrayView<'_, Self>, _idx: usize) -> Option<String> {
+        None
+    }
+
+    fn with_buffers(
+        &self,
+        array: ArrayView<'_, Self>,
+        buffers: &[BufferHandle],
+    ) -> VortexResult<ArrayParts<Self>> {
+        with_empty_buffers(self, array, buffers)
+    }
+
+    fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {
+        vortex_panic!("BadExecuteEncoding slot index {idx} out of bounds")
+    }
+
+    fn execute(array: Array<Self>, _ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
+        Ok(ExecutionResult::done(array.data().returned.clone()))
+    }
+}
+
+fn bad_execute_array(
+    declared_dtype: DType,
+    declared_len: usize,
+    returned: ArrayRef,
+) -> VortexResult<ArrayRef> {
+    Ok(Array::try_from_parts(ArrayParts::new(
+        BadExecuteEncoding,
+        declared_dtype.clone(),
+        declared_len,
+        BadExecuteData {
+            declared_dtype,
+            declared_len,
+            returned,
+        },
+        ArraySlots::new(),
+    ))?
+    .into_array())
+}
+
+#[test]
+fn executor_rejects_mismatched_dtype_and_len_from_execute() -> VortexResult<()> {
+    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let non_null_i32 = DType::from(crate::dtype::PType::I32);
+
+    let wrong_dtype = bad_execute_array(
+        non_null_i32.clone(),
+        2,
+        PrimitiveArray::from_option_iter([Some(1i32), Some(2)]).into_array(),
+    )?;
+    assert!(
+        wrong_dtype
+            .clone()
+            .execute_until::<AnyCanonical>(&mut ctx)
+            .is_err()
+    );
+    assert!(wrong_dtype.clone().execute::<ArrayRef>(&mut ctx).is_err());
+
+    let parent_with_wrong_dtype = Array::try_from_parts(ArrayParts::new(
+        TestParent,
+        non_null_i32.clone(),
+        2,
+        EmptyArrayData,
+        smallvec![Some(wrong_dtype)],
+    ))?
+    .into_array();
+    assert!(
+        parent_with_wrong_dtype
+            .clone()
+            .execute_until::<AnyCanonical>(&mut ctx)
+            .is_err()
+    );
+    assert!(
+        parent_with_wrong_dtype
+            .execute::<ArrayRef>(&mut ctx)
+            .is_err()
+    );
+
+    let wrong_len = bad_execute_array(
+        non_null_i32.clone(),
+        2,
+        PrimitiveArray::from_iter([1i32, 2, 3]).into_array(),
+    )?;
+    assert!(
+        wrong_len
+            .clone()
+            .execute_until::<AnyCanonical>(&mut ctx)
+            .is_err()
+    );
+    assert!(wrong_len.clone().execute::<ArrayRef>(&mut ctx).is_err());
+
+    let parent_with_wrong_len = Array::try_from_parts(ArrayParts::new(
+        TestParent,
+        non_null_i32,
+        2,
+        EmptyArrayData,
+        smallvec![Some(wrong_len)],
+    ))?
+    .into_array();
+    assert!(
+        parent_with_wrong_len
+            .execute_until::<AnyCanonical>(&mut ctx)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct MismatchedParentKernel {
+    replacement: ArrayRef,
+}
+
+impl ExecuteParentKernel<TestChild> for MismatchedParentKernel {
+    type Parent = TestParent;
+
+    fn execute_parent(
+        &self,
+        _array: ArrayView<'_, TestChild>,
+        _parent: <Self::Parent as Matcher>::Match<'_>,
+        _child_idx: usize,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        Ok(Some(self.replacement.clone()))
+    }
+}
+
+#[test]
+fn executor_rejects_mismatched_dtype_and_len_from_execute_parent() -> VortexResult<()> {
+    for replacement in [
+        PrimitiveArray::from_option_iter([Some(1i32), Some(2)]).into_array(),
+        PrimitiveArray::from_iter([1i32, 2, 3]).into_array(),
+    ] {
+        let session = VortexSession::empty().with::<ArraySession>();
+        session.kernels().register_execute_parent_kernel(
+            TestParent.id(),
+            TestChild,
+            MismatchedParentKernel { replacement },
+        );
+        let mut ctx = session.create_execution_ctx();
+        let child = test_child(PrimitiveArray::from_iter([1i32, 2]))?;
+        let parent = Array::try_from_parts(ArrayParts::new(
+            TestParent,
+            child.dtype().clone(),
+            child.len(),
+            EmptyArrayData,
+            smallvec![Some(child)],
+        ))?
+        .into_array();
+        assert!(
+            parent
+                .clone()
+                .execute_until::<AnyCanonical>(&mut ctx)
+                .is_err()
+        );
+        assert!(parent.execute::<ArrayRef>(&mut ctx).is_err());
+    }
+    Ok(())
+}
