@@ -78,7 +78,9 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 
+use arrow_schema::DataType;
 use arrow_schema::Field;
+use arrow_schema::Fields;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
 use datafusion_common::ColumnStatistics;
@@ -208,7 +210,8 @@ impl VortexDataSourceBuilder {
     ///
     /// [`Self::build`] checks extension identities and supported Arrow layouts before applying the
     /// initial projection. A schema cannot label a plain column as an extension or erase an existing
-    /// extension's identity.
+    /// extension's identity. Every field that the schema names, including struct children at any
+    /// depth, **must** exist in the source, because nothing fills a missing field with nulls.
     ///
     /// [`ArrowSession::to_arrow_schema`]: vortex_arrow::ArrowSession::to_arrow_schema
     pub fn with_arrow_schema(mut self, arrow_schema: SchemaRef) -> Self {
@@ -270,8 +273,13 @@ impl VortexDataSourceBuilder {
             Some(schema) => {
                 // Validate before projection can hide an incompatible column. Keep the supplied
                 // schema because each scan derives its own physical schema after projection.
-                calculate_physical_schema(self.data_source.dtype(), &schema, &self.session.arrow())
-                    .map_err(VortexError::external)?;
+                let physical_schema = calculate_physical_schema(
+                    self.data_source.dtype(),
+                    &schema,
+                    &self.session.arrow(),
+                )
+                .map_err(VortexError::external)?;
+                ensure_declared_fields_stored(schema.fields(), physical_schema.fields(), None)?;
 
                 schema
             }
@@ -356,6 +364,82 @@ impl VortexDataSourceBuilder {
             ordered: self.output_ordering.is_some(),
             target_parallelism: get_available_parallelism().unwrap_or(1),
         })
+    }
+}
+
+/// Check that the source stores every field in `declared`, the fields of the declared Arrow schema.
+///
+/// `stored` holds the matching fields of the physical schema, which [`calculate_physical_schema`]
+/// derives from the stored fields only, so it never reports a declared field that the source lacks.
+/// DataFusion plans against the declared schema, and this source has no adapter that fills a
+/// missing field with nulls, so reading such a field would fail during the scan.
+///
+/// `parent` is the dotted path of the containing field, or `None` for top-level columns.
+fn ensure_declared_fields_stored(
+    declared: &Fields,
+    stored: &Fields,
+    parent: Option<&str>,
+) -> VortexResult<()> {
+    for declared_field in declared {
+        let path = match parent {
+            Some(parent) => format!("{parent}.{}", declared_field.name()),
+            None => declared_field.name().clone(),
+        };
+        let Some((_, stored_field)) = stored.find(declared_field.name()) else {
+            let stored_names = stored
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            vortex_bail!(
+                "Arrow field {path} must be stored in the Vortex data source, got stored fields [{stored_names}]"
+            );
+        };
+
+        ensure_declared_children_stored(
+            declared_field.data_type(),
+            stored_field.data_type(),
+            &path,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Apply [`ensure_declared_fields_stored`] to the nested fields of `declared`, the declared type of
+/// the field at `path`.
+///
+/// Dictionary and run-end types keep their declared values in the physical schema, so the check
+/// does not look inside them.
+fn ensure_declared_children_stored(
+    declared: &DataType,
+    stored: &DataType,
+    path: &str,
+) -> VortexResult<()> {
+    match (declared, stored) {
+        (DataType::Struct(declared), DataType::Struct(stored)) => {
+            ensure_declared_fields_stored(declared, stored, Some(path))
+        }
+        (
+            DataType::List(declared)
+            | DataType::LargeList(declared)
+            | DataType::ListView(declared)
+            | DataType::LargeListView(declared)
+            | DataType::FixedSizeList(declared, _),
+            DataType::List(stored)
+            | DataType::LargeList(stored)
+            | DataType::ListView(stored)
+            | DataType::LargeListView(stored)
+            | DataType::FixedSizeList(stored, _),
+        )
+        | (DataType::Map(declared, _), DataType::Map(stored, _)) => {
+            ensure_declared_children_stored(
+                declared.data_type(),
+                stored.data_type(),
+                &format!("{path}.{}", declared.name()),
+            )
+        }
+        _ => Ok(()),
     }
 }
 

@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use anyhow::anyhow;
 use arrow_array::ArrayRef;
 use arrow_array::Int32Array;
+use arrow_array::ListArray;
 use arrow_array::RecordBatch;
 use arrow_array::StructArray;
 use arrow_array::cast::AsArray;
@@ -24,6 +25,7 @@ use datafusion::assert_batches_eq;
 use datafusion::prelude::SessionContext;
 use datafusion_common::Result as DFResult;
 use datafusion_common::ScalarValue;
+use datafusion_common::arrow::buffer::OffsetBuffer;
 use datafusion_common::arrow::compute::concat_batches;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::Precision;
@@ -735,6 +737,102 @@ async fn test_build_rejects_extension_column_over_plain() -> anyhow::Result<()> 
         ),
         "{error}"
     );
+
+    Ok(())
+}
+
+/// Nullable `Int32` fields with the given names.
+fn int_fields(names: &[&str]) -> Fields {
+    names
+        .iter()
+        .map(|name| Field::new(*name, DataType::Int32, true))
+        .collect()
+}
+
+/// The schema `{id, s: {struct_children}, l: [{element_children}], extra_columns}`.
+fn struct_and_list_schema(
+    struct_children: &[&str],
+    element_children: &[&str],
+    extra_columns: &[&str],
+) -> Schema {
+    let element_field =
+        Field::new_list_field(DataType::Struct(int_fields(element_children)), false);
+    let mut fields = vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("s", DataType::Struct(int_fields(struct_children)), false),
+        Field::new_list("l", element_field, false),
+    ];
+    fields.extend(
+        extra_columns
+            .iter()
+            .map(|name| Field::new(*name, DataType::Int32, true)),
+    );
+
+    Schema::new(fields)
+}
+
+/// The source has no adapter that fills a missing field with nulls, so the builder must reject a
+/// declared field that the source does not store, at any depth.
+#[rstest]
+#[case::matching(          &["a", "c"],      &["a"],      &[],        None)]
+#[case::column(            &["a", "c"],      &["a"],      &["extra"], Some("extra"))]
+#[case::struct_child(      &["a", "b", "c"], &["a"],      &[],        Some("s.b"))]
+#[case::list_element_child(&["a", "c"],      &["a", "b"], &[],        Some("l.item.b"))]
+#[tokio::test]
+async fn test_build_rejects_declared_fields_missing_from_source(
+    #[case] struct_children: &[&str],
+    #[case] element_children: &[&str],
+    #[case] extra_columns: &[&str],
+    #[case] unstored_path: Option<&str>,
+) -> anyhow::Result<()> {
+    let stored_schema = struct_and_list_schema(&["a", "c"], &["a"], &[]);
+    let stored_element_children = int_fields(&["a"]);
+    let element_field =
+        Field::new_list_field(DataType::Struct(stored_element_children.clone()), false);
+    let elements = StructArray::new(
+        stored_element_children,
+        vec![Arc::new(Int32Array::from(vec![5, 6]))],
+        None,
+    );
+    let batch = RecordBatch::try_new(
+        Arc::new(stored_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(StructArray::new(
+                int_fields(&["a", "c"]),
+                vec![
+                    Arc::new(Int32Array::from(vec![1, 2])),
+                    Arc::new(Int32Array::from(vec![3, 4])),
+                ],
+                None,
+            )),
+            Arc::new(ListArray::try_new(
+                Arc::new(element_field),
+                OffsetBuffer::from_lengths([1, 1]),
+                Arc::new(elements),
+                None,
+            )?),
+        ],
+    )?;
+    let session = VortexSession::default();
+    let data_source = data_source_from_batch(batch, &session).await?;
+
+    let declared_schema = struct_and_list_schema(struct_children, element_children, extra_columns);
+    let result = VortexDataSource::builder(data_source, session)
+        .with_arrow_schema(Arc::new(declared_schema))
+        .build()
+        .await;
+    match unstored_path {
+        None => {
+            result?;
+        }
+        Some(unstored_path) => {
+            let error = result.expect_err("the builder must reject an unstored declared field");
+            let expected =
+                format!("Arrow field {unstored_path} must be stored in the Vortex data source");
+            assert!(error.to_string().contains(&expected), "{error}");
+        }
+    }
 
     Ok(())
 }
