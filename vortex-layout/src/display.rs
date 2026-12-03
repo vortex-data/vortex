@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use futures::future::try_join_all;
 use termtree::Tree;
 use vortex_array::serde::SerializedArray;
 use vortex_error::VortexResult;
+use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::LayoutRef;
@@ -14,6 +16,8 @@ use crate::layouts::flat::Flat;
 use crate::layouts::flat::FlatLayout;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
+use crate::session::LayoutSession;
+use crate::session::LayoutSessionExt;
 
 /// Display the layout as a tree, fetching segment sizes from the segment source.
 ///
@@ -46,6 +50,7 @@ pub(super) async fn display_tree_with_segment_sizes(
         layout,
         segment_buffer_sizes: Some(segment_buffer_sizes),
         verbose: true,
+        session: None,
     })
 }
 
@@ -112,7 +117,12 @@ pub struct DisplayLayoutTree {
     layout: LayoutRef,
     segment_buffer_sizes: Option<HashMap<SegmentId, Vec<usize>>>,
     verbose: bool,
+    session: Option<VortexSession>,
 }
+
+/// A session that holds only the built-in layout plugins.
+static BUILTIN_SESSION: LazyLock<VortexSession> =
+    LazyLock::new(|| VortexSession::empty().with::<LayoutSession>());
 
 impl DisplayLayoutTree {
     /// Create a new display tree without pre-fetched segment buffer sizes.
@@ -121,7 +131,30 @@ impl DisplayLayoutTree {
             layout,
             segment_buffer_sizes: None,
             verbose,
+            session: None,
         }
+    }
+
+    /// Measure each node's metadata with the layout plugins of `session`.
+    ///
+    /// Without a session, only the built-in plugins are used, so the verbose tree shows no
+    /// metadata size for a layout that another crate defines.
+    pub fn with_session(mut self, session: &VortexSession) -> Self {
+        self.session = Some(session.clone());
+        self
+    }
+
+    /// The size of the metadata that `layout` is written with, or `None` if the session has no
+    /// plugin that writes it.
+    ///
+    /// A layout holds no wire metadata of its own, so the tree display asks the plugin for it.
+    fn metadata_len(&self, layout: &LayoutRef) -> Option<usize> {
+        self.session
+            .as_ref()
+            .unwrap_or(&BUILTIN_SESSION)
+            .layout_serialize(layout.as_ref())
+            .ok()
+            .map(|serialization| serialization.metadata.len())
     }
 
     fn make_tree(&self, layout: LayoutRef) -> VortexResult<Tree<String>> {
@@ -139,9 +172,8 @@ impl DisplayLayoutTree {
 
         // Add metadata and row count if verbose
         if self.verbose {
-            let metadata = layout.metadata();
-            if !metadata.is_empty() {
-                node_parts.push(format!("metadata: {} bytes", metadata.len()));
+            if let Some(metadata_len) = self.metadata_len(&layout).filter(|&len| len > 0) {
+                node_parts.push(format!("metadata: {metadata_len} bytes"));
             }
             node_parts.push(format!("rows: {}", layout.row_count()));
         }

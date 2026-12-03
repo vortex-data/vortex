@@ -4,13 +4,13 @@
 //! An experimental structural layout for list-typed columns.
 
 mod expr;
+mod plugin;
 mod reader;
 pub mod writer;
 
 use std::sync::Arc;
 
 use reader::ListReader;
-use vortex_array::ProstMetadata;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -26,7 +26,6 @@ use vortex_session::registry::CachedId;
 
 use crate::Layout;
 use crate::LayoutChildType;
-use crate::LayoutDeserializeArgs;
 use crate::LayoutId;
 use crate::LayoutParts;
 use crate::LayoutReaderContext;
@@ -66,60 +65,10 @@ pub type ListLayout = Layout<List>;
 
 impl VTable for List {
     type LayoutData = ListData;
-    type Metadata = ProstMetadata<ListLayoutMetadata>;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.list");
         *ID
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        ProstMetadata(ListLayoutMetadata::new(layout.offsets_ptype))
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &ListLayoutMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        let offsets_ptype = metadata.get_offsets_ptype()?;
-        let elements_dtype = args
-            .dtype
-            .as_list_element_opt()
-            .ok_or_else(|| vortex_err!("ListLayout requires a List dtype, got {}", args.dtype))?;
-        // Trailing children are reserved for ones that readers may ignore; see `ListLayoutMetadata`.
-        let required_children = ListLayout::required_children(args.dtype);
-        vortex_ensure!(
-            args.children.nchildren() >= required_children,
-            "ListLayout of dtype {} expects at least {required_children} children, got {}",
-            args.dtype,
-            args.children.nchildren()
-        );
-        args.children.child(ELEMENTS_CHILD_INDEX, elements_dtype)?;
-        let offsets_dtype = DType::Primitive(offsets_ptype, Nullability::NonNullable);
-        let offsets = args.children.child(OFFSETS_CHILD_INDEX, &offsets_dtype)?;
-        let offsets_row_count = args.row_count.checked_add(1).ok_or_else(|| {
-            vortex_err!(
-                "ListLayout row count {} overflows its offsets row count",
-                args.row_count
-            )
-        })?;
-        vortex_ensure_eq!(
-            offsets.row_count(),
-            offsets_row_count,
-            "List offsets must have one more row than the list"
-        );
-        if args.dtype.is_nullable() {
-            let validity = args
-                .children
-                .child(VALIDITY_CHILD_INDEX, &DType::Bool(Nullability::NonNullable))?;
-            vortex_ensure_eq!(
-                validity.row_count(),
-                args.row_count,
-                "List validity row count does not match parent"
-            );
-        }
-        Ok(ListData { offsets_ptype })
     }
 
     fn nslots(_layout: &Layout<Self>) -> usize {
@@ -481,7 +430,7 @@ mod tests {
             &session,
             written.dtype(),
             written.row_count(),
-            &written.metadata(),
+            &LayoutPlugin::serialize(&List, written.as_ref(), &session)?.metadata,
             written.children()?,
         )?;
         assert_eq!(layout.nchildren(), written.nchildren());
@@ -514,7 +463,7 @@ mod tests {
             &session,
             written.dtype(),
             written.row_count(),
-            &written.metadata(),
+            &LayoutPlugin::serialize(&List, written.as_ref(), &session)?.metadata,
             children,
         )?;
         assert_eq!(layout.nchildren(), required_children + 1);
