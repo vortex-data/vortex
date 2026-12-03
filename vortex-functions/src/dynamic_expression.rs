@@ -21,6 +21,7 @@ use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::expr::BoundExpression;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -95,6 +96,16 @@ impl ScalarFnVTable for DynamicExpression {
     fn return_dtype(&self, _options: &Self::Options, _arg_dtypes: &[DType]) -> VortexResult<DType> {
         // The predicate can change, so the dtype must cover every predicate of the source.
         Ok(DType::Bool(Nullability::Nullable))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        _args: &[DType],
+    ) -> bool {
+        // The predicate is supplied dynamically at execution time.
+        true
     }
 
     fn execute(

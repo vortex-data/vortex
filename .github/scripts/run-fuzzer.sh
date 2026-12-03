@@ -70,7 +70,7 @@ start_fuzzer() {
 # Fuzzer occasionally generates slow inputs (>10s execution for each).
 # Retain them in corpus but don't count in MAX_ERRORS.
 failing_inputs() {
-  find "$ARTIFACTS" -type f ! -name "slow-unit-*"
+  find "$ARTIFACTS" -type f \( -name "crash-*" -o -name "leak-*" -o -name "timeout-*" -o -name "oom-*" \)
 }
 
 MAX_ERRORS=20
@@ -81,7 +81,8 @@ if [ "${SEED_MERGE_TIMEOUT:-0}" -gt 0 ]; then
   if kill -0 "$FUZZ_PID" 2>/dev/null && ! grep -q "starting to fuzz" fuzz_output.log; then
     echo "Corpus processing timeout. Restarting without processing the corpus"
     kill -KILL -- "-$FUZZ_PID" || true
-    start_fuzzer "$((MAX_TIME - SEED_MERGE_TIMEOUT))" -keep_seed=1
+    RESTART_BUDGET=$((MAX_TIME - SEED_MERGE_TIMEOUT > 60 ? MAX_TIME - SEED_MERGE_TIMEOUT : 60))
+    start_fuzzer "$RESTART_BUDGET" -keep_seed=1
   fi
 fi
 

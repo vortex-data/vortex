@@ -34,6 +34,7 @@ pub use rle::*;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -58,15 +59,14 @@ use vortex_aggregates::is_sorted::IsSorted;
 use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-use vortex_array::session::ArraySessionExt;
 use vortex_session::VortexSession;
 
 /// Initialize fastlanes encodings in the given session.
 pub fn initialize(session: &VortexSession) {
-    session.arrays().register(BitPackedPlugin);
-    session.arrays().register(Delta);
-    session.arrays().register(FoRPlugin);
-    session.arrays().register(RLE);
+    session.register_array(BitPackedPlugin, BitPacked);
+    session.register_array(Delta, Delta);
+    session.register_array(FoRPlugin, FoR);
+    session.register_array(RLE, RLE);
     bitpacking::initialize(session);
     delta::initialize(session);
     for_::initialize(session);

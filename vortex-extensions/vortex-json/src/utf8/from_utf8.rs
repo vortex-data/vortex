@@ -17,6 +17,7 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtDTypeRef;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::require_input;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
@@ -102,6 +103,10 @@ impl ScalarFnVTable for Utf8ToJson {
 
     fn return_dtype(&self, _: &Self::Options, inputs: &[DType]) -> VortexResult<DType> {
         utf8_to_json_dtype(&inputs[0]).map(DType::Extension)
+    }
+
+    fn supports(&self, _: SupportsFn<'_>, _: &Self::Options, args: &[DType]) -> bool {
+        matches!(args, [DType::Utf8(_)])
     }
 
     fn execute(

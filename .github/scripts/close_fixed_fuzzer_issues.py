@@ -19,6 +19,9 @@ import zipfile
 from dataclasses import dataclass
 
 CLEANUP_MARKER = "Auto-checked by weekly fuzzer issue cleanup"
+FUZZ_BINARIES_DIR = "fuzz-binaries"
+BUILD_FUZZERS_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build-fuzzers.sh")
+_HTTP_GONE_RE = re.compile(r"\bHTTP(?:/\d+(?:\.\d+)?)?\s+(?:404|410)\b")
 
 
 @dataclass
@@ -134,12 +137,60 @@ def download_artifact(
             text=True,
         )
     if result.returncode != 0:
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
         return result.stderr.strip()
 
-    with zipfile.ZipFile(zip_path) as archive:
-        archive.extractall(dest)
-    os.remove(zip_path)
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            archive.extractall(dest)
+    except zipfile.BadZipFile as exc:
+        return f"corrupt zip archive: {exc}"
+    finally:
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
     return None
+
+
+def _is_http_gone(result: subprocess.CompletedProcess) -> bool:
+    combined = f"{result.stderr or ''}\n{result.stdout or ''}"
+    return _HTTP_GONE_RE.search(combined) is not None
+
+
+def is_artifact_unavailable(
+    repo: str, run_id: str, artifact_id: str | None, artifact_name: str
+) -> bool:
+    """Return True only when GitHub confirms the artifact is expired or deleted (404/410)."""
+    if artifact_id:
+        result = run(
+            ["gh", "api", f"repos/{repo}/actions/artifacts/{artifact_id}"],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            return _is_http_gone(result)
+        try:
+            payload = json.loads(result.stdout or "{}")
+        except json.JSONDecodeError:
+            return False
+        return payload.get("expired") is True
+
+    result = run(
+        ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/artifacts"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return _is_http_gone(result)
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except json.JSONDecodeError:
+        return False
+    artifacts = payload.get("artifacts")
+    if not isinstance(artifacts, list):
+        return False
+    matching = [a for a in artifacts if isinstance(a, dict) and a.get("name") == artifact_name]
+    return not matching or all(a.get("expired") is True for a in matching)
 
 
 def has_cleanup_comment(repo: str, issue_number: int) -> bool:
@@ -149,8 +200,8 @@ def has_cleanup_comment(repo: str, issue_number: int) -> bool:
             "gh",
             "api",
             f"repos/{repo}/issues/{issue_number}/comments",
-            "--jq",
-            f'[.[] | select(.body | contains("{CLEANUP_MARKER}"))] | length',
+            "--paginate",
+            "--slurp",
         ],
         capture_output=True,
         text=True,
@@ -158,9 +209,15 @@ def has_cleanup_comment(repo: str, issue_number: int) -> bool:
     if result.returncode != 0:
         return False
     try:
-        return int(result.stdout.strip()) > 0
-    except ValueError:
+        pages = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError:
         return False
+    for item in pages:
+        comments = item if isinstance(item, list) else [item]
+        for comment in comments:
+            if isinstance(comment, dict) and CLEANUP_MARKER in (comment.get("body") or ""):
+                return True
+    return False
 
 
 def close_artifact_unavailable(repo: str, issue_number: int, dry_run: bool) -> None:
@@ -210,28 +267,48 @@ def close_issue_as_fixed(repo: str, issue_number: int, dry_run: bool) -> None:
     )
 
 
+def parse_extra_env(extra_env: str) -> dict[str, str]:
+    """Parse space-separated KEY=VALUE assignments into a dict."""
+    parsed: dict[str, str] = {}
+    for assignment in extra_env.split():
+        if "=" not in assignment:
+            raise ValueError(f"Invalid EXTRA_ENV entry (expected KEY=VALUE): {assignment!r}")
+        key, value = assignment.split("=", 1)
+        parsed[key] = value
+    return parsed
+
+
 def build_fuzz_target(target: str, features: str = "") -> bool:
-    """Build the fuzz target once. Returns True on success."""
+    """Build the fuzz target once with AddressSanitizer and debug assertions."""
     print(f"\nBuilding fuzz target: {target}")
     env = os.environ.copy()
-    toolchain = env.get("NIGHTLY_TOOLCHAIN", "nightly")
-    cmd = ["cargo", f"+{toolchain}", "fuzz", "build", "--dev", "--sanitizer=none"]
+    env["NIGHTLY_TOOLCHAIN"] = env.get("NIGHTLY_TOOLCHAIN", "nightly")
+    env["FUZZ_TARGET"] = target
     if features:
-        cmd.extend(["--features", features])
-    cmd.append(target)
-    result = run(cmd, env=env)
+        env["EXTRA_FEATURES"] = features
+    else:
+        env.pop("EXTRA_FEATURES", None)
+    result = run([BUILD_FUZZERS_SCRIPT], env=env)
     return result.returncode == 0
 
 
-def retest_crash(target: str, crash_path: str, features: str = "", timeout_secs: int = 120) -> str:
+def retest_crash(
+    target: str,
+    crash_path: str,
+    features: str = "",
+    extra_env: str = "",
+    timeout_secs: int = 120,
+) -> str:
     """Run the fuzz target with the crash file. Returns 'fixed', 'reproduces', or 'timeout'."""
+    del features
     env = os.environ.copy()
-    toolchain = env.get("NIGHTLY_TOOLCHAIN", "nightly")
+    env.setdefault("RUST_BACKTRACE", "1")
+    effective_extra_env = extra_env if extra_env else env.get("EXTRA_ENV", "")
+    if effective_extra_env:
+        env.update(parse_extra_env(effective_extra_env))
     rss_limit_mb = 2048 if os.path.basename(crash_path).startswith("oom-") else 0
-    cmd = ["cargo", f"+{toolchain}", "fuzz", "run", "--dev", "--sanitizer=none"]
-    if features:
-        cmd.extend(["--features", features])
-    cmd.extend([target, crash_path, "--", "-runs=1", f"-rss_limit_mb={rss_limit_mb}"])
+    binary = os.path.join(FUZZ_BINARIES_DIR, target)
+    cmd = [binary, crash_path, "-runs=1", f"-rss_limit_mb={rss_limit_mb}"]
     try:
         result = run(
             cmd,
@@ -240,8 +317,7 @@ def retest_crash(target: str, crash_path: str, features: str = "", timeout_secs:
         )
         if result.returncode == 0:
             return "fixed"
-        else:
-            return "reproduces"
+        return "reproduces"
     except subprocess.TimeoutExpired:
         return "timeout"
 
@@ -264,6 +340,11 @@ def main() -> None:
         "--features",
         default="",
         help="Extra Cargo features to enable when building and running the target (e.g., cuda).",
+    )
+    parser.add_argument(
+        "--extra-env",
+        default=os.environ.get("EXTRA_ENV", ""),
+        help="Space-separated KEY=VALUE environment pairs for crash execution.",
     )
     parser.add_argument(
         "--dry-run",
@@ -331,22 +412,28 @@ def main() -> None:
             continue
 
         # Download artifact into a temp directory
+        artifact_id = extract_artifact_id(issue.artifact_url)
+        artifact_name = f"{args.target}-crash-artifacts"
         with tempfile.TemporaryDirectory() as tmpdir:
             dl_error = download_artifact(
                 args.repo,
                 run_id,
-                extract_artifact_id(issue.artifact_url),
-                f"{args.target}-crash-artifacts",
+                artifact_id,
+                artifact_name,
                 tmpdir,
             )
 
             if dl_error is not None:
                 print(f"  Artifact download failed: {dl_error}")
-                if not has_cleanup_comment(args.repo, issue.number):
-                    close_artifact_unavailable(args.repo, issue.number, args.dry_run)
+                if is_artifact_unavailable(args.repo, run_id, artifact_id, artifact_name):
+                    if not has_cleanup_comment(args.repo, issue.number):
+                        close_artifact_unavailable(args.repo, issue.number, args.dry_run)
+                    else:
+                        print("  Already commented about artifact unavailability, skipping")
+                    summary["artifact_unavailable"].append(issue.number)
                 else:
-                    print("  Already commented about artifact unavailability, skipping")
-                summary["artifact_unavailable"].append(issue.number)
+                    print("  Artifact is not confirmed unavailable; skipping transient failure")
+                    summary["error"].append(issue.number)
                 continue
 
             # Locate crash file
@@ -361,7 +448,12 @@ def main() -> None:
 
             # Retest
             print(f"  Retesting crash file: {issue.crash_file}")
-            result = retest_crash(args.target, crash_path, features=args.features)
+            result = retest_crash(
+                args.target,
+                crash_path,
+                features=args.features,
+                extra_env=args.extra_env,
+            )
 
             if result == "fixed":
                 print("  Crash NO LONGER reproduces — closing issue")

@@ -15,6 +15,7 @@ use vortex_array::arrays::Extension;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -152,6 +153,16 @@ impl ScalarFnVTable for JsonToVariant {
         );
 
         Ok(DType::Variant(input_dtype.nullability()))
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        _args: &[DType],
+    ) -> bool {
+        // Registered Variant execute-parent kernels declare support.
+        false
     }
 
     fn execute(

@@ -32,7 +32,7 @@ use vortex_aggregates::sum::Sum;
 use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-use vortex_array::session::ArraySessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
 
 use crate::decimal_byte_parts::compute::aggregate::DecimalBytePartsAggregateKernel;
@@ -45,7 +45,7 @@ pub use decimal_byte_parts::*;
 pub fn initialize(session: &VortexSession) {
     // One plugin owns both serialized formats: registering it reads either ID and writes the
     // one that fits the array. Which of them a writer may emit is decided by its editions.
-    session.arrays().register(DecimalBytePartsPlugin);
+    session.register_array(DecimalBytePartsPlugin, DecimalByteParts);
     compute::kernel::initialize(session);
 
     for aggregate_id in [MinMax.id(), Min.id(), Max.id(), IsSorted.id(), Sum.id()] {

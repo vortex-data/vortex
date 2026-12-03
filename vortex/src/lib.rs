@@ -431,6 +431,8 @@ impl VortexSessionDefault for VortexSession {
         vortex_expr::initialize(&session);
         vortex_aggregates::initialize(&session);
         vortex_functions::initialize(&session);
+        vortex_layout::initialize(&session);
+        vortex_scan::initialize(&session);
         vortex_temporal::initialize(&session);
         #[cfg(feature = "parquet-variant")]
         vortex_parquet_variant::initialize(&session);
