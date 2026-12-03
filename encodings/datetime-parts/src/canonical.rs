@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::hint::black_box;
 use std::mem::MaybeUninit;
 
 use num_traits::AsPrimitive;
@@ -16,10 +17,6 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::match_each_integer_ptype;
 use vortex_buffer::BufferMut;
-use vortex_compute::lane_kernels::IndexedSource;
-use vortex_compute::lane_kernels::IndexedSourceExt;
-use vortex_compute::lane_kernels::LaneZip;
-use vortex_compute::lane_kernels::Repeat;
 use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
@@ -68,36 +65,16 @@ pub fn decode_to_temporal(
 
     match_each_integer_ptype!(days.ptype(), |D| {
         let days = days.as_slice::<D>();
-        match (&seconds, &subseconds) {
-            (TimePart::Constant(seconds), TimePart::Constant(subseconds)) => combine_parts(
-                days,
-                Repeat::new(*seconds, len),
-                Repeat::new(*subseconds, len),
-                divisor,
-                out,
-            ),
-            (TimePart::Constant(seconds), TimePart::Values(subseconds)) => combine_parts(
-                days,
-                Repeat::new(*seconds, len),
-                subseconds.as_slice::<i32>(),
-                divisor,
-                out,
-            ),
-            (TimePart::Values(seconds), TimePart::Constant(subseconds)) => combine_parts(
-                days,
-                seconds.as_slice::<i32>(),
-                Repeat::new(*subseconds, len),
-                divisor,
-                out,
-            ),
-            (TimePart::Values(seconds), TimePart::Values(subseconds)) => combine_parts(
-                days,
-                seconds.as_slice::<i32>(),
-                subseconds.as_slice::<i32>(),
-                divisor,
-                out,
-            ),
-        }
+        let (sec_slice, const_sec) = match &seconds {
+            TimePart::Constant(s) => (None, *s),
+            TimePart::Values(s) => (Some(s.as_slice::<i32>()), 0),
+        };
+        let (sub_slice, const_sub) = match &subseconds {
+            TimePart::Constant(u) => (None, *u),
+            TimePart::Values(u) => (Some(u.as_slice::<i32>()), 0),
+        };
+        let base_offset = const_sec.wrapping_mul(divisor).wrapping_add(const_sub);
+        combine_parts_opt(days, sec_slice, sub_slice, base_offset, divisor, out);
     });
     // SAFETY: `combine_parts` writes every lane of `out`, which spans exactly `len` items.
     unsafe { values.set_len(len) };
@@ -138,27 +115,478 @@ impl TimePart {
     }
 }
 
-/// Writes `days * 86_400 * divisor + seconds * divisor + subseconds` for every lane of `out`.
-pub(crate) fn combine_parts<D, S, U>(
+/// Combines `days` with optional `i32` `seconds` and `subseconds` columns and a pre-folded
+/// `base_offset = const_seconds * divisor + const_subseconds`.
+pub(crate) trait DayScale: Copy + AsPrimitive<i64> {
+    fn combine_into(
+        days: &[Self],
+        seconds: Option<&[i32]>,
+        subseconds: Option<&[i32]>,
+        base_offset: i64,
+        divisor: i64,
+        out: &mut [MaybeUninit<i64>],
+    );
+
+    fn combine_in_place(
+        _values: &mut [i64],
+        _seconds: Option<&[i32]>,
+        _subseconds: Option<&[i32]>,
+        _base_offset: i64,
+        _divisor: i64,
+    ) -> bool {
+        false
+    }
+}
+
+macro_rules! dispatch_bools {
+    (($b0:expr, $b1:expr, $b2:expr), | $c0:ident, $c1:ident, $c2:ident | $body:expr) => {
+        match ($b0, $b1, $b2) {
+            (true, true, true) => {
+                const $c0: bool = true;
+                const $c1: bool = true;
+                const $c2: bool = true;
+                $body
+            }
+            (true, true, false) => {
+                const $c0: bool = true;
+                const $c1: bool = true;
+                const $c2: bool = false;
+                $body
+            }
+            (true, false, true) => {
+                const $c0: bool = true;
+                const $c1: bool = false;
+                const $c2: bool = true;
+                $body
+            }
+            (true, false, false) => {
+                const $c0: bool = true;
+                const $c1: bool = false;
+                const $c2: bool = false;
+                $body
+            }
+            (false, true, true) => {
+                const $c0: bool = false;
+                const $c1: bool = true;
+                const $c2: bool = true;
+                $body
+            }
+            (false, true, false) => {
+                const $c0: bool = false;
+                const $c1: bool = true;
+                const $c2: bool = false;
+                $body
+            }
+            (false, false, true) => {
+                const $c0: bool = false;
+                const $c1: bool = false;
+                const $c2: bool = true;
+                $body
+            }
+            (false, false, false) => {
+                const $c0: bool = false;
+                const $c1: bool = false;
+                const $c2: bool = false;
+                $body
+            }
+        }
+    };
+}
+
+/// Decomposes `day * day_scale` into 32-bit limbs (`i32 x i32 -> i64` low + `u32 x u32 -> u32 << 32`
+/// high) and keeps the invariant limb scalars opaque outside the loop so LLVM does not re-fold them
+/// into a 64-bit multiply, allowing clean 4-wide NEON (`smlal`/`mul` + widening shift) and AVX2
+/// (`vpmuldq`) auto-vectorization without target-specific intrinsics.
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+fn combine_signed32_loop<
+    D: Copy + Into<i32>,
+    const S_HI_ZERO: bool,
+    const HAS_SEC: bool,
+    const HAS_SUB: bool,
+>(
     days: &[D],
-    seconds: S,
-    subseconds: U,
+    secs: &[i32],
+    subs: &[i32],
+    base_offset: i64,
+    s_lo: i32,
+    s_hi: u32,
+    div32: i32,
+    out: &mut [MaybeUninit<i64>],
+) {
+    let n = days.len();
+    assert_eq!(out.len(), n);
+    if HAS_SEC {
+        assert_eq!(secs.len(), n);
+    }
+    if HAS_SUB {
+        assert_eq!(subs.len(), n);
+    }
+    for i in 0..n {
+        let day: i32 = days[i].into();
+        let mut acc = base_offset.wrapping_add(i64::from(day) * i64::from(s_lo));
+        if !S_HI_ZERO {
+            let hi = (u64::from(day.cast_unsigned().wrapping_mul(s_hi)) << 32).cast_signed();
+            acc = acc.wrapping_add(hi);
+        }
+        if HAS_SEC {
+            acc = acc.wrapping_add(i64::from(secs[i]) * i64::from(div32));
+        }
+        if HAS_SUB {
+            acc = acc.wrapping_add(i64::from(subs[i]));
+        }
+        out[i].write(acc);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn combine_signed32<D: Copy + Into<i32>>(
+    days: &[D],
+    seconds: Option<&[i32]>,
+    subseconds: Option<&[i32]>,
+    base_offset: i64,
     divisor: i64,
     out: &mut [MaybeUninit<i64>],
-) where
-    D: Copy + AsPrimitive<i64>,
-    S: IndexedSource,
-    S::Item: AsPrimitive<i64>,
-    U: IndexedSource,
-    U::Item: AsPrimitive<i64>,
-{
+) {
     let day_scale = SECONDS_PER_DAY * divisor;
-    LaneZip::new(LaneZip::new(days, seconds), subseconds).map_into(
-        out,
-        |((day, second), subsecond)| {
-            day.as_() * day_scale + second.as_() * divisor + subsecond.as_()
-        },
+    let raw_lo = day_scale as i32;
+    let raw_hi = (day_scale.wrapping_sub(i64::from(raw_lo)) >> 32) as u32;
+    let s_lo = black_box(raw_lo);
+    let s_hi = black_box(raw_hi);
+    let div32 = black_box(divisor as i32);
+    let secs = seconds.unwrap_or(&[]);
+    let subs = subseconds.unwrap_or(&[]);
+    dispatch_bools!(
+        (raw_hi == 0, seconds.is_some(), subseconds.is_some()),
+        |S_HI_ZERO, HAS_SEC, HAS_SUB| {
+            combine_signed32_loop::<D, S_HI_ZERO, HAS_SEC, HAS_SUB>(
+                days,
+                secs,
+                subs,
+                base_offset,
+                s_lo,
+                s_hi,
+                div32,
+                out,
+            );
+        }
     );
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+fn combine_u32_loop<const S_HI_ZERO: bool, const HAS_SEC: bool, const HAS_SUB: bool>(
+    days: &[u32],
+    secs: &[i32],
+    subs: &[i32],
+    base_offset: i64,
+    s_lo: u32,
+    s_hi: u32,
+    div32: i32,
+    out: &mut [MaybeUninit<i64>],
+) {
+    let n = days.len();
+    assert_eq!(out.len(), n);
+    if HAS_SEC {
+        assert_eq!(secs.len(), n);
+    }
+    if HAS_SUB {
+        assert_eq!(subs.len(), n);
+    }
+    let base_u = base_offset.cast_unsigned();
+    for i in 0..n {
+        let day = days[i];
+        let mut acc_u = base_u.wrapping_add(u64::from(day) * u64::from(s_lo));
+        if !S_HI_ZERO {
+            acc_u = acc_u.wrapping_add(u64::from(day.wrapping_mul(s_hi)) << 32);
+        }
+        let mut acc = acc_u.cast_signed();
+        if HAS_SEC {
+            acc = acc.wrapping_add(i64::from(secs[i]) * i64::from(div32));
+        }
+        if HAS_SUB {
+            acc = acc.wrapping_add(i64::from(subs[i]));
+        }
+        out[i].write(acc);
+    }
+}
+
+/// Decomposes 64-bit `day * day_scale` (mod `2^64`) into 32-bit limbs (`u32 x u32 -> u64` low plus
+/// `u32 x u32 -> u32 << 32` cross terms) so LLVM auto-vectorizes 4 `i64`/`u64` lanes per iteration
+/// using `uzp1`/`uzp2` + `mul`/`mla` + `umlal` + `smlal` without scalarizing 64-bit multiplies.
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+fn combine_wide64_loop<
+    D: Copy + AsPrimitive<u64>,
+    const S_HI_ZERO: bool,
+    const HAS_SEC: bool,
+    const HAS_SUB: bool,
+>(
+    days: &[D],
+    secs: &[i32],
+    subs: &[i32],
+    base_offset: i64,
+    s_lo: u32,
+    s_hi: u32,
+    div32: i32,
+    out: &mut [MaybeUninit<i64>],
+) {
+    let n = days.len();
+    assert_eq!(out.len(), n);
+    if HAS_SEC {
+        assert_eq!(secs.len(), n);
+    }
+    if HAS_SUB {
+        assert_eq!(subs.len(), n);
+    }
+    let base_u = base_offset.cast_unsigned();
+    for i in 0..n {
+        let day: u64 = days[i].as_();
+        let d_lo = day as u32;
+        let d_hi = (day >> 32) as u32;
+        let cross = if S_HI_ZERO {
+            d_hi.wrapping_mul(s_lo)
+        } else {
+            d_hi.wrapping_mul(s_lo)
+                .wrapping_add(d_lo.wrapping_mul(s_hi))
+        };
+        let lo_prod = u64::from(d_lo) * u64::from(s_lo);
+        let mut acc = base_u
+            .wrapping_add(lo_prod)
+            .wrapping_add(u64::from(cross) << 32)
+            .cast_signed();
+        if HAS_SEC {
+            acc = acc.wrapping_add(i64::from(secs[i]) * i64::from(div32));
+        }
+        if HAS_SUB {
+            acc = acc.wrapping_add(i64::from(subs[i]));
+        }
+        out[i].write(acc);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn combine_wide64<D: Copy + AsPrimitive<u64>>(
+    days: &[D],
+    seconds: Option<&[i32]>,
+    subseconds: Option<&[i32]>,
+    base_offset: i64,
+    divisor: i64,
+    out: &mut [MaybeUninit<i64>],
+) {
+    let day_scale = (SECONDS_PER_DAY * divisor).cast_unsigned();
+    let raw_lo = day_scale as u32;
+    let raw_hi = (day_scale >> 32) as u32;
+    let s_lo = black_box(raw_lo);
+    let s_hi = black_box(raw_hi);
+    let div32 = black_box(divisor as i32);
+    let secs = seconds.unwrap_or(&[]);
+    let subs = subseconds.unwrap_or(&[]);
+    dispatch_bools!(
+        (raw_hi == 0, seconds.is_some(), subseconds.is_some()),
+        |S_HI_ZERO, HAS_SEC, HAS_SUB| {
+            combine_wide64_loop::<D, S_HI_ZERO, HAS_SEC, HAS_SUB>(
+                days,
+                secs,
+                subs,
+                base_offset,
+                s_lo,
+                s_hi,
+                div32,
+                out,
+            );
+        }
+    );
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn combine_i64_in_place_loop<const S_HI_ZERO: bool, const HAS_SEC: bool, const HAS_SUB: bool>(
+    values: &mut [i64],
+    secs: &[i32],
+    subs: &[i32],
+    base_offset: i64,
+    s_lo: u32,
+    s_hi: u32,
+    div32: i32,
+) {
+    let n = values.len();
+    if HAS_SEC {
+        assert_eq!(secs.len(), n);
+    }
+    if HAS_SUB {
+        assert_eq!(subs.len(), n);
+    }
+    let base_u = base_offset.cast_unsigned();
+    for i in 0..n {
+        let day = values[i].cast_unsigned();
+        let d_lo = day as u32;
+        let d_hi = (day >> 32) as u32;
+        let cross = if S_HI_ZERO {
+            d_hi.wrapping_mul(s_lo)
+        } else {
+            d_hi.wrapping_mul(s_lo)
+                .wrapping_add(d_lo.wrapping_mul(s_hi))
+        };
+        let lo_prod = u64::from(d_lo) * u64::from(s_lo);
+        let mut acc = base_u
+            .wrapping_add(lo_prod)
+            .wrapping_add(u64::from(cross) << 32)
+            .cast_signed();
+        if HAS_SEC {
+            acc = acc.wrapping_add(i64::from(secs[i]) * i64::from(div32));
+        }
+        if HAS_SUB {
+            acc = acc.wrapping_add(i64::from(subs[i]));
+        }
+        values[i] = acc;
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn combine_i64_in_place(
+    values: &mut [i64],
+    seconds: Option<&[i32]>,
+    subseconds: Option<&[i32]>,
+    base_offset: i64,
+    divisor: i64,
+) {
+    let day_scale = (SECONDS_PER_DAY * divisor).cast_unsigned();
+    let raw_lo = day_scale as u32;
+    let raw_hi = (day_scale >> 32) as u32;
+    let s_lo = black_box(raw_lo);
+    let s_hi = black_box(raw_hi);
+    let div32 = black_box(divisor as i32);
+    let secs = seconds.unwrap_or(&[]);
+    let subs = subseconds.unwrap_or(&[]);
+    dispatch_bools!(
+        (raw_hi == 0, seconds.is_some(), subseconds.is_some()),
+        |S_HI_ZERO, HAS_SEC, HAS_SUB| {
+            combine_i64_in_place_loop::<S_HI_ZERO, HAS_SEC, HAS_SUB>(
+                values,
+                secs,
+                subs,
+                base_offset,
+                s_lo,
+                s_hi,
+                div32,
+            );
+        }
+    );
+}
+
+macro_rules! impl_signed32_day_scale {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl DayScale for $t {
+                fn combine_into(
+                    days: &[Self],
+                    seconds: Option<&[i32]>,
+                    subseconds: Option<&[i32]>,
+                    base_offset: i64,
+                    divisor: i64,
+                    out: &mut [MaybeUninit<i64>],
+                ) {
+                    combine_signed32(days, seconds, subseconds, base_offset, divisor, out);
+                }
+            }
+        )+
+    };
+}
+
+impl_signed32_day_scale!(i8, u8, i16, u16, i32);
+
+impl DayScale for u32 {
+    #[allow(clippy::cast_possible_truncation)]
+    fn combine_into(
+        days: &[Self],
+        seconds: Option<&[i32]>,
+        subseconds: Option<&[i32]>,
+        base_offset: i64,
+        divisor: i64,
+        out: &mut [MaybeUninit<i64>],
+    ) {
+        let day_scale = (SECONDS_PER_DAY * divisor).cast_unsigned();
+        let raw_lo = day_scale as u32;
+        let raw_hi = (day_scale >> 32) as u32;
+        let s_lo = black_box(raw_lo);
+        let s_hi = black_box(raw_hi);
+        let div32 = black_box(divisor as i32);
+        let secs = seconds.unwrap_or(&[]);
+        let subs = subseconds.unwrap_or(&[]);
+        dispatch_bools!(
+            (raw_hi == 0, seconds.is_some(), subseconds.is_some()),
+            |S_HI_ZERO, HAS_SEC, HAS_SUB| {
+                combine_u32_loop::<S_HI_ZERO, HAS_SEC, HAS_SUB>(
+                    days,
+                    secs,
+                    subs,
+                    base_offset,
+                    s_lo,
+                    s_hi,
+                    div32,
+                    out,
+                );
+            }
+        );
+    }
+}
+
+impl DayScale for i64 {
+    fn combine_into(
+        days: &[Self],
+        seconds: Option<&[i32]>,
+        subseconds: Option<&[i32]>,
+        base_offset: i64,
+        divisor: i64,
+        out: &mut [MaybeUninit<i64>],
+    ) {
+        combine_wide64(days, seconds, subseconds, base_offset, divisor, out);
+    }
+
+    fn combine_in_place(
+        values: &mut [i64],
+        seconds: Option<&[i32]>,
+        subseconds: Option<&[i32]>,
+        base_offset: i64,
+        divisor: i64,
+    ) -> bool {
+        combine_i64_in_place(values, seconds, subseconds, base_offset, divisor);
+        true
+    }
+}
+
+impl DayScale for u64 {
+    fn combine_into(
+        days: &[Self],
+        seconds: Option<&[i32]>,
+        subseconds: Option<&[i32]>,
+        base_offset: i64,
+        divisor: i64,
+        out: &mut [MaybeUninit<i64>],
+    ) {
+        combine_wide64(days, seconds, subseconds, base_offset, divisor, out);
+    }
+
+    fn combine_in_place(
+        values: &mut [i64],
+        seconds: Option<&[i32]>,
+        subseconds: Option<&[i32]>,
+        base_offset: i64,
+        divisor: i64,
+    ) -> bool {
+        combine_i64_in_place(values, seconds, subseconds, base_offset, divisor);
+        true
+    }
+}
+
+/// Writes `days * 86_400 * divisor + seconds * divisor + subseconds + base_offset` into `out`.
+#[inline]
+pub(crate) fn combine_parts_opt<D: DayScale>(
+    days: &[D],
+    seconds: Option<&[i32]>,
+    subseconds: Option<&[i32]>,
+    base_offset: i64,
+    divisor: i64,
+    out: &mut [MaybeUninit<i64>],
+) {
+    D::combine_into(days, seconds, subseconds, base_offset, divisor, out);
 }
 
 #[cfg(test)]

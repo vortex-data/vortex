@@ -20,13 +20,13 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::match_each_integer_ptype;
 use vortex_buffer::Buffer;
-use vortex_compute::lane_kernels::Repeat;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
 
-use crate::canonical::combine_parts;
+use crate::canonical::DayScale;
+use crate::canonical::combine_parts_opt;
 use crate::timestamp::SECONDS_PER_DAY;
 
 /// The op of a DateTimeParts array of `dtype` over its days child of `days_dtype`, once its
@@ -80,17 +80,16 @@ pub(crate) fn time_block_op(
     let day = days.as_constant()?.as_primitive().as_::<i64>()?;
     let other = other.as_constant()?.as_primitive().as_::<i64>()?;
     let day_base = day * (SECONDS_PER_DAY * divisor);
-    let (base, scale, suffix) = if streaming_seconds {
-        (day_base, divisor, other)
+    let (offset, scale) = if streaming_seconds {
+        (day_base + other, i32::try_from(divisor).ok()?)
     } else {
-        (day_base + other * divisor, 1, 0)
+        (day_base + other * divisor, 1)
     };
     macro_rules! op {
         ($T:ty) => {
             Box::new(CombineTime::<$T> {
-                base,
+                offset,
                 scale,
-                suffix,
                 _input: PhantomData,
             })
         };
@@ -106,19 +105,22 @@ pub(crate) fn time_block_op(
 }
 
 struct CombineTime<T> {
-    base: i64,
-    scale: i64,
-    suffix: i64,
+    offset: i64,
+    /// `units_per_second` (at most `1_000_000_000`) or `1`, kept as `i32` so 32x32->64 SIMD
+    /// multiply-accumulate (`smlal` on AArch64 NEON) vectorizes without scalar `i64` multiplies.
+    scale: i32,
     _input: PhantomData<fn(T)>,
 }
 
-impl<T: NativePType + AsPrimitive<i64>> BlockOp for CombineTime<T> {
+impl<T: NativePType + AsPrimitive<i32>> BlockOp for CombineTime<T> {
     fn process<'a>(&mut self, block: Block<'a>) -> VortexResult<Written<'a>> {
-        Ok(block.map(|time: T| self.base + time.as_() * self.scale + self.suffix))
+        let offset = self.offset;
+        let scale = i64::from(self.scale);
+        Ok(block.map(|time: T| offset + i64::from(time.as_()) * scale))
     }
 }
 
-fn combine_op<D: NativePType + AsPrimitive<i64>>(
+fn combine_op<D: NativePType + DayScale>(
     seconds: TimeColumn,
     subseconds: TimeColumn,
     divisor: i64,
@@ -162,52 +164,49 @@ struct CombineParts<D> {
     _days: PhantomData<fn(D)>,
 }
 
-impl<D: NativePType + AsPrimitive<i64>> BlockOp for CombineParts<D> {
+impl<D: NativePType + DayScale> BlockOp for CombineParts<D> {
     fn process<'a>(&mut self, block: Block<'a>) -> VortexResult<Written<'a>> {
         let start = block.start();
-        let Values::Copy { input, out } = block.values else {
-            vortex_bail!("DateTimeParts combines days into a block of its own");
+        let divisor = self.divisor;
+        let resolve = |len: usize| {
+            let rows = start..start + len;
+            let (sec_slice, const_sec) = match &self.seconds {
+                TimeColumn::Constant(s) => (None, *s),
+                TimeColumn::Values(s) => (Some(&s[rows.clone()]), 0),
+            };
+            let (sub_slice, const_sub) = match &self.subseconds {
+                TimeColumn::Constant(u) => (None, *u),
+                TimeColumn::Values(u) => (Some(&u[rows]), 0),
+            };
+            let base_offset = const_sec.wrapping_mul(divisor).wrapping_add(const_sub);
+            (sec_slice, sub_slice, base_offset)
         };
-        let days = input.as_slice::<D>();
-        let (len, divisor) = (days.len(), self.divisor);
-        let rows = start..start + len;
-        let combine = |values: &mut [MaybeUninit<i64>]| match (&self.seconds, &self.subseconds) {
-            (TimeColumn::Constant(seconds), TimeColumn::Constant(subseconds)) => combine_parts(
-                days,
-                Repeat::new(*seconds, len),
-                Repeat::new(*subseconds, len),
-                divisor,
-                values,
-            ),
-            (TimeColumn::Constant(seconds), TimeColumn::Values(subseconds)) => combine_parts(
-                days,
-                Repeat::new(*seconds, len),
-                &subseconds[rows],
-                divisor,
-                values,
-            ),
-            (TimeColumn::Values(seconds), TimeColumn::Constant(subseconds)) => combine_parts(
-                days,
-                &seconds[rows],
-                Repeat::new(*subseconds, len),
-                divisor,
-                values,
-            ),
-            (TimeColumn::Values(seconds), TimeColumn::Values(subseconds)) => combine_parts(
-                days,
-                &seconds[rows.clone()],
-                &subseconds[rows],
-                divisor,
-                values,
-            ),
-        };
-        // SAFETY: `combine_parts` writes every value it is handed.
-        Ok(unsafe { out.fill_with(combine) })
+        match block.values {
+            Values::Copy { input, out } => {
+                let days = input.as_slice::<D>();
+                let (sec_slice, sub_slice, base_offset) = resolve(days.len());
+                // SAFETY: `combine_parts_opt` writes every value it is handed.
+                Ok(unsafe {
+                    out.fill_with(|values: &mut [MaybeUninit<i64>]| {
+                        combine_parts_opt(days, sec_slice, sub_slice, base_offset, divisor, values);
+                    })
+                })
+            }
+            Values::InPlace(block) => {
+                let mut written = Values::InPlace(block).map::<D, i64>(|v| v.as_());
+                let values = written.as_mut_slice::<i64>();
+                let (sec_slice, sub_slice, base_offset) = resolve(values.len());
+                if !D::combine_in_place(values, sec_slice, sub_slice, base_offset, divisor) {
+                    vortex_bail!("DateTimeParts in-place combine requires 64-bit days");
+                }
+                Ok(written)
+            }
+            _ => vortex_bail!("DateTimeParts cannot combine these block values"),
+        }
     }
 
-    /// The op reads days as one width and writes timestamps as another.
     fn supports_in_place(&self) -> bool {
-        false
+        size_of::<D>() == size_of::<i64>()
     }
 }
 
@@ -480,6 +479,55 @@ block_op 0 copy {days_ptype}->i64 scratch0 -> output"
                  child=fastlanes.for.v2({days}, len={LEN})"
             )
         );
+        Ok(())
+    }
+
+    /// With 64-bit days over a BitPacked source, DateTimeParts unpacks days directly into `output`
+    /// and combines time parts in place.
+    #[test]
+    fn i64_days_over_bitpacked_fuse_in_place() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = TemporalArray::new_timestamp(
+            PrimitiveArray::from_iter([0i64]).into_array(),
+            TimeUnit::Microseconds,
+            None,
+        )
+        .dtype()
+        .clone();
+        let raw_days = PrimitiveArray::from_iter((0..LEN).map(|i| 19_800 + (i % 300) as i64));
+        let days = bitpack_encode(&raw_days, 15, None, &mut ctx)?.into_array();
+        let seconds =
+            PrimitiveArray::from_iter((0i32..).take(LEN).map(|i| i % 86_400)).into_array();
+        let subseconds =
+            PrimitiveArray::from_iter((0i32..).take(LEN).map(|i| (i * 13) % 1_000_000))
+                .into_array();
+        let rows = 0..4096;
+        let array = DateTimeParts::try_new(dtype.clone(), days, seconds, subseconds)?
+            .into_array()
+            .slice(rows.clone())?;
+        let rlen = rows.len();
+        assert_eq!(
+            fusion_trace(array.clone(), &SESSION)?,
+            format!(
+                "ExecuteSpine slot=0 parent=vortex.datetimeparts({dtype}, len={rlen}) \
+                 child=fastlanes.bitpacked.v2(i64, len={rlen})
+fuse start array=fastlanes.bitpacked.v2(i64, len={rlen})
+fuse extend parent=vortex.datetimeparts({dtype}, len={rlen}) ops=1
+drive ops=1 len={rlen}
+block_op 0 in_place i64->i64 output -> output"
+            )
+        );
+        let expected = TemporalArray::new_timestamp(
+            PrimitiveArray::from_iter(rows.map(|i| {
+                (19_800 + (i % 300) as i64) * 86_400_000_000
+                    + (i % 86_400) as i64 * 1_000_000
+                    + ((i * 13) % 1_000_000) as i64
+            }))
+            .into_array(),
+            TimeUnit::Microseconds,
+            None,
+        );
+        assert_arrays_eq!(array, expected, &mut ctx);
         Ok(())
     }
 
