@@ -14,6 +14,7 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Chunked;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::MaskedArray;
@@ -1542,4 +1543,26 @@ fn shredded_struct(a: Nullability) -> DType {
         ],
         Nullability::Nullable,
     )
+}
+
+#[test]
+fn variant_get_reads_dict_over_chunked_core_storage() -> VortexResult<()> {
+    let values = variant_rows(
+        [1i32, 2].map(|value| Scalar::variant(Scalar::primitive(value, Nullability::NonNullable))),
+    )?;
+    let core = DictArray::try_new(buffer![1u64, 0].into_array(), values)?.into_array();
+    let variant = VariantArray::try_new(core, None)?.into_array();
+
+    let result = execute_variant_get(
+        variant,
+        "$",
+        Some(DType::Primitive(PType::I32, Nullability::NonNullable)),
+    )?;
+
+    assert_arrays_eq!(
+        result,
+        PrimitiveArray::from_option_iter([Some(2i32), Some(1)]),
+        &mut SESSION.create_execution_ctx()
+    );
+    Ok(())
 }

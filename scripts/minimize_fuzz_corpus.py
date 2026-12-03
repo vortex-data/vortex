@@ -6,6 +6,7 @@
 
 import argparse
 import asyncio
+import hashlib
 import os
 import shutil
 import signal
@@ -87,6 +88,8 @@ def shard_corpus(files: list[Path], directory: Path, shards: int) -> list[Merge]
 
 
 DEADLINE = time.monotonic() + float(os.environ.get("MINIMIZE_DEADLINE", "inf"))
+UNIT_TIMEOUT = int(os.environ.get("UNIT_TIMEOUT", "10"))
+MAX_CORPUS_FILES = int(os.environ.get("MAX_CORPUS_FILES", "0"))
 CRASH_ARTIFACT_PREFIXES = ("crash-", "leak-", "timeout-", "oom-")
 ARTIFACT_PREFIXES = (*CRASH_ARTIFACT_PREFIXES, "slow-unit-")
 
@@ -108,6 +111,18 @@ def drop_failing_inputs(corpus: Path, artifacts: Path) -> bool:
             pass
     print(f"Merge is incomplete, dropped {dropped} failing inputs from the corpus", flush=True)
     return dropped > 0 and bool(corpus_files(corpus))
+
+
+def cap_corpus(merge: Merge, limit: int) -> None:
+    lines = merge.control.read_text().splitlines()
+    names = lines[2 : 2 + int(lines[0])]
+    features = {}
+    for line in lines[2 + len(names) :]:
+        if line.startswith("FT "):
+            _, index, *found = line.split()
+            features[hashlib.sha1(Path(names[int(index)]).read_bytes()).hexdigest()] = len(found)
+    for path in sorted(corpus_files(merge.output), key=lambda path: -features.get(path.name, 0))[limit:]:
+        path.unlink()
 
 
 def replace_corpus(corpus: Path, source: Path) -> None:
@@ -140,6 +155,7 @@ async def run_merge(merge: Merge, binary: Path, artifacts: Path, rss_limit_mb: i
             f"-merge_control_file={merge.control}",
             f"-artifact_prefix={artifacts}/",
             f"-rss_limit_mb={rss_limit_mb}",
+            f"-timeout={UNIT_TIMEOUT}",
             "--corruption-files=fuzz/corruption_files",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -241,6 +257,8 @@ async def minimize(
     for assignment in os.environ.get("EXTRA_ENV", "").split():
         key, value = assignment.split("=", 1)
         env[key] = value
+    if MAX_CORPUS_FILES:
+        files = sorted(files, key=lambda path: path.stat().st_size)[: 4 * MAX_CORPUS_FILES]
     merges = shard_corpus(files, work_dir, shards)
     max_failed = int(len(files) * max_failed_fraction)
     if not await run_phase(merges, binary, artifacts, rss_limit_mb, max_failed, env):
@@ -259,6 +277,8 @@ async def minimize(
         failed += final.failed
     else:
         final = merges[0]
+    if MAX_CORPUS_FILES:
+        cap_corpus(final, MAX_CORPUS_FILES)
     minimized = corpus_files(final.output)
     if not minimized:
         print("::error::Refusing to replace a non-empty corpus with an empty corpus")

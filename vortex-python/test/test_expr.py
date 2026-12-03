@@ -90,7 +90,7 @@ BUILDERS: dict[str, Callable[[], Expr]] = {
     "list_length": lambda: ve.list_length(ve.column("scores")),
     "list_sum": lambda: ve.list_sum(ve.column("scores")),
     "change_time_unit": lambda: ve.change_time_unit(ve.column("ts"), "ms"),
-    "date_to_timestamp": lambda: ve.date_to_timestamp(ve.column("date"), "ms"),
+    "date_at_time": lambda: ve.date_at_time(ve.column("date"), ve.column("time"), "ms"),
     "list_sum_nans": lambda: ve.list_sum(ve.column("scores"), skip_nans=False),
     "case_when": lambda: ve.case_when([(ve.gt(ve.column("age"), 30), "old")], else_value="young"),
     "case_when_no_else": lambda: ve.case_when([(ve.gt(ve.column("age"), 30), "old")]),
@@ -127,20 +127,34 @@ def test_variant_get_rejects_bad_path() -> None:
 
 
 def test_temporal_expressions_reject_unknown_options() -> None:
+    date, time = ve.column("date"), ve.column("time")
     with pytest.raises(ValueError, match="unit"):
-        ve.date_to_timestamp(ve.column("date"), "fortnight")  # ty: ignore[invalid-argument-type]
+        ve.date_at_time(date, time, "fortnight")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="unit"):
-        ve.date_to_timestamp(ve.column("date"), "days")  # ty: ignore[invalid-argument-type]
+        ve.date_at_time(date, time, "days")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="rounding"):
         ve.change_time_unit(ve.column("ts"), "ms", rounding="nearest")  # ty: ignore[invalid-argument-type]
 
 
-def test_temporal_expression_execution() -> None:
-    dates = vx.array(pa.array([0, 1, None], type=pa.date32()))
-    timestamps = dates.apply(ve.date_to_timestamp(ve.root(), "ms")).to_arrow_array()
-    assert timestamps.type == pa.timestamp("ms")
-    assert timestamps.cast(pa.int64()).to_pylist() == [0, 86_400_000, None]
+def test_date_at_time_combines_temporal_columns() -> None:
+    dates = pa.array([-1, 0, None, 2], type=pa.date32())
+    times = pa.array([1_500_000, 0, 0, None], type=pa.time64("us"))
+    rows = vx.array(pa.StructArray.from_arrays([dates, times], names=["date", "time"]))
 
+    expr = ve.date_at_time(ve.column("date"), ve.column("time"), "ms")
+    timestamps = rows.apply(expr).to_arrow_array()
+    assert timestamps.type == pa.timestamp("ms")
+    assert timestamps.cast(pa.int64()).to_pylist() == [-86_398_500, 0, None, None]
+
+
+def test_date_at_time_accepts_time_literals() -> None:
+    dates = vx.array(pa.array([0, 86_400_000, None], type=pa.date64()))
+    time = datetime.time(9, 30, 0, 125_000)
+    timestamps = dates.apply(ve.date_at_time(ve.root(), time, "ms")).to_arrow_array()
+    assert timestamps.cast(pa.int64()).to_pylist() == [34_200_125, 120_600_125, None]
+
+
+def test_temporal_expression_execution() -> None:
     seconds = vx.array(pa.array([1, -2], type=pa.timestamp("s")))
     milliseconds = seconds.apply(ve.change_time_unit(ve.root(), "ms", rounding="exact")).to_arrow_array()
     assert milliseconds.type == pa.timestamp("ms")

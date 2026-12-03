@@ -3,6 +3,8 @@
 
 //! A CUDA-optimized flat layout that inlines constant scalars and small FSST tables.
 
+mod plugin;
+
 use std::any::Any;
 use std::ops::BitAnd;
 use std::ops::Range;
@@ -17,7 +19,6 @@ use futures::future::BoxFuture;
 use vortex::array::ArrayRef;
 use vortex::array::ArrayVTable;
 use vortex::array::MaskFuture;
-use vortex::array::ProstMetadata;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::Constant;
 use vortex::array::builtins::ArrayBuiltins;
@@ -50,7 +51,6 @@ use vortex::flatbuffers::FlatBuffer;
 use vortex::flatbuffers::array as fba;
 use vortex::layout::Layout;
 use vortex::layout::LayoutChildType;
-use vortex::layout::LayoutDeserializeArgs;
 use vortex::layout::LayoutId;
 use vortex::layout::LayoutParts;
 use vortex::layout::LayoutPluginRef;
@@ -144,49 +144,10 @@ impl CudaFlatData {
 
 impl VTable for CudaFlat {
     type LayoutData = CudaFlatData;
-    type Metadata = ProstMetadata<CudaFlatLayoutMetadata>;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.cuda_flat");
         *ID
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        ProstMetadata(CudaFlatLayoutMetadata {
-            array_encoding_tree: layout.array_tree.to_vec(),
-            host_buffers: layout
-                .host_buffers
-                .iter()
-                .map(|(&idx, buf)| InlinedBuffer {
-                    buffer_index: idx,
-                    data: buf.to_vec(),
-                })
-                .collect(),
-        })
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &CudaFlatLayoutMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        if args.segment_ids.len() != 1 {
-            vortex_bail!("CudaFlatLayout must have exactly one segment ID");
-        }
-        if args.children.nchildren() != 0 {
-            vortex_bail!("CudaFlatLayout must not have children");
-        }
-        let host_buffers = metadata
-            .host_buffers
-            .iter()
-            .map(|hb| (hb.buffer_index, ByteBuffer::from(hb.data.clone())))
-            .collect();
-        Ok(CudaFlatData {
-            segment_id: args.segment_ids[0],
-            ctx: args.array_read_ctx.clone(),
-            array_tree: ByteBuffer::from(metadata.array_encoding_tree.clone()),
-            host_buffers: Arc::new(host_buffers),
-        })
     }
 
     fn child_dtype(_layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -914,7 +875,7 @@ mod tests {
                     assert!(
                         session
                             .enabled_component_ids(ComponentKind::Layout)
-                            .contains(&CudaFlat.id())
+                            .contains(&VTable::id(&CudaFlat))
                     );
                 });
             }

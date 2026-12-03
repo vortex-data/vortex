@@ -14,6 +14,7 @@
 pub mod aggregates;
 mod builder;
 mod legacy_builder;
+mod plugin;
 mod pruning;
 mod reader;
 mod schema;
@@ -32,8 +33,6 @@ pub use schema::MIN_IS_TRUNCATED;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 pub(crate) use schema::legacy_stats_to_aggregates;
 use vortex_aggregates::stat_aggregate_fn;
-use vortex_array::DeserializeMetadata;
-use vortex_array::SerializeMetadata;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::TryFromBytes;
@@ -53,7 +52,6 @@ use vortex_session::registry::CachedId;
 
 use crate::Layout;
 use crate::LayoutChildType;
-use crate::LayoutDeserializeArgs;
 use crate::LayoutId;
 use crate::LayoutParts;
 use crate::LayoutReaderContext;
@@ -65,7 +63,6 @@ use crate::layouts::zoned::reader::ZonedReader;
 use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
 use crate::layouts::zoned::schema::legacy_stats_table_dtype;
-use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
 use crate::lowering::LegacyStats as LegacyStatsPlanEncoding;
 use crate::lowering::slots_from_layout_slots;
 use crate::plan::physical::PlanRef;
@@ -99,59 +96,10 @@ pub type LegacyStatsLayout = Layout<LegacyStats>;
 
 impl VTable for Zoned {
     type LayoutData = ZonedData;
-    type Metadata = ZonedMetadata;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.zoned");
         *ID
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        ZonedMetadata {
-            zone_len: u32::try_from(layout.zone_len).vortex_expect("Invalid zone length"),
-            aggregate_specs: match &layout.zone_map_schema {
-                ZoneMapSchema::AggregateFns(aggregate_fns) => {
-                    aggregate_specs_from_fns(aggregate_fns).vortex_expect(
-                        "aggregate functions should be validated as serializable during build",
-                    )
-                }
-                ZoneMapSchema::LegacyStats(_) => {
-                    vortex_panic!("Cannot serialize legacy stats schema as vortex.zoned")
-                }
-            },
-        }
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &ZonedMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        vortex_ensure_eq!(
-            args.children.nchildren(),
-            2,
-            "ZonedLayout expects exactly 2 children (data, zones)"
-        );
-        vortex_ensure_eq!(args.children.child_row_count(0), args.row_count);
-        let Some(aggregate_fns) =
-            try_aggregate_fns_from_specs(&metadata.aggregate_specs, args.session)?
-        else {
-            args.children.child(0, args.dtype)?;
-            return Ok(ZonedData {
-                zone_len: 0,
-                zone_map_schema: ZoneMapSchema::AggregateFns(Arc::new([])),
-                stats_table_dtype: aggregate_stats_table_dtype(args.dtype, &[]),
-            });
-        };
-        aggregate_specs_from_fns(&aggregate_fns)?;
-        let stats_table_dtype = aggregate_stats_table_dtype(args.dtype, &aggregate_fns);
-        args.children.child(0, args.dtype)?;
-        args.children.child(1, &stats_table_dtype)?;
-        Ok(ZonedData {
-            zone_len: metadata.zone_len as usize,
-            zone_map_schema: ZoneMapSchema::AggregateFns(aggregate_fns),
-            stats_table_dtype,
-        })
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -187,43 +135,10 @@ impl VTable for Zoned {
 
 impl VTable for LegacyStats {
     type LayoutData = ZonedData;
-    type Metadata = LegacyStatsMetadata;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.stats");
         *ID
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        LegacyStatsMetadata {
-            zone_len: u32::try_from(layout.zone_len).vortex_expect("Invalid zone length"),
-            zone_map_schema: layout.zone_map_schema.clone(),
-        }
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &LegacyStatsMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        vortex_ensure_eq!(
-            args.children.nchildren(),
-            2,
-            "LegacyStatsLayout expects exactly 2 children (data, zones)"
-        );
-        let stats_table_dtype = match &metadata.zone_map_schema {
-            ZoneMapSchema::LegacyStats(stats) => legacy_stats_table_dtype(args.dtype, stats),
-            ZoneMapSchema::AggregateFns(aggregate_fns) => {
-                aggregate_stats_table_dtype(args.dtype, aggregate_fns)
-            }
-        };
-        args.children.child(0, args.dtype)?;
-        args.children.child(1, &stats_table_dtype)?;
-        Ok(ZonedData {
-            zone_len: metadata.zone_len as usize,
-            zone_map_schema: metadata.zone_map_schema.clone(),
-            stats_table_dtype,
-        })
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -526,10 +441,9 @@ struct ZonedMetadataProto {
     aggregate_specs: Vec<pb::AggregateFn>,
 }
 
-impl DeserializeMetadata for ZonedMetadata {
-    type Output = Self;
-
-    fn deserialize(metadata: &[u8]) -> VortexResult<Self::Output> {
+impl ZonedMetadata {
+    /// Decodes the metadata of a layout node.
+    pub(super) fn deserialize(metadata: &[u8]) -> VortexResult<Self> {
         let Some((&version, proto_bytes)) = metadata.split_first() else {
             vortex_bail!("Zoned metadata missing protobuf version");
         };
@@ -549,8 +463,9 @@ impl DeserializeMetadata for ZonedMetadata {
     }
 }
 
-impl SerializeMetadata for ZonedMetadata {
-    fn serialize(self) -> Vec<u8> {
+impl ZonedMetadata {
+    /// Encodes the metadata of a layout node.
+    pub(super) fn serialize(self) -> Vec<u8> {
         let proto = ZonedMetadataProto {
             zone_len: self.zone_len,
             aggregate_specs: self.aggregate_specs.to_vec(),
@@ -561,10 +476,9 @@ impl SerializeMetadata for ZonedMetadata {
     }
 }
 
-impl DeserializeMetadata for LegacyStatsMetadata {
-    type Output = Self;
-
-    fn deserialize(metadata: &[u8]) -> VortexResult<Self::Output> {
+impl LegacyStatsMetadata {
+    /// Decodes the metadata of a layout node.
+    pub(super) fn deserialize(metadata: &[u8]) -> VortexResult<Self> {
         vortex_ensure!(
             metadata.len() >= 4,
             "Legacy zoned metadata must contain at least 4 bytes for zone length, got {}",
@@ -584,8 +498,9 @@ impl DeserializeMetadata for LegacyStatsMetadata {
     }
 }
 
-impl SerializeMetadata for LegacyStatsMetadata {
-    fn serialize(self) -> Vec<u8> {
+impl LegacyStatsMetadata {
+    /// Encodes the metadata of a layout node.
+    pub(super) fn serialize(self) -> Vec<u8> {
         match self.zone_map_schema {
             ZoneMapSchema::LegacyStats(stats) => {
                 let mut metadata = self.zone_len.to_le_bytes().to_vec();
@@ -622,10 +537,12 @@ mod tests {
 
     use super::*;
     use crate::LayoutBuildContext;
+    use crate::build_from_metadata;
     use crate::children::OwnedLayoutChildren;
     use crate::layouts::flat::FlatLayout;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomOptions;
+    use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
     use crate::layouts::zoned::schema::unknown_aggregate_spec;
     use crate::segments::SegmentId;
 
@@ -761,14 +678,15 @@ mod tests {
             array_read_ctx: &build_read_ctx,
         };
 
-        let layout = <LegacyStats as VTable>::build(
+        let layout = build_from_metadata(
             &LegacyStatsLayoutEncoding,
             &dtype,
             0,
             &LegacyStatsMetadata {
                 zone_len: 0,
                 zone_map_schema: ZoneMapSchema::LegacyStats(Arc::new([])),
-            },
+            }
+            .serialize(),
             vec![],
             children.as_ref(),
             &build_ctx,
@@ -791,11 +709,11 @@ mod tests {
             array_read_ctx: &build_read_ctx,
         };
 
-        let result = <Zoned as VTable>::build(
+        let result = build_from_metadata(
             &ZonedLayoutEncoding,
             &DType::Primitive(PType::I32, Nullability::NonNullable),
             0,
-            &metadata,
+            &metadata.serialize(),
             vec![],
             children.as_ref(),
             &build_ctx,
@@ -825,11 +743,11 @@ mod tests {
             aggregate_specs: Arc::new([unknown_aggregate_spec("vortex.test.unknown")]),
         };
 
-        let layout = <Zoned as VTable>::build(
+        let layout = build_from_metadata(
             &ZonedLayoutEncoding,
             &dtype,
             0,
-            &metadata,
+            &metadata.serialize(),
             vec![],
             children.as_ref(),
             &build_ctx,
@@ -860,11 +778,11 @@ mod tests {
             aggregate_specs: Arc::new([unknown_aggregate_spec("vortex.test.unknown")]),
         };
 
-        let result = <Zoned as VTable>::build(
+        let result = build_from_metadata(
             &ZonedLayoutEncoding,
             &dtype,
             0,
-            &metadata,
+            &metadata.serialize(),
             vec![],
             children.as_ref(),
             &build_ctx,
