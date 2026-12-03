@@ -30,6 +30,7 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::dtype::UnionVariants;
+use crate::dtype::extension::ExtDTypePluginRef;
 use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ForeignExtDType;
 use crate::dtype::flatbuffers as fb;
@@ -73,6 +74,16 @@ impl ViewedDType {
     /// Returns the underlying shared buffer
     pub(crate) fn buffer(&self) -> &FlatBuffer {
         &self.flatbuffer
+    }
+
+    /// Looks up a serialized extension's plugin without decoding its metadata.
+    pub(crate) fn extension_plugin(&self, id: &str) -> Option<ExtDTypePluginRef> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "interning a serialized extension ID"
+        )]
+        let id = ExtId::new(id);
+        self.session.dtypes().registry().get(&id)
     }
 }
 

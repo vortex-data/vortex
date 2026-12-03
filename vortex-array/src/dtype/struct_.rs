@@ -161,7 +161,7 @@ impl ProjectRetainedSize for FieldDType {
                     if let Some(dtype) = self.parsed() {
                         dtype.visit_retained(size);
                     } else {
-                        visit_serialized_dtype(view.flatbuffer(), size);
+                        visit_serialized_dtype(view.flatbuffer(), size, view);
                     }
                 });
             }
@@ -596,6 +596,7 @@ mod tests {
 
     use insta::assert_snapshot;
     use itertools::Itertools;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
     use vortex_session::VortexSession;
@@ -708,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lazy_unknown_extension_projection_does_not_resolve_the_field() -> VortexResult<()> {
+    fn test_foreign_extension_projection_preserves_lazy_metadata() -> VortexResult<()> {
         #[expect(
             clippy::disallowed_methods,
             reason = "constructing a test extension ID"
@@ -729,10 +730,35 @@ mod tests {
         let field = &fields.0.dtypes[0];
         assert!(field.parsed().is_none());
 
-        let estimate = parsed.projected_retained_bytes();
+        let lazy_estimate = parsed.projected_retained_bytes();
 
-        assert!(estimate > 4096);
         assert!(field.parsed().is_none());
+        assert!(lazy_estimate > 4096);
+
+        let _resolved = fields
+            .field_by_index(0)
+            .vortex_expect("foreign extension field must deserialize");
+        assert!(field.parsed().is_some());
+        assert_eq!(lazy_estimate, parsed.projected_retained_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn test_foreign_extension_metadata_bytes_are_projected() -> VortexResult<()> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "constructing a test extension ID"
+        )]
+        let id = ExtId::new("test.foreign-retained-size");
+        let with_metadata =
+            DType::Extension(ForeignExtDType::from_parts(id, vec![1; 4096], DType::Null)?);
+        let without_metadata =
+            DType::Extension(ForeignExtDType::from_parts(id, Vec::new(), DType::Null)?);
+
+        assert_eq!(
+            with_metadata.projected_retained_bytes() - without_metadata.projected_retained_bytes(),
+            4096
+        );
         Ok(())
     }
 

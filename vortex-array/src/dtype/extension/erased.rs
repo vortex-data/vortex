@@ -21,6 +21,7 @@ use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDType;
 use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ExtVTable;
+use crate::dtype::extension::ForeignExtMetadata;
 use crate::dtype::extension::Matcher;
 use crate::dtype::extension::typed::DynExtDType;
 use crate::scalar::ScalarValue;
@@ -188,6 +189,12 @@ impl Hash for ExtDTypeRef {
 impl ProjectRetainedSize for ExtDTypeRef {
     fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
         size.visit_arc(&self.0, |extension, size| {
+            if let Some(metadata) = extension
+                .metadata_any()
+                .downcast_ref::<ForeignExtMetadata>()
+            {
+                size.add_bytes(metadata.bytes_len());
+            }
             extension.storage_dtype().visit_retained(size);
         });
     }
