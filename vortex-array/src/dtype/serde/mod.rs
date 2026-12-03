@@ -614,6 +614,9 @@ mod tests {
         let err = DTypeSerde::<DType>::new(&SESSION)
             .deserialize(&mut de)
             .unwrap_err();
-        assert!(err.to_string().contains("does not match"), "{err}");
+        assert!(
+            err.to_string().contains("names.len() == dtypes.len()"),
+            "{err}"
+        );
     }
 }
