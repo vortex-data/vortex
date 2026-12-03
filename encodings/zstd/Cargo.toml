@@ -32,6 +32,7 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
+hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
 vortex-aggregates = { workspace = true }
