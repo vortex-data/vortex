@@ -3,6 +3,8 @@
 
 //! A CUDA-optimized flat layout that inlines constant scalars and small FSST tables.
 
+mod plugin;
+
 use std::any::Any;
 use std::ops::BitAnd;
 use std::ops::Range;
@@ -14,7 +16,6 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use prost::Message;
 use vortex::array::ArrayRef;
 use vortex::array::ArrayVTable;
 use vortex::array::MaskFuture;
@@ -42,26 +43,20 @@ use vortex::encodings::fsst::FSST;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
-use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_panic;
 use vortex::expr::ArrayExprExt;
 use vortex::expr::BoundExpression;
 use vortex::file::WriteStrategyBuilder;
 use vortex::flatbuffers::FlatBuffer;
 use vortex::flatbuffers::array as fba;
-use vortex::layout::DynLayout;
 use vortex::layout::Layout;
-use vortex::layout::LayoutBuildContext;
 use vortex::layout::LayoutChildType;
-use vortex::layout::LayoutDeserialization;
 use vortex::layout::LayoutId;
 use vortex::layout::LayoutParts;
-use vortex::layout::LayoutPlugin;
 use vortex::layout::LayoutPluginRef;
 use vortex::layout::LayoutReader;
 use vortex::layout::LayoutReaderRef;
 use vortex::layout::LayoutRef;
-use vortex::layout::LayoutSerialization;
 use vortex::layout::LayoutStrategy;
 use vortex::layout::LayoutWriterContext;
 use vortex::layout::RowSplits;
@@ -177,77 +172,6 @@ impl VTable for CudaFlat {
             session: session.clone(),
             array: Default::default(),
         }))
-    }
-}
-
-/// The wire format of [`CudaFlat`]: its metadata inlines the array tree and the host buffers.
-impl LayoutPlugin for CudaFlat {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn id(&self) -> LayoutId {
-        VTable::id(self)
-    }
-
-    fn serialize(
-        &self,
-        layout: &dyn DynLayout,
-        _session: &VortexSession,
-    ) -> VortexResult<LayoutSerialization> {
-        let Some(layout) = layout.as_opt::<Self>() else {
-            vortex_bail!(
-                "{} plugin cannot serialize a layout of another encoding",
-                LayoutPlugin::id(self)
-            );
-        };
-        let metadata = CudaFlatLayoutMetadata {
-            array_encoding_tree: layout.array_tree.to_vec(),
-            host_buffers: layout
-                .host_buffers
-                .iter()
-                .map(|(&idx, buf)| InlinedBuffer {
-                    buffer_index: idx,
-                    data: buf.to_vec(),
-                })
-                .collect(),
-        };
-        Ok(LayoutSerialization {
-            serialized_id: LayoutPlugin::id(self),
-            metadata: metadata.encode_to_vec(),
-        })
-    }
-
-    fn deserialize(
-        &self,
-        parts: LayoutDeserialization<'_>,
-        ctx: &LayoutBuildContext<'_>,
-    ) -> VortexResult<LayoutRef> {
-        vortex_ensure_eq!(
-            parts.serialized_id,
-            LayoutPlugin::id(self),
-            "{} plugin does not recognize the serialized ID",
-            LayoutPlugin::id(self)
-        );
-        let metadata = CudaFlatLayoutMetadata::decode(parts.metadata)?;
-        if parts.segment_ids.len() != 1 {
-            vortex_bail!("CudaFlatLayout must have exactly one segment ID");
-        }
-        if parts.children.nchildren() != 0 {
-            vortex_bail!("CudaFlatLayout must not have children");
-        }
-        let host_buffers = metadata
-            .host_buffers
-            .into_iter()
-            .map(|hb| (hb.buffer_index, ByteBuffer::from(hb.data)))
-            .collect();
-        let data = CudaFlatData {
-            segment_id: parts.segment_ids[0],
-            ctx: ctx.array_read_ctx.clone(),
-            array_tree: ByteBuffer::from(metadata.array_encoding_tree),
-            host_buffers: Arc::new(host_buffers),
-        };
-        Ok(parts.into_layout(self, data))
     }
 }
 
