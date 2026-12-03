@@ -72,8 +72,8 @@ use crate::dynamic::DynamicComparison;
 use crate::expr as fn_expr;
 use crate::like::Like;
 use crate::like::LikeOptions;
+use crate::list_contains::InList;
 use crate::list_contains::ListContains;
-use crate::list_contains::ListContainsOptions;
 use crate::list_contains::PreparedSet;
 use crate::list_contains::PreparedSetData;
 
@@ -489,18 +489,22 @@ fn draw_cmp(tc: &TestCase, lhs: Expression, rhs: Expression) -> Expression {
         CompareOperator::Gt,
         CompareOperator::Gte,
     ];
+    compare_with_mode(
+        tc.draw(gs::sampled_from(OPS)),
+        draw_compare_mode(tc),
+        lhs,
+        rhs,
+    )
+}
+
+fn draw_compare_mode(tc: &TestCase) -> CompareMode {
     const ORDERS: &[FloatOrder] = &[
         FloatOrder::TotalOrder,
         FloatOrder::Ieee754,
         FloatOrder::ZerosEqual,
         FloatOrder::Canonical,
     ];
-    compare_with_mode(
-        tc.draw(gs::sampled_from(OPS)),
-        CompareMode::new(tc.draw(gs::sampled_from(ORDERS))),
-        lhs,
-        rhs,
-    )
+    CompareMode::new(tc.draw(gs::sampled_from(ORDERS)))
 }
 
 fn draw_lit(tc: &TestCase, ty: ColType) -> Expression {
@@ -568,14 +572,19 @@ fn draw_list_contains(tc: &TestCase) -> Expression {
         .map(|_| draw_nullable_scalar(tc, ty))
         .collect();
     let list = Scalar::list(Arc::new(dt), elems, NonNullable);
-    if tc.draw(gs::booleans()) {
-        let set = PreparedSet.new_expr(
+    let mode = draw_compare_mode(tc);
+    let list_expr = if tc.draw(gs::booleans()) {
+        PreparedSet.new_expr(
             PreparedSetData::try_new(list).vortex_expect("valid list"),
             Vec::<Expression>::new(),
-        );
-        ListContains.new_expr(ListContainsOptions::default(), [set, col(name)])
+        )
     } else {
-        fn_expr::list_contains(lit(list), col(name))
+        lit(list)
+    };
+    if tc.draw(gs::booleans()) {
+        InList.new_expr(mode, [col(name), list_expr])
+    } else {
+        ListContains.new_expr(mode, [list_expr, col(name)])
     }
 }
 
@@ -810,7 +819,7 @@ fn prepared_set_date_contains(day: i32) -> Expression {
         PreparedSetData::try_new(list).vortex_expect("valid date list"),
         Vec::<Expression>::new(),
     );
-    ListContains.new_expr(ListContainsOptions::default(), [set, col("e_d")])
+    ListContains.new_expr(CompareMode::TOTAL_ORDER, [set, col("e_d")])
 }
 
 fn regression_zone() -> VortexResult<ArrayRef> {
