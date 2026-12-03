@@ -299,8 +299,7 @@ public final class Expression {
 
     /**
      * SQL {@code value IN (list)} with SQL three-valued null semantics and the operands in SQL order. A null
-     * {@code value} is null, and so is a non-match against a list that holds a null; both filter the row out of a
-     * scan.
+     * {@code value} is null, and so is a non-match against a list that holds a null; both filter the row out of a scan.
      */
     public static Expression in(Expression value, Expression list) {
         return in(value, list, FloatOrder.TOTAL_ORDER);
