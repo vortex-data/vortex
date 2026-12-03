@@ -9,14 +9,11 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
 use vortex_array::match_each_integer_ptype;
 use vortex_buffer::BufferMut;
 use vortex_compute::lane_kernels::IndexedSource;
@@ -26,6 +23,9 @@ use vortex_compute::lane_kernels::Repeat;
 use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
 
 use crate::array::DateTimePartsParts;
 use crate::timestamp::SECONDS_PER_DAY;
@@ -128,8 +128,8 @@ impl TimePart {
             ));
         }
 
-        // `split_temporal` produces `i32` parts, so this cast is normally a no-op. Other widths
-        // are cast up front rather than instantiating the fused kernel for every width
+        // `split_temporal` produces `i32` seconds and subseconds, so this cast is normally a no-op.
+        // Other widths are cast up front rather than instantiating the fused kernel for every width
         // combination.
         let values = part
             .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?
@@ -139,7 +139,7 @@ impl TimePart {
 }
 
 /// Writes `days * 86_400 * divisor + seconds * divisor + subseconds` for every lane of `out`.
-fn combine_parts<D, S, U>(
+pub(crate) fn combine_parts<D, S, U>(
     days: &[D],
     seconds: S,
     subseconds: U,
@@ -171,14 +171,14 @@ mod test {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
-    use vortex_array::arrays::TemporalArray;
     use vortex_array::arrays::extension::ExtensionArrayExt;
     use vortex_array::assert_arrays_eq;
-    use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalArray;
+    use vortex_temporal::datetime::TimeUnit;
 
     use crate::DateTimeParts;
     use crate::array::DateTimePartsArraySlotsExt;
@@ -255,6 +255,7 @@ mod test {
     #[rstest]
     #[case::seconds(TimeUnit::Seconds)]
     #[case::milliseconds(TimeUnit::Milliseconds)]
+    #[case::microseconds(TimeUnit::Microseconds)]
     #[case::nanoseconds(TimeUnit::Nanoseconds)]
     fn decode_round_trips_many_rows(#[case] unit: TimeUnit) -> VortexResult<()> {
         let divisor: i64 = match unit {

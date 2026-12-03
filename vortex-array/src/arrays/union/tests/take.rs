@@ -25,6 +25,7 @@ use crate::compute::conformance::take::test_take_conformance;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
+use crate::optimizer::ArrayOptimizer;
 use crate::scalar::Scalar;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -36,6 +37,7 @@ fn take(array: &UnionArray, indices: ArrayRef) -> VortexResult<UnionArray> {
         .clone()
         .into_array()
         .take(indices)?
+        .optimize_ctx(&SESSION)?
         .as_::<Union>()
         .into_owned())
 }
@@ -144,7 +146,7 @@ fn take_keeps_outer_and_inner_nulls_distinct() -> VortexResult<()> {
 fn take_from_empty_union_is_all_null() -> VortexResult<()> {
     let variants = variants()?;
     let nullability = Nullability::Nullable;
-    let empty = UnionArray::empty(variants.clone(), nullability).into_array();
+    let empty = UnionArray::try_empty(variants.clone(), nullability)?.into_array();
     let indices = PrimitiveArray::from_option_iter([None::<u64>, None]).into_array();
 
     let via_take = empty

@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+statement ok
+COPY (SELECT * FROM (VALUES (1),(2),(CAST(NULL AS BIGINT))) AS t(x))
+TO '${TMP_FILE}';
+
+onlyif duckdb
+query TT
+EXPLAIN (FORMAT JSON)
+SELECT x FROM '${TMP_FILE}' WHERE x IS NULL;
+----
+<!REGEX>:.*FILTER.*
+
+query I
+SELECT x FROM '${TMP_FILE}' WHERE x IS NULL;
+----
+NULL
+
+onlyif duckdb
+query TT
+EXPLAIN (FORMAT JSON)
+SELECT x FROM '${TMP_FILE}' WHERE x IS NOT NULL;
+----
+<!REGEX>:.*FILTER.*
+
+query I
+SELECT x FROM '${TMP_FILE}' WHERE x IS NOT NULL;
+----
+1
+2

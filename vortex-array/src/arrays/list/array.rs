@@ -6,20 +6,18 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use num_traits::AsPrimitive;
+use num_traits::ToPrimitive;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_panic;
 
 use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::min_max::min_max;
 use crate::array::Array;
 use crate::array::ArrayParts;
 use crate::array::TypedArrayRef;
@@ -30,13 +28,40 @@ use crate::arrays::ConstantArray;
 use crate::arrays::List;
 use crate::arrays::ListArray;
 use crate::arrays::Primitive;
+use crate::arrays::PrimitiveArray;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
-use crate::dtype::NativePType;
+use crate::dtype::IntegerPType;
 use crate::match_each_integer_ptype;
 use crate::match_each_native_ptype;
-use crate::scalar_fn::fns::operators::Operator;
+use crate::optimizer::ArrayOptimizer;
+use crate::scalar::NumericOperator;
+use crate::scalar::ScalarValue;
+use crate::stats::Precision;
+use crate::stats::Stat;
+use crate::stats::StatsProviderExt;
 use crate::validity::Validity;
+
+/// Returns the span of nondecreasing integer offsets using resident endpoints or exact cached
+/// bounds. A sliced offsets array can cover only part of its backing elements.
+pub fn known_offset_span(offsets: &ArrayRef) -> Option<u64> {
+    if let Some(offsets) = offsets.as_opt::<Primitive>()
+        && offsets.buffer_handle().as_host_opt().is_some()
+    {
+        return match_each_integer_ptype!(offsets.ptype(), |P| {
+            endpoint_span(offsets.as_slice::<P>())
+        });
+    }
+    let stats = offsets.statistics();
+    let first = stats.get_as::<u64>(Stat::Min).as_exact()?;
+    let last = stats.get_as::<u64>(Stat::Max).as_exact()?;
+    last.checked_sub(first)
+}
+
+fn endpoint_span<P: ToPrimitive>(offsets: &[P]) -> Option<u64> {
+    let first = offsets.first()?.to_u64()?;
+    offsets.last()?.to_u64()?.checked_sub(first)
+}
 
 #[array_slots(List)]
 pub struct ListSlots {
@@ -48,7 +73,7 @@ pub struct ListSlots {
     pub offsets: ArrayRef,
     /// The validity bitmap indicating which list elements are non-null.
     #[slot(2)]
-    pub validity: Option<ArrayRef>,
+    pub validity_child: Option<ArrayRef>,
 }
 
 /// A list array that stores variable-length lists of elements, similar to `Vec<Vec<T>>`.
@@ -133,7 +158,7 @@ impl ListData {
         ListSlots {
             elements: elements.clone(),
             offsets: offsets.clone(),
-            validity: validity_to_child(validity, len),
+            validity_child: validity_to_child(validity, len),
         }
         .into_slots()
     }
@@ -215,56 +240,23 @@ impl ListData {
             offsets.dtype()
         );
 
-        // We can safely unwrap the DType as primitive now
-        let offsets_ptype = offsets.dtype().as_ptype();
+        // Known gap: device-resident offsets cannot be read here, so only host-resident offsets
+        // are validated. Device consumers must not assume device offsets were checked.
+        if offsets.is_host() {
+            // Read the offset values and do not use the statistics of `offsets`. Statistics can
+            // come from untrusted input, for example a serialized file.
+            // TODO: keep this executed primitive array on the created ListArray to avoid re-decoding.
+            let primitive_offsets = offsets.clone().execute::<PrimitiveArray>(ctx)?;
+            let elements_len = elements.len();
 
-        // Offsets must be sorted (but not strictly sorted, zero-length lists are allowed)
-        if let Some(is_sorted) = offsets.statistics().compute_is_sorted(ctx) {
-            vortex_ensure!(is_sorted, "offsets must be sorted");
-        } else {
-            vortex_bail!("offsets must report is_sorted statistic");
+            match_each_integer_ptype!(primitive_offsets.dtype().as_ptype(), |P| {
+                Self::validate_offset_slice(
+                    offsets,
+                    primitive_offsets.as_slice::<P>(),
+                    elements_len,
+                )
+            })?;
         }
-
-        // Validate that offsets min is non-negative, and max does not exceed the length of
-        // the elements array.
-        if let Some(min_max) = min_max(offsets, ctx, NumericalAggregateOpts::default())? {
-            match_each_integer_ptype!(offsets_ptype, |P| {
-                #[allow(clippy::absurd_extreme_comparisons, unused_comparisons)]
-                {
-                    let max = min_max
-                        .max
-                        .as_primitive()
-                        .as_::<P>()
-                        .vortex_expect("offsets type must fit offsets values");
-                    let min = min_max
-                        .min
-                        .as_primitive()
-                        .as_::<P>()
-                        .vortex_expect("offsets type must fit offsets values");
-
-                    vortex_ensure!(
-                        min >= 0,
-                        "offsets minimum {min} outside valid range [0, {max}]"
-                    );
-
-                    vortex_ensure!(
-                        max <= P::try_from(elements.len()).unwrap_or_else(|_| vortex_panic!(
-                            "Offsets type {} must be able to fit elements length {}",
-                            <P as NativePType>::PTYPE,
-                            elements.len()
-                        )),
-                        "Max offset {max} is beyond the length of the elements array {}",
-                        elements.len()
-                    );
-                }
-            })
-        } else {
-            // TODO(aduffy): fallback to slower validation pathway?
-            vortex_bail!(
-                "offsets array with encoding {} must support min_max compute function",
-                offsets.encoding_id()
-            );
-        };
 
         // If a validity array is present, it must be the same length as the ListArray
         if let Some(validity_len) = validity.maybe_len() {
@@ -277,13 +269,57 @@ impl ListData {
 
         Ok(())
     }
+
+    fn validate_offset_slice<P>(
+        offsets: &ArrayRef,
+        offsets_slice: &[P],
+        elements_len: usize,
+    ) -> VortexResult<()>
+    where
+        P: IntegerPType + TryFrom<usize> + Into<ScalarValue>,
+    {
+        // Offsets must be sorted (but not strictly sorted, zero-length lists are allowed).
+        if let Some(idx) = offsets_slice.windows(2).position(|w| w[0] > w[1]) {
+            vortex_bail!(
+                "offsets must be sorted, but offset {} at index {idx} is greater than \
+                 offset {} at index {}",
+                offsets_slice[idx],
+                offsets_slice[idx + 1],
+                idx + 1
+            );
+        }
+
+        // The offsets are sorted, thus the first offset is the minimum and the last
+        // offset is the maximum.
+        if let (Some(&min), Some(&max)) = (offsets_slice.first(), offsets_slice.last()) {
+            vortex_ensure!(
+                min >= P::zero(),
+                "offsets minimum {min} outside valid range [0, {max}]"
+            );
+
+            // An offset type too narrow for the elements length cannot exceed it.
+            vortex_ensure!(
+                P::try_from(elements_len).ok().is_none_or(|len| max <= len),
+                "Max offset {max} is beyond the length of the elements array {elements_len}"
+            );
+
+            // The checked values are exact, so keep them as statistics. This
+            // replaces any untrusted statistics on `offsets` and saves later scans.
+            let stats = offsets.statistics();
+            stats.set(Stat::IsSorted, Precision::exact(true));
+            stats.set(Stat::Min, Precision::exact(min));
+            stats.set(Stat::Max, Precision::exact(max));
+        }
+
+        Ok(())
+    }
     // TODO(connor)[ListView]: Create 2 functions `reset_offsets` and `recursive_reset_offsets`,
     // where `reset_offsets` is infallible.
     // Also, `reset_offsets` can be made more efficient by replacing `sub_scalar` with a match on
-    // the offset type and manual subtraction and fast path where `offsets[0] == 0`.
+    // the offset type and manual subtraction.
 }
 
-pub trait ListArrayExt: ListArraySlotsExt {
+pub trait ListArrayExt: TypedArrayRef<List> {
     fn nullability(&self) -> crate::dtype::Nullability {
         match self.dtype() {
             DType::List(_, nullability) => *nullability,
@@ -292,10 +328,7 @@ pub trait ListArrayExt: ListArraySlotsExt {
     }
 
     fn list_validity(&self) -> Validity {
-        child_to_validity(
-            self.slots()[ListSlots::VALIDITY].as_ref(),
-            self.nullability(),
-        )
+        child_to_validity(self.validity_child(), self.nullability())
     }
 
     fn offset_at(&self, index: usize, ctx: &mut ExecutionCtx) -> VortexResult<usize> {
@@ -321,13 +354,13 @@ pub trait ListArrayExt: ListArraySlotsExt {
     fn list_elements_at(&self, index: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let start = self.offset_at(index, ctx)?;
         let end = self.offset_at(index + 1, ctx)?;
-        self.elements().slice(start..end)
+        self.elements().slice(start..end)?.optimize_ctx(ctx)
     }
 
     fn sliced_elements(&self, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let start = self.offset_at(0, ctx)?;
         let end = self.offset_at(self.len(), ctx)?;
-        self.elements().slice(start..end)
+        self.elements().slice(start..end)?.optimize_ctx(ctx)
     }
 
     fn element_dtype(&self) -> &DType {
@@ -351,10 +384,14 @@ pub trait ListArrayExt: ListArraySlotsExt {
 
         let offsets = self.offsets();
         let first_offset = offsets.execute_scalar(0, ctx)?;
-        let adjusted_offsets = offsets.clone().binary(
-            ConstantArray::new(first_offset, offsets.len()).into_array(),
-            Operator::Sub,
-        )?;
+        let adjusted_offsets = if first_offset.is_zero() == Some(true) {
+            offsets.clone()
+        } else {
+            offsets.clone().numeric(
+                ConstantArray::new(first_offset, offsets.len()).into_array(),
+                NumericOperator::Sub,
+            )?
+        };
 
         // SAFETY: By resetting the offsets we simply "shift" everything left and discard trailing garbage, so all invariants remain the same.
         Ok(unsafe { ListArray::new_unchecked(elements, adjusted_offsets, self.list_validity()) })
@@ -406,12 +443,8 @@ impl Array<List> {
 
     pub fn into_data_parts(self) -> ListDataParts {
         let dtype = self.dtype().clone();
-        let elements = self.slots()[ListSlots::ELEMENTS]
-            .clone()
-            .vortex_expect("ListArray elements slot");
-        let offsets = self.slots()[ListSlots::OFFSETS]
-            .clone()
-            .vortex_expect("ListArray offsets slot");
+        let elements = self.elements().clone();
+        let offsets = self.offsets().clone();
         let validity = self.list_validity();
         ListDataParts {
             elements,

@@ -19,6 +19,7 @@ use std::ffi::c_char;
 use std::ffi::c_int;
 use std::ffi::c_uint;
 use std::ffi::c_void;
+use std::fmt;
 use std::sync::OnceLock;
 
 use libloading::Library;
@@ -57,6 +58,8 @@ pub type CUmodule = *mut CUmod_st;
 pub type CUfunction = *mut CUfunc_st;
 pub type CUmemoryPool = *mut CUmemPoolHandle_st;
 pub type CUhostFn = Option<unsafe extern "C" fn(user_data: *mut c_void)>;
+pub type CUstreamCallback =
+    Option<unsafe extern "C" fn(stream: CUstream, status: CUresult, user_data: *mut c_void)>;
 
 /// A CUDA driver API status code.
 #[repr(transparent)]
@@ -113,15 +116,116 @@ pub struct CUmemPool_attribute(pub c_int);
 
 impl CUmemPool_attribute {
     pub const CU_MEMPOOL_ATTR_RELEASE_THRESHOLD: Self = Self(4);
+    pub const CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT: Self = Self(5);
+    pub const CU_MEMPOOL_ATTR_USED_MEM_CURRENT: Self = Self(7);
 }
 
 /// The memory pool attribute type under the name of the driver header's enum.
 pub type CUmemPool_attribute_enum = CUmemPool_attribute;
 
+pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 0x1;
+pub const CU_MEM_HANDLE_TYPE_NONE: c_int = 0x0;
+pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 0x1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CUmemLocation {
+    pub type_: c_int,
+    pub id: c_int,
+}
+
+/// Memory pool properties. `reserved` covers the trailing fields of newer headers (`maxSize`,
+/// `usage`), whose zero values select the driver defaults.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CUmemPoolProps {
+    pub allocType: c_int,
+    pub handleTypes: c_int,
+    pub location: CUmemLocation,
+    pub win32SecurityAttributes: *mut c_void,
+    pub reserved: [u8; 64],
+}
+
 pub const CU_STREAM_NON_BLOCKING: c_uint = 0x1;
 pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
 pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x2;
 pub const CU_MEMHOSTALLOC_WRITECOMBINED: c_uint = 0x4;
+
+// CUDA 13.0's CUmemcpyAttributes_v1. Zero location types leave the hints unspecified.
+#[repr(C)]
+struct CUmemcpyAttributes {
+    srcAccessOrder: c_uint,
+    srcLocHint: CUmemLocation,
+    dstLocHint: CUmemLocation,
+    flags: c_uint,
+}
+
+const CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL: c_uint = 0x2;
+
+// Unlike the unversioned entry point, v2 has no failIdx argument.
+type CuMemcpyBatchAsyncV2 = unsafe extern "C" fn(
+    dsts: *mut CUdeviceptr,
+    srcs: *mut CUdeviceptr,
+    sizes: *mut usize,
+    count: usize,
+    attrs: *mut CUmemcpyAttributes,
+    attrs_idxs: *mut usize,
+    num_attrs: usize,
+    stream: CUstream,
+) -> CUresult;
+
+/// A host-to-device copy whose source can be released as soon as the call returns.
+#[derive(Clone, Copy)]
+pub(crate) struct BorrowedHtoDCopy(CuMemcpyBatchAsyncV2);
+
+impl BorrowedHtoDCopy {
+    /// Enqueues a stream-ordered destination write; only the source read must finish by return.
+    ///
+    /// # Safety
+    ///
+    /// `stream` must be valid in the current context and must not be the legacy NULL stream.
+    /// `source` must hold `bytes` of host memory readable immediately, without a prior GPU
+    /// write that must complete first. CUDA rejects ranges spanning registered and unregistered memory.
+    /// `target` must be a disjoint device range valid for a write of `bytes` until the copy
+    /// completes, with conflicting accesses ordered.
+    pub(crate) unsafe fn enqueue(
+        self,
+        mut target: CUdeviceptr,
+        source: *const c_void,
+        mut bytes: usize,
+        stream: CUstream,
+    ) -> CUresult {
+        let mut source = source as CUdeviceptr;
+        let no_hint = CUmemLocation { type_: 0, id: 0 };
+        let mut attrs = CUmemcpyAttributes {
+            srcAccessOrder: CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL,
+            srcLocHint: no_hint,
+            dstLocHint: no_hint,
+            flags: 0,
+        };
+        let mut first_copy = 0;
+        // SAFETY: Each local backs one entry for the duration of the call; attribute 0
+        // applies to the only copy. Its access order bounds reads of the borrowed source
+        // to this call. The caller guarantees the buffers and stream meet the requirements.
+        unsafe {
+            (self.0)(
+                &raw mut target,
+                &raw mut source,
+                &raw mut bytes,
+                1,
+                &raw mut attrs,
+                &raw mut first_copy,
+                1,
+                stream,
+            )
+        }
+    }
+}
+
+/// Returns the cached borrowed-copy entry point, if the loaded driver provides it.
+pub(crate) fn borrowed_htod_copy() -> Option<BorrowedHtoDCopy> {
+    driver().ok()?.borrowed_htod_copy
+}
 
 /// Shared-library names tried, in order, when loading the driver.
 const DRIVER_LIBRARIES: &[&str] = &["libcuda.so.1", "libcuda.so", "nvcuda.dll"];
@@ -149,6 +253,7 @@ macro_rules! driver_api {
         /// Resolved driver entry points, kept alive with their library.
         struct Driver {
             $( $name: unsafe extern "C" fn( $( $ty ),* ) -> CUresult, )*
+            borrowed_htod_copy: Option<BorrowedHtoDCopy>,
             _library: Library,
         }
 
@@ -162,6 +267,12 @@ macro_rules! driver_api {
                                 concat!(stringify!($name), "\0").as_bytes(),
                             )
                             .map_err(|error| format!("{}: {error}", stringify!($name)))?, )*
+                        // Only the versioned symbol has this ABI. The process-wide Driver
+                        // keeps the library alive for every copy of the function pointer.
+                        borrowed_htod_copy: library
+                            .get::<CuMemcpyBatchAsyncV2>(b"cuMemcpyBatchAsync_v2\0")
+                            .ok()
+                            .map(|symbol| BorrowedHtoDCopy(*symbol)),
                         _library: library,
                     })
                 }
@@ -199,20 +310,25 @@ driver_api! {
     fn cuDeviceGetName(name: *mut c_char, len: c_int, device: CUdevice);
     fn cuDeviceGetMemPool(pool: *mut CUmemoryPool, device: CUdevice);
     fn cuDevicePrimaryCtxRetain(context: *mut CUcontext, device: CUdevice);
+    fn cuDeviceTotalMem_v2(bytes: *mut usize, device: CUdevice);
     fn cuDevicePrimaryCtxRelease_v2(device: CUdevice);
     fn cuCtxCreate_v2(context: *mut CUcontext, flags: c_uint, device: CUdevice);
     fn cuCtxDestroy_v2(context: CUcontext);
     fn cuCtxGetCurrent(context: *mut CUcontext);
     fn cuCtxSetCurrent(context: CUcontext);
     fn cuCtxSynchronize();
-    fn cuCtxGetStreamPriorityRange(least: *mut c_int, greatest: *mut c_int);
     fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize);
     fn cuStreamCreate(stream: *mut CUstream, flags: c_uint);
-    fn cuStreamCreateWithPriority(stream: *mut CUstream, flags: c_uint, priority: c_int);
     fn cuStreamDestroy_v2(stream: CUstream);
     fn cuStreamSynchronize(stream: CUstream);
     fn cuStreamWaitEvent(stream: CUstream, event: CUevent, flags: c_uint);
     fn cuLaunchHostFunc(stream: CUstream, function: CUhostFn, user_data: *mut c_void);
+    fn cuStreamAddCallback(
+        stream: CUstream,
+        callback: CUstreamCallback,
+        user_data: *mut c_void,
+        flags: c_uint,
+    );
     fn cuEventCreate(event: *mut CUevent, flags: c_uint);
     fn cuEventDestroy_v2(event: CUevent);
     fn cuEventRecord(event: CUevent, stream: CUstream);
@@ -220,6 +336,12 @@ driver_api! {
     fn cuEventQuery(event: CUevent);
     fn cuEventElapsedTime(milliseconds: *mut f32, start: CUevent, end: CUevent);
     fn cuMemAllocAsync(pointer: *mut CUdeviceptr, bytes: usize, stream: CUstream);
+    fn cuMemAllocFromPoolAsync(
+        pointer: *mut CUdeviceptr,
+        bytes: usize,
+        pool: CUmemoryPool,
+        stream: CUstream,
+    );
     fn cuMemFreeAsync(pointer: CUdeviceptr, stream: CUstream);
     fn cuMemAlloc_v2(pointer: *mut CUdeviceptr, bytes: usize);
     fn cuMemFree_v2(pointer: CUdeviceptr);
@@ -246,6 +368,8 @@ driver_api! {
     fn cuMemcpyDtoH_v2(target: *mut c_void, source: CUdeviceptr, bytes: usize);
     fn cuMemHostAlloc(pointer: *mut *mut c_void, bytes: usize, flags: c_uint);
     fn cuMemFreeHost(pointer: *mut c_void);
+    fn cuMemPoolCreate(pool: *mut CUmemoryPool, props: *const CUmemPoolProps);
+    fn cuMemPoolDestroy(pool: CUmemoryPool);
     fn cuMemPoolSetAttribute(
         pool: CUmemoryPool,
         attribute: CUmemPool_attribute,
@@ -259,6 +383,12 @@ driver_api! {
     fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void);
     fn cuModuleUnload(module: CUmodule);
     fn cuModuleGetFunction(function: *mut CUfunction, module: CUmodule, name: *const c_char);
+    fn cuOccupancyMaxActiveBlocksPerMultiprocessor(
+        num_blocks: *mut c_int,
+        function: CUfunction,
+        block_size: c_int,
+        dynamic_shared_mem_bytes: usize,
+    );
     fn cuLaunchKernel(
         function: CUfunction,
         grid_x: c_uint,
@@ -276,15 +406,40 @@ driver_api! {
     fn cuGetErrorString(error: CUresult, description: *mut *const c_char);
 }
 
+/// Distinguishes an unavailable library from an incompatible library that opened successfully.
+#[derive(Debug)]
+pub(crate) enum DriverLoadError {
+    LibraryUnavailable,
+    MissingSymbol(String),
+}
+
+impl fmt::Display for DriverLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LibraryUnavailable => {
+                write!(
+                    f,
+                    "none of [{}] could be loaded",
+                    DRIVER_LIBRARIES.join(", ")
+                )
+            }
+            Self::MissingSymbol(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// The cached library-loading or symbol-resolution error, loading the driver on first use.
+pub(crate) fn driver_load_error() -> Option<&'static DriverLoadError> {
+    driver().err()
+}
+
 /// The process-wide driver entry points, loaded on first use.
-fn driver() -> Result<&'static Driver, &'static str> {
-    static DRIVER: OnceLock<Result<Driver, String>> = OnceLock::new();
+fn driver() -> Result<&'static Driver, &'static DriverLoadError> {
+    static DRIVER: OnceLock<Result<Driver, DriverLoadError>> = OnceLock::new();
     DRIVER
         .get_or_init(|| {
-            let library = open_library()
-                .ok_or_else(|| format!("none of {DRIVER_LIBRARIES:?} could be loaded"))?;
-            Driver::load(library)
+            let library = open_library().ok_or(DriverLoadError::LibraryUnavailable)?;
+            Driver::load(library).map_err(DriverLoadError::MissingSymbol)
         })
         .as_ref()
-        .map_err(String::as_str)
 }

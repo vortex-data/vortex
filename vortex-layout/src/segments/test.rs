@@ -58,3 +58,39 @@ impl SegmentSink for TestSegments {
         Ok(segment_id)
     }
 }
+
+/// A [`SegmentSource`] that records the segments requested from an inner source.
+///
+/// Clones share the record.
+#[derive(Clone)]
+pub struct CountingSegmentSource {
+    inner: Arc<dyn SegmentSource>,
+    requested: Arc<Mutex<Vec<SegmentId>>>,
+}
+
+impl CountingSegmentSource {
+    /// Wraps `inner`, starting with no requests.
+    pub fn new(inner: Arc<dyn SegmentSource>) -> Self {
+        Self {
+            inner,
+            requested: Arc::default(),
+        }
+    }
+
+    /// Returns how many segments have been requested so far.
+    pub fn requests(&self) -> usize {
+        self.requested.lock().len()
+    }
+
+    /// Returns the segments requested so far, in request order.
+    pub fn requested_segments(&self) -> Vec<SegmentId> {
+        self.requested.lock().clone()
+    }
+}
+
+impl SegmentSource for CountingSegmentSource {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        self.requested.lock().push(id);
+        self.inner.request(id)
+    }
+}

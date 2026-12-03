@@ -7,16 +7,19 @@ use std::sync::Arc;
 
 use arbitrary::Arbitrary;
 use arbitrary::Error::IncorrectFormat;
+use arbitrary::Error::NotEnoughData;
 use arbitrary::Result;
 use arbitrary::Unstructured;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::arrays::BoolArray;
 use crate::arrays::ChunkedArray;
+use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::NullArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
@@ -36,7 +39,6 @@ use crate::dtype::NativePType;
 use crate::dtype::Nullability;
 use crate::dtype::OffsetBuilderPType;
 use crate::dtype::PType;
-use crate::match_each_decimal_value_type;
 use crate::scalar::Scalar;
 use crate::scalar::arbitrary::random_scalar;
 use crate::validity::Validity;
@@ -73,7 +75,11 @@ impl<'a> ArbitraryWith<'a, ArbitraryArrayConfig> for ArbitraryArray {
             Some(dtype) => dtype.clone(),
             None => u.arbitrary()?,
         };
-        let len = u.int_in_range(config.len.clone())?;
+        // When the input runs out, every value reads as zero. Rows past the remaining input
+        // bytes are therefore not controlled by the input, so they only make each run slower.
+        let min_len = *config.len.start();
+        let max_len = (*config.len.end()).min(u.len()).max(min_len);
+        let len = u.int_in_range(min_len..=max_len)?;
 
         random_array(u, &dtype, Some(len)).map(ArbitraryArray)
     }
@@ -115,6 +121,9 @@ fn random_array_chunk(
     chunk_len: Option<usize>,
 ) -> Result<ArrayRef> {
     match dtype {
+        DType::FixedSizeBinary(byte_width, n) => {
+            random_fixed_size_binary(u, *byte_width, *n, chunk_len)
+        }
         DType::Null => Ok(NullArray::new(
             chunk_len
                 .map(Ok)
@@ -143,20 +152,18 @@ fn random_array_chunk(
         },
         d @ DType::Decimal(decimal, n) => {
             let elem_len = chunk_len.unwrap_or(u.int_in_range(0..=20)?);
-            match_each_decimal_value_type!(decimal.canonical_values_type(), |D| {
-                let mut builder = DecimalBuilder::new_in::<D>(
-                    *decimal,
-                    *n,
-                    vortex_buffer::BufferAllocatorRef::static_ref(),
-                );
-                for _i in 0..elem_len {
-                    let random_decimal = random_scalar(u, d)?;
-                    builder.append_scalar(&random_decimal).vortex_expect(
-                        "was somehow unable to append a decimal to a decimal builder",
-                    );
-                }
-                Ok(builder.finish())
-            })
+            let mut builder = DecimalBuilder::new_in(
+                *decimal,
+                *n,
+                vortex_buffer::BufferAllocatorRef::static_ref(),
+            );
+            for _ in 0..elem_len {
+                let scalar = random_scalar(u, d)?;
+                builder
+                    .append_scalar(&scalar)
+                    .vortex_expect("random scalar has the builder's decimal dtype");
+            }
+            Ok(builder.finish())
         }
         DType::Utf8(n) => random_string(u, *n, chunk_len),
         DType::Binary(n) => random_bytes(u, *n, chunk_len),
@@ -315,7 +322,6 @@ fn random_list_with_offset_type<O: OffsetBuilderPType>(
     let mut builder = ListViewBuilder::<O, O>::with_capacity_in(
         Arc::clone(elem_dtype),
         null,
-        array_length,
         10,
         vortex_buffer::BufferAllocatorRef::static_ref(),
     );
@@ -405,6 +411,23 @@ fn random_primitive<'a, T: Arbitrary<'a> + NativePType>(
     let v = arbitrary_vec_of_len::<T>(u, len)?;
     let validity = random_validity(u, nullability, v.len())?;
     Ok(PrimitiveArray::new(Buffer::copy_from(v), validity).into_array())
+}
+
+fn random_fixed_size_binary(
+    u: &mut Unstructured,
+    byte_width: u32,
+    nullability: Nullability,
+    len: Option<usize>,
+) -> Result<ArrayRef> {
+    let len = len.map(Ok).unwrap_or_else(|| u.int_in_range(0..=100))?;
+    let values_len = len.checked_mul(byte_width as usize).ok_or(NotEnoughData)?;
+    let values = ByteBuffer::copy_from(u.bytes(values_len)?);
+    let validity = random_validity(u, nullability, len)?;
+    Ok(
+        FixedSizeBinaryArray::try_new(values, byte_width, validity, len)
+            .vortex_expect("random fixed-size binary values match their length")
+            .into_array(),
+    )
 }
 
 fn random_bool(

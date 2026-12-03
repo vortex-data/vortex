@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+query I
+COPY (SELECT 42 AS constant FROM generate_series(1, 100) t(i)) TO '${TMP_FILE}';
+----
+100
+
+query I
+SELECT constant FROM '${TMP_FILE}' LIMIT 1;
+----
+42

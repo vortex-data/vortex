@@ -25,9 +25,11 @@ use vortex_array::assert_arrays_eq;
 use vortex_array::compute::conformance::consistency::test_array_consistency;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
 use vortex_array::session::ArraySessionExt;
 use vortex_array::smallvec::smallvec;
+use vortex_array::test_harness::trace::trace_op;
 use vortex_buffer::Buffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
@@ -146,14 +148,20 @@ fn consistency(#[case] arrays: VortexResult<(FoRArray, PrimitiveArray)>) -> Vort
 fn slice_keeps_chunk_alignment(#[case] start: usize, #[case] end: usize) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let (array, expected) = unsigned()?;
-    let sliced = array.into_array().slice(start..end)?;
+    let sliced = array
+        .into_array()
+        .slice(start..end)?
+        .optimize_ctx(&*SESSION)?;
     assert_arrays_eq!(sliced, expected.into_array().slice(start..end)?, &mut ctx);
 
     if let Some(sliced) = sliced.as_opt::<FoR>() {
         assert_eq!(usize::from(sliced.offset()), start % FL_CHUNK_SIZE);
         // Slicing a slice composes offsets.
         let len = end - start;
-        let inner: ArrayRef = sliced.array().slice(len / 3..len)?;
+        let inner: ArrayRef = sliced
+            .array()
+            .slice(len / 3..len)?
+            .optimize_ctx(&*SESSION)?;
         let expected = unsigned()?.1.into_array().slice(start + len / 3..end)?;
         assert_arrays_eq!(inner, expected, &mut ctx);
     }
@@ -168,7 +176,10 @@ fn global_reference_survives_slicing() -> VortexResult<()> {
     )?;
     assert_eq!(global(&array)?, 7u32.into());
     assert!(array.blocked_references().is_none());
-    let sliced = array.into_array().slice(1500..1600)?;
+    let sliced = array
+        .into_array()
+        .slice(1500..1600)?
+        .optimize_ctx(&SESSION)?;
     assert_eq!(global(&sliced.as_::<FoR>().into_owned())?, 7u32.into());
     Ok(())
 }
@@ -335,7 +346,10 @@ fn fused_decode_sliced(
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let (array, expected) = fused(bit_width, signed)?;
-    let sliced = array.into_array().slice(start..end)?;
+    let sliced = array
+        .into_array()
+        .slice(start..end)?
+        .optimize_ctx(&SESSION)?;
     let sliced_for = sliced.as_::<FoR>();
     // A BitPacked child with patches slices lazily, which takes the unfused path.
     assert_eq!(sliced_for.encoded().is::<BitPacked>(), bit_width == 3);
@@ -476,5 +490,29 @@ fn empty_for_leaves_constant_partial_empty() -> VortexResult<()> {
     acc.accumulate(&empty, &mut ctx)?;
 
     assert_eq!(acc.finish()?, Scalar::bool(true, Nullability::NonNullable));
+    Ok(())
+}
+
+/// FoR asks for its encoded child as its spine: the last slot it waits for, whose values it only
+/// shifts by its reference. A spine executes like any slot, so the values are unchanged.
+#[test]
+fn for_requests_its_encoded_child_as_its_spine() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let inner = FoR::try_new(buffer![1u32, 2, 3].into_array(), Scalar::from(10u32))?;
+    let outer = FoR::try_new(inner.into_array(), Scalar::from(100u32))?.into_array();
+    let traced = trace_op(|| outer.execute::<PrimitiveArray>(&mut ctx))?;
+    let trace = traced.trace.to_string();
+    assert!(
+        trace.contains(
+            "ExecuteSpine slot=0 parent=fastlanes.for.v2(u32, len=3) \
+             child=fastlanes.for.v2(u32, len=3)"
+        ),
+        "{trace}"
+    );
+    assert_arrays_eq!(
+        traced.output,
+        buffer![111u32, 112, 113].into_array(),
+        &mut ctx
+    );
     Ok(())
 }

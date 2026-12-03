@@ -17,6 +17,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::ExecutionResult;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Primitive;
+use vortex_array::block::BlockSource;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::dtype::DType;
@@ -27,7 +28,6 @@ use vortex_array::patches::PatchesData;
 use vortex_array::require_opt_child;
 use vortex_array::require_patches;
 use vortex_array::require_validity;
-use vortex_array::serde::ArrayChildren;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::VTable;
 use vortex_array::vtable::child_to_validity;
@@ -40,6 +40,7 @@ use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
 
 use crate::BitPackedArrayExt;
+use crate::BitPackedArraySlotsExt;
 use crate::BitPackedData;
 use crate::BitPackedDataParts;
 use crate::BitWidths;
@@ -54,7 +55,7 @@ use crate::bitpacking::array::BitPackedSlots;
 use crate::bitpacking::array::BitPackedSlotsView;
 use crate::bitpacking::array::PATCH_SLOTS;
 use crate::bitpacking::array::validate_block_offsets;
-use crate::bitpacking::vtable::rules::RULES;
+use crate::block::packed_source;
 mod kernels;
 mod operations;
 mod rules;
@@ -65,6 +66,7 @@ pub type BitPackedArray = Array<BitPacked>;
 
 pub(crate) fn initialize(session: &VortexSession) {
     kernels::initialize(session);
+    rules::register_parent_rules(session);
 }
 
 impl ArrayHash for BitPackedData {
@@ -103,12 +105,13 @@ impl VTable for BitPacked {
         slots: &[Option<ArrayRef>],
     ) -> VortexResult<()> {
         vortex_ensure_eq!(slots.len(), BitPackedSlots::COUNT);
+        let ptype = PType::try_from(dtype)?;
         let bp_slots = BitPackedSlotsView::from_slots(slots);
         match (data.global_bit_width, bp_slots.block_offsets) {
             (Some(_), None) => {}
             (None, Some(block_offsets)) => validate_block_offsets(
                 block_offsets,
-                dtype.as_ptype(),
+                ptype,
                 (len + data.offset as usize).div_ceil(FL_CHUNK_SIZE),
                 data.packed.len(),
             )?,
@@ -122,7 +125,7 @@ impl VTable for BitPacked {
             PatchesData::patches_from_slots(data.patches_data.as_ref(), len, slots, PATCH_SLOTS);
         BitPackedData::validate(
             &data.packed,
-            dtype.as_ptype(),
+            ptype,
             &validity,
             patches.as_ref(),
             data.global_bit_width,
@@ -166,25 +169,6 @@ impl VTable for BitPacked {
         ))
     }
 
-    fn serialize(
-        _array: ArrayView<'_, Self>,
-        _session: &VortexSession,
-    ) -> VortexResult<Option<Vec<u8>>> {
-        Ok(None)
-    }
-
-    fn deserialize(
-        &self,
-        _dtype: &DType,
-        _len: usize,
-        _metadata: &[u8],
-        _buffers: &[BufferHandle],
-        _children: &dyn ArrayChildren,
-        _session: &VortexSession,
-    ) -> VortexResult<ArrayParts<Self>> {
-        vortex_bail!("BitPacked deserialization requires BitPackedPlugin")
-    }
-
     fn append_to_builder(
         array: ArrayView<'_, Self>,
         builder: &mut dyn ArrayBuilder,
@@ -219,7 +203,7 @@ impl VTable for BitPacked {
         require_validity!(array, BitPackedSlots::VALIDITY_CHILD);
         require_opt_child!(
             array,
-            array.slots()[BitPackedSlots::BLOCK_OFFSETS].as_ref(),
+            array.block_offsets(),
             BitPackedSlots::BLOCK_OFFSETS => Primitive
         );
 
@@ -230,12 +214,11 @@ impl VTable for BitPacked {
         Ok(ExecutionResult::done(decoded.into_array()))
     }
 
-    fn reduce_parent(
+    fn block_source(
         array: ArrayView<'_, Self>,
-        parent: &ArrayRef,
-        child_idx: usize,
-    ) -> VortexResult<Option<ArrayRef>> {
-        RULES.evaluate(array, parent, child_idx)
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        packed_source(array, ctx)
     }
 }
 

@@ -15,9 +15,6 @@ use arrow_schema::Fields;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::i256;
-use vortex_array::extension::datetime::AnyTemporal;
-use vortex_array::extension::datetime::TemporalMetadata;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::scalar::BinaryScalar;
 use vortex_array::scalar::BoolScalar;
 use vortex_array::scalar::DecimalScalar;
@@ -29,6 +26,9 @@ use vortex_array::scalar::Utf8Scalar;
 use vortex_error::VortexError;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_temporal::datetime::AnyTemporal;
+use vortex_temporal::datetime::TemporalMetadata;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::dtype::to_data_type_naive;
 
@@ -70,6 +70,7 @@ impl ToArrowDatum for Scalar {
     fn to_arrow_datum(&self) -> Result<Arc<dyn Datum>, VortexError> {
         let value = self;
         match value.dtype() {
+            DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
             DType::Null => Ok(Arc::new(NullArray::new(SCALAR_ARRAY_LEN))),
             DType::Bool(_) => bool_to_arrow(value.as_bool()),
             DType::Primitive(..) => primitive_to_arrow(value.as_primitive()),
@@ -314,6 +315,23 @@ fn extension_to_arrow(scalar: ExtScalar<'_>) -> Result<Arc<dyn Datum>, VortexErr
                 vortex_bail!("Unsupported TimeUnit {unit} for {}", ext_dtype.id())
             }
         },
+        TemporalMetadata::Duration(unit) => match unit {
+            TimeUnit::Nanoseconds => {
+                value_to_arrow_scalar!(primitive.as_::<i64>(), DurationNanosecondArray)
+            }
+            TimeUnit::Microseconds => {
+                value_to_arrow_scalar!(primitive.as_::<i64>(), DurationMicrosecondArray)
+            }
+            TimeUnit::Milliseconds => {
+                value_to_arrow_scalar!(primitive.as_::<i64>(), DurationMillisecondArray)
+            }
+            TimeUnit::Seconds => {
+                value_to_arrow_scalar!(primitive.as_::<i64>(), DurationSecondArray)
+            }
+            TimeUnit::Days => {
+                vortex_bail!("Unsupported TimeUnit {unit} for {}", ext_dtype.id())
+            }
+        },
     }
 }
 
@@ -363,16 +381,16 @@ mod tests {
     use vortex_array::dtype::extension::ExtId;
     use vortex_array::dtype::extension::ExtVTable;
     use vortex_array::dtype::i256;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::Time;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
-    use vortex_array::extension::datetime::TimestampOptions;
     use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::Time;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
+    use vortex_temporal::datetime::TimestampOptions;
 
     use super::ToArrowDatum;
 
@@ -858,6 +876,7 @@ mod tests {
         struct SomeExt;
         impl ExtVTable for SomeExt {
             type Metadata = String;
+            type StoredMetadata = Self::Metadata;
             type NativeValue<'a> = &'a str;
 
             #[expect(clippy::disallowed_methods, reason = "test-only id")]
@@ -869,12 +888,20 @@ mod tests {
                 vortex_bail!("not implemented")
             }
 
-            fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::Metadata> {
+            fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::StoredMetadata> {
                 vortex_bail!("not implemented")
             }
 
-            fn validate_dtype(_ext_dtype: &ExtDType<Self>) -> VortexResult<()> {
-                Ok(())
+            fn metadata_from_storage(
+                &self,
+                stored_metadata: Self::StoredMetadata,
+                _storage_dtype: &DType,
+            ) -> VortexResult<Self::Metadata> {
+                Ok(stored_metadata)
+            }
+
+            fn storage_dtype(_metadata: &Self::Metadata) -> DType {
+                DType::Primitive(PType::I32, Nullability::NonNullable)
             }
 
             fn unpack_native<'a>(
@@ -1059,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "DType utf8 is not a primitive type")]
+    #[should_panic(expected = "vortex.time storage must match its declaration")]
     fn test_temporal_non_primitive_storage_error() {
         let _scalar = Scalar::extension::<Time>(
             TimeUnit::Nanoseconds,

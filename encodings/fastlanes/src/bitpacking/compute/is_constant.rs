@@ -5,7 +5,6 @@ use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use itertools::Itertools;
-use lending_iterator::LendingIterator;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
@@ -36,7 +35,7 @@ impl DynAggregateKernel for BitPackedIsConstantKernel {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<IsConstant>() {
+        if !aggregate_fn.is::<IsConstant>() || batch.is_empty() {
             return Ok(None);
         }
 
@@ -47,9 +46,15 @@ impl DynAggregateKernel for BitPackedIsConstantKernel {
             return Ok(None);
         }
 
-        let result = match_each_integer_ptype!(array.dtype().as_ptype(), |P| {
-            bitpacked_is_constant::<P, { IS_CONST_LANE_WIDTH / size_of::<P>() }>(array, ctx)?
-        });
+        let result = if batch.all_invalid(ctx)? {
+            true
+        } else if !batch.all_valid(ctx)? {
+            false
+        } else {
+            match_each_integer_ptype!(array.dtype().as_ptype(), |P| {
+                bitpacked_is_constant::<P, { IS_CONST_LANE_WIDTH / size_of::<P>() }>(array, ctx)?
+            })
+        };
 
         Ok(Some(IsConstant::make_partial(batch, result, ctx)?))
     }
@@ -94,7 +99,7 @@ fn bitpacked_is_constant<T: BitPackedUnpack, const WIDTH: usize>(
     let mut first_chunk_value = None;
     {
         let mut chunks_iter = bit_unpack_iterator.full_chunks();
-        while let Some(chunk) = chunks_iter.next() {
+        while let Some(chunk) = chunks_iter.next_chunk() {
             if let Some((indices, patches, offset)) = &patches {
                 let chunk_len = chunk.len();
                 apply_patches(
@@ -191,24 +196,122 @@ fn apply_patches_idx_typed<T: BitPackedUnpack, I: IntegerPType>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::LazyLock;
+    use std::ops::Range;
 
+    use rstest::rstest;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
     use vortex_array::aggregate_fn::fns::is_constant::is_constant;
-    use vortex_buffer::buffer;
+    use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
+    use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::slice::SliceKernel;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
     use vortex_error::VortexResult;
-    use vortex_session::VortexSession;
 
+    use super::BitPackedIsConstantKernel;
+    use crate::BitPacked;
     use crate::BitPackedData;
+    use crate::test::SESSION;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
-
-    #[test]
-    fn is_constant_with_patches() -> VortexResult<()> {
+    /// The kernel's answer for `array`, or `None` when it leaves the answer to the generic path.
+    fn kernel(array: &ArrayRef) -> VortexResult<Option<bool>> {
         let mut ctx = SESSION.create_execution_ctx();
-        let array = BitPackedData::encode(&buffer![4; 1025].into_array(), 2, &mut ctx)?;
-        assert!(is_constant(&array.into_array(), &mut ctx)?);
+        let aggregate = IsConstant.bind(EmptyOptions);
+        let Some(partial) = BitPackedIsConstantKernel.aggregate(&aggregate, array, &mut ctx)?
+        else {
+            return Ok(None);
+        };
+        let mut accumulator = aggregate.accumulator(array.dtype())?;
+        accumulator.combine_partials(&partial)?;
+        Ok(accumulator.finish()?.as_bool().value())
+    }
+
+    /// `len` rows of 1, with 9 at `outliers`. At bit width 2, every 9 is a patch.
+    fn ones_with(len: usize, outliers: &[usize]) -> PrimitiveArray {
+        PrimitiveArray::from_iter((0..len).map(|i| if outliers.contains(&i) { 9u32 } else { 1 }))
+    }
+
+    /// 4 in rows 100 to 2900, which is a patch at bit width 2, and a packed 1 around them.
+    fn patched_inside() -> PrimitiveArray {
+        PrimitiveArray::from_iter(
+            (0..3000).map(|i| if (100..2900).contains(&i) { 4u32 } else { 1 }),
+        )
+    }
+
+    // At bit width 2, 3000 rows hold two full chunks and a trailer, 1024 rows hold a single full
+    // chunk, and 1025 rows a full chunk and a one-row trailer; the slice 100..2900 adds a partial
+    // first chunk.
+    #[rstest]
+    #[case::single_full_chunk_all_patched(PrimitiveArray::from_iter([4u32; 1024]), 0..1024, true)]
+    #[case::single_full_chunk_with_outlier(ones_with(1024, &[512]), 0..1024, false)]
+    #[case::all_patched(PrimitiveArray::from_iter([4u32; 3000]), 0..3000, true)]
+    #[case::patch_in_one_row_trailer(ones_with(1025, &[1024]), 0..1025, false)]
+    #[case::patched_inside_sliced(patched_inside(), 100..2900, true)]
+    fn kernel_applies_patches(
+        #[case] source: PrimitiveArray,
+        #[case] range: Range<usize>,
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let source = source.into_array();
+        let packed = BitPackedData::encode(&source, 2, &mut ctx)?;
+        // `ArrayRef::slice` stays a lazy `SliceArray` over patched arrays, so slice with the
+        // kernel, which also slices the patches.
+        let array = <BitPacked as SliceKernel>::slice(packed.as_view(), range.clone(), &mut ctx)?
+            .expect("the slice kernel slices patched arrays");
+        assert_eq!(kernel(&array)?, Some(expected));
+        assert_eq!(
+            is_constant(&array, &mut ctx)?,
+            is_constant(&source.slice(range)?, &mut ctx)?
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::all_valid_constant(
+        PrimitiveArray::new(Buffer::from_iter([1u32; 1024]), Validity::AllValid),
+        Some(true)
+    )]
+    #[case::all_invalid_varying_packed(
+        PrimitiveArray::new(
+            Buffer::from_iter((0u32..1024).map(|i| i % 4)),
+            Validity::AllInvalid,
+        ),
+        Some(true)
+    )]
+    #[case::all_null_bitmap_varying_packed(
+        PrimitiveArray::new(
+            Buffer::from_iter((0u32..1024).map(|i| i % 4)),
+            Validity::Array(BoolArray::from_iter([false; 1024]).into_array()),
+        ),
+        Some(true)
+    )]
+    #[case::mixed_null_constant_packed(
+        PrimitiveArray::new(
+            Buffer::from_iter([1u32; 1024]),
+            Validity::from_iter((0..1024).map(|i| i != 500)),
+        ),
+        Some(false)
+    )]
+    #[case::empty(PrimitiveArray::from_iter(std::iter::empty::<u32>()), None)]
+    fn test_kernel_respects_validity_and_empty(
+        #[case] source: PrimitiveArray,
+        #[case] expected: Option<bool>,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let source = source.into_array();
+        let packed = BitPackedData::encode(&source, 2, &mut ctx)?.into_array();
+        assert_eq!(kernel(&packed)?, expected);
+        assert_eq!(
+            is_constant(&packed, &mut ctx)?,
+            is_constant(&source, &mut ctx)?
+        );
         Ok(())
     }
 }

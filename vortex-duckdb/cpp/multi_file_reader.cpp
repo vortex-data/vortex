@@ -8,6 +8,12 @@
 #include "vortex.h"
 
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
+#include "duckdb/storage/table/column_segment.hpp"
 
 unique_ptr<FunctionData> VortexBindData::Copy() const {
     auto result = make_uniq<VortexBindData>();
@@ -189,6 +195,25 @@ VortexReaderInterface::InitializeGlobalState(ClientContext &context,
     }
 
     auto result = make_uniq<VortexGlobalState>();
+    if (input.filters && !duckdb_reader_is_aggregate(ffi_bind)) {
+        vector<bool> projected(column_ids.size(), projection_ids_count == 0);
+        for (idx_t i = 0; i < projection_ids_count; ++i) {
+            projected[projection_ids[i]] = true;
+        }
+        for (idx_t i = 0; i < column_ids.size(); ++i) {
+            const auto field = column_ids[i];
+            // Projection::new omits virtual columns except file_row_number.
+            if (IsVirtualColumn(field) && field != MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
+                continue;
+            }
+            optional_idx original;
+            if (projected[i] && !IsVirtualColumn(field) && !input.column_indexes[i].HasChildren() &&
+                !duckdb_reader_has_projection_expression(ffi_bind, field)) {
+                original = field;
+            }
+            result->join_filter_columns.push_back(original);
+        }
+    }
     result->ffi_bind_data = ffi_bind;
     result->ffi_global_state = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_global_state));
     return result;
@@ -261,12 +286,126 @@ bool VortexBaseReader::TryInitializeScan(ClientContext &,
     return duckdb_reader_try_initialize_scan(ffi_local, ffi_file_ptr);
 }
 
-AsyncResult VortexBaseReader::Scan(ClientContext &,
+/// Collects the selectivity-optional filters of `expr`, at its root or under an AND. A hash join
+/// pushes its bloom and prefix range filters into the scan as these.
+static void
+CollectJoinFilters(const Expression &expr, const LogicalType &type, vector<unique_ptr<Expression>> &out) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+        expr.Cast<BoundFunctionExpression>().Function().GetName() ==
+            SelectivityOptionalFilterScalarFun::NAME) {
+        const auto &args = expr.Cast<BoundFunctionExpression>().GetChildren();
+        if (args.size() == 1 && args[0]->GetExpressionClass() == ExpressionClass::BOUND_REF &&
+            args[0]->Cast<BoundReferenceExpression>().Index() == 0 && args[0]->GetReturnType() == type) {
+            out.push_back(expr.Copy());
+        }
+        return;
+    }
+    if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+        for (const auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+            CollectJoinFilters(*child, type, out);
+        }
+    }
+}
+
+/// The join filters of `reader`'s single-column filters on columns the reader exports as they are.
+///
+/// Vortex prunes and filters with what it can express, and skips an optional filter it cannot,
+/// such as a bloom or prefix range filter. Evaluating these on each chunk, as DuckDB's Parquet
+/// reader does, drops rows the join would discard. A filter Vortex already applied keeps every
+/// row, so DuckDB pauses it.
+static vector<VortexJoinFilter> InitializeJoinFilters(ClientContext &context,
+                                                      const BaseFileReader &reader,
+                                                      const vector<optional_idx> &exported) {
+    vector<VortexJoinFilter> result;
+    if (!reader.filters) {
+        return result;
+    }
+    for (const auto &entry : *reader.filters) {
+        const idx_t column = entry.GetIndex().GetIndex();
+        // DuckDB keys filters by file-local scan position. Vortex exports the global projection.
+        // Only use the slot when both refer to the very same unmodified storage field.
+        if (column >= exported.size() || !exported[column].IsValid() ||
+            column >= reader.column_indexes.size()) {
+            continue;
+        }
+        const auto field = exported[column].GetIndex();
+        const auto &local = reader.column_indexes[column];
+        if (local.GetPrimaryIndex() != field || local.HasChildren() || reader.cast_map.count(field) ||
+            reader.expression_map.count(entry.GetIndex())) {
+            continue;
+        }
+        const auto &filter = entry.Filter();
+        if (filter.filter_type != TableFilterType::EXPRESSION_FILTER) {
+            continue;
+        }
+        const auto &expression_filter = filter.Cast<ExpressionFilter>();
+        if (!expression_filter.column_indexes.empty()) {
+            continue;
+        }
+        vector<unique_ptr<Expression>> join_filters;
+        const auto &type = reader.columns[field].type;
+        if (local.HasType() && local.GetScanType() != type) {
+            continue;
+        }
+        CollectJoinFilters(*expression_filter.expr, type, join_filters);
+        if (join_filters.empty()) {
+            continue;
+        }
+        unique_ptr<Expression> expr;
+        if (join_filters.size() == 1) {
+            expr = std::move(join_filters[0]);
+        } else {
+            auto conjunction = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+            conjunction->GetChildrenMutable() = std::move(join_filters);
+            expr = std::move(conjunction);
+        }
+        auto owned = make_uniq<ExpressionFilter>(std::move(expr));
+        auto state = TableFilterState::Initialize(context, *owned);
+        result.push_back(VortexJoinFilter {column, std::move(owned), std::move(state)});
+    }
+    return result;
+}
+
+/// Keeps the rows of `chunk` that pass every join filter.
+static void ApplyJoinFilters(vector<VortexJoinFilter> &filters, DataChunk &chunk) {
+    const idx_t count = chunk.size();
+    if (filters.empty() || count == 0) {
+        return;
+    }
+    SelectionVector sel;
+    sel.Initialize(nullptr);
+    idx_t approved = count;
+    for (auto &filter : filters) {
+        if (filter.column >= chunk.ColumnCount()) {
+            continue;
+        }
+        ColumnSegment::FilterSelection(sel, chunk.data[filter.column], *filter.state, count, approved);
+        if (approved == 0) {
+            break;
+        }
+    }
+    if (approved == count) {
+        return;
+    }
+    if (approved == 0) {
+        chunk.Reset();
+        return;
+    }
+    chunk.Slice(sel, approved);
+}
+
+AsyncResult VortexBaseReader::Scan(ClientContext &context,
                                    GlobalTableFunctionState &global_state,
                                    LocalTableFunctionState &local_state,
                                    DataChunk &chunk) {
     VortexGlobalState &global = global_state.Cast<VortexGlobalState>();
     VortexLocalState &local = local_state.Cast<VortexLocalState>();
+
+    if (!global.join_filter_columns.empty() &&
+        (!file_list_idx.IsValid() || local.join_filters_file != file_list_idx)) {
+        local.join_filters = InitializeJoinFilters(context, *this, global.join_filter_columns);
+        local.join_filters_file = file_list_idx;
+    }
 
     duckdb_vx_error error = nullptr;
     duckdb_data_chunk ffi_chunk = reinterpret_cast<duckdb_data_chunk>(&chunk);
@@ -276,6 +415,9 @@ AsyncResult VortexBaseReader::Scan(ClientContext &,
     const bool has_more_data = duckdb_reader_scan(ffi_file_ptr, ffi_global, ffi_local, ffi_chunk, &error);
     if (error) {
         throw InvalidInputException(IntoErrString(error));
+    }
+    if (!local.join_filters.empty() && has_more_data) {
+        ApplyJoinFilters(local.join_filters, chunk);
     }
     return has_more_data ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
 }
@@ -317,6 +459,55 @@ static Value &UnwrapValue(duckdb_value value) {
     return *(reinterpret_cast<Value *>(value));
 }
 
+// Duckdb's JOIN planner incorrectly estimates cardinality for a table function
+// which pushes down filters. This leads to inability to run sf=100 benchmarks.
+// However, the planner has a better estimate if we provide distinct count.
+// We don't store it in Vortex files so we estimate it here based on min/max
+// stats. DuckDB does it on its own so we're partially duplicating the logic
+// here, see GetMinMaxDistinctCount.
+// TODO(myrrc) remove after https://github.com/duckdb/duckdb/pull/28099 is
+// merged
+
+template <class T>
+static idx_t span_distinct_count(const BaseStatistics &stats, idx_t row_count) {
+    const hugeint_t min = Hugeint::Convert(NumericStats::Min(stats).GetValueUnsafe<T>());
+    const hugeint_t max = Hugeint::Convert(NumericStats::Max(stats).GetValueUnsafe<T>());
+    if (max < min) {
+        return 0;
+    }
+    const hugeint_t span = max - min + hugeint_t(1);
+    if (span > hugeint_t(row_count)) {
+        return row_count;
+    }
+    return Hugeint::Cast<idx_t>(span);
+}
+
+static idx_t min_max_distinct_count(const BaseStatistics &stats, idx_t row_count) {
+    if (row_count == 0 || !NumericStats::HasMinMax(stats)) {
+        return 0;
+    }
+    switch (stats.GetType().InternalType()) {
+    case PhysicalType::INT8:
+        return span_distinct_count<int8_t>(stats, row_count);
+    case PhysicalType::INT16:
+        return span_distinct_count<int16_t>(stats, row_count);
+    case PhysicalType::INT32:
+        return span_distinct_count<int32_t>(stats, row_count);
+    case PhysicalType::INT64:
+        return span_distinct_count<int64_t>(stats, row_count);
+    case PhysicalType::UINT8:
+        return span_distinct_count<uint8_t>(stats, row_count);
+    case PhysicalType::UINT16:
+        return span_distinct_count<uint16_t>(stats, row_count);
+    case PhysicalType::UINT32:
+        return span_distinct_count<uint32_t>(stats, row_count);
+    case PhysicalType::UINT64:
+        return span_distinct_count<uint64_t>(stats, row_count);
+    default:
+        return 0;
+    }
+}
+
 static unique_ptr<BaseStatistics> numeric_stats(duckdb_column_statistics &stats, LogicalType type) {
     BaseStatistics out = NumericStats::CreateUnknown(type);
     if (stats.min) {
@@ -330,6 +521,7 @@ static unique_ptr<BaseStatistics> numeric_stats(duckdb_column_statistics &stats,
     if (!stats.has_null) {
         out.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
     }
+    out.SetDistinctCount(min_max_distinct_count(out, stats.row_count));
     return out.ToUnique();
 }
 
@@ -393,7 +585,8 @@ unique_ptr<BaseStatistics> to_duckdb_statistics(duckdb_column_statistics &statis
     case TIMESTAMP_MS:
     case TIMESTAMP:
     case TIMESTAMP_NS:
-    case TIMESTAMP_TZ: {
+    case TIMESTAMP_TZ:
+    case TIMESTAMP_TZ_NS: {
         return numeric_stats(statistics, *type);
     }
     case VARCHAR:

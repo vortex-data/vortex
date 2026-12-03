@@ -32,6 +32,7 @@ datafusion-pruning = { workspace = true }
 futures = { workspace = true }
 itertools = { workspace = true }
 object_store = { workspace = true }
+parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "fs"] }
 tokio-stream = { workspace = true }
 tracing = { workspace = true, features = ["std", "attributes"] }
@@ -42,12 +43,20 @@ vortex-utils = { workspace = true, features = ["dashmap"] }
 [dev-dependencies]
 anyhow = { workspace = true }
 datafusion = { workspace = true }
+divan = { workspace = true }
 insta = { workspace = true }
+mimalloc = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "fs"] }
 url = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-json = { workspace = true }
+vortex-tensor = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "nested_schema"
+harness = false

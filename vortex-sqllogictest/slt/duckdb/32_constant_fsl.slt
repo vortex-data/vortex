@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+query I
+COPY (SELECT [1, 2, 3]::INTEGER[3] AS constant
+    FROM generate_series(1, 100) t(i))
+TO '${TMP_FILE}';
+----
+100
+
+query I
+SELECT count(*) FROM '${TMP_FILE}' WHERE constant[2] = 2
+AND constant = [1, 2, 3]::INTEGER[3];
+----
+100

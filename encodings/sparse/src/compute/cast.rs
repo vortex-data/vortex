@@ -7,7 +7,8 @@ use vortex_array::IntoArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::fns::cast::CastReduce;
+use vortex_array::scalar::StructCastMode;
+use vortex_array::scalar_fn::builtin::cast::CastReduce;
 use vortex_error::VortexResult;
 
 use crate::Sparse;
@@ -24,7 +25,9 @@ impl CastReduce for Sparse {
             // We skip casting it entirely and substitute a default value for the target dtype.
             Scalar::default_value(dtype)
         } else {
-            array.fill_scalar().cast(dtype)?
+            array
+                .fill_scalar()
+                .cast_with_mode(dtype, StructCastMode::ByName)?
         };
 
         Ok(Some(
@@ -40,14 +43,18 @@ mod tests {
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::compute::conformance::cast::test_cast_conformance;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_session::VortexSession;
 
@@ -148,6 +155,26 @@ mod tests {
     }
 
     #[test]
+    fn test_cast_bool_sparse_to_f64() -> vortex_error::VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let sparse = Sparse::try_new(
+            buffer![1u64, 3].into_array(),
+            BoolArray::from_iter([false, false]).into_array(),
+            5,
+            Scalar::bool(true, Nullability::NonNullable),
+            &mut ctx,
+        )?;
+
+        let casted = sparse
+            .into_array()
+            .cast(DType::Primitive(PType::F64, Nullability::NonNullable))?;
+
+        let expected = PrimitiveArray::from_iter([1.0f64, 0.0, 1.0, 0.0, 1.0]);
+        assert_arrays_eq!(casted, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
     fn test_fill_null_sparse_with_null_fill() -> vortex_error::VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         // Regression test for https://github.com/vortex-data/vortex/issues/6932
@@ -168,6 +195,97 @@ mod tests {
             filled.dtype(),
             &DType::Primitive(PType::U64, Nullability::NonNullable)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_sparse_struct_null_fill_added_nullable_field() -> vortex_error::VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let src_dtype = DType::struct_(
+            [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
+            Nullability::Nullable,
+        );
+        let patches = StructArray::try_new(
+            FieldNames::from(["a"]),
+            vec![PrimitiveArray::from_iter([10_i32, 20]).into_array()],
+            2,
+            Validity::AllValid,
+        )?;
+        let sparse = Sparse::try_new(
+            buffer![1u64, 3].into_array(),
+            patches.into_array(),
+            4,
+            Scalar::null(src_dtype),
+            &mut ctx,
+        )?;
+
+        let target_dtype = DType::struct_(
+            [
+                ("a", DType::Primitive(PType::I64, Nullability::NonNullable)),
+                ("b", DType::Primitive(PType::I32, Nullability::Nullable)),
+            ],
+            Nullability::Nullable,
+        );
+        let casted = sparse.into_array().cast(target_dtype)?;
+        let expected = StructArray::try_new(
+            FieldNames::from(["a", "b"]),
+            vec![
+                PrimitiveArray::from_iter([0_i64, 10, 0, 20]).into_array(),
+                PrimitiveArray::from_option_iter([None::<i32>, None, None, None]).into_array(),
+            ],
+            4,
+            Validity::from_iter([false, true, false, true]),
+        )?;
+        assert_arrays_eq!(casted, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_sparse_struct_non_null_fill_reordered_fields() -> vortex_error::VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let src_dtype = DType::struct_(
+            [
+                ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
+                ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
+            ],
+            Nullability::NonNullable,
+        );
+        let patches = StructArray::try_new(
+            FieldNames::from(["a", "b"]),
+            vec![
+                PrimitiveArray::from_iter([10_i32]).into_array(),
+                PrimitiveArray::from_iter([20_i32]).into_array(),
+            ],
+            1,
+            Validity::NonNullable,
+        )?;
+        let fill = Scalar::struct_(src_dtype, [Scalar::from(1_i32), Scalar::from(2_i32)]);
+        let sparse = Sparse::try_new(
+            buffer![1u64].into_array(),
+            patches.into_array(),
+            3,
+            fill,
+            &mut ctx,
+        )?;
+
+        let target_dtype = DType::struct_(
+            [
+                ("b", DType::Primitive(PType::I64, Nullability::NonNullable)),
+                ("a", DType::Primitive(PType::I64, Nullability::NonNullable)),
+            ],
+            Nullability::NonNullable,
+        );
+        let casted = sparse.into_array().cast(target_dtype)?;
+        let expected = StructArray::try_new(
+            FieldNames::from(["b", "a"]),
+            vec![
+                PrimitiveArray::from_iter([2_i64, 20, 2]).into_array(),
+                PrimitiveArray::from_iter([1_i64, 10, 1]).into_array(),
+            ],
+            3,
+            Validity::NonNullable,
+        )?;
+        assert_arrays_eq!(casted, expected, &mut ctx);
         Ok(())
     }
 }

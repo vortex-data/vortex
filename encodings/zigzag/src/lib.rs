@@ -3,7 +3,7 @@
 
 pub use array::*;
 pub use compress::*;
-use vortex_array::session::ArraySessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
 
 mod array;
@@ -15,6 +15,7 @@ mod slice;
 
 /// Initialize zigzag encoding in the given session.
 pub fn initialize(session: &VortexSession) {
-    session.arrays().register(ZigZag);
+    session.register_array(ZigZag, ZigZag);
     kernel::initialize(session);
+    rules::register_parent_rules(session);
 }

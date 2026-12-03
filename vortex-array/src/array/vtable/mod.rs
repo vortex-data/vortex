@@ -5,7 +5,7 @@
 //!
 //! A Vortex array encoding is implemented by a small static vtable type plus an associated
 //! `TypedArrayData` value stored in each array instance. The vtable owns behavior such as
-//! validation, serialization, execution, child traversal, scalar access, and validity access.
+//! validation, execution, child traversal, scalar access, and validity access.
 //!
 //! The public [`ArrayRef`] API performs common precondition checks before calling
 //! into these traits. Implementations should focus on encoding-specific work and uphold the
@@ -26,7 +26,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
-use vortex_session::VortexSession;
 
 use crate::Array;
 use crate::ArrayRef;
@@ -38,6 +37,8 @@ use crate::IntoArray;
 pub use crate::array::plugin::*;
 use crate::arrays::ConstantArray;
 use crate::arrays::constant::Constant;
+use crate::block::BlockOp;
+use crate::block::BlockSource;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
 use crate::dtype::DType;
@@ -47,7 +48,6 @@ use crate::hash::ArrayEq;
 use crate::hash::ArrayHash;
 use crate::patches::Patches;
 use crate::scalar::ScalarValue;
-use crate::serde::ArrayChildren;
 use crate::validity::Validity;
 
 /// The array [`VTable`] encapsulates logic for an Array type within Vortex.
@@ -55,8 +55,9 @@ use crate::validity::Validity;
 /// The logic is split across several "VTable" traits to enable easier code organization than
 /// simply lumping everything into a single trait.
 ///
-/// From this [`VTable`] trait, we derive implementations for the sealed `DynArrayData` trait and the
-/// public [`ArrayPlugin`] registry trait.
+/// From this [`VTable`] trait, we derive implementations for the sealed `DynArrayData` trait.
+/// Serialization is not part of the vtable: encodings that support serde implement
+/// [`ArrayPlugin`] separately and register it with the session.
 ///
 /// The functions defined in these vtable traits will typically document their pre- and
 /// post-conditions. The pre-conditions are validated inside the `DynArrayData` and [`ArrayRef`]
@@ -83,6 +84,9 @@ pub trait VTable: 'static + Clone + Sized + Send + Sync + Debug {
     /// This is called by [`Array::try_from_parts`](crate::Array::try_from_parts) before the array
     /// is published. Implementations should check dtype, length, slot count, child dtypes/lengths,
     /// metadata bounds, and any buffer shape invariants that unsafe accessors depend on.
+    ///
+    /// Do not read the statistics of the array or its children here. Statistics can come from
+    /// untrusted input, such as a serialized file, so an invariant must be checked on the data.
     fn validate(
         &self,
         data: &Self::TypedArrayData,
@@ -113,35 +117,6 @@ pub trait VTable: 'static + Clone + Sized + Send + Sync + Debug {
         &self,
         array: ArrayView<'_, Self>,
         buffers: &[BufferHandle],
-    ) -> VortexResult<ArrayParts<Self>>;
-
-    /// Serialize encoding metadata into a byte buffer for IPC or file storage.
-    ///
-    /// Buffers and children are serialized separately through [`buffer`](Self::buffer),
-    /// [`nbuffers`](Self::nbuffers), and child traversal.
-    ///
-    /// Return `Ok(None)` if this encoding cannot be serialized. This includes in-memory-only
-    /// encodings and encodings whose wire format is owned by a separate [`ArrayPlugin`]. Do not
-    /// return an error for this case: the caller decides how to report an unserializable array.
-    /// Return an error only when an array that can be serialized fails to serialize.
-    fn serialize(
-        array: ArrayView<'_, Self>,
-        session: &VortexSession,
-    ) -> VortexResult<Option<Vec<u8>>>;
-
-    /// Deserialize an array from serialized metadata, buffers, and children.
-    ///
-    /// The returned [`ArrayParts`] are still validated by the generic adapter.
-    /// Deserializers should use the provided `session` to resolve plugin-owned metadata instead of
-    /// relying on global state.
-    fn deserialize(
-        &self,
-        dtype: &DType,
-        len: usize,
-        metadata: &[u8],
-        buffers: &[BufferHandle],
-        children: &dyn ArrayChildren,
-        session: &VortexSession,
     ) -> VortexResult<ArrayParts<Self>>;
 
     /// Writes the array's logical values into a canonical builder.
@@ -200,15 +175,38 @@ pub trait VTable: 'static + Clone + Sized + Send + Sync + Debug {
         Ok(None)
     }
 
-    /// Attempt to reduce `parent` after this array appears as one of its children.
+    /// Emit this array's values block by block, for the executor to fuse with the parents that
+    /// wait for it: an array that does is a leaf. See [`crate::block`].
     ///
-    /// This is used by lazy arrays to let child execution unlock parent simplifications.
-    fn reduce_parent(
+    /// Returns `None` when the array cannot emit blocks without executing a child first, so the
+    /// executor executes it as usual, until it is canonical, and a canonical primitive array is a
+    /// leaf. Only called on arrays whose dtype is primitive, or an extension type stored as one;
+    /// their blocks hold values of that primitive type.
+    fn block_source(
         array: ArrayView<'_, Self>,
-        parent: &ArrayRef,
-        child_idx: usize,
-    ) -> VortexResult<Option<ArrayRef>> {
-        _ = (array, parent, child_idx);
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        _ = (array, ctx);
+        Ok(None)
+    }
+
+    /// Transform blocks of the child in `slot_idx` into blocks of this array's values, for the
+    /// executor to fuse with that child. See [`crate::block`].
+    ///
+    /// The executor calls this for the slot `execute` requested with
+    /// [`ExecutionStep::ExecuteSpine`](crate::ExecutionStep::ExecuteSpine), on an array whose
+    /// slot it took out to execute, so the implementation must not read that slot. The op must
+    /// produce exactly the values `execute` produces once that slot is canonical, and the array's
+    /// validity must be the slot's. `child_dtype` is
+    /// the dtype of the child in `slot_idx`. Only called on arrays of a primitive dtype whose child
+    /// in `slot_idx` has a primitive dtype too.
+    fn block_op(
+        array: ArrayView<'_, Self>,
+        slot_idx: usize,
+        child_dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockOp>>> {
+        _ = (array, slot_idx, child_dtype, ctx);
         Ok(None)
     }
 }

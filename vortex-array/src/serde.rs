@@ -32,13 +32,14 @@ use crate::array::new_foreign_array;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::dtype::TryFromBytes;
-use crate::expr::stats::Precision;
-use crate::expr::stats::Stat;
 use crate::flatbuffers::FlatBuffer;
 use crate::flatbuffers::WriteFlatBuffer;
 use crate::flatbuffers::array as fba;
 use crate::flatbuffers::array::Compression;
+use crate::optimizer::mark_decoded_optimized;
 use crate::session::ArraySessionExt;
+use crate::stats::Precision;
+use crate::stats::Stat;
 use crate::stats::StatsSet;
 
 /// Options for serializing an array.
@@ -257,7 +258,8 @@ impl<'a> ArrayNodeFlatBuffer<'a> {
             )
         })?;
 
-        let metadata = Some(fbb.create_vector(array.metadata.as_slice()));
+        let metadata =
+            (!array.metadata.is_empty()).then(|| fbb.create_vector(array.metadata.as_slice()));
 
         // Assign buffer indices for all child arrays.
         let nbuffers = u16::try_from(array.buffers.len())
@@ -279,10 +281,14 @@ impl<'a> ArrayNodeFlatBuffer<'a> {
                 Ok(msg)
             })
             .collect::<VortexResult<Vec<_>>>()?;
-        let children = Some(fbb.create_vector(&children));
+        let children = (!children.is_empty()).then(|| fbb.create_vector(&children));
 
-        let buffers = Some(fbb.create_vector_from_iter((0..nbuffers).map(|i| i + buffer_idx)));
-        let stats = Some(array.source.statistics().write_flatbuffer(fbb)?);
+        let buffers = (nbuffers > 0)
+            .then(|| fbb.create_vector_from_iter((0..nbuffers).map(|i| i + buffer_idx)));
+        let statistics = array.source.statistics();
+        let stats = (!statistics.with_typed_stats_set(|stats| stats.values.is_empty()))
+            .then(|| statistics.write_flatbuffer(fbb))
+            .transpose()?;
 
         Ok(fba::ArrayNode::create(
             fbb,
@@ -430,6 +436,7 @@ impl SerializedArray {
             decoded.statistics().set_all(stats);
         }
 
+        mark_decoded_optimized(&decoded);
         Ok(decoded)
     }
 
@@ -787,7 +794,6 @@ mod tests {
     use vortex_session::registry::CachedId;
 
     use super::*;
-    use crate::Array;
     use crate::ArrayPlugin;
     use crate::ArraySerialization;
     use crate::ArrayVTable;
@@ -818,7 +824,11 @@ mod tests {
             old_primitive_id()
         }
 
-        fn serialized_ids(&self) -> Vec<ArrayId> {
+        fn read_ids(&self) -> Vec<ArrayId> {
+            vec![old_primitive_id(), new_primitive_id()]
+        }
+
+        fn write_ids(&self) -> Vec<ArrayId> {
             vec![old_primitive_id(), new_primitive_id()]
         }
 
@@ -862,16 +872,18 @@ mod tests {
                 "old primitive wire ID cannot represent length {}",
                 parts.len,
             );
-            Ok(Array::<Primitive>::try_from_parts(ArrayVTable::deserialize(
+            ArrayPlugin::deserialize(
                 &Primitive,
-                parts.dtype,
-                parts.len,
-                parts.metadata,
-                parts.buffers,
-                parts.children,
+                ArrayDeserialization::new(
+                    old_primitive_id(),
+                    parts.dtype,
+                    parts.len,
+                    parts.metadata,
+                    parts.buffers,
+                    parts.children,
+                ),
                 session,
-            )?)?
-            .into_array())
+            )
         }
     }
 
@@ -883,8 +895,12 @@ mod tests {
             VersionedPrimitivePlugin.id()
         }
 
-        fn serialized_ids(&self) -> Vec<ArrayId> {
-            VersionedPrimitivePlugin.serialized_ids()
+        fn read_ids(&self) -> Vec<ArrayId> {
+            VersionedPrimitivePlugin.read_ids()
+        }
+
+        fn write_ids(&self) -> Vec<ArrayId> {
+            VersionedPrimitivePlugin.write_ids()
         }
 
         fn serialize(
@@ -974,6 +990,19 @@ mod tests {
             PrimitiveArray::from_iter(0..8i32),
             &mut session.create_execution_ctx()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn serialization_omits_empty_nodes() -> VortexResult<()> {
+        let session = versioned_primitive_session();
+        let ctx = restricted_context(&[old_primitive_id()]);
+        let array = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+        let serialized = SerializedArray::try_from(serialize_blob(&array, &ctx, &session)?)?;
+        let node = serialized.flatbuffer();
+        assert!(node.metadata().is_none());
+        assert!(node.children().is_none());
+        assert!(node.stats().is_none());
         Ok(())
     }
 

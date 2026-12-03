@@ -28,8 +28,9 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::match_each_integer_ptype;
 use crate::match_each_unsigned_integer_ptype;
+use crate::optimizer::ArrayOptimizer;
+use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
-use crate::scalar_fn::fns::operators::Operator;
 use crate::validity::Validity;
 
 /// The widened offset type used for a rebuilt, zero-copy-to-list array.
@@ -192,6 +193,7 @@ impl ListViewArray {
 
         let (elements, offsets) =
             drop_unreferenced_elements(self.elements(), starts, end, &null_runs, ctx.allocator())?;
+        let elements = elements.optimize_ctx(ctx)?;
         let offsets = PrimitiveArray::new(offsets.freeze(), Validity::NonNullable)
             .reinterpret_cast(offsets_ptype)
             .into_array();
@@ -441,6 +443,12 @@ impl ListViewArray {
     /// over all indices `i` of offsets. Otherwise, `offsets` and `sizes` may hold references to elements that no longer exist
     /// and the array will be corrupted.
     pub unsafe fn trim_elements(&self, start: usize, end: usize) -> VortexResult<ListViewArray> {
+        // Trimming an already-exact domain needs no new slice or subtraction expression.
+        // This keeps offset/size types, physical representations and truthful caches intact.
+        if start == 0 && end == self.elements().len() {
+            return Ok(self.clone());
+        }
+
         let adjusted_offsets = match_each_integer_ptype!(self.offsets().dtype().as_ptype(), |O| {
             let offset = <O as FromPrimitive>::from_usize(start)
                 .vortex_expect("unable to convert the min offset `start` into a `usize`");
@@ -448,9 +456,9 @@ impl ListViewArray {
 
             self.offsets()
                 .clone()
-                .binary(
+                .numeric(
                     ConstantArray::new(scalar, self.offsets().len()).into_array(),
-                    Operator::Sub,
+                    NumericOperator::Sub,
                 )
                 .vortex_expect("was somehow unable to adjust offsets down by their minimum")
         });
@@ -787,11 +795,7 @@ mod tests {
                 &mut ctx,
             )?;
             let rebuilt = list.compact(&mut ctx)?;
-            assert_arrays_eq!(
-                rebuilt.elements().clone(),
-                expected_elements.clone(),
-                &mut ctx
-            );
+            assert_arrays_eq!(rebuilt.elements().clone(), expected_elements, &mut ctx);
             assert_eq!(rebuilt.offsets().dtype(), list.offsets().dtype());
             assert_arrays_eq!(
                 rebuilt.offsets().cast(u32_dtype.clone())?,

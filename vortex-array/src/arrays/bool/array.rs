@@ -35,7 +35,7 @@ use crate::validity::Validity;
 pub struct BoolSlots {
     /// The validity bitmap indicating which elements are non-null.
     #[slot(0)]
-    pub validity: Option<ArrayRef>,
+    pub validity_child: Option<ArrayRef>,
 }
 
 /// Inner data for a boolean array that stores true/false values in a compact bit-packed format.
@@ -98,10 +98,7 @@ pub trait BoolArrayExt: TypedArrayRef<Bool> {
     }
 
     fn validity(&self) -> Validity {
-        child_to_validity(
-            self.slots()[BoolSlots::VALIDITY].as_ref(),
-            self.nullability(),
-        )
+        child_to_validity(self.validity_child(), self.nullability())
     }
 
     fn to_bit_buffer(&self) -> BitBuffer {
@@ -129,16 +126,14 @@ pub trait BoolArrayExt: TypedArrayRef<Bool> {
             .vortex_expect("cannot convert nullable boolean array to mask")
     }
 
-    fn to_mask_fill_null_false(&self, ctx: &mut ExecutionCtx) -> Mask {
-        let validity_mask = BoolArrayExt::validity(self)
-            .execute_mask(self.len(), ctx)
-            .vortex_expect("Failed to compute validity mask");
+    fn to_mask_fill_null_false(&self, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
+        let validity_mask = BoolArrayExt::validity(self).execute_mask(self.len(), ctx)?;
         let buffer = match validity_mask {
             Mask::AllTrue(_) => self.to_bit_buffer(),
-            Mask::AllFalse(_) => return Mask::new_false(self.len()),
+            Mask::AllFalse(_) => return Ok(Mask::new_false(self.len())),
             Mask::Values(validity) => validity.bit_buffer() & self.to_bit_buffer(),
         };
-        Mask::from_buffer(buffer)
+        Ok(Mask::from_buffer(buffer))
     }
 }
 impl<T: TypedArrayRef<Bool>> BoolArrayExt for T {}

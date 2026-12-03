@@ -16,6 +16,12 @@ inputs:
   targets:
     description: "optional targets override (e.g. wasm32-unknown-unknown)"
     required: false
+  extra-toolchain:
+    description: "optional additional toolchain to reconcile alongside the primary toolchain (e.g. nightly)"
+    required: false
+  extra-components:
+    description: "optional components for extra-toolchain (e.g. rustfmt, rust-src)"
+    required: false
   protoc-version:
     description: "protoc version expected in the prebuilt image"
     default: "29.3"
@@ -48,7 +54,7 @@ runs:
 
     - name: Install Rust
       if: github.repository == 'vortex-data/vortex' && steps.check-rustup.outputs.exists != 'true'
-      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
       with:
         toolchain: ${{ steps.toolchain-config.outputs.toolchain }}
         targets: ${{ inputs.targets }}
@@ -58,52 +64,76 @@ runs:
       if: github.repository == 'vortex-data/vortex' && steps.check-rustup.outputs.exists == 'true'
       shell: bash
       run: |
-        TOOLCHAIN_FOUND=false
-        for INSTALLED in $(rustup toolchain list | awk '{print $1}'); do
-          case "$INSTALLED" in
-            "$TOOLCHAIN"|"$TOOLCHAIN"-*) TOOLCHAIN_FOUND=true ;;
-          esac
-        done
-        if [ "$TOOLCHAIN_FOUND" != true ]; then
-          rustup toolchain install "$TOOLCHAIN" --profile minimal
-        fi
+        reconcile_toolchain() {
+          local toolchain="$1"
+          local components="$2"
+          local targets="$3"
 
-        TOOLCHAIN_HOST=$(rustc +"$TOOLCHAIN" --print host-tuple)
-        INSTALLED_COMPONENTS=$(rustup component list --toolchain "$TOOLCHAIN" --installed)
-        MISSING_COMPONENTS=()
-        IFS=',' read -ra REQUESTED_COMPONENTS <<< "$COMPONENTS"
-        for COMPONENT in "${REQUESTED_COMPONENTS[@]}"; do
-          COMPONENT=${COMPONENT// /}
-          [ -z "$COMPONENT" ] && continue
-          if [ "$COMPONENT" = llvm-tools ]; then
-            COMPONENT=llvm-tools-preview
+          local found=false
+          for installed in $(rustup toolchain list | awk '{print $1}'); do
+            case "$installed" in
+              "$toolchain"|"$toolchain"-*) found=true ;;
+            esac
+          done
+          if [ "$found" != true ]; then
+            rustup toolchain install "$toolchain" --profile minimal
           fi
-          if ! grep -Fqx "$COMPONENT" <<< "$INSTALLED_COMPONENTS" && \
-             ! grep -Fqx "$COMPONENT-$TOOLCHAIN_HOST" <<< "$INSTALLED_COMPONENTS"; then
-            MISSING_COMPONENTS+=("$COMPONENT")
-          fi
-        done
-        if [ ${#MISSING_COMPONENTS[@]} -gt 0 ]; then
-          rustup component add --toolchain "$TOOLCHAIN" "${MISSING_COMPONENTS[@]}"
-        fi
 
-        INSTALLED_TARGETS=$(rustup target list --toolchain "$TOOLCHAIN" --installed)
-        MISSING_TARGETS=()
-        IFS=',' read -ra REQUESTED_TARGETS <<< "$TARGETS"
-        for TARGET in "${REQUESTED_TARGETS[@]}"; do
-          TARGET=${TARGET// /}
-          [ -z "$TARGET" ] && continue
-          if ! grep -Fqx "$TARGET" <<< "$INSTALLED_TARGETS"; then
-            MISSING_TARGETS+=("$TARGET")
+          local host
+          host=$(rustc +"$toolchain" --print host-tuple)
+          local installed_components
+          installed_components=$(rustup component list --toolchain "$toolchain" --installed)
+          local missing_components=()
+          local requested_components=()
+          IFS=',' read -ra requested_components <<< "$components"
+          for component in "${requested_components[@]}"; do
+            component=${component// /}
+            [ -z "$component" ] && continue
+            local alt_component="$component"
+            if [ "$component" = llvm-tools ] || [ "$component" = llvm-tools-preview ]; then
+              component=llvm-tools
+              alt_component=llvm-tools-preview
+            fi
+            if ! grep -Fqx "$component" <<< "$installed_components" && \
+               ! grep -Fqx "$component-$host" <<< "$installed_components" && \
+               ! grep -Fqx "$alt_component" <<< "$installed_components" && \
+               ! grep -Fqx "$alt_component-$host" <<< "$installed_components"; then
+              missing_components+=("$component")
+            fi
+          done
+          if [ ${#missing_components[@]} -gt 0 ]; then
+            rustup component add --toolchain "$toolchain" "${missing_components[@]}"
           fi
-        done
-        if [ ${#MISSING_TARGETS[@]} -gt 0 ]; then
-          rustup target add --toolchain "$TOOLCHAIN" "${MISSING_TARGETS[@]}"
+
+          if [ -n "$targets" ]; then
+            local installed_targets
+            installed_targets=$(rustup target list --toolchain "$toolchain" --installed)
+            local missing_targets=()
+            local requested_targets=()
+            IFS=',' read -ra requested_targets <<< "$targets"
+            for target in "${requested_targets[@]}"; do
+              target=${target// /}
+              [ -z "$target" ] && continue
+              if ! grep -Fqx "$target" <<< "$installed_targets"; then
+                missing_targets+=("$target")
+              fi
+            done
+            if [ ${#missing_targets[@]} -gt 0 ]; then
+              rustup target add --toolchain "$toolchain" "${missing_targets[@]}"
+            fi
+          fi
+        }
+
+        reconcile_toolchain "$TOOLCHAIN" "$COMPONENTS" "$TARGETS"
+        if [ -n "$EXTRA_TOOLCHAIN" ]; then
+          reconcile_toolchain "$EXTRA_TOOLCHAIN" "$EXTRA_COMPONENTS" ""
         fi
       env:
         TOOLCHAIN: ${{ steps.toolchain-config.outputs.toolchain }}
         COMPONENTS: ${{ inputs.components }}
         TARGETS: ${{ inputs.targets }}
+        EXTRA_TOOLCHAIN: ${{ inputs.extra-toolchain }}
+        EXTRA_COMPONENTS: ${{ inputs.extra-components }}
 
     - name: Reconcile mold installation
       if: github.repository == 'vortex-data/vortex' && runner.os == 'Linux'
@@ -163,3 +193,15 @@ runs:
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
         enable-sccache: "false"
+
+    - name: Install extra toolchain
+      if: inputs.extra-toolchain != '' && (github.repository != 'vortex-data/vortex' || steps.check-rustup.outputs.exists != 'true')
+      shell: bash
+      run: |
+        rustup toolchain install "$EXTRA_TOOLCHAIN" --profile minimal
+        if [ -n "$EXTRA_COMPONENTS" ]; then
+          rustup component add --toolchain "$EXTRA_TOOLCHAIN" ${EXTRA_COMPONENTS//,/ }
+        fi
+      env:
+        EXTRA_TOOLCHAIN: ${{ inputs.extra-toolchain }}
+        EXTRA_COMPONENTS: ${{ inputs.extra-components }}

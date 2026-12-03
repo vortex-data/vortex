@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-import importlib
 import importlib.metadata
 import importlib.util
-from types import ModuleType
 
 from . import _lib, arrays, dataset, expr, file, io, ray, registry, scan
 from ._lib.arrays import (
@@ -15,7 +13,7 @@ from ._lib.arrays import (
     ChunkedArray,
     ConstantArray,
     DateTimePartsArray,
-    # DecimalArray # TODO(connor): Is this missing a `DecimalArray`?
+    DecimalArray,
     DictArray,
     ExtensionArray,
     FastLanesBitPackedArray,
@@ -52,6 +50,7 @@ from ._lib.dtype import (
     bool_,
     date,
     decimal,
+    duration,
     fixed_size_list,
     float_,
     int_,
@@ -71,7 +70,7 @@ from ._lib.runtime import (
 from ._lib.scalar import (
     BinaryScalar,
     BoolScalar,
-    # TODO(connor): Is this missing a `DecimalScalar`?
+    DecimalScalar,
     ExtensionScalar,
     ListScalar,
     NullScalar,
@@ -88,6 +87,7 @@ from .arrays import (
     _unpickle_array,
     array,
 )
+from .dataset import open_dataset
 from .file import SegmentCache, VortexFile, open, open_readable
 from .scan import RepeatedScan
 
@@ -118,17 +118,6 @@ def cuda_extension_installed() -> bool:
     is usable at runtime.
     """
     return importlib.util.find_spec("vortex_cuda") is not None
-
-
-def __getattr__(name: str) -> ModuleType:
-    # `datasets` is exposed lazily and deliberately kept out of __all__: importing it pulls in the
-    # optional `vortex-data[hf]` dependencies, so it must not be imported by `from vortex import *`
-    # or by merely importing `vortex`.
-    if name == "datasets":
-        module = importlib.import_module(".datasets", __name__)
-        globals()[name] = module
-        return module
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
@@ -173,6 +162,7 @@ __all__ = [
     "list_",
     "fixed_size_list",
     "date",
+    "duration",
     "time",
     "timestamp",
     # Encodings
@@ -182,6 +172,7 @@ __all__ = [
     "BoolArray",
     "ByteBoolArray",
     "PrimitiveArray",
+    "DecimalArray",
     "VarBinArray",
     "VarBinViewArray",
     "StructArray",
@@ -206,6 +197,7 @@ __all__ = [
     "NullScalar",
     "BoolScalar",
     "PrimitiveScalar",
+    "DecimalScalar",
     "Utf8Scalar",
     "BinaryScalar",
     "StructScalar",
@@ -221,6 +213,8 @@ __all__ = [
     "open",
     "SegmentCache",
     "open_readable",
+    # Dataset
+    "open_dataset",
     # Iterator
     "ArrayIterator",
     # Scan

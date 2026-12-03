@@ -21,11 +21,13 @@ use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
-use vortex_array::expr::BoundExpression;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_buffer::BitBufferMut;
 use vortex_error::SharedVortexResult;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
+use vortex_expr::BoundExpression;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
@@ -44,6 +46,7 @@ use crate::layouts::indexed::index::IndexExactness;
 use crate::layouts::indexed::index::IndexId;
 use crate::layouts::indexed::index::IndexVTable;
 use crate::layouts::indexed::index::RowLocator;
+use crate::layouts::is_shared_future_usable;
 use crate::scan::split_by::SplitBy;
 use crate::segments::SegmentSource;
 
@@ -140,6 +143,30 @@ impl IndexedReader {
     }
 
     fn plan_claims(&self, expr: &BoundExpression) -> VortexResult<Option<Claims>> {
+        if let Some(claims) = self.plan_direct_claims(expr)? {
+            return Ok(Some(claims));
+        }
+
+        // A scan evaluates the conjuncts that read one column together, as one `AND`, which no
+        // index claims as a whole. Every conjunct an index claims still prunes the rows the
+        // conjunction rejects. None of these claims answers the conjunction exactly, so the data
+        // child evaluates it over the rows they leave.
+        let Some(members) = and_members(expr) else {
+            return Ok(None);
+        };
+        let mut pruning = Vec::new();
+        for member in members {
+            if let Some(claims) = self.plan_claims(member)? {
+                pruning.extend(claims.pruning);
+            }
+        }
+        Ok((!pruning.is_empty()).then_some(Claims {
+            exact: None,
+            pruning,
+        }))
+    }
+
+    fn plan_direct_claims(&self, expr: &BoundExpression) -> VortexResult<Option<Claims>> {
         let mut exact = None;
         let mut pruning = Vec::new();
 
@@ -169,6 +196,14 @@ impl IndexedReader {
         }
         Ok(Some(Claims { exact, pruning }))
     }
+}
+
+/// The operands of `expr` when it is a boolean `AND`.
+fn and_members(expr: &BoundExpression) -> Option<&[BoundExpression]> {
+    expr.as_scalar()
+        .and_then(|scalar_fn| scalar_fn.as_opt::<Boolean>())
+        .is_some_and(|operator| *operator == BooleanOperator::And)
+        .then(|| expr.children())
 }
 
 /// Open every index this session can probe, once per reader rather than per expression.
@@ -282,29 +317,40 @@ impl<V: IndexVTable> TypedOpenIndex<V> {
     /// The future holds only what decoding needs, never `self`, which owns the cache it sits in.
     fn chunk(&self, rows: Range<u64>) -> VortexResult<SharedChunk<V::Chunk>> {
         match self.chunks.entry((rows.start, rows.end)) {
-            Entry::Occupied(entry) => Ok(entry.get().clone()),
-            Entry::Vacant(entry) => {
-                let len = usize::try_from(rows.end - rows.start)?;
-                let array = self.index_reader()?.projection_evaluation(
-                    &rows,
-                    &BoundExpression::new_root(self.index_dtype.clone()),
-                    MaskFuture::new_true(len),
-                )?;
-                let vtable = Arc::clone(&self.vtable);
-                let options = Arc::clone(&self.options);
-                let session = self.session.clone();
-                let chunk = async move {
-                    let array = array.await?;
-                    let mut ctx = session.create_execution_ctx();
-                    Ok(Arc::new(vtable.decode(array, &options, &mut ctx)?))
+            Entry::Occupied(mut entry) => {
+                if is_shared_future_usable(entry.get()) {
+                    return Ok(entry.get().clone());
                 }
-                .map_err(Arc::new)
-                .boxed()
-                .shared();
+                let chunk = self.load_chunk(rows)?;
+                *entry.get_mut() = chunk.clone();
+                Ok(chunk)
+            }
+            Entry::Vacant(entry) => {
+                let chunk = self.load_chunk(rows)?;
                 entry.insert(chunk.clone());
                 Ok(chunk)
             }
         }
+    }
+
+    fn load_chunk(&self, rows: Range<u64>) -> VortexResult<SharedChunk<V::Chunk>> {
+        let len = usize::try_from(rows.end - rows.start)?;
+        let array = self.index_reader()?.projection_evaluation(
+            &rows,
+            &BoundExpression::new_root(self.index_dtype.clone()),
+            MaskFuture::new_true(len),
+        )?;
+        let vtable = Arc::clone(&self.vtable);
+        let options = Arc::clone(&self.options);
+        let session = self.session.clone();
+        Ok(async move {
+            let array = array.await?;
+            let mut ctx = session.create_execution_ctx();
+            Ok(Arc::new(vtable.decode(array, &options, &mut ctx)?))
+        }
+        .map_err(Arc::new)
+        .boxed()
+        .shared())
     }
 }
 
@@ -494,7 +540,9 @@ impl Claim {
 
             let part = if self.partitions.is_declined(partition) {
                 Part::Fill(true)
-            } else if let Some(probe) = self.probes.get(&partition) {
+            } else if let Some(probe) = self.probes.get(&partition)
+                && is_shared_future_usable(probe.value())
+            {
                 Part::Probe(probe.clone())
             } else {
                 match &resolved {
@@ -542,7 +590,14 @@ impl Claim {
     /// Start (or reuse) the probe of one partition.
     fn probe(&self, partition: usize) -> VortexResult<SharedProbe> {
         match self.probes.entry(partition) {
-            Entry::Occupied(entry) => Ok(entry.get().clone()),
+            Entry::Occupied(mut entry) => {
+                if is_shared_future_usable(entry.get()) {
+                    return Ok(entry.get().clone());
+                }
+                let probe = self.prober.probe(partition)?;
+                *entry.get_mut() = probe.clone();
+                Ok(probe)
+            }
             Entry::Vacant(entry) => {
                 let probe = self.prober.probe(partition)?;
                 entry.insert(probe.clone());

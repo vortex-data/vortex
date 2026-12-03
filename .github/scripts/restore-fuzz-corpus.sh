@@ -26,5 +26,7 @@ else
   fi
 fi
 
+[ "$FUZZ_NAME" != file_corruption ] ||
+  curl -fsSL https://ci.vortex.dev/file_corruption_files.tar.zst | tar --zstd -x
 rm -f "$CORPUS_KEY"
 du -sh "$CORPUS_DIR"

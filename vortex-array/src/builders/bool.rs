@@ -11,6 +11,8 @@ use vortex_error::vortex_ensure_eq;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::array::ArrayView;
+use crate::arrays::Bool;
 use crate::arrays::BoolArray;
 use crate::arrays::bool::BoolArrayExt;
 use crate::builders::ArrayBuilder;
@@ -79,21 +81,24 @@ impl BoolBuilder {
             "Null count and value count should match when calling BoolBuilder::finish."
         );
 
-        let inner = self.inner.take().freeze();
-        BoolArray::new(
-            inner,
-            self.nulls.finish_with_nullability(self.dtype.nullability()),
-        )
+        // SAFETY: the assert above establishes the only invariant, that the validity covers
+        // exactly the bits appended.
+        unsafe {
+            BoolArray::new_unchecked(
+                self.inner.take().freeze(),
+                self.nulls.finish_with_nullability(self.dtype.nullability()),
+            )
+        }
     }
 
     pub(crate) fn append_bool_array(
         &mut self,
-        array: &BoolArray,
+        array: ArrayView<'_, Bool>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        let mask = BoolArrayExt::validity(&array).execute_mask(array.len(), ctx)?;
         self.inner.append_buffer(&array.to_bit_buffer());
-        self.nulls
-            .append_validity_mask(&BoolArrayExt::validity(array).execute_mask(array.len(), ctx)?);
+        self.nulls.append_validity_mask(&mask);
         Ok(())
     }
 }
@@ -160,6 +165,7 @@ mod tests {
     use rand::RngExt;
     use rand::SeedableRng;
     use rand::prelude::StdRng;
+    use vortex_buffer::BitBuffer;
     use vortex_buffer::BufferAllocatorRef;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
@@ -174,9 +180,11 @@ mod tests {
     use crate::builders::BoolBuilder;
     use crate::builders::bool::BoolArray;
     use crate::builders::builder_with_capacity_in;
+    use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::scalar::Scalar;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -266,5 +274,35 @@ mod tests {
         );
         let wrong_scalar = Scalar::from(42i32);
         assert!(builder.append_scalar(&wrong_scalar).is_err());
+    }
+
+    #[test]
+    fn test_append_bool_array_error_does_not_mutate_builder() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut builder = BoolBuilder::with_capacity_in(
+            Nullability::Nullable,
+            4,
+            BufferAllocatorRef::static_ref(),
+        );
+        builder.append_value(true);
+
+        let failing_validity = BoolArray::from_iter([Some(true), None])
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let failing = BoolArray::new(
+            BitBuffer::from_iter([false, true]),
+            Validity::Array(failing_validity),
+        );
+
+        assert!(
+            failing
+                .into_array()
+                .append_to_builder(&mut builder, &mut ctx)
+                .is_err()
+        );
+        assert_eq!(builder.len(), 1);
+        let result = builder.finish_into_bool();
+        assert_arrays_eq!(result, BoolArray::from_iter([Some(true)]), &mut ctx);
+        Ok(())
     }
 }

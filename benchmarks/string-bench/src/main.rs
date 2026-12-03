@@ -38,6 +38,7 @@ use vortex_bench::LogFormat;
 use vortex_bench::create_output_writer;
 use vortex_bench::display::DisplayFormat;
 use vortex_bench::display::print_measurements_json;
+use vortex_bench::enable_unstable_encodings;
 use vortex_bench::measurements::CustomUnitMeasurement;
 use vortex_bench::setup_logging_and_tracing_with_format;
 
@@ -128,6 +129,10 @@ struct Args {
     /// Write output to this file instead of stdout.
     #[arg(short, long)]
     output_path: Option<PathBuf>,
+    /// Also write the Vortex file suite results as JSONL ingest records for the
+    /// benchmarks database to this path.
+    #[arg(long)]
+    ingest_jsonl: Option<PathBuf>,
     /// Enable verbose (debug-level) logging.
     #[arg(short, long)]
     verbose: bool,
@@ -137,6 +142,12 @@ struct Args {
     /// Format for the primary stderr log sink.
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
+    /// Download or generate the selected input columns and exit without benchmarking.
+    ///
+    /// CI runs this as its own step so that preparing data is not interleaved with the timed
+    /// runs in the logs.
+    #[arg(long)]
+    prepare_data: bool,
 }
 
 fn contains_duplicates<T: PartialEq>(values: &[T]) -> bool {
@@ -196,6 +207,12 @@ async fn run(args: Args) -> Result<()> {
     if columns.is_empty() {
         bail!("no input columns matched the --columns filter");
     }
+    if args.prepare_data {
+        for column in &columns {
+            println!("{}", column.name);
+        }
+        return Ok(());
+    }
 
     let verify = !args.no_verify;
 
@@ -229,6 +246,14 @@ async fn run(args: Args) -> Result<()> {
         }
     }
     progress.finish();
+
+    if let Some(path) = &args.ingest_jsonl {
+        let records: Vec<_> = serialized_results
+            .iter()
+            .flat_map(SerializedResult::v3_records)
+            .collect();
+        vortex_bench::v3::write_jsonl_to_path(path, &records)?;
+    }
 
     let mut writer = create_output_writer(&args.display_format, args.output_path, BENCHMARK_ID)?;
     match args.display_format {
@@ -291,6 +316,7 @@ fn run_vortex_column(
 ) -> Result<Vec<SerializedResult>> {
     let runtime = CurrentThreadRuntime::new();
     let session = VortexSession::default().with_handle(runtime.handle());
+    enable_unstable_encodings(&session);
     let mut results = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let result = runtime.block_on(bench_serialized_with_session(

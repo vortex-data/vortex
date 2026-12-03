@@ -59,3 +59,37 @@ impl Histogram {
         self.0.read().count() == 0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Histogram;
+    use crate::assert_panics_with;
+
+    #[test]
+    fn histogram_records_quantiles_and_checks_bounds() {
+        let histogram = Histogram::new();
+        assert!(histogram.is_empty());
+        assert_eq!(histogram.quantile(0.5), None);
+
+        for value in 1..=100 {
+            histogram.update(f64::from(value));
+        }
+
+        assert_eq!(histogram.count(), 100);
+        assert!((histogram.total() - 5050.0).abs() < 1e-6);
+        let median = histogram.quantile(0.5).unwrap();
+        assert!(
+            (45.0..=55.0).contains(&median),
+            "unexpected median: {median}"
+        );
+
+        for invalid in [-0.01, 1.01, f64::NAN] {
+            assert_panics_with(
+                || {
+                    let _ = histogram.quantile(invalid);
+                },
+                "quantile must be between 0.0 and 1.0",
+            );
+        }
+    }
+}

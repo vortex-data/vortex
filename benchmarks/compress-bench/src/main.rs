@@ -3,6 +3,7 @@
 
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,7 +17,9 @@ use compress_bench::gpu::GpuOptions;
 use compress_bench::gpu::compressor as gpu_compressor;
 use compress_bench::parquet::ParquetCompressor;
 use compress_bench::parquet::arrow_uncompressed_size;
+use compress_bench::parquet::snappy_parquet_size;
 use compress_bench::vortex::VortexCompressor;
+use compress_bench::vortex::vortex_compact_size;
 use futures::FutureExt;
 use indicatif::ProgressBar;
 use itertools::Itertools;
@@ -36,10 +39,12 @@ use vortex_bench::compress::benchmark_decompress;
 use vortex_bench::compress::calculate_ratios;
 use vortex_bench::create_output_writer;
 use vortex_bench::datasets::Dataset;
+use vortex_bench::datasets::sparse_wide::SparseWide;
 use vortex_bench::datasets::struct_list_of_ints::StructListOfInts;
 use vortex_bench::datasets::taxi_data::TaxiData;
 use vortex_bench::datasets::tpch_l_comment::TPCHLCommentCanonical;
 use vortex_bench::datasets::tpch_l_comment::TPCHLCommentChunked;
+use vortex_bench::datasets::tpch_sf1::TpchSf1Table;
 use vortex_bench::display::DisplayFormat;
 use vortex_bench::display::print_measurements_json;
 use vortex_bench::display::render_table;
@@ -53,7 +58,12 @@ use vortex_bench::public_bi::PBIDataset::Euro2016;
 use vortex_bench::public_bi::PBIDataset::Food;
 use vortex_bench::public_bi::PBIDataset::HashTags;
 use vortex_bench::setup_logging_and_tracing_with_format;
+use vortex_bench::statpopgen::StatPopGenBenchmark;
 use vortex_bench::v3;
+
+/// The size record name of Parquet with Snappy, beside `parquet`, which is zstd level 3. Every
+/// other writer setting is the same.
+const PARQUET_SNAPPY_FORMAT: &str = "parquet-snappy";
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -82,6 +92,13 @@ struct Args {
     /// orchestrator to know whan queries to run one by one.
     #[arg(long, default_value_t = false)]
     print_datasets: bool,
+    /// Materialize the Parquet source files for the selected datasets, print their paths, and
+    /// exit without benchmarking.
+    ///
+    /// CI runs this as its own step so that downloading and converting data is not interleaved
+    /// with the timed runs in the logs.
+    #[arg(long)]
+    prepare_data: bool,
     /// Run GPU decompression for the GPU-supported benchmarks.
     ///
     /// Restricts the suite to datasets with verified CUDA decode support and measures
@@ -180,6 +197,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         ops,
         mode,
         args.print_datasets,
+        args.prepare_data,
         args.display_format,
         args.output_path,
         args.ingest_output,
@@ -241,6 +259,7 @@ async fn run_compress(
     ops: Vec<CompressOp>,
     mode: BenchMode,
     print_datasets: bool,
+    prepare_data: bool,
     display_format: DisplayFormat,
     output_path: Option<PathBuf>,
     ingest_output: Option<PathBuf>,
@@ -291,7 +310,11 @@ async fn run_compress(
     .chain(structlistofints.iter().map(|d| d as &dyn Dataset))
     .collect();
 
+    let sparse_wide = SparseWide::ALL;
+    // Keep the full cohort and nested genotype fields, sampling only the variant rows.
+    let statpopgen = StatPopGenBenchmark::new(10, None)?;
     let all_datasets: Vec<&dyn Dataset> = [
+        &statpopgen as &dyn Dataset,
         &TaxiData as &dyn Dataset,
         PBI_DATASETS.get(Arade),
         PBI_DATASETS.get(Bimbo),
@@ -310,7 +333,9 @@ async fn run_compress(
         &DownloadableDataset::AirQuality,
     ]
     .into_iter()
+    .chain(TpchSf1Table::ALL.iter().map(|d| d as &dyn Dataset))
     .chain(structlistofints.iter().map(|d| d as &dyn Dataset))
+    .chain(sparse_wide.iter().map(|d| d as &dyn Dataset))
     .collect();
 
     let datasets: Vec<&dyn Dataset> = if mode.is_gpu() {
@@ -336,6 +361,13 @@ async fn run_compress(
     if print_datasets {
         for dataset in &datasets {
             println!("{}", dataset.name());
+        }
+        return Ok(());
+    }
+
+    if prepare_data {
+        for dataset in &datasets {
+            println!("{}", dataset.to_parquet_path().await?.display());
         }
         return Ok(());
     }
@@ -428,6 +460,51 @@ async fn run_compress(
     }
 
     Ok(())
+}
+/// Size records of the size-only formats, one untimed write each: Snappy Parquet beside `parquet`,
+/// and compact Vortex beside `vortex`.
+async fn size_only_records(
+    parquet_path: &Path,
+    formats: &[Format],
+    mode: BenchMode,
+    bench_name: &str,
+    (v3_dataset, v3_variant): (&str, Option<&str>),
+    uncompressed_size: u64,
+) -> anyhow::Result<Vec<v3::V3Record>> {
+    let mut records = Vec::new();
+    if formats.contains(&Format::Parquet) {
+        let input = get_compressor(Format::Parquet, mode)?
+            .load(parquet_path)
+            .await
+            .with_context(|| format!("loading {bench_name} for Snappy Parquet"))?;
+        let snappy_size = snappy_parquet_size(&input)
+            .await
+            .with_context(|| format!("writing {bench_name} as Snappy Parquet"))?;
+        records.push(v3::named_compression_size_record(
+            v3_dataset,
+            v3_variant,
+            PARQUET_SNAPPY_FORMAT,
+            snappy_size,
+            uncompressed_size,
+        ));
+    }
+    if formats.contains(&Format::OnDiskVortex) {
+        let input = get_compressor(Format::OnDiskVortex, mode)?
+            .load(parquet_path)
+            .await
+            .with_context(|| format!("loading {bench_name} for compact Vortex"))?;
+        let compact_size = vortex_compact_size(&input)
+            .await
+            .with_context(|| format!("compressing {bench_name} as compact Vortex"))?;
+        records.push(v3::compression_size_record(
+            v3_dataset,
+            v3_variant,
+            Format::VortexCompact,
+            compact_size,
+            uncompressed_size,
+        ));
+    }
+    Ok(records)
 }
 
 async fn run_benchmark_for_dataset(
@@ -549,6 +626,23 @@ async fn run_benchmark_for_dataset(
             measurements_map.insert((*format, *op), time);
             progress.inc(1);
         }
+    }
+
+    // After every timed run of the dataset, so these writes cannot warm caches for a timed one.
+    if ops.contains(&CompressOp::Compress) && !mode.is_gpu() {
+        let uncompressed_size =
+            uncompressed_size.context("compression size requires Arrow memory size")?;
+        v3_records.extend(
+            size_only_records(
+                &parquet_path,
+                formats,
+                mode,
+                bench_name,
+                (v3_dataset, v3_variant),
+                uncompressed_size,
+            )
+            .await?,
+        );
     }
 
     // Calculate cross-format ratios after all measurements.

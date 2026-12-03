@@ -14,9 +14,11 @@ use vortex::file::WriteOptionsSessionExt;
 use vortex::io::runtime::BlockingRuntime;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::dtype::extension::ExtDType;
+use vortex_spatial::extension::Dimension;
 use vortex_spatial::extension::Point;
 use vortex_spatial::extension::SpatialMetadata;
 
+use super::load_spatial;
 use crate::RUNTIME;
 use crate::SESSION;
 use crate::cpp::duckdb_string_t;
@@ -59,8 +61,11 @@ fn native_point_file() -> NamedTempFile {
         let storage = StructArray::from_fields(&[("x", xs), ("y", ys)])
             .unwrap()
             .into_array();
-        let dtype = ExtDType::<Point>::try_new(SpatialMetadata::default(), storage.dtype().clone())
-            .unwrap();
+        let dtype = ExtDType::<Point>::try_new(
+            SpatialMetadata::default().with_dimension(Dimension::Xy),
+            storage.dtype().nullability(),
+        )
+        .unwrap();
         let points = ExtensionArray::new(dtype.erased(), storage).into_array();
 
         let file = NamedTempFile::with_suffix(".vortex").unwrap();
@@ -82,7 +87,7 @@ fn spatial_database() -> (Database, Connection) {
     db.register_vortex_scan_replacement().unwrap();
     crate::initialize(&db).unwrap();
     let conn = db.connect().unwrap();
-    conn.query("INSTALL spatial; LOAD spatial;").unwrap();
+    load_spatial(&conn).unwrap();
     // Must follow `LOAD spatial`: the overrides copy spatial's catalog entries.
     db.register_spatial_overrides().unwrap();
     (db, conn)

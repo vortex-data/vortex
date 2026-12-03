@@ -101,9 +101,17 @@ impl CompressorContext {
     }
 
     /// Returns a context marked as sample compression.
-    pub(crate) fn with_sampling(mut self) -> Self {
+    pub fn with_sampling(mut self) -> Self {
         self.is_sample = true;
         self
+    }
+
+    /// Returns a fresh root context, preserving sampling mode from `self`.
+    pub(crate) fn fresh_root(&self) -> Self {
+        Self {
+            is_sample: self.is_sample,
+            ..Self::new()
+        }
     }
 
     /// Descends one level in the cascade, recording the current scheme and which child is

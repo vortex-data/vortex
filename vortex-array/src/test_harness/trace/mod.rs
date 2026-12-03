@@ -53,10 +53,10 @@
 //! ```ignore
 //! use vortex_array::test_harness::trace::trace_op;
 //!
-//! let traced = trace_op(|| filter_array.optimize())?;
+//! let traced = trace_op(|| filter_array.optimize_ctx(&session))?;
 //! assert!(traced.output.is::<Primitive>());
 //! insta::assert_snapshot!(traced.trace.to_string(), @r"
-//! optimize root=vortex.filter(i32, len=4) session=false
+//! optimize root=vortex.filter(i32, len=4)
 //!   reduce TrivialFilterRule: vortex.filter(i32, len=4) -> vortex.primitive(i32, len=4)
 //!   done output=vortex.primitive(i32, len=4)
 //! ");
@@ -187,7 +187,7 @@ fn write_indent(f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
 /// Run `f` while capturing a trace of the optimizer and executor work it performs.
 ///
 /// `f` typically invokes an operation that drives the executor or optimizer, such as
-/// [`ArrayOptimizer::optimize`][crate::optimizer::ArrayOptimizer::optimize] or
+/// [`ArrayOptimizer::optimize_ctx`][crate::optimizer::ArrayOptimizer::optimize_ctx] or
 /// [`ArrayRef::execute`][crate::ArrayRef::execute]. While `f` runs,
 /// the optimizer and executor emit structured events via the `trace_op!`
 /// macro into a thread-local recorder. When `f` returns, the recorder is finalized and
@@ -202,10 +202,10 @@ fn write_indent(f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
 /// # Examples
 ///
 /// ```ignore
-/// let traced = trace_op(|| filter_array.optimize())?;
+/// let traced = trace_op(|| filter_array.optimize_ctx(&session))?;
 /// assert!(traced.output.is::<Primitive>());
 /// insta::assert_snapshot!(traced.trace.to_string(), @r"
-/// optimize root=vortex.filter(i32, len=4) session=false
+/// optimize root=vortex.filter(i32, len=4)
 ///   reduce TrivialFilterRule: vortex.filter(i32, len=4) -> vortex.primitive(i32, len=4)
 ///   done output=vortex.primitive(i32, len=4)
 /// ");
@@ -282,14 +282,12 @@ fn attempts_enabled() -> bool {
 
 #[derive(Clone, Copy, Debug)]
 enum TraceSource {
-    Static,
     Session(usize),
 }
 
 impl Display for TraceSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TraceSource::Static => f.write_str("static"),
             TraceSource::Session(idx) => write!(f, "session[{idx}]"),
         }
     }
@@ -298,14 +296,12 @@ impl Display for TraceSource {
 #[derive(Clone, Copy, Debug)]
 enum AttemptOutcome {
     Declined,
-    NoMatch,
 }
 
 impl Display for AttemptOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AttemptOutcome::Declined => f.write_str("declined"),
-            AttemptOutcome::NoMatch => f.write_str("no-match"),
         }
     }
 }
@@ -334,31 +330,30 @@ impl From<TraceResolution> for TraceInterest {
     }
 }
 
-/// Snapshot-friendly wrapper around [`ArrayRef`] that renders the encoding, dtype, and length
-/// using the canonical [`Display`] format (`vortex.primitive(i32, len=4)`).
+/// Snapshot-friendly summary of an [`ArrayRef`]: the encoding, dtype, and length in the
+/// canonical [`Display`] format (`vortex.primitive(i32, len=4)`).
 ///
-/// Carries a clone of the [`ArrayRef`] instead of duplicating fields,
-/// so trace events stay small and share the same rendering as every other `{array}` print in
-/// the codebase.
+/// Renders the array when the event is recorded rather than holding a clone of it, so tracing
+/// does not keep arrays alive and change what it observes: an array the executor would own
+/// uniquely, and could take apart or decode in place, stays uniquely owned while traced.
 #[derive(Clone, Debug)]
-pub(crate) struct ArraySummary(ArrayRef);
+pub(crate) struct ArraySummary(String);
 
 impl ArraySummary {
     pub(crate) fn new(array: &ArrayRef) -> Self {
-        Self(array.clone())
+        Self(array.to_string())
     }
 }
 
 impl Display for ArraySummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Display::fmt(&self.0, f)
+        f.write_str(&self.0)
     }
 }
 
-pub(crate) fn record_optimize_start(root: &ArrayRef, session: bool) {
+pub(crate) fn record_optimize_start(root: &ArrayRef) {
     record(TraceEvent::OptimizeStart {
         root: ArraySummary::new(root),
-        session,
     });
 }
 
@@ -409,20 +404,6 @@ pub(crate) fn record_optimize_done(output: &ArrayRef, changed: bool) {
     });
 }
 
-pub(crate) fn record_optimize_recursive_start(root: &ArrayRef) {
-    record(TraceEvent::OptimizeRecursiveStart {
-        root: ArraySummary::new(root),
-    });
-}
-
-pub(crate) fn record_optimize_recursive_slot(slot_idx: usize, input: &ArrayRef, output: &ArrayRef) {
-    record(TraceEvent::OptimizeRecursiveSlot {
-        slot_idx,
-        input: ArraySummary::new(input),
-        output: ArraySummary::new(output),
-    });
-}
-
 pub(crate) fn record_reduce_applied(array: &ArrayRef, rule: &dyn Debug, output: &ArrayRef) {
     record(TraceEvent::ReduceApplied {
         array: ArraySummary::new(array),
@@ -447,6 +428,7 @@ pub(crate) fn record_session_parent_reduce_applied(
     child: &ArrayRef,
     slot_idx: usize,
     plugin_idx: usize,
+    kernel: &dyn Debug,
     output: &ArrayRef,
 ) {
     record_parent_reduce_applied(
@@ -454,7 +436,7 @@ pub(crate) fn record_session_parent_reduce_applied(
         child,
         slot_idx,
         TraceSource::Session(plugin_idx),
-        "reduce_parent_fn",
+        compact_label(kernel),
         output,
     );
 }
@@ -464,62 +446,14 @@ pub(crate) fn record_session_parent_reduce_declined(
     child: &ArrayRef,
     slot_idx: usize,
     plugin_idx: usize,
+    kernel: &dyn Debug,
 ) {
     record_parent_reduce_attempt(
         parent,
         child,
         slot_idx,
         TraceSource::Session(plugin_idx),
-        "reduce_parent_fn",
-        AttemptOutcome::Declined,
-    );
-}
-
-pub(crate) fn record_static_parent_reduce_no_match(
-    parent: &ArrayRef,
-    child: &ArrayRef,
-    slot_idx: usize,
-    rule: &dyn Debug,
-) {
-    record_parent_reduce_attempt(
-        parent,
-        child,
-        slot_idx,
-        TraceSource::Static,
-        compact_label(rule),
-        AttemptOutcome::NoMatch,
-    );
-}
-
-pub(crate) fn record_static_parent_reduce_applied(
-    parent: &ArrayRef,
-    child: &ArrayRef,
-    slot_idx: usize,
-    rule: &dyn Debug,
-    output: &ArrayRef,
-) {
-    record_parent_reduce_applied(
-        parent,
-        child,
-        slot_idx,
-        TraceSource::Static,
-        compact_label(rule),
-        output,
-    );
-}
-
-pub(crate) fn record_static_parent_reduce_declined(
-    parent: &ArrayRef,
-    child: &ArrayRef,
-    slot_idx: usize,
-    rule: &dyn Debug,
-) {
-    record_parent_reduce_attempt(
-        parent,
-        child,
-        slot_idx,
-        TraceSource::Static,
-        compact_label(rule),
+        compact_label(kernel),
         AttemptOutcome::Declined,
     );
 }
@@ -717,12 +651,66 @@ pub(crate) fn record_execute_encoding(array: &ArrayRef) {
     });
 }
 
-pub(crate) fn record_execute_slot(slot_idx: usize, parent: &ArrayRef, child: &ArrayRef) {
+pub(crate) fn record_execute_slot(
+    slot_idx: usize,
+    parent: &ArrayRef,
+    child: &ArrayRef,
+    spine: bool,
+) {
     record(TraceEvent::SlotTransition {
-        step: "ExecuteSlot",
+        step: if spine { "ExecuteSpine" } else { "ExecuteSlot" },
         slot_idx,
         parent: ArraySummary::new(parent),
         child: ArraySummary::new(child),
+    });
+}
+
+/// A shared slot child that this execution already executed, reused instead of executing it again.
+pub(crate) fn record_execute_slot_cached(slot_idx: usize, parent: &ArrayRef, cached: &ArrayRef) {
+    record(TraceEvent::SlotTransition {
+        step: "ExecuteSlotCached",
+        slot_idx,
+        parent: ArraySummary::new(parent),
+        child: ArraySummary::new(cached),
+    });
+}
+
+pub(crate) fn record_fuse_start(array: &ArrayRef) {
+    record(TraceEvent::FuseStart {
+        array: ArraySummary::new(array),
+    });
+}
+
+pub(crate) fn record_fuse_extend(parent: &ArrayRef, ops: usize, absorbed: bool) {
+    record(TraceEvent::FuseExtend {
+        parent: ArraySummary::new(parent),
+        ops,
+        absorbed,
+    });
+}
+
+/// Record that a block program ran `ops` ops over `len` rows.
+pub(crate) fn record_block_drive(ops: usize, len: usize) {
+    record(TraceEvent::BlockDrive { ops, len });
+}
+
+/// Record how a block program ran one op, for its first block only: every later block runs the
+/// same way.
+pub(crate) fn record_block_op(
+    op_idx: usize,
+    shape: &'static str,
+    from: &'static str,
+    to: &'static str,
+    input: crate::block::BlockType,
+    output: crate::block::BlockType,
+) {
+    record(TraceEvent::BlockOp {
+        op_idx,
+        shape,
+        from,
+        to,
+        input,
+        output,
     });
 }
 
@@ -877,7 +865,6 @@ impl TraceRecorder {
 enum TraceEvent {
     OptimizeStart {
         root: ArraySummary,
-        session: bool,
     },
     OptimizeLoopStart {
         array: ArraySummary,
@@ -886,14 +873,6 @@ enum TraceEvent {
     OptimizeDone {
         output: ArraySummary,
         changed: bool,
-    },
-    OptimizeRecursiveStart {
-        root: ArraySummary,
-    },
-    OptimizeRecursiveSlot {
-        slot_idx: usize,
-        input: ArraySummary,
-        output: ArraySummary,
     },
     ReduceAttempt {
         array: ArraySummary,
@@ -985,6 +964,26 @@ enum TraceEvent {
         subject: &'static str,
         array: ArraySummary,
     },
+    FuseStart {
+        array: ArraySummary,
+    },
+    FuseExtend {
+        absorbed: bool,
+        parent: ArraySummary,
+        ops: usize,
+    },
+    BlockDrive {
+        ops: usize,
+        len: usize,
+    },
+    BlockOp {
+        op_idx: usize,
+        shape: &'static str,
+        from: &'static str,
+        to: &'static str,
+        input: crate::block::BlockType,
+        output: crate::block::BlockType,
+    },
     ExecuteDone {
         array: ArraySummary,
     },
@@ -1064,13 +1063,15 @@ impl TraceEvent {
             | TraceEvent::ExecuteEncoding { .. }
             | TraceEvent::SlotTransition { .. }
             | TraceEvent::BuilderEvent { .. }
+            | TraceEvent::FuseStart { .. }
+            | TraceEvent::FuseExtend { .. }
+            | TraceEvent::BlockDrive { .. }
             | TraceEvent::ExecuteDone { .. } => 2,
-            TraceEvent::OptimizeRecursiveSlot { .. }
-            | TraceEvent::ExecuteUntilIteration { .. }
+            TraceEvent::BlockOp { .. } => 3,
+            TraceEvent::ExecuteUntilIteration { .. }
             | TraceEvent::ExecuteUntilReturn { .. }
             | TraceEvent::SingleStepApplied { .. } => 1,
             TraceEvent::OptimizeLoopEnd
-            | TraceEvent::OptimizeRecursiveStart { .. }
             | TraceEvent::ExecuteUntilStart { .. }
             | TraceEvent::SingleStepStart { .. } => 0,
         }
@@ -1078,8 +1079,8 @@ impl TraceEvent {
 
     fn fmt_line(&self, f: &mut fmt::Formatter<'_>, resolution: TraceResolution) -> fmt::Result {
         match self {
-            TraceEvent::OptimizeStart { root, session } => {
-                write!(f, "optimize root={root} session={session}")
+            TraceEvent::OptimizeStart { root } => {
+                write!(f, "optimize root={root}")
             }
             TraceEvent::OptimizeLoopStart { array } => {
                 write!(f, "loop input={array}")
@@ -1089,14 +1090,6 @@ impl TraceEvent {
                 TraceResolution::Attempts => write!(f, "done output={output} changed={changed}"),
                 TraceResolution::ExecutedOnly => write!(f, "done output={output}"),
             },
-            TraceEvent::OptimizeRecursiveStart { root } => {
-                write!(f, "optimize_recursive root={root}")
-            }
-            TraceEvent::OptimizeRecursiveSlot {
-                slot_idx,
-                input,
-                output,
-            } => write!(f, "recursive slot={slot_idx} input={input} output={output}"),
             TraceEvent::ReduceAttempt {
                 array,
                 rule,
@@ -1215,9 +1208,9 @@ impl TraceEvent {
             } => match resolution {
                 TraceResolution::Attempts => write!(
                     f,
-                    "optimize_ctx input={input} output={output} changed={changed}"
+                    "optimize input={input} output={output} changed={changed}"
                 ),
-                TraceResolution::ExecutedOnly => write!(f, "optimize_ctx {input} -> {output}"),
+                TraceResolution::ExecutedOnly => write!(f, "optimize {input} -> {output}"),
             },
             TraceEvent::ExecuteEncoding { array } => {
                 write!(f, "execute encoding={array}")
@@ -1231,6 +1224,15 @@ impl TraceEvent {
             TraceEvent::ExecuteDone { array } => {
                 write!(f, "Done array={array}")
             }
+            TraceEvent::FuseStart { array } => write!(f, "fuse start array={array}"),
+            TraceEvent::FuseExtend {
+                parent,
+                ops,
+                absorbed,
+            } => {
+                let action = if *absorbed { "absorb" } else { "extend" };
+                write!(f, "fuse {action} parent={parent} ops={ops}")
+            }
             TraceEvent::BuilderEvent {
                 action,
                 subject,
@@ -1238,6 +1240,18 @@ impl TraceEvent {
             } => {
                 write!(f, "builder {action} {subject}={array}")
             }
+            TraceEvent::BlockDrive { ops, len } => write!(f, "drive ops={ops} len={len}"),
+            TraceEvent::BlockOp {
+                op_idx,
+                shape,
+                from,
+                to,
+                input,
+                output,
+            } => write!(
+                f,
+                "block_op {op_idx} {shape} {input}->{output} {from} -> {to}"
+            ),
             TraceEvent::SingleStepStart { array } => {
                 write!(f, "execute_step input={array}")
             }

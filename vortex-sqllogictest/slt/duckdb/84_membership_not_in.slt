@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+query I
+COPY (SELECT * FROM (VALUES (1), (42), (100), (-5), (0)) t(number))
+TO '${TMP_FILE}';
+----
+5
+
+query I
+SELECT sum(number) FROM '${TMP_FILE}' WHERE number NOT IN (42, 100);
+----
+-4

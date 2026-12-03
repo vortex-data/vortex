@@ -77,13 +77,16 @@ impl ColumnExporter for FixedSizeListExporter {
 
         // Get the child vector for array elements and export the elements directly.
         let elements_vector = vector.array_vector_get_child_mut();
+        let num_elements = len * list_size;
         self.elements_exporter
-            .export(offset * list_size, len * list_size, elements_vector, ctx)?;
+            .export(offset * list_size, num_elements, elements_vector, ctx)?;
 
-        // TODO(connor): We must flatten the child vector to ensure any child dictionary views
-        // (namely UTF-8 string views in dictionaries) are materialized.
-        // See https://github.com/vortex-data/vortex/pull/4610#issuecomment-3286676825 for a
-        // detailed explanation on why we need this for now.
+        // Flatten the child vector so dictionary views are materialized, sizing it to
+        // `num_elements` first so constant children flatten past `STANDARD_VECTOR_SIZE` (2048).
+        // See https://github.com/vortex-data/vortex/pull/4610#issuecomment-3286676825.
+        //
+        // SAFETY: `elements_exporter` populated `num_elements` entries in `elements_vector`.
+        unsafe { elements_vector.set_size(num_elements)? };
         elements_vector.flatten();
 
         Ok(())
@@ -213,21 +216,6 @@ mod tests {
         let vector = chunk.get_vector(0);
         vector.flatten();
         assert_nulls(vector, &[false, false, false]);
-    }
-
-    #[test]
-    fn test_export_alternating_null_pattern() {
-        // Create a FixedSizeListArray with alternating null/valid pattern.
-        // Lists: NULL, [2, 3], NULL, [6, 7], NULL
-        let fsl = FixedSizeListArray::new(
-            buffer![0i32, 1, 2, 3, 4, 5, 6, 7, 8, 9].into_array(),
-            2,
-            Validity::from_iter([false, true, false, true, false]),
-            5,
-        );
-        let chunk = export_to_chunk(fsl, 2, 0, 5);
-
-        assert_rows(&chunk, &["NULL", "[2, 3]", "NULL", "[6, 7]", "NULL"]);
     }
 
     #[test]

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Boolean operations tests - derived from vortex-duckdb vortex_scan_test.rs
+
+# Create a file with boolean data
+query I
+COPY (SELECT * FROM (VALUES (true), (false), (true), (true), (false))
+    AS t(flag))
+TO '${TMP_FILE}';
+----
+5
+
+# Test COUNT with boolean filter
+query I
+SELECT COUNT(*) FROM '${TMP_FILE}' WHERE flag = true;
+----
+3
+
+# Test COUNT for false values
+query I
+SELECT COUNT(*) FROM '${TMP_FILE}' WHERE flag = false;
+----
+2

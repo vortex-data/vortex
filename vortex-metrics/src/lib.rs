@@ -259,3 +259,107 @@ impl MetricsRegistry for DefaultMetricsRegistry {
         self.inner.lock().clone()
     }
 }
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_panics_with(f: impl FnOnce(), expected: &str) {
+    let err =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("expected panic");
+    let msg = err
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or_default();
+    assert!(
+        msg.contains(expected),
+        "expected panic containing `{expected}`, got `{msg}`"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn registry_snapshot_isolation_and_label_scoping() {
+        let registry = DefaultMetricsRegistry::default();
+        let registry_clone = registry.clone();
+
+        let counter = MetricBuilder::new(&registry)
+            .add_label("op", "read")
+            .counter("bytes_total");
+        let gauge = MetricBuilder::new(&registry)
+            .add_labels([("pool", "io"), ("pool", "dup")])
+            .gauge("active_tasks");
+        let histogram = MetricBuilder::new(&registry)
+            .add_label("codec", String::from("alp"))
+            .histogram("chunk_size");
+        let timer = MetricBuilder::new(&registry_clone).timer("scan_duration");
+
+        counter.add(128);
+        gauge.increment(2.5);
+        gauge.decrement(6.0);
+        histogram.update(64.0);
+        timer.update(Duration::from_millis(12));
+
+        let snapshot = registry.snapshot();
+        // Registering another metric with a duplicate name does not mutate prior snapshots.
+        let extra = MetricBuilder::new(&registry)
+            .add_label("op", "write")
+            .counter("bytes_total");
+        extra.add(10);
+        assert_eq!(snapshot.len(), 4);
+        assert_eq!(registry.snapshot().len(), 5);
+
+        let summary: Vec<(&str, Vec<String>)> = snapshot
+            .iter()
+            .map(|m| {
+                (
+                    m.name().as_ref(),
+                    m.labels().iter().map(ToString::to_string).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("bytes_total", vec!["op=read".to_owned()]),
+                (
+                    "active_tasks",
+                    vec!["pool=io".to_owned(), "pool=dup".to_owned()],
+                ),
+                ("chunk_size", vec!["codec=alp".to_owned()]),
+                ("scan_duration", vec![]),
+            ]
+        );
+
+        let MetricValue::Counter(snap_counter) = snapshot[0].value() else {
+            panic!("expected Counter");
+        };
+        assert_eq!(snap_counter.value(), 128);
+        counter.add(2);
+        assert_eq!(snap_counter.value(), 130);
+
+        let MetricValue::Gauge(snap_gauge) = snapshot[1].value() else {
+            panic!("expected Gauge");
+        };
+        assert_eq!(snap_gauge.value(), -3.5);
+        gauge.set(4.5);
+        assert_eq!(snap_gauge.value(), 4.5);
+
+        let first_label = &snapshot[0].labels()[0];
+        assert_eq!((first_label.key(), first_label.value()), ("op", "read"));
+
+        let MetricValue::Histogram(snap_histogram) = snapshot[2].value() else {
+            panic!("expected Histogram");
+        };
+        assert_eq!(snap_histogram.count(), 1);
+
+        let MetricValue::Timer(snap_timer) = snapshot[3].value() else {
+            panic!("expected Timer");
+        };
+        assert_eq!(snap_timer.total(), Duration::from_millis(12));
+    }
+}

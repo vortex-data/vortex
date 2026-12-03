@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Check projection pushdowns with different sets of pre- and
+# post-filter column set
+
+query I
+COPY (SELECT 'ololo' AS id, '' AS id2) TO '${TMP_FILE}';
+----
+1
+
+query I
+SELECT 0 FROM '${TMP_FILE}';
+----
+0
+
+onlyif duckdb
+query TTI
+SELECT * FROM (
+    SELECT id, id2, 0 AS const FROM '${TMP_FILE}'
+    UNION ALL SELECT '' AS id, '' AS id2, 0 AS const
+)
+----
+ololo (empty) 0
+(empty) (empty) 0
+
+onlyif datafusion
+query TTI rowsort
+SELECT * FROM (
+    SELECT id, id2, 0 AS const FROM '${TMP_FILE}'
+    UNION ALL SELECT '' AS id, '' AS id2, 0 AS const
+);
+----
+(empty) (empty) 0
+ololo (empty) 0
+
+query I
+SELECT count(*) FROM (
+    SELECT id, id2, 0 AS const FROM '${TMP_FILE}'
+    UNION ALL SELECT '' AS id, '' AS id2, 0 AS const
+)
+----
+2
+
+query TI rowsort
+SELECT id, count(*) FROM (
+    SELECT id, id2, 0 AS const FROM '${TMP_FILE}'
+    UNION ALL SELECT 'a', '', 0 AS const
+)
+GROUP BY id;
+----
+a 1
+ololo 1
+
+query T rowsort
+SELECT id FROM (
+    SELECT id, id2, 0 AS const FROM '${TMP_FILE}'
+    UNION ALL SELECT 'a', '', 0 AS const
+)
+----
+a
+ololo
+
+query T
+SELECT id FROM (
+    SELECT id, id2, 0 AS const FROM '${TMP_FILE}'
+        WHERE id2 != ''
+    UNION ALL SELECT 'a', '', 0 AS const
+)
+----
+a

@@ -3,7 +3,6 @@
 
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 
 use crate::ArrayParts;
@@ -15,27 +14,26 @@ use crate::array::ArrayView;
 use crate::array::VTable;
 use crate::arrays::fixed_width::vtable as fixed_width;
 use crate::arrays::primitive::PrimitiveData;
+use crate::block::BlockSource;
+use crate::block::PrimitiveSource;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
 use crate::builders::PrimitiveBuilder;
 use crate::dtype::DType;
-use crate::dtype::PType;
 use crate::match_each_native_ptype;
-use crate::serde::ArrayChildren;
 mod kernel;
 mod operations;
+mod plugin;
 mod validity;
 
 use std::hash::Hasher;
 
-use vortex_buffer::Alignment;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::EqMode;
 use crate::array::ArrayId;
 use crate::arrays::primitive::array::PrimitiveSlots;
-use crate::arrays::primitive::compute::rules::RULES;
 use crate::hash::ArrayEq;
 use crate::hash::ArrayHash;
 
@@ -97,13 +95,6 @@ impl VTable for Primitive {
         ))
     }
 
-    fn serialize(
-        _array: ArrayView<'_, Self>,
-        _session: &VortexSession,
-    ) -> VortexResult<Option<Vec<u8>>> {
-        Ok(Some(vec![]))
-    }
-
     fn validate(
         &self,
         data: &PrimitiveData,
@@ -111,16 +102,24 @@ impl VTable for Primitive {
         len: usize,
         slots: &[Option<ArrayRef>],
     ) -> VortexResult<()> {
-        let DType::Primitive(_, nullability) = dtype else {
+        let DType::Primitive(ptype, nullability) = dtype else {
             vortex_bail!("Expected primitive dtype, got {dtype:?}");
         };
+        vortex_ensure_eq!(
+            data.ptype(),
+            *ptype,
+            "PrimitiveArray data ptype does not match dtype",
+        );
+        PrimitiveData::validate_buffer_layout(data.buffer_handle(), *ptype)?;
         vortex_ensure_eq!(
             data.len(),
             len,
             "PrimitiveArray length does not match outer length",
         );
-        let validity =
-            crate::array::child_to_validity(slots[PrimitiveSlots::VALIDITY].as_ref(), *nullability);
+        let validity = crate::array::child_to_validity(
+            slots[PrimitiveSlots::VALIDITY_CHILD].as_ref(),
+            *nullability,
+        );
         if let Some(validity_len) = validity.maybe_len() {
             vortex_ensure_eq!(
                 validity_len,
@@ -132,61 +131,21 @@ impl VTable for Primitive {
         Ok(())
     }
 
-    fn deserialize(
-        &self,
-        dtype: &DType,
-        len: usize,
-        metadata: &[u8],
-
-        buffers: &[BufferHandle],
-        children: &dyn ArrayChildren,
-        _session: &VortexSession,
-    ) -> VortexResult<ArrayParts<Self>> {
-        if !metadata.is_empty() {
-            vortex_bail!(
-                "PrimitiveArray expects empty metadata, got {} bytes",
-                metadata.len()
-            );
-        }
-        let buffer = fixed_width::single_buffer(buffers)?;
-
-        let validity = fixed_width::deserialize_validity(dtype.nullability(), len, children)?;
-
-        let ptype = PType::try_from(dtype)?;
-
-        vortex_ensure!(
-            buffer.is_aligned_to(Alignment::new(ptype.byte_width())),
-            "Misaligned buffer cannot be used to build PrimitiveArray of {ptype}"
-        );
-
-        if buffer.len() != ptype.byte_width() * len {
-            vortex_bail!(
-                "Buffer length {} does not match expected length {} for {}, {}",
-                buffer.len(),
-                ptype.byte_width() * len,
-                ptype.byte_width(),
-                len,
-            );
-        }
-
-        // SAFETY: the buffer length and alignment are checked above.
-        let slots = PrimitiveData::make_slots(&validity, len);
-        let data = unsafe { PrimitiveData::new_unchecked_from_handle(buffer, ptype, validity) };
-        Ok(ArrayParts::new(
-            self.clone(),
-            dtype.clone(),
-            len,
-            data,
-            slots,
-        ))
-    }
-
     fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {
         PrimitiveSlots::NAMES[idx].to_string()
     }
 
     fn execute(array: Array<Self>, _ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         Ok(ExecutionResult::done(array))
+    }
+
+    /// Lends blocks of the values buffer, which a fused chain overwrites in place when nothing
+    /// else references it.
+    fn block_source(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        PrimitiveSource::boxed(&array.into_owned(), ctx).map(Some)
     }
 
     fn append_to_builder(
@@ -196,19 +155,11 @@ impl VTable for Primitive {
     ) -> VortexResult<()> {
         match_each_native_ptype!(array.ptype(), |P| {
             if let Some(builder) = builder.as_any_mut().downcast_mut::<PrimitiveBuilder<P>>() {
-                return builder.append_primitive_array(&array.into_owned(), ctx);
+                return builder.append_primitive_array(array, ctx);
             }
         });
 
         vortex_bail!("append_to_builder for Primitive requires a matching PrimitiveBuilder");
-    }
-
-    fn reduce_parent(
-        array: ArrayView<'_, Self>,
-        parent: &ArrayRef,
-        child_idx: usize,
-    ) -> VortexResult<Option<ArrayRef>> {
-        RULES.evaluate(array, parent, child_idx)
     }
 }
 
@@ -219,6 +170,8 @@ pub struct Primitive;
 mod tests {
     use std::sync::LazyLock;
 
+    use vortex_buffer::Alignment;
+    use vortex_buffer::ByteBuffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
@@ -295,5 +248,17 @@ mod tests {
         // SAFETY: this call is expected to fail the checked buffer length invariant before any
         // rewritten array is returned or observed.
         assert!(unsafe { array.with_buffers([replacement]) }.is_err());
+    }
+
+    #[test]
+    fn test_with_buffers_rejects_misaligned_host_buffer() {
+        let array = PrimitiveArray::from_iter([0i32]).into_array();
+        let bytes = ByteBuffer::copy_from_aligned([0u8; 8], Alignment::of::<i32>());
+        let misaligned = bytes.slice_unaligned(1..5);
+        assert!(!misaligned.is_aligned(Alignment::of::<i32>()));
+
+        // SAFETY: this call is expected to fail the checked host buffer alignment invariant before
+        // any rewritten array is returned or observed.
+        assert!(unsafe { array.with_buffers([BufferHandle::new_host(misaligned)]) }.is_err());
     }
 }

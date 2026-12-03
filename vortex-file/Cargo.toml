@@ -17,12 +17,12 @@ all-features = true
 [dependencies]
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
+async-channel = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 flatbuffers = { workspace = true }
 futures = { workspace = true, features = ["std", "async-await"] }
 itertools = { workspace = true }
-kanal = { workspace = true }
 moka = { workspace = true, features = ["sync"] }
 object_store = { workspace = true, optional = true }
 parking_lot = { workspace = true }
@@ -45,6 +45,7 @@ vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-fastlanes = { workspace = true }
 vortex-fsst = { workspace = true }
+vortex-functions = { workspace = true }
 vortex-io = { workspace = true }
 vortex-layout = { workspace = true }
 vortex-mask = { workspace = true }
@@ -72,6 +73,7 @@ vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-io = { workspace = true, features = ["tokio"] }
 vortex-layout = { workspace = true, features = ["_test-harness"] }
 vortex-scan = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [lints]
 workspace = true

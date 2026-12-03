@@ -5,6 +5,7 @@ use vortex_error::VortexResult;
 
 use super::Dict;
 use super::DictArray;
+use super::select::has_fallible_scalar_fn;
 use crate::ArrayRef;
 use crate::Canonical;
 use crate::ExecutionCtx;
@@ -20,8 +21,9 @@ use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::scalar::Scalar;
-use crate::scalar_fn::fns::fill_null::FillNullKernel;
-use crate::scalar_fn::fns::operators::Operator;
+use crate::scalar_fn::builtin::fill_null::FillNullKernel;
+use crate::scalar_fn::builtin::operators::CompareMode;
+use crate::scalar_fn::builtin::operators::CompareOperator;
 
 impl FillNullKernel for Dict {
     fn fill_null(
@@ -29,14 +31,19 @@ impl FillNullKernel for Dict {
         fill_value: &Scalar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        if !array.has_all_values_referenced() && has_fallible_scalar_fn(array.values()) {
+            return Ok(None);
+        }
+
         // If the fill value already exists in the dictionary, we can simply rewrite the null codes
         // to point to the value.
         let found_fill_values = array
             .values()
             .clone()
-            .binary(
+            .compare(
                 ConstantArray::new(fill_value.clone(), array.values().len()).into_array(),
-                Operator::Eq,
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
             )?
             .execute::<BoolArray>(ctx)?;
 
@@ -114,7 +121,7 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::scalar::Scalar;
-    use crate::scalar_fn::fns::fill_null::FillNullKernel;
+    use crate::scalar_fn::builtin::fill_null::FillNullKernel;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);

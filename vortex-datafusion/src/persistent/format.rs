@@ -68,7 +68,9 @@ use vortex::scalar::ScalarValue as VortexScalarValue;
 use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 
+use super::cache::CacheScope;
 use super::cache::CachedVortexMetadata;
+use super::cache::is_cached_metadata_valid;
 use super::sink::VortexSink;
 use super::source::VortexSource;
 use crate::PrecisionExt as _;
@@ -230,7 +232,8 @@ extensions_options! {
         /// Enabled by default.
         pub predicate_pushdown: bool, default = true
         /// The intra-partition scan concurrency, controlling the number of row splits to process
-        /// concurrently per-thread within each file.
+        /// concurrently per-thread within each file. The V2 scan instead bounds the chunks in
+        /// flight within each file in total.
         ///
         /// This does not affect the overall parallelism
         /// across partitions, which is controlled by DataFusion's execution configuration.
@@ -519,13 +522,15 @@ impl FileFormat for VortexFormat {
                 let cache = Arc::clone(&file_metadata_cache);
 
                 SpawnedTask::spawn(async move {
+                    let store_scope = CacheScope::object_store(&store);
                     // Check if we have entry metadata for this file
                     if let Some(entry) = cache.get(&object.location)
-                        && entry.is_valid_for(&object)
+                        && is_cached_metadata_valid(&entry, &object)
                         && let Some(cached_vortex) = entry
                             .file_metadata
                             .as_any()
                             .downcast_ref::<CachedVortexMetadata>()
+                        && cached_vortex.matches_scope(&store_scope)
                     {
                         let inferred_schema = session
                             .arrow()
@@ -535,7 +540,7 @@ impl FileFormat for VortexFormat {
 
                     // Not entry or invalid - open the file
                     let reader = Arc::new(ObjectStoreReadAt::new_with_allocator(
-                        store,
+                        Arc::clone(&store),
                         object.location.clone(),
                         session.handle(),
                         session.allocator(),
@@ -549,7 +554,7 @@ impl FileFormat for VortexFormat {
                         .await?;
 
                     // Cache the metadata
-                    let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
+                    let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf, store_scope));
                     let entry = CachedFileMetadataEntry::new(object.clone(), cached_metadata);
                     cache.put(&object.location, entry);
 
@@ -591,15 +596,17 @@ impl FileFormat for VortexFormat {
         let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
 
         SpawnedTask::spawn(async move {
+            let store_scope = CacheScope::object_store(&store);
             // Try to get entry metadata first
             let cached_metadata = file_metadata_cache
                 .get(&object.location)
-                .filter(|entry| entry.is_valid_for(&object))
+                .filter(|entry| is_cached_metadata_valid(entry, &object))
                 .and_then(|entry| {
                     entry
                         .file_metadata
                         .as_any()
                         .downcast_ref::<CachedVortexMetadata>()
+                        .filter(|m| m.matches_scope(&store_scope))
                         .map(|m| {
                             (
                                 m.footer().dtype().clone(),
@@ -614,7 +621,7 @@ impl FileFormat for VortexFormat {
                 None => {
                     // Not entry - open the file
                     let reader = Arc::new(ObjectStoreReadAt::new_with_allocator(
-                        store,
+                        Arc::clone(&store),
                         object.location.clone(),
                         session.handle(),
                         session.allocator(),
@@ -634,7 +641,7 @@ impl FileFormat for VortexFormat {
                         })?;
 
                     // Cache the metadata
-                    let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
+                    let file_metadata = Arc::new(CachedVortexMetadata::new(&vxf, store_scope));
                     let entry = CachedFileMetadataEntry::new(object.clone(), file_metadata);
                     file_metadata_cache.put(&object.location, entry);
 
@@ -686,10 +693,6 @@ impl FileFormat for VortexFormat {
                 }
                 let stats_set = &stats_set;
 
-                // Update the total size in bytes.
-                let column_size =
-                    stats_set.get_as::<usize>(Stat::UncompressedSizeInBytes, &PType::U64.into());
-
                 let nan_free = is_nan_free(stats_set, stats_dtype);
                 let bound = |stat| {
                     if nan_free {
@@ -713,13 +716,10 @@ impl FileFormat for VortexFormat {
                     max_value: max,
                     sum_value: DFPrecision::Absent,
                     distinct_count,
-                    byte_size: column_size.to_df(),
+                    // See `stats_set_to_df` for why the uncompressed size is not reported.
+                    byte_size: DFPrecision::Absent,
                 })
             }
-
-            let total_byte_size = column_statistics
-                .iter()
-                .fold(DFPrecision::Exact(0), |acc, cs| acc.add(&cs.byte_size));
 
             Ok(Statistics {
                 num_rows: DFPrecision::Exact(
@@ -727,7 +727,7 @@ impl FileFormat for VortexFormat {
                         .map_err(|_| vortex_err!("Row count overflow"))
                         .vortex_expect("Row count overflow"),
                 ),
-                total_byte_size,
+                total_byte_size: DFPrecision::Absent,
                 column_statistics,
             })
         })

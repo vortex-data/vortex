@@ -16,7 +16,6 @@ use prost::encoding::decode_varint;
 use prost::encoding::encode_varint;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::flatbuffers::FlatBufferRoot;
@@ -27,13 +26,13 @@ use vortex_array::scalar::ScalarValue;
 use vortex_array::stats::StatsSet;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_layout::layouts::file_stats::AggregateStat;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::file_stats::postorder_stats_layout;
+use vortex_layout::layouts::file_stats::try_postorder_stats_layout;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -62,6 +61,9 @@ pub struct FileStatistics {
     /// into `field_stats`; empty for instances built from [`Self::from_flatbuffer`], which are
     /// never re-serialized.
     legacy_aggregates: Arc<[AggregateStats]>,
+    /// Whether serialization writes the nested layout (`entry_sets` and `partials`) alongside the
+    /// legacy `field_stats`.
+    write_nested: bool,
 }
 
 impl FileStatistics {
@@ -72,6 +74,7 @@ impl FileStatistics {
         dtypes: Arc<[DType]>,
         paths: Arc<[FieldPath]>,
         legacy_aggregates: Arc<[AggregateStats]>,
+        write_nested: bool,
     ) -> Self {
         let path_index = paths
             .iter()
@@ -85,6 +88,7 @@ impl FileStatistics {
             paths,
             path_index: Arc::new(path_index),
             legacy_aggregates,
+            write_nested,
         }
     }
 
@@ -108,7 +112,7 @@ impl FileStatistics {
             paths.len(),
             "aggregates and paths must have the same length"
         );
-        Self::from_parts(aggregates, dtypes, paths, Arc::new([]))
+        Self::from_parts(aggregates, dtypes, paths, Arc::new([]), true)
     }
 
     /// Creates a new [`FileStatistics`] from the given nested aggregates, legacy top-level-only
@@ -135,7 +139,47 @@ impl FileStatistics {
         );
 
         let (paths, dtypes): (Vec<FieldPath>, Vec<DType>) = layout.into_iter().unzip();
-        Self::from_parts(aggregates, dtypes.into(), paths.into(), legacy_aggregates)
+        Self::from_parts(
+            aggregates,
+            dtypes.into(),
+            paths.into(),
+            legacy_aggregates,
+            true,
+        )
+    }
+
+    /// Creates a new [`FileStatistics`] that only serializes the legacy top-level-only layout
+    /// (`field_stats`), omitting the nested layout.
+    ///
+    /// `legacy_aggregates` must have one entry per top-level struct field (or a single entry for a
+    /// non-struct root dtype). The entries are exposed the way a reader sees them: keyed by the
+    /// top-level field paths.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of entries doesn't match the number of top-level fields.
+    pub fn new_legacy_only(legacy_aggregates: Arc<[AggregateStats]>, file_dtype: &DType) -> Self {
+        let (dtypes, paths): (Vec<DType>, Vec<FieldPath>) = match file_dtype.as_struct_fields_opt()
+        {
+            Some(struct_fields) => struct_fields
+                .fields()
+                .zip(struct_fields.names().iter())
+                .map(|(dtype, name)| (dtype, FieldPath::from_name(name.clone())))
+                .unzip(),
+            None => (vec![file_dtype.clone()], vec![FieldPath::root()]),
+        };
+        assert_eq!(
+            legacy_aggregates.len(),
+            dtypes.len(),
+            "legacy aggregates length must match the number of top-level fields"
+        );
+        Self::from_parts(
+            Arc::clone(&legacy_aggregates),
+            dtypes.into(),
+            paths.into(),
+            legacy_aggregates,
+            false,
+        )
     }
 
     /// Creates [`FileStatistics`] from a flatbuffers [`fb::FileStatistics<'a>`].
@@ -172,7 +216,7 @@ impl FileStatistics {
                         .collect()
                 })
                 .try_collect()?;
-            let layout = postorder_stats_layout(file_dtype);
+            let layout = try_postorder_stats_layout(file_dtype)?;
             vortex_ensure_eq!(entry_sets.len(), layout.len());
 
             let mut partials =
@@ -204,6 +248,7 @@ impl FileStatistics {
                 dtypes.into(),
                 paths.into(),
                 Arc::new([]),
+                true,
             ));
         }
 
@@ -215,15 +260,15 @@ impl FileStatistics {
         if let DType::Struct(struct_fields, _) = file_dtype {
             vortex_ensure_eq!(array_stats.len(), struct_fields.nfields());
 
+            let dtypes: Arc<[DType]> = struct_fields.try_fields()?.collect();
             let aggregates: Arc<[AggregateStats]> = array_stats
                 .into_iter()
-                .zip(struct_fields.fields())
+                .zip(dtypes.iter())
                 .map(|(array_stat, field_dtype)| {
-                    aggregates_from_array_stats(&array_stat, &field_dtype, session)
+                    aggregates_from_array_stats(&array_stat, field_dtype, session)
                 })
                 .try_collect()?;
 
-            let dtypes = struct_fields.fields().collect();
             let paths = struct_fields
                 .names()
                 .iter()
@@ -323,22 +368,11 @@ fn aggregate_fn_from_spec(
 ) -> VortexResult<Option<AggregateFnRef>> {
     #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
     let id = AggregateFnId::new(spec.id());
-    let Some(plugin) = session.aggregate_fns().find_plugin(&id) else {
-        return Ok(None);
-    };
     let options = spec
         .options()
         .map(|options| options.bytes())
         .unwrap_or_default();
-    let aggregate_fn = plugin.deserialize(options, session)?;
-    if aggregate_fn.id() != id {
-        vortex_bail!(
-            "Aggregate function ID mismatch: expected {}, got {}",
-            id,
-            aggregate_fn.id()
-        );
-    }
-    Ok(Some(aggregate_fn))
+    AggregateFnRef::from_parts(id, options, session)
 }
 
 /// Reads one entry's partial states, one per spec in `set`, from `partials`.
@@ -468,6 +502,16 @@ impl WriteFlatBuffer for FileStatistics {
             .collect::<VortexResult<Vec<_>>>()?;
         let field_stats = fbb.create_vector(field_stats.as_slice());
 
+        if !self.write_nested {
+            return Ok(fb::FileStatistics::create(
+                fbb,
+                &fb::FileStatisticsArgs {
+                    field_stats: Some(field_stats),
+                    ..Default::default()
+                },
+            ));
+        }
+
         // Aggregate functions and the lists of them recorded per entry are dictionary-encoded, so
         // each distinct function and list is written once however many entries use it.
         let mut specs = Dictionary::<&AggregateFnRef>::new("aggregate functions");
@@ -493,12 +537,7 @@ impl WriteFlatBuffer for FileStatistics {
             .values
             .into_iter()
             .map(|aggregate_fn| {
-                let options = aggregate_fn.options().serialize()?.ok_or_else(|| {
-                    vortex_err!(
-                        "Aggregate function '{}' is not serializable",
-                        aggregate_fn.id()
-                    )
-                })?;
+                let options = aggregate_fn.serialize_options()?;
                 let id = fbb.create_string(aggregate_fn.id().as_ref());
                 let options = (!options.is_empty()).then(|| fbb.create_vector(options.as_slice()));
                 Ok(fb::AggregateSpec::create(
@@ -556,10 +595,10 @@ mod tests {
     use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::expr::stats::Precision;
-    use vortex_array::expr::stats::Stat;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
     use vortex_array::scalar::ScalarValue;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
 
     use super::*;
 

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Projection expression tests - derived from vortex-datafusion schema_evolution.rs
+
+# Create file with numeric columns for arithmetic projections
+query I
+COPY (SELECT * FROM (VALUES
+    (1, 10),
+    (2, 20),
+    (3, 30)
+) AS t(a, b)) TO '${TMP_FILE}';
+----
+3
+
+# Test arithmetic projection: a + b * 2
+query I rowsort
+SELECT a + b * 2 AS computed FROM '${TMP_FILE}';
+----
+21
+42
+63

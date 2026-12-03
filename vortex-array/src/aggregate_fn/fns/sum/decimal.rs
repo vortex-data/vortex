@@ -13,11 +13,16 @@ use vortex_error::vortex_panic;
 use vortex_mask::Mask;
 
 use super::SumState;
+use super::checked_add_sum_states;
+use super::primitive::sum_signed_valid;
+use super::sum_signed_all;
 use crate::ExecutionCtx;
 use crate::arrays::DecimalArray;
 use crate::dtype::DType;
 use crate::dtype::DecimalDType;
+use crate::dtype::DecimalType;
 use crate::dtype::NativeDecimalType;
+use crate::dtype::NativePType;
 use crate::match_each_decimal_value_type;
 use crate::scalar::DecimalValue;
 
@@ -38,6 +43,10 @@ pub(crate) fn accumulate_decimal(
         }
     };
 
+    if let Some(sum) = sum_narrow_decimal(d, validity) {
+        return checked_add_sum_states(inner, return_dtype, &SumState::Decimal(sum));
+    }
+
     let SumState::Decimal(value) = inner else {
         vortex_panic!("expected decimal sum state for decimal input");
     };
@@ -46,18 +55,59 @@ pub(crate) fn accumulate_decimal(
         .vortex_expect("decimal sum result dtype");
 
     let values_type = dtype.canonical_values_type();
-    match_each_decimal_value_type!(d.values_type(), |T| {
+    Ok(match_each_decimal_value_type!(d.values_type(), |T| {
         match_each_decimal_value_type!(values_type, |I| {
-            let initial: I = value
-                .cast()
-                .vortex_expect("cannot fail to cast initial value");
-            match sum_decimal_value(initial, d.buffer::<T>(), validity, *dtype) {
-                Some(v) => *value = v,
-                None => return Ok(true),
-            }
-            Ok(false)
+            accumulate_decimal_typed::<T, I>(value, d, validity, *dtype)
         })
-    })
+    }))
+}
+
+fn accumulate_decimal_typed<T, I>(
+    value: &mut DecimalValue,
+    array: &DecimalArray,
+    validity: Option<&BitBuffer>,
+    output_dtype: DecimalDType,
+) -> bool
+where
+    T: NativeDecimalType + AsPrimitive<I>,
+    I: NativeDecimalType + NumOps + CheckedAdd,
+    bool: AsPrimitive<I>,
+    DecimalValue: From<I>,
+{
+    let initial: I = value
+        .cast()
+        .vortex_expect("cannot fail to cast initial value");
+    match sum_decimal_value(initial, array.buffer::<T>(), validity, output_dtype) {
+        Some(v) => *value = v,
+        None => return true,
+    }
+    false
+}
+
+/// Sum values stored in at most 32 bits with the vectorized `i64` integer sums.
+///
+/// Returns `None` for wider values, or if the `i64` sum overflows, which a wider result type can
+/// still hold. The caller then sums the values in the result type.
+fn sum_narrow_decimal(d: &DecimalArray, validity: Option<&BitBuffer>) -> Option<DecimalValue> {
+    match d.values_type() {
+        DecimalType::I8 => sum_narrow(&d.buffer::<i8>(), validity),
+        DecimalType::I16 => sum_narrow(&d.buffer::<i16>(), validity),
+        DecimalType::I32 => sum_narrow(&d.buffer::<i32>(), validity),
+        DecimalType::I64 | DecimalType::I128 | DecimalType::I256 => None,
+    }
+}
+
+fn sum_narrow<T>(values: &[T], validity: Option<&BitBuffer>) -> Option<DecimalValue>
+where
+    T: NativePType + AsPrimitive<i64>,
+{
+    let mut sum = 0i64;
+    let overflow = match validity {
+        Some(valid) => sum_signed_valid(&mut sum, values, valid),
+        None => sum_signed_all(&mut sum, values),
+    };
+
+    (!overflow).then(|| DecimalValue::from(sum))
 }
 
 fn sum_decimal_value<T, I>(
@@ -113,6 +163,7 @@ where
 mod tests {
     use std::sync::LazyLock;
 
+    use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
@@ -130,6 +181,7 @@ mod tests {
     use crate::arrays::DecimalArray;
     use crate::dtype::DType;
     use crate::dtype::DecimalDType;
+    use crate::dtype::NativeDecimalType;
     use crate::dtype::Nullability;
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::i256;
@@ -150,9 +202,10 @@ mod tests {
     #[test]
     fn sum_decimal_basic() -> VortexResult<()> {
         let decimal = DecimalArray::new(
-            buffer![100i32, 200i32, 300i32],
+            buffer![100i16, 200, 300],
             DecimalDType::new(4, 2),
             Validity::AllValid,
+            &mut SESSION.create_execution_ctx(),
         );
 
         let result = sum(&decimal.into_array(), &mut SESSION.create_execution_ctx())?;
@@ -169,9 +222,10 @@ mod tests {
     #[test]
     fn sum_decimal_with_nulls() -> VortexResult<()> {
         let decimal = DecimalArray::new(
-            buffer![100i32, 200i32, 300i32, 400i32],
+            buffer![100i16, 200, 300, 400],
             DecimalDType::new(4, 2),
             Validity::from_iter([true, false, true, true]),
+            &mut SESSION.create_execution_ctx(),
         );
 
         let result = sum(&decimal.into_array(), &mut SESSION.create_execution_ctx())?;
@@ -188,9 +242,10 @@ mod tests {
     #[test]
     fn sum_decimal_negative_values() -> VortexResult<()> {
         let decimal = DecimalArray::new(
-            buffer![100i32, -200i32, 300i32, -50i32],
+            buffer![100i16, -200, 300, -50],
             DecimalDType::new(4, 2),
             Validity::AllValid,
+            &mut SESSION.create_execution_ctx(),
         );
 
         let result = sum(&decimal.into_array(), &mut SESSION.create_execution_ctx())?;
@@ -206,16 +261,17 @@ mod tests {
 
     #[test]
     fn sum_decimal_near_i32_max() -> VortexResult<()> {
-        let near_max = i32::MAX - 1000;
+        let near_max = i64::from(i32::MAX) - 1000;
         let decimal = DecimalArray::new(
-            buffer![near_max, 500i32, 400i32],
+            buffer![near_max, 500, 400],
             DecimalDType::new(10, 2),
             Validity::AllValid,
+            &mut SESSION.create_execution_ctx(),
         );
 
         let result = sum(&decimal.into_array(), &mut SESSION.create_execution_ctx())?;
 
-        let expected_sum = near_max as i64 + 500 + 400;
+        let expected_sum = near_max + 500 + 400;
         let expected = Scalar::try_new(
             DType::Decimal(DecimalDType::new(20, 2), Nullability::NonNullable),
             Some(ScalarValue::from(DecimalValue::from(expected_sum))),
@@ -227,19 +283,67 @@ mod tests {
 
     #[test]
     fn sum_decimal_large_i64_values() -> VortexResult<()> {
-        let large_val = i64::MAX / 4;
+        let large_val = i128::from(i64::MAX) / 4;
         let decimal = DecimalArray::new(
             buffer![large_val, large_val, large_val, large_val + 1],
             DecimalDType::new(19, 0),
             Validity::AllValid,
+            &mut SESSION.create_execution_ctx(),
         );
 
         let result = sum(&decimal.into_array(), &mut SESSION.create_execution_ctx())?;
 
-        let expected_sum = (large_val as i128) * 4 + 1;
+        let expected_sum = large_val * 4 + 1;
         let expected = Scalar::try_new(
             DType::Decimal(DecimalDType::new(29, 0), Nullability::NonNullable),
             Some(ScalarValue::from(DecimalValue::from(expected_sum))),
+        )?;
+
+        assert_eq!(result, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn sum_decimal_ignores_values_under_nulls() -> VortexResult<()> {
+        // 100 rows cover a full 64-row validity word and the partial word after it.
+        let values = (0..100i32).map(|i| if i % 3 == 0 { i32::MAX } else { i });
+        let validity = Validity::from_iter((0..100).map(|i| i % 3 != 0));
+        let expected: i64 = (0..100).filter(|i| i % 3 != 0).sum();
+        let decimal = DecimalArray::new(
+            values.collect::<Buffer<_>>(),
+            DecimalDType::new(9, 0),
+            validity,
+            &mut SESSION.create_execution_ctx(),
+        );
+
+        let result = sum(&decimal.into_array(), &mut SESSION.create_execution_ctx())?;
+
+        let expected = Scalar::try_new(
+            DType::Decimal(DecimalDType::new(19, 0), Nullable),
+            Some(ScalarValue::from(DecimalValue::from(expected))),
+        )?;
+
+        assert_eq!(result, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn sum_decimal_i64_overflow_fits_result() -> VortexResult<()> {
+        // Eleven valid values of 10^18 - 1 overflow i64 but fit the i128 storage of precision 28.
+        let max = 999_999_999_999_999_999i64;
+        let values = (0..12).map(|i| if i == 5 { i64::MIN } else { max });
+        let decimal = DecimalArray::new(
+            values.collect::<Buffer<_>>(),
+            DecimalDType::new(18, 0),
+            Validity::from_iter((0..12).map(|i| i != 5)),
+            &mut SESSION.create_execution_ctx(),
+        );
+
+        let result = sum(&decimal.into_array(), &mut SESSION.create_execution_ctx())?;
+
+        let expected = Scalar::try_new(
+            DType::Decimal(DecimalDType::new(28, 0), Nullable),
+            Some(ScalarValue::from(DecimalValue::from(i128::from(max) * 11))),
         )?;
 
         assert_eq!(result, expected);
@@ -252,6 +356,7 @@ mod tests {
             buffer![12345i32, 67890i32, 11111i32],
             DecimalDType::new(6, 4),
             Validity::AllValid,
+            &mut SESSION.create_execution_ctx(),
         );
 
         let result = sum(&decimal.into_array(), &mut SESSION.create_execution_ctx())?;
@@ -267,8 +372,12 @@ mod tests {
 
     #[test]
     fn sum_decimal_single_value() -> VortexResult<()> {
-        let decimal =
-            DecimalArray::new(buffer![42i32], DecimalDType::new(3, 1), Validity::AllValid);
+        let decimal = DecimalArray::new(
+            buffer![42i16],
+            DecimalDType::new(3, 1),
+            Validity::AllValid,
+            &mut SESSION.create_execution_ctx(),
+        );
 
         let result = sum(&decimal.into_array(), &mut SESSION.create_execution_ctx())?;
 
@@ -284,9 +393,10 @@ mod tests {
     #[test]
     fn sum_decimal_all_nulls_except_one() -> VortexResult<()> {
         let decimal = DecimalArray::new(
-            buffer![100i32, 200i32, 300i32, 400i32],
+            buffer![100i16, 200, 300, 400],
             DecimalDType::new(4, 2),
             Validity::from_iter([false, false, true, false]),
+            &mut SESSION.create_execution_ctx(),
         );
 
         let result = sum(&decimal.into_array(), &mut SESSION.create_execution_ctx())?;
@@ -307,6 +417,7 @@ mod tests {
             buffer![max_val, max_val, max_val],
             DecimalDType::new(38, 0),
             Validity::AllValid,
+            &mut SESSION.create_execution_ctx(),
         );
 
         let result = sum(&decimal.into_array(), &mut SESSION.create_execution_ctx())?;
@@ -325,10 +436,12 @@ mod tests {
     #[test]
     fn sum_decimal_i256_overflow() -> VortexResult<()> {
         let decimal_dtype = DecimalDType::new(76, 0);
+        let max = i256::MAX_BY_PRECISION[76];
         let decimal = DecimalArray::new(
-            buffer![i256::MAX, i256::MAX, i256::MAX],
+            buffer![max; 6],
             decimal_dtype,
             Validity::AllValid,
+            &mut SESSION.create_execution_ctx(),
         );
 
         assert_eq!(
@@ -405,6 +518,7 @@ mod tests {
 
     #[test]
     fn sum_decimal_accumulate_precision_overflow() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         // Test precision overflow via the accumulate_decimal path (not merge_partials).
         // Input precision 28 (I128 storage) → return precision min(76, 38) = 38.
         // Native for precision 38 is I128 (max 38), so 38 = 38.
@@ -423,12 +537,15 @@ mod tests {
         let mut state = partial_with_decimal(DecimalValue::from(near_limit_val));
 
         // Now accumulate a real i128 array with a single element = 1 to overflow precision.
-        let decimal =
-            DecimalArray::new(buffer![1i128], DecimalDType::new(27, 0), Validity::AllValid);
+        let decimal = DecimalArray::new(
+            buffer![1i128],
+            DecimalDType::new(27, 0),
+            Validity::AllValid,
+            &mut ctx,
+        );
 
         // Drive accumulate through the vtable directly.
         let columnar = crate::Columnar::Canonical(crate::Canonical::Decimal(decimal));
-        let mut ctx = SESSION.create_execution_ctx();
         Sum.accumulate(dtypes.args(&options), &mut state, &columnar, &mut ctx)?;
 
         let result = Sum.to_scalar(dtypes.args(&options), &state)?;

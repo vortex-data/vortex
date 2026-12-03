@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use async_channel::bounded;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::TryStreamExt;
@@ -20,7 +21,6 @@ use futures::future::join;
 use futures::future::try_join_all;
 use futures::pin_mut;
 use itertools::Itertools;
-use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::StructArray;
@@ -31,7 +31,6 @@ use vortex_array::dtype::Nullability;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_io::kanal_ext::KanalExt;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::DefaultHashBuilder;
@@ -42,9 +41,9 @@ use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::layouts::struct_::StructLayout;
+use crate::layouts::struct_::normalize::normalize_field;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
-use crate::sequence::SequenceId;
 use crate::sequence::SequencePointer;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
@@ -143,23 +142,19 @@ impl LayoutStrategy for StructStrategy {
             let (sequence_id, chunk) = chunk?;
             let mut sequence_pointer = sequence_id.descend();
             let mut ctx = columns_session.create_execution_ctx();
-            let struct_chunk = chunk.clone().execute::<StructArray>(&mut ctx)?;
-            let mut columns: Vec<(SequenceId, ArrayRef)> = Vec::new();
+            let struct_chunk = chunk.execute::<StructArray>(&mut ctx)?;
+            let visible = struct_chunk
+                .struct_validity()
+                .execute_mask(struct_chunk.len(), &mut ctx)?;
+            let mut columns =
+                Vec::with_capacity(struct_chunk.names().len() + usize::from(is_nullable));
             if is_nullable {
-                columns.push((
-                    sequence_pointer.advance(),
-                    chunk
-                        .validity()?
-                        .execute_mask(chunk.len(), &mut ctx)?
-                        .into_array(),
-                ));
+                columns.push((sequence_pointer.advance(), visible.clone().into_array()));
             }
-
-            columns.extend(
-                struct_chunk
-                    .iter_unmasked_fields()
-                    .map(|field| (sequence_pointer.advance(), field.clone())),
-            );
+            for field in struct_chunk.iter_unmasked_fields() {
+                let field = normalize_field(field.clone(), &visible, &mut ctx)?;
+                columns.push((sequence_pointer.advance(), field));
+            }
 
             Ok(columns)
         });
@@ -170,7 +165,7 @@ impl LayoutStrategy for StructStrategy {
         }
 
         let (column_streams_tx, column_streams_rx): (Vec<_>, Vec<_>) =
-            (0..stream_count).map(|_| kanal::bounded_async(1)).unzip();
+            (0..stream_count).map(|_| bounded(1)).unzip();
 
         // Fan out column chunks to their respective transposed streams. Keep this future joined
         // with the column writers so producer panics/errors cannot be hidden as channel EOF.
@@ -191,7 +186,7 @@ impl LayoutStrategy for StructStrategy {
                     Err(e) => {
                         let e: Arc<VortexError> = Arc::new(e);
                         for tx in column_streams_tx.iter() {
-                            let _ = tx.send(Err(VortexError::from(Arc::clone(&e)))).await;
+                            drop(tx.send(Err(VortexError::from(Arc::clone(&e)))).await);
                         }
                         return Err(VortexError::from(e));
                     }
@@ -223,8 +218,7 @@ impl LayoutStrategy for StructStrategy {
             .zip_eq(column_names)
             .enumerate()
             .map(move |(index, ((dtype, recv), name))| {
-                let column_stream =
-                    SequentialStreamAdapter::new(dtype, recv.into_stream().boxed()).sendable();
+                let column_stream = SequentialStreamAdapter::new(dtype, recv.boxed()).sendable();
                 let child_eof = eof.split_off();
                 let session = session.clone();
                 let is_validity = index == 0 && is_nullable;
@@ -275,6 +269,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use vortex_array::ArrayContext;
+    use vortex_array::ArrayRef;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::validity::Validity;
@@ -291,6 +286,7 @@ mod tests {
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::segments::TestSegments;
+    use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
     use crate::test::FailingStrategy;
     use crate::test::SESSION;

@@ -160,9 +160,6 @@ mod tests {
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::extension::ExtensionArrayExt;
     use vortex::array::assert_arrays_eq;
-    use vortex::array::extension::datetime::Date;
-    use vortex::array::extension::datetime::TimeUnit;
-    use vortex::array::extension::datetime::Timestamp;
     use vortex::array::validity::Validity::NonNullable;
     use vortex::buffer::Buffer;
     use vortex::dtype::NativePType;
@@ -171,6 +168,9 @@ mod tests {
     use vortex::encodings::fastlanes::FoR;
     use vortex::error::VortexExpect;
     use vortex::error::VortexResult;
+    use vortex::extension::datetime::Date;
+    use vortex::extension::datetime::TimeUnit;
+    use vortex::extension::datetime::Timestamp;
     use vortex::mask::Mask;
     use vortex::scalar::Scalar;
     use vortex::session::VortexSession;

@@ -65,6 +65,13 @@ pub fn random_scalar(u: &mut Unstructured, dtype: &DType) -> Result<Scalar> {
             ))),
         )
         .vortex_expect("unable to construct random `Scalar`_"),
+        DType::FixedSizeBinary(size, _) => Scalar::try_new(
+            dtype.clone(),
+            Some(ScalarValue::Binary(ByteBuffer::from(
+                u.bytes(*size as usize)?.to_vec(),
+            ))),
+        )
+        .vortex_expect("unable to construct random `Scalar`_"),
         DType::List(edt, _) => Scalar::try_new(
             dtype.clone(),
             Some(ScalarValue::Tuple(

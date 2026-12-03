@@ -100,6 +100,8 @@ extern bool duckdb_reader_initialize(const void *global, void *file, duckdb_vx_e
 
 extern duckdb_logical_type duckdb_reader_bind_column_type(const void *bind, size_t index);
 
+extern bool duckdb_reader_has_projection_expression(const void *bind, size_t index);
+
 extern bool duckdb_reader_is_aggregate(const void *bind);
 
 extern bool duckdb_reader_try_initialize_scan(void *local, void *file);
@@ -146,9 +148,14 @@ extern duckdb_vx_data duckdb_copy_function_prepare_batch_new(void);
 
 extern
 void duckdb_copy_function_prepare_batch_push(const void *bind,
+                                             const void *global,
                                              void *batch,
                                              duckdb_data_chunk chunk,
                                              duckdb_vx_error *error);
+
+extern size_t duckdb_copy_function_request_tasks(const void *global, size_t count);
+
+extern void duckdb_copy_function_run_tasks(const void *global);
 
 extern
 void duckdb_copy_function_flush_batch(const void *global,

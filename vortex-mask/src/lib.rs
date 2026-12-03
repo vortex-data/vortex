@@ -23,6 +23,7 @@ use itertools::Itertools;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::BitIterator;
+use vortex_buffer::filter::Selection;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 
@@ -213,7 +214,8 @@ impl Mask {
     /// on the mask so they need not be recomputed from the buffer.
     ///
     /// `slices` must be sorted, non-overlapping `(start, end)` ranges that cover exactly the set
-    /// bits of `buffer`. This is only checked in debug builds.
+    /// bits of `buffer`. Adjacent ranges are coalesced so cached slices contain one range per
+    /// maximal true run. This is only checked in debug builds.
     pub fn from_buffer_with_slices(buffer: BitBuffer, slices: Vec<(usize, usize)>) -> Self {
         let len = buffer.len();
         #[cfg(debug_assertions)]
@@ -241,6 +243,8 @@ impl Mask {
         if true_count == len {
             return Self::AllTrue(len);
         }
+
+        let slices = Self::coalesce_slices(slices);
 
         Self::Values(Arc::new(MaskValues {
             buffer,
@@ -280,27 +284,28 @@ impl Mask {
     }
 
     /// Create a new [`Mask`] from an [`IntoIterator<Item = usize>`] of indices to be excluded.
+    ///
+    /// Indices may be in any order and duplicates are ignored.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an index is out of bounds.
     pub fn from_excluded_indices(len: usize, indices: impl IntoIterator<Item = usize>) -> Self {
         let mut buf = BitBufferMut::new_set(len);
-
-        let mut false_count: usize = 0;
-        indices.into_iter().for_each(|idx| {
-            buf.unset(idx);
-            false_count += 1;
-        });
-        debug_assert_eq!(buf.len(), len);
-        let true_count = len - false_count;
+        indices.into_iter().for_each(|idx| buf.unset(idx));
+        let buffer = buf.freeze();
+        let true_count = buffer.true_count();
 
         // Return optimized variants when appropriate
-        if false_count == 0 {
+        if true_count == len {
             return Self::AllTrue(len);
         }
-        if false_count == len {
+        if true_count == 0 {
             return Self::AllFalse(len);
         }
 
         Self::Values(Arc::new(MaskValues {
-            buffer: buf.freeze(),
+            buffer,
             indices: Default::default(),
             slices: Default::default(),
             true_count,
@@ -310,15 +315,15 @@ impl Mask {
 
     /// Create a new [`Mask`] from a [`Vec<(usize, usize)>`] where each range
     /// represents a contiguous range of true values.
+    ///
+    /// Adjacent ranges are coalesced so cached slices contain one range per maximal true run.
     pub fn from_slices(len: usize, vec: Vec<(usize, usize)>) -> Self {
         Self::check_slices(len, &vec);
         Self::from_slices_unchecked(len, vec)
     }
 
     fn from_slices_unchecked(len: usize, slices: Vec<(usize, usize)>) -> Self {
-        #[cfg(debug_assertions)]
-        Self::check_slices(len, &slices);
-
+        let slices = Self::coalesce_slices(slices);
         let true_count = slices.iter().map(|(b, e)| e - b).sum();
         if true_count == 0 {
             return Self::AllFalse(len);
@@ -327,15 +332,10 @@ impl Mask {
             return Self::AllTrue(len);
         }
 
-        let mut buf = BitBufferMut::with_capacity(len);
-        let mut cursor = 0;
+        let mut buf = BitBufferMut::new_unset(len);
         for (start, end) in slices.iter().copied() {
-            buf.append_n(false, start - cursor);
-            buf.append_n(true, end - start);
-            cursor = end;
+            buf.fill_range(start, end, true);
         }
-        buf.append_n(false, len - cursor);
-        debug_assert_eq!(buf.len(), len);
 
         Self::Values(Arc::new(MaskValues {
             buffer: buf.freeze(),
@@ -344,6 +344,22 @@ impl Mask {
             true_count,
             density: true_count as f64 / len as f64,
         }))
+    }
+
+    /// Merge adjacent runs (`prev.1 == next.0`) in place so cached slices are canonical.
+    fn coalesce_slices(mut slices: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        let mut write = 0;
+        for read in 0..slices.len() {
+            let (start, end) = slices[read];
+            if write > 0 && slices[write - 1].1 == start {
+                slices[write - 1].1 = end;
+            } else {
+                slices[write] = (start, end);
+                write += 1;
+            }
+        }
+        slices.truncate(write);
+        slices
     }
 
     #[allow(clippy::inline_always)]
@@ -632,7 +648,7 @@ impl Mask {
         }
     }
 
-    /// Return the slices representation of the mask.
+    /// Return the slices representation of the mask as sorted, maximal (non-adjacent) true runs.
     #[inline]
     pub fn slices(&self) -> AllOr<&[(usize, usize)]> {
         match &self {
@@ -836,7 +852,8 @@ impl MaskValues {
         self.indices.get().map(Vec::as_slice)
     }
 
-    /// Constructs a slices vector from one of the other representations.
+    /// Return the slices representation of the mask as sorted, maximal (non-adjacent) true runs,
+    /// computing and caching it from the buffer on first access.
     #[inline]
     pub fn slices(&self) -> &[(usize, usize)] {
         self.slices.get_or_init(|| {
@@ -848,7 +865,8 @@ impl MaskValues {
         })
     }
 
-    /// Returns cached true-value ranges when this mask already has them materialized.
+    /// Returns cached maximal (non-adjacent) true-value ranges when this mask already has them
+    /// materialized.
     ///
     /// Unlike [`Self::slices`], this does not build the slice vector from another
     /// representation.
@@ -866,7 +884,47 @@ impl MaskValues {
             MaskIter::Indices(self.indices())
         }
     }
+
+    /// Returns the representation of the mask that is cheapest to filter with, for
+    /// [`vortex_buffer::filter`].
+    ///
+    /// This uses the cached slices if there is one slice or their runs average at least 8 values,
+    /// then the cached indices if the density is at most 0.5, and otherwise the bitmap. It does
+    /// not build a representation that is not cached.
+    pub fn selection(&self) -> Selection<'_> {
+        // SAFETY: the mask validated its cached slices and indices when it created them, and it
+        // holds the true count of its bitmap.
+        unsafe {
+            if let Some(slices) = self.useful_cached_slices() {
+                Selection::from_slices_unchecked(self.len(), slices, self.true_count)
+            } else if let Some(indices) = self.useful_cached_indices() {
+                Selection::from_indices_unchecked(self.len(), indices)
+            } else {
+                Selection::from_bitmap_unchecked(&self.buffer, self.true_count)
+            }
+        }
+    }
+
+    fn useful_cached_slices(&self) -> Option<&[(usize, usize)]> {
+        self.cached_slices().filter(|slices| {
+            slices.len() == 1 || self.true_count / slices.len() >= SELECTION_MIN_AVERAGE_RUN_LEN
+        })
+    }
+
+    fn useful_cached_indices(&self) -> Option<&[usize]> {
+        if self.density <= SELECTION_INDICES_MAX_DENSITY {
+            self.cached_indices()
+        } else {
+            None
+        }
+    }
 }
+
+/// The smallest average run length for which [`MaskValues::selection`] uses the cached slices.
+const SELECTION_MIN_AVERAGE_RUN_LEN: usize = 8;
+
+/// The largest density for which [`MaskValues::selection`] uses the cached indices.
+const SELECTION_INDICES_MAX_DENSITY: f64 = 0.5;
 
 /// Iterator over the indices or slices of a mask.
 pub enum MaskIter<'a> {

@@ -11,9 +11,9 @@ use crate::arrays::ConstantArray;
 use crate::arrays::Extension;
 use crate::arrays::extension::ExtensionArrayExt;
 use crate::builtins::ArrayBuiltins;
-use crate::scalar_fn::fns::binary::CompareKernel;
-use crate::scalar_fn::fns::operators::CompareOperator;
-use crate::scalar_fn::fns::operators::Operator;
+use crate::scalar_fn::builtin::compare::CompareKernel;
+use crate::scalar_fn::builtin::operators::CompareMode;
+use crate::scalar_fn::builtin::operators::CompareOperator;
 
 impl CompareKernel for Extension {
     fn compare(
@@ -22,8 +22,7 @@ impl CompareKernel for Extension {
         operator: CompareOperator,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        // Storage values are only comparable when both sides share the same extension dtype
-        // (e.g. timestamps in different units must not compare their raw storage).
+        // Storage values are only comparable when both sides share the same extension dtype.
         if !lhs.dtype().eq_ignore_nullability(rhs.dtype()) {
             return Ok(None);
         }
@@ -34,9 +33,10 @@ impl CompareKernel for Extension {
             return lhs
                 .storage_array()
                 .clone()
-                .binary(
+                .compare(
                     ConstantArray::new(storage_scalar, lhs.len()).into_array(),
-                    Operator::from(operator),
+                    operator,
+                    CompareMode::TOTAL_ORDER,
                 )
                 .map(Some);
         }
@@ -46,7 +46,11 @@ impl CompareKernel for Extension {
             return lhs
                 .storage_array()
                 .clone()
-                .binary(rhs_ext.storage_array().clone(), Operator::from(operator))
+                .compare(
+                    rhs_ext.storage_array().clone(),
+                    operator,
+                    CompareMode::TOTAL_ORDER,
+                )
                 .map(Some);
         }
 

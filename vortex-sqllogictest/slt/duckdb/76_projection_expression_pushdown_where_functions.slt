@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# str has storage_index=1. This tests cases where column_index (i.e. 0 in
+# SELECT strlen(str)) is different from storage_index.
+statement ok
+CREATE TABLE pep_test (before INTEGER, str VARCHAR, after INTEGER);
+
+statement ok
+INSERT INTO pep_test VALUES (0, 'Hello', 0), (1, 'Hi', 1), (2, 'Hey', 2);
+
+statement ok
+COPY (SELECT * FROM pep_test) TO '${TMP_FILE}';
+
+# || isn't pushed down as a complex filter so WHERE is not pushed down
+# although this is only usage of str in SELECT, we can't push strlen down
+# as there is usage in WHERE.
+# This also tests functions with multiple arguments using "str" inside
+query I rowsort
+SELECT strlen(str) FROM '${TMP_FILE}'
+WHERE prefix(str || 'O', 'H') > 0;
+----
+2
+3
+5
+
+# conflict with concat(), no pushdown
+query I rowsort
+SELECT strlen(str) FROM '${TMP_FILE}'
+WHERE concat(str, str) = 'HelloHello';
+----
+5

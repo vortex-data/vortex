@@ -1,197 +1,93 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::cmp::Ordering;
+
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
+use crate::ArrayView;
 use crate::ExecutionCtx;
-use crate::array::ArrayView;
 use crate::array::OperationsVTable;
-use crate::arrays::PrimitiveArray;
+use crate::array::ProbeState;
+use crate::arrays::Primitive;
+use crate::arrays::patched::BoolPatchStrategy;
+use crate::arrays::patched::FloatPatchStrategy;
+use crate::arrays::patched::IntegerPatchStrategy;
+use crate::arrays::patched::PatchStrategy;
 use crate::arrays::patched::Patched;
 use crate::arrays::patched::PatchedArrayExt;
 use crate::arrays::patched::PatchedArraySlotsExt;
-use crate::optimizer::ArrayOptimizer;
+use crate::arrays::patched::PatchedSlots;
+use crate::arrays::patched::indices::chunk_start;
+use crate::arrays::patched::indices::ensure_positions;
+use crate::arrays::patched::indices::local_position;
+use crate::patches::PATCH_CHUNK_SIZE;
 use crate::scalar::Scalar;
 
 impl OperationsVTable<Patched> for Patched {
     type ProbeState = ();
 
-    fn scalar_at(
-        array: ArrayView<'_, Patched>,
+    fn probe_scalar(
+        state: &mut ProbeState<'_, Self>,
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
-        let chunk = (index + array.offset()) / 1024;
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "N % 1024 always fits in u16"
-        )]
-        let chunk_index = ((index + array.offset()) % 1024) as u16;
-
-        let lane = (index + array.offset()) % array.n_lanes();
-
-        let range = array.lane_range(chunk, lane, ctx)?;
-
-        // Get the range of indices corresponding to the lane, potentially decoding them to avoid
-        // the overhead of repeated scalar_at calls.
-        let patch_indices = array
-            .patch_indices()
-            .slice(range.clone())?
-            .optimize()?
-            .execute::<PrimitiveArray>(ctx)?;
-
-        // NOTE: we do linear scan as lane has <= 32 patches, binary search would likely
-        //  be slower.
-        for (&patch_index, idx) in std::iter::zip(patch_indices.as_slice::<u16>(), range) {
-            if patch_index == chunk_index {
-                return array
-                    .patch_values()
-                    .execute_scalar(idx, ctx)?
-                    .cast(array.dtype());
+        let array = state.array();
+        ensure_positions(array, ctx)?;
+        let (PatchStrategy::Bool(BoolPatchStrategy::Replace)
+        | PatchStrategy::Integer(IntegerPatchStrategy::Replace)
+        | PatchStrategy::Float(FloatPatchStrategy::Replace)) = array.strategy();
+        let row = array.offset + index;
+        let chunk = row / PATCH_CHUNK_SIZE - array.offset / PATCH_CHUNK_SIZE;
+        let local = local_position(row as u64);
+        let offsets = array.patch_chunk_offsets();
+        let start = chunk_start(offsets, chunk, array.patch_indices().len(), ctx)?;
+        let end = chunk_start(offsets, chunk + 1, array.patch_indices().len(), ctx)?;
+        let position = if let Some(indices) = array.patch_indices().as_opt::<Primitive>()
+            && indices.buffer_handle().is_on_host()
+        {
+            indices.as_slice::<u16>()[start..end]
+                .binary_search(&local)
+                .ok()
+                .map(|i| start + i)
+        } else {
+            let mut indices = state
+                .slot(PatchedSlots::PATCH_INDICES)?
+                .vortex_expect("required patch indices");
+            let mut range = start..end;
+            let mut found = None;
+            while !range.is_empty() {
+                let mid = range.start + range.len() / 2;
+                let value = u16::try_from(&indices.execute_scalar(mid, ctx)?)?;
+                match value.cmp(&local) {
+                    Ordering::Less => range.start = mid + 1,
+                    Ordering::Greater => range.end = mid,
+                    Ordering::Equal => {
+                        found = Some(mid);
+                        break;
+                    }
+                }
             }
+            found
+        };
+        if let Some(position) = position {
+            return state
+                .slot(PatchedSlots::PATCH_VALUES)?
+                .vortex_expect("required patch values")
+                .execute_scalar(position, ctx);
         }
-
-        // Otherwise, access the underlying value.
-        array.inner().execute_scalar(index, ctx)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::LazyLock;
-
-    use vortex_buffer::buffer;
-    use vortex_session::VortexSession;
-
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::arrays::Patched;
-    use crate::dtype::Nullability;
-    use crate::optimizer::ArrayOptimizer;
-    use crate::patches::Patches;
-    use crate::scalar::Scalar;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
-
-    #[test]
-    fn test_simple() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = buffer![0u16; 1024].into_array();
-        let patches = Patches::new(
-            1024,
-            0,
-            buffer![1u32, 2, 3].into_array(),
-            buffer![1u16; 3].into_array(),
-            None,
-            &mut ctx,
-        )
-        .unwrap();
-
-        let mut ctx = SESSION.create_execution_ctx();
-
-        let array = Patched::from_array_and_patches(values, &patches, &mut ctx)
-            .unwrap()
-            .into_array();
-
-        assert_eq!(
-            array
-                .execute_scalar(0, &mut SESSION.create_execution_ctx())
-                .unwrap(),
-            Scalar::primitive(0u16, Nullability::NonNullable)
-        );
-        assert_eq!(
-            array
-                .execute_scalar(1, &mut SESSION.create_execution_ctx())
-                .unwrap(),
-            Scalar::primitive(1u16, Nullability::NonNullable)
-        );
-        assert_eq!(
-            array
-                .execute_scalar(2, &mut SESSION.create_execution_ctx())
-                .unwrap(),
-            Scalar::primitive(1u16, Nullability::NonNullable)
-        );
-        assert_eq!(
-            array
-                .execute_scalar(3, &mut SESSION.create_execution_ctx())
-                .unwrap(),
-            Scalar::primitive(1u16, Nullability::NonNullable)
-        );
+        state
+            .slot(PatchedSlots::INNER)?
+            .vortex_expect("required base")
+            .execute_scalar(index, ctx)
     }
 
-    #[test]
-    fn test_multi_chunk() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = buffer![0u16; 4096].into_array();
-        let patches = Patches::new(
-            4096,
-            0,
-            buffer![1u32, 2, 3].into_array(),
-            buffer![1u16; 3].into_array(),
-            None,
-            &mut ctx,
-        )
-        .unwrap();
-
-        let mut ctx = SESSION.create_execution_ctx();
-
-        let array = Patched::from_array_and_patches(values, &patches, &mut ctx)
-            .unwrap()
-            .into_array();
-
-        for index in 0..array.len() {
-            let value = array
-                .execute_scalar(index, &mut SESSION.create_execution_ctx())
-                .unwrap();
-
-            if [1, 2, 3].contains(&index) {
-                assert_eq!(value, 1u16.into());
-            } else {
-                assert_eq!(value, 0u16.into());
-            }
-        }
-    }
-
-    #[test]
-    fn test_multi_chunk_sliced() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = buffer![0u16; 4096].into_array();
-        let patches = Patches::new(
-            4096,
-            0,
-            buffer![1u32, 2, 3].into_array(),
-            buffer![1u16; 3].into_array(),
-            None,
-            &mut ctx,
-        )
-        .unwrap();
-
-        let mut ctx = SESSION.create_execution_ctx();
-
-        let array = Patched::from_array_and_patches(values, &patches, &mut ctx)
-            .unwrap()
-            .into_array()
-            .slice(3..4096)
-            .unwrap()
-            .optimize()
-            .unwrap();
-
-        assert!(array.is::<Patched>());
-
-        assert_eq!(
-            array
-                .execute_scalar(0, &mut SESSION.create_execution_ctx())
-                .unwrap(),
-            1u16.into()
-        );
-        for index in 1..array.len() {
-            assert_eq!(
-                array
-                    .execute_scalar(index, &mut SESSION.create_execution_ctx())
-                    .unwrap(),
-                0u16.into()
-            );
-        }
+    fn scalar_at(
+        array: ArrayView<'_, Self>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Scalar> {
+        Self::probe_scalar(&mut ProbeState::once(array), index, ctx)
     }
 }

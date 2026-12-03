@@ -1,25 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::future::poll_fn;
 use std::io;
 use std::io::Write;
+use std::panic::resume_unwind;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 
+use async_channel::SendError;
+use async_channel::Sender;
+use async_channel::bounded;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use futures::future::Fuse;
-use futures::future::LocalBoxFuture;
 use futures::future::ready;
+use futures::io::Cursor;
 use futures::pin_mut;
 use futures::select;
 use itertools::Itertools;
+use parking_lot::Mutex;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::iter::ArrayIterator;
@@ -38,15 +45,17 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_io::Backpressure;
+use vortex_io::BackpressureReservation;
 use vortex_io::IoBuf;
 use vortex_io::VortexWrite;
-use vortex_io::kanal_ext::KanalExt;
 use vortex_io::runtime::BlockingRuntime;
+use vortex_io::runtime::JoinOutcome;
 use vortex_io::session::RuntimeSessionExt;
-use vortex_layout::BufferedBytesTracker;
 use vortex_layout::LayoutContext;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::LayoutWriterContext;
+use vortex_layout::layouts::file_stats::FileStatsSelection;
 use vortex_layout::layouts::file_stats::accumulate_stats;
 use vortex_layout::sequence::SequenceId;
 use vortex_layout::sequence::SequentialStreamAdapter;
@@ -61,7 +70,6 @@ use vortex_utils::aliases::hash_set::HashSet;
 use crate::Footer;
 use crate::MAGIC_BYTES;
 use crate::WriteStrategyBuilder;
-use crate::counting::CountingVortexWrite;
 use crate::footer::FileStatistics;
 use crate::footer::MAX_METADATA_KEY_BYTES;
 use crate::footer::MAX_METADATA_SEGMENTS;
@@ -80,14 +88,16 @@ pub struct VortexWriteOptions {
     session: VortexSession,
     strategy: Option<Arc<dyn LayoutStrategy>>,
     disable_editions: bool,
-    buffered_bytes: BufferedBytesTracker,
+    backpressure: Backpressure,
     exclude_dtype: bool,
-    /// The aggregates to compute for file-level statistics.
+    /// The aggregates to compute for file-level statistics, per field.
     ///
-    /// If unset, the writer chooses pruning aggregates from the file dtype.
-    file_statistics: Option<Vec<AggregateFnRef>>,
+    /// Fields without an explicit selection get pruning aggregates chosen from their dtype.
+    file_statistics: FileStatsSelection,
+    write_nested_statistics: bool,
     write_legacy_statistics: bool,
     metadata: HashMap<String, ByteBuffer>,
+    deferred_metadata: DeferredMetadata,
 }
 
 /// Extension trait for constructing [`VortexWriteOptions`] from a session.
@@ -105,12 +115,14 @@ impl VortexWriteOptions {
         VortexWriteOptions {
             strategy: None,
             disable_editions: false,
-            buffered_bytes: BufferedBytesTracker::new(),
+            backpressure: Backpressure::new(),
             session,
             exclude_dtype: false,
-            file_statistics: None,
+            file_statistics: FileStatsSelection::new(),
+            write_nested_statistics: false,
             write_legacy_statistics: true,
             metadata: HashMap::default(),
+            deferred_metadata: DeferredMetadata::default(),
         }
     }
 
@@ -138,14 +150,12 @@ impl VortexWriteOptions {
         self
     }
 
-    /// Returns the tracker accounting for bytes that layout strategies are holding but have not
-    /// yet emitted.
+    /// Returns the byte accounting of the write that these options start.
     ///
-    /// The tracker is shared with the write these options start, so it can be captured before
-    /// calling [`Self::write`] and polled while the write runs. [`Writer::buffered_bytes`] exposes
-    /// the same counter for the push-based API.
-    pub fn buffered_bytes_tracker(&self) -> BufferedBytesTracker {
-        self.buffered_bytes.clone()
+    /// The handle can be captured before calling [`Self::write`] and polled while the write runs.
+    /// [`Writer::backpressure`] returns the same handle for the push-based API.
+    pub fn backpressure(&self) -> Backpressure {
+        self.backpressure.clone()
     }
 
     /// Exclude the DType from the Vortex file. You must provide the DType to the reader.
@@ -156,20 +166,43 @@ impl VortexWriteOptions {
         self
     }
 
-    /// Configure which statistics to compute at the file level.
+    /// Configure which statistics to compute at the file level for every field that
+    /// [`Self::with_field_file_statistics`] does not configure.
     ///
-    /// Pass an empty vector to omit file-level statistics. If left unset, the writer chooses
-    /// pruning aggregates from the file dtype.
+    /// Pass an empty vector to record no statistics outside those fields; with no field
+    /// configured either, file-level statistics are omitted. If left unset, the writer chooses
+    /// pruning aggregates from each field's dtype.
     ///
     /// Like zone maps, file statistics only record aggregates the enabled editions include: the
     /// write fails if this asks for one they don't, while the defaults leave such aggregates out.
     pub fn with_file_statistics(mut self, file_statistics: Vec<AggregateFnRef>) -> Self {
-        self.file_statistics = Some(file_statistics);
+        self.file_statistics = self.file_statistics.with_default(file_statistics);
+        self
+    }
+
+    /// Configure which statistics to compute at the file level for the field at `path` and every
+    /// field nested beneath it, in place of those from [`Self::with_file_statistics`].
+    ///
+    /// A deeper path takes precedence over a shallower one, and a repeated path replaces the
+    /// previous statistics. Pass an empty vector to record nothing for the field. Fields nested
+    /// beneath a nullable struct record no statistics regardless.
+    ///
+    /// The write fails if `path` does not name a field reachable through struct fields of the
+    /// file dtype, or if it asks for an aggregate the enabled editions don't include.
+    pub fn with_field_file_statistics(
+        mut self,
+        path: impl Into<FieldPath>,
+        file_statistics: Vec<AggregateFnRef>,
+    ) -> Self {
+        self.file_statistics = self.file_statistics.with_field(path, file_statistics);
         self
     }
 
     /// Exclude legacy top-level-only statistics (`field_stats`) from the file, computing and
     /// writing only the full nested post-order statistics (`entry_sets` and `partials`).
+    ///
+    /// Nested statistics are only written if enabled with [`Self::include_nested_statistics`];
+    /// otherwise no file-level statistics are written.
     ///
     /// Readers built before nested file stats existed only look at `field_stats` and reject a file
     /// whose `field_stats` doesn't have one entry per top-level struct field. To keep the file
@@ -177,6 +210,18 @@ impl VortexWriteOptions {
     /// those readers find no usable statistics but can still read the data.
     pub fn exclude_legacy_statistics(mut self) -> Self {
         self.write_legacy_statistics = false;
+        self
+    }
+
+    /// Include the full nested post-order statistics (`entry_sets` and `partials`) in the file,
+    /// alongside the legacy top-level-only statistics (`field_stats`).
+    ///
+    /// By default only the legacy statistics are written, and readers see the file the way they
+    /// see one written before nested file stats existed: with statistics for top-level fields
+    /// only. Since the legacy format has a fixed slot per
+    /// [`Stat`](vortex_array::stats::Stat), aggregates without one are not recorded.
+    pub fn include_nested_statistics(mut self) -> Self {
+        self.write_nested_statistics = true;
         self
     }
 
@@ -216,6 +261,48 @@ impl VortexWriteOptions {
     pub fn validate_metadata(&self) -> VortexResult<()> {
         validate_metadata_segments(&self.metadata)
     }
+
+    /// Returns a handle that adds metadata segments while the write runs.
+    ///
+    /// The write reads the handle after the input stream ends, immediately before the footer.
+    /// Its segments replace the [`Self::with_metadata_segment`] segments that have the same key,
+    /// and the `MAX_METADATA_*` limits apply to the merged set. The write ignores segments that
+    /// you add after the input ends.
+    pub fn deferred_metadata(&self) -> DeferredMetadata {
+        self.deferred_metadata.clone()
+    }
+}
+
+/// A shared handle that adds metadata segments to a write after the write starts.
+#[derive(Clone, Default)]
+pub struct DeferredMetadata {
+    segments: Arc<Mutex<HashMap<String, ByteBuffer>>>,
+}
+
+impl DeferredMetadata {
+    /// Add a metadata segment. A repeated key replaces the previous value.
+    pub fn insert(&self, key: impl Into<String>, metadata: impl Into<ByteBuffer>) {
+        self.segments.lock().insert(key.into(), metadata.into());
+    }
+
+    /// Add metadata segments. A repeated key replaces the previous value.
+    pub fn extend<I, K, B>(&self, metadata: I)
+    where
+        I: IntoIterator<Item = (K, B)>,
+        K: Into<String>,
+        B: Into<ByteBuffer>,
+    {
+        self.segments.lock().extend(
+            metadata
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into())),
+        );
+    }
+
+    /// Remove all segments from the handle and return them.
+    fn take(&self) -> HashMap<String, ByteBuffer> {
+        std::mem::take(&mut *self.segments.lock())
+    }
 }
 
 impl VortexWriteOptions {
@@ -249,7 +336,7 @@ impl VortexWriteOptions {
 
     async fn write_internal<W: VortexWrite + Unpin>(
         self,
-        mut write: W,
+        write: W,
         stream: SendableArrayStream,
     ) -> VortexResult<WriteSummary> {
         validate_metadata_segments(&self.metadata)?;
@@ -258,10 +345,10 @@ impl VortexWriteOptions {
         // The array context is built here, rather than when the options were constructed, so that
         // encodings registered on the session in between are still eligible for the file.
         let array_ctx = new_array_context(&self.session, enforce_editions);
-        let ctx = LayoutWriterContext::new(array_ctx)
-            .with_buffered_bytes_tracker(self.buffered_bytes.clone());
+        let ctx = LayoutWriterContext::with_backpressure(array_ctx, self.backpressure.clone());
         let ctx = if enforce_editions {
             ctx.with_allowed_aggregates(edition_filter(&self.session, ComponentKind::Aggregate))
+                .with_allowed_layouts(edition_filter(&self.session, ComponentKind::Layout))
         } else {
             ctx
         };
@@ -291,25 +378,43 @@ impl VortexWriteOptions {
                 .map(move |result| result.map(|chunk| (ptr.advance(), chunk))),
         )
         .sendable();
+        let omit_statistics = self.file_statistics.is_empty()
+            || (!self.write_nested_statistics && !self.write_legacy_statistics);
+        let file_statistics = if omit_statistics {
+            FileStatsSelection::new().with_default(vec![])
+        } else {
+            self.file_statistics.clone()
+        };
         // When unset, `accumulate_stats` resolves each leaf's own default from its dtype, the way
         // `default_zoned_aggregate_fns` does for zoned layouts (e.g. bounded min/max for
         // variable-length columns), rather than a single dtype-blind default applied uniformly.
+        // Editions before the aggregates (for example `core2025.10.0`) do not permit `Min`, so the
+        // nested statistics would have no min and max. Readers of these editions use only the
+        // legacy format, so these editions get the legacy statistics only.
+        let write_nested_statistics =
+            self.write_nested_statistics && ctx.allows_aggregate(&Min.id());
+
         let (file_stats, stream) = accumulate_stats(
             stream,
-            self.file_statistics.clone().map(Arc::from),
+            file_statistics,
             &self.session,
+            write_nested_statistics,
             self.write_legacy_statistics,
             &ctx,
         )?;
 
-        // First, write the magic bytes.
+        // File offsets are local to this sink. Backpressure exposes progress to observers.
+        let mut write = Cursor::new(self.backpressure.track_output(write));
         write.write_all(ByteBuffer::copy_from(MAGIC_BYTES)).await?;
-        let mut position = MAGIC_BYTES.len() as u64;
 
         // Create a channel to send buffers from the segment sink to the output stream.
-        let (send, recv) = kanal::bounded_async(1);
+        let (send, recv_stream) = bounded(1);
 
-        let segments = Arc::new(BufferedSegmentSink::new(send, position));
+        let segments = Arc::new(BufferedSegmentSink::new(
+            send,
+            write.position(),
+            self.backpressure.clone(),
+        ));
 
         // We spawn the layout future so it is driven in the background while we write the
         // buffer stream, so we don't need to poll it until all buffers have been drained.
@@ -329,24 +434,35 @@ impl VortexWriteOptions {
         });
 
         // Flush buffers as they arrive
-        let recv_stream = recv.into_stream();
         pin_mut!(recv_stream);
-        while let Some(buffer) = recv_stream.next().await {
-            if buffer.is_empty() {
-                continue;
+        while let Some(segment_buffer) = recv_stream.next().await {
+            let (buffer, reservation) = segment_buffer.into_parts();
+            if !buffer.is_empty() {
+                write.write_all(buffer).await?;
             }
-            position += buffer.len() as u64;
-            write.write_all(buffer).await?;
+
+            // The bytes are in the bytes written now, so they stop counting as buffered.
+            drop(reservation);
         }
 
         let (layout, segment_specs) = layout_fut.await?;
 
+        // The input stream has ended, so the deferred segments are complete.
+        let mut metadata = self.metadata;
+        metadata.extend(self.deferred_metadata.take());
+        validate_metadata_segments(&metadata)?;
+
         // Assemble the Footer object now that we have all the segments.
-        let statistics = if matches!(&self.file_statistics, Some(stats) if stats.is_empty()) {
+        let statistics = if omit_statistics {
             None
-        } else {
+        } else if write_nested_statistics {
             Some(FileStatistics::new_with_dtype(
                 file_stats.aggregate_stats()?.into(),
+                file_stats.legacy_aggregate_stats()?.into(),
+                &dtype,
+            ))
+        } else {
+            Some(FileStatistics::new_legacy_only(
                 file_stats.legacy_aggregate_stats()?.into(),
                 &dtype,
             ))
@@ -361,10 +477,10 @@ impl VortexWriteOptions {
         // Emit the footer buffers and EOF.
         let (footer_buffers, metadata, approx_byte_size) = footer
             .clone()
-            .into_serializer()
+            .into_serializer(&self.session)
             .with_layout_context(new_layout_context(&self.session, enforce_editions))
-            .with_metadata_segments(self.metadata)
-            .with_offset(position)
+            .with_metadata_segments(metadata)
+            .with_offset(write.position())
             .with_exclude_dtype(self.exclude_dtype)
             .serialize_with_metadata()?;
         footer = footer
@@ -372,7 +488,6 @@ impl VortexWriteOptions {
             .with_approx_byte_size(approx_byte_size);
 
         for buffer in footer_buffers {
-            position += buffer.len() as u64;
             write.write_all(buffer).await?;
         }
 
@@ -380,7 +495,7 @@ impl VortexWriteOptions {
 
         Ok(WriteSummary {
             footer,
-            size: position,
+            size: write.position(),
         })
     }
 
@@ -389,23 +504,51 @@ impl VortexWriteOptions {
     /// Each pushed chunk must have dtype `dtype`. Call [`Writer::finish`] to close the input stream,
     /// flush remaining buffers, and receive the [`WriteSummary`].
     pub fn writer<'w, W: VortexWrite + Unpin + 'w>(self, write: W, dtype: DType) -> Writer<'w> {
-        // Create a channel for sending arrays to the layout task.
-        let (arrays_send, arrays_recv) = kanal::bounded_async(1);
+        // Create a channel for sending arrays to the layout task. Each queued array carries the
+        // reservation that counts it as uncompressed. The layout task takes the array from the
+        // channel and drops the reservation, and the strategies count the array from then on.
+        let (arrays_send, arrays_recv) = bounded::<QueuedArray>(1);
+        let arrays_recv = arrays_recv.map(|(array, reservation)| {
+            drop(reservation);
+            array
+        });
 
-        let arrays =
-            ArrayStreamExt::boxed(ArrayStreamAdapter::new(dtype, arrays_recv.into_stream()));
+        let arrays = ArrayStreamExt::boxed(ArrayStreamAdapter::new(dtype, arrays_recv));
 
-        let write = CountingVortexWrite::new(write);
-        let bytes_written = write.counter();
-        let buffered_bytes = self.buffered_bytes.clone();
-        let future = self.write(write, arrays).boxed_local().fuse();
+        let backpressure = self.backpressure.clone();
+        let deferred_metadata = self.deferred_metadata.clone();
+        let future = self.write(write, arrays).boxed().fuse();
 
         Writer {
             arrays: Some(arrays_send),
             future,
-            bytes_written,
-            buffered_bytes,
+            terminal_error: None,
+            backpressure,
+            deferred_metadata,
         }
+    }
+
+    /// Like [`Self::writer`], but keeps writing to `write` between pushes.
+    pub fn spawn_writer<W: VortexWrite + Unpin + 'static>(
+        self,
+        write: W,
+        dtype: DType,
+    ) -> Writer<'static> {
+        let handle = self.session.handle();
+        let mut writer = self.writer(write, dtype);
+        let mut task = handle.spawn(writer.future);
+        writer.future = async move {
+            match poll_fn(|cx| task.poll_join(cx)).await {
+                JoinOutcome::Completed(result) => result,
+                JoinOutcome::Panicked(panic) => resume_unwind(panic),
+                JoinOutcome::Aborted => Err(vortex_err!(
+                    "The runtime dropped the write task before it finished"
+                )),
+            }
+        }
+        .boxed()
+        .fuse();
+        writer
     }
 }
 
@@ -489,6 +632,7 @@ fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResu
             | DType::Decimal(..)
             | DType::Utf8(_)
             | DType::Binary(_)
+            | DType::FixedSizeBinary(..)
             | DType::Variant(_) => Ok(()),
         }
     }
@@ -538,23 +682,37 @@ fn validate_metadata_segments(metadata: &HashMap<String, ByteBuffer>) -> VortexR
     Ok(())
 }
 
+/// An array in the input queue of a [`Writer`], with the reservation that counts it as
+/// uncompressed.
+type QueuedArray = (VortexResult<ArrayRef>, BackpressureReservation);
+
 /// An async API for writing Vortex files.
+///
+/// The writer and the futures of [`Self::push`], [`Self::push_stream`] and [`Self::finish`] are
+/// `Send`, so a task on a multi-threaded executor can hold the writer across `.await` points.
 pub struct Writer<'w> {
     // The input channel for sending arrays to the writer.
-    arrays: Option<kanal::AsyncSender<VortexResult<ArrayRef>>>,
+    arrays: Option<Sender<QueuedArray>>,
     // The writer task that ultimately produces the footer.
-    future: Fuse<LocalBoxFuture<'w, VortexResult<WriteSummary>>>,
-    // The bytes written so far.
-    bytes_written: Arc<AtomicU64>,
-    // The buffered bytes accounting shared with the layout strategies for this write.
-    buffered_bytes: BufferedBytesTracker,
+    future: Fuse<BoxFuture<'w, VortexResult<WriteSummary>>>,
+    // The first terminal error observed from the writer task.
+    terminal_error: Option<VortexError>,
+    // The byte accounting shared with the layout strategies for this write.
+    backpressure: Backpressure,
+    // The metadata segments that the write adds to the footer after the last chunk.
+    deferred_metadata: DeferredMetadata,
 }
 
 impl Writer<'_> {
     /// Push a new chunk into the writer.
     pub async fn push(&mut self, chunk: ArrayRef) -> VortexResult<()> {
+        if let Some(err) = &self.terminal_error {
+            return Err(err.clone());
+        }
+
         let arrays = self.arrays.clone().vortex_expect("missing arrays sender");
-        let send_fut = async move { arrays.send(Ok(chunk)).await }.fuse();
+        let reservation = self.backpressure.reserve_pending(chunk.nbytes());
+        let send_fut = async move { arrays.send((Ok(chunk), reservation)).await }.fuse();
         pin_mut!(send_fut);
 
         // We poll the writer future to continue writing bytes to the output, while waiting for
@@ -569,11 +727,7 @@ impl Writer<'_> {
             result = &mut self.future => {
                 // Under normal operation, the writer future should never complete until
                 // finish() is called. Therefore, we can assume the writer has failed.
-                // The writer future has failed, we need to propagate the error.
-                match result {
-                    Ok(_) => vortex_bail!("Internal error: writer future completed early"),
-                    Err(e) => return Err(e),
-                }
+                return Err(self.record_terminal_outcome(result));
             }
         }
 
@@ -585,12 +739,20 @@ impl Writer<'_> {
     /// A task is spawned to consume the stream and push it into the writer, with the current
     /// thread being used to write buffers to the output.
     pub async fn push_stream(&mut self, mut stream: SendableArrayStream) -> VortexResult<()> {
+        if let Some(err) = &self.terminal_error {
+            return Err(err.clone());
+        }
+
         let arrays = self.arrays.clone().vortex_expect("missing arrays sender");
+        let backpressure = self.backpressure.clone();
         let stream_fut = async move {
             while let Some(chunk) = stream.next().await {
-                arrays.send(chunk).await?;
+                let bytes = chunk.as_ref().map_or(0, |chunk| chunk.nbytes());
+                arrays
+                    .send((chunk, backpressure.reserve_pending(bytes)))
+                    .await?;
             }
-            Ok::<_, kanal::SendError>(())
+            Ok::<_, SendError<QueuedArray>>(())
         }
         .fuse();
         pin_mut!(stream_fut);
@@ -608,30 +770,52 @@ impl Writer<'_> {
             result = &mut self.future => {
                 // Under normal operation, the writer future should never complete until
                 // finish() is called. Therefore, we can assume the writer has failed.
-                // The writer future has failed, we need to propagate the error.
-                match result {
-                    Ok(_) => vortex_bail!("Internal error: writer future completed early"),
-                    Err(e) => return Err(e),
-                }
+                return Err(self.record_terminal_outcome(result));
             }
         }
 
         Ok(())
     }
 
-    /// Returns the number of bytes written to the file so far.
-    pub fn bytes_written(&self) -> u64 {
-        self.bytes_written.load(Ordering::Relaxed)
+    /// Returns the byte accounting of the write: the written, buffered and pending bytes, and
+    /// the estimated file size.
+    pub fn backpressure(&self) -> &Backpressure {
+        &self.backpressure
     }
 
-    /// Returns the number of bytes currently buffered by the layout writers.
+    /// Returns the number of bytes written to the file so far.
+    pub fn bytes_written(&self) -> u64 {
+        self.backpressure.written_bytes()
+    }
+
+    /// Returns the number of compressed bytes that the writer holds and did not yet send to the
+    /// file.
+    ///
+    /// This count does not include the data that the writer did not compress yet. Use
+    /// [`Self::estimated_size`] for an estimate of the file size. See [`Backpressure`].
     pub fn buffered_bytes(&self) -> u64 {
-        self.buffered_bytes.buffered_bytes()
+        self.backpressure.buffered_bytes()
+    }
+
+    /// Returns an estimate of the size of the file if the write finished now.
+    ///
+    /// The estimate is the bytes written, plus the compressed bytes that the writer holds, plus
+    /// the bytes that the writer did not compress yet multiplied by the compression ratio that
+    /// the write measured so far. It does not include the footer. See [`Backpressure`].
+    ///
+    /// The estimate goes up as the writer accepts data. It can go down a small amount when the
+    /// measured compression ratio changes. [`WriteSummary::size`] gives the final size.
+    pub fn estimated_size(&self) -> u64 {
+        self.backpressure.estimated_size()
     }
 
     /// Finish writing the Vortex file, flushing any remaining buffers and returning the
     /// new file's footer.
     pub async fn finish(mut self) -> VortexResult<WriteSummary> {
+        if let Some(err) = self.terminal_error.take() {
+            return Err(err);
+        }
+
         // Drop the input channel to signal EOF.
         drop(self.arrays.take());
 
@@ -639,14 +823,33 @@ impl Writer<'_> {
         self.future.await
     }
 
+    /// Finish writing the Vortex file and add the given metadata segments to its footer.
+    ///
+    /// See [`VortexWriteOptions::deferred_metadata`] for the merge and limit rules.
+    pub async fn finish_with_metadata<I, K, B>(self, metadata: I) -> VortexResult<WriteSummary>
+    where
+        I: IntoIterator<Item = (K, B)>,
+        K: Into<String>,
+        B: Into<ByteBuffer>,
+    {
+        self.deferred_metadata.extend(metadata);
+        self.finish().await
+    }
+
+    /// Record the first terminal outcome from the writer future and close the input channel.
+    fn record_terminal_outcome(&mut self, result: VortexResult<WriteSummary>) -> VortexError {
+        let err = match result {
+            Ok(_) => vortex_err!("Internal error: writer future completed early"),
+            Err(e) => e,
+        };
+        drop(self.arrays.take());
+        self.terminal_error.get_or_insert(err).clone()
+    }
+
     /// Assuming the writer task has failed, await it to get the error.
     async fn handle_failed_task(&mut self) -> VortexError {
-        match (&mut self.future).await {
-            Ok(_) => vortex_err!(
-                "Internal error: writer task completed successfully but write future finished early"
-            ),
-            Err(e) => e,
-        }
+        let result = (&mut self.future).await;
+        self.record_terminal_outcome(result)
     }
 }
 
@@ -703,14 +906,32 @@ impl<B: BlockingRuntime> BlockingWriter<'_, '_, B> {
         self.writer.bytes_written()
     }
 
-    /// Returns the number of bytes currently buffered by layout strategies.
+    /// Returns the number of compressed bytes that the writer holds and did not yet send to the
+    /// file. See [`Writer::buffered_bytes`].
     pub fn buffered_bytes(&self) -> u64 {
         self.writer.buffered_bytes()
+    }
+
+    /// Returns an estimate of the size of the file if the write finished now. See
+    /// [`Writer::estimated_size`].
+    pub fn estimated_size(&self) -> u64 {
+        self.writer.estimated_size()
     }
 
     /// Finish writing and return the written file summary.
     pub fn finish(self) -> VortexResult<WriteSummary> {
         self.runtime.block_on(self.writer.finish())
+    }
+
+    /// Blocking version of [`Writer::finish_with_metadata`].
+    pub fn finish_with_metadata<I, K, V>(self, metadata: I) -> VortexResult<WriteSummary>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<ByteBuffer>,
+    {
+        self.runtime
+            .block_on(self.writer.finish_with_metadata(metadata))
     }
 }
 
@@ -784,9 +1005,11 @@ impl WriteSummary {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use vortex_array::IntoArray;
     use vortex_array::VTable;
     use vortex_array::arrays::Bool;
     use vortex_array::arrays::Primitive;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_buffer::ByteBuffer;
     use vortex_edition::ComponentKind;
     use vortex_edition::Edition;
@@ -908,9 +1131,9 @@ mod tests {
     #[test]
     fn dtype_filter_checks_nested_extension_dtypes() -> VortexResult<()> {
         use vortex_array::dtype::Nullability;
-        use vortex_array::extension::datetime::Date;
-        use vortex_array::extension::datetime::Time;
-        use vortex_array::extension::datetime::TimeUnit;
+        use vortex_temporal::datetime::Date;
+        use vortex_temporal::datetime::Time;
+        use vortex_temporal::datetime::TimeUnit;
 
         const EDITION: EditionId = EditionId::new("test", 2026, 8, 0);
         static DECLARATION: EditionDeclaration = EditionDeclaration {
@@ -923,6 +1146,7 @@ mod tests {
         };
 
         let session = VortexSession::empty().with::<EditionSession>();
+        vortex_temporal::initialize(&session);
         session.register_edition(&DECLARATION)?;
         session.enable_edition(EDITION)?;
 
@@ -985,5 +1209,20 @@ mod tests {
     #[test]
     fn validate_metadata_accepts_no_metadata() -> VortexResult<()> {
         write_options_with_keys(&[]).validate_metadata()
+    }
+
+    /// Callers hold a `Writer` inside `Send` futures; this only compiles while that holds.
+    #[test]
+    fn writer_and_its_futures_are_send() {
+        fn assert_send<T: Send>(_: &T) {}
+
+        let array = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+        let mut writer = VortexSession::empty()
+            .write_options()
+            .writer(Vec::<u8>::new(), array.dtype().clone());
+        assert_send(&writer);
+        assert_send(&writer.push(array.clone()));
+        assert_send(&writer.push_stream(ArrayStreamExt::boxed(array.to_array_stream())));
+        assert_send(&writer.finish());
     }
 }

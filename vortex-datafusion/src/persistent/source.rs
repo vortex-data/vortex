@@ -15,12 +15,15 @@ use datafusion_datasource::file_groups::FileGroupPartitioner;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::file_stream::FileOpener;
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
+use datafusion_execution::object_store::ObjectStoreUrl;
+use datafusion_physical_expr::DynamicFilterTracking;
 use datafusion_physical_expr::EquivalenceProperties;
 use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::conjunction;
 use datafusion_physical_expr::projection::ProjectionExprs;
+use datafusion_physical_expr::split_conjunction;
 use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
 use datafusion_physical_plan::DisplayFormatType;
@@ -31,21 +34,29 @@ use datafusion_physical_plan::filter_pushdown::PushedDown;
 use datafusion_physical_plan::filter_pushdown::PushedDownPredicate;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use object_store::ObjectStore;
-use object_store::path::Path;
+use vortex::expr::Expression;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::layout::LayoutReader;
-use vortex::layout::scan::v2::WeakScanCache;
+use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::layout::segments::SegmentSource;
 use vortex::metrics::DefaultMetricsRegistry;
 use vortex::metrics::MetricsRegistry;
+use vortex::scan::execution::driver::ChunkBudget;
+use vortex::scan::prepare::WeakScanCache;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
+use vortex_utils::aliases::dash_map::Entry;
+use vortex_utils::parallelism::get_available_parallelism;
 
+use super::cache::CacheScope;
+use super::cache::FileCache;
 use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
 use crate::VortexTableOptions;
 use crate::convert::exprs::DefaultExpressionConverter;
 use crate::convert::exprs::ExpressionConverter;
+use crate::persistent::opener::DynamicFilterKey;
+use crate::persistent::pruning::FilePruningCache;
 use crate::persistent::reader::DefaultVortexReaderFactory;
 use crate::persistent::reader::VortexReaderFactory;
 
@@ -194,28 +205,63 @@ pub struct VortexSource {
     /// Combined predicate expression containing all filters from DataFusion query planning.
     /// Used with FilePruner to skip files based on statistics and partition values.
     pub(crate) full_predicate: Option<PhysicalExprRef>,
+    /// Rebuilt whenever `full_predicate` changes; dynamic predicates are cached by generation.
+    file_pruning_cache: Arc<FilePruningCache>,
     /// Accepted exact predicates, evaluated natively or as per-file residuals.
     pub(crate) vortex_predicate: Option<PhysicalExprRef>,
     /// DataFusion-native metrics exposed through `DataSourceExec`.
     df_metrics: ExecutionPlanMetricsSet,
-    /// Shared layout readers, the source only lives as long as one scan.
-    ///
-    /// Sharing the readers allows us to only read every layout once from the file, even across partitions.
-    layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
-    /// Shared V2 segment sources, keyed by path and alive only while a scan reads the file.
-    segment_sources: Arc<DashMap<Path, Weak<dyn SegmentSource>>>,
-    scan_caches: Arc<DashMap<Path, WeakScanCache>>,
-    /// Shared full-file natural splits keyed by path.
-    natural_splits: Arc<DashMap<Path, Arc<NaturalSplits>>>,
-    /// Shared physical Arrow schemas of each file, keyed by path.
-    file_schemas: Arc<DashMap<Path, SchemaRef>>,
+    /// Per-file caches scoped by [`ObjectStoreUrl`] so reusing a `VortexSource` across stores
+    /// never shares entries for the same relative path.
+    pub(crate) store_caches: Arc<DashMap<ObjectStoreUrl, StoreCaches>>,
+    /// The chunks in flight that the V2 scans of all partitions share: about four per core.
+    chunk_budget: ChunkBudget,
+    /// The Vortex expression of each dynamic filter of the predicate, keyed by the filter.
+    dynamic_filters: Arc<DashMap<DynamicFilterKey, Expression>>,
     expression_converter: Arc<dyn ExpressionConverter>,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     pub(crate) ordered: bool,
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
+    scan_metrics: ScanMetrics,
     file_metadata_cache: Option<Arc<FileMetadataCache>>,
     /// Options controlling scan planning and execution behavior.
     options: VortexTableOptions,
+}
+
+/// Per-store file caches shared across partitions and executions of a [`VortexSource`].
+#[derive(Clone)]
+pub(crate) struct StoreCaches {
+    /// Backing reader scope these caches belong to; invalidates if a new store is registered at
+    /// the same [`ObjectStoreUrl`] or a different [`VortexReaderFactory`] is attached.
+    scope: CacheScope,
+    /// Shared layout readers keyed by path with their object generation so replacements overwrite
+    /// stale entries while concurrent partitions of the same file generation share one reader.
+    pub(crate) layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
+    /// Shared V2 segment sources keyed by path with their object generation, alive only while a
+    /// scan reads the file.
+    pub(crate) segment_sources: Arc<FileCache<Weak<dyn SegmentSource>>>,
+    pub(crate) scan_caches: Arc<FileCache<WeakScanCache>>,
+    /// Shared full-file natural splits keyed by path with their object generation.
+    pub(crate) natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
+    /// Shared physical Arrow schemas of each file, keyed by path with their object generation.
+    pub(crate) file_schemas: Arc<FileCache<SchemaRef>>,
+}
+
+impl StoreCaches {
+    fn new(scope: CacheScope) -> Self {
+        Self {
+            scope,
+            layout_readers: Arc::default(),
+            segment_sources: Arc::default(),
+            scan_caches: Arc::default(),
+            natural_splits: Arc::default(),
+            file_schemas: Arc::default(),
+        }
+    }
+
+    fn matches_scope(&self, scope: &CacheScope) -> bool {
+        self.scope.matches(scope)
+    }
 }
 
 impl VortexSource {
@@ -233,21 +279,24 @@ impl VortexSource {
         let projection = ProjectionExprs::from_indices(&indices, full_schema);
         let expression_converter = Arc::new(DefaultExpressionConverter::new(session.clone()));
 
+        let vx_metrics_registry = Arc::new(DefaultMetricsRegistry::default());
+        let scan_metrics = ScanMetrics::new(vx_metrics_registry.as_ref());
+
         Self {
             session,
             table_schema,
             projection,
             full_predicate: None,
+            file_pruning_cache: Arc::default(),
             vortex_predicate: None,
             df_metrics: Default::default(),
-            layout_readers: Arc::new(DashMap::default()),
-            segment_sources: Arc::new(DashMap::default()),
-            scan_caches: Arc::new(DashMap::default()),
-            natural_splits: Arc::new(DashMap::default()),
-            file_schemas: Arc::new(DashMap::default()),
+            store_caches: Arc::new(DashMap::default()),
+            chunk_budget: ChunkBudget::new(4 * get_available_parallelism().unwrap_or(1)),
+            dynamic_filters: Arc::new(DashMap::default()),
             expression_converter,
             vortex_reader_factory: None,
-            vx_metrics_registry: Arc::new(DefaultMetricsRegistry::default()),
+            vx_metrics_registry,
+            scan_metrics,
             file_metadata_cache: None,
             ordered: false,
             options: VortexTableOptions::default(),
@@ -270,6 +319,17 @@ impl VortexSource {
     /// still records the full predicate for file pruning.
     pub fn with_predicate_pushdown(mut self, enabled: bool) -> Self {
         self.options.predicate_pushdown = enabled;
+        self
+    }
+
+    /// Removes both row filters and file-pruning predicates.
+    ///
+    /// This is useful for fetching known physical rows with a [`crate::VortexAccessPlan`]
+    /// after a filtered scan, without re-evaluating mutable dynamic filters.
+    pub fn without_predicates(mut self) -> Self {
+        self.full_predicate = None;
+        self.file_pruning_cache = Arc::default();
+        self.vortex_predicate = None;
         self
     }
 
@@ -350,35 +410,62 @@ impl VortexSource {
             .clone()
             .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory));
 
-        let vortex_reader_factory = self
-            .vortex_reader_factory
-            .clone()
-            .unwrap_or_else(|| Arc::new(DefaultVortexReaderFactory::new(object_store)));
+        let (vortex_reader_factory, cache_scope) = match &self.vortex_reader_factory {
+            Some(factory) => (Arc::clone(factory), CacheScope::reader_factory(factory)),
+            None => (
+                Arc::new(DefaultVortexReaderFactory::new(Arc::clone(&object_store)))
+                    as Arc<dyn VortexReaderFactory>,
+                CacheScope::object_store(&object_store),
+            ),
+        };
+
+        let caches = if let Some(entry) = self.store_caches.get(&base_config.object_store_url)
+            && entry.matches_scope(&cache_scope)
+        {
+            entry.clone()
+        } else {
+            match self
+                .store_caches
+                .entry(base_config.object_store_url.clone())
+            {
+                Entry::Occupied(mut entry) => {
+                    if !entry.get().matches_scope(&cache_scope) {
+                        entry.insert(StoreCaches::new(cache_scope.clone()));
+                    }
+                    entry.get().clone()
+                }
+                Entry::Vacant(entry) => entry.insert(StoreCaches::new(cache_scope.clone())).clone(),
+            }
+        };
 
         let opener = VortexOpener {
             partition,
             session: self.session.clone(),
+            cache_scope,
             vortex_reader_factory,
             projection: self.projection.clone(),
             filter: self.vortex_predicate.clone(),
             file_pruning_predicate: self.full_predicate.clone(),
+            file_pruning_cache: Arc::clone(&self.file_pruning_cache),
             expr_adapter_factory,
             table_schema: self.table_schema.clone(),
             limit: base_config.limit.map(|l| l as u64),
             metrics_registry: Arc::clone(&self.vx_metrics_registry),
+            scan_metrics: self.scan_metrics.clone(),
             df_metrics: self.df_metrics.clone(),
-            layout_readers: Arc::clone(&self.layout_readers),
-            segment_sources: Arc::clone(&self.segment_sources),
-            scan_caches: Arc::clone(&self.scan_caches),
-            natural_splits: Arc::clone(&self.natural_splits),
-            file_schemas: Arc::clone(&self.file_schemas),
+            layout_readers: caches.layout_readers,
+            segment_sources: caches.segment_sources,
+            scan_caches: caches.scan_caches,
+            natural_splits: caches.natural_splits,
+            file_schemas: caches.file_schemas,
+            dynamic_filters: Arc::clone(&self.dynamic_filters),
             has_output_ordering: !base_config.output_ordering.is_empty() || self.ordered,
             expression_converter: Arc::clone(&self.expression_converter),
             file_metadata_cache: self.file_metadata_cache.clone(),
             projection_pushdown: self.options.projection_pushdown,
             scan_concurrency: self.options.scan_concurrency,
             scan_v2: self.options.scan_v2,
-            partitions: base_config.file_groups.len(),
+            chunk_budget: self.chunk_budget.clone(),
         };
 
         Ok(opener)
@@ -406,6 +493,21 @@ impl FileSource for VortexSource {
 
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         self.vortex_predicate.clone()
+    }
+
+    /// The conjuncts of the scan predicate that were reported as `PushedDown::Yes`, from which
+    /// DataFusion derives equivalences such as constant columns.
+    ///
+    /// Dynamic filters, which a V2 scan also evaluates, are reported as `PushedDown::No` and are
+    /// left out: their value changes while the query runs.
+    fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        let predicate = self.vortex_predicate.as_ref()?;
+        let exact: Vec<_> = split_conjunction(predicate)
+            .into_iter()
+            .filter(|conjunct| !DynamicFilterTracking::classify(conjunct).contains_dynamic_filter())
+            .cloned()
+            .collect();
+        (!exact.is_empty()).then(|| conjunction(exact))
     }
 
     fn metrics(&self) -> &ExecutionPlanMetricsSet {
@@ -502,6 +604,7 @@ impl FileSource for VortexSource {
             )),
             None => Some(conjunction(filters.clone())),
         };
+        source.file_pruning_cache = Arc::default();
 
         if !source.options.predicate_pushdown {
             return Ok(FilterPushdownPropagation::with_parent_pushdown_result(vec![
@@ -511,10 +614,19 @@ impl FileSource for VortexSource {
             .with_updated_node(Arc::new(source) as _));
         }
 
+        // A dynamic filter, such as the bound a top-K tightens while it runs, stays with the
+        // operator that produces it, which enforces it exactly. A V2 scan also evaluates it, from
+        // its current value, to prune and filter what that operator would discard.
+        let mut dynamic = Vec::new();
         let supported_filters = filters
             .into_iter()
             .map(|expr| {
-                if self
+                if self.options.scan_v2
+                    && DynamicFilterTracking::classify(&expr).contains_dynamic_filter()
+                {
+                    dynamic.push(Arc::clone(&expr));
+                    Ok(PushedDownPredicate::unsupported(expr))
+                } else if self
                     .expression_converter
                     .try_convert(&expr, self.table_schema.table_schema())?
                     .is_some()
@@ -526,9 +638,10 @@ impl FileSource for VortexSource {
             })
             .collect::<DFResult<Vec<_>>>()?;
 
-        if supported_filters
-            .iter()
-            .all(|p| matches!(p.discriminant, PushedDown::No))
+        if dynamic.is_empty()
+            && supported_filters
+                .iter()
+                .all(|p| matches!(p.discriminant, PushedDown::No))
         {
             return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
                 vec![PushedDown::No; supported_filters.len()],
@@ -542,7 +655,8 @@ impl FileSource for VortexSource {
                 PushedDown::Yes => Some(&p.predicate),
                 PushedDown::No => None,
             })
-            .cloned();
+            .cloned()
+            .chain(dynamic);
 
         let predicate = match source.vortex_predicate {
             Some(predicate) => conjunction(std::iter::once(predicate).chain(supported)),
@@ -596,7 +710,10 @@ mod tests {
     use arrow_schema::Field;
     use arrow_schema::Schema;
     use datafusion_common::ScalarValue;
+    use datafusion_common::Statistics;
     use datafusion_common::config::ConfigOptions;
+    use datafusion_common::stats::Precision;
+    use datafusion_datasource::PartitionedFile;
     use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
     use datafusion_execution::object_store::ObjectStoreUrl;
     use datafusion_expr::Operator;
@@ -605,11 +722,14 @@ mod tests {
     use datafusion_physical_expr::ScalarFunctionExpr;
     use datafusion_physical_expr::expressions as df_expr;
     use datafusion_physical_expr::expressions::Column;
+    use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
+    use datafusion_physical_plan::metrics::Count;
     use object_store::memory::InMemory;
     use vortex::VortexSessionDefault;
 
     use super::*;
     use crate::convert::exprs::ProcessedProjection;
+    use crate::persistent::pruning::FilePruner;
 
     struct TrackingExpressionConverter {
         inner: DefaultExpressionConverter,
@@ -620,7 +740,7 @@ mod tests {
             &self,
             expr: &PhysicalExprRef,
             schema: &Schema,
-        ) -> DFResult<Option<vortex::expr::Expression>> {
+        ) -> DFResult<Option<Expression>> {
             self.inner.try_convert(expr, schema)
         }
 
@@ -658,6 +778,47 @@ mod tests {
 
     fn sort_test_source(schema: Arc<Schema>) -> VortexSource {
         VortexSource::new(TableSchema::from(schema), VortexSession::default())
+    }
+
+    fn prunes_file(source: &VortexSource, file: &PartitionedFile) -> DFResult<bool> {
+        let predicate = source.full_predicate.clone().expect("pruning predicate");
+        FilePruner::try_new(
+            predicate,
+            source.table_schema.file_schema(),
+            file,
+            Count::new(),
+            Some(Arc::clone(&source.file_pruning_cache)),
+        )
+        .expect("file has pruning statistics")
+        .should_prune()
+    }
+
+    #[test]
+    fn pushing_filters_rebuilds_cached_file_pruning() -> anyhow::Result<()> {
+        let schema = sort_test_schema();
+        let mut source = sort_test_source(Arc::clone(&schema));
+        source.full_predicate = Some(Arc::new(df_expr::BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Gt,
+            df_expr::lit(10i32),
+        )));
+        let mut statistics = Statistics::new_unknown(&schema);
+        statistics.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int32(Some(0)));
+        statistics.column_statistics[0].max_value = Precision::Exact(ScalarValue::Int32(Some(20)));
+        let file = PartitionedFile::new("file.vortex", 100).with_statistics(Arc::new(statistics));
+        assert!(!prunes_file(&source, &file)?);
+        let added = Arc::new(df_expr::BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Lt,
+            df_expr::lit(0i32),
+        ));
+        let result = source.try_pushdown_filters(vec![added], &ConfigOptions::new())?;
+        let updated = result.updated_node.expect("filters update the source");
+        let updated = updated
+            .downcast_ref::<VortexSource>()
+            .expect("VortexSource");
+        assert!(prunes_file(updated, &file)?);
+        Ok(())
     }
 
     fn octet_length_filter(schema: &Schema) -> PhysicalExprRef {
@@ -751,6 +912,110 @@ mod tests {
             .clone();
         assert_eq!(updated_source.vortex_predicate.as_ref(), Some(&filter));
         assert_eq!(updated_source.full_predicate.as_ref(), Some(&filter));
+        Ok(())
+    }
+
+    /// A V1 scan leaves a dynamic filter to the operator that produces it.
+    #[test]
+    fn try_pushdown_filters_leaves_dynamic_filters_out_of_v1_scans() -> anyhow::Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)]));
+        let source = sort_test_source(Arc::clone(&schema));
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("name", 0)) as Arc<dyn PhysicalExpr>],
+            Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(true)))),
+        )) as Arc<dyn PhysicalExpr>;
+
+        let result = source.try_pushdown_filters(vec![dynamic], &ConfigOptions::new())?;
+
+        assert!(matches!(result.filters.as_slice(), [PushedDown::No]));
+        let updated_source = result
+            .updated_node
+            .ok_or_else(|| anyhow::anyhow!("expected updated VortexSource"))?
+            .downcast_ref::<VortexSource>()
+            .ok_or_else(|| anyhow::anyhow!("expected VortexSource"))?
+            .clone();
+        assert!(updated_source.vortex_predicate.is_none());
+        Ok(())
+    }
+
+    /// A dynamic filter stays with the operator that produces it, but a V2 scan also evaluates
+    /// its current value, alongside the filters pushed down exactly.
+    #[test]
+    fn try_pushdown_filters_scans_with_dynamic_filters() -> anyhow::Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)]));
+        let source = sort_test_source(Arc::clone(&schema)).with_options(VortexTableOptions {
+            scan_v2: true,
+            ..Default::default()
+        });
+        let exact = octet_length_filter(&schema);
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("name", 0)) as Arc<dyn PhysicalExpr>],
+            Arc::new(df_expr::Literal::new(ScalarValue::Boolean(Some(true)))),
+        )) as Arc<dyn PhysicalExpr>;
+
+        let result = source.try_pushdown_filters(
+            vec![Arc::clone(&exact), Arc::clone(&dynamic)],
+            &ConfigOptions::new(),
+        )?;
+
+        assert!(matches!(
+            result.filters.as_slice(),
+            [PushedDown::Yes, PushedDown::No]
+        ));
+        let updated_source = result
+            .updated_node
+            .ok_or_else(|| anyhow::anyhow!("expected updated VortexSource"))?
+            .downcast_ref::<VortexSource>()
+            .ok_or_else(|| anyhow::anyhow!("expected VortexSource"))?
+            .clone();
+        assert_eq!(
+            updated_source.vortex_predicate.as_ref(),
+            Some(&conjunction([Arc::clone(&exact), dynamic]))
+        );
+        assert_eq!(updated_source.exact_filter(), Some(exact));
+        Ok(())
+    }
+
+    #[test]
+    fn test_without_predicates_clears_scan_and_pruning_filters() -> anyhow::Result<()> {
+        let schema = sort_test_schema();
+        let source = sort_test_source(Arc::clone(&schema));
+        let filter = Arc::new(df_expr::BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Gt,
+            df_expr::lit(10i32),
+        ));
+        let result = source.try_pushdown_filters(vec![filter], &ConfigOptions::new())?;
+        let updated = result.updated_node.expect("expected updated source");
+        let filtered = updated
+            .downcast_ref::<VortexSource>()
+            .expect("VortexSource");
+        let predicate = filtered.full_predicate.as_ref().expect("pruning predicate");
+        let mut stats = Statistics::new_unknown(&schema);
+        stats.column_statistics[0].max_value = Precision::Exact(ScalarValue::Int32(Some(5)));
+        let file = PartitionedFile::new("file.vortex", 100).with_statistics(Arc::new(stats));
+        assert!(prunes_file(filtered, &file)?);
+        let original_predicate = Arc::downgrade(predicate);
+
+        let cleared = filtered.clone().without_predicates();
+        assert!(cleared.full_predicate.is_none());
+        assert!(cleared.vortex_predicate.is_none());
+        assert!(filtered.full_predicate.is_some());
+        assert!(filtered.vortex_predicate.is_some());
+        drop(updated);
+        assert!(original_predicate.upgrade().is_none());
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(cleared.clone()),
+        )
+        .build();
+        let opener = cleared.create_vortex_opener(
+            Arc::new(InMemory::new()) as Arc<dyn ObjectStore>,
+            &config,
+            0,
+        )?;
+        assert!(opener.filter.is_none());
+        assert!(opener.file_pruning_predicate.is_none());
         Ok(())
     }
 

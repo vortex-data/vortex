@@ -14,17 +14,23 @@ pub use arbitrary::ArbitraryDictArray;
 mod array;
 pub use array::*;
 
+mod block;
+pub(crate) use block::gather_checked;
 pub(crate) mod compute;
 mod execute;
 
 mod take;
 pub use take::*;
 
+mod take_referenced;
+pub use take_referenced::*;
+
 pub mod vtable;
 pub use vtable::*;
 
 pub(crate) fn initialize(session: &vortex_session::VortexSession) {
     vtable::initialize(session);
+    compute::rules::register_parent_rules(session);
 }
 
 #[cfg(test)]

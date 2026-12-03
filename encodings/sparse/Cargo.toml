@@ -21,7 +21,9 @@ num-traits = { workspace = true }
 prost = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
+vortex-compute = { workspace = true }
 vortex-error = { workspace = true }
+vortex-functions = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
@@ -32,6 +34,7 @@ mimalloc = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-arrow = { workspace = true }
+vortex-temporal = { workspace = true }
 
 [[bench]]
 name = "sparse_canonical"
@@ -39,4 +42,8 @@ harness = false
 
 [[bench]]
 name = "sparse_pushdown"
+harness = false
+
+[[bench]]
+name = "sparse_dict_codes"
 harness = false

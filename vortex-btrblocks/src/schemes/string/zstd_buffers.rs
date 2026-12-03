@@ -4,7 +4,6 @@
 //! Zstd buffer-level string compression preserving array layout for GPU decompression.
 
 use vortex_array::ArrayId;
-use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -14,8 +13,8 @@ use vortex_compressor::scheme::DeferredEstimate;
 use vortex_error::VortexResult;
 
 use crate::ArrayAndStats;
-use crate::CascadingCompressor;
 use crate::CompressorContext;
+use crate::Encoded;
 use crate::Scheme;
 
 /// Zstd buffer-level compression preserving array layout for GPU decompression.
@@ -44,13 +43,15 @@ impl Scheme for ZstdBuffersScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    fn compress(
+    /// Zstd stores the input's validity, which is registered.
+    fn encode(
         &self,
-        _compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        _compress_ctx: CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        Ok(vortex_zstd::ZstdBuffers::compress(data.array(), 3, exec_ctx.session())?.into_array())
+        _compress_ctx: &CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        Encoded::of_leaf(data.array().clone(), |input, exec_ctx| {
+            Ok(vortex_zstd::ZstdBuffers::compress(&input, 3, exec_ctx.session())?.into_array())
+        })
     }
 }

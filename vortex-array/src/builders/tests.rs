@@ -59,12 +59,20 @@ use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::dtype::extension::ExtDTypeRef;
 use crate::dtype::half::f16;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
+use crate::extension::tests::extension_dtype;
 use crate::scalar::Scalar;
+use crate::scalar::ScalarValue;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+fn extension_i64() -> ExtDTypeRef {
+    extension_dtype(
+        vec![0],
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+    )
+    .expect("build foreign extension dtype")
+}
 
 #[derive(Debug)]
 struct CountingAllocator {
@@ -92,10 +100,9 @@ fn deprecated_builder_constructors_keep_their_signatures() {
     let _: fn(Nullability) -> super::PrimitiveBuilder<i32> = super::PrimitiveBuilder::<i32>::new;
     let _: fn(Nullability, usize) -> super::PrimitiveBuilder<i32> =
         super::PrimitiveBuilder::<i32>::with_capacity;
-    let _: fn(DecimalDType, Nullability) -> super::DecimalBuilder =
-        super::DecimalBuilder::new::<i128>;
+    let _: fn(DecimalDType, Nullability) -> super::DecimalBuilder = super::DecimalBuilder::new;
     let _: fn(usize, DecimalDType, Nullability) -> super::DecimalBuilder =
-        super::DecimalBuilder::with_capacity::<i128>;
+        super::DecimalBuilder::with_capacity;
     let _: fn(ExtDTypeRef) -> super::ExtensionBuilder = super::ExtensionBuilder::new;
     let _: fn(ExtDTypeRef, usize) -> super::ExtensionBuilder =
         super::ExtensionBuilder::with_capacity;
@@ -189,6 +196,7 @@ fn builder_reuses_its_allocator_after_finish() {
 #[case::f64(DType::Primitive(PType::F64, Nullability::NonNullable))]
 #[case::utf8(DType::Utf8(Nullability::NonNullable))]
 #[case::binary(DType::Binary(Nullability::NonNullable))]
+#[case::fixed_size_binary(DType::FixedSizeBinary(4, Nullability::NonNullable))]
 #[case::decimal128(DType::Decimal(DecimalDType::new(10, 2), Nullability::NonNullable))]
 #[case::struct_simple(DType::Struct(
     StructFields::from_iter([
@@ -218,9 +226,7 @@ fn builder_reuses_its_allocator_after_finish() {
     3,
     Nullability::NonNullable
 ))]
-#[case::extension(DType::Extension(
-    Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()
-))]
+#[case::extension(DType::Extension(extension_i64()))]
 fn test_append_zeros_matches_default_value(#[case] dtype: DType) {
     let num_elements = 5;
 
@@ -277,6 +283,8 @@ fn test_append_zeros_matches_default_value(#[case] dtype: DType) {
 #[case::utf8_multiple(DType::Utf8(Nullability::NonNullable), 3)]
 #[case::binary(DType::Binary(Nullability::NonNullable), 1)]
 #[case::binary_multiple(DType::Binary(Nullability::NonNullable), 3)]
+#[case::fixed_size_binary(DType::FixedSizeBinary(4, Nullability::NonNullable), 1)]
+#[case::fixed_size_binary_multiple(DType::FixedSizeBinary(4, Nullability::NonNullable), 3)]
 #[case::decimal(DType::Decimal(DecimalDType::new(10, 2), Nullability::NonNullable), 1)]
 #[case::decimal_multiple(DType::Decimal(DecimalDType::new(10, 2), Nullability::NonNullable), 3)]
 #[case::list(
@@ -321,14 +329,8 @@ fn test_append_zeros_matches_default_value(#[case] dtype: DType) {
     ]),
     Nullability::NonNullable
 ), 3)]
-#[case::extension(
-    DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()),
-    1
-)]
-#[case::extension_multiple(
-    DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()),
-    3
-)]
+#[case::extension(DType::Extension(extension_i64()), 1)]
+#[case::extension_multiple(DType::Extension(extension_i64()), 3)]
 #[should_panic(expected = "non-nullable")]
 fn test_append_nulls_panics_on_non_nullable(#[case] dtype: DType, #[case] count: usize) {
     let mut builder = builder_with_capacity_in(&dtype, count, BufferAllocatorRef::static_ref());
@@ -574,15 +576,9 @@ fn test_to_canonical_struct() {
 #[test]
 fn test_to_canonical_extension() {
     let mut ctx = SESSION.create_execution_ctx();
-    let dtype =
-        DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased());
+    let dtype = DType::Extension(extension_i64());
     let expected = [0i64, 1, 2, 3, 4]
-        .map(|value| {
-            Scalar::extension_ref(
-                Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
-                Scalar::from(value),
-            )
-        })
+        .map(|value| Scalar::extension_ref(extension_i64(), Scalar::from(value)))
         .to_vec();
     compare_to_canonical_methods(&dtype, &expected, &mut ctx, |builder| {
         let ext_dtype = match &dtype {
@@ -727,9 +723,7 @@ fn test_to_canonical_f32() {
     3,
     Nullability::Nullable
 ))]
-#[case::extension_non_nullable(DType::Extension(
-    Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()
-))]
+#[case::extension_non_nullable(DType::Extension(extension_i64()))]
 fn test_append_scalar_comprehensive(#[case] dtype: DType) {
     let num_elements = 3;
     let mut builder =
@@ -791,6 +785,13 @@ fn create_test_scalars_for_dtype(dtype: &DType, count: usize) -> Vec<Scalar> {
 
     for i in 0..count {
         let scalar = match dtype {
+            DType::FixedSizeBinary(byte_width, _) => Scalar::try_new(
+                dtype.clone(),
+                Some(ScalarValue::Binary(
+                    (0..*byte_width).map(|j| (i as u32 + j) as u8).collect(),
+                )),
+            )
+            .vortex_expect("test scalar has the dtype's byte width"),
             DType::Null => Scalar::null(dtype.clone()),
             DType::Bool(n) => Scalar::bool(i % 2 == 0, *n),
             DType::Primitive(ptype, n) => match ptype {
@@ -896,6 +897,7 @@ fn assert_scalars_equal(actual: &Scalar, expected: &Scalar, dtype: &DType, index
 #[case::f64(DType::Primitive(PType::F64, Nullability::Nullable))]
 #[case::utf8(DType::Utf8(Nullability::Nullable))]
 #[case::binary(DType::Binary(Nullability::Nullable))]
+#[case::fixed_size_binary(DType::FixedSizeBinary(4, Nullability::Nullable))]
 fn test_append_scalar_mixed_nulls(#[case] dtype: DType) {
     let mut builder = builder_with_capacity_in(&dtype, 6, BufferAllocatorRef::static_ref());
 
@@ -1077,7 +1079,7 @@ fn test_append_scalar_repeated_same_instance() {
 )]
 #[case::extension_storage(
     ExtensionArray::new(
-        Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
+        extension_i64(),
         ConstantArray::new(
             Scalar::primitive(0i64, Nullability::NonNullable),
             CHUNK_LEN,
@@ -1341,7 +1343,6 @@ fn test_list_builder_offsets_are_rebased_across_element_chunks() -> VortexResult
     let mut builder = ListBuilder::<u64>::with_capacity_in(
         element_dtype,
         Nullability::NonNullable,
-        0,
         0,
         BufferAllocatorRef::static_ref(),
     );

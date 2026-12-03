@@ -28,17 +28,26 @@ use crate::convert::try_from_virtual_column_filter;
 use crate::duckdb::ExpressionClass;
 use crate::duckdb::LogicalType;
 use crate::duckdb::TableFilterClass;
+use crate::duckdb::TableFilterRef;
 use crate::duckdb::TableFilterSetRef;
 use crate::table_function::ColumnAggregate;
 
 // See MultiFileReader for constants
 
-/// "file_row_number" virtual column
-pub(crate) static FILE_ROW_NUMBER_COLUMN_IDX: u64 = 9223372036854775809;
+// SAFETY: The C++ bridge statically initializes both symbols. DuckDB's idx_t is u64,
+// and the reference points to DuckDB's immutable virtual column threshold.
+unsafe extern "C" {
+    /// "file_row_number" virtual column
+    #[link_name = "DUCKDB_VX_FILE_ROW_NUMBER_COLUMN_ID"]
+    pub(crate) safe static FILE_ROW_NUMBER_COLUMN_IDX: u64;
+
+    #[link_name = "DUCKDB_VX_VIRTUAL_COLUMN_START_REF"]
+    safe static VIRTUAL_COLUMN_START: &'static u64;
+}
 
 /// See duckdb/src/common/constants.cpp
 pub(crate) fn is_virtual_column(id: u64) -> bool {
-    id >= 9223372036854775808u64
+    id >= *VIRTUAL_COLUMN_START
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +210,17 @@ fn push_filter_expr(filter_exprs: &mut Vec<Expression>, expr: &Expression) {
     }
 }
 
+pub(crate) fn is_optional_table_filter(filter: &TableFilterRef) -> bool {
+    match filter.as_class() {
+        TableFilterClass::Optional(_) => true,
+        TableFilterClass::ExpressionRef(expr) => match expr.as_class() {
+            Some(ExpressionClass::BoundFunction(bfn)) => bfn.optional().is_some(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 impl Filter {
     /// Creates a table filter expression, row selection, and row range from the table filter set,
     /// column metadata, additional filter expressions, and the top-level DType.
@@ -219,14 +239,7 @@ impl Filter {
                 let idx_u: usize = idx.as_();
                 !is_virtual_column(column_ids[idx_u])
             }) {
-                has_non_optional_filter |= match ex.as_class() {
-                    TableFilterClass::Optional(_) => false,
-                    TableFilterClass::ExpressionRef(expr) => match expr.as_class() {
-                        Some(ExpressionClass::BoundFunction(bfn)) => bfn.optional().is_none(),
-                        _ => true,
-                    },
-                    _ => true,
-                };
+                has_non_optional_filter |= !is_optional_table_filter(ex);
 
                 let idx_u: usize = idx.as_();
                 let col_idx: usize = column_ids[idx_u].as_();

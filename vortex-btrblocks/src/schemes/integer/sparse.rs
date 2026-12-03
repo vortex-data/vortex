@@ -4,7 +4,6 @@
 //! Sparse integer encoding for single-value-dominated arrays.
 
 use vortex_array::ArrayId;
-use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -27,8 +26,9 @@ use vortex_sparse::SparseExt as _;
 use super::IntRLEScheme;
 use super::RunEndScheme;
 use crate::ArrayAndStats;
-use crate::CascadingCompressor;
+use crate::Child;
 use crate::CompressorContext;
+use crate::Encoded;
 use crate::GenerateStatsOptions;
 use crate::Scheme;
 use crate::SchemeExt;
@@ -90,7 +90,7 @@ impl Scheme for SparseScheme {
         _compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        let len = data.array_len() as f64;
+        let len = data.array_len();
         let stats = data.integer_stats(exec_ctx);
         let value_count = stats.value_count();
 
@@ -99,9 +99,17 @@ impl Scheme for SparseScheme {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
 
-        // If the majority (90%) of values is null, this will compress well.
-        if stats.null_count() as f64 / len > 0.9 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Ratio(len / value_count as f64));
+        let elem_bytes = data.array_as_primitive().ptype().byte_width();
+
+        // If more than 90% of values are null, sample so Sparse competes on the same sample as
+        // Pco and reflects child compression of patch values and indices.
+        if stats.null_count() as f64 / len as f64 > 0.9 {
+            return crate::schemes::null_dominated_sparse_estimate(
+                &SparseScheme,
+                len,
+                elem_bytes,
+                value_count as usize,
+            );
         }
 
         let (_, most_frequent_count) = stats
@@ -123,19 +131,31 @@ impl Scheme for SparseScheme {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         }
 
-        // We only store the positions of the non-top values.
-        CompressionEstimate::Verdict(EstimateVerdict::Ratio(
-            value_count as f64 / (value_count - most_frequent_count) as f64,
+        // When nulls outnumber the most frequent non-null value, `encode` uses a null fill and
+        // stores only the valid values as patches (with no patch validity bitmap); otherwise it
+        // uses the top non-null value as fill and stores every non-fill value and null as a patch.
+        let has_nulls = stats.null_count() > 0;
+        let (patch_count, patch_has_validity) = if stats.null_count() > most_frequent_count {
+            (value_count as usize, false)
+        } else {
+            (len - most_frequent_count as usize, has_nulls)
+        };
+        CompressionEstimate::Verdict(crate::schemes::sparse_byte_ratio(
+            len,
+            elem_bytes,
+            has_nulls,
+            patch_count,
+            patch_has_validity,
         ))
     }
 
-    fn compress(
+    /// Children: values=0, indices=1. The values carry the validity of the patched rows.
+    fn encode(
         &self,
-        compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        compress_ctx: CompressorContext,
+        _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
+    ) -> VortexResult<Encoded> {
         let len = data.array_len();
         let stats = data.integer_stats(exec_ctx);
         let array = data.array();
@@ -146,69 +166,159 @@ impl Scheme for SparseScheme {
             .vortex_expect(
                 "this must be present since `SparseScheme` declared that we need distinct values",
             );
-
-        if most_frequent_count as usize == len {
-            // If the most frequent value is the only value, we should compress as constant instead.
-            return Ok(ConstantArray::new(
-                Scalar::primitive_value(
-                    most_frequent_value,
-                    most_frequent_value.ptype(),
-                    array.dtype().nullability(),
-                ),
-                len,
-            )
-            .into_array());
-        }
-
-        let sparse_encoded = Sparse::encode(
-            array,
-            Some(Scalar::primitive_value(
+        let fill = if stats.null_count() > most_frequent_count {
+            Scalar::null(array.dtype().clone())
+        } else {
+            Scalar::primitive_value(
                 most_frequent_value,
                 most_frequent_value.ptype(),
                 array.dtype().nullability(),
-            )),
-            exec_ctx,
-        )?;
-
-        if let Some(sparse) = sparse_encoded.as_opt::<Sparse>() {
-            let sparse_values_primitive = sparse
-                .patches()
-                .values()
-                .clone()
-                .execute::<PrimitiveArray>(exec_ctx)?;
-            let compressed_values = compressor.compress_child(
-                &sparse_values_primitive.into_array(),
-                &compress_ctx,
-                self.id(),
-                0,
-                exec_ctx,
-            )?;
-
-            let indices = sparse
-                .patches()
-                .indices()
-                .clone()
-                .execute::<PrimitiveArray>(exec_ctx)?
-                .narrow(exec_ctx)?;
-
-            let compressed_indices = compressor.compress_child(
-                &indices.into_array(),
-                &compress_ctx,
-                self.id(),
-                1,
-                exec_ctx,
-            )?;
-
-            Sparse::try_new(
-                compressed_indices,
-                compressed_values,
-                sparse.len(),
-                sparse.fill_scalar().clone(),
-                exec_ctx,
             )
-            .map(|a| a.into_array())
-        } else {
-            Ok(sparse_encoded)
+        };
+
+        if most_frequent_count as usize == len {
+            // If the most frequent value is the only value, we should compress as constant instead.
+            return Ok(Encoded::leaf(ConstantArray::new(fill, len).into_array()));
         }
+
+        let sparse_encoded = Sparse::encode(array, Some(fill), exec_ctx)?;
+        let Some(sparse) = sparse_encoded.as_opt::<Sparse>() else {
+            return Ok(Encoded::leaf(sparse_encoded));
+        };
+
+        let values = sparse
+            .patches()
+            .values()
+            .clone()
+            .execute::<PrimitiveArray>(exec_ctx)?;
+        let indices = sparse
+            .patches()
+            .indices()
+            .clone()
+            .execute::<PrimitiveArray>(exec_ctx)?
+            .narrow(exec_ctx)?;
+
+        let fill = sparse.fill_scalar().clone();
+        Ok(Encoded::new(
+            vec![
+                Child::new(self, 0, values.into_array()),
+                Child::new(self, 1, indices.into_array()),
+            ],
+            Vec::new(),
+            move |children, exec_ctx| {
+                let [values, indices] = children.compressed()?;
+                Sparse::try_new(indices, values, len, fill, exec_ctx).map(IntoArray::into_array)
+            },
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    #[cfg(feature = "pco")]
+    use rand::RngExt;
+    #[cfg(feature = "pco")]
+    use rand::SeedableRng;
+    #[cfg(feature = "pco")]
+    use rand::rngs::StdRng;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_compressor::CascadingCompressor;
+    use vortex_error::VortexResult;
+    use vortex_fastlanes::BitPacked;
+    use vortex_sparse::Sparse;
+    use vortex_sparse::SparseExt as _;
+
+    use crate::BtrBlocksCompressorBuilder;
+    use crate::SESSION;
+    use crate::schemes::integer::BitPackingScheme;
+    #[cfg(feature = "pco")]
+    use crate::schemes::integer::PcoScheme;
+    use crate::schemes::integer::SparseScheme;
+    #[cfg(feature = "pco")]
+    use crate::schemes::test_utils::PCO_SESSION;
+
+    #[test]
+    fn test_integer_sparse_prices_index_bytes_so_bitpacking_wins_on_u8() -> VortexResult<()> {
+        static BITPACKING: LazyLock<BitPackingScheme> = LazyLock::new(BitPackingScheme::default);
+        let mut ctx = SESSION.create_execution_ctx();
+        // 10,000 u8 values (90% 0, 10% 1): 1,000 patches cost 1,000 * (1 + 2) = 3,000 B (~3.33x),
+        // whereas 1-bit BitPacking costs ~1,280 B (~7.8x). Without pricing patch indices, Sparse
+        // claimed 10.0x and beat BitPacking while writing ~40% more bytes.
+        let input =
+            PrimitiveArray::from_iter((0..10_000).map(|i| u8::from(i % 10 == 0))).into_array();
+
+        let compressor = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&*BITPACKING)
+            .with_new_scheme(&SparseScheme)
+            .build();
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        assert!(
+            compressed.is::<BitPacked>(),
+            "expected BitPacked over Sparse, got {}",
+            compressed.encoding_id()
+        );
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_majority_null_below_ninety_percent_uses_null_fill() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let n = 1_000usize;
+        // 70% null, 28.5% zeros, 1.5% ones -> `null_count > most_frequent_count` and
+        // `most_frequent_count / value_count >= 0.9`, so Sparse chooses a null fill with
+        // `value_count` patches.
+        let array = PrimitiveArray::from_option_iter((0..n).map(|i| {
+            if i < 700 {
+                None
+            } else if i < 985 {
+                Some(0i64)
+            } else {
+                Some(1i64)
+            }
+        }))
+        .into_array();
+
+        let compressed =
+            CascadingCompressor::new(vec![&SparseScheme]).compress(&array, &mut ctx)?;
+        let sparse = compressed.as_opt::<Sparse>().expect("expected Sparse");
+        assert!(sparse.fill_scalar().is_null());
+        assert_eq!(sparse.patches().num_patches(), 300);
+        assert_arrays_eq!(&compressed, &array, &mut ctx);
+        Ok(())
+    }
+
+    #[cfg(feature = "pco")]
+    #[test]
+    fn test_mostly_null_i64_prefers_sparse_over_pco() -> VortexResult<()> {
+        let mut ctx = PCO_SESSION.create_execution_ctx();
+        let mut rng = StdRng::seed_from_u64(111);
+        let sparse_i64 =
+            PrimitiveArray::from_option_iter((0..16_384).map(|_| {
+                (rng.random_range(0..100) < 5).then(|| rng.random_range(0..10_i64.pow(16)))
+            }))
+            .into_array();
+        let tail_only = PrimitiveArray::from_option_iter((0..16_384).map(|i| match i {
+            16_382 => Some(10i64),
+            16_383 => Some(20i64),
+            _ => None,
+        }))
+        .into_array();
+
+        let compressor = CascadingCompressor::new(vec![&SparseScheme, &PcoScheme]);
+        let pco_only =
+            CascadingCompressor::new(vec![&PcoScheme]).compress(&sparse_i64, &mut ctx)?;
+        for array in [&sparse_i64, &tail_only] {
+            let compressed = compressor.compress(array, &mut ctx)?;
+            assert!(compressed.is::<Sparse>());
+            assert_arrays_eq!(&compressed, array, &mut ctx);
+        }
+        assert!(compressor.compress(&sparse_i64, &mut ctx)?.nbytes() < pco_only.nbytes());
+        Ok(())
     }
 }

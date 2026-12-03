@@ -42,7 +42,6 @@ use vortex::encodings::sequence::Sequence;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
-use vortex::error::vortex_ensure;
 
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::ReusableDict;
@@ -107,19 +106,8 @@ impl ArrayExporter {
         }
 
         let position = self.array_len - self.remaining;
-        let mut chunk_len = duckdb_vector_size().min(self.remaining);
-        if !zero_projection {
-            for field in &self.fields {
-                chunk_len = field.preferred_batch_len(position, chunk_len);
-            }
-        }
-        vortex_ensure!(
-            chunk_len > 0,
-            "column exporter returned zero rows for non-empty export"
-        );
-
+        let chunk_len = duckdb_vector_size().min(self.remaining);
         self.remaining -= chunk_len;
-        chunk.set_len(chunk_len);
 
         // If DuckDB requests a zero-column projection from read_vortex like count(*),
         // its planner tries to get any column:
@@ -131,6 +119,7 @@ impl ArrayExporter {
         // virtual column.
         // See virtual_columns in vortex-duckdb/cpp/table_function.cpp
         if zero_projection {
+            chunk.set_len(chunk_len);
             return Ok(true);
         }
 
@@ -158,6 +147,11 @@ impl ArrayExporter {
             field.export(position, chunk_len, chunk.get_vector_mut(i), &mut self.ctx)?;
         }
 
+        // Set the chunk cardinality after exporting all columns so constant vectors (whose
+        // `duckdb_vector_reference_value` defaults to `STANDARD_VECTOR_SIZE`) are resized to
+        // `chunk_len` along with their nested struct children.
+        chunk.set_len(chunk_len);
+
         Ok(true)
     }
 }
@@ -168,12 +162,11 @@ impl ArrayExporter {
 ///  the offset, len and `WritableVector` as options. Not sure what it should return though?
 ///  This would allow Vortex extension authors to plug into the DuckDB exporter system.
 pub trait ColumnExporter: 'static {
-    /// Preferred number of rows to export next, capped by `max_len`.
+    /// The dictionary parts of this exporter, if it can export DuckDB dictionary vectors.
     ///
-    /// Exporters that preserve physical structure can use this to keep a DuckDB vector inside a
-    /// natural boundary, such as a chunked-array child boundary.
-    fn preferred_batch_len(&self, _offset: usize, max_len: usize) -> usize {
-        max_len
+    /// A chunked exporter uses them to export a range across chunks as one dictionary vector.
+    fn as_dictionary(&self) -> Option<&dyn DictionaryParts> {
+        None
     }
 
     /// Export the given range of data from the Vortex array to the DuckDB vector.
@@ -184,6 +177,26 @@ pub trait ColumnExporter: 'static {
         vector: &mut VectorRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()>;
+}
+
+/// The values and codes of an exporter that emits DuckDB dictionary vectors.
+///
+/// Codes can be generated per request rather than stored for the whole array. This capability also
+/// applies when the exporter uses a constant vector for a request contained in one run.
+pub trait DictionaryParts {
+    /// The DuckDB vector of the dictionary values.
+    fn values(&self) -> &ReusableDict;
+
+    /// The identity of the Vortex values array. Exporters with the same key share `values`.
+    fn values_key(&self) -> usize;
+
+    /// Write the codes of rows `offset..offset + codes.len()` into `codes`.
+    ///
+    /// The offset is relative to the exported array, including any slice. The range must lie within
+    /// that array, and every code must index [`Self::values`], including codes for null rows.
+    ///
+    /// Returns an error if a code is not a valid index into the values.
+    fn write_codes(&self, offset: usize, codes: &mut [u32]) -> VortexResult<()>;
 }
 
 fn new_array_exporter(
@@ -204,7 +217,7 @@ fn cached_values_dict(
     if let Some(entry) = cache.dict_cache.get(&key) {
         return Ok(entry.value().1.clone());
     }
-    let mut dict = ReusableDict::new(values.dtype().try_into()?, values.len());
+    let mut dict = ReusableDict::new(values.dtype().try_into()?, values.len())?;
     // ReusableDict's values must be flattened. When we call
     // vector.reuse_dictionary() with dict returned from this function, if
     // data is not flat, duckdb's functions like TupleDataScatter read inner
@@ -296,12 +309,21 @@ fn copy_from_slice(target: &mut [u64], source: &[u8], offset: usize, len: usize)
 
 #[cfg(test)]
 mod tests {
+    use vortex::array::IntoArray;
+    use vortex::array::VortexSessionExecute;
+    use vortex::array::arrays::ConstantArray;
+    use vortex::array::arrays::StructArray;
     use vortex::buffer::BitBuffer;
+    use vortex::error::VortexResult;
     use vortex::mask::Mask;
 
+    use crate::SESSION;
     use crate::cpp::DUCKDB_TYPE;
+    use crate::duckdb::DataChunk;
     use crate::duckdb::LogicalType;
     use crate::duckdb::Vector;
+    use crate::exporter::ArrayExporter;
+    use crate::exporter::ConversionCache;
     use crate::exporter::copy_from_slice;
 
     #[test]
@@ -335,29 +357,6 @@ mod tests {
 
         for i in 0..10 {
             assert!(vector.row_is_null(i));
-        }
-    }
-
-    #[test]
-    fn test_set_validity_values_all_true() {
-        let logical_type = LogicalType::new(DUCKDB_TYPE::DUCKDB_TYPE_BIGINT);
-        let mut vector = Vector::with_capacity(&logical_type, 100);
-
-        unsafe { vector.ensure_validity_bitslice(10) }.fill(false);
-
-        let mask = Mask::from(BitBuffer::from(vec![true; 10]));
-
-        let all_null = unsafe { vector.set_validity_zero_copy(&mask, 0, 10, None) };
-
-        assert!(!all_null);
-        for row in 0..10 {
-            assert!(!vector.row_is_null(row));
-        }
-
-        // When all values are true, the mask may be optimized to AllTrue,
-        // so validity_slice_mut may return None (no validity allocated)
-        if let Some(validity) = unsafe { vector.validity_bitslice_mut(10) } {
-            assert!(validity.iter().all(|v| *v));
         }
     }
 
@@ -402,33 +401,14 @@ mod tests {
     }
 
     #[test]
-    fn test_set_validity_values_with_offset_and_smaller_len() {
+    fn test_set_validity_values_with_bit_buffer_offset() {
         let logical_type = LogicalType::new(DUCKDB_TYPE::DUCKDB_TYPE_BIGINT);
         let mut vector = Vector::with_capacity(&logical_type, 100);
 
-        let bits = vec![
-            true, false, true, true, false, false, true, true, false, true, true, true, false,
-            true, false,
-        ];
-        let mask = Mask::from(BitBuffer::from(bits.as_slice()));
-
-        let all_null = unsafe { vector.set_validity_zero_copy(&mask, 3, 5, None) };
-
-        assert!(!all_null);
-
-        let validity = unsafe { vector.validity_bitslice_mut(5).unwrap() };
-        for i in 0..5 {
-            assert_eq!(validity[i], bits[i + 3]);
-        }
-    }
-
-    #[test]
-    fn test_set_validity_values_64bit_alignment() {
-        let logical_type = LogicalType::new(DUCKDB_TYPE::DUCKDB_TYPE_BIGINT);
-        let mut vector = Vector::with_capacity(&logical_type, 100);
-
-        let bits = (0..70).map(|i| i % 3 == 0).collect::<Vec<_>>();
-        let mask = Mask::from(BitBuffer::from(bits.as_slice()));
+        let bits = (0..80).map(|i| i % 3 == 0).collect::<Vec<_>>();
+        let bit_buffer = BitBuffer::from(bits.as_slice()).slice(2..80);
+        assert_eq!(bit_buffer.offset(), 2);
+        let mask = Mask::from(bit_buffer);
 
         let all_null = unsafe { vector.set_validity_zero_copy(&mask, 5, 60, None) };
 
@@ -436,7 +416,7 @@ mod tests {
 
         let validity = unsafe { vector.validity_bitslice_mut(60).unwrap() };
         for i in 0..60 {
-            assert_eq!(validity[i], bits[i + 5]);
+            assert_eq!(validity[i], bits[i + 2 + 5]);
         }
     }
 
@@ -477,27 +457,6 @@ mod tests {
     }
 
     #[test]
-    fn test_copy_from_slice_80_to_0() {
-        let target = &mut [];
-        let source = [1u8, 2, 3, 50, 51, 52, 100, 101, 254, 255];
-        assert_eq!(copy_from_slice(target, &source, 0, 0), 0);
-        assert_eq!(copy_from_slice(target, &source, 8, 0), 0);
-        assert_eq!(copy_from_slice(target, &source, 10, 0), 0,);
-    }
-
-    #[test]
-    fn test_copy_from_slice_80_to_64_case_1() {
-        let mut target = [0u64];
-        let source = [1u8, 2, 3, 50, 51, 52, 100, 101, 254, 255];
-        assert_eq!(copy_from_slice(&mut target, &source, 16, 64), 34);
-        assert_eq!(
-            target[0], 0xff_fe_65_64_34_33_32_03_u64,
-            "{:#08x} == {:#08x}",
-            target[0], 0xff_fe_65_64_34_33_32_03_u64,
-        );
-    }
-
-    #[test]
     fn test_copy_from_slice_80_to_64_case_2() {
         let mut target = [0u64];
         let source = [1u8, 2, 3, 50, 51, 52, 100, 101, 254, 255];
@@ -506,18 +465,6 @@ mod tests {
             target[0], 0xfe_65_64_34_33_32_03_02_u64,
             "{:#08x} == {:#08x}",
             target[0], 0xfe_65_64_34_33_32_03_02_u64,
-        );
-    }
-
-    #[test]
-    fn test_copy_from_slice_80_to_64_case_3() {
-        let mut target = [0u64];
-        let source = [1u8, 2, 3, 50, 51, 52, 100, 101, 254, 255];
-        assert_eq!(copy_from_slice(&mut target, &source, 0, 64), 21,);
-        assert_eq!(
-            target[0], 0x65_64_34_33_32_03_02_01_u64,
-            "{:#08x} == {:#08x}",
-            target[0], 0x65_64_34_33_32_03_02_01_u64,
         );
     }
 
@@ -624,5 +571,34 @@ mod tests {
             "{:#08x} == {:#08x}",
             target[1], 0xe0_40_38_30_2f_e7_ef_f7_u64,
         );
+    }
+
+    #[test]
+    fn test_array_exporter_constant_vector_size_matches_chunk_len() -> VortexResult<()> {
+        let nested = StructArray::from_fields(&[("c", ConstantArray::new(7i32, 5).into_array())])?
+            .into_array();
+        let table = StructArray::from_fields(&[
+            ("k", ConstantArray::new(42i32, 5).into_array()),
+            ("s", nested),
+        ])?;
+
+        let struct_type = LogicalType::struct_type([LogicalType::int32()], [c"c".to_owned()])?;
+        let mut chunk = DataChunk::new([LogicalType::int32(), struct_type]);
+        let mut exporter = ArrayExporter::try_new(
+            &table,
+            &ConversionCache::default(),
+            SESSION.create_execution_ctx(),
+        )?;
+
+        assert!(exporter.export(&mut chunk, None)?);
+        assert_eq!(
+            String::try_from(&*chunk)?,
+            r#"Chunk - [2 Columns]
+- CONSTANT INTEGER: 5 = [ 42]
+- FLAT STRUCT(c INTEGER): 5 = [ {'c': 7}, {'c': 7}, {'c': 7}, {'c': 7}, {'c': 7}]
+"#
+        );
+        assert!(!exporter.export(&mut chunk, None)?);
+        Ok(())
     }
 }

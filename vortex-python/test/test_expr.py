@@ -3,6 +3,7 @@
 
 """Coverage for the expression builders exposed by :mod:`vortex.expr`."""
 
+import datetime
 import pickle
 from collections.abc import Callable
 from typing import cast
@@ -88,6 +89,8 @@ BUILDERS: dict[str, Callable[[], Expr]] = {
     "in_list": lambda: ve.in_list(ve.column("age"), [25, 30]),
     "list_length": lambda: ve.list_length(ve.column("scores")),
     "list_sum": lambda: ve.list_sum(ve.column("scores")),
+    "change_time_unit": lambda: ve.change_time_unit(ve.column("ts"), "ms"),
+    "date_to_timestamp": lambda: ve.date_to_timestamp(ve.column("date"), "ms"),
     "list_sum_nans": lambda: ve.list_sum(ve.column("scores"), skip_nans=False),
     "case_when": lambda: ve.case_when([(ve.gt(ve.column("age"), 30), "old")], else_value="young"),
     "case_when_no_else": lambda: ve.case_when([(ve.gt(ve.column("age"), 30), "old")]),
@@ -121,6 +124,39 @@ def test_variant_get_paths() -> None:
 def test_variant_get_rejects_bad_path() -> None:
     with pytest.raises(TypeError):
         _ = ve.variant_get(ve.column("payload"), [1.5])  # ty: ignore[invalid-argument-type]
+
+
+def test_temporal_expressions_reject_unknown_options() -> None:
+    with pytest.raises(ValueError, match="unit"):
+        ve.date_to_timestamp(ve.column("date"), "fortnight")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="unit"):
+        ve.date_to_timestamp(ve.column("date"), "days")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="rounding"):
+        ve.change_time_unit(ve.column("ts"), "ms", rounding="nearest")  # ty: ignore[invalid-argument-type]
+
+
+def test_temporal_expression_execution() -> None:
+    dates = vx.array(pa.array([0, 1, None], type=pa.date32()))
+    timestamps = dates.apply(ve.date_to_timestamp(ve.root(), "ms")).to_arrow_array()
+    assert timestamps.type == pa.timestamp("ms")
+    assert timestamps.cast(pa.int64()).to_pylist() == [0, 86_400_000, None]
+
+    seconds = vx.array(pa.array([1, -2], type=pa.timestamp("s")))
+    milliseconds = seconds.apply(ve.change_time_unit(ve.root(), "ms", rounding="exact")).to_arrow_array()
+    assert milliseconds.type == pa.timestamp("ms")
+    assert milliseconds.cast(pa.int64()).to_pylist() == [1000, -2000]
+
+    nanoseconds = vx.array(pa.array([1_500_000_000, -1_500_000_000], type=pa.timestamp("ns")))
+    rounded = nanoseconds.apply(ve.change_time_unit(ve.root(), "s", rounding="floor")).to_arrow_array()
+    assert rounded.type == pa.timestamp("s")
+    assert rounded.cast(pa.int64()).to_pylist() == [1, -2]
+
+
+def test_temporal_literal_uses_scalar_conversion() -> None:
+    literal = ve.literal(vx.timestamp("ms"), datetime.date(1970, 1, 2))
+    timestamp = vx.array([0]).apply(literal).to_arrow_array()
+    assert timestamp.type == pa.timestamp("ms")
+    assert timestamp.cast(pa.int64()).to_pylist() == [86_400_000]
 
 
 def test_ext_storage_returns_expr() -> None:
@@ -307,8 +343,8 @@ def test_serialize_is_stable() -> None:
 @pytest.mark.parametrize("value", [1_705_320_000_000_000_123, None])
 @pytest.mark.parametrize(("target", "offset_seconds"), [("America/New_York", 18_000), ("+05:30", -19_800)])
 def test_replace_time_zone_constant(value, target, offset_seconds):
-    dtype = vx.timestamp("ns", nullable=value is None)
-    expression = ve.replace_time_zone(ve.literal(dtype, value), target)
+    timestamp = vx.array(pa.array([value], type=pa.timestamp("ns")))
+    expression = ve.replace_time_zone(ve.literal(timestamp.dtype, timestamp.scalar_at(0)), target)
     expected_value = None if value is None else value + offset_seconds * 1_000_000_000
     expected = pa.array([expected_value] * 3, type=pa.timestamp("ns", tz=target))
     actual = vx.array(pa.array([0, 1, 2])).apply(expression).to_arrow_array()

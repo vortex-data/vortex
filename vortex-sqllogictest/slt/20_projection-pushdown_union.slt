@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Check projection pushdowns with different sets of pre- and
+# post-filter column set
+
+query I
+COPY (SELECT 'ololo' AS id) TO '${TMP_FILE}';
+----
+1
+
+onlyif duckdb
+query I
+SELECT first(const) FROM (
+    SELECT id, 0 AS const FROM '${TMP_FILE}'
+    UNION ALL SELECT id, 0 AS const FROM '${TMP_FILE}'
+)
+GROUP BY id;
+----
+0
+
+query TI
+SELECT * FROM (
+    SELECT id, 0 AS const FROM '${TMP_FILE}'
+    UNION ALL SELECT id, 0 AS const FROM '${TMP_FILE}'
+)
+----
+ololo 0
+ololo 0
+
+onlyif duckdb
+query TI
+SELECT * FROM (
+    SELECT id, 0 AS const FROM '${TMP_FILE}'
+    UNION ALL SELECT 'd', 0 AS const
+)
+----
+ololo 0
+d 0
+
+onlyif datafusion
+query TI rowsort
+SELECT * FROM (
+    SELECT id, 0 AS const FROM '${TMP_FILE}'
+    UNION ALL SELECT '', 0 AS const
+);
+----
+(empty) 0
+ololo 0
+
+onlyif duckdb
+query I
+SELECT first(t) AS sales
+FROM (
+    SELECT id, 0 AS t FROM '${TMP_FILE}'
+    UNION ALL SELECT id, 0 AS t FROM '${TMP_FILE}'
+)
+GROUP BY id;
+----
+0

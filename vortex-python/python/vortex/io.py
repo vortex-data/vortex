@@ -5,7 +5,7 @@ from typing import Protocol, runtime_checkable
 
 from typing_extensions import Buffer
 
-from vortex._lib.io import VortexWriteOptions, read_url, write
+from vortex._lib.io import VortexWriteOptions, read_url, write, write_to
 
 
 @runtime_checkable
@@ -14,11 +14,11 @@ class ReadAt(Protocol):
     A positional byte source that Vortex reads from, for storage only reachable from Python.
 
     Pass one to :func:`vortex.open_readable`. Binary file objects (``open(path, "rb")``,
-    :class:`io.BytesIO`, fsspec and pyarrow files) are accepted too without implementing this
-    protocol, but their reads are serialized because each one has to ``seek`` first. Implement
-    :class:`ReadAt` when the underlying storage supports positional reads, such as :func:`os.pread`
-    or HTTP range requests, so that Vortex can issue many reads at once: up to 192 by default, set
-    with the ``concurrency`` argument of :func:`vortex.open_readable`.
+    :class:`io.BytesIO` and fsspec files) are accepted too without implementing this protocol, but
+    their reads are serialized because each one has to ``seek`` first; pyarrow files are read
+    positionally. Implement :class:`ReadAt` when the underlying storage supports positional reads,
+    such as :func:`os.pread` or HTTP range requests, so that Vortex can issue many reads at once: up
+    to 192 by default, set with the ``concurrency`` argument of :func:`vortex.open_readable`.
 
     Reads are called from Vortex worker threads, potentially many concurrently, so implementations
     must be safe for concurrent use. Releasing the GIL while waiting on IO lets those reads overlap.
@@ -102,4 +102,4 @@ class ReadBytesAt(Protocol):
         ...
 
 
-__all__ = ["read_url", "write", "ReadAt", "ReadBytesAt", "VortexWriteOptions"]
+__all__ = ["read_url", "write", "write_to", "ReadAt", "ReadBytesAt", "VortexWriteOptions"]

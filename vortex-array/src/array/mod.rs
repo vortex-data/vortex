@@ -17,23 +17,24 @@ use vortex_error::vortex_panic;
 use vortex_session::registry::Id;
 
 use crate::ExecutionCtx;
+use crate::block::BlockOp;
+use crate::block::BlockSource;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
 use crate::canonical::CanonicalKind;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::executor::ExecutionResult;
-use crate::executor::ExecutionStep;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
 
+mod data_ref;
+pub use data_ref::*;
 mod erased;
 pub use erased::*;
 
 mod plugin;
 pub use plugin::*;
-mod haystack;
-pub(crate) use haystack::ArrayHaystack;
 mod probe;
 pub use probe::*;
 
@@ -125,8 +126,8 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
     /// Returns the array as a reference to a generic [`Any`] trait object.
     fn as_any(&self) -> &dyn Any;
 
-    /// Returns the array as a mutable reference to a generic [`Any`] trait object.
-    fn as_any_mut(&mut self) -> &mut dyn Any;
+    /// Returns a copy of the array's vtable and data, erased.
+    fn array_data(&self) -> ArrayDataRef;
 
     /// Classifies the concrete vtable independently of its logical dtype or encoding ID.
     fn canonical_kind(&self) -> Option<CanonicalKind>;
@@ -196,38 +197,28 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
     /// Attempt to reduce the array to a simpler representation.
     fn reduce(&self, this: &ArrayRef) -> VortexResult<Option<ArrayRef>>;
 
-    /// Attempt to reduce the parent of this array.
-    fn reduce_parent(
+    /// See [`VTable::block_source`].
+    fn block_source(
         &self,
         this: &ArrayRef,
-        parent: &ArrayRef,
-        child_idx: usize,
-    ) -> VortexResult<Option<ArrayRef>>;
-
-    /// Execute the array by taking a single encoding-specific execution step.
-    ///
-    /// This is the checked entry point. If the encoding reports
-    /// [`ExecutionStep::Done`](ExecutionStep::Done), implementations must validate that the
-    /// returned array preserves this array's logical `len` and `dtype`, and must transfer this
-    /// array's statistics to the returned array.
-    fn execute(&self, this: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult>;
-
-    /// Execute the array by taking a single encoding-specific execution step without applying
-    /// `Done`-result postconditions.
-    ///
-    /// This exists for the iterative executor, which may call into `execute` on suspended
-    /// executor-private arrays whose slots temporarily contain `None`. In that mode the executor
-    /// itself is responsible for deciding when a `Done` result represents a real logical array,
-    /// enforcing any `len`/`dtype` invariants, and transferring statistics.
-    ///
-    /// # Safety
-    /// The `array` returned should have it's `DType` and len checked
-    /// (optionally it should have its stats propagated from `this`).
-    unsafe fn execute_unchecked(
-        &self,
-        this: ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ExecutionResult>;
+    ) -> VortexResult<Option<Box<dyn BlockSource>>>;
+
+    /// See [`VTable::block_op`].
+    fn block_op(
+        &self,
+        this: &ArrayRef,
+        slot_idx: usize,
+        child_dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockOp>>>;
+
+    /// The encoding's execute step, as a function taking the array by value.
+    ///
+    /// The executor calls it after this borrow of the array's data has ended: the step may drop
+    /// the last reference to the array, which must not happen while a reference into it is still
+    /// a live argument.
+    fn execute_fn(&self) -> ExecuteFn;
 
     /// Read the scalar at `index`, including its nullness, retaining nothing.
     ///
@@ -266,6 +257,36 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
     ) -> VortexResult<bool>;
 }
 
+/// An encoding's execute step: see [`DynArrayData::execute_fn`].
+pub(crate) type ExecuteFn = fn(ArrayRef, &mut ExecutionCtx) -> VortexResult<ExecutionResult>;
+
+/// Run `V`'s execute step on `this`, failing if it is not an array of `V`.
+///
+/// This is the step the session registers for `V`. An array can carry `V`'s id without being an
+/// array of `V`, such as a foreign array read without `V`'s plugin, which cannot execute either way.
+pub(crate) fn execute_registered<V: VTable>(
+    this: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ExecutionResult> {
+    vortex_ensure!(
+        this.is::<V>(),
+        "Cannot execute array with encoding '{}': it is not an array of the registered encoding",
+        this.encoding_id()
+    );
+    execute_encoding::<V>(this, ctx)
+}
+
+/// Run `V`'s execute step on `this`, which must be an array of `V`.
+pub(crate) fn execute_encoding<V: VTable>(
+    this: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ExecutionResult> {
+    let typed = Array::<V>::try_from_array_ref(this)
+        .map_err(|_| vortex_err!("Failed to downcast array for execute"))
+        .vortex_expect("Failed to downcast array for execute");
+    V::execute(typed, ctx)
+}
+
 /// Trait for converting a type into a Vortex [`ArrayRef`].
 pub trait IntoArray {
     /// Convert this value into the erased array handle used by generic APIs.
@@ -297,8 +318,8 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
         self
     }
 
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
+    fn array_data(&self) -> ArrayDataRef {
+        self.clone().erased()
     }
 
     fn validity(&self, this: &ArrayRef) -> VortexResult<Validity> {
@@ -470,72 +491,30 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
         Ok(Some(reduced))
     }
 
-    fn reduce_parent(
+    fn block_source(
         &self,
         this: &ArrayRef,
-        parent: &ArrayRef,
-        child_idx: usize,
-    ) -> VortexResult<Option<ArrayRef>> {
-        let view = unsafe { ArrayView::new_unchecked(this, &self.data) };
-        let Some(reduced) = V::reduce_parent(view, parent, child_idx)? else {
-            return Ok(None);
-        };
-
-        vortex_ensure_eq!(
-            reduced.len(),
-            parent.len(),
-            "Reduced array length mismatch from {} to {}",
-            parent.encoding_id(),
-            reduced.encoding_id()
-        );
-        vortex_ensure_eq!(
-            reduced.dtype(),
-            parent.dtype(),
-            "Reduced array dtype mismatch from {} to {}",
-            parent.encoding_id(),
-            reduced.encoding_id()
-        );
-
-        Ok(Some(reduced))
-    }
-
-    fn execute(&self, this: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
-        let len = this.len();
-        let dtype = this.dtype().clone();
-        let stats = this.statistics().share_existing();
-        let result = unsafe { self.execute_unchecked(this, ctx)? };
-
-        if matches!(result.step(), ExecutionStep::Done) {
-            if cfg!(debug_assertions) {
-                vortex_ensure_eq!(
-                    result.array().len(),
-                    len,
-                    "Result length mismatch for {:?}",
-                    self.vtable
-                );
-                vortex_ensure_eq!(
-                    result.array().dtype(),
-                    &dtype,
-                    "Executed canonical dtype mismatch for {:?}",
-                    self.vtable
-                );
-            }
-
-            result.array().statistics().transfer_from(&stats);
-        }
-
-        Ok(result)
-    }
-
-    unsafe fn execute_unchecked(
-        &self,
-        this: ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ExecutionResult> {
-        let typed = Array::<V>::try_from_array_ref(this)
-            .map_err(|_| vortex_err!("Failed to downcast array for execute"))
-            .vortex_expect("Failed to downcast array for execute");
-        V::execute(typed, ctx)
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        // SAFETY: this adapter belongs to the ArrayData<V> stored in `this`.
+        let view = unsafe { ArrayView::new_unchecked(this, &self.data) };
+        V::block_source(view, ctx)
+    }
+
+    fn block_op(
+        &self,
+        this: &ArrayRef,
+        slot_idx: usize,
+        child_dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockOp>>> {
+        // SAFETY: this adapter belongs to the ArrayData<V> stored in `this`.
+        let view = unsafe { ArrayView::new_unchecked(this, &self.data) };
+        V::block_op(view, slot_idx, child_dtype, ctx)
+    }
+
+    fn execute_fn(&self) -> ExecuteFn {
+        execute_encoding::<V>
     }
 
     fn probe_scalar_once(

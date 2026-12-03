@@ -4,36 +4,47 @@
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
+use super::select::select_codes;
 use super::slice::inherit_selection_stats;
 use super::slice::slice_constant_code;
 use crate::ArrayRef;
-use crate::IntoArray;
+use crate::ExecutionCtx;
 use crate::array::ArrayView;
 use crate::arrays::Constant;
 use crate::arrays::Dict;
-use crate::arrays::DictArray;
 use crate::arrays::dict::DictArraySlotsExt;
+use crate::arrays::filter::FilterKernel;
 use crate::arrays::filter::FilterReduce;
 
 impl FilterReduce for Dict {
     fn filter(array: ArrayView<'_, Dict>, mask: &Mask) -> VortexResult<Option<ArrayRef>> {
-        if let Some(code) = array.codes().as_opt::<Constant>() {
-            return slice_constant_code(array, code.scalar(), mask.true_count());
-        }
-
-        let codes = array.codes().filter(mask.clone())?;
-        if let Some(code) = codes.as_opt::<Constant>() {
-            return slice_constant_code(array, code.scalar(), codes.len());
-        }
-        inherit_selection_stats(array.codes(), &codes);
-
-        // SAFETY: Selection preserves the integer code type and non-null code bounds, so every code
-        // indexes the unchanged values. `new_unchecked` resets `all_values_referenced` because
-        // selection can remove a value's last reference.
-        let filtered = unsafe { DictArray::new_unchecked(codes, array.values().clone()) };
-
-        Ok(Some(filtered.into_array()))
+        filter_dict(array, mask, None)
     }
+}
+
+impl FilterKernel for Dict {
+    fn filter(
+        array: ArrayView<'_, Dict>,
+        mask: &Mask,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        filter_dict(array, mask, Some(ctx))
+    }
+}
+
+fn filter_dict(
+    array: ArrayView<'_, Dict>,
+    mask: &Mask,
+    ctx: Option<&mut ExecutionCtx>,
+) -> VortexResult<Option<ArrayRef>> {
+    if let Some(code) = array.codes().as_opt::<Constant>() {
+        return slice_constant_code(array, code.scalar(), mask.true_count());
+    }
+
+    let codes = array.codes().filter(mask.clone())?;
+    inherit_selection_stats(array.codes(), &codes);
+
+    select_codes(array, codes, ctx)
 }
 
 #[cfg(test)]
@@ -53,10 +64,11 @@ mod tests {
     use crate::arrays::PrimitiveArray;
     use crate::arrays::dict::DictArraySlotsExt;
     use crate::assert_arrays_eq;
-    use crate::expr::stats::Precision;
-    use crate::expr::stats::Stat;
-    use crate::expr::stats::StatsProviderExt;
+    use crate::optimizer::ArrayOptimizer;
     use crate::scalar::ScalarValue;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
+    use crate::stats::StatsProviderExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -67,7 +79,9 @@ mod tests {
             ConstantArray::new(1u8, 5).into_array(),
             buffer![10i32, 20, 30].into_array(),
         );
-        let filtered = dict.filter(Mask::from_iter([true, false, true, true, false]))?;
+        let filtered = dict
+            .filter(Mask::from_iter([true, false, true, true, false]))?
+            .optimize_ctx(&SESSION)?;
 
         let filtered_dict = filtered.as_::<Dict>();
         assert_arrays_eq!(
@@ -94,7 +108,9 @@ mod tests {
             .set(Stat::IsConstant, Precision::exact(ScalarValue::Bool(false)));
         let dict = DictArray::new(codes, buffer![10i32, 20, 30].into_array());
 
-        let filtered = dict.filter(Mask::from_iter([true, false, true, true]))?;
+        let filtered = dict
+            .filter(Mask::from_iter([true, false, true, true]))?
+            .optimize_ctx(&SESSION)?;
 
         let filtered_codes = filtered.as_::<Dict>().codes().clone();
         assert_eq!(

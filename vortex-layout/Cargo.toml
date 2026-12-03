@@ -20,6 +20,7 @@ all-features = true
 arcref = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
+async-channel = { workspace = true }
 async-lock = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
@@ -27,7 +28,6 @@ bit-vec = { workspace = true }
 flatbuffers = { workspace = true }
 futures = { workspace = true, features = ["alloc", "async-await", "executor"] }
 itertools = { workspace = true }
-kanal = { workspace = true }
 moka = { workspace = true, features = ["future"] }
 once_cell = { workspace = true, features = ["parking_lot"] }
 parking_lot = { workspace = true }
@@ -36,7 +36,6 @@ pin-project-lite = { workspace = true }
 prost = { workspace = true }
 roaring = { workspace = true }
 rustc-hash = { workspace = true }
-sketches-ddsketch = { workspace = true }
 smallvec = { workspace = true }
 termtree = { workspace = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
@@ -46,8 +45,10 @@ vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-btrblocks = { workspace = true }
 vortex-buffer = { workspace = true }
+vortex-decimal-byte-parts = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
+vortex-functions = { workspace = true }
 vortex-io = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-metrics = { workspace = true }
@@ -79,6 +80,8 @@ vortex-buffer = { workspace = true }
 vortex-edition = { workspace = true }
 vortex-file = { path = "../vortex-file" }
 vortex-io = { path = "../vortex-io", features = ["tokio", "object_store"] }
+vortex-temporal = { workspace = true }
+vortex-zstd = { workspace = true }
 
 [features]
 default = ["wasm-bindgen"]
@@ -107,6 +110,16 @@ harness = false
 [[bench]]
 name = "pipeline_scan"
 harness = false
+
+[[bench]]
+name = "list_read"
+harness = false
+required-features = ["_test-harness"]
+
+[[bench]]
+name = "flat_filter"
+harness = false
+required-features = ["_test-harness"]
 
 [lints]
 workspace = true

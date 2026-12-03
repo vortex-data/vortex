@@ -14,6 +14,7 @@ use std::fmt::Formatter;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use self::bool::check_bool_sorted;
@@ -39,10 +40,10 @@ use crate::dtype::DType;
 use crate::dtype::FieldNames;
 use crate::dtype::Nullability;
 use crate::dtype::StructFields;
-use crate::expr::stats::Precision;
-use crate::expr::stats::Stat;
-use crate::expr::stats::StatsProviderExt;
 use crate::scalar::Scalar;
+use crate::stats::Precision;
+use crate::stats::Stat;
+use crate::stats::StatsProviderExt;
 
 /// Options for the `is_sorted` aggregate function.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -252,12 +253,25 @@ impl AggregateFnVTable for IsSorted {
         *ID
     }
 
-    fn serialize(&self, _options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
-        vortex_bail!("IsSorted is not yet serializable");
+    fn serialize(&self, options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
+        Ok(Some(vec![u8::from(options.strict)]))
+    }
+
+    fn deserialize(
+        &self,
+        metadata: &[u8],
+        _session: &VortexSession,
+    ) -> VortexResult<Self::Options> {
+        match metadata {
+            [0] => Ok(IsSortedOptions { strict: false }),
+            [1] => Ok(IsSortedOptions { strict: true }),
+            _ => vortex_bail!("Invalid IsSorted options: expected a single boolean byte"),
+        }
     }
 
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
         match input_dtype {
+            DType::FixedSizeBinary(..) => None,
             DType::FixedSizeList(..) if is_fixed_size_bytes(input_dtype) => {
                 Some(DType::Bool(Nullability::NonNullable))
             }
@@ -279,6 +293,7 @@ impl AggregateFnVTable for IsSorted {
 
     fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
         match input_dtype {
+            DType::FixedSizeBinary(..) => None,
             DType::FixedSizeList(..) if is_fixed_size_bytes(input_dtype) => {
                 Some(make_is_sorted_partial_dtype(input_dtype))
             }
@@ -556,7 +571,10 @@ impl AggregateFnVTable for IsSorted {
         _args: AggregateArgs<'_, Self::Options>,
         partials: ArrayRef,
     ) -> VortexResult<ArrayRef> {
-        partials.get_item(NAMES.get(0).vortex_expect("out of bounds").clone())
+        // A null partial is the empty state of an empty or null group, which is vacuously sorted.
+        partials
+            .get_item(NAMES.get(0).vortex_expect("out of bounds").clone())?
+            .fill_null(true)
     }
 
     fn finalize_scalar(
@@ -612,6 +630,8 @@ mod tests {
     use crate::aggregate_fn::AggregateDTypes;
     use crate::aggregate_fn::AggregateFnVTable;
     use crate::aggregate_fn::DynAccumulator;
+    use crate::aggregate_fn::DynGroupedAccumulator;
+    use crate::aggregate_fn::GroupedAccumulator;
     use crate::aggregate_fn::fns::is_sorted::IsSorted;
     use crate::aggregate_fn::fns::is_sorted::IsSortedOptions;
     use crate::aggregate_fn::fns::is_sorted::IsSortedPartial;
@@ -622,16 +642,18 @@ mod tests {
     use crate::arrays::ConstantArray;
     use crate::arrays::DecimalArray;
     use crate::arrays::DictArray;
+    use crate::arrays::ListViewArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::VarBinViewArray;
     use crate::arrays::runend::RunEnd;
+    use crate::assert_arrays_eq;
     use crate::dtype::DType;
     use crate::dtype::DecimalDType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
-    use crate::expr::stats::Precision;
-    use crate::expr::stats::Stat;
     use crate::scalar::Scalar;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -761,8 +783,8 @@ mod tests {
         let sorted = buffer![i100, i200, i200];
         let unsorted = buffer![i200, i100, i200];
 
-        let sorted_array = DecimalArray::new(sorted, dtype, Validity::NonNullable);
-        let unsorted_array = DecimalArray::new(unsorted, dtype, Validity::NonNullable);
+        let sorted_array = DecimalArray::new(sorted, dtype, Validity::NonNullable, &mut ctx);
+        let unsorted_array = DecimalArray::new(unsorted, dtype, Validity::NonNullable, &mut ctx);
 
         assert!(is_sorted(&sorted_array.into_array(), &mut ctx)?);
         assert!(!is_sorted(&unsorted_array.into_array(), &mut ctx)?);
@@ -783,8 +805,9 @@ mod tests {
 
         let dtype = DecimalDType::new(19, 2);
 
-        let strict_sorted_array = DecimalArray::new(strict_sorted, dtype, Validity::NonNullable);
-        let sorted_array = DecimalArray::new(sorted, dtype, Validity::NonNullable);
+        let strict_sorted_array =
+            DecimalArray::new(strict_sorted, dtype, Validity::NonNullable, &mut ctx);
+        let sorted_array = DecimalArray::new(sorted, dtype, Validity::NonNullable, &mut ctx);
 
         assert!(is_strict_sorted(
             &strict_sorted_array.into_array(),
@@ -861,7 +884,7 @@ mod tests {
     #[case::primitive(PrimitiveArray::from_option_iter([None::<i32>]).into_array())]
     #[case::bool(BoolArray::from_iter([None::<bool>]).into_array())]
     #[case::decimal(
-        DecimalArray::new(buffer![0i128], DecimalDType::new(19, 2), Validity::AllInvalid).into_array()
+        DecimalArray::new(buffer![0i128], DecimalDType::new(19, 2), Validity::AllInvalid, &mut SESSION.create_execution_ctx()).into_array()
     )]
     #[case::string(VarBinViewArray::from_iter_nullable_str([None::<&str>]).into_array())]
     #[case::constant(ConstantArray::new(Scalar::null_native::<i32>(), 1).into_array())]
@@ -928,6 +951,73 @@ mod tests {
             assert_eq!(is_strict_sorted(&array, &mut ctx)?, expected);
         }
 
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::non_strict(false, [true, false, true, true,  true])]
+    #[case::strict(    true,  [true, false, true, false, true])]
+    fn grouped_is_sorted(#[case] strict: bool, #[case] expected: [bool; 5]) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements =
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2), Some(3), Some(1), None, None])
+                .into_array();
+        let dtype = elements.dtype().clone();
+
+        // The groups are `[1, 2, 3]`, `[3, 1]`, `[]`, `[null, null]`, and a null group.
+        let groups = ListViewArray::try_new(
+            elements,
+            buffer![0i32, 2, 0, 4, 0].into_array(),
+            buffer![3i32, 2, 0, 2, 0].into_array(),
+            Validity::from_iter([true, true, true, true, false]),
+            &mut ctx,
+        )?
+        .into_array();
+
+        let mut acc = GroupedAccumulator::try_new(IsSorted, IsSortedOptions { strict }, dtype)?;
+        acc.accumulate_list(&groups, &mut ctx)?;
+
+        assert_arrays_eq!(acc.finish()?, BoolArray::from_iter(expected), &mut ctx);
+        Ok(())
+    }
+
+    /// A bool array must agree with the equivalent integer array: nulls sort first, so a null
+    /// after a valid value is unsorted.
+    #[rstest]
+    #[case::null_between_values([Some(false), None, Some(true)])]
+    #[case::null_first([None, Some(false), Some(true)])]
+    #[case::null_last([Some(false), Some(true), None])]
+    fn bool_nulls_sort_first_like_primitive(#[case] values: [Option<bool>; 3]) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let bools = BoolArray::from_iter(values).into_array();
+        let ints = PrimitiveArray::from_option_iter(values.map(|v| v.map(i32::from))).into_array();
+
+        let expected = values[1..].iter().all(|v| v.is_some());
+        assert_eq!(is_sorted(&ints, &mut ctx)?, expected);
+        assert_eq!(is_sorted(&bools, &mut ctx)?, expected);
+        assert_eq!(
+            is_strict_sorted(&bools, &mut ctx)?,
+            is_strict_sorted(&ints, &mut ctx)?
+        );
+        Ok(())
+    }
+
+    /// Splitting a bool array into chunks must not change the non-strict verdict.
+    #[test]
+    fn bool_valid_then_null_matches_chunked() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let flat = BoolArray::from_iter([Some(true), None]).into_array();
+        let chunked = ChunkedArray::try_new(
+            vec![
+                BoolArray::from_iter([Some(true)]).into_array(),
+                BoolArray::from_iter([None::<bool>]).into_array(),
+            ],
+            flat.dtype().clone(),
+        )?
+        .into_array();
+
+        assert!(!is_sorted(&flat, &mut ctx)?);
+        assert!(!is_sorted(&chunked, &mut ctx)?);
         Ok(())
     }
 }
