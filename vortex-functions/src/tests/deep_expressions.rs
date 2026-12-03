@@ -5,13 +5,20 @@
 
 use std::thread;
 
+use vortex_array::IntoArray;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
+use vortex_expr::and;
 use vortex_expr::gt;
 use vortex_expr::lit;
 use vortex_expr::root;
@@ -19,6 +26,7 @@ use vortex_expr::traversal::NodeExt;
 use vortex_expr::traversal::Transformed;
 use vortex_expr::traversal::TraversalOrder;
 use vortex_expr::traversal::pre_order_visit_down;
+use vortex_session::VortexSession;
 
 use crate::case_when::CaseWhen;
 use crate::expr::case_when;
@@ -83,6 +91,33 @@ fn deep_expression_walks_within_a_small_stack() {
         })?;
         assert!(rewritten.changed);
         assert!(rewritten.value.contains::<CaseWhen>()?);
+        Ok(())
+    });
+}
+
+#[test]
+fn deep_expression_applies_within_a_small_stack() {
+    run_on_small_stack("apply", || {
+        let expr = deep_case_when_chain(DEEP);
+        let array = PrimitiveArray::from_iter([0i32, 1, 2]).into_array();
+        let applied = array.apply(&expr)?;
+        assert_eq!(applied.len(), 3);
+        Ok(())
+    });
+}
+
+#[test]
+fn deep_and_chain_executes_within_a_small_stack() {
+    run_on_small_stack("execute", || {
+        let mut expr = root();
+        for _ in 0..DEEP {
+            expr = and(expr, root());
+        }
+
+        let array = BoolArray::from_iter([true, false, true]).into_array();
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let result = array.apply(&expr)?.execute::<BoolArray>(&mut ctx)?;
+        assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
         Ok(())
     });
 }
