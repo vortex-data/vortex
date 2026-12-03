@@ -1016,7 +1016,11 @@ mod tests {
             .repartitioned(3, 0, None, &result)?
             .ok_or_else(|| anyhow::anyhow!("expected repeated repartitioning"))?;
         for result in [&result, &repeated] {
-            let files: Vec<_> = result.file_groups.iter().flat_map(FileGroup::iter).collect();
+            let files: Vec<_> = result
+                .file_groups
+                .iter()
+                .flat_map(FileGroup::iter)
+                .collect();
             assert!(files.iter().all(|file| file.path().as_ref() != "excluded"));
             for name in ["included", "inexact", "null", "wrong-type", "unknown"] {
                 let mut ranges: Vec<_> = files
