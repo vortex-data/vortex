@@ -5,7 +5,6 @@ use std::error::Error;
 use std::io::Error as IoError;
 use std::sync::Arc;
 
-use arrow_array::RecordBatchReader;
 use arrow_array::ffi_stream::RecordBatchStreamReader;
 use arrow_schema::Schema;
 use pyo3::exceptions::PyIndexError;
@@ -24,7 +23,6 @@ use vortex::array::iter::ArrayIteratorExt;
 use vortex::buffer::Buffer;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::dtype::DType;
-use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
@@ -39,6 +37,8 @@ use vortex_arrow::ArrowSessionExt;
 
 use crate::arrays::PyArray;
 use crate::arrays::PyArrayRef;
+use crate::arrays::from_arrow::import_record_batches;
+use crate::arrays::from_arrow::schema_has_ordered_dictionary;
 use crate::arrow::FromPyArrow;
 use crate::classes::record_batch_reader_class;
 use crate::classes::table_class;
@@ -580,10 +580,11 @@ enum WriteInput<'py> {
     PyIter(Bound<'py, PyArrayIterator>),
     Array(ArrayRef),
     Arrow(Bound<'py, PyAny>, DType),
+    Iter(Box<dyn ArrayIterator + Send>),
 }
 
 impl<'py> WriteInput<'py> {
-    fn validate(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+    fn validate(ob: &Bound<'py, PyAny>) -> PyVortexResult<Self> {
         if let Ok(py_iter) = ob.cast::<PyArrayIterator>() {
             py_iter.get().check_not_reentrant()?;
             return Ok(Self::PyIter(py_iter.clone()));
@@ -597,9 +598,13 @@ impl<'py> WriteInput<'py> {
         let pa_table = table_class(py)?;
         let pa_record_batch_reader = record_batch_reader_class(py)?;
         if ob.is_instance(pa_table)? || ob.is_instance(pa_record_batch_reader)? {
-            // Validate the Arrow schema without exporting or consuming the stream yet.
             let schema_obj = ob.getattr(intern!(py, "schema"))?;
             let schema = Schema::from_pyarrow(&schema_obj.as_borrowed())?;
+            if schema_has_ordered_dictionary(&schema) {
+                // An ordered dictionary's variants only live in its batches, so read the first
+                // batch here to infer the dtype before opening or truncating the output file.
+                return Ok(Self::Iter(arrow_stream_to_iterator(&ob.as_borrowed())?));
+            }
             let dtype = session()
                 .arrow()
                 .from_arrow_schema(&schema)
@@ -609,7 +614,8 @@ impl<'py> WriteInput<'py> {
 
         Err(PyTypeError::new_err(
             "Expected an object that can be converted to an ArrayIterator (PyArrayIterator, PyArray, or PyArrow object with streaming support)",
-        ))
+        )
+        .into())
     }
 
     fn dtype(&self) -> &DType {
@@ -617,10 +623,11 @@ impl<'py> WriteInput<'py> {
             Self::PyIter(py_iter) => py_iter.get().dtype(),
             Self::Array(array) => array.dtype(),
             Self::Arrow(_, dtype) => dtype,
+            Self::Iter(iter) => iter.dtype(),
         }
     }
 
-    fn into_array_iter(self, py: Python<'py>) -> PyResult<Box<dyn ArrayIterator + Send>> {
+    fn into_array_iter(self, py: Python<'py>) -> PyVortexResult<Box<dyn ArrayIterator + Send>> {
         match self {
             Self::PyIter(py_iter) => {
                 let py_iter = py_iter.get();
@@ -635,6 +642,7 @@ impl<'py> WriteInput<'py> {
             }
             Self::Array(array) => Ok(Box::new(array.to_array_iterator())),
             Self::Arrow(ob, _) => arrow_stream_to_iterator(&ob.as_borrowed()),
+            Self::Iter(iter) => Ok(iter),
         }
     }
 }
@@ -642,22 +650,9 @@ impl<'py> WriteInput<'py> {
 /// Convert a validated PyArrow table or reader to a Vortex ArrayIterator using Arrow FFI streams.
 fn arrow_stream_to_iterator(
     ob: &Borrowed<'_, '_, PyAny>,
-) -> PyResult<Box<dyn ArrayIterator + Send>> {
-    // Convert to Arrow stream using FFI
+) -> PyVortexResult<Box<dyn ArrayIterator + Send>> {
     let arrow_stream = RecordBatchStreamReader::from_pyarrow(ob)?;
-    let dtype = session()
-        .arrow()
-        .from_arrow_schema(arrow_stream.schema().as_ref())
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-
-    // Convert Arrow RecordBatch stream to Vortex ArrayIterator
-    let vortex_iter = arrow_stream
-        .into_iter()
-        .map(|batch_result| -> VortexResult<ArrayRef> {
-            let batch = batch_result.map_err(VortexError::from)?;
-            let schema = batch.schema();
-            session().arrow().from_arrow_record_batch(batch, &schema)
-        });
+    let (dtype, vortex_iter) = import_record_batches(arrow_stream)?;
 
     Ok(Box::new(ArrayIteratorAdapter::new(dtype, vortex_iter)))
 }

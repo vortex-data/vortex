@@ -255,10 +255,10 @@ impl ArrowExport {
                 let default_field = session()
                     .arrow()
                     .default_arrow_export_field(array.dtype())?;
-                default_field
-                    .extension_type_name()
-                    .is_some()
-                    .then_some(default_field)
+                // An enum exports as an ordered dictionary, which has no extension name.
+                (default_field.extension_type_name().is_some()
+                    || default_field.dict_is_ordered() == Some(true))
+                .then_some(default_field)
             }
             None => None,
         };

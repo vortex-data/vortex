@@ -11,6 +11,7 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
+import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pytest
@@ -623,29 +624,99 @@ def test_to_polars_with_predicate_vortex_rejects(tmp_path, predicate):
     assert_frame_equal(actual, expected)
 
 
-_POLARS_ENUM = pl.Series("e", ["d", "a", "d"], dtype=pl.Enum(["d", "c", "b", "a"])).to_arrow()
-
-
-@pytest.mark.parametrize(
-    "column",
-    [
-        pytest.param(
-            _POLARS_ENUM,
-            marks=pytest.mark.skipif(
-                not isinstance(_POLARS_ENUM.type, pa.DictionaryType) or not _POLARS_ENUM.type.ordered,
-                reason="Polars before 2.x exports Enum as an unordered Arrow dictionary",
-            ),
-            id="polars_enum",
-        ),
-        pytest.param(
-            pa.array(["d", "a", "d"]).dictionary_encode().cast(pa.dictionary(pa.int32(), pa.string(), ordered=True)),
-            id="ordered_dictionary",
-        ),
-    ],
+# `vortex.enum`, which keeps the order of a Polars `Enum`, is in the unstable edition.
+UNSTABLE_EDITION = "unstable2026.10.0"
+ENUM = pl.Enum(["d", "c", "b", "a"])
+_POLARS_ENUM_ARROW_TYPE = pl.Series("e", ["d"], dtype=ENUM).to_arrow().type
+_NEEDS_ORDERED_POLARS_ENUM = pytest.mark.skipif(
+    not isinstance(_POLARS_ENUM_ARROW_TYPE, pa.DictionaryType) or not _POLARS_ENUM_ARROW_TYPE.ordered,
+    reason="Polars before 2.x exports Enum as an unordered Arrow dictionary",
 )
-def test_write_ordered_dictionary_fails(tmp_path, column: pa.Array[Any]):
-    # An ordered dictionary imports as `vortex.enum` only from its dictionary data, which this
-    # write path doesn't read yet.
-    table = pa.table({"e": column})
-    with pytest.raises(ValueError, match="ordered dictionary"):
-        vx.io.write(table, str(tmp_path / "ordered.vortex"))
+
+
+def enum_frame() -> pl.DataFrame:
+    # "b" is an unused variant.
+    e = pl.Series("e", ["c", "a", None, "d", "a"], dtype=ENUM)
+    return pl.DataFrame([e]).with_columns(struct=pl.struct("e"), list=pl.concat_list("e"))
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_polars_enum_round_trip(tmp_path):
+    path = str(tmp_path / "enum.vortex")
+    frame = enum_frame()
+    vx.io.write(frame.to_arrow(), path, edition=UNSTABLE_EDITION)
+
+    lazy = vx.open(path).to_polars()
+    assert lazy.collect_schema() == frame.schema
+    assert_frame_equal(lazy.collect(), frame)
+    assert lazy.sort("e", nulls_last=True).collect()["e"].to_list() == ["d", "c", "a", "a", None]
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_polars_enum_in_map_round_trip(tmp_path):
+    path = str(tmp_path / "map.vortex")
+    items = pl.Series(["b", "a"], dtype=pl.Enum(["b", "a"])).to_arrow()
+    column = pa.MapArray.from_arrays(pa.array([0, 1, 2]), pa.array(["k1", "k2"]), items)
+    vx.io.write(pa.table({"m": column}), path, edition=UNSTABLE_EDITION)
+
+    frame = vx.open(path).to_polars().collect()
+    assert frame.schema["m"] == pl.Map(pl.String, pl.Enum(["b", "a"]))
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_enum_array_exports_ordered_dictionary():
+    column = pl.Series(["b", "a"], dtype=pl.Enum(["b", "a", "c"])).to_arrow()
+    exported = vx.array(column).to_arrow_array()
+    assert isinstance(exported, pa.DictionaryArray)
+    assert exported.type.ordered
+    assert exported.dictionary.to_pylist() == ["b", "a", "c"]
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_enum_predicate_is_evaluated_by_polars(tmp_path):
+    path = str(tmp_path / "enum.vortex")
+    frame = enum_frame()
+    vx.io.write(frame.to_arrow(), path, edition=UNSTABLE_EDITION)
+    file = vx.open(path)
+
+    # Vortex cannot compare an enum with a string yet.
+    predicate = pl.col("e") == "a"
+    scope = vx.ArrayIterator.from_iter(file.dtype, iter([])).read_all()
+    pushed, residual = decompose_predicate(predicate, scope)
+    assert pushed is None
+    assert residual is not None and residual.meta.eq(predicate)
+    assert_frame_equal(file.to_polars().filter(predicate).collect(), frame.filter(predicate))
+
+
+def test_pandas_ordered_categorical_round_trip(tmp_path):
+    path = str(tmp_path / "categorical.vortex")
+    column = pd.Categorical(["z", None, "x"], categories=["z", "y", "x"], ordered=True)
+    vx.io.write(pa.table({"c": pa.array(column)}), path, edition=UNSTABLE_EDITION)
+
+    actual = vx.open(path).to_arrow().read_all().to_pandas()["c"]
+    pd.testing.assert_series_equal(actual, pd.Series(column, name="c"))
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_write_enum_needs_unstable_edition(tmp_path):
+    path = tmp_path / "enum.vortex"
+    with pytest.raises(RuntimeError, match="vortex.enum not permitted by enabled editions"):
+        vx.io.write(enum_frame().to_arrow(), str(path))
+    assert not path.exists()
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_write_empty_enum_fails(tmp_path):
+    # The variants of an ordered dictionary are in its batches, not its schema.
+    table = enum_frame().to_arrow().schema.empty_table()
+    with pytest.raises(ValueError, match="variants are only known from the dictionary values"):
+        vx.io.write(table, str(tmp_path / "enum.vortex"), edition=UNSTABLE_EDITION)
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_write_enum_batches_with_different_variants_fails(tmp_path):
+    first = pa.table({"e": pl.Series(["d"], dtype=pl.Enum(["d", "c"])).to_arrow()})
+    second = pa.table({"e": pl.Series(["c"], dtype=pl.Enum(["c", "d"])).to_arrow()})
+    reader = pa.RecordBatchReader.from_batches(first.schema, [*first.to_batches(), *second.to_batches()])
+    with pytest.raises(RuntimeError, match="same dictionary values in every batch"):
+        vx.io.write(reader, str(tmp_path / "enum.vortex"), edition=UNSTABLE_EDITION)

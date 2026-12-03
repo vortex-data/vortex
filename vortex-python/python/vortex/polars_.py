@@ -18,21 +18,30 @@ import vortex.expr as ve
 from ._lib import dtype as _dtype
 from ._lib import expr as _expr
 from ._lib.arrays import Array
-from .arrays import array
+from ._lib.iter import ArrayIterator
+
+# The field metadata from which Polars builds a `pl.Enum`. Polars reads an ordered dictionary
+# without it as a `pl.Categorical`, which sorts its values by their text.
+_POLARS_ENUM_KEY = "_PL_ENUM_VALUES2"
 
 
 def lazy_frame(
-    schema: pa.Schema,
+    dtype: _dtype.DType,
     read: Callable[[list[str] | None, ve.Expr | None, int | None], pa.RecordBatchReader],
 ) -> pl.LazyFrame:
-    """A Polars LazyFrame over Vortex data, pushing column selection and predicates into ``read``.
+    """A Polars LazyFrame over Vortex data of ``dtype``, pushing column selection and predicates into
+    ``read``.
 
     ``read(columns, predicate, limit)`` returns the batches of ``columns`` whose rows pass
     ``predicate``. It may stop after ``limit`` rows or read past them: the frame trims the batches
     to the rows Polars asked for either way.
     """
-    # Type-checks translated predicates against the schema before scanning.
-    scope = array(schema.empty_table())
+    # Type-checks translated predicates against the dtype before scanning.
+    scope = ArrayIterator.from_iter(dtype, iter([])).read_all()
+    # Unlike the Arrow schema, an Arrow array holds the variants of each enum.
+    empty = scope.to_arrow_array(arrow_type=dtype.to_arrow_type(), combine_chunks=True)
+    assert isinstance(empty, pa.StructArray)
+    empty = _with_polars_enums(pa.RecordBatch.from_struct_array(empty))
 
     def _io_source(
         with_columns: list[str] | None,
@@ -56,7 +65,7 @@ def lazy_frame(
         remaining = n_rows
         try:
             for batch in reader:
-                df = pl.DataFrame(batch)
+                df = pl.DataFrame(_with_polars_enums(batch))
                 if pl_predicate is not None:
                     df = df.filter(pl_predicate)
                 if remaining is not None:
@@ -72,15 +81,62 @@ def lazy_frame(
             raise pl.exceptions.ComputeError(str(e)) from e
 
         # Make sure we always yield at least one empty DataFrame
-        yield pl.DataFrame(
-            pa.RecordBatch.from_arrays(
-                [pa.array([], type=field.type) for field in reader.schema],
-                schema=reader.schema,
-            ),
-        )
+        yield pl.DataFrame(empty.select(reader.schema.names))
 
     # https://github.com/pola-rs/polars/pull/24125
-    return register_io_source(_io_source, schema=schema)  # ty: ignore[invalid-argument-type]
+    return register_io_source(_io_source, schema=empty.schema)  # ty: ignore[invalid-argument-type]
+
+
+def _with_polars_enums(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """``batch`` with the metadata that makes Polars read each ordered dictionary of strings in it,
+    at any depth, as a ``pl.Enum``.
+    """
+    schema = batch.schema
+    for i, column in enumerate(batch.columns):
+        schema = schema.set(i, _with_polars_enum(schema.field(i), column))
+    if schema.equals(batch.schema, check_metadata=True):
+        return batch
+    return pa.RecordBatch.from_arrays(batch.columns, schema=schema)
+
+
+def _with_polars_enum(field: pa.Field[Any], array: pa.Array[Any]) -> pa.Field[Any]:
+    """``field`` with the Polars enum metadata, taking the variants from ``array``, its data."""
+    arrow_type = field.type
+    if isinstance(arrow_type, pa.DictionaryType):
+        values_type = arrow_type.value_type
+        if not arrow_type.ordered or not (
+            pa.types.is_string(values_type)
+            or pa.types.is_large_string(values_type)
+            or pa.types.is_string_view(values_type)
+        ):
+            return field
+        assert isinstance(array, pa.DictionaryArray)
+        # Each variant is its UTF-8 byte length, a semicolon, and its bytes.
+        enum_values = b""
+        for variant in array.dictionary.to_pylist():
+            assert variant is not None
+            encoded = variant.encode()
+            enum_values += b"%d;%s" % (len(encoded), encoded)
+        return field.with_metadata({**(field.metadata or {}), _POLARS_ENUM_KEY: enum_values})
+    if isinstance(arrow_type, pa.StructType):
+        assert isinstance(array, pa.StructArray)
+        children = [_with_polars_enum(arrow_type.field(i), array.field(i)) for i in range(arrow_type.num_fields)]
+        return field.with_type(pa.struct(children))
+    if isinstance(arrow_type, pa.ListType | pa.LargeListType | pa.FixedSizeListType):
+        assert isinstance(array, pa.ListArray | pa.LargeListArray | pa.FixedSizeListArray)
+        child = _with_polars_enum(arrow_type.value_field, array.values)
+        if isinstance(arrow_type, pa.ListType):
+            return field.with_type(pa.list_(child))
+        if isinstance(arrow_type, pa.LargeListType):
+            return field.with_type(pa.large_list(child))
+        return field.with_type(pa.list_(child, arrow_type.list_size))
+    if isinstance(arrow_type, pa.MapType):
+        assert isinstance(array, pa.MapArray)
+        key = _with_polars_enum(arrow_type.key_field, array.keys)
+        item = _with_polars_enum(arrow_type.item_field, array.items)
+        # pyarrow accepts fields here, which keeps their metadata, but its stubs only allow types.
+        return field.with_type(pa.map_(key, item, arrow_type.keys_sorted))  # ty: ignore[invalid-argument-type]
+    return field
 
 
 def polars_to_vortex(expr: pl.Expr) -> ve.Expr:
