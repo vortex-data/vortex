@@ -533,7 +533,7 @@ pub trait ListViewArrayExt: TypedArrayRef<ListView> {
         let start = self
             .offsets()
             .statistics()
-            .compute_min::<usize>(ctx)
+            .compute_min::<usize>(ctx)?
             .vortex_expect("offsets must report a usize min statistic");
 
         // Cast offsets and sizes to the widest integer type so that `offset + size` cannot overflow

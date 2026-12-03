@@ -34,7 +34,7 @@ pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResul
     let values = patches.values();
     let values = if values
         .statistics()
-        .compute_is_constant(ctx)
+        .compute_is_constant(ctx)?
         .unwrap_or_default()
     {
         ConstantArray::new(values.execute_scalar(0, ctx)?, values.len()).into_array()

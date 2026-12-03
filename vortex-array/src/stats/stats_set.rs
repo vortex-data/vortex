@@ -119,26 +119,46 @@ impl StatsSet {
     }
 
     /// Get the value for a count stat, such as [`Stat::NullCount`], without building a [`Scalar`].
-    pub(super) fn get_usize(&self, stat: Stat) -> Precision<usize> {
-        self.get_ref(stat).map(|v| {
-            usize::try_from(v).unwrap_or_else(|err| {
-                vortex_panic!(
-                    err,
-                    "Failed to get stat {} as {}",
-                    stat,
-                    type_name::<usize>()
-                )
+    pub(super) fn try_get_usize(&self, stat: Stat) -> VortexResult<Precision<usize>> {
+        self.get_ref(stat)
+            .map(|v| {
+                usize::try_from(v).map_err(|err| {
+                    err.with_context(format!(
+                        "Failed to get stat {} as {}",
+                        stat,
+                        type_name::<usize>()
+                    ))
+                })
             })
-        })
+            .transpose()
+    }
+
+    /// Get the value for a count stat, such as [`Stat::NullCount`], without building a [`Scalar`].
+    pub(super) fn get_usize(&self, stat: Stat) -> Precision<usize> {
+        self.try_get_usize(stat)
+            .unwrap_or_else(|err| vortex_panic!(err))
+    }
+
+    /// Get the value for a boolean stat, such as [`Stat::IsSorted`], without building a
+    /// [`Scalar`].
+    pub(super) fn try_get_bool(&self, stat: Stat) -> VortexResult<Precision<bool>> {
+        self.get_ref(stat)
+            .map(|v| match v {
+                ScalarValue::Bool(b) => Ok(*b),
+                _ => Err(vortex_err!(
+                    "Failed to get stat {} as bool, found {}",
+                    stat,
+                    v
+                )),
+            })
+            .transpose()
     }
 
     /// Get the value for a boolean stat, such as [`Stat::IsSorted`], without building a
     /// [`Scalar`].
     pub(super) fn get_bool(&self, stat: Stat) -> Precision<bool> {
-        self.get_ref(stat).map(|v| match v {
-            ScalarValue::Bool(b) => *b,
-            _ => vortex_panic!("Failed to get stat {} as bool, found {}", stat, v),
-        })
+        self.try_get_bool(stat)
+            .unwrap_or_else(|err| vortex_panic!(err))
     }
 
     /// Length of the stats set

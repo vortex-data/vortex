@@ -691,10 +691,10 @@ mod tests {
             {
                 let array = vx_array::as_ref(array);
                 let stats = array.statistics();
-                assert!(stats.compute_is_sorted(&mut ctx).unwrap());
-                assert_eq!(stats.compute_min(&mut ctx), Some(0));
+                assert!(stats.compute_is_sorted(&mut ctx).unwrap().unwrap());
+                assert_eq!(stats.compute_min(&mut ctx).unwrap(), Some(0));
                 assert_eq!(
-                    stats.compute_max(&mut ctx),
+                    stats.compute_max(&mut ctx).unwrap(),
                     Some(200 * (SAMPLE_ROWS - 1) + 199)
                 );
             }
