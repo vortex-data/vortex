@@ -867,6 +867,33 @@ mod tests {
         Ok(())
     }
 
+    /// An unsorted take of fewer rows than a chunked column holds canonicalizes to a Variant over
+    /// a take of the merged chunks, and that take to Parquet Variant storage, which this kernel
+    /// reads. This checks the extracted values only: the row-wise fallback returns the same ones.
+    #[test]
+    fn test_variant_get_unsorted_take_of_chunked_rows() -> VortexResult<()> {
+        let first =
+            make_unshredded_json_array(vec![Some(r#"{"a": 1}"#), Some(r#"{"a": 2}"#), None])?;
+        let second = make_unshredded_json_array(vec![Some(r#"{"a": 4}"#), None])?;
+        let dtype = first.dtype().clone();
+        let chunked = ChunkedArray::try_new(vec![first, second], dtype)?.into_array();
+        let input = chunked.take(PrimitiveArray::from_iter([3u64, 0, 4, 1]).into_array())?;
+
+        let result = execute_variant_get(
+            input,
+            "$.a",
+            Some(VortexDType::Primitive(PType::I32, Nullability::Nullable)),
+        )?;
+
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(
+            result,
+            PrimitiveArray::from_option_iter([Some(4i32), Some(1), None, Some(2)]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
     /// Storage without a value in any row reads the root path of a valid row as a Variant null,
     /// as the scalar of that row does, and the root path of a row that is not valid as a null.
     #[test]

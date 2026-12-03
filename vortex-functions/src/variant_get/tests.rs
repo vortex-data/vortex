@@ -1220,6 +1220,31 @@ fn variant_get_extracts_from_lazy_constants(
     Ok(())
 }
 
+/// A take of chunked Variant rows in unsorted order canonicalizes to a Variant over another take
+/// of chunked rows. Extraction from it must end, with the value of each taken row.
+#[test]
+fn variant_get_extracts_from_unsorted_take_of_chunked_variants() -> VortexResult<()> {
+    let rows = variant_rows([
+        obj_a(1),
+        obj_a(2),
+        Scalar::null(DType::Variant(Nullability::Nullable)),
+    ])?;
+    let input = rows.take(PrimitiveArray::from_iter([2u64, 0, 1]).into_array())?;
+
+    let expr = variant_get(root(), VariantPath::field("a"), Some(nullable(PType::I32)));
+    let result = input
+        .apply(&expr)?
+        .execute::<ArrayRef>(&mut SESSION.create_execution_ctx())?;
+
+    let mut ctx = SESSION.create_execution_ctx();
+    assert_arrays_eq!(
+        result,
+        PrimitiveArray::from_option_iter([None, Some(1i32), Some(2)]),
+        &mut ctx
+    );
+    Ok(())
+}
+
 #[test]
 fn converts_decimals_to_zero_when_every_digit_is_dropped() {
     let value = Scalar::decimal(

@@ -266,10 +266,19 @@ impl ScalarFnVTable for VariantGet {
     }
 }
 
-/// Returns whether `canonical` only wraps `input` again, as a constant canonicalizes to a Variant
-/// array over itself. Extracting from it would build the same extraction again.
+/// Returns whether `canonical` only wraps an array of the shape of `input` again: the same
+/// encoding over children of the same encodings. Such a canonicalization is treated as making no
+/// progress. A constant canonicalizes to a Variant array over itself, and an unsorted take of
+/// chunked rows to a Variant array over another take of chunked rows; extracting from either
+/// again would repeat the same canonicalization without end.
 fn wraps_input(canonical: &VariantArray, input: &ArrayRef) -> bool {
-    canonical.shredded().is_none() && ArrayRef::ptr_eq(canonical.core_storage(), input)
+    let core = canonical.core_storage();
+    canonical.shredded().is_none()
+        && core.encoding_id() == input.encoding_id()
+        && core
+            .children_iter()
+            .map(ArrayRef::encoding_id)
+            .eq(input.children_iter().map(ArrayRef::encoding_id))
 }
 
 fn variant_get_scalar(
