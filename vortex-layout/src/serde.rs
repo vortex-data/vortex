@@ -22,9 +22,18 @@ use crate::LayoutBuildContext;
 use crate::LayoutContext;
 use crate::LayoutDeserialization;
 use crate::LayoutRef;
+use crate::VTable;
 use crate::children::ViewedLayoutChildren;
 use crate::flatbuffers::layout;
+use crate::layout::max_core_layout_allocation_bytes;
+use crate::layouts::chunked::Chunked;
 use crate::layouts::foreign::new_foreign_layout;
+use crate::layouts::indexed::Indexed;
+use crate::layouts::indexed::IndexedMetadata;
+use crate::layouts::zoned::LegacyStats;
+use crate::layouts::zoned::LegacyStatsMetadata;
+use crate::layouts::zoned::Zoned;
+use crate::layouts::zoned::ZonedMetadata;
 use crate::segments::SegmentId;
 use crate::session::LayoutSessionExt;
 
@@ -54,6 +63,68 @@ pub fn layout_from_flatbuffer(
     session: &VortexSession,
 ) -> VortexResult<LayoutRef> {
     layout_from_flatbuffer_with_options(flatbuffer, dtype, layout_ctx, ctx, session, false)
+}
+
+pub(crate) fn projected_layout_bytes<'a>(
+    roots: impl IntoIterator<Item = layout::Layout<'a>>,
+    buffer_bytes: usize,
+    layout_ctx: &ReadContext,
+) -> usize {
+    let chunked_id = Chunked.id();
+    let indexed_id = Indexed.id();
+    let zoned_id = Zoned.id();
+    let legacy_stats_id = LegacyStats.id();
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    let mut nodes = 0usize;
+    let mut segments = 0usize;
+    let mut metadata_bytes = 0usize;
+    let mut chunk_offsets = 0usize;
+    let mut zone_map_bytes = 0usize;
+    let mut indexed_state_bytes = 0usize;
+    let mut child_storage_bytes = 0usize;
+
+    while let Some(node) = pending.pop() {
+        nodes = nodes.saturating_add(1);
+        let node_children = node.children();
+        let child_count = node_children.as_ref().map_or(0, |children| children.len());
+        child_storage_bytes =
+            child_storage_bytes.saturating_add(ViewedLayoutChildren::projected_bytes(child_count));
+        segments = segments.saturating_add(node.segments().map_or(0, |segments| segments.len()));
+
+        let encoding_id = layout_ctx.resolve(node.encoding());
+        let metadata = node.metadata().map_or(&[][..], |metadata| metadata.bytes());
+        match encoding_id {
+            Some(id) if id == zoned_id => {
+                zone_map_bytes =
+                    zone_map_bytes.saturating_add(ZonedMetadata::projected_state_bytes(metadata));
+            }
+            Some(id) if id == legacy_stats_id => {
+                zone_map_bytes = zone_map_bytes
+                    .saturating_add(LegacyStatsMetadata::projected_state_bytes(metadata));
+            }
+            Some(id) if id == indexed_id => {
+                indexed_state_bytes = indexed_state_bytes
+                    .saturating_add(IndexedMetadata::projected_state_bytes(metadata));
+            }
+            _ => metadata_bytes = metadata_bytes.saturating_add(metadata.len()),
+        }
+
+        if encoding_id == Some(chunked_id) {
+            chunk_offsets = chunk_offsets.saturating_add(child_count.saturating_add(1));
+        }
+        if let Some(node_children) = node_children {
+            pending.extend(node_children.iter());
+        }
+    }
+
+    buffer_bytes
+        .saturating_add(nodes.saturating_mul(max_core_layout_allocation_bytes()))
+        .saturating_add(child_storage_bytes)
+        .saturating_add(segments.saturating_mul(size_of::<SegmentId>()))
+        .saturating_add(metadata_bytes)
+        .saturating_add(indexed_state_bytes)
+        .saturating_add(chunk_offsets.saturating_mul(size_of::<u64>()))
+        .saturating_add(zone_map_bytes)
 }
 
 /// Parse a [`LayoutRef`] from a layout flatbuffer with unknown-encoding behavior control.
@@ -94,6 +165,14 @@ impl VerifiedLayout {
     fn root(&self) -> layout::Layout<'_> {
         // SAFETY: `try_new` verified this immutable buffer.
         unsafe { flatbuffers::root_unchecked::<layout::Layout>(&self.flatbuffer) }
+    }
+
+    /// Projects retained bytes for this parsed layout tree as if lazy children were built.
+    ///
+    /// This includes the FlatBuffer, charged by visible length. A sliced buffer may retain a
+    /// larger backing allocation. The root dtype is not included and must be counted separately.
+    pub fn projected_retained_bytes(&self) -> usize {
+        projected_layout_bytes([self.root()], self.flatbuffer.len(), &self.layout_ctx)
     }
 
     /// Deserializes the root layout, leaving children lazy where the encoding permits it.
@@ -289,19 +368,26 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::flatbuffers::FlatBuffer;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
+    use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
     use vortex_session::registry::CachedId;
     use vortex_session::registry::ReadContext;
     use vortex_utils::aliases::hash_set::HashSet;
 
+    use super::LAYOUT_VERIFIER;
+    use super::VerifiedLayout;
     use super::layout_from_flatbuffer;
     use super::layout_from_flatbuffer_with_options;
+    use super::projected_layout_bytes;
+    use super::root_with_opts;
     use crate::DynLayout;
     use crate::LayoutBuildContext;
     use crate::LayoutContext;
     use crate::LayoutDeserialization;
+    use crate::LayoutFootprint;
     use crate::LayoutId;
     use crate::LayoutPlugin;
     use crate::LayoutPluginRef;
@@ -309,6 +395,10 @@ mod tests {
     use crate::LayoutSerialization;
     use crate::VTable;
     use crate::flatbuffers::layout as fbl;
+    use crate::layout_children;
+    use crate::layouts::chunked::Chunked;
+    use crate::layouts::chunked::ChunkedLayout;
+    use crate::layouts::file_stats::StatisticsFootprint;
     use crate::layouts::flat::Flat;
     use crate::layouts::flat::FlatLayout;
     use crate::layouts::foreign::foreign_serialization;
@@ -469,6 +559,107 @@ mod tests {
 
     static SESSION: LazyLock<VortexSession> =
         LazyLock::new(|| VortexSession::empty().with::<LayoutSession>());
+
+    /// An in-memory tree that holds children parsed from one FlatBuffer counts that buffer once,
+    /// and one that holds children from two copies counts both.
+    #[test]
+    fn test_mixed_layout_estimate_counts_shared_flatbuffer_once() -> VortexResult<()> {
+        let ctx = ReadContext::new([]);
+        let flat = FlatLayout::new(1, DType::Null, SegmentId::from(0), ctx.clone()).into_layout();
+        let chunk = ChunkedLayout::new(1, DType::Null, layout_children(vec![flat])).into_layout();
+        let layout = ChunkedLayout::new(
+            2,
+            DType::Null,
+            layout_children(vec![Arc::clone(&chunk), chunk]),
+        )
+        .into_layout();
+        let layout_ctx = LayoutContext::default();
+        let writer = layout.flatbuffer_writer(&layout_ctx, &SESSION);
+        let bytes = writer.write_flatbuffer_bytes()?;
+        let len = bytes.len();
+        let read_ctx = ReadContext::new(layout_ctx.to_ids());
+        let parse = |bytes: FlatBuffer| {
+            VerifiedLayout::try_new(bytes, read_ctx.clone())?.deserialize(
+                &DType::Null,
+                &ctx,
+                &SESSION,
+                false,
+            )
+        };
+
+        let first_children = parse(bytes)?.children()?;
+        let second_children = parse(writer.write_flatbuffer_bytes()?)?.children()?;
+
+        let retained_bytes = |other| {
+            ChunkedLayout::new(
+                2,
+                DType::Null,
+                layout_children(vec![Arc::clone(&first_children[0]), other]),
+            )
+            .into_layout()
+            .projected_retained_bytes(
+                &mut StatisticsFootprint::default(),
+                &mut LayoutFootprint::default(),
+            )
+        };
+        let shared = retained_bytes(Arc::clone(&first_children[1]));
+        let separate = retained_bytes(Arc::clone(&second_children[1]));
+
+        assert_eq!(separate - shared, len);
+        Ok(())
+    }
+
+    #[test]
+    fn test_projection_counts_layout_metadata_and_chunk_offsets() -> VortexResult<()> {
+        const METADATA_BYTES: usize = 4096;
+
+        let mut fbb = FlatBufferBuilder::new();
+        let metadata = vec![0u8; METADATA_BYTES];
+        let child_metadata = fbb.create_vector(&metadata);
+        let child = fbl::Layout::create(
+            &mut fbb,
+            &fbl::LayoutArgs {
+                encoding: 1,
+                row_count: 3,
+                metadata: Some(child_metadata),
+                children: None,
+                segments: None,
+            },
+        );
+        let children = fbb.create_vector(&[child]);
+        let metadata = fbb.create_vector(&metadata);
+        let segments = fbb.create_vector(&[7u32, 8]);
+        let root = fbl::Layout::create(
+            &mut fbb,
+            &fbl::LayoutArgs {
+                encoding: 0,
+                row_count: 10,
+                metadata: Some(metadata),
+                children: Some(children),
+                segments: Some(segments),
+            },
+        );
+        fbb.finish_minimal(root);
+        let (buf, start) = fbb.collapse();
+        let flatbuffer = FlatBuffer::align_from(ByteBuffer::from(buf).slice(start..));
+        let layout_context = ReadContext::new([VTable::id(&Chunked)]);
+        let minimum = flatbuffer
+            .len()
+            .saturating_add(2 * METADATA_BYTES)
+            .saturating_add(2 * size_of::<u32>())
+            .saturating_add(2 * size_of::<u64>());
+        let root = root_with_opts::<fbl::Layout>(&LAYOUT_VERIFIER, &flatbuffer)?;
+        let without_chunk_offsets =
+            projected_layout_bytes([root], flatbuffer.len(), &ReadContext::new([]));
+        let with_chunk_offsets = projected_layout_bytes([root], flatbuffer.len(), &layout_context);
+
+        assert!(with_chunk_offsets >= minimum);
+        assert_eq!(
+            with_chunk_offsets,
+            without_chunk_offsets + 2 * size_of::<u64>()
+        );
+        Ok(())
+    }
 
     #[expect(clippy::disallowed_methods, reason = "test-only id")]
     #[test]

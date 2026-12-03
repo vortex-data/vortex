@@ -19,6 +19,7 @@ use crate::LayoutPluginRef;
 use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
+use crate::layout::ARC_HEADER_BYTES;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
 
@@ -189,6 +190,29 @@ impl DynLayout for ForeignLayout {
         write!(f, "{} bytes", self.metadata.len())
     }
 
+    fn dyn_projected_retained_bytes<'a>(
+        &'a self,
+        pending: &mut Vec<&'a dyn DynLayout>,
+        _footprint: &mut crate::layout::LayoutFootprint<'a>,
+    ) -> usize {
+        pending.extend(self.children.iter().map(Arc::as_ref));
+
+        // The layout and its encoding each live in their own `Arc`.
+        size_of::<Self>()
+            .saturating_add(size_of::<ForeignLayoutEncoding>())
+            .saturating_add(2 * ARC_HEADER_BYTES)
+            .saturating_add(self.metadata.capacity())
+            .saturating_add(
+                self.segment_ids
+                    .capacity()
+                    .saturating_mul(size_of::<SegmentId>()),
+            )
+            .saturating_add(
+                self.children
+                    .capacity()
+                    .saturating_mul(size_of::<LayoutRef>()),
+            )
+    }
     fn dyn_new_reader(
         &self,
         _name: Arc<str>,
@@ -200,5 +224,58 @@ impl DynLayout for ForeignLayout {
             "Cannot read unknown layout encoding '{}'",
             self.encoding.id()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::dtype::DType;
+    use vortex_session::registry::ReadContext;
+
+    use super::new_foreign_layout;
+    use crate::LayoutId;
+    use crate::layout::LayoutFootprint;
+    use crate::layouts::file_stats::StatisticsFootprint;
+    use crate::layouts::flat::FlatLayout;
+    use crate::segments::SegmentId;
+
+    /// A tree built in memory around a foreign layout counts the foreign layout's children and
+    /// metadata.
+    #[expect(clippy::disallowed_methods, reason = "test-only id")]
+    #[test]
+    fn test_projected_retained_bytes_counts_foreign_children() {
+        const CHILDREN: u64 = 64;
+        const METADATA_BYTES: usize = 4096;
+
+        let children = (0..CHILDREN)
+            .map(|_| {
+                FlatLayout::new(1, DType::Null, SegmentId::from(0), ReadContext::new([]))
+                    .into_layout()
+            })
+            .collect::<Vec<_>>();
+        let children_bytes = children
+            .iter()
+            .map(|child| {
+                child.projected_retained_bytes(
+                    &mut StatisticsFootprint::default(),
+                    &mut LayoutFootprint::default(),
+                )
+            })
+            .sum::<usize>();
+        let foreign = new_foreign_layout(
+            LayoutId::new("vortex.test.foreign"),
+            DType::Null,
+            CHILDREN,
+            vec![0; METADATA_BYTES],
+            Vec::new(),
+            children,
+        );
+
+        assert!(
+            foreign.projected_retained_bytes(
+                &mut StatisticsFootprint::default(),
+                &mut LayoutFootprint::default(),
+            ) > children_bytes + METADATA_BYTES
+        );
     }
 }

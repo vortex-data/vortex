@@ -53,6 +53,7 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
+use crate::layouts::file_stats::StatisticsFootprint;
 use crate::layouts::zoned::reader::ZonedReader;
 use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
@@ -391,6 +392,27 @@ impl ZonedData {
         &self.stats_table_dtype
     }
 
+    /// Estimates the heap bytes of the state that a built zone map derives from its metadata: the
+    /// stats-table dtype and the stats or aggregate functions it holds.
+    pub(crate) fn zone_map_state_bytes<'a>(
+        &'a self,
+        footprint: &mut StatisticsFootprint<'a>,
+    ) -> usize {
+        let schema_bytes = match &self.zone_map_schema {
+            ZoneMapSchema::LegacyStats(stats) => size_of_val(stats.as_ref()),
+            ZoneMapSchema::AggregateFns(aggregate_fns) => aggregate_fns.iter().fold(
+                size_of_val(aggregate_fns.as_ref()),
+                |bytes, aggregate_fn| {
+                    bytes.saturating_add(footprint.add_aggregate_fn(aggregate_fn))
+                },
+            ),
+        };
+
+        footprint
+            .add_dtype(&self.stats_table_dtype)
+            .saturating_add(schema_bytes)
+    }
+
     pub(crate) fn aggregate_fns(&self) -> Arc<[AggregateFnRef]> {
         match &self.zone_map_schema {
             ZoneMapSchema::LegacyStats(stats) => stats
@@ -401,6 +423,23 @@ impl ZonedData {
             ZoneMapSchema::AggregateFns(aggregate_fns) => Arc::clone(aggregate_fns),
         }
     }
+}
+
+/// Projects the bytes that [`ZonedData::zone_map_state_bytes`] measures once a zone map with
+/// `aggregate_count` stats or aggregate functions is built, so that the state of a lazy zone map
+/// can be estimated without building it.
+///
+/// The projection covers the built-in aggregates. Plugin aggregates with large options can exceed
+/// it.
+pub(crate) fn projected_zone_map_state_bytes(aggregate_count: usize) -> usize {
+    // Each aggregate adds a stats-table field (its name, dtype, and state dtype) and an aggregate
+    // function. These values cover the built-in aggregates on primitive, decimal, string, and
+    // struct columns, with the least margin for the bounded min and max of a string column.
+    // `test_projected_zone_map_state_covers_built_state` fails if they fall below the built state.
+    const BASE_BYTES: usize = 256;
+    const BYTES_PER_AGGREGATE: usize = 256;
+
+    BASE_BYTES.saturating_add(aggregate_count.saturating_mul(BYTES_PER_AGGREGATE))
 }
 
 fn present_aggregates(schema: &ZoneMapSchema) -> Arc<[String]> {

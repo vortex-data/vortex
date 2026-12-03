@@ -7,6 +7,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use prost::Message;
+use roaring::RoaringBitmap;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::proto::dtype as pb;
 use vortex_error::VortexExpect;
@@ -31,6 +32,8 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
+use crate::layout::ARC_HEADER_BYTES;
+use crate::layouts::file_stats::StatisticsFootprint;
 
 /// Leading byte of the serialized metadata, so the protobuf can be re-shaped later.
 const INDEXED_METADATA_VERSION: u8 = 1;
@@ -38,7 +41,7 @@ const INDEXED_METADATA_VERSION: u8 = 1;
 /// Serialized indexed-layout metadata: one entry per index child, in child order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexedMetadata {
-    indexes: Arc<[IndexSpecProto]>,
+    pub(super) indexes: Arc<[IndexSpecProto]>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -48,26 +51,26 @@ struct IndexedMetadataProto {
 }
 
 #[derive(Clone, PartialEq, Message)]
-struct IndexSpecProto {
+pub(super) struct IndexSpecProto {
     /// Registry id of the index kind, e.g. `vortex.idx.reverse_index`.
     #[prost(string, tag = "1")]
-    id: String,
+    pub(super) id: String,
     /// Kind-defined, self-versioned options.
     #[prost(bytes = "vec", tag = "2")]
-    options: Vec<u8>,
+    pub(super) options: Vec<u8>,
     /// The dtype of the index child. Layout nodes carry no dtype of their own — it flows top-down
     /// during deserialization — so an auxiliary child's dtype has to be recorded here.
     #[prost(message, optional, tag = "3")]
-    index_dtype: Option<pb::DType>,
+    pub(super) index_dtype: Option<pb::DType>,
     /// Data rows per partition; absent for a single partition over the whole data child.
     #[prost(uint64, optional, tag = "4")]
-    partition_len: Option<u64>,
+    pub(super) partition_len: Option<u64>,
     /// Each partition's exclusive end row in the index child.
     #[prost(uint64, repeated, tag = "5")]
-    partition_index_ends: Vec<u64>,
+    pub(super) partition_index_ends: Vec<u64>,
     /// Partitions whose builder declined.
     #[prost(uint32, repeated, tag = "6")]
-    declined_partitions: Vec<u32>,
+    pub(super) declined_partitions: Vec<u32>,
 }
 
 impl IndexedMetadata {
@@ -98,6 +101,57 @@ impl IndexedMetadata {
             .map_err(|err| vortex_err!("Failed to decode indexed metadata: {err}"))?;
         Ok(Self {
             indexes: proto.indexes.into(),
+        })
+    }
+
+    pub(crate) fn projected_state_bytes(metadata: &[u8]) -> usize {
+        let Ok(metadata) = Self::deserialize(metadata) else {
+            return 0;
+        };
+
+        let session = VortexSession::empty();
+        session.allow_unknown();
+        let index_dtypes = metadata
+            .indexes
+            .iter()
+            .filter_map(|spec| {
+                spec.index_dtype
+                    .as_ref()
+                    .and_then(|dtype| DType::from_proto(dtype, &session).ok())
+            })
+            .collect::<Vec<_>>();
+
+        let mut bytes = ARC_HEADER_BYTES.saturating_add(
+            metadata
+                .indexes
+                .len()
+                .saturating_mul(size_of::<IndexSpec>()),
+        );
+        for spec in metadata.indexes.iter() {
+            let partitioning_bytes = spec.partition_len.map_or(0, |_| {
+                ARC_HEADER_BYTES
+                    .saturating_add(
+                        spec.partition_index_ends
+                            .len()
+                            .saturating_mul(size_of::<u64>()),
+                    )
+                    .saturating_add(
+                        spec.declined_partitions
+                            .iter()
+                            .copied()
+                            .collect::<RoaringBitmap>()
+                            .serialized_size(),
+                    )
+            });
+            bytes = bytes
+                .saturating_add(ARC_HEADER_BYTES)
+                .saturating_add(spec.options.len())
+                .saturating_add(partitioning_bytes);
+        }
+
+        let mut footprint = StatisticsFootprint::default();
+        index_dtypes.iter().fold(bytes, |bytes, dtype| {
+            bytes.saturating_add(footprint.add_dtype(dtype))
         })
     }
 }

@@ -24,6 +24,7 @@ use super::LegacyStats;
 use super::ZoneMapSchema;
 use super::Zoned;
 use super::ZonedData;
+use super::projected_zone_map_state_bytes;
 use crate::DynLayout;
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
@@ -62,6 +63,42 @@ struct ZonedMetadataProto {
     zone_len: u32,
     #[prost(message, repeated, tag = "2")]
     aggregate_specs: Vec<pb::AggregateFn>,
+}
+
+/// Counts the aggregate specs of a [`ZonedMetadataProto`] without allocating.
+///
+/// Each spec decodes as `()`, which skips its fields, and a `Vec<()>` never allocates. The tag
+/// **must** match `ZonedMetadataProto::aggregate_specs`.
+#[derive(Message)]
+struct ZonedAggregateCountProto {
+    #[prost(message, repeated, tag = "2")]
+    aggregate_specs: Vec<()>,
+}
+
+impl ZonedMetadata {
+    /// Projects the zone-map state of a zoned layout from its serialized metadata without
+    /// decoding its aggregate functions. Metadata that does not decode projects no aggregates.
+    pub(crate) fn projected_state_bytes(metadata: &[u8]) -> usize {
+        let aggregate_count = metadata
+            .split_first()
+            .filter(|(version, _)| **version == ZONED_METADATA_PROTO_VERSION)
+            .and_then(|(_, proto_bytes)| ZonedAggregateCountProto::decode(proto_bytes).ok())
+            .map_or(0, |proto| proto.aggregate_specs.len());
+
+        projected_zone_map_state_bytes(aggregate_count)
+    }
+}
+
+impl LegacyStatsMetadata {
+    /// Projects the zone-map state of a legacy stats layout from its serialized metadata. Metadata
+    /// without a zone length projects no stats.
+    pub(crate) fn projected_state_bytes(metadata: &[u8]) -> usize {
+        let stat_count = metadata
+            .get(4..)
+            .map_or(0, |stat_bitset| stats_from_bitset_bytes(stat_bitset).len());
+
+        projected_zone_map_state_bytes(stat_count)
+    }
 }
 
 impl ZonedMetadata {
@@ -299,37 +336,171 @@ mod tests {
     use rstest::rstest;
     use vortex_array::aggregate_fn::AggregateFnRef;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
     use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
     use vortex_array::aggregate_fn::fns::bounded_max::BoundedMaxOptions;
+    use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
+    use vortex_array::aggregate_fn::fns::bounded_min::BoundedMinOptions;
     use vortex_array::aggregate_fn::fns::max::Max;
     use vortex_array::aggregate_fn::fns::min::Min;
+    use vortex_array::aggregate_fn::fns::nan_count::NanCount;
+    use vortex_array::aggregate_fn::fns::null_count::NullCount;
     use vortex_array::aggregate_fn::fns::sum::Sum;
     use vortex_array::aggregate_fn::session::AggregateFnSession;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::flatbuffers::WriteFlatBufferExt;
     use vortex_array::stats::as_stat_bitset_bytes;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
     use super::*;
+    use crate::Layout;
     use crate::LayoutBuildContext;
+    use crate::LayoutContext;
+    use crate::VerifiedLayout;
     use crate::build_from_metadata;
     use crate::children::OwnedLayoutChildren;
+    use crate::layouts::file_stats::StatisticsFootprint;
     use crate::layouts::flat::FlatLayout;
+    use crate::layouts::zoned::LegacyStatsLayout;
     use crate::layouts::zoned::LegacyStatsLayoutEncoding;
+    use crate::layouts::zoned::ZonedLayout;
     use crate::layouts::zoned::ZonedLayoutEncoding;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomOptions;
+    use crate::layouts::zoned::schema::aggregate_state_dtype;
+    use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
     use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
     use crate::layouts::zoned::schema::unknown_aggregate_spec;
     use crate::segments::SegmentId;
+    use crate::session::LayoutSession;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     fn aggregate_spec(aggregate_fn: AggregateFnRef) -> pb::AggregateFn {
         aggregate_fn.serialize_proto().unwrap()
+    }
+
+    fn flat(dtype: DType, segment: u32) -> LayoutRef {
+        FlatLayout::new(1, dtype, SegmentId::from(segment), ReadContext::new([])).into_layout()
+    }
+
+    /// Asserts that `projected_state_bytes`, applied to the serialized metadata of `layout`,
+    /// covers the zone-map state that `layout` keeps, and that a parsed copy of `layout` is charged
+    /// for that state once its encoding resolves.
+    #[track_caller]
+    fn assert_projection_covers_built_state<V: VTable<LayoutData = ZonedData> + LayoutPlugin>(
+        layout: &Layout<V>,
+        projected_state_bytes: fn(&[u8]) -> usize,
+    ) -> VortexResult<()> {
+        let session = VortexSession::empty().with::<LayoutSession>();
+        let built = layout
+            .data()
+            .zone_map_state_bytes(&mut StatisticsFootprint::default());
+        let serialized = layout.vtable().serialize(layout, &session)?;
+        let projected = projected_state_bytes(&serialized.metadata);
+
+        assert!(
+            projected >= built,
+            "{} {}: projected {projected} < built {built}",
+            VTable::id(layout.vtable()),
+            layout.dtype(),
+        );
+
+        let layout_ctx = LayoutContext::default();
+        let flatbuffer = layout
+            .to_layout()
+            .flatbuffer_writer(&layout_ctx, &session)
+            .write_flatbuffer_bytes()?;
+        let resolved =
+            VerifiedLayout::try_new(flatbuffer.clone(), ReadContext::new(layout_ctx.to_ids()))?;
+        let unresolved = VerifiedLayout::try_new(flatbuffer, ReadContext::new([]))?;
+
+        assert!(
+            resolved.projected_retained_bytes() > unresolved.projected_retained_bytes(),
+            "{} {}: a parsed zone map is not charged for its state",
+            VTable::id(layout.vtable()),
+            layout.dtype(),
+        );
+        Ok(())
+    }
+
+    /// The projection from serialized metadata covers the state that the built zone map keeps.
+    #[test]
+    fn test_projected_zone_map_state_covers_built_state() -> VortexResult<()> {
+        let Some(zone_len) = NonZeroUsize::new(2) else {
+            vortex_bail!("expected a non-zero zone length");
+        };
+        let dtypes = [
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            DType::Primitive(PType::F64, Nullability::Nullable),
+            DType::Utf8(Nullability::Nullable),
+            DType::Decimal(DecimalDType::new(38, 4), Nullability::Nullable),
+            DType::struct_(
+                [
+                    ("a", DType::Primitive(PType::I32, Nullability::Nullable)),
+                    ("b", DType::Utf8(Nullability::Nullable)),
+                ],
+                Nullability::Nullable,
+            ),
+        ];
+
+        for dtype in dtypes {
+            let stats = Stat::all()
+                .filter(|stat| {
+                    stat.aggregate_fn().is_some_and(|aggregate_fn| {
+                        aggregate_state_dtype(&dtype, &aggregate_fn).is_some()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let stat_aggregate_fns = stats
+                .iter()
+                .filter_map(Stat::aggregate_fn)
+                .collect::<Vec<_>>();
+            let mut aggregate_fn_sets =
+                vec![stat_aggregate_fns[..1].to_vec(), stat_aggregate_fns.clone()];
+            if matches!(&dtype, DType::Utf8(_)) {
+                let max_bytes = default_bounded_stat_max_bytes();
+                aggregate_fn_sets.push(vec![
+                    BoundedMax.bind(BoundedMaxOptions { max_bytes }),
+                    BoundedMin.bind(BoundedMinOptions { max_bytes }),
+                    NanCount.bind(EmptyOptions),
+                    NullCount.bind(EmptyOptions),
+                ]);
+            }
+
+            for aggregate_fns in aggregate_fn_sets {
+                let zones_dtype = aggregate_stats_table_dtype(&dtype, &aggregate_fns);
+                let layout = ZonedLayout::try_new(
+                    flat(dtype.clone(), 0),
+                    flat(zones_dtype, 1),
+                    zone_len,
+                    aggregate_fns.into(),
+                )?;
+                assert_projection_covers_built_state(
+                    &layout,
+                    ZonedMetadata::projected_state_bytes,
+                )?;
+            }
+
+            let zones_dtype = legacy_stats_table_dtype(&dtype, &stats);
+            let layout = LegacyStatsLayout::try_new(
+                flat(dtype, 0),
+                flat(zones_dtype, 1),
+                zone_len,
+                stats.into(),
+            )?;
+            assert_projection_covers_built_state(
+                &layout,
+                LegacyStatsMetadata::projected_state_bytes,
+            )?;
+        }
+
+        Ok(())
     }
 
     #[rstest]

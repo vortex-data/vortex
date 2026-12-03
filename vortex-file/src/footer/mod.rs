@@ -15,6 +15,7 @@ mod postscript;
 mod segment;
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 mod serializer;
 pub use serializer::*;
@@ -33,9 +34,11 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_io::segments::SegmentLocation;
+use vortex_layout::LayoutFootprint;
 use vortex_layout::LayoutId;
 use vortex_layout::LayoutRef;
-use vortex_layout::layout_from_flatbuffer_with_options;
+use vortex_layout::VerifiedLayout;
+use vortex_layout::layouts::file_stats::StatisticsFootprint;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
@@ -73,8 +76,14 @@ pub struct Footer {
     segments_end: Option<u64>,
     // The specific arrays used within the file, in the order they were registered.
     array_read_ctx: ReadContext,
-    // The approximate size of the footer in bytes, used for caching and memory management.
+    // Estimated serialized size of the footer, layout, and metadata.
     approx_byte_size: Option<usize>,
+    // The verified layout FlatBuffer, which the lazy children of the parsed layout share. It is
+    // `None` for a footer built in memory.
+    verified_layout: Option<Arc<VerifiedLayout>>,
+    // Clones share the computed estimate. A footer with different metadata gets a new cell, so
+    // earlier clones retain the estimate for their own metadata.
+    projected_retained_bytes_cell: Arc<OnceLock<usize>>,
 }
 
 impl Footer {
@@ -93,6 +102,8 @@ impl Footer {
             metadata: Arc::from([]),
             array_read_ctx,
             approx_byte_size: None,
+            verified_layout: None,
+            projected_retained_bytes_cell: Arc::default(),
         }
     }
 
@@ -137,10 +148,9 @@ impl Footer {
             .collect();
         let array_read_ctx = ReadContext::new(array_ids);
 
-        let root_layout = layout_from_flatbuffer_with_options(
-            layout_bytes,
+        let verified_layout = VerifiedLayout::try_new(layout_bytes, layout_read_ctx)?;
+        let root_layout = verified_layout.deserialize(
             &dtype,
-            &layout_read_ctx,
             &array_read_ctx,
             session,
             session.allows_unknown(),
@@ -169,6 +179,8 @@ impl Footer {
             metadata,
             array_read_ctx,
             approx_byte_size: Some(approx_byte_size),
+            verified_layout: Some(Arc::new(verified_layout)),
+            projected_retained_bytes_cell: Arc::default(),
         })
     }
 
@@ -219,6 +231,7 @@ impl Footer {
         self.segments_with_metadata = segments_with_metadata(&self.segments, &metadata);
         self.segments_end = segments_end(&self.segments_with_metadata);
         self.metadata = metadata;
+        self.projected_retained_bytes_cell = Arc::default();
         self
     }
 
@@ -252,9 +265,67 @@ impl Footer {
         self.root_layout.dtype()
     }
 
-    /// Returns the approximate size of the footer in bytes, used for caching and memory management.
+    /// Returns the estimated serialized size associated with the footer.
     pub fn approx_byte_size(&self) -> Option<usize> {
         self.approx_byte_size
+    }
+
+    /// Projects retained bytes for the footer, layout, statistics, and segment metadata.
+    ///
+    /// Parsed layouts are projected as if lazy children had been expanded; this does not measure
+    /// current process memory. Their FlatBuffers and UTF-8/binary scalar payload buffers are
+    /// charged by visible length, so slices may retain a larger backing allocation. Clones share
+    /// the computed estimate. Allocator bookkeeping, registry bookkeeping, plugin-owned heap
+    /// allocations, and sharing with other footers are omitted.
+    pub fn projected_retained_bytes(&self) -> usize {
+        *self
+            .projected_retained_bytes_cell
+            .get_or_init(|| self.estimate_projected_retained_bytes())
+    }
+
+    /// Computes the estimate without using the shared cell.
+    ///
+    /// A parsed footer projects its layout from the verified FlatBuffer, so that sizing does not
+    /// build lazy layouts. A footer built in memory walks its layout tree instead.
+    fn estimate_projected_retained_bytes(&self) -> usize {
+        let mut statistics_footprint = StatisticsFootprint::default();
+        let root_dtype_bytes = statistics_footprint.add_dtype(self.root_layout.dtype());
+        let mut layout_footprint = LayoutFootprint::default();
+        let layout_bytes = match &self.verified_layout {
+            Some(layout) => layout
+                .projected_retained_bytes()
+                .saturating_add(size_of::<VerifiedLayout>()),
+            None => self
+                .root_layout
+                .projected_retained_bytes(&mut statistics_footprint, &mut layout_footprint),
+        };
+        let statistics_bytes = self.statistics.as_ref().map_or(0, |statistics| {
+            statistics.projected_retained_bytes(&mut statistics_footprint)
+        });
+
+        // Without metadata, `segments_with_metadata` shares the segment list, so count it once.
+        let segments_bytes = self.segments.len().saturating_mul(size_of::<SegmentSpec>());
+        let segments_with_metadata_bytes =
+            if Arc::ptr_eq(&self.segments, &self.segments_with_metadata) {
+                0
+            } else {
+                self.segments_with_metadata
+                    .len()
+                    .saturating_mul(size_of::<SegmentSpec>())
+            };
+        let metadata_bytes = self
+            .metadata
+            .iter()
+            .map(|(key, _)| size_of::<(String, SegmentSpec)>().saturating_add(key.capacity()))
+            .fold(0usize, usize::saturating_add);
+
+        size_of::<Self>()
+            .saturating_add(layout_bytes)
+            .saturating_add(root_dtype_bytes)
+            .saturating_add(statistics_bytes)
+            .saturating_add(segments_bytes)
+            .saturating_add(segments_with_metadata_bytes)
+            .saturating_add(metadata_bytes)
     }
 
     /// Returns the number of rows in the file.
@@ -330,9 +401,14 @@ fn validate_segments_within_file(segments: &[SegmentSpec], file_size: u64) -> Vo
 mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::StructFields;
     use vortex_buffer::Alignment;
+    use vortex_buffer::ByteBufferMut;
+    use vortex_layout::layout_children;
+    use vortex_layout::layouts::chunked::ChunkedLayout;
     use vortex_layout::layouts::flat::FlatLayout;
     use vortex_layout::segments::SegmentId;
+    use vortex_layout::session::LayoutSession;
 
     use super::*;
 
@@ -378,6 +454,90 @@ mod tests {
     fn rejects_segment_offset_length_overflow() {
         let err = validate_segments_within_file(&[segment(u64::MAX, 1)], u64::MAX).unwrap_err();
         assert!(err.to_string().contains("past the end"), "{err}");
+    }
+
+    /// An in-memory footer whose root dtype has 1024 fields. Once parsed, such a footer keeps more
+    /// bytes than it serializes to.
+    fn wide_test_footer() -> Footer {
+        let dtype = DType::Struct(
+            StructFields::from_iter((0..1024).map(|index| {
+                (
+                    format!("field_{index}"),
+                    DType::Primitive(PType::I32, Nullability::NonNullable),
+                )
+            })),
+            Nullability::NonNullable,
+        );
+        let layout =
+            FlatLayout::new(1, dtype, SegmentId::from(0), ReadContext::new([])).into_layout();
+        Footer::new(
+            layout,
+            Arc::from([segment(0, 1)]),
+            None,
+            ReadContext::new([]),
+        )
+    }
+
+    /// Writes `footer` to a file buffer and parses it back.
+    fn round_trip_footer(footer: Footer) -> VortexResult<Footer> {
+        let session = VortexSession::empty().with::<LayoutSession>();
+        let mut file = ByteBufferMut::empty();
+        for part in footer.into_serializer(&session).serialize()? {
+            file.extend_from_slice(part.as_ref());
+        }
+
+        let file = file.freeze();
+        let file_size = u64::try_from(file.len())?;
+        let mut deserializer = FooterDeserializer::new(file, session).with_size(file_size);
+        let DeserializeStep::Done(footer) = deserializer.deserialize()? else {
+            vortex_bail!("expected a complete serialized file to deserialize in one step");
+        };
+
+        Ok(footer)
+    }
+
+    #[test]
+    fn test_parsed_wide_footer_estimate_exceeds_serialized_size() -> VortexResult<()> {
+        let footer = round_trip_footer(wide_test_footer())?;
+        let Some(serialized_size) = footer.approx_byte_size() else {
+            vortex_bail!("expected a parsed footer to have a serialized size");
+        };
+
+        assert!(footer.projected_retained_bytes() > serialized_size);
+        Ok(())
+    }
+
+    #[test]
+    fn test_in_memory_footer_estimate_grows_with_layout() {
+        let chunked_footer = |nchunks| {
+            let children = (0..nchunks)
+                .map(|_| {
+                    FlatLayout::new(1, DType::Null, SegmentId::from(0), ReadContext::new([]))
+                        .into_layout()
+                })
+                .collect();
+            let layout = ChunkedLayout::new(nchunks, DType::Null, layout_children(children));
+            Footer::new(
+                layout.into_layout(),
+                Arc::from([segment(0, 1)]),
+                None,
+                ReadContext::new([]),
+            )
+        };
+        let small = chunked_footer(1);
+        let large = chunked_footer(1024);
+        assert!(large.projected_retained_bytes() > 100 * small.projected_retained_bytes());
+    }
+
+    #[test]
+    fn test_metadata_change_recomputes_projected_retained_bytes() -> VortexResult<()> {
+        let footer = round_trip_footer(wide_test_footer())?;
+        let previous_estimate = footer.projected_retained_bytes();
+        let footer =
+            footer.with_metadata_segments(Arc::from([("metadata.key".to_string(), segment(1, 1))]));
+
+        assert!(footer.projected_retained_bytes() > previous_estimate);
+        Ok(())
     }
 
     #[test]

@@ -123,6 +123,8 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::layout_children;
+use crate::layout::ARC_HEADER_BYTES;
+use crate::layouts::file_stats::StatisticsFootprint;
 use crate::layouts::indexed::reader::IndexedReader;
 use crate::segments::SegmentSource;
 
@@ -332,6 +334,32 @@ impl IndexedLayout {
     /// The indexes attached to the data child.
     pub fn indexes(&self) -> &Arc<[IndexSpec]> {
         &self.indexes
+    }
+}
+
+impl IndexedData {
+    /// Estimates the heap bytes of the index specs: their options, index dtypes, and
+    /// partitionings. The serialized size of a declined-partition bitmap stands in for its heap
+    /// size, and the shared index kind is not counted.
+    pub(crate) fn index_specs_bytes<'a>(
+        &'a self,
+        footprint: &mut StatisticsFootprint<'a>,
+    ) -> usize {
+        self.indexes.iter().fold(
+            ARC_HEADER_BYTES.saturating_add(size_of_val(self.indexes.as_ref())),
+            |bytes, spec| {
+                let partitioning_bytes = spec.partitioning.as_ref().map_or(0, |partitioning| {
+                    ARC_HEADER_BYTES
+                        .saturating_add(size_of_val(partitioning.index_ends.as_ref()))
+                        .saturating_add(partitioning.declined.serialized_size())
+                });
+                bytes
+                    .saturating_add(ARC_HEADER_BYTES)
+                    .saturating_add(spec.options.len())
+                    .saturating_add(footprint.add_dtype(&spec.index_dtype))
+                    .saturating_add(partitioning_bytes)
+            },
+        )
     }
 }
 
