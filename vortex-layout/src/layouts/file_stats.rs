@@ -1190,6 +1190,7 @@ mod tests {
         for value in values {
             builder.append_value(*value);
         }
+
         builder.finish()
     }
 
@@ -1245,6 +1246,7 @@ mod tests {
         let partial_bytes = scalar_payload_bytes(&partial_value);
         let value_bytes = scalar_payload_bytes(value);
         assert_eq!(partial_bytes.as_ptr(), value_bytes.as_ptr());
+
         let shared_stats = AggregateStats::new(vec![rebuilt.clone()]);
         let inexact_payload = match shared_stats.to_stats_set().get(stat) {
             Precision::Inexact(payload) => payload,
@@ -1361,6 +1363,7 @@ mod tests {
                 - union.dtype().projected_retained_bytes(),
             size_of::<ScalarValue>() + name.len()
         );
+
         Ok(())
     }
 
