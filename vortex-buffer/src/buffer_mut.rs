@@ -7,6 +7,7 @@ use std::any::type_name;
 use std::cmp::max;
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::ops::DerefMut;
 
@@ -56,6 +57,25 @@ pub struct BufferMut<T> {
 unsafe impl<T: Send> Send for BufferMut<T> {}
 // SAFETY: shared access to BufferMut only exposes shared access to T.
 unsafe impl<T: Sync> Sync for BufferMut<T> {}
+
+impl<T> Drop for BufferMut<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if const { std::mem::needs_drop::<T>() } {
+            let len = std::mem::replace(&mut self.length, 0);
+            if len > 0 {
+                // SAFETY: `ptr` addresses `len` initialized `T` values in the uniquely owned
+                // `self.allocation`, which drops after this `drop` body returns or unwinds.
+                unsafe {
+                    std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                        self.ptr.as_ptr(),
+                        len,
+                    ));
+                }
+            }
+        }
+    }
+}
 
 impl<T> BufferMut<T> {
     /// Create a new `BufferMut` with the requested alignment and capacity.
@@ -497,21 +517,31 @@ impl<T> BufferMut<T> {
     /// Clear the buffer, retaining any existing capacity.
     #[inline]
     pub fn clear(&mut self) {
-        self.length = 0;
+        self.truncate(0);
     }
 
-    /// Shortens the buffer, keeping the first `len` bytes and dropping the
+    /// Shortens the buffer, keeping the first `len` elements and dropping the
     /// rest.
     ///
-    /// If `len` is greater than the buffer's current length, this has no
-    /// effect.
+    /// If `len` is greater than or equal to the buffer's current length, this
+    /// has no effect.
     ///
     /// Existing underlying capacity is preserved.
     #[inline]
     pub fn truncate(&mut self, len: usize) {
-        if len <= self.len() {
-            // SAFETY: Shrinking the buffer cannot expose uninitialized bytes.
-            unsafe { self.set_len(len) };
+        if len < self.length {
+            let old_len = self.length;
+            self.length = len;
+            if const { std::mem::needs_drop::<T>() } {
+                // SAFETY: `self.length` has already been reduced to `len`, and `len..old_len`
+                // holds initialized `T` values within the uniquely owned allocation.
+                unsafe {
+                    std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                        self.ptr.as_ptr().add(len),
+                        old_len - len,
+                    ));
+                }
+            }
         }
     }
 
@@ -959,20 +989,31 @@ impl<T> BufferMut<T> {
             .capacity
             .checked_mul(size_of::<T>())
             .vortex_expect("buffer capacity overflow");
+        let this = ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop` and `T: ByteRepr` implies `T: Copy`.
+        let allocation = unsafe { std::ptr::read(&raw const this.allocation) };
         ByteBufferMut {
-            allocation: self.allocation,
-            ptr: self.ptr.cast(),
-            length: self.length * size_of::<T>(),
+            allocation,
+            ptr: this.ptr.cast(),
+            length: this.length * size_of::<T>(),
             capacity,
-            alignment: self.alignment,
+            alignment: this.alignment,
             _marker: Default::default(),
         }
     }
 
     /// Freeze the `BufferMut` into a `Buffer`.
     pub fn freeze(self) -> Buffer<T> {
-        let offset = self.ptr.cast::<u8>().addr().get() - self.allocation.ptr().addr().get();
-        Buffer::from_allocation(self.allocation, offset, self.length, self.alignment)
+        let this = ManuallyDrop::new(self);
+        let offset = this.ptr.cast::<u8>().addr().get() - this.allocation.ptr().addr().get();
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, transferring ownership of `allocation`
+        // and any initialized `T` elements to the returned `Buffer`.
+        let allocation = unsafe { std::ptr::read(&raw const this.allocation) };
+        if const { std::mem::needs_drop::<T>() } {
+            Buffer::from_dropped_allocation(allocation, offset, this.length, this.alignment)
+        } else {
+            Buffer::from_allocation(allocation, offset, this.length, this.alignment)
+        }
     }
 
     /// Return a `BufferMut<T>` with the same data as this one with the given alignment.
@@ -980,7 +1021,7 @@ impl<T> BufferMut<T> {
     /// If the data is already properly aligned, this is a metadata-only operation.
     ///
     /// If the data is not aligned, we copy it into a new allocation.
-    pub fn aligned(self, alignment: Alignment) -> Self
+    pub fn aligned(mut self, alignment: Alignment) -> Self
     where
         T: Copy,
     {
@@ -988,7 +1029,8 @@ impl<T> BufferMut<T> {
             misaligned_scalar_type(alignment, Alignment::of::<T>());
         }
         if self.as_ptr().align_offset(alignment.as_usize()) == 0 {
-            Self { alignment, ..self }
+            self.alignment = alignment;
+            self
         } else {
             let capacity = self.capacity();
             let allocator = self.allocation.allocator().clone();
@@ -1018,12 +1060,16 @@ impl<T> BufferMut<T> {
             "Buffer type alignment mismatch"
         );
 
+        let this = ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, transferring ownership of `allocation`
+        // and the initialized elements to `BufferMut<U>`.
+        let allocation = unsafe { std::ptr::read(&raw const this.allocation) };
         BufferMut {
-            allocation: self.allocation,
-            ptr: self.ptr.cast(),
-            length: self.length,
-            capacity: self.capacity,
-            alignment: self.alignment,
+            allocation,
+            ptr: this.ptr.cast(),
+            length: this.length,
+            capacity: this.capacity,
+            alignment: this.alignment,
             _marker: std::marker::PhantomData,
         }
     }
@@ -1113,7 +1159,11 @@ impl<T> BufferMut<T> {
 
         // We store `begin` in the case that the lower bound hint is incorrect.
         let begin: *const T = self.spare_capacity_mut().as_mut_ptr().cast();
-        let mut dst: *mut T = begin.cast_mut();
+        let mut guard = ExtendGuard {
+            begin,
+            dst: begin.cast_mut(),
+            length: &mut self.length,
+        };
 
         // As a first step, we manually iterate the iterator up to the known capacity.
         for _ in 0..unwritten {
@@ -1124,22 +1174,16 @@ impl<T> BufferMut<T> {
 
             // SAFETY: We have reserved enough capacity to hold this item, and `dst` is a pointer
             // derived from a valid reference to byte data.
-            unsafe { dst.write(item) };
+            unsafe { guard.dst.write(item) };
 
             // Note: We used to have `dst.add(iteration).write(item)`, here. However this was much
             // slower than just incrementing `dst`.
             // SAFETY: The offsets fits in `isize`, and because we were able to reserve the memory
             // we know that `add` will not overflow.
-            unsafe { dst = dst.add(1) };
+            unsafe { guard.dst = guard.dst.add(1) };
         }
 
-        // SAFETY: `dst` was derived from `begin`, which were both valid references to byte data,
-        // and since the only operation that `dst` has is `add`, we know that `dst >= begin`.
-        let items_written = unsafe { dst.offset_from_unsigned(begin) };
-        let length = self.len() + items_written;
-
-        // SAFETY: We have written valid items between the old length and the new length.
-        unsafe { self.set_len(length) };
+        drop(guard);
 
         // Finally, since the iterator will have arbitrarily more items to yield, we push the
         // remaining items normally.
@@ -1158,27 +1202,25 @@ impl<T> BufferMut<T> {
         );
 
         let begin: *const T = self.spare_capacity_mut().as_mut_ptr().cast();
-        let mut dst: *mut T = begin.cast_mut();
+        let mut guard = ExtendGuard {
+            begin,
+            dst: begin.cast_mut(),
+            length: &mut self.length,
+        };
 
         iter.for_each(|item| {
             // SAFETY: We have reserved enough capacity to hold this item, and `dst` is a pointer
             // derived from a valid reference to byte data.
-            unsafe { dst.write(item) };
+            unsafe { guard.dst.write(item) };
 
             // Note: We used to have `dst.add(iteration).write(item)`, here. However this was much
             // slower than just incrementing `dst`.
             // SAFETY: The offset fits in `isize`, and because we were able to reserve the memory
             // we know that `add` will not overflow.
-            unsafe { dst = dst.add(1) };
+            unsafe { guard.dst = guard.dst.add(1) };
         });
 
-        // SAFETY: `dst` starts at `begin` and advances by one for each item, so both pointers refer
-        // to the same allocation and `dst` is at or after `begin`.
-        let items_written = unsafe { dst.offset_from_unsigned(begin) };
-        let length = self.len() + items_written;
-
-        // SAFETY: We have written valid items between the old length and the new length.
-        unsafe { self.set_len(length) };
+        drop(guard);
     }
 
     /// Creates a `BufferMut` from an iterator with a trusted length.
@@ -1242,6 +1284,23 @@ impl<T> FromIterator<T> for BufferMut<T> {
         let mut buffer = Self::with_capacity(iter.size_hint().0);
         buffer.extend(iter);
         buffer
+    }
+}
+
+struct ExtendGuard<'a, T> {
+    begin: *const T,
+    dst: *mut T,
+    length: &'a mut usize,
+}
+
+impl<T> Drop for ExtendGuard<'_, T> {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: `dst` starts at `begin` and advances by one for each written item in the
+        // reserved allocation, so `dst >= begin` within the same allocated object.
+        let items_written = unsafe { self.dst.offset_from_unsigned(self.begin) };
+        *self.length += items_written;
     }
 }
 
@@ -1600,5 +1659,81 @@ mod tests {
             },
             "Buffer type alignment mismatch",
         );
+    }
+
+    #[derive(Debug)]
+    struct DropCounter<'a> {
+        id: u32,
+        drops: &'a Cell<usize>,
+    }
+
+    impl Drop for DropCounter<'_> {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    #[test]
+    fn drop_counter_tracks_push_truncate_clear_drop_and_panics() {
+        let drops = Cell::new(0);
+        let make = |id| DropCounter { id, drops: &drops };
+
+        let mut buf = BufferMut::with_capacity_preferred_aligned(1, Alignment::of::<u64>(), None);
+        for id in 0..8 {
+            buf.push(make(id));
+        }
+        buf.shrink_to_fit();
+        assert_eq!(drops.get(), 0);
+        assert_eq!(
+            buf.iter().map(|v| v.id).collect::<Vec<_>>(),
+            (0..8).collect::<Vec<_>>()
+        );
+
+        buf.truncate(10);
+        assert_eq!(drops.get(), 0);
+
+        buf.truncate(5);
+        assert_eq!(drops.get(), 3);
+        assert_eq!(buf.len(), 5);
+
+        buf.clear();
+        assert_eq!(drops.get(), 8);
+        assert!(buf.is_empty());
+
+        buf.push(make(8));
+        buf.push(make(9));
+        let frozen = buf.freeze();
+        assert_eq!(drops.get(), 8);
+        assert_eq!(frozen.iter().map(|v| v.id).collect::<Vec<_>>(), vec![8, 9]);
+        drop(frozen);
+        assert_eq!(drops.get(), 10);
+
+        // Mid-iteration panic in `from_iter` (`extend_iter`) drops already-written items.
+        drops.set(0);
+        assert_panics_with(
+            || {
+                let iter = (0..5).filter(|_| true).map(|i| {
+                    assert!(i < 3, "extend_iter boom");
+                    make(i)
+                });
+                drop(BufferMut::from_iter(iter));
+            },
+            "extend_iter boom",
+        );
+        assert_eq!(drops.get(), 3);
+
+        // Mid-iteration panic in `from_trusted_len_iter` (`extend_trusted`) drops written items.
+        drops.set(0);
+        assert_panics_with(
+            || {
+                let iter = (0..5).map(|i| {
+                    assert!(i < 4, "extend_trusted boom");
+                    make(i)
+                });
+                drop(BufferMut::from_trusted_len_iter(iter));
+            },
+            "extend_trusted boom",
+        );
+        assert_eq!(drops.get(), 4);
     }
 }
