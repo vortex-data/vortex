@@ -18,6 +18,7 @@ use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_mask::Mask;
 
 use self::records::take_byte_records;
@@ -163,17 +164,31 @@ pub(crate) fn take<V: FixedWidthArray>(
 
     let source = V::values(array);
     let values = match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
+        let indices = indices.as_slice::<I>();
+        ensure_in_bounds(indices, array.len())?;
         take_byte_records(
             &source,
             V::byte_width(array),
             array.len(),
-            indices.as_slice::<I>(),
+            indices,
             ctx.allocator(),
         )
     })?;
     Ok(Some(
         with_values(array, values, indices.len(), validity)?.into_array(),
     ))
+}
+
+/// Returns an error if any of `indices` is out of bounds for `len` values.
+///
+/// The indices can be dictionary codes read from a file, which are not validated when the
+/// dictionary is built, so an out-of-bounds index is invalid input rather than a broken invariant.
+fn ensure_in_bounds<I: UnsignedPType>(indices: &[I], len: usize) -> VortexResult<()> {
+    if let Some(max) = indices.iter().copied().max() {
+        let max: usize = max.as_();
+        vortex_ensure!(max < len, "take index {max} out of bounds for length {len}");
+    }
+    Ok(())
 }
 
 fn take_contiguous_ranges<V: FixedWidthArray>(
