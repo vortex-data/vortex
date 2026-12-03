@@ -1186,7 +1186,10 @@ impl CudaStream {
         finished
     }
 
-    /// Copies `source` into a new allocation on this stream.
+    /// Copies `source` into a new allocation on this stream, returning once CUDA is done reading
+    /// `source`.
+    ///
+    /// For slices, arrays, and vectors, this waits for the copy on the stream.
     pub fn clone_htod<T: DeviceRepr, Source: HostSlice<T> + ?Sized>(
         self: &Arc<Self>,
         source: &Source,

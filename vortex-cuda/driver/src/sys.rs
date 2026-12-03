@@ -151,7 +151,7 @@ pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
 pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x2;
 pub const CU_MEMHOSTALLOC_WRITECOMBINED: c_uint = 0x4;
 
-// CUDA 13.1's CUmemcpyAttributes_v1. Zero location types leave the hints unspecified.
+// CUDA 13.0's CUmemcpyAttributes_v1. Zero location types leave the hints unspecified.
 #[repr(C)]
 struct CUmemcpyAttributes {
     srcAccessOrder: c_uint,
@@ -163,7 +163,7 @@ struct CUmemcpyAttributes {
 const CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL: c_uint = 0x2;
 
 // Unlike the unversioned entry point, v2 has no failIdx argument.
-type CuMemcpyBatchAsyncV2 = unsafe extern "system" fn(
+type CuMemcpyBatchAsyncV2 = unsafe extern "C" fn(
     dsts: *mut CUdeviceptr,
     srcs: *mut CUdeviceptr,
     sizes: *mut usize,

@@ -354,7 +354,7 @@ impl CudaExecutionCtx {
 /// return immediately. The returned [`Canonical`] may reference device buffers
 /// with in-flight writes.
 ///
-/// ## Pageable vs. page-locked (pinned) host memory
+/// ## Borrowed vs. pooled host memory
 ///
 /// Borrowed host slices can be reused as soon as [`CudaExecutionCtx::copy_to_device`] returns,
 /// even if the stream is still busy. The driver waits for the transfer if needed to ensure CUDA
