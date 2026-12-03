@@ -84,24 +84,13 @@ impl ZoneMap {
             vortex_bail!("Array dtype does not match expected zone map dtype: {expected_dtype}");
         }
 
-        // SAFETY: We checked that the array matches the expected stats-table schema.
-        Ok(unsafe { Self::new_unchecked(column_dtype, array, aggregate_fns, zone_len, row_count) })
-    }
-
-    pub(super) unsafe fn new_unchecked(
-        column_dtype: DType,
-        array: StructArray,
-        aggregate_fns: Arc<[AggregateFnRef]>,
-        zone_len: u64,
-        row_count: u64,
-    ) -> Self {
-        Self {
+        Ok(Self {
             column_dtype,
             array,
             aggregate_fns,
             zone_len,
             row_count,
-        }
+        })
     }
 
     /// Returns the [`DType`] of the statistics table given a set of statistics and column [`DType`].
@@ -110,23 +99,6 @@ impl ZoneMap {
     #[deprecated(note = "use aggregate-function zoned stats instead")]
     pub fn dtype_for_stats_table(column_dtype: &DType, present_stats: &[Stat]) -> DType {
         legacy_stats_table_dtype(column_dtype, present_stats)
-    }
-
-    #[cfg(test)]
-    fn try_new_legacy(
-        column_dtype: DType,
-        array: StructArray,
-        stats: Arc<[Stat]>,
-        zone_len: u64,
-        row_count: u64,
-    ) -> VortexResult<Self> {
-        let expected_dtype = legacy_stats_table_dtype(&column_dtype, &stats);
-        if &expected_dtype != array.dtype() {
-            vortex_bail!("Array dtype does not match expected zone map dtype: {expected_dtype}");
-        }
-
-        // SAFETY: We checked that the array matches the expected legacy stats-table schema.
-        Ok(unsafe { Self::new_unchecked(column_dtype, array, Arc::new([]), zone_len, row_count) })
     }
 
     /// Apply a pruning predicate to this zone map.
@@ -318,21 +290,7 @@ impl ZoneMap {
     }
 
     fn stat_field_expr(&self, stat: Stat) -> Option<Expression> {
-        if let Some(aggregate_fn) = stat.aggregate_fn()
-            && let Some(expr) = self.aggregate_field_expr(&aggregate_fn)
-        {
-            return Some(expr);
-        }
-
-        self.legacy_stat_field_expr(stat)
-    }
-
-    fn legacy_stat_field_expr(&self, stat: Stat) -> Option<Expression> {
-        if self.array.unmasked_field_by_name_opt(stat.name()).is_some() {
-            return Some(get_item(stat.name(), root()));
-        }
-
-        None
+        self.aggregate_field_expr(&stat.aggregate_fn()?)
     }
 }
 
@@ -409,6 +367,8 @@ mod tests {
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_bail;
+    use vortex_expr::ArrayExprExt;
     use vortex_expr::BoundExpression;
     use vortex_expr::Expression;
     use vortex_expr::cast;
@@ -422,8 +382,37 @@ mod tests {
     use vortex_functions::expr::is_null;
     use vortex_mask::Mask;
 
+    use crate::layouts::zoned::schema::legacy_stats_table_dtype;
+    use crate::layouts::zoned::schema::legacy_stats_to_aggregates;
     use crate::layouts::zoned::zone_map::ZoneMap;
     use crate::test::SESSION;
+
+    impl ZoneMap {
+        /// Returns the zone map that a reader reads from a legacy `vortex.stats` zone table of
+        /// `stats`: the table converted to the aggregate schema.
+        fn try_new_legacy(
+            column_dtype: DType,
+            array: StructArray,
+            stats: Arc<[Stat]>,
+            zone_len: u64,
+            row_count: u64,
+        ) -> VortexResult<Self> {
+            let expected_dtype = legacy_stats_table_dtype(&column_dtype, &stats);
+            if &expected_dtype != array.dtype() {
+                vortex_bail!(
+                    "Array dtype does not match expected zone map dtype: {expected_dtype}"
+                );
+            }
+
+            let (aggregate_fns, projection) =
+                legacy_stats_to_aggregates(&column_dtype, array.dtype(), &stats);
+            let array = array
+                .into_array()
+                .apply(&projection)?
+                .execute::<StructArray>(&mut SESSION.create_execution_ctx())?;
+            Self::try_new(column_dtype, array, aggregate_fns, zone_len, row_count)
+        }
+    }
 
     fn falsify(expr: &Expression, dtype: DType) -> BoundExpression {
         expr.bind(&dtype)

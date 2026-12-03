@@ -41,6 +41,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
+use vortex_expr::root;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -53,6 +54,7 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
+use crate::layouts::zoned::reader::ZoneMapSpec;
 use crate::layouts::zoned::reader::ZonedReader;
 use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::schema::aggregate_stats_table_dtype;
@@ -262,7 +264,16 @@ impl LegacyStatsLayout {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        if self.zone_len == 0 {
+        // The zone table names its fields by `Stat`, so read it as the aggregates it converts to,
+        // as the scan plan does.
+        let stats = self
+            .legacy_stats()
+            .vortex_expect("LegacyStatsLayout always stores legacy stats");
+        let (aggregate_fns, zones_projection) =
+            legacy_stats_to_aggregates(self.dtype(), &self.stats_table_dtype, stats);
+        // Older files may record a zero zone length, and a table with no stat that converts to an
+        // aggregate has nothing to prune with.
+        if self.zone_len == 0 || aggregate_fns.is_empty() {
             return self
                 .slot(0)?
                 .vortex_expect("ZonedLayout always has a data child")
@@ -272,6 +283,11 @@ impl LegacyStatsLayout {
         Ok(Arc::new(ZonedReader::try_new(
             self.clone(),
             self.nzones(),
+            ZoneMapSpec {
+                zone_len: self.zone_len,
+                aggregate_fns,
+                zones_projection,
+            },
             name,
             segment_source,
             session.clone(),
@@ -360,6 +376,11 @@ impl ZonedLayout {
         Ok(Arc::new(ZonedReader::try_new(
             self.clone(),
             self.nzones(),
+            ZoneMapSpec {
+                zone_len: self.zone_len,
+                aggregate_fns: self.aggregate_fns(),
+                zones_projection: root(),
+            },
             name,
             segment_source,
             session.clone(),

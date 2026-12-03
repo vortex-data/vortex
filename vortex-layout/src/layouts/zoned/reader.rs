@@ -10,6 +10,7 @@ use itertools::Itertools;
 use tracing::trace;
 use vortex_array::ArrayRef;
 use vortex_array::MaskFuture;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_buffer::BitBufferMut;
@@ -18,6 +19,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_expr::BoundExpression;
+use vortex_expr::Expression;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -28,9 +30,18 @@ use crate::LazyReaderChildren;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::VTable;
-use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::pruning::PruningState;
 use crate::segments::SegmentSource;
+
+/// How a [`ZonedReader`] reads the zones child of its layout as a zone map.
+pub(crate) struct ZoneMapSpec {
+    /// The number of rows in each zone. Only the final zone may be shorter.
+    pub(crate) zone_len: usize,
+    /// The aggregates of the zone map, in field order.
+    pub(crate) aggregate_fns: Arc<[AggregateFnRef]>,
+    /// Converts the zones child to the zone map schema of `aggregate_fns`.
+    pub(crate) zones_projection: Expression,
+}
 
 pub struct ZonedReader {
     dtype: DType,
@@ -42,19 +53,23 @@ pub struct ZonedReader {
 }
 
 impl ZonedReader {
-    pub(super) fn try_new<V>(
+    pub(super) fn try_new<V: VTable>(
         layout: Layout<V>,
         zone_count: usize,
+        spec: ZoneMapSpec,
         name: Arc<str>,
         segment_source: Arc<dyn SegmentSource>,
         session: VortexSession,
         ctx: crate::LayoutReaderContext,
-    ) -> VortexResult<Self>
-    where
-        V: VTable<LayoutData = ZonedData>,
-    {
-        let aggregate_fns = layout.aggregate_fns();
-        let dtypes = vec![layout.dtype().clone(), layout.stats_table_dtype.clone()];
+    ) -> VortexResult<Self> {
+        let ZoneMapSpec {
+            zone_len,
+            aggregate_fns,
+            zones_projection,
+        } = spec;
+        let zones_dtype = V::child_dtype(&layout, 1)?;
+        let zones_projection = zones_projection.bind(&zones_dtype)?;
+        let dtypes = vec![layout.dtype().clone(), zones_dtype];
         let names = vec![Arc::clone(&name), format!("{}.zones", name).into()];
         let lazy_children = Arc::new(LazyReaderChildren::new(
             Arc::clone(layout.children()),
@@ -66,7 +81,6 @@ impl ZonedReader {
         ));
         let dtype = layout.dtype().clone();
         let row_count = layout.row_count();
-        let zone_len = layout.zone_len;
 
         // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
         vortex_ensure!(
@@ -84,7 +98,9 @@ impl ZonedReader {
             pruning: PruningState::new(
                 layout,
                 zone_count,
+                zone_len,
                 aggregate_fns,
+                zones_projection,
                 Arc::clone(&lazy_children),
                 session,
             ),
@@ -283,14 +299,16 @@ mod test {
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_utils::aliases::hash_set::HashSet;
 
     use crate::LayoutParts;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
-    use crate::children::OwnedLayoutChildren;
+    use crate::LayoutWriterContext;
+    use crate::VTable;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
-    use crate::layouts::zoned::LegacyStatsLayoutEncoding;
+    use crate::layouts::zoned::LegacyStats;
     use crate::layouts::zoned::ZoneMapSchema;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::ZonedData;
@@ -317,7 +335,11 @@ mod test {
     #[fixture]
     /// Create a stats layout with three chunks of primitive arrays.
     fn stats_layout() -> (Arc<dyn SegmentSource>, LayoutRef) {
-        let ctx = ArrayContext::empty();
+        write_stats_layout(ArrayContext::empty().into())
+    }
+
+    /// Writes the values 1 to 9 in zones of 3 rows, with the layouts that `ctx` permits.
+    fn write_stats_layout(ctx: LayoutWriterContext) -> (Arc<dyn SegmentSource>, LayoutRef) {
         let segments = Arc::new(TestSegments::default());
         let (ptr, eof) = SequenceId::root().split();
         let strategy = ZonedStrategy::new(
@@ -340,7 +362,7 @@ mod test {
         let layout = block_on(|handle| async move {
             let session = session_with_handle(handle);
             strategy
-                .write_stream(ctx.into(), segments2, array_stream, eof, &session)
+                .write_stream(ctx, segments2, array_stream, eof, &session)
                 .await
         })
         .unwrap();
@@ -469,6 +491,8 @@ mod test {
         })
     }
 
+    /// A legacy `vortex.stats` layout prunes with its `Stat`-named zone table, unless the file
+    /// records a zero zone length, as older files may.
     #[rstest]
     #[case::zero_zone_len(0, [true; 9])]
     #[case::zoned_reader(
@@ -476,31 +500,23 @@ mod test {
         [false, false, false, false, false, false, true, true, true]
     )]
     fn test_legacy_zoned_reader(
-        #[from(stats_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
         #[case] zone_len: u32,
         #[case] expected: [bool; 9],
     ) -> VortexResult<()> {
-        let zoned_layout = layout.as_::<Zoned>();
-        let children = OwnedLayoutChildren::layout_children(vec![
-            layout
-                .slot(0)?
-                .vortex_expect("ZonedLayout always has a data child"),
-            layout
-                .slot(1)?
-                .vortex_expect("ZonedLayout always has a stats child"),
-        ]);
-        // A legacy layout over an aggregate zone table has no wire form, so it is assembled here
-        // and not read through the plugin.
+        let ctx = LayoutWriterContext::from(ArrayContext::empty())
+            .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]));
+        let (segments, layout) = write_stats_layout(ctx);
+        let legacy = layout.as_::<LegacyStats>();
+        // The plugin reads a zero zone length as it is, so the layout is rebuilt with `zone_len`.
         let legacy_layout = LayoutParts::new(
-            LegacyStatsLayoutEncoding,
+            LegacyStats,
             layout.dtype().clone(),
             layout.row_count(),
             vec![],
-            children,
+            Arc::clone(legacy.children()),
             ZonedData {
                 zone_len: zone_len as usize,
-                zone_map_schema: zoned_layout.zone_map_schema.clone(),
-                stats_table_dtype: zoned_layout.stats_table_dtype.clone(),
+                ..legacy.data().clone()
             },
         )
         .into_typed()
