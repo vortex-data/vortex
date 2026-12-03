@@ -1,16 +1,27 @@
 # Nightly Hegel property tests with fresh random seeds.
 #
 # Pull request CI runs every Hegel test with the same derandomized seed, because hegeltest
-# detects CI through the `CI` and `GITHUB_ACTIONS` variables. This workflow unsets them, so each
-# round draws new seeds, and repeats the Hegel crates' tests until its time budget runs out.
+# detects CI through the `CI` and `GITHUB_ACTIONS` variables. This workflow unsets them, so every
+# test process draws its own random 64-bit seed. Several shards run in parallel, and each reruns
+# only the `#[hegel::test]` functions (found by `scripts/hegel-test-filter.py`) until its time
+# budget runs out, so the cases differ between rounds, shards and nights.
 #
 # hegeltest saves each failing example to `.hegel/examples` in the crate directory, and replays
-# saved examples before generating new ones. The cache below carries those databases from one run
-# to the next, so a failure found one night is retried first every night until it is fixed.
+# saved examples before generating new ones. Passing examples are not saved. The cache below
+# carries each shard's database from one run to the next, so a failure found one night is
+# retried first every night until it is fixed.
+#
+# Newer hegeltest releases read `HEGEL_DEFAULT_PROFILE`, `HEGEL_DATABASE` and `HEGEL_TEST_CASES`,
+# which would replace unsetting the CI variables. The pinned release reads none of them.
 
 name: Hegel Nightly
 
 on:
+  # A short run checks changes to this workflow and its test filter.
+  pull_request:
+    paths:
+      - .github/workflows/hegel-nightly.yml
+      - scripts/hegel-test-filter.py
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -23,40 +34,25 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   hegel:
-    name: "Hegel property tests (random seeds)"
+    name: "Hegel property tests (shard ${{ matrix.shard }})"
     timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=arm64-ci-test/image=ubuntu26-full-arm64-pre-v2/extras=s3-cache/tag=hegel-nightly', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format('runs-on={0}/runner=arm64-ci-test/image=ubuntu26-full-arm64-pre-v2/extras=s3-cache/tag=hegel-nightly-{2}', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'), matrix.shard)
           || 'ubuntu-24.04-arm' }}
     env:
-      # Every crate that runs Hegel tests, directly or through a `_test-harness-hegel` feature.
-      HEGEL_PACKAGES: >-
-        -p vortex-alp
-        -p vortex-decimal-byte-parts
-        -p vortex-fastlanes
-        -p vortex-fsst
-        -p vortex-parquet-variant
-        -p vortex-sequence
-        -p vortex-array
-        -p vortex-arrow
-        -p vortex-buffer
-        -p vortex-json
-        -p vortex-spatial
-        -p vortex-temporal
-        -p vortex-tensor
-        -p vortex-uuid
-        -p vortex-functions
-        -p vortex-mask
-        -p vortex-row
-      BUDGET_MINUTES: ${{ inputs.budget_minutes || 120 }}
+      BUDGET_MINUTES: ${{ github.event_name == 'pull_request' && 5 || inputs.budget_minutes || 120 }}
     steps:
       - parallel:
           - uses: runs-on/action@v2
@@ -76,8 +72,12 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: "**/.hegel"
-          key: hegel-db-${{ github.run_id }}
-          restore-keys: hegel-db-
+          key: hegel-db-${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: hegel-db-${{ matrix.shard }}-
+      - name: Find Hegel tests
+        run: |
+          echo "HEGEL_PACKAGES=$(python3 scripts/hegel-test-filter.py --packages)" >> "$GITHUB_ENV"
+          echo "HEGEL_FILTER=$(python3 scripts/hegel-test-filter.py)" >> "$GITHUB_ENV"
       - name: Build tests
         run: cargo nextest run --cargo-profile ci --locked --all-features $HEGEL_PACKAGES --no-run
       - name: Run Hegel tests until the budget runs out
@@ -89,27 +89,32 @@ jobs:
             echo "::group::Round $round"
             # Without CI and GITHUB_ACTIONS, hegeltest draws a random seed and uses its database.
             if ! env -u CI -u GITHUB_ACTIONS cargo nextest run --cargo-profile ci --locked \
-                --all-features $HEGEL_PACKAGES --no-fail-fast; then
+                --all-features $HEGEL_PACKAGES -E "$HEGEL_FILTER" --no-fail-fast; then
               echo "::endgroup::"
               echo "::error::Hegel tests failed in round $round"
               echo "Hegel tests failed in round $round. The failing examples are in the" \
-                "hegel-db artifact and are replayed first in the next run." >> "$GITHUB_STEP_SUMMARY"
+                "hegel-db-${{ matrix.shard }} artifact and are replayed first in the next run." >> "$GITHUB_STEP_SUMMARY"
               exit 1
             fi
             echo "::endgroup::"
           done
-          echo "Hegel tests passed $round rounds with random seeds." >> "$GITHUB_STEP_SUMMARY"
+          echo "Hegel tests passed $round rounds with random seeds on shard ${{ matrix.shard }}." >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the cache in step with the databases
+        if: always()
+        # An empty entry at the root makes the save below replace an older cache even when no
+        # failures remain, so fixed failures stop being restored.
+        run: mkdir -p .hegel
       - name: Save Hegel example databases
         if: always()
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: "**/.hegel"
-          key: hegel-db-${{ github.run_id }}
+          key: hegel-db-${{ matrix.shard }}-${{ github.run_id }}
       - name: Upload Hegel example databases
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
-          name: hegel-db
+          name: hegel-db-${{ matrix.shard }}
           path: "**/.hegel"
           include-hidden-files: true
           if-no-files-found: ignore
