@@ -54,6 +54,7 @@ import dev.vortex.relocated.org.apache.arrow.vector.complex.impl.UnionListWriter
 import dev.vortex.relocated.org.apache.arrow.vector.complex.impl.UnionMapWriter;
 import dev.vortex.relocated.org.apache.arrow.vector.types.TimeUnit;
 import dev.vortex.relocated.org.apache.arrow.vector.types.pojo.ArrowType;
+import dev.vortex.relocated.org.apache.arrow.vector.types.pojo.Field;
 import dev.vortex.relocated.org.apache.arrow.vector.types.pojo.FieldType;
 import dev.vortex.relocated.org.apache.arrow.vector.util.Text;
 import java.math.BigDecimal;
@@ -81,6 +82,37 @@ final class VortexArrowColumnVectorTest {
     @AfterAll
     static void closeAllocator() {
         ALLOCATOR.close();
+    }
+
+    @Test
+    void variantStorageReadAsStructKeepsMetadataAndValueOrder() {
+        Field field = new Field(
+                "v",
+                new FieldType(
+                        true,
+                        ArrowType.Struct.INSTANCE,
+                        null,
+                        java.util.Map.of("ARROW:extension:name", "arrow.parquet.variant")),
+                java.util.List.of(
+                        Field.nullable("metadata", ArrowType.Binary.INSTANCE),
+                        Field.nullable("value", ArrowType.Binary.INSTANCE)));
+        try (StructVector vector = (StructVector) field.createVector(ALLOCATOR)) {
+            vector.allocateNew();
+            vector.getChild("metadata", VarBinaryVector.class).setSafe(0, new byte[] {1, 0, 0});
+            vector.getChild("value", VarBinaryVector.class).setSafe(0, new byte[] {4});
+            vector.setIndexDefined(0);
+            vector.setValueCount(1);
+            StructType stored =
+                    new StructType().add("metadata", DataTypes.BinaryType).add("value", DataTypes.BinaryType);
+            VortexArrowColumnVector column = new VortexArrowColumnVector(vector, stored);
+            assertArrayEquals(new byte[] {1, 0, 0}, column.getChild(0).getBinary(0));
+            assertArrayEquals(new byte[] {4}, column.getChild(1).getBinary(0));
+            if (dev.vortex.spark.SparkVariants.variantType().isEmpty()) {
+                assertArrayEquals(
+                        new byte[] {1, 0, 0},
+                        new VortexArrowColumnVector(vector).getChild(0).getBinary(0));
+            }
+        }
     }
 
     @Test
