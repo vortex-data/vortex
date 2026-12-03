@@ -9,6 +9,7 @@ use anyhow::anyhow;
 use arrow_array::ArrayRef;
 use arrow_array::Int32Array;
 use arrow_array::ListArray;
+use arrow_array::MapArray;
 use arrow_array::RecordBatch;
 use arrow_array::StructArray;
 use arrow_array::cast::AsArray;
@@ -818,6 +819,83 @@ async fn test_build_rejects_declared_fields_missing_from_source(
     let data_source = data_source_from_batch(batch, &session).await?;
 
     let declared_schema = struct_and_list_schema(struct_children, element_children, extra_columns);
+    let result = VortexDataSource::builder(data_source, session)
+        .with_arrow_schema(Arc::new(declared_schema))
+        .build()
+        .await;
+    match unstored_path {
+        None => {
+            result?;
+        }
+        Some(unstored_path) => {
+            let error = result.expect_err("the builder must reject an unstored declared field");
+            let expected =
+                format!("Arrow field {unstored_path} must be stored in the Vortex data source");
+            assert!(error.to_string().contains(&expected), "{error}");
+        }
+    }
+
+    Ok(())
+}
+
+/// The schema `{m: map<key_label: Int32, value_label: {value_children}>}`.
+fn map_schema(key_label: &str, value_label: &str, value_children: &[&str]) -> Schema {
+    Schema::new(vec![Field::new_map(
+        "m",
+        "entries",
+        Field::new(key_label, DataType::Int32, false),
+        Field::new(
+            value_label,
+            DataType::Struct(int_fields(value_children)),
+            true,
+        ),
+        false,
+        false,
+    )])
+}
+
+/// Map entries pair the key and value by position, so a repeated label must not make the builder
+/// check the value against the key.
+#[rstest]
+#[case::matching(       "key", "value", &["a"],      None)]
+#[case::value_child(    "key", "value", &["a", "b"], Some("m.entries.value.b"))]
+#[case::repeated_labels("x",   "x",     &["a", "b"], Some("m.entries.x.b"))]
+#[tokio::test]
+async fn test_build_rejects_map_values_missing_from_source(
+    #[case] key_label: &str,
+    #[case] value_label: &str,
+    #[case] value_children: &[&str],
+    #[case] unstored_path: Option<&str>,
+) -> anyhow::Result<()> {
+    let stored_schema = Arc::new(map_schema("key", "value", &["a"]));
+    let DataType::Map(entries_field, _) = stored_schema.field(0).data_type() else {
+        unreachable!("map_schema declares `m` as a map");
+    };
+    let DataType::Struct(entry_fields) = entries_field.data_type() else {
+        unreachable!("Field::new_map declares the entries as a struct");
+    };
+    let values = StructArray::new(
+        int_fields(&["a"]),
+        vec![Arc::new(Int32Array::from(vec![5, 6]))],
+        None,
+    );
+    let entries = StructArray::new(
+        entry_fields.clone(),
+        vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(values)],
+        None,
+    );
+    let map = MapArray::try_new(
+        Arc::clone(entries_field),
+        OffsetBuffer::from_lengths([1, 1]),
+        entries,
+        None,
+        false,
+    )?;
+    let batch = RecordBatch::try_new(Arc::clone(&stored_schema), vec![Arc::new(map)])?;
+    let session = VortexSession::default();
+    let data_source = data_source_from_batch(batch, &session).await?;
+
+    let declared_schema = map_schema(key_label, value_label, value_children);
     let result = VortexDataSource::builder(data_source, session)
         .with_arrow_schema(Arc::new(declared_schema))
         .build()

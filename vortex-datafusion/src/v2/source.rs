@@ -125,7 +125,9 @@ use tokio::sync::OnceCell;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
 use vortex::dtype::Nullability;
+use vortex::dtype::StructFields;
 use vortex::error::VortexError;
+use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::expr::Expression;
@@ -273,13 +275,13 @@ impl VortexDataSourceBuilder {
             Some(schema) => {
                 // Validate before projection can hide an incompatible column. Keep the supplied
                 // schema because each scan derives its own physical schema after projection.
-                let physical_schema = calculate_physical_schema(
-                    self.data_source.dtype(),
-                    &schema,
-                    &self.session.arrow(),
-                )
-                .map_err(VortexError::external)?;
-                ensure_declared_fields_stored(schema.fields(), physical_schema.fields(), None)?;
+                let dtype = self.data_source.dtype();
+                calculate_physical_schema(dtype, &schema, &self.session.arrow())
+                    .map_err(VortexError::external)?;
+                let stored_fields = dtype
+                    .as_struct_fields_opt()
+                    .vortex_expect("calculate_physical_schema rejects a non-struct dtype");
+                ensure_declared_fields_stored(schema.fields(), stored_fields, None)?;
 
                 schema
             }
@@ -369,15 +371,15 @@ impl VortexDataSourceBuilder {
 
 /// Check that the source stores every field in `declared`, the fields of the declared Arrow schema.
 ///
-/// `stored` holds the matching fields of the physical schema, which [`calculate_physical_schema`]
-/// derives from the stored fields only, so it never reports a declared field that the source lacks.
-/// DataFusion plans against the declared schema, and this source has no adapter that fills a
-/// missing field with nulls, so reading such a field would fail during the scan.
+/// [`calculate_physical_schema`] walks the stored fields only, so it never reports a declared field
+/// that the source lacks. DataFusion plans against the declared schema, and this source has no
+/// adapter that fills a missing field with nulls, so reading such a field would fail during the
+/// scan.
 ///
 /// `parent` is the dotted path of the containing field, or `None` for top-level columns.
 fn ensure_declared_fields_stored(
     declared: &Fields,
-    stored: &Fields,
+    stored: &StructFields,
     parent: Option<&str>,
 ) -> VortexResult<()> {
     for declared_field in declared {
@@ -385,10 +387,11 @@ fn ensure_declared_fields_stored(
             Some(parent) => format!("{parent}.{}", declared_field.name()),
             None => declared_field.name().clone(),
         };
-        let Some((_, stored_field)) = stored.find(declared_field.name()) else {
+        let Some(stored_dtype) = stored.field(declared_field.name()) else {
             let stored_names = stored
+                .names()
                 .iter()
-                .map(|field| field.name().as_str())
+                .map(|name| name.as_ref())
                 .collect::<Vec<_>>()
                 .join(", ");
             vortex_bail!(
@@ -396,47 +399,71 @@ fn ensure_declared_fields_stored(
             );
         };
 
-        ensure_declared_children_stored(
-            declared_field.data_type(),
-            stored_field.data_type(),
-            &path,
-        )?;
+        ensure_declared_children_stored(declared_field.data_type(), &stored_dtype, &path)?;
     }
 
     Ok(())
 }
 
 /// Apply [`ensure_declared_fields_stored`] to the nested fields of `declared`, the declared type of
-/// the field at `path`.
+/// the field at `path`, whose stored dtype is `stored`.
 ///
-/// Dictionary and run-end types keep their declared values in the physical schema, so the check
-/// does not look inside them.
+/// The walk follows the stored dtype through extension storage, and the values of run-end and
+/// dictionary types, which Vortex dtypes do not encode. A Variant has no stored fields to compare
+/// against, since its exported Arrow struct depends on how its values are shredded. A declared
+/// type whose shape differs from the stored dtype has nothing to check here, because
+/// [`calculate_physical_schema`] already rejected it.
 fn ensure_declared_children_stored(
     declared: &DataType,
-    stored: &DataType,
+    stored: &DType,
     path: &str,
 ) -> VortexResult<()> {
+    let mut stored = stored;
+    while let DType::Extension(ext) = stored {
+        stored = ext.storage_dtype();
+    }
+
     match (declared, stored) {
-        (DataType::Struct(declared), DataType::Struct(stored)) => {
+        (DataType::RunEndEncoded(_, values), _) => {
+            ensure_declared_children_stored(values.data_type(), stored, path)
+        }
+        (DataType::Dictionary(_, values), _) => {
+            ensure_declared_children_stored(values, stored, path)
+        }
+        (DataType::Struct(declared), DType::Struct(stored, _)) => {
             ensure_declared_fields_stored(declared, stored, Some(path))
         }
         (
-            DataType::List(declared)
-            | DataType::LargeList(declared)
-            | DataType::ListView(declared)
-            | DataType::LargeListView(declared)
-            | DataType::FixedSizeList(declared, _),
-            DataType::List(stored)
-            | DataType::LargeList(stored)
-            | DataType::ListView(stored)
-            | DataType::LargeListView(stored)
-            | DataType::FixedSizeList(stored, _),
-        )
-        | (DataType::Map(declared, _), DataType::Map(stored, _)) => {
+            DataType::List(element)
+            | DataType::LargeList(element)
+            | DataType::ListView(element)
+            | DataType::LargeListView(element)
+            | DataType::FixedSizeList(element, _),
+            DType::List(stored_element, _) | DType::FixedSizeList(stored_element, ..),
+        ) => ensure_declared_children_stored(
+            element.data_type(),
+            stored_element,
+            &format!("{path}.{}", element.name()),
+        ),
+        (DataType::Map(entries, _), DType::Map(stored_map, _)) => {
+            // Map entries pair the key and value by position, and the names are labels that can
+            // even repeat, so look the two children up by position.
+            let DataType::Struct(entry_fields) = entries.data_type() else {
+                return Ok(());
+            };
+            let [key, value] = entry_fields.as_ref() else {
+                return Ok(());
+            };
+            let entries_path = format!("{path}.{}", entries.name());
             ensure_declared_children_stored(
-                declared.data_type(),
-                stored.data_type(),
-                &format!("{path}.{}", declared.name()),
+                key.data_type(),
+                &stored_map.key_dtype(),
+                &format!("{entries_path}.{}", key.name()),
+            )?;
+            ensure_declared_children_stored(
+                value.data_type(),
+                &stored_map.value_dtype(),
+                &format!("{entries_path}.{}", value.name()),
             )
         }
         _ => Ok(()),
