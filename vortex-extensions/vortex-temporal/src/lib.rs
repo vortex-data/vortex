@@ -49,5 +49,7 @@ pub fn initialize(session: &VortexSession) {
     session.register_scalar_fn(timestamp_to_time::TimestampToTime);
 }
 
+#[cfg(any(test, feature = "_test-harness-hegel"))]
+pub mod hegel;
 #[cfg(test)]
 mod tests;
