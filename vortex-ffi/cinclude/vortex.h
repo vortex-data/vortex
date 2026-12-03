@@ -66,14 +66,16 @@ typedef struct ArrowArrayStream FFI_ArrowArrayStream;
 #define vx_bool_view_nth(X, I)                                                                               \
     ((((X).ptr[((I) + (X).bit_offset) / 8] & (1 << (((I) + (X).bit_offset) % 8))) != 0))
 
-// Core edition names accepted by vx_session_enable_edition.
-#define VX_EDITION_CORE_2025_05_0 "core2025.05.0"
-#define VX_EDITION_CORE_2025_06_0 "core2025.06.0"
-#define VX_EDITION_CORE_2025_10_0 "core2025.10.0"
-#define VX_EDITION_CORE_2026_08_0 "core2026.08.0"
-#define VX_EDITION_CORE_2026_08_1 "core2026.08.1"
-#define VX_EDITION_CORE_2026_08_2 "core2026.08.2"
-#define VX_EDITION_CORE_2026_08_3 "core2026.08.3"
+// Core and preview edition names accepted by vx_session_enable_edition.
+#define VX_EDITION_CORE_2025_05_0    "core2025.05.0"
+#define VX_EDITION_CORE_2025_06_0    "core2025.06.0"
+#define VX_EDITION_CORE_2025_10_0    "core2025.10.0"
+#define VX_EDITION_CORE_2026_08_0    "core2026.08.0"
+#define VX_EDITION_CORE_2026_08_1    "core2026.08.1"
+#define VX_EDITION_CORE_2026_08_2    "core2026.08.2"
+#define VX_EDITION_CORE_2026_08_3    "core2026.08.3"
+#define VX_EDITION_PREVIEW_2026_08_0 "preview2026.08.0"
+#define VX_EDITION_PREVIEW_2026_11_0 "preview2026.11.0"
 
 #include <stdarg.h>
 #include <stdbool.h>
