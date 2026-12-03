@@ -49,7 +49,6 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStream;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
-use crate::sequence::fully_defined;
 
 /// Item carried on each child sub-stream: a sequenced, materialized chunk.
 type ChildChunk = VortexResult<SequentialChunk>;
@@ -264,7 +263,7 @@ async fn transpose_list_column(
     let mut first = true;
     let mut chunks = futures::stream::iter([Ok(first_chunk)]).chain(stream);
     while let Some(chunk) = chunks.next().await {
-        let (sequence_id, array, defined) = chunk?;
+        let (sequence_id, array, defined) = chunk?.into_parts();
         let mut sp = sequence_id.descend();
         let list = canonicalize_to_list(array, &mut exec_ctx)?;
         let elements_definedness = defined.list_elements(&list, &mut exec_ctx)?;
@@ -281,11 +280,15 @@ async fn transpose_list_column(
         first = false;
 
         if elements_tx
-            .send(Ok((sp.advance(), elements, elements_definedness)))
+            .send(SequentialChunk::try_new(
+                sp.advance(),
+                elements,
+                elements_definedness,
+            ))
             .await
             .is_err()
             || offsets_tx
-                .send(Ok(fully_defined(sp.advance(), offsets)))
+                .send(Ok(SequentialChunk::fully_defined(sp.advance(), offsets)))
                 .await
                 .is_err()
         {
@@ -298,7 +301,11 @@ async fn transpose_list_column(
             // The validity column is absent where the lists are absent.
             let validity_definedness = Definedness::from_present(defined.present().clone());
             if validity_tx
-                .send(Ok((sp.advance(), validity, validity_definedness)))
+                .send(SequentialChunk::try_new(
+                    sp.advance(),
+                    validity,
+                    validity_definedness,
+                ))
                 .await
                 .is_err()
             {

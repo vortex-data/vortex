@@ -17,6 +17,7 @@ use crate::LayoutWriterContext;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt as _;
 
@@ -57,7 +58,7 @@ impl LayoutStrategy for BufferedStrategy {
             let mut chunks = VecDeque::new();
 
             while let Some(chunk) = stream.as_mut().next().await {
-                let (sequence_id, chunk, defined) = chunk?;
+                let (sequence_id, chunk, defined) = chunk?.into_parts();
                 let chunk_size = chunk.nbytes();
                 nbytes += chunk_size;
                 chunks.push_back((chunk, defined, backpressure.reserve_buffered(chunk_size)));
@@ -67,7 +68,7 @@ impl LayoutStrategy for BufferedStrategy {
                     let mut sequence_ptr = sequence_id.descend();
                     while let Some((chunk, defined, reservation)) = chunks.pop_front() {
                         drop(reservation);
-                        yield (sequence_ptr.advance(), chunk, defined)
+                        yield SequentialChunk::try_new(sequence_ptr.advance(), chunk, defined)?
                     }
                     break;
                 }
@@ -85,7 +86,7 @@ impl LayoutStrategy for BufferedStrategy {
                     };
                     nbytes -= reservation.bytes();
                     drop(reservation);
-                    yield (sequence_ptr.advance(), chunk, defined)
+                    yield SequentialChunk::try_new(sequence_ptr.advance(), chunk, defined)?
                 }
             }
         };

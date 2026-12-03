@@ -49,6 +49,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::LayoutWriterContext;
 use crate::layouts::zoned::default_bounded_stat_max_bytes;
 use crate::sequence::SendableSequentialStream;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -190,7 +191,7 @@ pub fn accumulate_stats(
             let accumulator = chunk_accumulator.clone();
             let mut exec_ctx = exec_ctx.clone();
             handle.spawn_cpu(move || {
-                let (sequence_id, chunk, defined) = item?;
+                let (sequence_id, chunk, defined) = item?.into_parts();
                 let stats = accumulator.chunk_stats(&chunk, &defined, &mut exec_ctx)?;
                 Ok::<_, VortexError>((sequence_id, chunk, defined, stats))
             })
@@ -204,7 +205,7 @@ pub fn accumulate_stats(
         stream.map(move |item| {
             let (sequence_id, chunk, defined, stats) = item?;
             merge_accumulator.merge(stats)?;
-            Ok((sequence_id, chunk, defined))
+            SequentialChunk::try_new(sequence_id, chunk, defined)
         }),
     )
     .sendable();

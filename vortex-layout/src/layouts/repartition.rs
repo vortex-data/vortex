@@ -31,6 +31,7 @@ use crate::LayoutWriterContext;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -122,10 +123,10 @@ impl LayoutStrategy for RepartitionStrategy {
             SequentialStreamAdapter::new(
                 dtype.clone(),
                 stream.map(move |chunk| {
-                    let (sequence_id, chunk, defined) = chunk?;
+                    let (sequence_id, chunk, defined) = chunk?.into_parts();
                     let mut ctx = canonicalize_session.create_execution_ctx();
                     let canonical = chunk.execute::<Canonical>(&mut ctx)?.into_array();
-                    VortexResult::Ok((sequence_id, canonical, defined))
+                    SequentialChunk::try_new(sequence_id, canonical, defined)
                 }),
             )
             .sendable()
@@ -152,7 +153,7 @@ impl LayoutStrategy for RepartitionStrategy {
             let mut ctx = repartition_session.create_execution_ctx();
             let mut chunks = ChunksBuffer::new(block_size_minimum, block_len, backpressure);
             while let Some(chunk) = canonical_stream.as_mut().next().await {
-                let (sequence_id, chunk, defined) = chunk?;
+                let (sequence_id, chunk, defined) = chunk?.into_parts();
                 let mut sequence_pointer = sequence_id.descend();
                 let mut offset = 0;
                 while offset < chunk.len() {
@@ -170,11 +171,11 @@ impl LayoutStrategy for RepartitionStrategy {
                             ChunkedArray::try_new(output_chunks, dtype_clone.clone())?;
                         if !chunked.is_empty() {
                             let canonical = chunked.into_array().execute::<Canonical>(&mut ctx)?.into_array();
-                            yield (
+                            yield SequentialChunk::try_new(
                                 sequence_pointer.advance(),
                                 canonical,
                                 Definedness::concat(output_defined.iter())?,
-                            )
+                            )?
                         }
 
                         // The stream resumes when the child asks for the next block, so the
@@ -194,11 +195,11 @@ impl LayoutStrategy for RepartitionStrategy {
                     let to_flush = ChunkedArray::try_new(output_chunks, dtype_clone.clone())?;
                     if !to_flush.is_empty() {
                         let canonical = to_flush.into_array().execute::<Canonical>(&mut ctx)?.into_array();
-                        yield (
+                        yield SequentialChunk::try_new(
                             sequence_pointer.advance(),
                             canonical,
                             Definedness::concat(flush_defined.iter())?,
-                        )
+                        )?
                     }
 
                     drop(reservations);

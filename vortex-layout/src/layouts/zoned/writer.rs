@@ -47,6 +47,7 @@ use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
 use crate::sequence::SequentialArrayStreamExt;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -162,15 +163,15 @@ impl LayoutStrategy for ZonedStrategy {
                 // Assign offsets before spawning CPU tasks, while chunks are still in stream order.
                 let chunk_start = next_chunk_start;
 
-                if let Ok((_, chunk, _)) = &item {
-                    next_chunk_start += chunk.len();
+                if let Ok(chunk) = &item {
+                    next_chunk_start += chunk.array().len();
                 }
 
                 let zone_map = chunk_zone_map.clone();
                 let session = compute_session.clone();
 
                 session.handle().spawn_cpu(move || {
-                    let (sequence_id, chunk, defined) = item?;
+                    let (sequence_id, chunk, defined) = item?.into_parts();
 
                     let aggregates = zone_map.aggregate_chunk(
                         &chunk,
@@ -195,7 +196,7 @@ impl LayoutStrategy for ZonedStrategy {
 
                 // The data child receives the same rows, and their definedness, e.g. for a list
                 // writer to drop the elements of undefined lists.
-                Ok((sequence_id, chunk, defined))
+                SequentialChunk::try_new(sequence_id, chunk, defined)
             }),
         )
         .sendable();
@@ -260,7 +261,7 @@ impl ZonedStrategy {
                 let stats = Arc::clone(&stats);
                 let session = compute_session.clone();
                 session.handle().spawn_cpu(move || {
-                    let (sequence_id, chunk, defined) = item?;
+                    let (sequence_id, chunk, defined) = item?.into_parts();
                     // The legacy stats all describe the logical values: the present rows, null where
                     // they are undefined. The logical chunk is temporary, so the stats it caches
                     // are not cached on the stored chunk.
@@ -284,7 +285,7 @@ impl ZonedStrategy {
             stream.map(move |item| {
                 let (sequence_id, chunk, defined, values) = item?;
                 stats_accumulator2.lock().push_values(values)?;
-                Ok((sequence_id, chunk, defined))
+                SequentialChunk::try_new(sequence_id, chunk, defined)
             }),
         )
         .sendable();
@@ -383,9 +384,9 @@ fn validate_zone_chunks(
     SequentialStreamAdapter::new(
         dtype,
         stream.map(move |item| {
-            let (sequence_id, chunk, defined) = item?;
+            let (sequence_id, chunk, defined) = item?.into_parts();
             validator.validate_chunk(chunk.len())?;
-            Ok((sequence_id, chunk, defined))
+            SequentialChunk::try_new(sequence_id, chunk, defined)
         }),
     )
     .sendable()
@@ -547,7 +548,7 @@ mod tests {
         let dtype = chunks[0].0.dtype().clone();
         let chunks: Vec<_> = chunks
             .into_iter()
-            .map(|(chunk, defined)| Ok((ptr.advance(), chunk, defined)))
+            .map(|(chunk, defined)| SequentialChunk::try_new(ptr.advance(), chunk, defined))
             .collect();
         let stream = SequentialStreamAdapter::new(dtype, stream::iter(chunks)).sendable();
 

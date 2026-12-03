@@ -69,7 +69,6 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStream;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
-use crate::sequence::fully_defined;
 
 /// Constraints for dictionary layout encoding.
 ///
@@ -347,7 +346,7 @@ fn dict_encode_stream(
         pin_mut!(input);
 
         while let Some(item) = input.next().await {
-            let (sequence_id, chunk, defined) = item?;
+            let (sequence_id, chunk, defined) = item?.into_parts();
 
             // labeler potentially creates sub sequences, we must
             // create it on both arms to avoid having a SequencePointer
@@ -463,7 +462,10 @@ impl DictChunkLabeler {
 
     /// Every value is part of the dictionary, so every value is defined.
     fn values(&mut self, chunk: ArrayRef) -> DictionaryChunk {
-        DictionaryChunk::Values(fully_defined(self.sequence_pointer.advance(), chunk))
+        DictionaryChunk::Values(SequentialChunk::fully_defined(
+            self.sequence_pointer.advance(),
+            chunk,
+        ))
     }
 }
 
@@ -557,7 +559,7 @@ impl Stream for DictionaryTransformer {
                         let (codes_err_tx, codes_err_rx) = oneshot::channel::<VortexError>();
                         let (values_tx, values_rx) = oneshot::channel();
 
-                        let chunk = Ok((seq_id, codes, defined));
+                        let chunk = SequentialChunk::try_new(seq_id, codes, defined);
                         codes_tx.try_send(chunk).ok().vortex_expect(
                             "fresh bounded(1) channel with live receiver cannot fail",
                         );
@@ -594,16 +596,18 @@ impl Stream for DictionaryTransformer {
                         codes_tx,
                         pending_send,
                         ..
-                    } => match codes_tx.try_send(Ok((seq_id, codes, defined))) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(chunk)) => {
-                            let tx = codes_tx.clone();
-                            *pending_send = Some(Box::pin(async move { tx.send(chunk).await }));
+                    } => {
+                        match codes_tx.try_send(SequentialChunk::try_new(seq_id, codes, defined)) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(chunk)) => {
+                                let tx = codes_tx.clone();
+                                *pending_send = Some(Box::pin(async move { tx.send(chunk).await }));
+                            }
+                            Err(TrySendError::Closed(_)) => {
+                                self.enter_discarding();
+                            }
                         }
-                        Err(TrySendError::Closed(_)) => {
-                            self.enter_discarding();
-                        }
-                    },
+                    }
                     TransformerState::Discarding => {}
                     TransformerState::Done => vortex_panic!("checked before loop"),
                 },
@@ -661,17 +665,17 @@ async fn peek_probe_sample(
         let Some(item) = stream.next().await else {
             break;
         };
-        let (sequence_id, chunk, defined) = item?;
-        peeked_len += chunk.len();
-        peeked.push((sequence_id, chunk, defined));
+        let item = item?;
+        peeked_len += item.array().len();
+        peeked.push(item);
     }
     let sample_len = peeked_len.min(probe_len);
     let sample = match peeked.as_slice() {
         [] => return Ok((stream, None)),
-        [(_, chunk, _)] => chunk.slice(0..sample_len)?,
-        [(_, first, _), ..] => ChunkedArray::try_new(
-            peeked.iter().map(|(_, chunk, _)| chunk.clone()),
-            first.dtype().clone(),
+        [chunk] => chunk.array().slice(0..sample_len)?,
+        [first, ..] => ChunkedArray::try_new(
+            peeked.iter().map(|chunk| chunk.array().clone()),
+            first.array().dtype().clone(),
         )?
         .into_array()
         .slice(0..sample_len)?,
@@ -838,10 +842,10 @@ mod tests {
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
+    use crate::sequence::SequentialChunk;
     use crate::sequence::SequentialStream;
     use crate::sequence::SequentialStreamAdapter;
     use crate::sequence::SequentialStreamExt;
-    use crate::sequence::fully_defined;
     use crate::test::new_session;
 
     static SESSION: LazyLock<VortexSession> =
@@ -866,7 +870,9 @@ mod tests {
         let mut pointer = SequenceId::root();
         let input_stream = SequentialStreamAdapter::new(
             arr.dtype().clone(),
-            futures::stream::once(async move { Ok(fully_defined(pointer.advance(), arr)) }),
+            futures::stream::once(async move {
+                Ok(SequentialChunk::fully_defined(pointer.advance(), arr))
+            }),
         )
         .sendable();
 
@@ -914,7 +920,9 @@ mod tests {
         let mut pointer = SequenceId::root();
         let input_stream = SequentialStreamAdapter::new(
             arr.dtype().clone(),
-            futures::stream::once(async move { Ok(fully_defined(pointer.advance(), arr)) }),
+            futures::stream::once(async move {
+                Ok(SequentialChunk::fully_defined(pointer.advance(), arr))
+            }),
         )
         .sendable();
 
@@ -1023,7 +1031,7 @@ mod tests {
             .iter()
             .chain(&drained)
             .filter_map(|chunk| match chunk {
-                DictionaryChunk::Values((_, values, _)) => Some(values),
+                DictionaryChunk::Values(values) => Some(values.array()),
                 DictionaryChunk::Codes { .. } => None,
             })
             .collect::<Vec<_>>();
@@ -1078,7 +1086,7 @@ mod tests {
                 let chunk = values
                     .slice(i * chunk_len..(i + 1) * chunk_len)?
                     .optimize_ctx(&SESSION)?;
-                Ok(fully_defined(sequence_id.advance(), chunk))
+                Ok(SequentialChunk::fully_defined(sequence_id.advance(), chunk))
             })
             .collect::<Vec<VortexResult<_>>>();
         let segments = Arc::new(TestSegments::default());
@@ -1178,7 +1186,8 @@ mod tests {
             Arc::new(probe),
         );
         let (mut seq, eof) = SequenceId::root().split();
-        let input: Vec<VortexResult<_>> = vec![Ok(fully_defined(seq.advance(), chunk))];
+        let input: Vec<VortexResult<_>> =
+            vec![Ok(SequentialChunk::fully_defined(seq.advance(), chunk))];
         drop(seq);
 
         let err = block_on(|handle| async move {
@@ -1237,7 +1246,9 @@ mod tests {
                     Arc::<TestSegments>::clone(&segments),
                     SequentialStreamAdapter::new(
                         dtype,
-                        futures::stream::once(async move { Ok(fully_defined(seq, values)) }),
+                        futures::stream::once(async move {
+                            Ok(SequentialChunk::fully_defined(seq, values))
+                        }),
                     )
                     .sendable(),
                     eof,
@@ -1296,7 +1307,7 @@ mod tests {
     }
 
     fn values_chunk(seq_id: SequenceId, values: &[i32]) -> VortexResult<DictionaryChunk> {
-        Ok(DictionaryChunk::Values(fully_defined(
+        Ok(DictionaryChunk::Values(SequentialChunk::fully_defined(
             seq_id,
             PrimitiveArray::from_iter(values.iter().copied()).into_array(),
         )))
@@ -1318,7 +1329,7 @@ mod tests {
         let Poll::Ready(Some(first_chunk)) = futures::poll!(codes_stream.next()) else {
             vortex_panic!("expected first codes chunk to be immediately ready");
         };
-        let (_, first_chunk, _) = first_chunk?;
+        let (_, first_chunk, _) = first_chunk?.into_parts();
         assert_arrays_eq!(
             first_chunk,
             buffer![0u8, 1],
@@ -1345,7 +1356,11 @@ mod tests {
         // `bounded(1)` is full with the first chunk, so polling again applies backpressure.
         assert!(futures::poll!(transformer.next()).is_pending());
 
-        let (_, chunk1, _) = codes1.next().await.expect("expected first codes chunk")?;
+        let (_, chunk1, _) = codes1
+            .next()
+            .await
+            .expect("expected first codes chunk")?
+            .into_parts();
 
         // Draining the first slot unblocks chunk 2, completes group 1, and yields group 2.
         let (codes2, values2) = transformer.next().await.expect("expected second group")?;
@@ -1354,20 +1369,20 @@ mod tests {
         assert_arrays_eq!(chunk1, buffer![0u8, 1], &mut ctx);
         let rest1: Vec<_> = codes1.try_collect().await?;
         assert_eq!(rest1.len(), 1);
-        assert_arrays_eq!(rest1[0].1.clone(), buffer![1u8, 0], &mut ctx);
-        let (_, vals1, _) = values1.await?;
+        assert_arrays_eq!(rest1[0].array().clone(), buffer![1u8, 0], &mut ctx);
+        let (_, vals1, _) = values1.await?.into_parts();
         assert_arrays_eq!(vals1, buffer![10i32, 20], &mut ctx);
 
         // Drive group 2 concurrently with `transformer`.
-        let (codes2_chunks, (_, vals2, _), ()) =
+        let (codes2_chunks, vals2, ()) =
             futures::try_join!(codes2.try_collect::<Vec<_>>(), values2, async {
                 assert!(transformer.next().await.is_none());
                 Ok(())
             },)?;
         assert_eq!(codes2_chunks.len(), 2);
-        assert_arrays_eq!(codes2_chunks[0].1.clone(), buffer![0u8], &mut ctx);
-        assert_arrays_eq!(codes2_chunks[1].1.clone(), buffer![0u8, 0], &mut ctx);
-        assert_arrays_eq!(vals2, buffer![30i32], &mut ctx);
+        assert_arrays_eq!(codes2_chunks[0].array().clone(), buffer![0u8], &mut ctx);
+        assert_arrays_eq!(codes2_chunks[1].array().clone(), buffer![0u8, 0], &mut ctx);
+        assert_arrays_eq!(vals2.array().clone(), buffer![30i32], &mut ctx);
         Ok(())
     }
 
@@ -1408,7 +1423,11 @@ mod tests {
         assert!(transformer.next().await.is_none());
 
         if let Some(mut codes_stream) = codes_stream {
-            let (_, first, _) = codes_stream.next().await.expect("expected first chunk")?;
+            let (_, first, _) = codes_stream
+                .next()
+                .await
+                .expect("expected first chunk")?
+                .into_parts();
             assert_arrays_eq!(first, buffer![0u8, 1], &mut SESSION.create_execution_ctx());
 
             let codes_err = codes_stream
@@ -1476,8 +1495,8 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let codes2_chunks: Vec<_> = codes2.try_collect().await?;
         assert_eq!(codes2_chunks.len(), 1);
-        assert_arrays_eq!(codes2_chunks[0].1.clone(), buffer![0u8, 1], &mut ctx);
-        let (_, vals2, _) = values2.await?;
+        assert_arrays_eq!(codes2_chunks[0].array().clone(), buffer![0u8, 1], &mut ctx);
+        let (_, vals2, _) = values2.await?.into_parts();
         assert_arrays_eq!(vals2, buffer![40i32, 50], &mut ctx);
         Ok(())
     }
@@ -1563,7 +1582,11 @@ mod tests {
         );
         assert!(transformer.next().await.is_none());
 
-        let (_, first, _) = codes_stream.next().await.expect("expected first chunk")?;
+        let (_, first, _) = codes_stream
+            .next()
+            .await
+            .expect("expected first chunk")?
+            .into_parts();
         assert_arrays_eq!(first, buffer![0u8, 1], &mut SESSION.create_execution_ctx());
         let codes_err = codes_stream
             .next()

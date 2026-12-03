@@ -40,6 +40,7 @@ use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
 use crate::sequence::SequentialArrayStreamExt;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -516,9 +517,9 @@ impl LayoutStrategy for IndexedStrategy {
         let stream = SequentialStreamAdapter::new(
             dtype,
             stream.map(move |item| {
-                let (sequence_id, chunk, defined) = item?;
+                let (sequence_id, chunk, defined) = item?.into_parts();
                 feed_state.lock().push(&chunk, &feed_tracker)?;
-                Ok((sequence_id, chunk, defined))
+                SequentialChunk::try_new(sequence_id, chunk, defined)
             }),
         )
         .sendable();

@@ -86,7 +86,7 @@ impl ConstantRun {
             _ => Definedness::concat(self.defined.iter())?,
         };
         let array = ConstantArray::new(self.scalar, defined.len()).into_array();
-        Ok((self.sequence_id, array, defined))
+        SequentialChunk::try_new(self.sequence_id, array, defined)
     }
 }
 
@@ -114,7 +114,7 @@ impl LayoutStrategy for ConstantStrategy {
         let mut mismatch = None;
 
         while let Some(item) = stream.next().await {
-            let (sequence_id, chunk, defined) = item?;
+            let (sequence_id, chunk, defined) = item?.into_parts();
 
             // An empty chunk adds no rows. Drop its sequence ID now.
             if chunk.is_empty() {
@@ -172,10 +172,10 @@ impl LayoutStrategy for ConstantStrategy {
 
         // The column is not constant. The child gets the rows read so far, then the rest of the
         // stream.
-        let prefix =
-            run.map(ConstantRun::into_item)
-                .into_iter()
-                .chain([Ok((sequence_id, chunk, defined))]);
+        let prefix = run
+            .map(ConstantRun::into_item)
+            .into_iter()
+            .chain([SequentialChunk::try_new(sequence_id, chunk, defined)]);
         let replayed =
             SequentialStreamAdapter::new(dtype, stream::iter(prefix).chain(stream)).sendable();
 
@@ -250,7 +250,7 @@ mod tests {
             Definedness::from_defined(Mask::from_iter([true, false])),
         );
 
-        let (_, array, defined) = run.into_item()?;
+        let (_, array, defined) = run.into_item()?.into_parts();
         assert_eq!(array.len(), 8);
         assert_eq!(
             defined,
@@ -258,29 +258,6 @@ mod tests {
                 Mask::from_iter([true, true, true, true, false, false, true, true]),
                 Mask::from_iter([true, true, true, false, true, true, true, false]),
             )?
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn stream_rejects_mismatched_constant_chunk_definedness() -> VortexResult<()> {
-        let array = ConstantArray::new(42i32, 3).into_array();
-        let dtype = array.dtype().clone();
-        let item = (
-            SequenceId::root().advance(),
-            array,
-            Definedness::new_true(2),
-        );
-        let mut stream = SequentialStreamAdapter::new(dtype, stream::iter([Ok(item)]));
-        let error = stream
-            .next()
-            .await
-            .expect("one chunk")
-            .expect_err("mask too short");
-        assert!(
-            error
-                .to_string()
-                .contains("Definedness has 2 rows for a chunk of length 3")
         );
         Ok(())
     }
