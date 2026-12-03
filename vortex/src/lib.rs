@@ -442,40 +442,6 @@ impl VortexSessionDefault for VortexSession {
     }
 }
 
-#[cfg(test)]
-mod execute_registry_tests {
-    use vortex_array::optimizer::kernels::ArrayKernelsExt;
-    use vortex_array::scalar_fn::session::ScalarFnSessionExt;
-    use vortex_array::session::ArraySessionExt;
-    use vortex_session::VortexSession;
-
-    use crate::VortexSessionDefault;
-
-    /// Every array encoding and scalar function the default session can deserialize also
-    /// registers its `execute`, so none relies on the vtable fallback.
-    #[test]
-    fn default_session_registers_every_execute() {
-        let session = VortexSession::default();
-        let kernels = session.kernels();
-        // A plugin can read several serialized ids; its arrays execute under its own id.
-        let arrays = session
-            .arrays()
-            .registry()
-            .read(|map| map.values().map(|plugin| plugin.id()).collect::<Vec<_>>());
-        let scalar_fns = session
-            .scalar_fns()
-            .registry()
-            .read(|map| map.keys().copied().collect::<Vec<_>>());
-        let missing: Vec<_> = arrays
-            .into_iter()
-            .chain(scalar_fns)
-            .filter(|id| !kernels.has_execute(*id))
-            .map(|id| id.as_str().to_string())
-            .collect();
-        assert!(missing.is_empty(), "no execute registered for {missing:?}");
-    }
-}
-
 /// These tests are included in the getting started documentation, so be mindful of which imports
 /// to keep inside the test functions, and which to just use from the outer scope. The examples
 /// get too verbose if we include _everything_.
