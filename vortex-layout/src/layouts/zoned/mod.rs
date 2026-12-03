@@ -13,7 +13,6 @@
 
 pub mod aggregates;
 mod builder;
-mod legacy_builder;
 mod plugin;
 mod pruning;
 mod reader;
@@ -25,8 +24,6 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 pub(crate) use builder::AggregateStatsAccumulator;
-pub(crate) use legacy_builder::LegacyStatsAccumulator;
-pub(crate) use legacy_builder::legacy_stat_values;
 pub use plugin::ZonedMetadata;
 pub(crate) use reader::ZoneMapSpec;
 pub(crate) use reader::ZonedReader;
