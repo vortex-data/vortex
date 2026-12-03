@@ -112,6 +112,10 @@ impl LayoutPlugin for Zoned {
         };
         Ok(parts.into_layout(self, data))
     }
+
+    fn is_indivisible(&self) -> bool {
+        VTable::is_indivisible(self)
+    }
 }
 
 impl LayoutPlugin for LegacyStats {
@@ -175,5 +179,9 @@ impl LayoutPlugin for LegacyStats {
             stats_table_dtype,
         };
         Ok(parts.into_layout(self, data))
+    }
+
+    fn is_indivisible(&self) -> bool {
+        VTable::is_indivisible(self)
     }
 }

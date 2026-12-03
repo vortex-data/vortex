@@ -77,4 +77,8 @@ impl LayoutPlugin for Struct {
         }
         Ok(parts.into_layout(self, ()))
     }
+
+    fn is_indivisible(&self) -> bool {
+        VTable::is_indivisible(self)
+    }
 }

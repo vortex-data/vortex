@@ -73,6 +73,10 @@ impl LayoutPlugin for ForeignLayoutEncoding {
             child_layouts,
         ))
     }
+
+    fn is_indivisible(&self) -> bool {
+        false
+    }
 }
 
 /// The node that a foreign layout was read from, or `None` if `layout` is not a foreign layout.

@@ -109,4 +109,8 @@ impl LayoutPlugin for List {
         }
         Ok(parts.into_layout(self, ListData { offsets_ptype }))
     }
+
+    fn is_indivisible(&self) -> bool {
+        VTable::is_indivisible(self)
+    }
 }

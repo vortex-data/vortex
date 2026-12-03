@@ -95,4 +95,8 @@ impl LayoutPlugin for CudaFlat {
         };
         Ok(parts.into_layout(self, data))
     }
+
+    fn is_indivisible(&self) -> bool {
+        VTable::is_indivisible(self)
+    }
 }

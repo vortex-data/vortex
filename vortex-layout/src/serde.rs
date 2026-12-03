@@ -334,6 +334,10 @@ mod tests {
                 ctx,
             )
         }
+
+        fn is_indivisible(&self) -> bool {
+            LayoutPlugin::is_indivisible(&Flat)
+        }
     }
 
     /// The metadata that a foreign layout was read with.

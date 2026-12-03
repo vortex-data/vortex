@@ -72,4 +72,8 @@ impl LayoutPlugin for Chunked {
         }
         Ok(parts.into_layout(self, ChunkedData { chunk_offsets }))
     }
+
+    fn is_indivisible(&self) -> bool {
+        VTable::is_indivisible(self)
+    }
 }

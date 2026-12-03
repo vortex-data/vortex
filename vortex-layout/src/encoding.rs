@@ -150,9 +150,11 @@ pub trait LayoutPlugin: 'static + Send + Sync + Debug {
 
     /// Returns `true` if this layout is indivisible: its readers never register natural split
     /// boundaries strictly inside their row range (see [`VTable::is_indivisible`]).
-    fn is_indivisible(&self) -> bool {
-        false
-    }
+    ///
+    /// A parent asks the plugin, which it finds by wire ID, before it has deserialized the child.
+    /// The answer must agree with [`VTable::is_indivisible`] of the layout that this plugin
+    /// reads, so a plugin for a typed layout forwards to its vtable.
+    fn is_indivisible(&self) -> bool;
 }
 
 impl Display for dyn LayoutPlugin + '_ {
