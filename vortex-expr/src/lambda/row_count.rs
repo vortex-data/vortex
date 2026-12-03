@@ -5,9 +5,6 @@ use std::fmt::Formatter;
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::arrays::ScalarFn;
-use vortex_array::arrays::scalar_fn::ExactScalarFn;
-use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -21,28 +18,14 @@ use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_error::vortex_ensure_eq;
 use vortex_session::registry::CachedId;
 
 /// Zero-argument placeholder for the row count of the current evaluation scope.
 ///
-/// This is a legacy pruning hack for readers that only have a `null_count`
-/// stat and need to support `is_not_null` pruning. It is currently substituted
-/// by the zoned/file stats pruning paths before execution. New stats rewrites
-/// should prefer boolean `all_null` and `all_non_null` aggregates instead of
-/// depending on this scope-level placeholder.
-///
-/// This expression *MUST* be replaced with a concrete array before evaluation.
-/// Currently, the rewrite only happens in the context of stats pruning.
-///
-/// `RowCount` is emitted while building pruning predicates that need a
-/// scope-level value which is not stored as a regular stats column, such as the
-/// row count of the current file or zone. The layer that owns that scope must
-/// replace each placeholder with a concrete array via [`substitute_row_count`]
-/// before evaluation.
-///
-/// Calling [`ScalarFnVTable::execute`] directly returns an error because this
-/// node is only a marker in a lazy expression tree.
+/// Emitted by stats rewrite rules (e.g. `null_count == row_count`) and resolved during
+/// [`bind_stats`](crate::stats::bind::bind_stats) via
+/// [`StatBinder::bind_row_count`](crate::stats::bind::StatBinder::bind_row_count).
+/// Calling [`ScalarFnVTable::execute`] directly returns an error.
 #[derive(Clone)]
 pub struct RowCount;
 
@@ -101,64 +84,6 @@ impl ScalarFnVTable for RowCount {
     fn is_infallible(&self, _options: &Self::Options) -> bool {
         true
     }
-}
-
-/// Returns whether `array` contains a [`RowCount`] placeholder.
-///
-/// Traversal is limited to lazy [`ScalarFnArray`] nodes produced by
-/// [`ArrayExprExt::apply`](crate::ArrayExprExt::apply). Other arrays are evaluation
-/// leaves and cannot contain unevaluated placeholders.
-///
-/// [`ScalarFnArray`]: vortex_array::arrays::ScalarFnArray
-pub fn contains_row_count(array: &ArrayRef) -> bool {
-    if array.is::<ExactScalarFn<RowCount>>() {
-        return true;
-    }
-    match array.as_opt::<ScalarFn>() {
-        Some(view) => view.iter_children().any(contains_row_count),
-        None => false,
-    }
-}
-
-/// Replaces every [`RowCount`] placeholder with `replacement`.
-///
-/// The replacement must have the same dtype and length as each placeholder.
-/// Lazy [`ScalarFnArray`] ancestors are rewritten through slot take/put so
-/// unaffected children are preserved, while non-[`ScalarFn`] arrays are returned
-/// unchanged.
-///
-/// [`ScalarFnArray`]: vortex_array::arrays::ScalarFnArray
-pub fn substitute_row_count(array: ArrayRef, replacement: &ArrayRef) -> VortexResult<ArrayRef> {
-    if array.is::<ExactScalarFn<RowCount>>() {
-        vortex_ensure_eq!(
-            replacement.len(),
-            array.len(),
-            "RowCount replacement length does not match scope length",
-        );
-        vortex_ensure_eq!(
-            replacement.dtype(),
-            array.dtype(),
-            "RowCount replacement dtype does not match scope dtype",
-        );
-        return Ok(replacement.clone());
-    }
-
-    if !array.is::<ScalarFn>() {
-        return Ok(array);
-    }
-
-    let nchildren = array.nchildren();
-    let mut array = array;
-    for slot_idx in 0..nchildren {
-        // SAFETY: `substitute_row_count` always returns an array with the same dtype and
-        // length as its input — `RowCount` placeholders are replaced with a checked
-        // replacement (same dtype and length), and `ScalarFn` recursion preserves both by
-        // operating on each slot in place.
-        let (taken, child) = unsafe { array.take_slot_unchecked(slot_idx)? };
-        let new_child = substitute_row_count(child, replacement)?;
-        array = unsafe { taken.put_slot_unchecked(slot_idx, new_child)? };
-    }
-    Ok(array)
 }
 
 #[cfg(test)]
