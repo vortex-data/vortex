@@ -104,12 +104,14 @@ use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::gt_eq;
+use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::lt_eq;
 use vortex_expr::or;
 use vortex_expr::root;
 use vortex_functions::expr::is_nan;
+use vortex_functions::expr::is_null;
 use vortex_functions::expr::lower;
 use vortex_functions::expr::select;
 use vortex_io::IoBuf;
@@ -3778,6 +3780,42 @@ async fn test_can_prune_composite_predicates() -> VortexResult<()> {
     assert!(!file.can_prune(&gt(col("age"), lit(20)))?);
     assert!(!file.can_prune(&eq(col("age"), lit(18)))?);
     assert!(!file.can_prune(&and(gt(col("age"), lit(20)), gt(col("price"), lit(100))))?);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_can_prune_null_predicates() -> VortexResult<()> {
+    let st = StructArray::from_fields(&[
+        (
+            "never_null",
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2), Some(3)]).into_array(),
+        ),
+        (
+            "always_null",
+            PrimitiveArray::from_option_iter::<i32, _>([None, None, None]).into_array(),
+        ),
+        (
+            "sometimes_null",
+            PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array(),
+        ),
+    ])?;
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, st.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    assert!(file.can_prune(&is_null(col("never_null")))?);
+    assert!(!file.can_prune(&is_not_null(col("never_null")))?);
+
+    assert!(file.can_prune(&is_not_null(col("always_null")))?);
+    assert!(!file.can_prune(&is_null(col("always_null")))?);
+
+    assert!(!file.can_prune(&is_null(col("sometimes_null")))?);
+    assert!(!file.can_prune(&is_not_null(col("sometimes_null")))?);
 
     Ok(())
 }

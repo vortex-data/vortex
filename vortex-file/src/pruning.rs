@@ -5,7 +5,6 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::NullArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
@@ -16,7 +15,6 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_expr::bound::lit;
-use vortex_expr::lambda::row_count::substitute_row_count;
 use vortex_expr::stats::bind::StatBinder;
 use vortex_expr::stats::bind::bind_stats;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
@@ -55,7 +53,10 @@ fn evaluate_file_stats_proof(
     file_stats: &FileStatistics,
     session: &VortexSession,
 ) -> VortexResult<bool> {
-    let binder = FileStatsBinder { file_stats };
+    let binder = FileStatsBinder {
+        file_stats,
+        row_count,
+    };
     let pruning_expr = bind_stats(pruning_expr, &binder)?;
 
     if let Some(result) = pruning_expr.as_opt::<Literal>() {
@@ -63,8 +64,6 @@ fn evaluate_file_stats_proof(
     }
 
     let pruning = NullArray::new(1).into_array().apply_bound(&pruning_expr)?;
-    let row_count_replacement = ConstantArray::new(row_count, pruning.len()).into_array();
-    let pruning = substitute_row_count(pruning, &row_count_replacement)?;
 
     let mut ctx = session.create_execution_ctx();
     let result = pruning
@@ -78,6 +77,7 @@ fn evaluate_file_stats_proof(
 
 struct FileStatsBinder<'a> {
     file_stats: &'a FileStatistics,
+    row_count: u64,
 }
 
 impl StatBinder for FileStatsBinder<'_> {
@@ -91,6 +91,10 @@ impl StatBinder for FileStatsBinder<'_> {
             return Ok(None);
         };
         Ok(self.aggregate_ref(&field_path, aggregate_fn, stat_dtype))
+    }
+
+    fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>> {
+        Ok(Some(lit(self.row_count)))
     }
 }
 
