@@ -27,6 +27,12 @@ impl ColumnExporter for TemporalExporter {
 }
 
 // TODO(joe): into_parts
+/// Exports the stored integers of a temporal array unchanged.
+///
+/// This matches how DuckDB reads Arrow and Parquet, but it means that DuckDB reads the finite
+/// values at its infinity markers, `±i64::MAX` for timestamps and `±i32::MAX` for dates, as
+/// `infinity` and `-infinity`. The "Infinite dates and timestamps" section of
+/// `docs/user-guide/duckdb.md` documents this for users.
 pub(crate) fn new_exporter(
     array: TemporalArray,
     ctx: &mut ExecutionCtx,
