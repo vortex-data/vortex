@@ -21,8 +21,8 @@ use crate::dtype::Nullability;
 use crate::dtype::extension::ExtDType;
 use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ExtVTable;
-use crate::dtype::extension::ForeignExtMetadata;
 use crate::dtype::extension::Matcher;
+use crate::dtype::extension::foreign::ForeignExtMetadata;
 use crate::dtype::extension::typed::DynExtDType;
 use crate::scalar::ScalarValue;
 
