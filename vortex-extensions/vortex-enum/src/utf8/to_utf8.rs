@@ -118,8 +118,8 @@ impl ScalarFnVTable for EnumToUtf8 {
             .vortex_expect("`return_dtype` above accepts only `Enum` extensions");
         let variants = VarBinViewArray::from_iter_str(metadata.variants()).into_array();
 
-        // The dictionary bounds-checks each code when it is read, so a stored code past the last
-        // variant fails there rather than here.
+        // Like any enum array, the storage codes must each name a variant. This is not checked
+        // here, since that would cost a pass over the codes.
         Ok(DictArray::try_new(input.storage_array().clone(), variants)?.into_array())
     }
 
