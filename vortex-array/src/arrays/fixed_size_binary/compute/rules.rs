@@ -74,18 +74,26 @@ impl ArrayParentReduceRule<FixedSizeBinary> for FixedSizeBinaryMaskedValidityRul
 
 impl SliceReduce for FixedSizeBinary {
     fn slice(array: ArrayView<'_, Self>, range: Range<usize>) -> VortexResult<Option<ArrayRef>> {
-        let byte_width = array.byte_width() as usize;
-        let values = array
-            .buffer_handle()
-            .slice(range.start * byte_width..range.end * byte_width);
+        let byte_width = array.byte_width();
+        let byte_range = range.start * byte_width as usize..range.end * byte_width as usize;
+
+        // Relax over-aligned buffers to `required` (zero-copy) so `BufferHandle::slice` does not
+        // panic on row boundaries.
+        let required = FixedSizeBinaryArray::required_alignment(byte_width);
+        let values = if array.buffer_handle().alignment() > required {
+            array
+                .buffer_handle()
+                .clone()
+                .ensure_aligned(required)?
+                .slice(byte_range)
+        } else {
+            array.buffer_handle().slice(byte_range)
+        };
+
         let validity = array.validity()?.slice(range.clone())?;
 
-        let sliced = FixedSizeBinaryArray::try_new_handle(
-            values,
-            array.byte_width(),
-            validity,
-            range.len(),
-        )?;
+        let sliced =
+            FixedSizeBinaryArray::try_new_handle(values, byte_width, validity, range.len())?;
         Ok(Some(sliced.into_array()))
     }
 }
