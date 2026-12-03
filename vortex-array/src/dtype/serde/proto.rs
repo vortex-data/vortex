@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
@@ -105,16 +106,26 @@ impl DType {
                 )?,
                 map.nullable.into(),
             )),
-            DtypeType::Struct(s) => Ok(Self::Struct(
-                StructFields::new(
-                    s.names.iter().map(|s| s.as_str()).collect(),
-                    s.dtypes
-                        .iter()
-                        .map(|dt| DType::from_proto(dt, session))
-                        .collect::<VortexResult<Vec<_>>>()?,
-                ),
-                s.nullable.into(),
-            )),
+            DtypeType::Struct(s) => {
+                if s.names.len() != s.dtypes.len() {
+                    vortex_bail!(
+                        "Struct field names and dtypes must have the same length, got {} names and {} dtypes",
+                        s.names.len(),
+                        s.dtypes.len()
+                    );
+                }
+
+                Ok(Self::Struct(
+                    StructFields::new(
+                        s.names.iter().map(|s| s.as_str()).collect(),
+                        s.dtypes
+                            .iter()
+                            .map(|dt| DType::from_proto(dt, session))
+                            .collect::<VortexResult<Vec<_>>>()?,
+                    ),
+                    s.nullable.into(),
+                ))
+            }
             DtypeType::Union(u) => {
                 let names = u.names.iter().map(|s| s.as_str()).collect();
                 let dtypes = u
@@ -683,6 +694,23 @@ mod tests {
         assert!(result.is_err_and(|err| {
             err.to_string()
                 .contains("protobuf Primitive type must be a known PType, got 11")
+        }));
+    }
+
+    #[test]
+    fn test_from_proto_rejects_mismatched_struct_arity() {
+        let pb_dtype = pb::DType {
+            dtype_type: Some(DtypeType::Struct(pb::Struct {
+                names: vec!["field".to_string()],
+                dtypes: Vec::new(),
+                nullable: false,
+            })),
+        };
+
+        let result = DType::from_proto(&pb_dtype, &SESSION);
+        assert!(result.is_err_and(|err| {
+            err.to_string()
+                .contains("Struct field names and dtypes must have the same length")
         }));
     }
 

@@ -35,6 +35,18 @@ use crate::dtype::DType;
 pub struct AggregateFnRef(pub(super) Arc<dyn DynAggregateFn>);
 
 impl AggregateFnRef {
+    /// Identifies the allocation shared by clones of this function reference.
+    pub(crate) fn footprint_id(&self) -> *const () {
+        Arc::as_ptr(&self.0).cast()
+    }
+
+    /// Estimates the inline bytes in the erased aggregate and its options.
+    ///
+    /// Allocations owned indirectly by plugin options are not included.
+    pub(crate) fn footprint_bytes(&self) -> usize {
+        size_of_val(self.0.as_ref())
+    }
+
     /// Returns the ID of this aggregate function.
     pub fn id(&self) -> AggregateFnId {
         self.0.id()

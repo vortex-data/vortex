@@ -77,6 +77,28 @@ impl Hash for MapDTypeInner {
 }
 
 impl MapDType {
+    /// Returns the key and value fields without resolving them.
+    pub(crate) fn raw_key_value(&self) -> (&FieldDType, &FieldDType) {
+        (&self.0.key, &self.0.value)
+    }
+
+    /// Identifies the allocation that clones of this map type share.
+    pub(crate) fn footprint_id(&self) -> *const () {
+        Arc::as_ptr(&self.0).cast()
+    }
+
+    /// Returns the bytes of the shared allocation. The heap state of the key and value dtypes is
+    /// not included.
+    pub(crate) fn footprint_bytes(&self) -> usize {
+        Self::projected_footprint_bytes()
+    }
+
+    /// Returns the bytes that a parsed map type allocates, before its key and value dtypes are
+    /// resolved.
+    pub(crate) fn projected_footprint_bytes() -> usize {
+        size_of::<MapDTypeInner>()
+    }
+
     pub(crate) fn eq_ignore_nullability(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
             || (self.key_dtype().eq_ignore_nullability(&other.key_dtype())

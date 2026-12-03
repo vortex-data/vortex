@@ -27,6 +27,8 @@ mod f16;
 mod field;
 mod field_mask;
 mod field_names;
+mod footprint;
+pub use footprint::DTypeFootprint;
 mod map;
 mod native_dtype;
 mod nullability;

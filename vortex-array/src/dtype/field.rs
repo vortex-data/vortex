@@ -119,6 +119,11 @@ impl FieldPath {
         &self.0
     }
 
+    /// Returns the bytes reserved for selector slots, excluding field name allocations.
+    pub fn selector_storage_bytes(&self) -> usize {
+        self.0.capacity().saturating_mul(size_of::<Field>())
+    }
+
     /// Returns whether this path is a root path.
     pub fn is_root(&self) -> bool {
         self.0.is_empty()
