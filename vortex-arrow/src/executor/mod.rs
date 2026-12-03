@@ -5,10 +5,12 @@
 //!
 //! [`ExecuteArrowExt`] is the entry point for every export of a Vortex array to Arrow. Most targets
 //! go to the canonical export, which maps the array to the Arrow type of the target. Only a target
-//! with an Arrow extension name goes to the export plugins of the [`ArrowSession`] first. Each
-//! submodule exports one family of Arrow types.
+//! with an Arrow extension name goes to the export plugins of the [`ArrowSession`] first, and only
+//! an extension array with an ordered dictionary target goes to its
+//! [`ArrowOrderedDictionaryVTable`] plugins first. Each submodule exports one family of Arrow types.
 //!
 //! [`ArrowSession`]: crate::ArrowSession
+//! [`ArrowOrderedDictionaryVTable`]: crate::ArrowOrderedDictionaryVTable
 
 pub mod bool;
 mod byte;
@@ -173,6 +175,11 @@ fn execute_arrow_array(
         }
     };
 
+    let array = match execute_arrow_ordered_dictionary(array, target_field, options, ctx)? {
+        ArrowExport::Exported(arrow) => return Ok(arrow),
+        ArrowExport::Unsupported(array) => array,
+    };
+
     if let Some(target) = target
         && let Some(ext_dtype) = array.dtype().as_extension_opt()
     {
@@ -189,6 +196,43 @@ fn execute_arrow_array(
     }
 
     execute_arrow_naive(array, target.map(Field::data_type), options, ctx)
+}
+
+/// Export an extension `array` to an ordered dictionary `target` through the first
+/// [`ArrowOrderedDictionaryVTable`] that accepts it.
+///
+/// Returns [`ArrowExport::Unsupported`] with `array` if it is not an extension array, if `target`
+/// is not an ordered dictionary, or if every plugin declines.
+///
+/// [`ArrowOrderedDictionaryVTable`]: crate::ArrowOrderedDictionaryVTable
+fn execute_arrow_ordered_dictionary(
+    array: ArrayRef,
+    target: &Field,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowExport> {
+    if target.dict_is_ordered() != Some(true) || !array.dtype().is_extension() {
+        return Ok(ArrowExport::Unsupported(array));
+    }
+
+    let len = array.len();
+    let mut current = array;
+    for plugin in ctx.session().arrow().ordered_dictionaries().iter() {
+        match plugin.execute_arrow(current, target, options, ctx)? {
+            ArrowExport::Exported(arrow) => {
+                vortex_ensure_eq!(
+                    arrow.len(),
+                    len,
+                    "Arrow array length does not match Vortex array length after conversion to {:?}",
+                    arrow
+                );
+                return Ok(ArrowExport::Exported(arrow));
+            }
+            ArrowExport::Unsupported(array) => current = array,
+        }
+    }
+
+    Ok(ArrowExport::Unsupported(current))
 }
 
 /// Export `array` to `target`, whose Arrow extension name is `arrow_ext_name`, through the first

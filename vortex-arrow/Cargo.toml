@@ -27,6 +27,7 @@ _test-harness = [
 _test-harness-hegel = ["_test-harness", "dep:hegeltest", "dep:half"]
 
 [dependencies]
+arc-swap = { workspace = true }
 arrow-array = { workspace = true, features = ["ffi"] }
 arrow-buffer = { workspace = true }
 arrow-cast = { workspace = true }

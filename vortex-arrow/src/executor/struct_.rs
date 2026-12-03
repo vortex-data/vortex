@@ -186,26 +186,27 @@ fn create_from_fields(
             for (name, vx_field) in names.iter().zip_eq(vortex_fields.iter()) {
                 let inferred = infer_nearest_arrow_field(vx_field, name.as_ref(), ctx)?;
 
-                // A child with an Arrow extension name exports to its inferred field. With `None`,
-                // the export would fail for a type without an Arrow plugin, because an export
-                // without a target has no field to hold its extension metadata. Other children keep
-                // `None`, so that their Arrow type still follows their encoding.
-                let target = inferred
-                    .extension_type_name()
-                    .is_some()
-                    .then_some(&inferred);
+                // A child with an Arrow extension name or an ordered dictionary exports to its
+                // inferred field. With `None`, the export would fail for a type without an Arrow
+                // plugin, because an export without a target has no field to hold its extension
+                // metadata or ordered flag. Other children keep `None`, so that their Arrow type
+                // still follows their encoding.
+                let is_ordered = inferred.dict_is_ordered() == Some(true);
+                let target =
+                    (inferred.extension_type_name().is_some() || is_ordered).then_some(&inferred);
                 let arrow_array = vx_field
                     .clone()
                     .execute_arrow_with_options(target, options, ctx)?;
-                // The executed array is authoritative for the physical type; only the metadata is
-                // taken from the inferred field.
+                // The executed array is authoritative for the physical type; only the metadata and
+                // ordered flag are taken from the inferred field.
                 arrow_fields.push(Arc::new(
                     Field::new(
                         name.as_ref(),
                         arrow_array.data_type().clone(),
                         vx_field.dtype().is_nullable(),
                     )
-                    .with_metadata(inferred.metadata().clone()),
+                    .with_metadata(inferred.metadata().clone())
+                    .with_dict_is_ordered(is_ordered),
                 ));
                 arrow_arrays.push(arrow_array);
             }

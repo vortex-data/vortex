@@ -11179,6 +11179,7 @@ dependencies = [
 name = "vortex-arrow"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "arrow-array 60.2.0",
  "arrow-buffer 60.2.0",
  "arrow-cast 60.2.0",
@@ -11696,10 +11697,14 @@ dependencies = [
 name = "vortex-enum"
 version = "0.1.0"
 dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
+ "arrow-schema 60.2.0",
  "hegeltest",
  "prost 0.14.6",
  "rstest",
  "vortex-array",
+ "vortex-arrow",
  "vortex-error",
  "vortex-hegel",
  "vortex-session",
