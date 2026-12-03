@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use hegel::TestCase;
+use hegel::generators as gs;
+use vortex_array::ArrayRef;
+use vortex_array::IntoArray;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::VarBinViewArray;
+use vortex_array::assert_arrays_eq;
+use vortex_error::VortexExpect;
+use vortex_error::VortexResult;
+use vortex_expr::ArrayExprExt;
+use vortex_expr::root;
+
+use crate::Enum;
+use crate::EnumMetadata;
+use crate::SESSION;
+use crate::enum_to_utf8;
+use crate::utf8_to_enum;
+
+/// A nullable enum array over `variants` with the given storage codes.
+fn enum_array(variants: &[&str], codes: &[Option<u32>]) -> VortexResult<ArrayRef> {
+    let storage = PrimitiveArray::from_option_iter(codes.iter().copied()).into_array();
+
+    Ok(
+        ExtensionArray::try_new_from_vtable(Enum, EnumMetadata::try_new(variants)?, storage)?
+            .into_array(),
+    )
+}
+
+fn check_round_trip(tc: &TestCase) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let variants = tc.draw(
+        gs::vecs(gs::text().alphabet("a雪").max_size(2))
+            .max_size(4)
+            .unique(true),
+    );
+    let variants = variants.iter().map(String::as_str).collect::<Vec<_>>();
+    let len = tc.draw(gs::integers::<usize>().max_value(8));
+    let codes = (0..len)
+        .map(|_| {
+            let last_code = u32::try_from(variants.len()).ok()?.checked_sub(1)?;
+            tc.draw(gs::booleans())
+                .then(|| tc.draw(gs::integers::<u32>().max_value(last_code)))
+        })
+        .collect::<Vec<_>>();
+    let input = enum_array(&variants, &codes)?;
+
+    let text = input.clone().apply(&enum_to_utf8(root()))?;
+    let expected_text = VarBinViewArray::from_iter_nullable_str(
+        codes
+            .iter()
+            .map(|code| code.map(|code| variants[code as usize])),
+    );
+    assert_arrays_eq!(text, expected_text, &mut ctx);
+
+    let metadata = EnumMetadata::try_new(&variants)?;
+    assert_arrays_eq!(
+        text.apply(&utf8_to_enum(root(), metadata))?,
+        input,
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
+fn test_enum_utf8_round_trip(tc: TestCase) {
+    check_round_trip(&tc).vortex_expect("enum values must round-trip through UTF-8 text");
+}
+
+#[test]
+fn test_utf8_to_enum_rejects_unknown_value() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = VarBinViewArray::from_iter_nullable_str([Some("a"), None, Some("c")]).into_array();
+    let metadata = EnumMetadata::try_new(["a", "b"])?;
+
+    let result = input
+        .apply(&utf8_to_enum(root(), metadata))?
+        .execute::<ExtensionArray>(&mut ctx);
+    assert!(result.is_err_and(|error| {
+        error
+            .to_string()
+            .contains(r#"must be one of the variants ["a", "b"], got "c""#)
+    }));
+    Ok(())
+}
+
+#[test]
+fn test_utf8_to_enum_ignores_unused_variants() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let variants = ["a", "b", "c"];
+    let input = VarBinViewArray::from_iter_nullable_str([Some("c"), None, Some("c")]).into_array();
+
+    let result = input.apply(&utf8_to_enum(root(), EnumMetadata::try_new(variants)?))?;
+    assert_arrays_eq!(
+        result,
+        enum_array(&variants, &[Some(2), None, Some(2)])?,
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[test]
+fn test_no_variants_hold_only_nulls() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = enum_array(&[], &[None, None])?;
+
+    let text = input.clone().apply(&enum_to_utf8(root()))?;
+    assert_arrays_eq!(
+        text,
+        VarBinViewArray::from_iter_nullable_str([None::<&str>, None]),
+        &mut ctx
+    );
+
+    let metadata = EnumMetadata::try_new(Vec::<&str>::new())?;
+    assert_arrays_eq!(
+        text.apply(&utf8_to_enum(root(), metadata))?,
+        input,
+        &mut ctx
+    );
+    Ok(())
+}
