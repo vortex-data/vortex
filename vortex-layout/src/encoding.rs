@@ -140,8 +140,9 @@ pub trait LayoutPlugin: 'static + Send + Sync + Debug {
     /// Deserialize one layout node from its wire representation.
     ///
     /// `parts.serialized_id` identifies the exact representation found on the wire. The session
-    /// only routes IDs from [`serialized_ids`](Self::serialized_ids) here. Implementations must validate the
-    /// contract of that ID rather than accepting every form the in-memory layout understands.
+    /// only routes IDs from [`serialized_ids`](Self::serialized_ids) here. Implementations must
+    /// validate the contract of that ID rather than accepting every form the in-memory layout
+    /// understands.
     fn deserialize(
         &self,
         parts: LayoutDeserialization<'_>,
