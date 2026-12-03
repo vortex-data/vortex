@@ -273,10 +273,11 @@ fn expanded_struct_root(
     fields: &StructFields,
 ) -> VortexResult<BoundExpression> {
     let root = BoundExpression::new_root(root_dtype.clone());
+    let fields_root = BoundExpression::new_root(root_dtype.as_nonnullable());
     let children = fields
         .names()
         .iter()
-        .map(|name| get_item(name.clone(), root.clone()))
+        .map(|name| get_item(name.clone(), fields_root.clone()))
         .collect::<Vec<_>>();
     let packed = pack(
         fields.names().iter().cloned().zip(children),
@@ -723,6 +724,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_expr::Expression;
     use vortex_expr::and;
+    use vortex_expr::cast;
     use vortex_expr::col;
     use vortex_expr::eq;
     use vortex_expr::get_item;
@@ -1771,6 +1773,23 @@ mod tests {
             Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
         )?;
         assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    fn test_field_widening_cast_over_nullable_struct(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let field = DType::Primitive(PType::I32, Nullability::Nullable);
+        let target = DType::struct_(
+            [("a", field.clone()), ("b", field.clone()), ("c", field)],
+            Nullability::Nullable,
+        );
+        let expr = cast(root(), target).bind(reader.dtype())?;
+
+        let future = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        assert_eq!(block_on(|_| future)?.dtype(), expr.dtype());
         Ok(())
     }
 
