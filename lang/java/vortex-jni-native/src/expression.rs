@@ -54,9 +54,10 @@ use vortex::expr::between;
 use vortex::expr::binary;
 use vortex::expr::compare_with_mode;
 use vortex::expr::get_item;
+use vortex::expr::in_list_with_mode;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
-use vortex::expr::list_contains_opts;
+use vortex::expr::list_contains_with_mode;
 use vortex::expr::lit;
 use vortex::expr::mask;
 use vortex::expr::merge_opts;
@@ -73,7 +74,6 @@ use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
-use vortex::functions::list_contains::ListContainsOptions;
 use vortex::functions::merge::DuplicateHandling;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scalar::DecimalValue;
@@ -512,14 +512,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_listContains(
         let list = unsafe { expr_ref(list) }?.clone();
         let needle = unsafe { expr_ref(needle) }?.clone();
 
-        Ok(into_raw(list_contains_opts(
-            list,
-            needle,
-            ListContainsOptions {
-                sql_null_semantics,
-                compare_mode,
-            },
-        )))
+        let expr = if sql_null_semantics {
+            in_list_with_mode(needle, list, compare_mode)
+        } else {
+            list_contains_with_mode(list, needle, compare_mode)
+        };
+        Ok(into_raw(expr))
     })
 }
 

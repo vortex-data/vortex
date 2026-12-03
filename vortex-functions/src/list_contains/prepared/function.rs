@@ -32,11 +32,11 @@ use super::PreparedSetData;
 
 /// A constant, non-null list whose elements are prepared as a set for membership lookups.
 ///
-/// [`ListContains`] puts this in place of a literal list when an expression is optimized, so that
-/// every batch the expression is applied to looks up its needles in one shared
+/// [`ListContains`] and [`InList`] put this in place of a literal list when an expression is
+/// optimized, so that every batch the expression is applied to looks up its needles in one shared
 /// [`PreparedSetData`]: the list is materialized, sorted and hashed once per expression rather
-/// than once per batch. In an array tree, the constant list of a [`ListContains`] node becomes
-/// this function with no children.
+/// than once per batch. In an array tree, the constant list of a membership node becomes this
+/// function with no children.
 ///
 /// Every row of such an array holds the list. A slice or a filter of it keeps the options, so it
 /// looks up in the same set. A [`ListContainsElementReduce`] rule of the needle encoding can push
@@ -47,6 +47,7 @@ use super::PreparedSetData;
 ///
 /// It serializes as the list, and deserializes into a set prepared again.
 ///
+/// [`InList`]: crate::list_contains::InList
 /// [`ListContains`]: crate::list_contains::ListContains
 /// [`ListContainsElementKernel`]: crate::list_contains::ListContainsElementKernel
 /// [`ListContainsElementReduce`]: crate::list_contains::ListContainsElementReduce
@@ -56,9 +57,10 @@ pub struct PreparedSet;
 impl PreparedSet {
     /// Prepares the non-null list scalar `list` as a set repeated `len` times.
     ///
-    /// [`ListContains`] prepares a constant list itself. A kernel crate can use this to test its
-    /// [`ListContainsElementKernel`] against a prepared set.
+    /// [`ListContains`] and [`InList`] prepare a constant list themselves. A kernel crate can use
+    /// this to test its [`ListContainsElementKernel`] against a prepared set.
     ///
+    /// [`InList`]: crate::list_contains::InList
     /// [`ListContains`]: crate::list_contains::ListContains
     /// [`ListContainsElementKernel`]: crate::list_contains::ListContainsElementKernel
     ///
