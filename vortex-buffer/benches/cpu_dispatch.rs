@@ -102,15 +102,17 @@ fn via_lazy_lock(x: u64, seed: u64) -> u64 {
     (*LAZY)(x, seed)
 }
 
+// SAFETY: `Kernel` is a thin `fn` pointer.
 static CPU_KERNEL: CpuKernel<Kernel> =
-    CpuKernel::new(|| if has_bmi2() { kernel_a } else { kernel_b });
+    unsafe { CpuKernel::new(|| if has_bmi2() { kernel_a } else { kernel_b }) };
 
 #[inline(never)]
 fn via_cpu_kernel(x: u64, seed: u64) -> u64 {
     CPU_KERNEL.get()(x, seed)
 }
 
-static CPU_KERNEL_UNCONDITIONAL: CpuKernel<Kernel> = CpuKernel::new(|| kernel_a);
+// SAFETY: `Kernel` is a thin `fn` pointer.
+static CPU_KERNEL_UNCONDITIONAL: CpuKernel<Kernel> = unsafe { CpuKernel::new(|| kernel_a) };
 
 #[inline(never)]
 fn via_cpu_kernel_unconditional(x: u64, seed: u64) -> u64 {
