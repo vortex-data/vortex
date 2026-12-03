@@ -418,6 +418,9 @@ jobs:
           -x :vortex-spark-4.0_2.13:spark41CompatTest
           -x :vortex-spark-4.0_2.13:spark42CompatTest
           -x :vortex-spark-4.0_2.13:spark43CompatTest
+          -x :vortex-spark-4.1_2.13:spark42CompatTest
+          -x :vortex-spark-4.1_2.13:spark43CompatTest
+          -x :vortex-spark-4.2_2.13:spark43CompatTest
         working-directory: ./lang/java
 
   # The Spark 4.x compat suites all live in one Gradle project, and Gradle runs one project's
@@ -439,6 +442,12 @@ jobs:
             tasks: ":vortex-spark-4.0_2.13:spark42CompatTest"
           - name: Spark 4.3 compat
             tasks: ":vortex-spark-4.0_2.13:spark43CompatTest"
+          - name: Spark 4.1 jar on 4.2
+            tasks: ":vortex-spark-4.1_2.13:spark42CompatTest"
+          - name: Spark 4.1 jar on 4.3
+            tasks: ":vortex-spark-4.1_2.13:spark43CompatTest"
+          - name: Spark 4.2 jar on 4.3
+            tasks: ":vortex-spark-4.2_2.13:spark43CompatTest"
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=java', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
