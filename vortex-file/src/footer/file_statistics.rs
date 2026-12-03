@@ -664,23 +664,27 @@ mod tests {
             .map(|function| {
                 AggregateStats::new(vec![AggregateStat::from_value(
                     function,
-                    Precision::exact(Scalar::null(DType::Null)),
+                    Precision::exact(Scalar::utf8("x", Nullability::Nullable)),
                 )])
             })
             .collect::<Vec<_>>();
         FileStatistics::new(
             aggregates.into(),
-            vec![DType::Null; 2].into(),
+            vec![DType::Utf8(Nullability::NonNullable); 2].into(),
             vec![FieldPath::from_name("a"), FieldPath::from_name("b")].into(),
         )
+    }
+
+    fn bounded_min_fn() -> AggregateFnRef {
+        BoundedMin.bind(BoundedMinOptions {
+            max_bytes: NonZeroUsize::new(32).unwrap(),
+        })
     }
 
     fn file_statistics_with_value(value: &str, path: &str) -> VortexResult<FileStatistics> {
         let dtype = DType::Utf8(Nullability::NonNullable);
         let aggregate = AggregateStat::try_from_partial(
-            BoundedMin.bind(BoundedMinOptions {
-                max_bytes: NonZeroUsize::new(32).unwrap(),
-            }),
+            bounded_min_fn(),
             Scalar::utf8(value, Nullability::Nullable),
             &dtype,
         )?;
@@ -693,18 +697,16 @@ mod tests {
 
     #[test]
     fn test_projected_retained_bytes_shares_aggregate_function_owners() {
-        let function = NullCount.bind(EmptyOptions);
+        let function = bounded_min_fn();
         let shared = file_statistics_with_aggregate_fns([function.clone(), function]);
-        let distinct = file_statistics_with_aggregate_fns([
-            NullCount.bind(EmptyOptions),
-            NullCount.bind(EmptyOptions),
-        ]);
+        let distinct = file_statistics_with_aggregate_fns([bounded_min_fn(), bounded_min_fn()]);
 
         assert!(distinct.projected_retained_bytes() > shared.projected_retained_bytes());
     }
 
     #[test]
-    fn test_projected_retained_bytes_counts_complete_scalar_and_path_payloads() -> VortexResult<()> {
+    fn test_projected_retained_bytes_counts_complete_scalar_and_path_payloads() -> VortexResult<()>
+    {
         let short = file_statistics_with_value("x", "p")?;
         let long = file_statistics_with_value("abcdefgh", "longname")?;
 

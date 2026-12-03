@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_utils::debug_with::DebugWith;
 use vortex_utils::ProjectRetainedSize;
 use vortex_utils::RetainedSize;
+use vortex_utils::debug_with::DebugWith;
 
 use crate::aggregate_fn::AccumulatorRef;
 use crate::aggregate_fn::AggregateFnId;

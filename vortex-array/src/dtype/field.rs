@@ -348,16 +348,14 @@ mod tests {
 
     #[test]
     fn test_field_path_projection_counts_selector_capacity() {
-        let name: Arc<str> = Arc::from("shared");
-        let short = FieldPath::from_name(Arc::clone(&name));
-        let long = FieldPath::from_name(name).push(Field::ElementType);
+        let mut fields = Vec::with_capacity(8);
+        fields.push(Field::ElementType);
+        let path = FieldPath::from(fields);
         let mut size = RetainedSize::new();
 
-        short.visit_retained(&mut size);
-        let short_bytes = size.total_bytes();
-        long.visit_retained(&mut size);
+        path.visit_retained(&mut size);
 
-        assert!(size.total_bytes() > short_bytes);
+        assert_eq!(size.total_bytes(), path.0.capacity() * size_of::<Field>());
     }
 
     #[test]
