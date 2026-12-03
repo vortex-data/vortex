@@ -711,7 +711,7 @@ class VortexDataset(pyarrow.dataset.Dataset):
                 columns=columns, row_filter=self._filter_expression(predicate), concurrency=concurrency
             )
 
-        return lazy_frame(self.schema, read)
+        return lazy_frame(self._dataset.dtype, read)
 
 
 def from_url(url: str) -> VortexDataset:

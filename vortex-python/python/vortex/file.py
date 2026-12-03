@@ -429,4 +429,4 @@ class VortexFile:
         def read(columns: list[str] | None, predicate: Expr | None, limit: int | None) -> RecordBatchReader:
             return self.to_arrow(projection=columns, expr=predicate, limit=limit, concurrency=concurrency)
 
-        return lazy_frame(self.dtype.to_arrow_schema(), read)
+        return lazy_frame(self.dtype, read)

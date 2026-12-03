@@ -22,6 +22,21 @@ def test_array_with_nulls() -> None:
     assert arr.to_arrow_array() == a
 
 
+def test_ordered_dictionary_array_round_trip() -> None:
+    indices = pa.array([0, None, 2], type=pa.int8())
+    column = pa.DictionaryArray.from_arrays(indices, pa.array(["b", "c", "a"]), ordered=True)
+
+    arr = vortex.array(column)
+
+    assert isinstance(arr.dtype, vortex.ExtensionDType)
+    assert arr.dtype.is_nullable()
+    exported = arr.to_arrow_array()
+    assert isinstance(exported, pa.DictionaryArray)
+    assert exported.type.ordered
+    assert exported.dictionary.to_pylist() == ["b", "c", "a"]
+    assert exported.to_pylist() == ["b", None, "a"]
+
+
 def test_chunked_array_with_nulls_round_trip() -> None:
     a = pa.chunked_array([[1, None, 2], [3, None]])
     arr = vortex.array(a)
