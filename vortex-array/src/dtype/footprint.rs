@@ -48,7 +48,7 @@ impl DType {
 /// Tracks retained heap allocations shared across dtype roots.
 ///
 /// Lazy fields are projected without being resolved. Sharing is deduplicated only within this
-/// footprint; a separate footprint counts the same allocation again. Inline storage for the root
+/// footprint. A separate footprint counts the same allocation again. Inline storage for the root
 /// values is not included. The estimate omits allocator bookkeeping, some Arc control blocks, and
 /// extension-owned heap allocations.
 ///
@@ -142,6 +142,7 @@ impl<'a> DTypeFootprint<'a> {
         for name in names.iter() {
             bytes = bytes.saturating_add(self.name(name));
         }
+
         for field in fields {
             bytes = bytes.saturating_add(self.field(field));
         }
