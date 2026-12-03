@@ -3,6 +3,7 @@
 
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use flatbuffers::Follow;
@@ -15,13 +16,17 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
+use vortex_utils::retained_size::ProjectRetainedSize;
+use vortex_utils::retained_size::RetainedSize;
 
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
 use crate::LayoutRef;
 use crate::flatbuffers::layout as fbl;
+use crate::layout::LayoutView;
 use crate::layouts::foreign::new_foreign_layout;
 use crate::segments::SegmentId;
+use crate::serde::SerializedLayoutView;
 use crate::session::LayoutRegistry;
 
 /// Abstract way of accessing the children of a layout.
@@ -32,6 +37,16 @@ pub trait LayoutChildren: 'static + Send + Sync {
     fn to_arc(&self) -> Arc<dyn LayoutChildren>;
 
     fn child(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef>;
+
+    /// Materializes a child without retaining it in this adapter's cache.
+    fn child_without_caching(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
+        self.child(idx, dtype)
+    }
+
+    /// Returns a serialized view when the child is still lazy.
+    fn serialized_child_view(&self, _idx: usize) -> Option<SerializedLayoutView> {
+        None
+    }
 
     fn child_row_count(&self, idx: usize) -> u64;
 
@@ -45,6 +60,15 @@ pub trait LayoutChildren: 'static + Send + Sync {
     /// materializing the child.
     fn child_is_indivisible(&self, _idx: usize) -> bool {
         false
+    }
+
+    /// Visits heap-owned child state.
+    fn visit_retained<'a>(&'a self, _size: &mut RetainedSize<'a>) {}
+}
+
+impl ProjectRetainedSize for Arc<dyn LayoutChildren> {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(self, |children, size| children.visit_retained(size));
     }
 }
 
@@ -63,6 +87,14 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
 
     fn child(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
         self.as_ref().child(idx, dtype)
+    }
+
+    fn child_without_caching(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
+        self.as_ref().child_without_caching(idx, dtype)
+    }
+
+    fn serialized_child_view(&self, idx: usize) -> Option<SerializedLayoutView> {
+        self.as_ref().serialized_child_view(idx)
     }
 
     fn child_row_count(&self, idx: usize) -> u64 {
@@ -121,6 +153,13 @@ impl LayoutChildren for OwnedLayoutChildren {
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.0[idx].dyn_is_indivisible()
     }
+
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.add_bytes(self.0.capacity().saturating_mul(size_of::<LayoutRef>()));
+        for child in &self.0 {
+            LayoutView::cached(child).visit_retained(size);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -139,6 +178,13 @@ pub(crate) struct ViewedLayoutChildren {
 }
 
 impl ViewedLayoutChildren {
+    /// Projects the child adapter and its per-child arrays.
+    pub(crate) fn projected_bytes(child_count: usize) -> usize {
+        size_of::<Self>()
+            .saturating_add(child_count.saturating_mul(size_of::<OnceCell<LayoutRef>>()))
+            .saturating_add(child_count.saturating_mul(size_of::<bool>()))
+    }
+
     /// Create a new [`ViewedLayoutChildren`] from the given parameters.
     ///
     /// # Safety
@@ -192,6 +238,66 @@ impl ViewedLayoutChildren {
         unsafe { fbl::Layout::follow(self.flatbuffer.as_ref(), self.flatbuffer_loc) }
     }
 
+    fn deserialize_child(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
+        let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
+        // SAFETY: this child offset belongs to the verified flatbuffer held by `self`.
+        let viewed_children = unsafe {
+            ViewedLayoutChildren::new_unchecked(
+                self.flatbuffer.clone(),
+                fb_child._tab.loc(),
+                self.array_read_ctx.clone(),
+                self.layout_read_ctx.clone(),
+                self.layouts.clone(),
+                self.allow_unknown,
+                self.session.clone(),
+            )
+        };
+        let encoding_id = self
+            .layout_read_ctx
+            .resolve(fb_child.encoding())
+            .ok_or_else(|| vortex_err!("Unknown layout encoding index: {}", fb_child.encoding()))?;
+        let Some(encoding) = self.layouts.get(&encoding_id) else {
+            if self.allow_unknown {
+                return viewed_children.foreign_layout_from_fb(fb_child, dtype);
+            }
+            vortex_bail!("Unknown layout encoding: {encoding_id}");
+        };
+
+        let build_ctx = LayoutBuildContext {
+            session: &self.session,
+            array_read_ctx: &self.array_read_ctx,
+        };
+        encoding.deserialize(
+            LayoutDeserialization {
+                serialized_id: encoding_id,
+                dtype,
+                row_count: fb_child.row_count(),
+                metadata: fb_child
+                    .metadata()
+                    .map(|metadata| metadata.bytes())
+                    .unwrap_or_default(),
+                segment_ids: fb_child
+                    .segments()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(SegmentId::from)
+                    .collect_vec(),
+                children: &viewed_children,
+            },
+            &build_ctx,
+        )
+    }
+
+    fn raw_child_view(&self, idx: usize) -> Option<SerializedLayoutView> {
+        let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
+        Some(SerializedLayoutView::new(
+            self.flatbuffer.clone(),
+            fb_child._tab.loc(),
+            self.layout_read_ctx.clone(),
+            self.layouts.clone(),
+        ))
+    }
+
     fn foreign_layout_from_fb(
         &self,
         fb_layout: fbl::Layout<'_>,
@@ -237,62 +343,15 @@ impl LayoutChildren for ViewedLayoutChildren {
         if idx >= self.nchildren() {
             vortex_bail!("Child index out of bounds: {} of {}", idx, self.nchildren());
         }
-
-        let layout_ref = self.cache[idx].get_or_try_init(|| {
-            let fb_child = self.flatbuffer().children().unwrap_or_default().get(idx);
-
-            // SAFETY: same validated flatbuffer; fb_child._tab.loc() is a valid offset
-            // We need this to avoid re-initializing cache here
-            let viewed_children = unsafe {
-                ViewedLayoutChildren::new_unchecked(
-                    self.flatbuffer.clone(),
-                    fb_child._tab.loc(),
-                    self.array_read_ctx.clone(),
-                    self.layout_read_ctx.clone(),
-                    self.layouts.clone(),
-                    self.allow_unknown,
-                    self.session.clone(),
-                )
-            };
-
-            let encoding_id = self
-                .layout_read_ctx
-                .resolve(fb_child.encoding())
-                .ok_or_else(|| {
-                    vortex_err!("Unknown layout encoding index: {}", fb_child.encoding())
-                })?;
-            let Some(encoding) = self.layouts.get(&encoding_id) else {
-                if self.allow_unknown {
-                    return viewed_children.foreign_layout_from_fb(fb_child, dtype);
-                }
-                vortex_bail!("Unknown layout encoding: {encoding_id}");
-            };
-
-            let build_ctx = LayoutBuildContext {
-                session: &self.session,
-                array_read_ctx: &self.array_read_ctx,
-            };
-            encoding.deserialize(
-                LayoutDeserialization {
-                    serialized_id: encoding_id,
-                    dtype,
-                    row_count: fb_child.row_count(),
-                    metadata: fb_child
-                        .metadata()
-                        .map(|m| m.bytes())
-                        .unwrap_or_else(|| &[]),
-                    segment_ids: fb_child
-                        .segments()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(SegmentId::from)
-                        .collect_vec(),
-                    children: &viewed_children,
-                },
-                &build_ctx,
-            )
-        })?;
+        let layout_ref = self.cache[idx].get_or_try_init(|| self.deserialize_child(idx, dtype))?;
         Ok(Arc::clone(layout_ref))
+    }
+
+    fn child_without_caching(&self, idx: usize, dtype: &DType) -> VortexResult<LayoutRef> {
+        if idx >= self.nchildren() {
+            vortex_bail!("Child index out of bounds: {} of {}", idx, self.nchildren());
+        }
+        self.deserialize_child(idx, dtype)
     }
 
     fn child_row_count(&self, idx: usize) -> u64 {
@@ -311,5 +370,32 @@ impl LayoutChildren for ViewedLayoutChildren {
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.indivisible.get(idx).copied().unwrap_or(false)
+    }
+
+    fn serialized_child_view(&self, idx: usize) -> Option<SerializedLayoutView> {
+        if self.cache.get(idx)?.get().is_some() {
+            return None;
+        }
+        self.raw_child_view(idx)
+    }
+
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.cache, |cache, size| {
+            let cached: Vec<_> = cache.iter().map(|child| child.get().cloned()).collect();
+            for child in cached.iter().flatten() {
+                LayoutView::cached(child).visit_retained(size);
+            }
+            for (idx, child) in cached.iter().enumerate() {
+                if child.is_none() {
+                    if let Some(view) = self.raw_child_view(idx) {
+                        LayoutView::serialized(view).visit_retained(size);
+                    }
+                }
+            }
+        });
+        size.visit_arc(&self.indivisible, |_, _| {});
+        self.array_read_ctx.visit_retained(size);
+        self.layout_read_ctx.visit_retained(size);
+        size.visit_buffer(self.flatbuffer.as_ref());
     }
 }

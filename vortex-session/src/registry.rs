@@ -7,6 +7,7 @@ use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
+use std::mem::size_of;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -19,6 +20,8 @@ use parking_lot::RwLock;
 use vortex_error::VortexExpect;
 use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_set::HashSet;
+use vortex_utils::retained_size::ProjectRetainedSize;
+use vortex_utils::retained_size::RetainedSize;
 
 /// Global string interner for [`Id`] values.
 static INTERNER: LazyLock<ThreadedRodeo<Spur, DefaultHashBuilder>> =
@@ -176,6 +179,14 @@ impl ReadContext {
 
     pub fn ids(&self) -> &[Id] {
         &self.ids
+    }
+}
+
+impl ProjectRetainedSize for ReadContext {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.ids, |ids, size| {
+            size.add_bytes(ids.len().saturating_mul(size_of::<Id>()));
+        });
     }
 }
 

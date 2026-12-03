@@ -4,6 +4,7 @@
 //! [`LayoutPlugin`] implementations for [`Zoned`] and [`LegacyStats`]: the wire format of the layout.
 
 use std::any::Any;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use prost::Message;
@@ -62,6 +63,28 @@ struct ZonedMetadataProto {
     zone_len: u32,
     #[prost(message, repeated, tag = "2")]
     aggregate_specs: Vec<pb::AggregateFn>,
+}
+
+impl ZonedMetadata {
+    /// Estimates zone-map state without resolving aggregate plugins.
+    pub(crate) fn projected_state_bytes(metadata: &[u8]) -> usize {
+        let aggregate_count = metadata
+            .split_first()
+            .filter(|(version, _)| **version == ZONED_METADATA_PROTO_VERSION)
+            .and_then(|(_, bytes)| ZonedMetadataProto::decode(bytes).ok())
+            .map_or(0, |proto| proto.aggregate_specs.len());
+        super::projected_zone_map_state_bytes(aggregate_count)
+    }
+}
+
+impl LegacyStatsMetadata {
+    /// Estimates legacy zone-map state from its stored stat bitset.
+    pub(crate) fn projected_state_bytes(metadata: &[u8]) -> usize {
+        let stat_count = metadata
+            .get(4..)
+            .map_or(0, |bytes| stats_from_bitset_bytes(bytes).len());
+        stat_count.saturating_mul(size_of::<Stat>())
+    }
 }
 
 impl ZonedMetadata {

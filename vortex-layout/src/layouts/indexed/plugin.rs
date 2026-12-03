@@ -4,9 +4,11 @@
 //! [`LayoutPlugin`] implementation for [`Indexed`]: the wire format of the layout.
 
 use std::any::Any;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use prost::Message;
+use roaring::RoaringBitmap;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::proto::dtype as pb;
 use vortex_error::VortexExpect;
@@ -16,6 +18,8 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
+use vortex_utils::retained_size::ProjectRetainedSize;
+use vortex_utils::retained_size::RetainedSize;
 
 use super::IndexId;
 use super::IndexPartitioning;
@@ -99,6 +103,47 @@ impl IndexedMetadata {
         Ok(Self {
             indexes: proto.indexes.into(),
         })
+    }
+
+    /// Visits decoded index state in a local identity scope.
+    pub(crate) fn visit_projected_state(metadata: &[u8], size: &mut RetainedSize<'_>) {
+        let Ok(metadata) = Self::deserialize(metadata) else {
+            return;
+        };
+        let session = VortexSession::empty();
+        session.allow_unknown();
+        let mut local = RetainedSize::new();
+        local.add_bytes(
+            metadata
+                .indexes
+                .len()
+                .saturating_mul(size_of::<IndexSpec>()),
+        );
+        for spec in metadata.indexes.iter() {
+            local.add_bytes(spec.options.len());
+            if let Some(dtype) = spec
+                .index_dtype
+                .as_ref()
+                .and_then(|dtype| DType::from_proto(dtype, &session).ok())
+            {
+                dtype.visit_retained(&mut local);
+            }
+            if spec.partition_len.is_some() {
+                local.add_bytes(
+                    spec.partition_index_ends
+                        .len()
+                        .saturating_mul(size_of::<u64>()),
+                );
+                local.add_bytes(
+                    spec.declined_partitions
+                        .iter()
+                        .copied()
+                        .collect::<RoaringBitmap>()
+                        .serialized_size(),
+                );
+            }
+        }
+        size.add_bytes(local.total_bytes());
     }
 }
 

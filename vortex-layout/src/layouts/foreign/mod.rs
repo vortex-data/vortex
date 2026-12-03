@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::any::Any;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
+use vortex_utils::retained_size::ProjectRetainedSize;
+use vortex_utils::retained_size::RetainedSize;
 
 use crate::DynLayout;
 use crate::LayoutBuildContext;
@@ -179,6 +182,25 @@ impl DynLayout for ForeignLayout {
 
     fn dyn_segment_ids(&self) -> Vec<SegmentId> {
         self.segment_ids.clone()
+    }
+
+    fn dyn_visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.add_bytes(size_of::<ForeignLayoutEncoding>());
+        self.dtype.visit_retained(size);
+        size.add_bytes(self.metadata.capacity());
+        size.add_bytes(
+            self.segment_ids
+                .capacity()
+                .saturating_mul(size_of::<SegmentId>()),
+        );
+        size.add_bytes(
+            self.children
+                .capacity()
+                .saturating_mul(size_of::<LayoutRef>()),
+        );
+        for child in &self.children {
+            child.visit_retained(size);
+        }
     }
 
     /// A foreign layout cannot interpret its metadata, so it shows only the size.

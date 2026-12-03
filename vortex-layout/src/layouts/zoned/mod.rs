@@ -43,6 +43,8 @@ use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+use vortex_utils::retained_size::ProjectRetainedSize;
+use vortex_utils::retained_size::RetainedSize;
 
 use crate::Layout;
 use crate::LayoutChildType;
@@ -136,6 +138,10 @@ impl VTable for Zoned {
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
         zoned_plan(layout)
     }
+
+    fn visit_retained<'a>(data: &'a Self::LayoutData, size: &mut RetainedSize<'a>) {
+        visit_zoned_data(data, size);
+    }
 }
 
 impl VTable for LegacyStats {
@@ -174,6 +180,24 @@ impl VTable for LegacyStats {
 
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
         zoned_plan(layout)
+    }
+
+    fn visit_retained<'a>(data: &'a Self::LayoutData, size: &mut RetainedSize<'a>) {
+        visit_zoned_data(data, size);
+    }
+}
+
+fn visit_zoned_data<'a>(data: &'a ZonedData, size: &mut RetainedSize<'a>) {
+    data.stats_table_dtype.visit_retained(size);
+    match &data.zone_map_schema {
+        ZoneMapSchema::LegacyStats(stats) => size.visit_arc(stats, |_, _| {}),
+        ZoneMapSchema::AggregateFns(functions) => {
+            size.visit_arc(functions, |functions, size| {
+                for function in functions.iter() {
+                    function.visit_retained(size);
+                }
+            });
+        }
     }
 }
 
@@ -294,6 +318,11 @@ impl LegacyStatsLayout {
 pub(crate) enum ZoneMapSchema {
     LegacyStats(Arc<[Stat]>),
     AggregateFns(Arc<[AggregateFnRef]>),
+}
+
+/// Estimates zone-map state when aggregate plugins expose no serialized sizing hook.
+pub(crate) fn projected_zone_map_state_bytes(aggregate_count: usize) -> usize {
+    256usize.saturating_add(aggregate_count.saturating_mul(256))
 }
 
 impl ZonedLayout {
