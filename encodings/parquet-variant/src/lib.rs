@@ -44,6 +44,7 @@ pub use array::ParquetVariantArrayExt;
 pub use array::ParquetVariantArraySlotsExt;
 pub use array::ParquetVariantSlots;
 pub use array::ParquetVariantSlotsView;
+pub use arrow::unify_variant_shredding;
 use vortex_array::session::SessionRegisterExt;
 use vortex_arrow::ArrowSessionExt;
 pub use vortex_json::JsonToVariant;
