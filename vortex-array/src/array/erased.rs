@@ -9,6 +9,7 @@ use std::hash::Hasher;
 use std::ops::Range;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
@@ -84,6 +85,19 @@ impl Iterator for DepthFirstArrayIterator {
 #[derive(Clone)]
 pub struct ArrayRef(Arc<ArrayInner<dyn DynArrayData>>);
 
+/// A reference to an array that does not keep its data alive.
+///
+/// It keeps the array's allocation, so no other array can take the array's address while it
+/// exists.
+pub(crate) struct WeakArrayRef(Weak<ArrayInner<dyn DynArrayData>>);
+
+impl WeakArrayRef {
+    /// Whether the array is still alive.
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 impl ArrayRef {
     /// Create from an `Arc<ArrayInner<dyn DynArrayData>>`.
     pub(crate) fn from_inner<D: DynArrayData>(inner: Arc<ArrayInner<D>>) -> Self {
@@ -118,6 +132,16 @@ impl ArrayRef {
     /// Returns whether another owner holds this array too.
     pub(crate) fn is_shared(&self) -> bool {
         Arc::strong_count(&self.0) > 1
+    }
+
+    /// Returns whether a [`WeakArrayRef`] to this array exists.
+    pub(crate) fn has_weak_refs(&self) -> bool {
+        Arc::weak_count(&self.0) > 0
+    }
+
+    /// Returns a reference to this array that does not keep its data alive.
+    pub(crate) fn downgrade(&self) -> WeakArrayRef {
+        WeakArrayRef(Arc::downgrade(&self.0))
     }
 
     /// Returns the Arc::as_ptr().addr() of the underlying array.

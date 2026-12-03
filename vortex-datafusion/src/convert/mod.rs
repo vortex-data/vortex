@@ -13,9 +13,8 @@ use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_schema::Field;
 use vortex::array::ArrayRef;
-use vortex::array::VortexSessionExecute;
+use vortex::array::ExecutionCtx;
 use vortex::error::VortexResult;
-use vortex::session::VortexSession;
 use vortex_arrow::ExecuteArrowExt;
 
 pub(crate) mod exprs;
@@ -33,9 +32,9 @@ pub use scalars::scalar_from_df;
 pub(crate) fn to_record_batch(
     chunk: ArrayRef,
     target_field: &Field,
-    session: &VortexSession,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<RecordBatch> {
-    let arrow = chunk.execute_arrow(Some(target_field), &mut session.create_execution_ctx())?;
+    let arrow = chunk.execute_arrow(Some(target_field), ctx)?;
     Ok(RecordBatch::from(arrow.as_struct().clone()))
 }
 

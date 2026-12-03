@@ -45,6 +45,7 @@ use futures::TryStreamExt;
 use futures::stream;
 use object_store::ObjectMeta;
 use tracing::Instrument;
+use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
 use vortex::error::VortexError;
 use vortex::error::VortexExpect;
@@ -561,12 +562,23 @@ impl FileOpener for VortexOpener {
             let native_limit = limit
                 .filter(|_| scan_v2 && residual_filter.is_none())
                 .map(|limit| (limit, Arc::clone(&output_schema)));
-            let map_batch = move |chunk| to_record_batch(chunk, &stream_target_field, &session);
+            let scan_cache = scan_v2.then(|| shared_scan_cache(&scan_caches, &file.object_meta));
+            // A V2 scan registers the dictionary values it keeps with its cache's canonical
+            // slots, so converting its batches with them decodes each value once for every
+            // partition of the file.
+            let canonical_slots = scan_cache.as_ref().map(ScanCache::canonical_slots);
+            let map_batch = move |chunk| {
+                let mut ctx = session.create_execution_ctx();
+                if let Some(slots) = &canonical_slots {
+                    ctx = ctx.with_canonical_slots(slots.clone());
+                }
+                to_record_batch(chunk, &stream_target_field, &mut ctx)
+            };
             let stream = if scan_v2 {
                 let mut scan_file = vxf.scan_file();
                 scan_file.segments =
                     shared_segment_source(&segment_sources, &file.object_meta, scan_file.segments);
-                scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta));
+                scan_file.cache = scan_cache;
                 let mut builder = V2ScanBuilder::new(vxf.session().clone(), scan_file)
                     .with_projection(scan_projection)
                     .with_some_filter(native_filter)

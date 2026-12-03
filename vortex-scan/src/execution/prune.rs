@@ -115,7 +115,7 @@ impl ZonePruning {
                     AdaptorStep::Yield => PlannerOutput::Continue,
                     AdaptorStep::NeedsIO(batch) => PlannerOutput::NeedsIO(batch),
                     AdaptorStep::Piece(piece) => {
-                        self.pieces.push(piece_mask(&scan.session, piece)?);
+                        self.pieces.push(piece_mask(scan, piece)?);
                         PlannerOutput::Continue
                     }
                 }));

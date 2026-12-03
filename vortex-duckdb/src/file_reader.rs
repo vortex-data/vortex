@@ -10,6 +10,7 @@ use futures::FutureExt;
 use object_store::registry::ObjectStoreRegistry;
 use url::Url;
 use vortex::array::ArrayRef;
+use vortex::array::ExecutionCtx;
 use vortex::array::VortexSessionExecute as _;
 use vortex::array::arrays::Chunked;
 use vortex::array::arrays::chunked::ChunkedArrayExt as _;
@@ -324,6 +325,15 @@ fn next_split_item(local: &mut LocalState) -> VortexResult<SplitItem> {
     }
 }
 
+/// An execution context for the arrays of the thread's file: a V2 scan's carries the canonical
+/// slots in which the scan registered the dictionary values it keeps.
+fn execution_ctx(local: &LocalState) -> ExecutionCtx {
+    match local.file.as_ref().and_then(|file| file.v2.get()) {
+        Some(scan) => scan.create_execution_ctx(),
+        None => SESSION.create_execution_ctx(),
+    }
+}
+
 /// Called by all threads under global lock. If this function returns true,
 /// thread calls reader_scan on this file. If this function returns false,
 /// duckdb thinks file is exhausted, closes the file, and the first thread to
@@ -386,7 +396,7 @@ pub fn reader_scan(
             SplitItem::Empty => return Ok(true),
             SplitItem::Array(array) => array,
         };
-        let mut ctx = SESSION.create_execution_ctx();
+        let mut ctx = execution_ctx(local);
         let array = convert_result(array, &mut ctx)?;
         let file = local.file.as_ref().vortex_expect("split without a file");
         local.exporter = Some(ArrayExporter::try_new(&array, &file.cache, ctx)?);
@@ -408,7 +418,7 @@ fn reader_scan_aggregate(global: &GlobalState, local: &mut LocalState) -> Vortex
         SplitItem::Array(array) => array,
     };
 
-    let mut ctx = SESSION.create_execution_ctx();
+    let mut ctx = execution_ctx(local);
     let array = convert_result(array, &mut ctx)?;
 
     for (position, partial) in local.partials.iter_mut() {

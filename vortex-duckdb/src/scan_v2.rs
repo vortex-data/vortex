@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 use vortex::array::ArrayRef;
+use vortex::array::ExecutionCtx;
 use vortex::array::buffer::BufferHandle;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
@@ -115,6 +116,12 @@ impl FileScan {
             queue: Mutex::new(queue),
             rows_taken: AtomicU64::new(0),
         })
+    }
+
+    /// An execution context for this scan's batches, carrying the canonical slots in which every
+    /// scan of the file decodes each dictionary value once.
+    pub(crate) fn create_execution_ctx(&self) -> ExecutionCtx {
+        self.scan.create_execution_ctx()
     }
 
     /// Whether every chunk has been taken, so a thread joining the scan finds no work.

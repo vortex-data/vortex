@@ -20,6 +20,7 @@ use super::*;
 use crate::ArrayEq;
 use crate::ArrayHash;
 use crate::ArraySlots;
+use crate::Canonical;
 use crate::EqMode;
 use crate::VTable;
 use crate::VortexSessionExecute;
@@ -34,6 +35,7 @@ use crate::array::vtable::ValidityVTableFromChild;
 use crate::array::vtable::with_empty_buffers;
 use crate::arrays::Bool;
 use crate::arrays::BoolArray;
+use crate::arrays::DictArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::assert_arrays_eq;
@@ -42,6 +44,7 @@ use crate::kernel::ExecuteParentKernel;
 use crate::memory::BufferAllocatorRef;
 use crate::memory::MemorySession;
 use crate::memory::MemorySessionExt;
+use crate::optimizer::ArrayOptimizer;
 use crate::optimizer::kernels::ExecuteParentFn;
 use crate::optimizer::kernels::KernelSession;
 use crate::optimizer::kernels::execute_parent_key;
@@ -537,5 +540,122 @@ fn test_stack_execute_parent_reattaches_slot_before_kernel(
         Precision::exact(1u64)
     );
     assert_arrays_eq!(output, expected, &mut ctx);
+    Ok(())
+}
+
+fn single_child_parent(child: ArrayRef) -> VortexResult<ArrayRef> {
+    Ok(Array::try_from_parts(ArrayParts::new(
+        TestParent,
+        child.dtype().clone(),
+        child.len(),
+        EmptyArrayData,
+        smallvec![Some(child)],
+    ))?
+    .into_array())
+}
+
+/// An optimized dictionary, which executes into a new primitive array each time.
+fn dictionary(session: &VortexSession) -> VortexResult<ArrayRef> {
+    DictArray::try_new(
+        PrimitiveArray::from_iter([0u8, 1, 0]).into_array(),
+        PrimitiveArray::from_iter([10i32, 20]).into_array(),
+    )?
+    .into_array()
+    .optimize_ctx(session)
+}
+
+/// A registered array is canonicalized once between contexts carrying the same slots, whether it
+/// is a suspended child or the root.
+#[test]
+fn canonical_slots_canonicalize_a_registered_array_once() -> VortexResult<()> {
+    let session = VortexSession::empty().with::<ArraySession>();
+    let array = dictionary(&session)?;
+    let slots = CanonicalSlots::default();
+    slots.register(&array);
+    let ctx = || {
+        session
+            .create_execution_ctx()
+            .with_canonical_slots(slots.clone())
+    };
+
+    let first =
+        ArrayRef::from(single_child_parent(array.clone())?.execute::<Canonical>(&mut ctx())?);
+    let second = ArrayRef::from(array.clone().execute::<Canonical>(&mut ctx())?);
+    let third =
+        ArrayRef::from(single_child_parent(array.clone())?.execute::<Canonical>(&mut ctx())?);
+
+    assert!(ArrayRef::ptr_eq(&first, &second));
+    assert!(ArrayRef::ptr_eq(&first, &third));
+    assert!(
+        slots
+            .get(&array)
+            .is_some_and(|canonical| ArrayRef::ptr_eq(&canonical, &first))
+    );
+    assert_arrays_eq!(
+        first,
+        PrimitiveArray::from_iter([10i32, 20, 10]),
+        &mut ctx()
+    );
+    Ok(())
+}
+
+/// An array is never admitted on its own, however many owners hold it.
+#[test]
+fn canonical_slots_ignore_unregistered_arrays() -> VortexResult<()> {
+    let session = VortexSession::empty().with::<ArraySession>();
+    let array = dictionary(&session)?;
+    let slots = CanonicalSlots::default();
+    let mut ctx = session
+        .create_execution_ctx()
+        .with_canonical_slots(slots.clone());
+
+    let first = ArrayRef::from(array.clone().execute::<Canonical>(&mut ctx)?);
+    let second =
+        ArrayRef::from(single_child_parent(array.clone())?.execute::<Canonical>(&mut ctx)?);
+
+    assert!(!ArrayRef::ptr_eq(&first, &second));
+    assert!(!slots.is_registered(&array));
+    assert_eq!(slots.len(), 0);
+    Ok(())
+}
+
+/// A parent's kernel for the encoding of a registered child runs whether or not the child's slot
+/// is filled, and a parent rewrite leaves an empty slot empty.
+#[rstest]
+#[case::empty(false)]
+#[case::filled(true)]
+fn canonical_slots_run_parent_kernels_first(#[case] filled: bool) -> VortexResult<()> {
+    let called = Arc::new(AtomicBool::new(false));
+    let rewritten = PrimitiveArray::from_option_iter([Some(100i32), None, Some(300)]);
+    let session = VortexSession::empty().with::<ArraySession>();
+    session.kernels().register_execute_parent_kernel(
+        TestParent.id(),
+        TestChild,
+        InspectSlotParentKernel {
+            seen_once: AtomicBool::new(false),
+            called: Arc::clone(&called),
+            rewrite_to: Some(rewritten.clone()),
+        },
+    );
+    let child = test_child(PrimitiveArray::from_option_iter([
+        Some(1i32),
+        None,
+        Some(3),
+    ]))?;
+    let slots = CanonicalSlots::default();
+    slots.register(&child);
+    let mut ctx = session
+        .create_execution_ctx()
+        .with_canonical_slots(slots.clone());
+    if filled {
+        child.clone().execute::<Canonical>(&mut ctx)?;
+    }
+    assert_eq!(slots.get(&child).is_some(), filled);
+
+    let output = single_child_parent(child.clone())?.execute::<PrimitiveArray>(&mut ctx)?;
+
+    assert!(called.load(Ordering::SeqCst));
+    assert_eq!(slots.get(&child).is_some(), filled);
+    assert_arrays_eq!(output, rewritten, &mut ctx);
     Ok(())
 }

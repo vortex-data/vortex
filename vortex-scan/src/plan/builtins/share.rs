@@ -6,14 +6,12 @@ use std::ops::Range;
 
 use vortex_array::ArrayRef;
 use vortex_array::EmptyMetadata;
-use vortex_array::IntoArray;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
 
-use crate::arrays::shared::Shared;
 use crate::execution::operators::OnceSource;
 use crate::execution::operators::UNBOUNDED;
 use crate::execution::operators::WholeSource;
@@ -26,13 +24,13 @@ use crate::plan::PlanRef;
 use crate::plan::PlanSlots;
 use crate::plan::PlanVTable;
 
-/// Produces its child's whole value once per split, as a
-/// [`SharedArray`](crate::arrays::shared::SharedArray) that the split's later scans reuse.
+/// Produces its child's whole value once per split, which the split's later scans reuse.
 ///
-/// Dictionary values sit under a share. An expression the optimizer pushes onto the values stays
-/// above it, so the expression runs over values canonicalized once, and the projection reading the
-/// same dictionary finds them already canonical, rather than each evaluating over the encoded
-/// values.
+/// Dictionary values sit under a share. The value is kept in its own encoding in the split's
+/// [`ValueCache`](crate::execution::pipeline::ValueCache), which registers it with its canonical
+/// slots. An expression the optimizer pushes onto the values stays above the share and runs a
+/// kernel over that encoding where one exists, and whatever needs the values canonical, in the
+/// scan or in the engine executing its batches, decodes them once between them.
 #[derive(Clone, Debug)]
 pub struct Share;
 
@@ -124,7 +122,7 @@ impl PlanVTable for Share {
         let mask = mask.clone();
         let source = WholeSource::new(plan.dtype().clone(), move |whole, cx| {
             let whole = whole.optimize_ctx(cx.session())?;
-            let value = cache.insert(&shared, Shared::new(whole).into_array());
+            let value = cache.insert(&shared, whole);
             selected_rows(&value, &rows, &mask)
         });
         Ok(Some(compiler.join_with(vec![chain], |_| UNBOUNDED, source)))

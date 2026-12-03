@@ -9,8 +9,6 @@ use vortex_array::arrays::DictArray;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 
-use crate::arrays::shared::Shared;
-use crate::arrays::shared::SharedArrayExt;
 use crate::execution::operator::Cx;
 use crate::execution::operator::Input;
 use crate::execution::operator::Operator;
@@ -79,7 +77,6 @@ impl Operator for TakeSource {
                 let values_plan = self.plan.values()?;
                 let values =
                     join_inlet(cx, VALUES, values_plan.dtype())?.optimize_ctx(cx.session())?;
-                let values = shared(values);
                 let values = match &self.cache {
                     Some(cache) => cache.insert(&values_plan, values),
                     None => values,
@@ -89,30 +86,11 @@ impl Operator for TakeSource {
             }
         };
         Ok(match cx.inlet(CODES).take() {
-            Some(codes) => {
-                // A sparse string projection can gather encoded values without decoding the
-                // whole dictionary. Keep sharing decoded values for small or dense takes.
-                let values = if (values.dtype().is_utf8() || values.dtype().is_binary())
-                    && values.len() >= 1024
-                    && codes.len().saturating_mul(16) < values.len()
-                    && let Some(shared) = values.as_opt::<Shared>()
-                {
-                    shared.current_array_ref().clone()
-                } else {
-                    values
-                };
-                Step::Final(DictArray::try_new(codes, values)?.into_array())
-            }
+            // The values are registered with the split's canonical slots, so whatever executes
+            // the dictionary decodes them once between its batches, unless a kernel over their
+            // encoding serves it first.
+            Some(codes) => Step::Final(DictArray::try_new(codes, values)?.into_array()),
             None => Step::End,
         })
-    }
-}
-
-/// `array` as a [`SharedArray`](crate::arrays::shared::SharedArray), so however many dictionaries use it, it is canonicalized once.
-fn shared(array: ArrayRef) -> ArrayRef {
-    if array.is::<Shared>() {
-        array
-    } else {
-        Shared::new(array).into_array()
     }
 }

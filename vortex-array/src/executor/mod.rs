@@ -66,6 +66,11 @@ use crate::optimizer::optimize_with_kernels;
 use crate::stats::ArrayStats;
 use crate::trace_op;
 
+mod canonical_slots;
+
+pub use canonical_slots::CanonicalSlots;
+use canonical_slots::Slot;
+
 /// Configuration for array and aggregate execution, stored in a [`VortexSession`].
 ///
 /// Set this with [`VortexSession::with_some`]. Execution reads the current configuration at the
@@ -234,6 +239,11 @@ impl ArrayRef {
         // makes, so a filter such as `x = 'a' OR x LIKE 'a.%'` reaches one encoded `x` from
         // several parents. This reuses the result of executing it for the first of them.
         let mut shared_results = SharedResults::default();
+        // Registered arrays are canonicalized once between every context carrying these slots.
+        let canonical_slots = ctx.canonical_slots.clone();
+        // The registered array whose slot the root fills once it is canonical. A suspended child
+        // keeps its own in its frame.
+        let mut root_fills_slot_of: Option<ArrayRef> = None;
         // Whether `current_array` was rewritten since its parent was suspended, so its
         // parent-reduce rules have not yet seen it under that parent.
         let mut child_rewritten = false;
@@ -262,6 +272,18 @@ impl ArrayRef {
             trace_op!(record_execute_until_done_check(done_target, done_canonical));
 
             if done_target || done_canonical {
+                if done_canonical
+                    && current_builder.is_none()
+                    && let Some(slots) = &canonical_slots
+                {
+                    let registered = match stack.last_mut() {
+                        Some(frame) => frame.fills_slot_of.take(),
+                        None => root_fills_slot_of.take(),
+                    };
+                    if let Some(registered) = registered {
+                        slots.fill(&registered, current_array.clone());
+                    }
+                }
                 // On the way up, a canonical child of a spine parent starts a block program
                 // instead of being put back, and the chain is driven in place of the parents
                 // that extend it.
@@ -420,6 +442,44 @@ impl ArrayRef {
                     "stack_execute_parent",
                     &current_array,
                 ));
+            }
+
+            // A registered array is canonicalized once between the contexts carrying the slots.
+            // This runs after Step 2a, so the suspended parent's kernels for the array's own
+            // encoding run even when its slot is filled: a kernel over the encoded form, such as
+            // LIKE over compressed strings, can beat the same function over decoded values. With
+            // no builder active, `current_array` is whole: none of its slots has been handed to
+            // a builder. The registered array is cloned here, before Step 3 detaches any of its
+            // slots, which copies a shared array to a new address.
+            if current_builder.is_none()
+                && let Some(slots) = &canonical_slots
+                && current_array.has_weak_refs()
+            {
+                match slots.slot(&current_array) {
+                    Slot::Filled(canonical) => {
+                        // Execution ends at a canonical array at the root and in every frame,
+                        // so the canonical form satisfies the done check it reaches next.
+                        debug_assert!(AnyCanonical::matches(&canonical));
+                        if let Some(_frame) = stack.last() {
+                            trace_op!(record_execute_slot_cached(
+                                _frame.slot_idx,
+                                &_frame.parent_array,
+                                &canonical
+                            ));
+                        }
+                        current_array = canonical;
+                        child_rewritten = !stack.is_empty();
+                        continue;
+                    }
+                    Slot::Empty => {
+                        let registered = match stack.last_mut() {
+                            Some(frame) => &mut frame.fills_slot_of,
+                            None => &mut root_fills_slot_of,
+                        };
+                        registered.get_or_insert_with(|| current_array.clone());
+                    }
+                    Slot::Unregistered => {}
+                }
             }
 
             // Step 2b: execute_parent against current_array's own children.
@@ -705,6 +765,7 @@ fn push_frame(
         done,
         fuse,
         op: None,
+        fills_slot_of: None,
         original_dtype: child.dtype().clone(),
         original_len: child.len(),
     });
@@ -799,6 +860,8 @@ struct StackFrame {
     fuse: bool,
     /// The parent's block op, once [`take_op`] built it while the slot was not yet a leaf.
     op: Option<Box<dyn BlockOp>>,
+    /// The registered array whose [`CanonicalSlots`] slot the child fills once it is canonical.
+    fills_slot_of: Option<ArrayRef>,
     original_dtype: DType,
     original_len: usize,
 }
@@ -824,6 +887,7 @@ pub struct ExecutionCtx {
     kernels: Arc<ContextKernels>,
     // OnceLock avoids snapshotting the aggregate kernels when a context does not aggregate.
     aggregate_kernels: OnceLock<AggregateKernels>,
+    canonical_slots: Option<CanonicalSlots>,
     #[cfg(debug_assertions)]
     id: usize,
     #[cfg(debug_assertions)]
@@ -855,6 +919,7 @@ impl ExecutionCtx {
             allocator: OnceLock::new(),
             kernels,
             aggregate_kernels: OnceLock::new(),
+            canonical_slots: None,
             #[cfg(debug_assertions)]
             id: {
                 static EXEC_CTX_ID: AtomicUsize = AtomicUsize::new(0);
@@ -904,6 +969,18 @@ impl ExecutionCtx {
     pub fn with_allocator(mut self, allocator: BufferAllocatorRef) -> Self {
         self.allocator = OnceLock::from(allocator);
         self
+    }
+
+    /// Canonicalizes the arrays registered with `slots` once between this context and the others
+    /// carrying them.
+    pub fn with_canonical_slots(mut self, slots: CanonicalSlots) -> Self {
+        self.canonical_slots = Some(slots);
+        self
+    }
+
+    /// The canonical slots this context's executions read and fill, if any.
+    pub fn canonical_slots(&self) -> Option<&CanonicalSlots> {
+        self.canonical_slots.as_ref()
     }
 
     /// Log an execution step at the current depth.
