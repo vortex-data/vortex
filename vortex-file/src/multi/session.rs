@@ -219,6 +219,7 @@ mod tests {
             session.get_file("first").is_some(),
             session.get_file("second").is_some()
         );
+
         Ok(())
     }
 }
