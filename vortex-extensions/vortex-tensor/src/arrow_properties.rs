@@ -224,7 +224,7 @@ mod tests {
         check_containers(array, &mut ctx)
     }
 
-    #[hegel::test(test_cases = 25, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 25, print_blob = true)]
     #[hegel::explicit_test_case(rows = 3usize)]
     fn zero_width_rows(tc: TestCase) {
         let rows = tc.draw(gs::integers::<usize>().min_value(1).max_value(32));
@@ -232,13 +232,13 @@ mod tests {
             .vortex_expect("zero-width lists must preserve nonempty row counts and nulls");
     }
 
-    #[hegel::test(test_cases = 25, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 25, print_blob = true)]
     fn vector_transport(tc: TestCase) {
         check_vector_transport(&tc)
             .vortex_expect("Arrow transport must preserve dtype and stored values");
     }
 
-    #[hegel::test(test_cases = 25, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 25, print_blob = true)]
     fn tensor_transport(tc: TestCase) {
         check_tensor_transport(&tc)
             .vortex_expect("tensor Arrow transport must preserve metadata and stored values");

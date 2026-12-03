@@ -743,7 +743,7 @@ fn check_soundness(expr: &BoundExpression, zone: &ArrayRef, mask: StatMask) -> V
     Ok(())
 }
 
-#[hegel::test(test_cases = 30, print_blob = true)]
+#[vortex_hegel::test(test_cases = 30, print_blob = true)]
 fn test_zone_pruning_soundness(tc: TestCase) {
     let zone = draw_zone(&tc).expect("zone construction should succeed");
     let mask = tc.draw(gs::default::<StatMask>());

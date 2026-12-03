@@ -2,6 +2,7 @@
 members = [
     # Core crates in dependency order
     "vortex-array-macros",
+    "vortex-hegel",
     "vortex-error",
     "vortex-buffer",
     "vortex-compute",
@@ -325,6 +326,8 @@ vortex-fastlanes = { version = "0.1.0", path = "./encodings/fastlanes", default-
 vortex-file = { version = "0.1.0", path = "./vortex-file", default-features = false }
 vortex-fsst = { version = "0.1.0", path = "./encodings/fsst", default-features = false }
 vortex-functions = { version = "0.1.0", path = "./vortex-functions", default-features = false }
+# Path-only: a test-only, unpublished crate, stripped from published dev-dependencies.
+vortex-hegel = { path = "./vortex-hegel" }
 vortex-io = { version = "0.1.0", path = "./vortex-io", default-features = false }
 vortex-ipc = { version = "0.1.0", path = "./vortex-ipc", default-features = false }
 vortex-json = { version = "0.1.0", path = "./vortex-extensions/vortex-json", default-features = false }

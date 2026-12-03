@@ -97,7 +97,7 @@ fn fixture(tc: &TestCase, ctx: &mut ExecutionCtx) -> VortexResult<Fixture> {
     })
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn nested_slice(tc: TestCase) {
     let mut ctx = VortexSession::empty().create_execution_ctx();
     let f = fixture(&tc, &mut ctx).unwrap();
@@ -122,7 +122,7 @@ fn nested_slice(tc: TestCase) {
     );
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn scalar_lookup(tc: TestCase) {
     let mut ctx = VortexSession::empty().create_execution_ctx();
     let f = fixture(&tc, &mut ctx).unwrap();
@@ -139,7 +139,7 @@ fn scalar_lookup(tc: TestCase) {
     }
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn replacement_validity(tc: TestCase) {
     let mut ctx = VortexSession::empty().create_execution_ctx();
     let f = fixture(&tc, &mut ctx).unwrap();
@@ -153,7 +153,7 @@ fn replacement_validity(tc: TestCase) {
     );
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn take(tc: TestCase) {
     let mut ctx = VortexSession::empty().create_execution_ctx();
     let Fixture {
@@ -187,7 +187,7 @@ fn take(tc: TestCase) {
     );
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn filter(tc: TestCase) {
     let mut ctx = VortexSession::empty().create_execution_ctx();
     let Fixture {
@@ -205,7 +205,7 @@ fn filter(tc: TestCase) {
     );
 }
 
-#[hegel::test]
+#[vortex_hegel::test]
 fn compare(tc: TestCase) {
     let mut ctx = VortexSession::empty().create_execution_ctx();
     let Fixture {
