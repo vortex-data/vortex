@@ -11123,6 +11123,7 @@ dependencies = [
  "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
+ "vortex-compute",
  "vortex-error",
  "vortex-fastlanes",
  "vortex-functions",

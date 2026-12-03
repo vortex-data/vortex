@@ -25,6 +25,7 @@
     "alp_slice_take": 2
   },
   "vortex-array": {
+    "array_drop": 2,
     "binary_ops": 7,
     "block_program": 3,
     "cast_decimal": 8,

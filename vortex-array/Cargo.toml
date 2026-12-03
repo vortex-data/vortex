@@ -103,6 +103,10 @@ vortex-bench-support = { workspace = true }
 vortex-functions = { path = "../vortex-functions" }
 
 [[bench]]
+name = "array_drop"
+harness = false
+
+[[bench]]
 name = "block_program"
 harness = false
 

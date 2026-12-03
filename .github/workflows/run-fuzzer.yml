@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       fuzz_target:
-        description: "The cargo fuzz binary target name (e.g., file_io, array_ops)"
+        description: "The cargo fuzz binary target name (e.g., file_scan_expr, array_ops)"
         required: true
         type: string
       fuzz_name:
