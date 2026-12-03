@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.IntVector;
@@ -494,6 +495,104 @@ public final class EncryptionTest {
                 NativeFiles.readMetadata(session, readable, valid).get("m"));
         try (DataSource ds = DataSource.open(session, readable, valid)) {
             assertEquals(List.of("7:classified"), readRows(ds, alloc, ScanOptions.of()));
+        }
+    }
+
+    @Test
+    void envelopeEncryptionDoubleWrappingAndRotation() throws IOException {
+        AtomicInteger currentVersion = new AtomicInteger(1);
+        AtomicInteger wrapCalls = new AtomicInteger();
+        AtomicInteger retiredVersion = new AtomicInteger(0);
+
+        KmsClient kms = new KmsClient() {
+            @Override
+            public byte[] wrapKey(byte[] key, String masterKeyId) {
+                wrapCalls.incrementAndGet();
+                int v = currentVersion.get();
+                byte mask = (byte) (masterKeyId.hashCode() ^ (v * 31));
+                byte[] out = new byte[key.length + 1];
+                out[0] = (byte) v;
+                for (int i = 0; i < key.length; i++) {
+                    out[i + 1] = (byte) (key[i] ^ mask);
+                }
+                return out;
+            }
+
+            @Override
+            public byte[] unwrapKey(byte[] wrappedKey, String masterKeyId) throws IOException {
+                int v = wrappedKey[0] & 0xFF;
+                if (v <= retiredVersion.get()) {
+                    throw new IOException("retired master key version " + v);
+                }
+                byte mask = (byte) (masterKeyId.hashCode() ^ (v * 31));
+                byte[] out = new byte[wrappedKey.length - 1];
+                for (int i = 0; i < out.length; i++) {
+                    out[i] = (byte) (wrappedKey[i + 1] ^ mask);
+                }
+                return out;
+            }
+        };
+
+        Map<String, byte[]> storeMap = new ConcurrentHashMap<>();
+        KeyMaterialStore store = new KeyMaterialStore() {
+            @Override
+            public void put(String id, byte[] material) {
+                storeMap.put(id, material.clone());
+            }
+
+            @Override
+            public byte[] get(String id) throws IOException {
+                byte[] bytes = storeMap.get(id);
+                if (bytes == null) {
+                    throw new IOException("missing material " + id);
+                }
+                return bytes.clone();
+            }
+
+            @Override
+            public List<String> ids() {
+                return List.copyOf(storeMap.keySet());
+            }
+        };
+
+        BufferAllocator alloc = ArrowAllocation.rootAllocator();
+        Session session = encryptingSession();
+        try (EnvelopeEncryption envelope = EnvelopeEncryption.builder(session, kms)
+                .dataKeyLength(32)
+                .externalKeyMaterial(store)
+                .build()) {
+            MemoryWritable w1 = new MemoryWritable();
+            MemoryWritable w2 = new MemoryWritable();
+            try (VortexWriter writer = VortexWriter.builder(session, w1, sampleSchema(), alloc)
+                    .encryption(FileEncryption.of(envelope.keyConfig("master-a")))
+                    .build()) {
+                writeSampleBatch(writer, alloc, 1, List.of("v1-a"));
+                writer.close();
+            }
+            try (VortexWriter writer = VortexWriter.builder(session, w2, sampleSchema(), alloc)
+                    .encryption(FileEncryption.of(envelope.keyConfig("master-a")))
+                    .build()) {
+                writeSampleBatch(writer, alloc, 2, List.of("v1-b"));
+                writer.close();
+            }
+            // Double wrapping calls KMS once to wrap a single KEK shared across both files.
+            assertEquals(1, wrapCalls.get());
+
+            MemoryReadable r1 = new MemoryReadable("mem://env-1.vortex", w1.bytes());
+            MemoryReadable r2 = new MemoryReadable("mem://env-2.vortex", w2.bytes());
+
+            // Rotate master key to v2, rewrap external key material without rewriting files, and retire v1.
+            currentVersion.set(2);
+            EnvelopeEncryption.RotationReport report = envelope.rotateMasterKeys();
+            assertEquals(2L, report.rewrapped());
+            assertEquals(Map.of(), report.failed());
+            envelope.clearCaches();
+            retiredVersion.set(1);
+
+            FileDecryption decryption = FileDecryption.of(envelope);
+            try (DataSource ds = DataSource.open(session, List.of(r1, r2), decryption)) {
+                assertEquals(List.of("1:v1-a", "2:v1-b"), readRows(ds, alloc, ScanOptions.of()));
+            }
         }
     }
 }
