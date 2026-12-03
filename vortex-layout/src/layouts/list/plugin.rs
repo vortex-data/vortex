@@ -323,6 +323,19 @@ mod tests {
             .await
     }
 
+    #[tokio::test]
+    async fn test_verbose_tree_describes_the_layout_data() -> VortexResult<()> {
+        let session = new_session().with_tokio();
+        let (_segments, written) = write(&session, list_array(Nullability::NonNullable)?).await?;
+
+        let tree = written.display_tree_verbose(true).to_string();
+        assert!(
+            tree.contains("metadata: offsets: "),
+            "expected the list layout to describe its offsets, got:\n{tree}"
+        );
+        Ok(())
+    }
+
     #[rstest]
     #[case::non_nullable(Nullability::NonNullable)]
     #[case::nullable(Nullability::Nullable)]
