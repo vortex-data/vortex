@@ -24,6 +24,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 pub use writer::StructStrategy;
 
+use crate::EmptyLayoutData;
 use crate::Layout;
 use crate::LayoutChildType;
 use crate::LayoutId;
@@ -49,7 +50,7 @@ pub use Struct as StructLayoutEncoding;
 pub type StructLayout = Layout<Struct>;
 
 impl VTable for Struct {
-    type LayoutData = ();
+    type LayoutData = EmptyLayoutData;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.struct");
@@ -130,7 +131,7 @@ impl Layout<Struct> {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(children),
-            (),
+            EmptyLayoutData,
         )
         .into_typed()
     }

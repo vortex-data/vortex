@@ -60,6 +60,12 @@ pub struct ListData {
     offsets_ptype: PType,
 }
 
+impl std::fmt::Display for ListData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "offsets: {}", self.offsets_ptype)
+    }
+}
+
 /// A list layout shredded into elements, offsets, and optional validity children.
 pub type ListLayout = Layout<List>;
 

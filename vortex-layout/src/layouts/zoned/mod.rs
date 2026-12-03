@@ -83,6 +83,17 @@ pub struct ZonedData {
     stats_table_dtype: DType,
 }
 
+impl std::fmt::Display for ZonedData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "zone_len: {}, aggregates: [{}]",
+            self.zone_len,
+            present_aggregates(&self.zone_map_schema).join(", ")
+        )
+    }
+}
+
 /// A layout annotating a data child with per-zone statistics.
 pub type ZonedLayout = Layout<Zoned>;
 /// A legacy `vortex.stats` layout using the same runtime data.

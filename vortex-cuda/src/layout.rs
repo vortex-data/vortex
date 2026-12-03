@@ -101,6 +101,12 @@ pub struct CudaFlatData {
     host_buffers: Arc<HashMap<u32, ByteBuffer>>,
 }
 
+impl std::fmt::Display for CudaFlatData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "host_buffers: {}", self.host_buffers.len())
+    }
+}
+
 /// A CUDA-optimized terminal layout.
 pub type CudaFlatLayout = Layout<CudaFlat>;
 

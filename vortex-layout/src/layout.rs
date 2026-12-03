@@ -262,6 +262,9 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     /// Returns directly referenced segment IDs.
     fn dyn_segment_ids(&self) -> Vec<SegmentId>;
 
+    /// Formats a human-readable description of the layout-specific data.
+    fn dyn_metadata_fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result;
+
     /// Constructs a reader.
     fn dyn_new_reader(
         &self,
@@ -327,6 +330,10 @@ impl<V: VTable> DynLayout for Layout<V> {
 
     fn dyn_segment_ids(&self) -> Vec<SegmentId> {
         self.inner.segment_ids.clone()
+    }
+
+    fn dyn_metadata_fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self.data(), f)
     }
 
     fn dyn_new_reader(
@@ -425,6 +432,13 @@ impl dyn DynLayout + '_ {
     /// Returns directly referenced segment IDs.
     pub fn segment_ids(&self) -> Vec<SegmentId> {
         self.dyn_segment_ids()
+    }
+
+    /// Formats a human-readable description of the layout-specific data.
+    ///
+    /// This describes the in-memory layout, not the metadata that its plugin writes.
+    pub fn metadata_fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        self.dyn_metadata_fmt(f)
     }
 
     /// Constructs a reader for this layout.

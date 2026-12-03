@@ -268,6 +268,19 @@ pub struct IndexedData {
     indexes: Arc<[IndexSpec]>,
 }
 
+impl std::fmt::Display for IndexedData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "indexes: [")?;
+        for (idx, spec) in self.indexes.iter().enumerate() {
+            if idx > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{}", spec.id)?;
+        }
+        write!(f, "]")
+    }
+}
+
 /// A layout that attaches locating indexes to a data child.
 pub type IndexedLayout = Layout<Indexed>;
 
