@@ -174,6 +174,7 @@ impl<'a> DTypeFootprint<'a> {
 
         let mut bytes = LAZY_DTYPE_BYTES;
         let buffer = view.buffer();
+
         // Lazy fields parsed from one FlatBuffer share it, so count the buffer once.
         if self.buffers.insert(buffer.as_ref().as_ptr().cast()) {
             bytes = bytes.saturating_add(buffer.len());
@@ -257,6 +258,7 @@ impl<'a> DTypeFootprint<'a> {
         for name in names.into_iter().flatten().take(count) {
             bytes = bytes.saturating_add(Self::serialized_name(name));
         }
+
         for child in dtypes.into_iter().flatten().take(count) {
             bytes = bytes
                 .saturating_add(LAZY_DTYPE_BYTES)

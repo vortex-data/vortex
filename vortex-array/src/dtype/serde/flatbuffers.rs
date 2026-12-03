@@ -68,7 +68,7 @@ impl ViewedDType {
         unsafe { fbd::DType::follow(self.flatbuffer.as_ref(), self.flatbuffer_loc) }
     }
 
-    /// Returns the underlying shared buffer
+    /// Returns the underlying shared buffer.
     pub(crate) fn buffer(&self) -> &FlatBuffer {
         &self.flatbuffer
     }
