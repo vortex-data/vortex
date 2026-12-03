@@ -34,18 +34,7 @@ checkpoint_loop() {
   done
 }
 checkpoint_loop &
-CHECKPOINT_PID=$!
-
-resource_log() {
-  for _ in $(seq 18); do
-    echo "resources: $(free -m | awk 'NR==2 {print $7}')Mb free, load $(cut -d' ' -f1 /proc/loadavg)"
-    sudo -n dmesg 2>/dev/null | grep -i "killed process" | tail -n 1 || true
-    sleep 10
-  done
-}
-resource_log &
-RESOURCE_PID=$!
-trap 'kill "$CHECKPOINT_PID" "$RESOURCE_PID" 2>/dev/null || true' EXIT
+trap "kill $! 2>/dev/null || true" EXIT
 
 # A scheduled run must finish before the next cron slot, however late GitHub
 # started it, so cap the budget at the time left until 10 minutes before that slot.

@@ -41,7 +41,7 @@ on:
         description: "Largest input fraction minimization may drop without failing"
         required: false
         type: string
-        default: "0.5"
+        default: "0.01"
       max_corpus_files:
         description: "Largest corpus minimization keeps, 0 to disable"
         required: false

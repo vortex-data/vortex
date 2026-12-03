@@ -11,5 +11,5 @@ python3 -u scripts/minimize_fuzz_corpus.py \
   --artifacts "fuzz/artifacts/$FUZZ_NAME" \
   --shards "${MINIMIZE_SHARDS:-8}" \
   --rss-limit-mb "${RSS_LIMIT_MB:-2048}" \
-  --max-failed-fraction "${MAX_FAILED_FRACTION:-0.5}" \
+  --max-failed-fraction "${MAX_FAILED_FRACTION:-0.01}" \
   2>&1 | tee fuzz-minimize.log
