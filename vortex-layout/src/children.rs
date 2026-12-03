@@ -16,12 +16,16 @@ use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
+use crate::DynLayout;
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
 use crate::LayoutRef;
 use crate::flatbuffers::layout as fbl;
+use crate::layout::ARC_HEADER_BYTES;
+use crate::layout::LayoutFootprint;
 use crate::layouts::foreign::new_foreign_layout;
 use crate::segments::SegmentId;
+use crate::serde::projected_layout_bytes;
 use crate::session::LayoutRegistry;
 
 /// Abstract way of accessing the children of a layout.
@@ -36,6 +40,20 @@ pub trait LayoutChildren: 'static + Send + Sync {
     fn child_row_count(&self, idx: usize) -> u64;
 
     fn nchildren(&self) -> usize;
+
+    /// Projects the retained bytes owned by these children, excluding in-memory children.
+    ///
+    /// Implementations follow the traversal and shared-buffer contract of
+    /// [`DynLayout::dyn_projected_retained_bytes`]. The default counts only the inline size of
+    /// `self`, so an implementation that holds children **must** override it.
+    #[doc(hidden)]
+    fn projected_retained_bytes<'a>(
+        &'a self,
+        _pending: &mut Vec<&'a dyn DynLayout>,
+        _footprint: &mut LayoutFootprint<'a>,
+    ) -> usize {
+        size_of_val(self)
+    }
 
     /// Returns `true` if the child at `idx` is known — without materializing it — to be
     /// indivisible: it registers no split boundaries strictly inside its row range (see
@@ -71,6 +89,14 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
 
     fn nchildren(&self) -> usize {
         self.as_ref().nchildren()
+    }
+
+    fn projected_retained_bytes<'a>(
+        &'a self,
+        pending: &mut Vec<&'a dyn DynLayout>,
+        footprint: &mut LayoutFootprint<'a>,
+    ) -> usize {
+        self.as_ref().projected_retained_bytes(pending, footprint)
     }
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
@@ -118,6 +144,19 @@ impl LayoutChildren for OwnedLayoutChildren {
         self.0.len()
     }
 
+    fn projected_retained_bytes<'a>(
+        &'a self,
+        pending: &mut Vec<&'a dyn DynLayout>,
+        _footprint: &mut LayoutFootprint<'a>,
+    ) -> usize {
+        pending.extend(self.0.iter().map(Arc::as_ref));
+
+        // These children live in the `Arc<dyn LayoutChildren>` of their parent layout.
+        size_of::<Self>()
+            .saturating_add(ARC_HEADER_BYTES)
+            .saturating_add(self.0.capacity().saturating_mul(size_of::<LayoutRef>()))
+    }
+
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.0[idx].dyn_is_indivisible()
     }
@@ -139,6 +178,18 @@ pub(crate) struct ViewedLayoutChildren {
 }
 
 impl ViewedLayoutChildren {
+    /// Returns the bytes of a [`ViewedLayoutChildren`] with `nchildren` children before any child
+    /// is built.
+    ///
+    /// This counts the `Arc` that holds the children and its `cache` and `indivisible` slices, but
+    /// not the shared FlatBuffer.
+    pub(crate) fn projected_bytes(nchildren: usize) -> usize {
+        size_of::<Self>()
+            .saturating_add(3 * ARC_HEADER_BYTES)
+            .saturating_add(nchildren.saturating_mul(size_of::<OnceCell<LayoutRef>>()))
+            .saturating_add(nchildren.saturating_mul(size_of::<bool>()))
+    }
+
     /// Create a new [`ViewedLayoutChildren`] from the given parameters.
     ///
     /// # Safety
@@ -229,6 +280,21 @@ impl ViewedLayoutChildren {
 }
 
 impl LayoutChildren for ViewedLayoutChildren {
+    fn projected_retained_bytes<'a>(
+        &'a self,
+        _pending: &mut Vec<&'a dyn DynLayout>,
+        footprint: &mut LayoutFootprint<'a>,
+    ) -> usize {
+        let children = self.flatbuffer().children().unwrap_or_default();
+        let buffer_bytes = footprint.add_buffer(self.flatbuffer.as_ref());
+
+        Self::projected_bytes(children.len()).saturating_add(projected_layout_bytes(
+            children.iter(),
+            buffer_bytes,
+            &self.layout_read_ctx,
+        ))
+    }
+
     fn to_arc(&self) -> Arc<dyn LayoutChildren> {
         Arc::new(self.clone())
     }

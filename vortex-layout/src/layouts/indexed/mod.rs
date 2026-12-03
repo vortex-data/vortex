@@ -128,6 +128,8 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::layout_children;
+use crate::layout::ARC_HEADER_BYTES;
+use crate::layouts::file_stats::StatisticsFootprint;
 use crate::layouts::indexed::reader::IndexedReader;
 use crate::segments::SegmentSource;
 
@@ -327,6 +329,32 @@ impl IndexedLayout {
     /// The indexes attached to the data child.
     pub fn indexes(&self) -> &Arc<[IndexSpec]> {
         &self.indexes
+    }
+}
+
+impl IndexedData {
+    /// Estimates the heap bytes of the index specs: their options, index dtypes, and
+    /// partitionings. The serialized size of a declined-partition bitmap stands in for its heap
+    /// size, and the shared index kind is not counted.
+    pub(crate) fn index_specs_bytes<'a>(
+        &'a self,
+        footprint: &mut StatisticsFootprint<'a>,
+    ) -> usize {
+        self.indexes.iter().fold(
+            ARC_HEADER_BYTES.saturating_add(size_of_val(self.indexes.as_ref())),
+            |bytes, spec| {
+                let partitioning_bytes = spec.partitioning.as_ref().map_or(0, |partitioning| {
+                    ARC_HEADER_BYTES
+                        .saturating_add(size_of_val(partitioning.index_ends.as_ref()))
+                        .saturating_add(partitioning.declined.serialized_size())
+                });
+                bytes
+                    .saturating_add(ARC_HEADER_BYTES)
+                    .saturating_add(spec.options.len())
+                    .saturating_add(footprint.add_dtype(&spec.index_dtype))
+                    .saturating_add(partitioning_bytes)
+            },
+        )
     }
 }
 
@@ -537,6 +565,59 @@ impl DeserializeMetadata for IndexedMetadata {
             .map_err(|err| vortex_err!("Failed to decode indexed metadata: {err}"))?;
         Ok(Self {
             indexes: proto.indexes.into(),
+        })
+    }
+}
+
+impl IndexedMetadata {
+    pub(crate) fn projected_state_bytes(metadata: &[u8]) -> usize {
+        let Ok(metadata) = Self::deserialize(metadata) else {
+            return 0;
+        };
+
+        let session = VortexSession::empty();
+        session.allow_unknown();
+        let index_dtypes = metadata
+            .indexes
+            .iter()
+            .filter_map(|spec| {
+                spec.index_dtype
+                    .as_ref()
+                    .and_then(|dtype| DType::from_proto(dtype, &session).ok())
+            })
+            .collect::<Vec<_>>();
+
+        let mut bytes = ARC_HEADER_BYTES.saturating_add(
+            metadata
+                .indexes
+                .len()
+                .saturating_mul(size_of::<IndexSpec>()),
+        );
+        for spec in metadata.indexes.iter() {
+            let partitioning_bytes = spec.partition_len.map_or(0, |_| {
+                ARC_HEADER_BYTES
+                    .saturating_add(
+                        spec.partition_index_ends
+                            .len()
+                            .saturating_mul(size_of::<u64>()),
+                    )
+                    .saturating_add(
+                        spec.declined_partitions
+                            .iter()
+                            .copied()
+                            .collect::<RoaringBitmap>()
+                            .serialized_size(),
+                    )
+            });
+            bytes = bytes
+                .saturating_add(ARC_HEADER_BYTES)
+                .saturating_add(spec.options.len())
+                .saturating_add(partitioning_bytes);
+        }
+
+        let mut footprint = StatisticsFootprint::default();
+        index_dtypes.iter().fold(bytes, |bytes, dtype| {
+            bytes.saturating_add(footprint.add_dtype(dtype))
         })
     }
 }

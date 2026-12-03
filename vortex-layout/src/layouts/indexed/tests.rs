@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use flatbuffers::FlatBufferBuilder;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future;
@@ -25,13 +26,20 @@ use vortex_array::ArrayContext;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
+use vortex_array::SerializeMetadata;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::dtype::StructFields;
+use vortex_array::dtype::proto::dtype as pb;
+use vortex_array::dtype::proto::dtype::d_type::DtypeType;
+use vortex_array::flatbuffers::FlatBuffer;
+use vortex_array::flatbuffers::WriteFlatBufferExt;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::test_harness::check_metadata;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -44,22 +52,33 @@ use vortex_expr::root;
 use vortex_functions::expr::like;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
+use vortex_session::registry::ReadContext;
 
 use super::INDEXED_LAYOUT_ID;
 use super::IndexConfig;
 use super::IndexPartitioning;
 use super::IndexSessionExt;
 use super::IndexSpec;
+use super::IndexSpecProto;
 use super::Indexed;
 use super::IndexedLayout;
+use super::IndexedMetadata;
 use super::IndexedStrategy;
 use super::test_harness::check_roundtrip;
 use crate::LayoutChildType;
+use crate::LayoutContext;
+use crate::LayoutFootprint;
 use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
+use crate::VTable;
+use crate::VerifiedLayout;
+use crate::flatbuffers::layout as fbl;
+use crate::layouts::chunked::Chunked;
 use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+use crate::layouts::file_stats::StatisticsFootprint;
 use crate::layouts::flat::Flat;
+use crate::layouts::flat::FlatLayout;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::indexed::tests::exact_value::DecliningIndex;
 use crate::layouts::indexed::tests::exact_value::Entries;
@@ -1161,6 +1180,157 @@ async fn partition_len_must_align_with_the_data_block_len(
     }
 
     assert!(write_with(&session, strategy).await.is_err());
+    Ok(())
+}
+
+/// The in-memory estimate counts the options that each index spec keeps.
+#[test]
+fn test_projected_retained_bytes_counts_index_options() -> VortexResult<()> {
+    const OPTIONS_BYTES: usize = 4096;
+
+    let retained_bytes = |options: Vec<u8>| -> VortexResult<usize> {
+        let flat = |segment| {
+            FlatLayout::new(
+                1,
+                i64_dtype(),
+                SegmentId::from(segment),
+                ReadContext::new([]),
+            )
+            .into_layout()
+        };
+        let spec = IndexSpec::new(
+            FixedSupersetIndex::declaring("test.idx.fixed", RoaringBitmap::new(), i64_dtype()),
+            options,
+            i64_dtype(),
+            None,
+        );
+        let layout = IndexedLayout::try_new(flat(0), vec![flat(1)], vec![spec])?.into_layout();
+
+        Ok(layout.projected_retained_bytes(
+            &mut StatisticsFootprint::default(),
+            &mut LayoutFootprint::default(),
+        ))
+    };
+
+    assert!(retained_bytes(vec![0; OPTIONS_BYTES])? >= retained_bytes(Vec::new())? + OPTIONS_BYTES);
+    Ok(())
+}
+
+#[test]
+fn test_projected_bytes_count_index_dtype_and_options_state() -> VortexResult<()> {
+    let project = |index_dtype: DType, options: Vec<u8>| -> VortexResult<(usize, usize)> {
+        let flat = |dtype, segment| {
+            FlatLayout::new(1, dtype, SegmentId::from(segment), ReadContext::new([])).into_layout()
+        };
+        let layout = IndexedLayout::try_new(
+            flat(DType::Null, 0),
+            vec![flat(index_dtype.clone(), 1)],
+            vec![IndexSpec::new(
+                FixedSupersetIndex::declaring(
+                    "test.idx.fixed",
+                    RoaringBitmap::new(),
+                    index_dtype.clone(),
+                ),
+                options,
+                index_dtype,
+                None,
+            )],
+        )?;
+        let session = session_with_exact_index();
+        let layout_ctx = LayoutContext::default();
+        let layout_ref = layout.into_layout();
+        let writer = layout_ref.flatbuffer_writer(&layout_ctx, &session);
+        let bytes = writer.write_flatbuffer_bytes()?;
+        let wire_bytes = bytes.len();
+        let read_ctx = ReadContext::new(layout_ctx.to_ids());
+        let projected_bytes = VerifiedLayout::try_new(bytes, read_ctx)?.projected_retained_bytes();
+
+        Ok((wire_bytes, projected_bytes))
+    };
+
+    let small_dtype = i64_dtype();
+    let wide_dtype = DType::Struct(
+        StructFields::from_iter((0..256).map(|index| {
+            (
+                format!("field_{index}"),
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            )
+        })),
+        Nullability::NonNullable,
+    );
+    let (small_wire_bytes, small_projected_bytes) = project(small_dtype, Vec::new())?;
+    let (wide_wire_bytes, wide_projected_bytes) = project(wide_dtype, Vec::new())?;
+
+    assert!(wide_projected_bytes > small_projected_bytes);
+    assert!(wide_projected_bytes - small_projected_bytes > wide_wire_bytes - small_wire_bytes);
+
+    const OPTIONS_BYTES: usize = 256;
+    let (large_options_wire_bytes, large_options_projected_bytes) =
+        project(i64_dtype(), vec![0; OPTIONS_BYTES])?;
+    let wire_bytes_delta = large_options_wire_bytes.saturating_sub(small_wire_bytes);
+    let projected_bytes_delta = large_options_projected_bytes.saturating_sub(small_projected_bytes);
+    assert_eq!(projected_bytes_delta, wire_bytes_delta + OPTIONS_BYTES);
+    Ok(())
+}
+
+#[test]
+fn test_projected_state_bytes_ignores_malformed_index_dtype() -> VortexResult<()> {
+    let metadata = IndexedMetadata {
+        indexes: vec![IndexSpecProto {
+            id: "test.idx.fixed".to_string(),
+            options: Vec::new(),
+            index_dtype: Some(pb::DType {
+                dtype_type: Some(DtypeType::Struct(pb::Struct {
+                    names: vec!["field".to_string()],
+                    dtypes: Vec::new(),
+                    nullable: false,
+                })),
+            }),
+            partition_len: None,
+            partition_index_ends: Vec::new(),
+            declined_partitions: Vec::new(),
+        }]
+        .into(),
+    }
+    .serialize();
+
+    let mut fbb = FlatBufferBuilder::new();
+    let metadata = fbb.create_vector(&metadata);
+    let indexed = fbl::Layout::create(
+        &mut fbb,
+        &fbl::LayoutArgs {
+            encoding: 1,
+            row_count: 0,
+            metadata: Some(metadata),
+            children: None,
+            segments: None,
+        },
+    );
+    let children = fbb.create_vector(&[indexed]);
+    let root = fbl::Layout::create(
+        &mut fbb,
+        &fbl::LayoutArgs {
+            encoding: 0,
+            row_count: 0,
+            metadata: None,
+            children: Some(children),
+            segments: None,
+        },
+    );
+    fbb.finish_minimal(root);
+    let (buffer, start) = fbb.collapse();
+    let flatbuffer = FlatBuffer::align_from(ByteBuffer::from(buffer).slice(start..));
+    let layout_ctx = ReadContext::new([VTable::id(&Chunked), VTable::id(&Indexed)]);
+    let verified = VerifiedLayout::try_new(flatbuffer, layout_ctx)?;
+    let root = verified.deserialize(
+        &DType::Null,
+        &ReadContext::new([]),
+        &session_with_exact_index(),
+        false,
+    )?;
+
+    assert!(root.is::<Chunked>());
+    assert!(verified.projected_retained_bytes() > 0);
     Ok(())
 }
 

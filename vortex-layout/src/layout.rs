@@ -5,6 +5,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -17,12 +18,22 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
+use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::LayoutReaderContext;
 use crate::LayoutReaderRef;
 use crate::children::LayoutChildren;
 use crate::display::DisplayLayoutTree;
 use crate::display::display_tree_with_segment_sizes;
+use crate::layouts::chunked::Chunked;
+use crate::layouts::dict::Dict;
+use crate::layouts::file_stats::StatisticsFootprint;
+use crate::layouts::flat::Flat;
+use crate::layouts::indexed::Indexed;
+use crate::layouts::list::List;
+use crate::layouts::struct_::Struct;
+use crate::layouts::zoned::LegacyStats;
+use crate::layouts::zoned::Zoned;
 use crate::plan::physical::PlanRef;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
@@ -85,6 +96,60 @@ struct LayoutInner<V: VTable> {
     segment_ids: Vec<SegmentId>,
     children: Arc<dyn LayoutChildren>,
     data: V::LayoutData,
+}
+
+/// The bytes of the strong and weak reference counts at the start of every `Arc` allocation.
+pub(crate) const ARC_HEADER_BYTES: usize = 2 * size_of::<usize>();
+
+/// Tracks shared FlatBuffer allocations while projecting a layout tree.
+#[derive(Default)]
+pub struct LayoutFootprint<'a> {
+    borrowed: PhantomData<&'a [u8]>,
+    buffers: HashSet<*const u8>,
+}
+
+impl<'a> LayoutFootprint<'a> {
+    /// Adds `bytes` and returns its visible length if this buffer start address has not already
+    /// been counted by this footprint.
+    ///
+    /// Shared FlatBuffers are charged by visible length, so a slice may retain a larger backing
+    /// allocation than this method counts.
+    pub fn add_buffer(&mut self, bytes: &'a [u8]) -> usize {
+        if self.buffers.insert(bytes.as_ptr()) {
+            bytes.len()
+        } else {
+            0
+        }
+    }
+}
+
+/// Returns the fixed bytes of one [`LayoutRef`] of encoding `V`: the `Arc` that holds the
+/// [`Layout`] and the `Arc` of its inner state.
+///
+/// The heap state of `V::LayoutData` and of the children is not included.
+fn layout_allocation_bytes<V: VTable>() -> usize {
+    size_of::<Layout<V>>()
+        .saturating_add(size_of::<LayoutInner<V>>())
+        .saturating_add(2 * ARC_HEADER_BYTES)
+}
+
+/// Returns the largest [`layout_allocation_bytes`] of the built-in encodings.
+///
+/// A FlatBuffer projection does not build its layouts, so it charges each node this upper bound.
+pub(crate) fn max_core_layout_allocation_bytes() -> usize {
+    [
+        layout_allocation_bytes::<Chunked>(),
+        layout_allocation_bytes::<Dict>(),
+        layout_allocation_bytes::<Flat>(),
+        layout_allocation_bytes::<Indexed>(),
+        layout_allocation_bytes::<List>(),
+        layout_allocation_bytes::<Struct>(),
+        layout_allocation_bytes::<LegacyStats>(),
+        layout_allocation_bytes::<Zoned>(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or_default()
 }
 
 impl<V: VTable> Layout<V> {
@@ -266,6 +331,21 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     /// Returns directly referenced segment IDs.
     fn dyn_segment_ids(&self) -> Vec<SegmentId>;
 
+    /// Projects the retained bytes owned by this layout node, excluding its dtype and in-memory
+    /// children.
+    ///
+    /// An implementation pushes each in-memory child onto `pending` instead of counting it and
+    /// counts each shared buffer only once through `footprint`. The default counts only the inline
+    /// size of `self`, so a layout that owns heap storage or children **must** override it.
+    #[doc(hidden)]
+    fn dyn_projected_retained_bytes<'a>(
+        &'a self,
+        _pending: &mut Vec<&'a dyn DynLayout>,
+        _footprint: &mut LayoutFootprint<'a>,
+    ) -> usize {
+        size_of_val(self)
+    }
+
     /// Constructs a reader.
     fn dyn_new_reader(
         &self,
@@ -337,6 +417,21 @@ impl<V: VTable> DynLayout for Layout<V> {
         self.inner.segment_ids.clone()
     }
 
+    fn dyn_projected_retained_bytes<'a>(
+        &'a self,
+        pending: &mut Vec<&'a dyn DynLayout>,
+        footprint: &mut LayoutFootprint<'a>,
+    ) -> usize {
+        layout_allocation_bytes::<V>()
+            .saturating_add(
+                self.inner
+                    .segment_ids
+                    .capacity()
+                    .saturating_mul(size_of::<SegmentId>()),
+            )
+            .saturating_add(self.children().projected_retained_bytes(pending, footprint))
+    }
+
     fn dyn_new_reader(
         &self,
         name: Arc<str>,
@@ -390,6 +485,40 @@ impl LayoutChildType {
 }
 
 impl dyn DynLayout + '_ {
+    /// Projects retained bytes for this layout tree, including its dtypes, without materializing
+    /// lazy children.
+    ///
+    /// Lazy children are projected from their FlatBuffer, so this estimates eventual expansion,
+    /// not current process memory. If the tree also holds a materialized layout from inside a
+    /// projected subtree, that layout is counted twice, so the estimate errs high.
+    ///
+    /// Shared FlatBuffers are charged by visible length, so a slice may retain a larger backing
+    /// allocation than this projection counts.
+    ///
+    /// Plugin-owned heap allocations and allocator or registry bookkeeping are omitted.
+    pub fn projected_retained_bytes<'a>(
+        &'a self,
+        statistics: &mut StatisticsFootprint<'a>,
+        footprint: &mut LayoutFootprint<'a>,
+    ) -> usize {
+        let mut pending = vec![self];
+        let mut seen = HashSet::new();
+        let mut bytes = 0usize;
+
+        while let Some(layout) = pending.pop() {
+            if !seen.insert(std::ptr::from_ref(layout).cast::<()>()) {
+                continue;
+            }
+
+            bytes = bytes
+                .saturating_add(layout.dyn_projected_retained_bytes(&mut pending, footprint))
+                .saturating_add(statistics.add_dtype(layout.dtype()))
+                .saturating_add(layout_data_heap_bytes(layout, statistics));
+        }
+
+        bytes
+    }
+
     /// Returns a cloned erased layout reference.
     pub fn to_layout(&self) -> LayoutRef {
         self.dyn_to_layout()
@@ -538,6 +667,39 @@ impl dyn DynLayout + '_ {
     }
 }
 
+/// Returns the heap bytes of the [`VTable::LayoutData`] of a built-in encoding.
+///
+/// The generic [`DynLayout::dyn_projected_retained_bytes`] counts only the inline size of the layout
+/// data, because it cannot see inside `V::LayoutData`. Every other encoding returns zero: the other
+/// built-in encodings keep no heap state in their layout data, and plugin encodings are not known
+/// here.
+fn layout_data_heap_bytes<'a>(
+    layout: &'a dyn DynLayout,
+    statistics: &mut StatisticsFootprint<'a>,
+) -> usize {
+    if let Some(flat) = layout.as_opt::<Flat>() {
+        return flat.array_tree().map_or(0, |tree| tree.len());
+    }
+
+    if layout.is::<Chunked>() {
+        // The chunk offsets hold the start of each chunk and the end of the last one.
+        return layout
+            .nchildren()
+            .saturating_add(1)
+            .saturating_mul(size_of::<u64>());
+    }
+
+    if let Some(indexed) = layout.as_opt::<Indexed>() {
+        return indexed.data().index_specs_bytes(statistics);
+    }
+
+    layout
+        .as_opt::<Zoned>()
+        .map(Layout::data)
+        .or_else(|| layout.as_opt::<LegacyStats>().map(Layout::data))
+        .map_or(0, |zoned| zoned.zone_map_state_bytes(statistics))
+}
+
 impl Display for dyn DynLayout + '_ {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let segments = self.segment_ids();
@@ -580,5 +742,14 @@ mod tests {
         assert_eq!(auxiliary.row_offset(), None);
         let transparent = LayoutChildType::Transparent("compressed".into());
         assert_eq!(transparent.row_offset(), Some(0));
+    }
+
+    #[test]
+    fn layout_footprint_deduplicates_shared_buffers() {
+        let bytes = b"shared layout buffer";
+        let mut footprint = LayoutFootprint::default();
+
+        assert_eq!(footprint.add_buffer(bytes), bytes.len());
+        assert_eq!(footprint.add_buffer(bytes), 0);
     }
 }
