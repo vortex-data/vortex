@@ -159,6 +159,19 @@ impl<'a> BlockOut<'a> {
         self.filled += input.len();
     }
 
+    /// Fill the block's next `count` rows with `value`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `T` is not the type the block must hold, or `count` runs past the block.
+    #[inline]
+    pub fn push_fill<T: BlockValue>(&mut self, count: usize, value: T) {
+        assert_eq!(T::BLOCK_TYPE, self.ty, "block holds {}", self.ty);
+        let rows = self.filled..self.filled + count;
+        cast::uninit_values_mut::<T>(self.bytes)[rows].fill(MaybeUninit::new(value));
+        self.filled += count;
+    }
+
     /// The written block, once every row was pushed.
     #[inline]
     pub fn finish(self) -> VortexResult<Written<'a>> {

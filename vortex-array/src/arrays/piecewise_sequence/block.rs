@@ -15,9 +15,12 @@ use crate::arrays::PiecewiseSequence;
 use crate::arrays::Primitive;
 use crate::arrays::piecewise_sequence::array::PiecewiseSequenceArraySlotsExt;
 use crate::block::BlockBuf;
+use crate::block::BlockOut;
 use crate::block::BlockSource;
 use crate::block::BlockValidity;
+use crate::block::OutputBlockSource;
 use crate::block::SourceBlock;
+use crate::block::Written;
 use crate::dtype::NativePType;
 use crate::dtype::PType;
 
@@ -58,27 +61,21 @@ struct Runs<T, F> {
     output: PhantomData<T>,
 }
 
-impl<T: NativePType, F: Fn(u64) -> VortexResult<T> + Send> BlockSource for Runs<T, F> {
-    fn validity(&self) -> &Mask {
-        &self.validity
-    }
-
-    fn fill<'a>(
-        &'a mut self,
+impl<T: NativePType, F: Fn(u64) -> VortexResult<T> + Send> Runs<T, F> {
+    fn step_runs(
+        &mut self,
         rows: Range<usize>,
-        scratch: &mut BlockBuf,
-        _validity: &mut BlockValidity<'_>,
-    ) -> VortexResult<SourceBlock<'a>> {
-        let mut output = scratch.values_mut::<T>(rows.len());
-        while !output.is_empty() {
+        mut remaining: usize,
+        mut write_run: impl FnMut(usize, T),
+    ) -> VortexResult<()> {
+        while remaining != 0 {
             let &length = self.lengths.get(self.piece).ok_or_else(|| {
                 vortex_err!("PiecewiseSequenceArray pieces end before its declared length")
             })?;
-            let count = usize::try_from((length - self.within_piece).min(output.len() as u64))?;
+            let count = usize::try_from((length - self.within_piece).min(remaining as u64))?;
             if count != 0 {
-                let (part, rest) = output.split_at_mut(count);
-                part.fill((self.lookup)(self.starts[self.piece])?);
-                output = rest;
+                write_run(count, (self.lookup)(self.starts[self.piece])?);
+                remaining -= count;
             }
             self.within_piece += count as u64;
             if self.within_piece == length {
@@ -92,9 +89,45 @@ impl<T: NativePType, F: Fn(u64) -> VortexResult<T> + Send> BlockSource for Runs<
                 "PiecewiseSequenceArray pieces exceed its declared length"
             );
         }
-        Ok(SourceBlock::Scratch {
-            offset: 0,
-            len: rows.len(),
-        })
+        Ok(())
+    }
+}
+
+impl<T: NativePType, F: Fn(u64) -> VortexResult<T> + Send> OutputBlockSource for Runs<T, F> {
+    fn fill_output<'a>(
+        &mut self,
+        rows: Range<usize>,
+        mut output: BlockOut<'a>,
+        _validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<Written<'a>> {
+        let len = rows.len();
+        self.step_runs(rows, len, |count, value| output.push_fill(count, value))?;
+        output.finish()
+    }
+}
+
+impl<T: NativePType, F: Fn(u64) -> VortexResult<T> + Send> BlockSource for Runs<T, F> {
+    fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
+        Some(self)
+    }
+
+    fn validity(&self) -> &Mask {
+        &self.validity
+    }
+
+    fn fill<'a>(
+        &'a mut self,
+        rows: Range<usize>,
+        scratch: &mut BlockBuf,
+        _validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<SourceBlock<'a>> {
+        let len = rows.len();
+        let mut output = scratch.values_mut::<T>(len);
+        self.step_runs(rows, len, |count, value| {
+            let (part, rest) = std::mem::take(&mut output).split_at_mut(count);
+            part.fill(value);
+            output = rest;
+        })?;
+        Ok(SourceBlock::Scratch { offset: 0, len })
     }
 }
