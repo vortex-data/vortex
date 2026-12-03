@@ -199,13 +199,13 @@ async fn test_eof_values() {
 #[rstest]
 #[case::default(
     BtrBlocksCompressorBuilder::from_session(&SESSION),
-    if cfg!(feature = "zstd") { 70_108 } else { 70_044 }
+    if cfg!(feature = "zstd") { 70_116 } else { 70_052 }
 )]
 #[cfg_attr(
     feature = "zstd",
     case::compact(
         BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        55_204
+        55_212
     )
 )]
 #[tokio::test]
