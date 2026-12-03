@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -16,6 +17,8 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_utils::aliases::hash_map::HashMap;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 
 use crate::dtype::DType;
 use crate::dtype::FieldName;
@@ -117,6 +120,13 @@ impl FieldDType {
     pub fn value(&self) -> VortexResult<DType> {
         self.inner.value()
     }
+
+    pub(crate) fn parsed(&self) -> Option<&DType> {
+        match &self.inner {
+            FieldDTypeInner::Owned(dtype) => Some(dtype),
+            FieldDTypeInner::View(_, lock) => lock.get(),
+        }
+    }
 }
 
 impl FieldDTypeInner {
@@ -136,6 +146,24 @@ impl FieldDTypeInner {
 
     fn value(&self) -> VortexResult<DType> {
         self.value_ref().cloned()
+    }
+}
+
+impl ProjectRetainedSize for FieldDType {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        match &self.inner {
+            FieldDTypeInner::Owned(dtype) => dtype.visit_retained(size),
+            FieldDTypeInner::View(view, lock) => {
+                size.visit_buffer(view.buffer().as_ref());
+                size.visit_arc(lock, |lock, size| {
+                    if let Some(dtype) = lock.get() {
+                        dtype.visit_retained(size);
+                    } else {
+                        crate::dtype::footprint::visit_serialized_dtype(view.flatbuffer(), size);
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -268,6 +296,33 @@ impl StructFieldsInner {
             }
             map
         })
+    }
+}
+
+impl StructFields {
+    pub(crate) fn projected_bytes_for_fields(field_count: usize) -> usize {
+        size_of::<StructFieldsInner>()
+            .saturating_add(field_count.saturating_mul(size_of::<FieldDType>()))
+            .saturating_add(field_count.saturating_mul(size_of::<FieldName>()))
+            .saturating_add(field_count.saturating_mul(size_of::<(FieldName, usize)>()))
+    }
+}
+
+impl ProjectRetainedSize for StructFields {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.0, |inner, size| {
+            inner.names.visit_retained(size);
+            size.visit_arc(&inner.dtypes, |dtypes, size| {
+                for dtype in dtypes {
+                    dtype.visit_retained(size);
+                }
+            });
+
+            let index_capacity = inner.indices.get().map_or(inner.dtypes.len(), |indices| {
+                inner.dtypes.len().max(indices.capacity())
+            });
+            size.add_bytes(index_capacity.saturating_mul(size_of::<(FieldName, usize)>()));
+        });
     }
 }
 

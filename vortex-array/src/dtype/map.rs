@@ -4,11 +4,14 @@
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 
 use crate::dtype::DType;
 use crate::dtype::FieldDType;
@@ -145,6 +148,21 @@ impl MapDType {
             [("key", self.key_dtype()), ("value", self.value_dtype())],
             Nullability::NonNullable,
         )
+    }
+}
+
+impl MapDType {
+    pub(crate) fn projected_bytes() -> usize {
+        size_of::<MapDTypeInner>()
+    }
+}
+
+impl ProjectRetainedSize for MapDType {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.0, |inner, size| {
+            inner.key.visit_retained(size);
+            inner.value.visit_retained(size);
+        });
     }
 }
 

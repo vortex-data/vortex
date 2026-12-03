@@ -12,6 +12,8 @@ use std::sync::Arc;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_utils::ProjectRetainedSize;
+use vortex_utils::RetainedSize;
 
 use crate::dtype::Claims;
 use crate::dtype::DType;
@@ -180,6 +182,14 @@ impl Hash for ExtDTypeRef {
         self.id().hash(state);
         self.0.metadata_hash(state);
         self.storage_dtype().hash(state);
+    }
+}
+
+impl ProjectRetainedSize for ExtDTypeRef {
+    fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        size.visit_arc(&self.0, |extension, size| {
+            extension.storage_dtype().visit_retained(size);
+        });
     }
 }
 
