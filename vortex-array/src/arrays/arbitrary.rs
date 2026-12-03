@@ -421,10 +421,10 @@ fn random_fixed_size_binary(
 ) -> Result<ArrayRef> {
     let len = len.map(Ok).unwrap_or_else(|| u.int_in_range(0..=100))?;
     let values_len = len.checked_mul(byte_width as usize).ok_or(NotEnoughData)?;
-    let values = u.bytes(values_len)?.to_vec();
+    let values = ByteBuffer::copy_from(u.bytes(values_len)?);
     let validity = random_validity(u, nullability, len)?;
     Ok(
-        FixedSizeBinaryArray::try_new(ByteBuffer::from(values), byte_width, validity, len)
+        FixedSizeBinaryArray::try_new(values, byte_width, validity, len)
             .vortex_expect("random fixed-size binary values match their length")
             .into_array(),
     )
