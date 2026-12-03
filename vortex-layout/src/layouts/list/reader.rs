@@ -23,6 +23,8 @@ use vortex_array::scalar::NumericOperator;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_expr::root;
@@ -189,6 +191,7 @@ impl ListReader {
         let elements_row_count = self.elements.row_count();
         let nullability = self.layout.dtype().nullability();
         let expr = expr.clone();
+        let session = self.session.clone();
 
         let offsets_fut = self.fetch_raw_offsets(&(0..row_count))?;
         let elements_fut = self.fetch_raw_elements(&(0..elements_row_count))?;
@@ -200,11 +203,13 @@ impl ListReader {
 
         Ok(async move {
             let (offsets, elements, validity) = try_join!(offsets_fut, elements_fut, validity_fut)?;
-            // SAFETY: ListLayout is constructed from a valid ListArray and reading its children
-            // without transformation preserves the list invariants.
-            let list = unsafe {
-                ListArray::new_unchecked(elements, offsets, create_validity(validity, nullability))
-            }
+            // The children come from a file, which may be corrupted, so validate the offsets.
+            let list = ListArray::try_new(
+                elements,
+                offsets,
+                create_validity(validity, nullability),
+                &mut session.create_execution_ctx(),
+            )?
             .into_array();
             list.apply_bound(&expr)
         }
@@ -250,12 +255,13 @@ impl ListReader {
             let (elements, validity) = try_join!(elements_fut, validity_fut)?;
 
             let offsets = rebase_offsets(offsets, elements_range.start)?;
-            // SAFETY: the selected offsets remain monotonically increasing, rebasing them against
-            // the selected element range preserves their lengths, and validity covers the same
-            // cropped list rows.
-            let list = unsafe {
-                ListArray::new_unchecked(elements, offsets, create_validity(validity, nullability))
-            }
+            // The offsets come from a file, which may be corrupted, so validate them.
+            let list = ListArray::try_new(
+                elements,
+                offsets,
+                create_validity(validity, nullability),
+                &mut reader.session.create_execution_ctx(),
+            )?
             .into_array();
             let list = if selected_mask.all_true() {
                 list
@@ -573,16 +579,20 @@ fn elements_range_from_offsets(
         return Ok(0..0);
     }
     let mut exec_ctx = session.create_execution_ctx();
-    let start = offsets
-        .execute_scalar(0, &mut exec_ctx)?
-        .as_primitive()
-        .as_::<u64>()
-        .vortex_expect("offset value fits in u64");
-    let end = offsets
-        .execute_scalar(offsets.len() - 1, &mut exec_ctx)?
-        .as_primitive()
-        .as_::<u64>()
-        .vortex_expect("offset value fits in u64");
+    let mut offset_at = |index: usize| -> VortexResult<u64> {
+        let offset = offsets.execute_scalar(index, &mut exec_ctx)?;
+        offset
+            .as_primitive()
+            .as_::<u64>()
+            .ok_or_else(|| vortex_err!("list offset {offset} at index {index} is not a valid u64"))
+    };
+    let start = offset_at(0)?;
+    let end = offset_at(offsets.len() - 1)?;
+    // The offsets come from a file, which may be corrupted.
+    vortex_ensure!(
+        start <= end,
+        "offsets must be sorted, but the first offset {start} is greater than the last offset {end}"
+    );
     Ok(start..end)
 }
 
@@ -974,6 +984,57 @@ mod tests {
             list.slice(usize::try_from(row_range.start)?..usize::try_from(row_range.end)?)?;
         let mut exec_ctx = session.create_execution_ctx();
         assert_arrays_eq!(result, expected, &mut exec_ctx);
+        Ok(())
+    }
+
+    /// Offsets read from a file are untrusted. Reading a list whose offsets child is not sorted
+    /// must return an error instead of building an invalid `ListArray`. This is the shape of
+    /// the corrupted file in issue #12616.
+    #[rstest]
+    #[case::full_range(0..3)]
+    #[case::bounded(0..2)]
+    #[case::bounded_reversed_endpoints(1..2)]
+    #[tokio::test]
+    async fn projection_evaluation_rejects_unsorted_offsets(
+        #[case] row_range: Range<u64>,
+    ) -> VortexResult<()> {
+        let session = layout_test_session().with_tokio();
+        let segments = Arc::new(TestSegments::default());
+        let mut children = Vec::new();
+        for child in [
+            buffer![1i32, 2, 3, 4].into_array(),
+            buffer![0u64, 4, 2, 4].into_array(),
+        ] {
+            let (ptr, eof) = SequenceId::root().split();
+            children.push(
+                FlatLayoutStrategy::default()
+                    .write_stream(
+                        ArrayContext::empty().into(),
+                        Arc::<TestSegments>::clone(&segments),
+                        child.to_array_stream().sequenced(ptr),
+                        eof,
+                        &session,
+                    )
+                    .await?,
+            );
+        }
+        let [elements, offsets] = <[LayoutRef; 2]>::try_from(children).expect("two children");
+        let dtype = DType::List(Arc::new(elements.dtype().clone()), Nullability::NonNullable);
+        let layout = ListLayout::new(dtype, elements, offsets, None).into_layout();
+        let reader =
+            layout.new_reader("".into(), segments, &session, &LayoutReaderContext::new())?;
+
+        let len = usize::try_from(row_range.end - row_range.start)?;
+        let expr = root().bind(reader.dtype())?;
+        let result = reader
+            .projection_evaluation(&row_range, &expr, MaskFuture::new_true(len))?
+            .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("offsets must be sorted")),
+            "expected an unsorted offsets error, got {result:?}"
+        );
         Ok(())
     }
 
