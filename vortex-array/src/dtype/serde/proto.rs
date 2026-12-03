@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
@@ -105,16 +106,25 @@ impl DType {
                 )?,
                 map.nullable.into(),
             )),
-            DtypeType::Struct(s) => Ok(Self::Struct(
-                StructFields::new(
-                    s.names.iter().map(|s| s.as_str()).collect(),
-                    s.dtypes
-                        .iter()
-                        .map(|dt| DType::from_proto(dt, session))
-                        .collect::<VortexResult<Vec<_>>>()?,
-                ),
-                s.nullable.into(),
-            )),
+            DtypeType::Struct(s) => {
+                if s.names.len() != s.dtypes.len() {
+                    vortex_bail!(
+                        "length mismatch between struct names ({}) and dtypes ({})",
+                        s.names.len(),
+                        s.dtypes.len()
+                    );
+                }
+                Ok(Self::Struct(
+                    StructFields::new(
+                        s.names.iter().map(|s| s.as_str()).collect(),
+                        s.dtypes
+                            .iter()
+                            .map(|dt| DType::from_proto(dt, session))
+                            .collect::<VortexResult<Vec<_>>>()?,
+                    ),
+                    s.nullable.into(),
+                ))
+            }
             DtypeType::Union(u) => {
                 let names = u.names.iter().map(|s| s.as_str()).collect();
                 let dtypes = u
