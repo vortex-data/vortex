@@ -8,6 +8,7 @@ use std::panic::RefUnwindSafe;
 use num_traits::ConstOne;
 use num_traits::ConstZero;
 use paste::paste;
+use vortex_buffer::ByteRepr;
 use vortex_error::VortexError;
 use vortex_error::vortex_bail;
 
@@ -58,7 +59,8 @@ impl DecimalType {
 ///
 /// This trait is implemented by native integer types that can be used to store decimal values.
 pub trait NativeDecimalType:
-    Send
+    ByteRepr
+    + Send
     + Sync
     + Clone
     + Copy

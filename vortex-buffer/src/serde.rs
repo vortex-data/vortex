@@ -13,10 +13,11 @@ use crate::Alignment;
 use crate::Buffer;
 use crate::BufferMut;
 use crate::ByteBuffer;
+use crate::ByteRepr;
 
 impl<T> Serialize for Buffer<T>
 where
-    T: Serialize,
+    T: ByteRepr + Serialize,
 {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -40,7 +41,7 @@ impl<T> Default for BufferVisitor<T> {
 
 impl<'de, T> Visitor<'de> for BufferVisitor<T>
 where
-    T: Deserialize<'de>,
+    T: ByteRepr + Deserialize<'de>,
 {
     type Value = Buffer<T>;
 
@@ -91,7 +92,7 @@ where
 
 impl<'de, T> Deserialize<'de> for Buffer<T>
 where
-    T: Deserialize<'de>,
+    T: ByteRepr + Deserialize<'de>,
 {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where

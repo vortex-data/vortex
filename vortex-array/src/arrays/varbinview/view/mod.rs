@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use static_assertions::assert_eq_align;
 use static_assertions::assert_eq_size;
+use vortex_buffer::ByteRepr;
 use vortex_error::VortexExpect;
 
 /// A view over a variable-length binary value.
@@ -44,6 +45,16 @@ assert_eq_align!(BinaryView, u128);
 assert_eq_size!(BinaryView, [u8; 16]);
 assert_eq_size!(Inlined, [u8; 16]);
 assert_eq_size!(Ref, [u8; 16]);
+
+// SAFETY:
+// 1. All three `#[repr(C)]` union variants (`le_bytes: [u8; 16]`, `inlined: Inlined`, and
+//    `_ref: Ref`) consist solely of `u8` and `u32` fields, so every 16-byte bit pattern (including
+//    all-zeroes) is a valid initialized `BinaryView`.
+// 2. Every variant has `size_of == 16` (`4 + 12` for `Inlined`, `4 + 4 + 4 + 4` for `Ref`, and
+//    `16` for `le_bytes`) with zero inter-field or trailing padding, so constructing a
+//    `BinaryView` through any variant initializes all 16 bytes.
+// 3. None of the variants contain `UnsafeCell`.
+unsafe impl ByteRepr for BinaryView {}
 
 /// Variant of a [`BinaryView`] that holds an inlined value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

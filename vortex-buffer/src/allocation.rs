@@ -19,6 +19,7 @@ use vortex_error::VortexExpect;
 
 use crate::Alignment;
 use crate::BufferMut;
+use crate::ByteRepr;
 
 /// An allocator that can back a Vortex buffer.
 ///
@@ -78,7 +79,7 @@ impl BufferAllocatorRef {
     }
 
     /// Create a zeroed mutable buffer with this allocator.
-    pub fn zeroed<T>(&self, len: usize) -> BufferMut<T> {
+    pub fn zeroed<T: ByteRepr>(&self, len: usize) -> BufferMut<T> {
         BufferMut::zeroed_in(len, self.clone())
     }
 
@@ -177,7 +178,7 @@ impl StaticBufferAllocator {
     }
 
     /// Create a zeroed mutable buffer with the static allocator.
-    pub fn zeroed<T>(len: usize) -> BufferMut<T> {
+    pub fn zeroed<T: ByteRepr>(len: usize) -> BufferMut<T> {
         BufferMut::zeroed(len)
     }
 

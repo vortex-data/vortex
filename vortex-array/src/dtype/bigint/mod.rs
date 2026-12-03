@@ -25,6 +25,7 @@ use num_traits::One;
 use num_traits::WrappingAdd;
 use num_traits::WrappingSub;
 use num_traits::Zero;
+use vortex_buffer::ByteRepr;
 use vortex_error::VortexExpect;
 
 /// Signed 256-bit integer type.
@@ -38,6 +39,9 @@ use vortex_error::VortexExpect;
 )]
 #[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct i256(arrow_buffer::i256);
+
+// SAFETY: `i256` is `#[repr(transparent)]` over `arrow_buffer::i256`, which implements `ByteRepr`.
+unsafe impl ByteRepr for i256 {}
 
 #[expect(
     clippy::same_name_method,
