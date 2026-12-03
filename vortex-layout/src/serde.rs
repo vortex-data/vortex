@@ -693,9 +693,7 @@ mod tests {
         );
         fbb.finish_minimal(root);
         let (buf, start) = fbb.collapse();
-        let layout_buffer = vortex_array::flatbuffers::FlatBuffer::align_from(
-            vortex_buffer::ByteBuffer::from(buf).slice(start..),
-        );
+        let layout_buffer = FlatBuffer::align_from(ByteBuffer::from(buf).slice(start..));
 
         let layout_ctx = ReadContext::new([
             LayoutId::new("vortex.test.foreign_layout"),
