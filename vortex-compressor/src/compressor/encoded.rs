@@ -68,7 +68,10 @@ impl CascadingCompressor {
         #[cfg(debug_assertions)]
         let registered = check::Registered::new(&compressed, &kept, validity.as_ref());
 
-        let mut children = EncodedChildren::from_parts(compressed, kept, validity);
+        // SAFETY: `compressed`, `kept`, and `validity` were produced in exact order from
+        // `encoded`'s registered children by compressing or keeping each child while preserving
+        // dtype, length, and logical values.
+        let mut children = unsafe { EncodedChildren::from_parts(compressed, kept, validity) };
         let array = ctor(&mut children, exec_ctx)?;
         children.ensure_used(scheme)?;
 

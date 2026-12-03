@@ -40,11 +40,15 @@ pub struct CompressorContext {
     cascade_history: Vec<(SchemeId, usize)>,
 }
 
+impl Default for CompressorContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CompressorContext {
-    /// Creates a new `CompressorContext`.
-    ///
-    /// This should **only** be created by the compressor.
-    pub(crate) fn new() -> Self {
+    /// Creates a new root `CompressorContext` with the default cascade budget (`MAX_CASCADE`).
+    pub fn new() -> Self {
         Self {
             is_sample: false,
             allowed_cascading: MAX_CASCADE,
@@ -95,7 +99,7 @@ impl CompressorContext {
     }
 
     /// Returns a context with the given stats options.
-    pub(crate) fn with_merged_stats_options(mut self, opts: GenerateStatsOptions) -> Self {
+    pub fn with_merged_stats_options(mut self, opts: GenerateStatsOptions) -> Self {
         self.merged_stats_options = opts;
         self
     }
@@ -107,7 +111,7 @@ impl CompressorContext {
     }
 
     /// Returns a fresh root context, preserving sampling mode from `self`.
-    pub(crate) fn fresh_root(&self) -> Self {
+    pub fn fresh_root(&self) -> Self {
         Self {
             is_sample: self.is_sample,
             ..Self::new()
@@ -118,8 +122,13 @@ impl CompressorContext {
     /// being compressed.
     ///
     /// The `child_index` identifies which child of the scheme is being compressed (e.g. for
-    /// Dict: values=0, codes=1).
-    pub(crate) fn descend_with_scheme(mut self, id: SchemeId, child_index: usize) -> Self {
+    /// Dict: values=0, codes=1). Callers should check [`finished_cascading`](Self::finished_cascading)
+    /// before descending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the remaining cascade depth is already zero (`finished_cascading()` is `true`).
+    pub fn descend_with_scheme(mut self, id: SchemeId, child_index: usize) -> Self {
         self.allowed_cascading = self
             .allowed_cascading
             .checked_sub(1)

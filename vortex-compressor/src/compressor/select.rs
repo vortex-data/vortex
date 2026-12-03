@@ -203,7 +203,7 @@ impl CascadingCompressor {
     // TODO(connor): Lots of room for optimization here.
     /// Returns `true` if the candidate scheme should be excluded based on the cascade history and
     /// exclusion rules.
-    pub(super) fn is_excluded(&self, candidate: &dyn Scheme, ctx: &CompressorContext) -> bool {
+    pub fn is_excluded(&self, candidate: &dyn Scheme, ctx: &CompressorContext) -> bool {
         let id = candidate.id();
         let history = ctx.cascade_history();
 

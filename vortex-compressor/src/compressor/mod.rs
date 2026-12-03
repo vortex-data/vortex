@@ -94,6 +94,11 @@ impl CascadingCompressor {
         }
     }
 
+    /// Returns the compression schemes registered with this compressor.
+    pub fn schemes(&self) -> &[&'static dyn Scheme] {
+        &self.schemes
+    }
+
     /// Sets a policy that decides, child by child, whether to compress what schemes register,
     /// overriding the schemes' own decisions.
     pub fn with_child_policy(mut self, policy: Arc<dyn ChildPolicy>) -> Self {

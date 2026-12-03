@@ -304,7 +304,12 @@ impl Encoded {
     }
 
     /// Whether the scheme does not implement [`Scheme::encode`].
-    pub(crate) fn is_uses_compress(&self) -> bool {
+    ///
+    /// This is a transitional check while schemes migrate off the deprecated [`Scheme::compress`].
+    /// When `true`, [`compress`](Self::compress), [`keep`](Self::keep),
+    /// [`validity`](Self::validity), and [`ctor`](Self::ctor) hold dummy `NullArray::new(0)`
+    /// placeholders and must not be assembled.
+    pub fn is_uses_compress(&self) -> bool {
         self.uses_compress
     }
 
@@ -316,7 +321,11 @@ impl Encoded {
 
 impl EncodedChildren {
     /// Checks that a constructor used every child `scheme` registered.
-    pub(crate) fn ensure_used(&self, scheme: SchemeId) -> VortexResult<()> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any compressed child, kept child, or validity remains unconsumed.
+    pub fn ensure_used(&self, scheme: SchemeId) -> VortexResult<()> {
         vortex_ensure!(
             self.compressed.is_empty() && self.kept.is_empty() && self.validity.is_none(),
             "the constructor of scheme {scheme} left {} compressed and {} kept children{} unused",
@@ -332,7 +341,19 @@ impl EncodedChildren {
     }
 
     /// The children the compressor produced, ready for the constructor.
-    pub(crate) fn from_parts(
+    ///
+    /// # Safety
+    ///
+    /// An [`Encoded::ctor`] may pass the arrays taken from [`EncodedChildren`] directly into
+    /// unchecked array constructors (such as `DictArray::new_unchecked`, `RLE::new_unchecked`,
+    /// `RunEnd::new_unchecked`, or `Patches::new_unchecked`). Callers must ensure that:
+    ///
+    /// - `compressed`, `kept`, and `validity` match the exact count, order, dtype, length, and
+    ///   logical-value equivalence of [`Encoded::compress`], [`Encoded::keep`], and
+    ///   [`Encoded::validity`] returned by the corresponding [`Scheme::encode`] call.
+    /// - Every array in `kept` is passed through unmodified (or otherwise satisfies every
+    ///   representation invariant the scheme's constructor assumes for kept children).
+    pub unsafe fn from_parts(
         compressed: Vec<ArrayRef>,
         kept: Vec<ArrayRef>,
         validity: Option<Validity>,
