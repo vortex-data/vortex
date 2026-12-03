@@ -100,6 +100,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       binaries_sha256: ${{ steps.package.outputs.sha256 }}
+      binaries_origin: ${{ steps.origin.outputs.uri }}
     env:
       FLAT_LAYOUT_INLINE_ARRAY_NODE: "1"
     runs-on: >-
@@ -122,6 +123,23 @@ jobs:
             with:
               repo-token: ${{ secrets.GITHUB_TOKEN }}
               enable-sccache: ${{ (inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false) && 'true' || 'false' }}
+          - name: Configure the Virginia binary upload
+            id: origin-credentials
+            if: >-
+              github.repository == 'vortex-data/vortex'
+              && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)
+              && join(fromJSON(inputs.nvme_regions || vars.BENCH_NVME_REGIONS || '["us-east-1"]'), ',') != 'us-east-1'
+              && hashFiles('.github/actions/download-bench-binaries/action.yml') != ''
+            continue-on-error: true
+            uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6
+            with:
+              role-to-assume: arn:aws:iam::245040174862:role/GitHubBenchmarkRole
+              aws-region: us-east-1
+              aws-profile: benchmark-origin
+              retry-max-attempts: 2
+              inline-session-policy: >-
+                {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:AbortMultipartUpload"],
+                "Resource":"arn:aws:s3:::vortex-ci-benchmark-datasets/bench-binaries/${{ github.run_id }}/${{ github.run_attempt }}/*"}]}
       - name: Build binaries
         shell: bash
         env:
@@ -158,13 +176,26 @@ jobs:
           tar -I 'zstd -T0 -3' -cf "$GITHUB_WORKSPACE/bench-binaries.tar.zst" "${files[@]}"
           digest="$(sha256sum "$GITHUB_WORKSPACE/bench-binaries.tar.zst")"
           echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
-      - name: Upload binaries
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
-        with:
-          name: bench-binaries
-          path: bench-binaries.tar.zst
-          compression-level: 0
-          if-no-files-found: error
+      - parallel:
+          - name: Upload binaries
+            uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+            with:
+              name: bench-binaries
+              path: bench-binaries.tar.zst
+              compression-level: 0
+              if-no-files-found: error
+          - name: Upload binaries to Virginia S3
+            id: origin
+            if: steps.origin-credentials.outcome == 'success'
+            continue-on-error: true
+            shell: bash
+            env:
+              SHA256: ${{ steps.package.outputs.sha256 }}
+            run: |
+              set -euo pipefail
+              uri="s3://vortex-ci-benchmark-datasets/bench-binaries/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$SHA256.tar.zst"
+              aws s3 cp --profile benchmark-origin --region us-east-1 --only-show-errors bench-binaries.tar.zst "$uri"
+              echo "uri=$uri" >> "$GITHUB_OUTPUT"
 
   # The debuginfo upload takes several minutes. Running it in its own job keeps it off the path
   # to the bench jobs; Polar Signals matches debuginfo to profiles by build ID whenever it lands.
@@ -234,18 +265,27 @@ jobs:
             with:
               ref: ${{ inputs.mode == 'pr' && github.event.pull_request.head.sha || inputs.commit_sha || github.sha }}
               fetch-depth: ${{ inputs.mode == 'pr' && '0' || '1' }}
-      - name: Select the regional binary cache
-        id: regional-cache
-        if: >-
-          github.repository == 'vortex-data/vortex'
-          && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)
-          && contains(fromJSON(needs.resolve-matrix.outputs.shared_remote_regions), matrix.region)
-        shell: bash
-        run: |
-          # A manually selected benchmark commit can predate the cache action.
-          if [[ -f .github/actions/download-bench-binaries/action.yml ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          fi
+      - parallel:
+          - name: Select the regional binary cache
+            id: regional-cache
+            if: >-
+              github.repository == 'vortex-data/vortex'
+              && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)
+              && contains(fromJSON(needs.resolve-matrix.outputs.shared_remote_regions), matrix.region)
+            shell: bash
+            run: |
+              # A manually selected benchmark commit can predate the cache action.
+              if [[ -f .github/actions/download-bench-binaries/action.yml ]]; then
+                echo "enabled=true" >> "$GITHUB_OUTPUT"
+              fi
+          - name: Setup AWS CLI
+            if: inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false
+            uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6
+            with:
+              role-to-assume: arn:aws:iam::245040174862:role/GitHubBenchmarkRole
+              aws-region: us-east-1
+              # Expand session window, otherwise some large scale runs time out.
+              role-duration-seconds: 7200
       # Everything data generation needs is independent, so install it all at once.
       - parallel:
           - uses: ./.github/actions/setup-prebuild
@@ -266,19 +306,12 @@ jobs:
             uses: ./.github/actions/download-bench-binaries
             with:
               sha256: ${{ needs.build.outputs.binaries_sha256 }}
+              origin: ${{ needs.build.outputs.binaries_origin }}
           - name: Download binaries
             if: steps.regional-cache.outputs.enabled != 'true'
             uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
             with:
               name: bench-binaries
-          - name: Setup AWS CLI
-            if: inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false
-            uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6
-            with:
-              role-to-assume: arn:aws:iam::245040174862:role/GitHubBenchmarkRole
-              aws-region: us-east-1
-              # Expand session window, otherwise some large scale runs time out.
-              role-duration-seconds: 7200
 
       - name: Unpack binaries
         shell: bash
@@ -491,6 +524,28 @@ jobs:
           api-key: ${{ secrets.INCIDENT_IO_ALERT_TOKEN }}
           alert-title: "${{ matrix.name }} SQL benchmark failed on develop"
           deduplication-key: ci-sql-bench-${{ matrix.id }}-failure
+
+  remove-binaries-origin:
+    needs: [build, bench]
+    if: always() && needs.build.outputs.binaries_origin != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6
+        with:
+          role-to-assume: arn:aws:iam::245040174862:role/GitHubBenchmarkRole
+          aws-region: us-east-1
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:DeleteObject",
+            "Resource":"arn:aws:s3:::vortex-ci-benchmark-datasets/bench-binaries/${{ github.run_id }}/*"}]}
+      - name: Remove this build's temporary archive
+        env:
+          ORIGIN: ${{ needs.build.outputs.binaries_origin }}
+        run: |
+          aws s3api delete-object --bucket vortex-ci-benchmark-datasets \
+            --key "${ORIGIN#s3://vortex-ci-benchmark-datasets/}" > /dev/null
 
   # Merge every bench job's sampled file trees into one artifact, one directory per job, so a run
   # has a single zip to download.

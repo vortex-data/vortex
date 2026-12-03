@@ -4,8 +4,8 @@
 
 set -euo pipefail
 
-# Use the runner's instance role for its stack bucket. The benchmark assumes a separate
-# role for datasets in us-east-1 in a parallel setup step.
+# Use the runner's instance role for its stack bucket. The benchmark role reads the build
+# archive and datasets in us-east-1.
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
 export AWS_REGION="${RUNS_ON_AWS_REGION:?}" AWS_DEFAULT_REGION="$RUNS_ON_AWS_REGION"
 bucket="${RUNS_ON_S3_BUCKET_CACHE:?}"
@@ -20,14 +20,14 @@ case "$1" in
   restore)
     partial="$archive.partial"
     trap 'rm -f -- "$partial"' EXIT
-    # Remote artifact downloads have taken up to five minutes. If the publisher disappears,
-    # fall back to GitHub so this job can still use the binaries from its build.
+    # A publisher using the GitHub fallback can take up to five minutes. Give up the wait
+    # if it disappears so other jobs can fetch and republish the build archive.
     while (( SECONDS < 360 )); do
       started=$SECONDS
       if error=$(aws s3api head-object --bucket "$bucket" --key "$key" 2>&1); then
         aws s3 cp --only-show-errors "$uri" "$partial"
         if ! sha256sum --check --status <<< "$ARCHIVE_SHA256  $partial"; then
-          echo "::warning::Regional benchmark archive failed its build checksum. Refreshing from GitHub."
+          echo "::warning::Regional benchmark archive failed its build checksum. Refreshing from the build."
           echo "source=refill" >> "$GITHUB_OUTPUT"
           exit 0
         fi
@@ -36,7 +36,7 @@ case "$1" in
         echo "Downloaded and verified benchmark binaries from $AWS_REGION in $((SECONDS - started))s after waiting ${started}s."
         exit 0
       elif [[ "$error" != *"(404)"* && "$error" != *"(NoSuchKey)"* ]]; then
-        echo "::warning::Regional benchmark cache is unavailable. Downloading from GitHub."
+        echo "::warning::Regional benchmark cache is unavailable. Fetching the build archive."
         exit 0
       fi
 
@@ -50,12 +50,12 @@ case "$1" in
         echo "Seeding benchmark binaries in $AWS_REGION."
         exit 0
       elif [[ "$error" != *"(PreconditionFailed)"* && "$error" != *"(ConditionalRequestConflict)"* ]]; then
-        echo "::warning::Could not claim the regional benchmark upload. Downloading from GitHub."
+        echo "::warning::Could not claim the regional benchmark upload. Fetching the build archive."
         exit 0
       fi
       sleep 5
     done
-    echo "::warning::Timed out waiting for the regional benchmark archive. Refreshing from GitHub."
+    echo "::warning::Timed out waiting for the regional benchmark archive. Refreshing from the build."
     echo "source=refill" >> "$GITHUB_OUTPUT"
     ;;
   publish)
