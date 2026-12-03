@@ -1,0 +1,27 @@
+[package]
+name = "vortex-enum"
+authors = { workspace = true }
+categories = { workspace = true }
+description = "Vortex enum extension type"
+edition = { workspace = true }
+include = { workspace = true }
+keywords = { workspace = true }
+license = { workspace = true }
+readme = { workspace = true }
+repository = { workspace = true }
+rust-version = { workspace = true }
+version = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+vortex-array = { workspace = true }
+vortex-error = { workspace = true }
+vortex-session = { workspace = true }
+vortex-utils = { workspace = true }
+
+[dev-dependencies]
+hegeltest = { workspace = true }
+rstest = { workspace = true }
+vortex-hegel = { workspace = true }

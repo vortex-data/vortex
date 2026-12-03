@@ -11056,6 +11056,7 @@ dependencies = [
  "vortex-decimal-byte-parts",
  "vortex-edition",
  "vortex-elias-fano",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-fastlanes",
@@ -11690,6 +11691,19 @@ dependencies = [
  "vortex-error",
  "vortex-fastlanes",
  "vortex-session",
+]
+
+[[package]]
+name = "vortex-enum"
+version = "0.1.0"
+dependencies = [
+ "hegeltest",
+ "rstest",
+ "vortex-array",
+ "vortex-error",
+ "vortex-hegel",
+ "vortex-session",
+ "vortex-utils",
 ]
 
 [[package]]
