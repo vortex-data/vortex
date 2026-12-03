@@ -12,7 +12,7 @@ use itertools::Itertools;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_utils::aliases::hash_map::HashMap;
@@ -339,12 +339,7 @@ impl StructFields {
     ///
     /// Returns an error if `names` and `dtypes` do not have the same length.
     pub fn try_new(names: FieldNames, dtypes: Vec<DType>) -> VortexResult<Self> {
-        vortex_ensure!(
-            names.len() == dtypes.len(),
-            "length mismatch between struct names ({}) and dtypes ({})",
-            names.len(),
-            dtypes.len()
-        );
+        vortex_ensure_eq!(names.len(), dtypes.len());
 
         let dtypes = dtypes
             .into_iter()
