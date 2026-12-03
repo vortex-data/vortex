@@ -225,9 +225,13 @@ fn rejects_access_from_another_context() -> Result<(), DriverError> {
     };
     let other = CudaContext::new_non_primary(0, 0)?;
     let stream = other.new_stream()?;
-    let device = owner.clone_htod(&[1u32; 16])?;
+    let mut device = owner.clone_htod(&[1u32; 16])?;
     let access = std::panic::catch_unwind(AssertUnwindSafe(|| drop(device.device_ptr(&stream))));
     assert!(access.is_err());
+    let empty_upload = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        stream.memcpy_htod_borrowed(&[], &mut device)
+    }));
+    assert!(empty_upload.is_err());
     drop(device);
     Ok(())
 }
@@ -271,6 +275,10 @@ fn host_copies_check_copied_slices() -> Result<(), DriverError> {
     let upload =
         std::panic::catch_unwind(AssertUnwindSafe(|| stream.memcpy_htod(&host, &mut device)));
     assert!(upload.is_err());
+    let borrowed_upload = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        stream.memcpy_htod_borrowed(&[7u32; 4], &mut device)
+    }));
+    assert!(borrowed_upload.is_err());
     stream.memcpy_dtoh(&device, &mut host)?;
     assert_eq!(host.0, [0, 7, 7, 7]);
     Ok(())
@@ -312,6 +320,7 @@ fn empty_allocations() -> Result<(), DriverError> {
     };
     let device = owner.clone_htod(&Vec::<u32>::new())?;
     let mut copy = other.alloc_zeros::<u32>(0)?;
+    other.memcpy_htod_borrowed(&[], &mut copy)?;
     other.memcpy_dtod(&device, &mut copy)?;
     assert!(owner.clone_dtoh(&copy)?.is_empty());
     drop(device);
@@ -358,7 +367,9 @@ fn page_locked_slices_are_read_before_copies_return() -> Result<(), DriverError>
     host.fill(2);
     assert!(stream.clone_dtoh(&device)?.iter().all(|byte| *byte == 1));
 
-    // Reading on the allocation stream must also follow a borrowed upload on a different stream.
+    // Reading on the allocation stream must also follow a borrowed upload on a different stream,
+    // even when prior work is queued ahead of the upload.
+    let _scratch = writer.alloc_zeros::<u8>(16 << 20)?;
     writer.memcpy_htod_borrowed(host, &mut device)?;
     host.fill(3);
     stream.memcpy_dtoh(&device, host)?;
