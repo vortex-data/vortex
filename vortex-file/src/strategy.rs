@@ -127,6 +127,7 @@ pub struct WriteStrategyBuilder {
     field_writers: HashMap<FieldPath, Arc<dyn LayoutStrategy>>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
     probe_compressor: Option<Arc<dyn CompressorPlugin>>,
+    chunk_write_concurrency: usize,
     /// Whether to write list fields using [`ListLayoutStrategy`].
     ///
     /// [`ListLayoutStrategy`]: vortex_layout::layouts::list::writer::ListLayoutStrategy
@@ -147,6 +148,7 @@ impl WriteStrategyBuilder {
             field_writers: HashMap::new(),
             flat_strategy: None,
             probe_compressor: None,
+            chunk_write_concurrency: usize::MAX,
             use_list_layout: session
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
@@ -228,6 +230,14 @@ impl WriteStrategyBuilder {
         self
     }
 
+    /// Override the maximum number of chunks of a column that are written at the same time.
+    ///
+    /// The default is unlimited. See [`ChunkedLayoutStrategy::with_concurrency`].
+    pub fn with_chunk_write_concurrency(mut self, concurrency: usize) -> Self {
+        self.chunk_write_concurrency = concurrency;
+        self
+    }
+
     /// Builds the canonical [`LayoutStrategy`] implementation, with the configured overrides
     /// applied.
     pub fn build(self) -> Arc<dyn LayoutStrategy> {
@@ -238,7 +248,8 @@ impl WriteStrategyBuilder {
         };
 
         // 7. for each chunk create a flat layout
-        let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat));
+        let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat))
+            .with_concurrency(self.chunk_write_concurrency);
         // 6. buffer chunks so they end up with closer segment ids physically
         let buffered = BufferedStrategy::new(chunked, 2 * ONE_MEG); // 2MB
 
