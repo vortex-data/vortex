@@ -123,16 +123,6 @@ impl CUmemPool_attribute {
 /// The memory pool attribute type under the name of the driver header's enum.
 pub type CUmemPool_attribute_enum = CUmemPool_attribute;
 
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CUpointer_attribute(pub c_int);
-
-impl CUpointer_attribute {
-    pub const CU_POINTER_ATTRIBUTE_MEMORY_TYPE: Self = Self(2);
-}
-
-pub const CU_MEMORYTYPE_HOST: c_uint = 0x1;
-
 pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 0x1;
 pub const CU_MEM_HANDLE_TYPE_NONE: c_int = 0x0;
 pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 0x1;
@@ -378,13 +368,6 @@ driver_api! {
     fn cuMemcpyDtoH_v2(target: *mut c_void, source: CUdeviceptr, bytes: usize);
     fn cuMemHostAlloc(pointer: *mut *mut c_void, bytes: usize, flags: c_uint);
     fn cuMemFreeHost(pointer: *mut c_void);
-    fn cuPointerGetAttribute(data: *mut c_void, attribute: CUpointer_attribute, pointer: CUdeviceptr);
-    fn cuPointerGetAttributes(
-        count: c_uint,
-        attributes: *mut CUpointer_attribute,
-        data: *mut *mut c_void,
-        pointer: CUdeviceptr,
-    );
     fn cuMemPoolCreate(pool: *mut CUmemoryPool, props: *const CUmemPoolProps);
     fn cuMemPoolDestroy(pool: CUmemoryPool);
     fn cuMemPoolSetAttribute(
