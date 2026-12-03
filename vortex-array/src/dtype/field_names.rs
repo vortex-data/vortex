@@ -9,6 +9,8 @@ use std::sync::Arc;
 use itertools::Itertools;
 use vortex_utils::aliases::StringEscape;
 
+use crate::dtype::DTypeFootprint;
+
 /// Field name reserved for a nullable struct's own validity when expressions over the struct
 /// are partitioned by field. Structs must not contain a field with this name.
 pub const RESERVED_VALIDITY_FIELD_NAME: &str = "$__vortex_validity";
@@ -245,6 +247,16 @@ impl FieldNames {
     pub fn find(&self, name: impl AsRef<str>) -> Option<usize> {
         let name_ref = name.as_ref();
         self.iter().position(|n| n.as_ref() == name_ref)
+    }
+
+    /// Records the slice allocation shared by clones.
+    pub(crate) fn record_footprint<'a>(&'a self, footprint: &mut DTypeFootprint<'a>) -> bool {
+        footprint.record_field_names(&self.0)
+    }
+
+    /// Returns the bytes occupied by the [`FieldName`] slots.
+    pub(crate) fn footprint_bytes(&self) -> usize {
+        self.0.len().saturating_mul(size_of::<FieldName>())
     }
 }
 
