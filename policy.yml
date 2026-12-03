@@ -79,7 +79,6 @@ approval_rules:
           - "openai-codex[bot]"
           - "claude-code[bot]"
           - "claude[bot]"
-          - "vortex-claude[bot]"
     requires:
       count: 2
       teams:
