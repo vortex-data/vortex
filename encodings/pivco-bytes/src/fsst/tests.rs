@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use std::sync::LazyLock;
+
+use rand::RngExt;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rstest::rstest;
+use vortex_array::ArrayContext;
+use vortex_array::IntoArray;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::VarBinArray;
+use vortex_array::assert_arrays_eq;
+use vortex_array::dtype::DType;
+use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::serde::SerializeOptions;
+use vortex_array::serde::SerializedArray;
+use vortex_buffer::ByteBufferMut;
+use vortex_error::VortexResult;
+use vortex_session::VortexSession;
+use vortex_session::registry::ReadContext;
+
+use super::PivcoFsst;
+use crate::ByteOptions;
+
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    crate::initialize(&session);
+    vortex_fsst::initialize(&session);
+    session
+});
+
+const WORDS: [&str; 12] = [
+    "the ",
+    "quick ",
+    "brown ",
+    "fox ",
+    "jumps ",
+    "over ",
+    "lazy ",
+    "dog ",
+    "carefully ",
+    "final ",
+    "deposits ",
+    "requests ",
+];
+
+/// Sentences of skewed words, as TPC-H comments are.
+fn sentences(len: usize, nullable: bool) -> VarBinArray {
+    let mut rng = StdRng::seed_from_u64(5);
+    let rows = (0..len).map(|i| {
+        let words = rng.random_range(2..10usize);
+        let row: String = (0..words)
+            .map(|_| {
+                let r: usize = rng.random_range(0..WORDS.len() * WORDS.len());
+                WORDS[r.isqrt()]
+            })
+            .collect();
+        (!nullable || i % 11 != 5).then_some(row)
+    });
+    VarBinArray::from_iter(rows, DType::Utf8(nullable.into()))
+}
+
+#[rstest]
+#[case::non_nullable(false)]
+#[case::nullable(true)]
+fn round_trips_and_serializes(#[case] nullable: bool) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = sentences(5_000, nullable).into_array();
+    let encoded = PivcoFsst::encode(&input, ByteOptions::pha(), &mut ctx)?.into_array();
+    assert_arrays_eq!(encoded.clone(), input.clone(), &mut ctx);
+    for index in [0, 17, 4_999] {
+        assert_eq!(
+            encoded.execute_scalar(index, &mut ctx)?,
+            input.execute_scalar(index, &mut ctx)?,
+            "scalar_at({index})"
+        );
+    }
+
+    let encoded = encoded.optimize_ctx(&*SESSION)?;
+    let array_ctx = ArrayContext::empty();
+    let buffers = encoded.serialize(&array_ctx, &SESSION, &SerializeOptions::default())?;
+    let mut concat = ByteBufferMut::empty();
+    for buffer in buffers {
+        concat.extend_from_slice(buffer.as_ref());
+    }
+    let decoded = SerializedArray::try_from(concat.freeze())?.decode(
+        encoded.dtype(),
+        encoded.len(),
+        &ReadContext::new(array_ctx.to_ids()),
+        &SESSION,
+    )?;
+    assert_arrays_eq!(decoded, input, &mut ctx);
+    Ok(())
+}

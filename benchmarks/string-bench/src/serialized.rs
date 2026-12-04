@@ -51,6 +51,7 @@ use vortex_btrblocks::schemes::integer::DeltaScheme;
 use vortex_btrblocks::schemes::string::FSSTScheme;
 use vortex_btrblocks::schemes::string::NullDominatedSparseScheme;
 use vortex_btrblocks::schemes::string::OnPairScheme;
+use vortex_btrblocks::schemes::string::PivcoFsstScheme;
 use vortex_btrblocks::schemes::string::PivcoStringScheme;
 use vortex_btrblocks::schemes::string::StringDictScheme;
 
@@ -72,6 +73,7 @@ fn default_string_scheme_ids() -> Vec<SchemeId> {
         FSSTScheme.id(),
         OnPairScheme::default().id(),
         PivcoStringScheme.id(),
+        PivcoFsstScheme.id(),
         NullDominatedSparseScheme.id(),
     ]
 }
@@ -87,6 +89,7 @@ impl Candidate {
             Self::OnPair(config) => Box::leak(Box::new(OnPairScheme::new(config.max_dict_bits))),
             Self::Fsst => &FSSTScheme,
             Self::Pivco => &PivcoStringScheme,
+            Self::PivcoFsst => &PivcoFsstScheme,
         }
     }
 }
@@ -301,7 +304,7 @@ async fn prepare_serialized_file(
     // PIVCO leaves arrays shorter than its minimum length, such as a short last row split,
     // uncompressed.
     let skipped_by_scheme = |array: &ArrayRef| {
-        matches!(candidate, Candidate::Pivco)
+        matches!(candidate, Candidate::Pivco | Candidate::PivcoFsst)
             && array.len() < PivcoStringScheme::MIN_LEN
             && array.is::<VarBinView>()
     };

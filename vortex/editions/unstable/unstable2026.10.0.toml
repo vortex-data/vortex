@@ -18,6 +18,7 @@ arrays = [
     "vortex.patched.float",
     "vortex.patched.integer",
     "vortex.pivco_bytes",
+    "vortex.pivco_fsst",
     "vortex.pivco_string",
     "vortex.pivco_tokens",
 ]
@@ -36,6 +37,7 @@ arrays = [
     "vortex.patched.float",
     "vortex.patched.integer",
     "vortex.pivco_bytes",
+    "vortex.pivco_fsst",
     "vortex.pivco_string",
     "vortex.pivco_tokens",
 ]

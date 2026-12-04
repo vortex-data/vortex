@@ -12245,6 +12245,7 @@ name = "vortex-pivco-bytes"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "fsst-rs",
  "num-traits",
  "pivco",
  "prost 0.14.6",
@@ -12253,6 +12254,7 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-fsst",
  "vortex-functions",
  "vortex-mask",
  "vortex-session",

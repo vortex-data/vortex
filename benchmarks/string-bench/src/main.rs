@@ -122,6 +122,7 @@ struct Args {
         StringEncoder::OnPair,
         StringEncoder::Fsst,
         StringEncoder::Pivco,
+        StringEncoder::PivcoFsst,
     ])]
     encoders: Vec<StringEncoder>,
     /// Output format: `table` for humans, `gh-json` for machine-readable JSONL.
@@ -193,6 +194,9 @@ async fn run(args: Args) -> Result<()> {
     }
     if args.encoders.contains(&StringEncoder::Pivco) {
         candidates.push(Candidate::Pivco);
+    }
+    if args.encoders.contains(&StringEncoder::PivcoFsst) {
+        candidates.push(Candidate::PivcoFsst);
     }
 
     let filter = args.columns.as_deref().map(Regex::new).transpose()?;

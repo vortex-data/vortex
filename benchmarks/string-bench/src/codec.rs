@@ -24,6 +24,7 @@ use vortex_fsst::fsst_compress;
 use vortex_fsst::fsst_train_compressor;
 use vortex_onpair::onpair_compress;
 use vortex_pivco_bytes::ByteOptions;
+use vortex_pivco_bytes::PivcoFsst;
 use vortex_pivco_bytes::PivcoString;
 
 use crate::Candidate;
@@ -48,6 +49,7 @@ impl Candidate {
                 let varbin = array.clone().execute::<VarBinViewArray>(ctx)?;
                 Ok(PivcoString::encode(&varbin, ByteOptions::pha(), ctx)?.into_array())
             }
+            Self::PivcoFsst => Ok(PivcoFsst::encode(array, ByteOptions::pha(), ctx)?.into_array()),
         }
     }
 }
@@ -205,6 +207,7 @@ mod tests {
             (Candidate::on_pair(16)?, "onpair-16"),
             (Candidate::Fsst, "fsst"),
             (Candidate::Pivco, "pivco"),
+            (Candidate::PivcoFsst, "pivco-fsst"),
         ] {
             let result = bench_column(&column, 1, 0, &candidate, true)?;
 

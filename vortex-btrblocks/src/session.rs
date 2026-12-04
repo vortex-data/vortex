@@ -98,6 +98,8 @@ impl Default for CompressionSession {
             &ONPAIR_SCHEME,
             // Only where the `unstable` edition permits `vortex.pivco_string`.
             &string::PivcoStringScheme,
+            // Only where the `unstable` edition permits `vortex.pivco_fsst`.
+            &string::PivcoFsstScheme,
             &string::NullDominatedSparseScheme,
             #[cfg(feature = "zstd")]
             &string::ZstdScheme,
