@@ -19,6 +19,7 @@ use crate::ArrayRef;
 use crate::IntoArray;
 use crate::arrays::BoolArray;
 use crate::arrays::ChunkedArray;
+use crate::arrays::ExtensionArray;
 use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::NullArray;
 use crate::arrays::Primitive;
@@ -207,7 +208,13 @@ fn random_array_chunk(
             .into_array())
         }
         DType::Union(variants, n) => random_union(u, variants, *n, chunk_len),
-        DType::Variant(_) | DType::Extension(..) => Err(IncorrectFormat),
+        DType::Extension(ext_dtype) => {
+            let storage = random_array_chunk(u, ext_dtype.storage_dtype(), chunk_len)?;
+            ExtensionArray::try_new(ext_dtype.clone(), storage)
+                .map(IntoArray::into_array)
+                .map_err(|_| IncorrectFormat)
+        }
+        DType::Variant(_) => Err(IncorrectFormat),
     }
 }
 
@@ -219,6 +226,7 @@ fn contains_union(dtype: &DType) -> bool {
         DType::Map(map, _) => {
             contains_union(&map.key_dtype()) || contains_union(&map.value_dtype())
         }
+        DType::Extension(ext_dtype) => contains_union(ext_dtype.storage_dtype()),
         _ => false,
     }
 }
