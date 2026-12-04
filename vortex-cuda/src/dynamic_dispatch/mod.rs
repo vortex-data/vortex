@@ -127,8 +127,8 @@ const LOOP_RANGES_MIN_INPUT_LEN: u64 = 64;
 
 /// The kernel and number of blocks for a plan producing `len` elements of `ptype`.
 ///
-/// Plans with large input stages use the `loop_ranges` kernel with one wave of resident blocks,
-/// so each block decodes its input stages once for several ranges.
+/// Plans with large input stages use a single wave of resident blocks so each block decodes
+/// its input stages once for several ranges.
 pub fn dispatch_kernel(
     ctx: &CudaExecutionCtx,
     ptype: PType,
@@ -138,12 +138,22 @@ pub fn dispatch_kernel(
 ) -> VortexResult<(CudaFunction, u32)> {
     let ranges = u32::try_from(len.div_ceil(ELEMENTS_PER_BLOCK as usize))?;
     let ptype = ptype.to_string();
-    if plan.input_stage_len < LOOP_RANGES_MIN_INPUT_LEN {
-        let function = ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype])?;
+    let use_resident_grid = plan.input_stage_len >= LOOP_RANGES_MIN_INPUT_LEN;
+    let has_delta = plan
+        .output_scalar_ops()
+        .iter()
+        .any(|op| op.op_code == ScalarOp_ScalarOpCode_DELTA);
+    let function = match (has_delta, use_resident_grid) {
+        (true, _) => ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype, "delta"])?,
+        (false, true) => {
+            ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype, "loop_ranges"])?
+        }
+        (false, false) => ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype])?,
+    };
+    if !use_resident_grid {
         return Ok((function, ranges));
     }
 
-    let function = ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype, "loop_ranges"])?;
     let blocks_per_multiprocessor = function
         .max_active_blocks_per_multiprocessor(BLOCK_SIZE, shared_mem_bytes)
         .map_err(|e| vortex_err!("dynamic dispatch occupancy: {e}"))?;
@@ -279,6 +289,30 @@ impl CudaDispatchPlan {
     fn header(&self) -> PlanHeader {
         // SAFETY: The plan starts with a `PlanHeader`, and `DispatchPlanParam` is 8-byte aligned.
         unsafe { *self.param.bytes.as_ptr().cast() }
+    }
+
+    /// Scalar ops of the output (last) stage, read directly from the packed plan bytes.
+    fn output_scalar_ops(&self) -> &[ScalarOp] {
+        let num_stages = self.num_stages();
+        let bytes = &self.param.bytes;
+        let mut cursor = size_of::<PlanHeader>();
+        for i in 0..num_stages {
+            // SAFETY: `PlanPacker` writes 8-byte-aligned `PlanHeader`, `PackedStage`, and
+            // `ScalarOp` records contiguously within `param.bytes`.
+            let stage = unsafe { &*bytes.as_ptr().add(cursor).cast::<PackedStage>() };
+            cursor += size_of::<PackedStage>();
+            let num_ops = usize::from(stage.num_scalar_ops);
+            if i + 1 == num_stages {
+                return unsafe {
+                    std::slice::from_raw_parts(
+                        bytes.as_ptr().add(cursor).cast::<ScalarOp>(),
+                        num_ops,
+                    )
+                };
+            }
+            cursor += num_ops * size_of::<ScalarOp>();
+        }
+        &[]
     }
 }
 
@@ -421,6 +455,17 @@ impl ScalarOp {
                 dict: ScalarParams_DictParams {
                     values_smem_byte_offset,
                 },
+            },
+        }
+    }
+
+    /// FastLanes delta decode: undo per-chunk delta encoding against `bases_ptr`.
+    pub fn delta(bases_ptr: u64, offset: u16, output_ptype: PTypeTag) -> Self {
+        Self {
+            op_code: ScalarOp_ScalarOpCode_DELTA,
+            output_ptype,
+            params: ScalarParams {
+                delta: ScalarParams_DeltaParams { bases_ptr, offset },
             },
         }
     }

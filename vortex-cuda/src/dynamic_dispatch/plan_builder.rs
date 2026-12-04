@@ -38,6 +38,9 @@ use vortex::encodings::alp::Exponents;
 use vortex::encodings::fastlanes::BitPacked;
 use vortex::encodings::fastlanes::BitPackedArrayExt;
 use vortex::encodings::fastlanes::BitWidthsView;
+use vortex::encodings::fastlanes::Delta;
+use vortex::encodings::fastlanes::DeltaArrayExt;
+use vortex::encodings::fastlanes::DeltaArraySlotsExt;
 use vortex::encodings::fastlanes::FoR;
 use vortex::encodings::fastlanes::FoRArrayExt;
 use vortex::encodings::fastlanes::FoRArraySlotsExt;
@@ -154,6 +157,7 @@ fn is_dyn_dispatch_compatible(array: &ArrayRef) -> bool {
         return is_dyn_dispatch_widen_compatible(array);
     }
     (id == FoR.id() && array.as_::<FoR>().references().is_global())
+        || id == Delta.id()
         || id == ZigZag.id()
         || id == Primitive.id()
         || id == Slice.id()
@@ -316,6 +320,11 @@ enum StageOp {
         dictionary: AlpRdDictionary,
         patches: Option<PlanPatches>,
     },
+    Delta {
+        bases_buffer_index: usize,
+        offset: u16,
+        output_ptype: PTypeTag,
+    },
 }
 
 impl From<ScalarOp> for StageOp {
@@ -331,7 +340,7 @@ impl StageOp {
         size_of::<ScalarOp>()
             + match self {
                 Self::AlpRd { .. } => size_of::<AlpRdDictionary>(),
-                Self::Ready(_) | Self::Alp { .. } => 0,
+                Self::Ready(_) | Self::Alp { .. } | Self::Delta { .. } => 0,
             }
     }
 
@@ -339,7 +348,9 @@ impl StageOp {
     fn output_ptype(&self) -> PTypeTag {
         match self {
             Self::Ready(op) => op.output_ptype,
-            Self::Alp { output_ptype, .. } | Self::AlpRd { output_ptype, .. } => *output_ptype,
+            Self::Alp { output_ptype, .. }
+            | Self::AlpRd { output_ptype, .. }
+            | Self::Delta { output_ptype, .. } => *output_ptype,
         }
     }
 
@@ -394,6 +405,11 @@ impl StageOp {
                     },
                 }
             }
+            Self::Delta {
+                bases_buffer_index,
+                offset,
+                output_ptype,
+            } => ScalarOp::delta(source_ptrs[bases_buffer_index], offset, output_ptype),
         };
         packer.push(&op);
         Ok(())
@@ -462,6 +478,13 @@ impl Stage {
                 .iter()
                 .map(StageOp::packed_bytes)
                 .sum::<usize>()
+    }
+
+    /// Returns `true` if this stage contains a `StageOp::Delta`.
+    fn has_delta(&self) -> bool {
+        self.scalar_ops
+            .iter()
+            .any(|op| matches!(op, StageOp::Delta { .. }))
     }
 
     /// Sub-chunk element offset for `BITUNPACK` sources, or `None` for other source ops.
@@ -648,6 +671,9 @@ impl FusedPlan {
 
         let len = array.len() as u32;
         let output = plan.walk(array.clone(), &mut pending_subtrees)?;
+        if plan.stages.iter().any(|(s, _, _)| s.has_delta()) {
+            vortex_bail!("Delta cannot be fused inside an input stage");
+        }
         plan.stages.push((output, plan.smem_byte_cursor, len));
 
         Ok((plan, pending_subtrees))
@@ -788,6 +814,8 @@ impl FusedPlan {
 
         if id == BitPacked.id() {
             self.walk_bitpacked(array)
+        } else if id == Delta.id() {
+            self.walk_delta(array, pending_subtrees)
         } else if id == FoR.id() {
             self.walk_for(array, pending_subtrees)
         } else if id == ZigZag.id() {
@@ -898,6 +926,50 @@ impl FusedPlan {
             self.push_source_buffer(prim.buffer_handle().clone()),
             ptype_to_tag(prim.ptype()),
         ))
+    }
+
+    /// Plans FastLanes delta decoding as a `StageOp::Delta` appended to its deltas pipeline.
+    fn walk_delta(
+        &mut self,
+        array: ArrayRef,
+        pending_subtrees: &mut Vec<ArrayRef>,
+    ) -> VortexResult<Stage> {
+        let delta = array.as_::<Delta>();
+        let delta_ptype = PType::try_from(delta.dtype())?;
+        if delta_ptype.byte_width() as u32 != self.output_elem_bytes {
+            vortex_bail!(
+                "Delta {delta_ptype} cannot be fused into a plan with a different output width"
+            );
+        }
+
+        let mut bases = delta.bases().clone();
+        if let Some(slice) = bases.as_opt::<Slice>()
+            && let Some(reduced) = PLAN_SESSION.kernels().reduce_parent(slice.child(), &bases, 0)?
+        {
+            bases = reduced;
+        }
+        let bases_buffer_index = match bases.as_opt::<Primitive>() {
+            Some(prim) => self.push_source_buffer(prim.buffer_handle().clone()),
+            None => {
+                let idx = self.source_buffers.len();
+                self.source_buffers.push(None);
+                pending_subtrees.push(bases);
+                idx
+            }
+        };
+
+        let pipeline = self.walk_child(delta.deltas().clone(), pending_subtrees)?;
+        if pipeline.has_delta() || pipeline.bitunpack_element_offset().unwrap_or(0) != 0 {
+            vortex_bail!(
+                "Delta deltas cannot be nested Delta or have a sub-chunk BITUNPACK offset"
+            );
+        }
+
+        Ok(pipeline.then(StageOp::Delta {
+            bases_buffer_index,
+            offset: u16::try_from(delta.offset())?,
+            output_ptype: ptype_to_tag(delta_ptype),
+        }))
     }
 
     fn walk_bitpacked(&mut self, array: ArrayRef) -> VortexResult<Stage> {
