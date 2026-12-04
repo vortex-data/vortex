@@ -504,7 +504,7 @@ logical_opt [
                                                                                         "name": "READ_VORTEX",
                                                                                         "children": [],
                                                                                         "extra_info": {
-                                                                                            "Filters": "vortex.list.contains([\"based-on-comic\", \"fight\", \"marvel-comics\", \"second-part\", \"sequel\", \"superhero\", \"tv-special\", \"violence\"], $.keyword, opts=sql_null_semantics)",
+                                                                                            "Filters": "vortex.in_list($.keyword, [\"based-on-comic\", \"fight\", \"marvel-comics\", \"second-part\", \"sequel\", \"superhero\", \"tv-special\", \"violence\"])",
                                                                                             "Function": "Vortex Scan",
                                                                                             "Estimated Cardinality": "268"
                                                                                         }
@@ -747,7 +747,7 @@ physical_plan [
                                                                                 "children": [],
                                                                                 "extra_info": {
                                                                                     "Function": "Vortex Scan",
-                                                                                    "Filters": "vortex.list.contains([\"based-on-comic\", \"fight\", \"marvel-comics\", \"second-part\", \"sequel\", \"superhero\", \"tv-special\", \"violence\"], $.keyword, opts=sql_null_semantics)",
+                                                                                    "Filters": "vortex.in_list($.keyword, [\"based-on-comic\", \"fight\", \"marvel-comics\", \"second-part\", \"sequel\", \"superhero\", \"tv-special\", \"violence\"])",
                                                                                     "Projections": "id",
                                                                                     "Estimated Cardinality": "268"
                                                                                 }

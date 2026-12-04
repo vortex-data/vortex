@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import functools
 import io
 import json
 import operator
@@ -433,14 +432,13 @@ def _is_in(needle: ve.Expr, members: dict[str, Any], *, nulls_equal: bool) -> ve
     members_expr = ve.literal(dtype, values.to_pylist())
 
     # Polars makes -0.0 equal to +0.0 and makes all NaNs equal, as in its comparisons.
-    if pa.types.is_floating(values.type):
-        contains = functools.partial(_expr.list_contains, float_order="canonical")
-    else:
-        contains = ve.list_contains
+    float_order = "canonical" if pa.types.is_floating(values.type) else "total_order"
 
     if nulls_equal:
-        return ve.fill_null(contains(members_expr, needle), has_null)
-    return contains(members_expr, needle, sql_null_semantics=not has_null)
+        return ve.fill_null(_expr.list_contains(members_expr, needle, float_order=float_order), has_null)
+    if has_null:
+        return _expr.list_contains(members_expr, needle, float_order=float_order)
+    return _expr.in_list(needle, members_expr, float_order=float_order)
 
 
 def _literal_list(expr: dict[str, Any]) -> pa.Array[pa.Scalar[Any]]:

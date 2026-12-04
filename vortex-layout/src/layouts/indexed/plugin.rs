@@ -18,7 +18,6 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
-use vortex_utils::retained_size::ProjectRetainedSize;
 use vortex_utils::retained_size::RetainedSize;
 
 use super::IndexId;
@@ -128,12 +127,7 @@ impl IndexedMetadata {
                 .as_ref()
                 .and_then(|dtype| DType::from_proto(dtype, session).ok())
             {
-                let dtype_bytes = {
-                    let mut dtype_size = RetainedSize::new();
-                    dtype.visit_retained(&mut dtype_size);
-                    dtype_size.total_bytes()
-                };
-                local.add_bytes(dtype_bytes);
+                local.add_bytes(dtype.projected_retained_bytes());
             }
             if spec.partition_len.is_some() {
                 local.add_bytes(

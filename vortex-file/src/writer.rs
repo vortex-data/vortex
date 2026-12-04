@@ -262,6 +262,18 @@ impl VortexWriteOptions {
         validate_metadata_segments(&self.metadata)
     }
 
+    /// Check that the enabled editions permit every extension dtype nested in `dtype`.
+    ///
+    /// [`Self::write`] performs the same check before it writes any bytes, but callers that open or
+    /// truncate the sink first can use this to reject the write before touching it. Does nothing
+    /// when edition enforcement is disabled.
+    pub fn validate_dtype(&self, dtype: &DType) -> VortexResult<()> {
+        if self.disable_editions {
+            return Ok(());
+        }
+        validate_dtype_editions(&self.session, dtype)
+    }
+
     /// Returns a handle that adds metadata segments while the write runs.
     ///
     /// The write reads the handle after the input stream ends, immediately before the footer.

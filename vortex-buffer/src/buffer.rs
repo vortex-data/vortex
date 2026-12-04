@@ -401,6 +401,15 @@ impl<T> Buffer<T> {
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.length) }
     }
 
+    /// Return mutable slice if this buffer is unique owner of its allocation
+    pub fn try_as_mut_slice(&mut self) -> Option<&mut [T]> {
+        let Some(backing) = self.backing.as_mut() else {
+            return Some(&mut []);
+        };
+        let owned = matches!(Arc::get_mut(backing)?, BufferBacking::Owned(_));
+        owned.then(|| unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.length) })
+    }
+
     /// Return a view over the buffer as an opaque byte slice.
     #[allow(clippy::inline_always)]
     #[inline(always)]
@@ -1038,6 +1047,20 @@ mod test {
     use crate::ByteBuffer;
     use crate::assert_panics_with;
     use crate::buffer;
+
+    #[test]
+    fn try_as_mut_slice() {
+        let mut unique = buffer![1i32, 2, 3];
+        unique.try_as_mut_slice().unwrap()[1] = 20;
+        assert_eq!(unique.as_slice(), &[1, 20, 3]);
+
+        let alias = unique.clone();
+        assert!(unique.try_as_mut_slice().is_none());
+        drop(alias);
+
+        let mut foreign = ByteBuffer::from(Bytes::from_static(b"abc"));
+        assert!(foreign.try_as_mut_slice().is_none());
+    }
 
     #[test]
     fn align() {

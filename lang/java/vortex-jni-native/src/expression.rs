@@ -54,9 +54,10 @@ use vortex::expr::between;
 use vortex::expr::binary;
 use vortex::expr::compare_with_mode;
 use vortex::expr::get_item;
+use vortex::expr::in_list_with_mode;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
-use vortex::expr::list_contains_opts;
+use vortex::expr::list_contains_with_mode;
 use vortex::expr::lit;
 use vortex::expr::mask;
 use vortex::expr::merge_opts;
@@ -73,7 +74,6 @@ use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
-use vortex::functions::list_contains::ListContainsOptions;
 use vortex::functions::merge::DuplicateHandling;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scalar::DecimalValue;
@@ -493,10 +493,6 @@ fn strict_from_bool(value: jboolean) -> StrictComparison {
 /// ignoring nullability. With a list literal on the left and a column on the right this is a
 /// set-membership (`IN`) test that a constant-set kernel answers in one pass over the column.
 ///
-/// `sql_null_semantics` selects how a null list element behaves: off, it never matches and a
-/// non-matching needle is `false`; on, it is SQL's unknown value and a non-matching needle is
-/// `null`, so `NOT IN` never admits it.
-///
 /// `float_order` selects how the needle and the elements compare floats, as for `compare`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeExpression_listContains(
@@ -504,7 +500,6 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_listContains(
     _class: JClass,
     list: jlong,
     needle: jlong,
-    sql_null_semantics: jboolean,
     float_order: jbyte,
 ) -> jlong {
     try_or_throw(&mut env, |_| {
@@ -512,14 +507,31 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_listContains(
         let list = unsafe { expr_ref(list) }?.clone();
         let needle = unsafe { expr_ref(needle) }?.clone();
 
-        Ok(into_raw(list_contains_opts(
+        Ok(into_raw(list_contains_with_mode(
             list,
             needle,
-            ListContainsOptions {
-                sql_null_semantics,
-                compare_mode,
-            },
+            compare_mode,
         )))
+    })
+}
+
+/// Builds a SQL `value IN (list)` expression with three-valued null semantics.
+///
+/// `float_order` selects how `value` and the elements compare floats, as for `compare`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_vortex_jni_NativeExpression_inList(
+    mut env: EnvUnowned,
+    _class: JClass,
+    value: jlong,
+    list: jlong,
+    float_order: jbyte,
+) -> jlong {
+    try_or_throw(&mut env, |_| {
+        let compare_mode = parse_compare_mode(float_order)?;
+        let value = unsafe { expr_ref(value) }?.clone();
+        let list = unsafe { expr_ref(list) }?.clone();
+
+        Ok(into_raw(in_list_with_mode(value, list, compare_mode)))
     })
 }
 

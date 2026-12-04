@@ -342,7 +342,7 @@ logical_opt [
                                         "extra_info": {
                                             "Filters": [
                                                 "is_not_null($.keyword)",
-                                                "vortex.list.contains([\"blood\", \"murder\", \"murder-in-title\", \"violence\"], $.keyword, opts=sql_null_semantics)"
+                                                "vortex.in_list($.keyword, [\"blood\", \"murder\", \"murder-in-title\", \"violence\"])"
                                             ],
                                             "Function": "Vortex Scan",
                                             "Estimated Cardinality": "268"
@@ -458,7 +458,7 @@ physical_plan [
                                     "Function": "Vortex Scan",
                                     "Filters": [
                                         "is_not_null($.keyword)",
-                                        "vortex.list.contains([\"blood\", \"murder\", \"murder-in-title\", \"violence\"], $.keyword, opts=sql_null_semantics)"
+                                        "vortex.in_list($.keyword, [\"blood\", \"murder\", \"murder-in-title\", \"violence\"])"
                                     ],
                                     "Projections": "id",
                                     "Estimated Cardinality": "268"

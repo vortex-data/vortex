@@ -508,7 +508,7 @@ logical_opt [
                                         "children": [],
                                         "extra_info": {
                                             "Filters": [
-                                                "vortex.list.contains([\"cast\", \"crew\"], $.kind, opts=sql_null_semantics)",
+                                                "vortex.in_list($.kind, [\"cast\", \"crew\"])",
                                                 "($.id <= 1i32)"
                                             ],
                                             "Function": "Vortex Scan",
@@ -535,7 +535,7 @@ logical_opt [
                                                         "children": [],
                                                         "extra_info": {
                                                             "Filters": [
-                                                                "vortex.list.contains([\"(head writer)\", \"(story editor)\", \"(story)\", \"(writer)\", \"(written by)\"], $.note, opts=sql_null_semantics)",
+                                                                "vortex.in_list($.note, [\"(head writer)\", \"(story editor)\", \"(story)\", \"(writer)\", \"(written by)\"])",
                                                                 "($.movie_id <= 119157i32)",
                                                                 "($.person_id <= 45126i32)"
                                                             ],
@@ -601,7 +601,7 @@ logical_opt [
                                                                                         "name": "READ_VORTEX",
                                                                                         "children": [],
                                                                                         "extra_info": {
-                                                                                            "Filters": "vortex.list.contains([\"blood\", \"death\", \"female-nudity\", \"gore\", \"hospital\", \"murder\", \"violence\"], $.keyword, opts=sql_null_semantics)",
+                                                                                            "Filters": "vortex.in_list($.keyword, [\"blood\", \"death\", \"female-nudity\", \"gore\", \"hospital\", \"murder\", \"violence\"])",
                                                                                             "Function": "Vortex Scan",
                                                                                             "Estimated Cardinality": "268"
                                                                                         }
@@ -736,7 +736,7 @@ physical_plan [
                                         "extra_info": {
                                             "Function": "Vortex Scan",
                                             "Filters": [
-                                                "vortex.list.contains([\"cast\", \"crew\"], $.kind, opts=sql_null_semantics)",
+                                                "vortex.in_list($.kind, [\"cast\", \"crew\"])",
                                                 "($.id <= 1i32)"
                                             ],
                                             "Projections": "id",
@@ -768,7 +768,7 @@ physical_plan [
                                                         "extra_info": {
                                                             "Function": "Vortex Scan",
                                                             "Filters": [
-                                                                "vortex.list.contains([\"(head writer)\", \"(story editor)\", \"(story)\", \"(writer)\", \"(written by)\"], $.note, opts=sql_null_semantics)",
+                                                                "vortex.in_list($.note, [\"(head writer)\", \"(story editor)\", \"(story)\", \"(writer)\", \"(written by)\"])",
                                                                 "($.movie_id <= 119157i32)",
                                                                 "($.person_id <= 45126i32)"
                                                             ],
@@ -819,7 +819,7 @@ physical_plan [
                                                                                 "children": [],
                                                                                 "extra_info": {
                                                                                     "Function": "Vortex Scan",
-                                                                                    "Filters": "vortex.list.contains([\"blood\", \"death\", \"female-nudity\", \"gore\", \"hospital\", \"murder\", \"violence\"], $.keyword, opts=sql_null_semantics)",
+                                                                                    "Filters": "vortex.in_list($.keyword, [\"blood\", \"death\", \"female-nudity\", \"gore\", \"hospital\", \"murder\", \"violence\"])",
                                                                                     "Projections": "id",
                                                                                     "Estimated Cardinality": "268"
                                                                                 }

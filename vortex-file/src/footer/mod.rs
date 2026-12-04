@@ -231,32 +231,29 @@ impl Footer {
         self
     }
 
-    /// Estimates retained heap bytes reachable from this footer.
+    /// Estimates this footer's retained bytes, including its inline size and lazy descendants.
     ///
-    /// Malformed metadata and opaque custom-layout state are omitted. Buffers use the longest
-    /// visible slice at each start address, not allocator capacity.
+    /// The first estimate is memoized. Lazy metadata projections can recount shared allocations.
+    /// Malformed metadata and opaque custom-layout state are omitted.
     pub fn projected_retained_bytes(&self) -> usize {
-        if let Some(bytes) = self.projected_retained_bytes.get() {
-            return *bytes;
-        }
-
-        let mut size = RetainedSize::new();
-        size.add_bytes(size_of::<Self>());
-        visit_layout_retained(&self.root_layout, &mut size);
-        self.array_read_ctx.visit_retained(&mut size);
-        if let Some(statistics) = &self.statistics {
-            statistics.visit_retained(&mut size);
-        }
-        size.visit_arc(&self.segments, |_, _| {});
-        size.visit_arc(&self.metadata, |metadata, size| {
-            for (key, _) in metadata.iter() {
-                size.add_bytes(key.capacity());
+        *self.projected_retained_bytes.get_or_init(|| {
+            let mut size = RetainedSize::new();
+            size.add_bytes(size_of::<Self>());
+            visit_layout_retained(&self.root_layout, &mut size);
+            self.array_read_ctx.visit_retained(&mut size);
+            if let Some(statistics) = &self.statistics {
+                statistics.visit_retained(&mut size);
             }
-        });
-        size.visit_arc(&self.segments_with_metadata, |_, _| {});
-        size.visit_arc(&self.projected_retained_bytes, |_, _| {});
-        let bytes = size.total_bytes();
-        *self.projected_retained_bytes.get_or_init(|| bytes)
+            size.visit_arc(&self.segments, |_, _| {});
+            size.visit_arc(&self.metadata, |metadata, size| {
+                for (key, _) in metadata {
+                    size.add_bytes(key.capacity());
+                }
+            });
+            size.visit_arc(&self.segments_with_metadata, |_, _| {});
+            size.visit_arc(&self.projected_retained_bytes, |_, _| {});
+            size.total_bytes()
+        })
     }
 
     pub(crate) fn segment_specs_with_metadata(&self) -> Arc<[SegmentSpec]> {

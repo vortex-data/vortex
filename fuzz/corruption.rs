@@ -16,9 +16,6 @@ use rand::rngs::Xoshiro256PlusPlus;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
-use vortex_array::arrays::arbitrary::ArbitraryArray;
-use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
-use vortex_array::arrays::arbitrary::ArbitraryWith;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_file::EOF_SIZE;
@@ -29,6 +26,7 @@ use vortex_file::flatbuffers::footer as fb;
 use crate::FUZZ_FILE_ARRAY_MAX_LEN;
 use crate::RUNTIME;
 use crate::SESSION;
+use crate::array::arbitrary_array;
 use crate::file::WriteSettings;
 use crate::file::has_duplicate_field_names;
 use crate::file::report_on_panic;
@@ -141,11 +139,7 @@ impl fmt::Debug for FuzzFileCorruption {
 
 impl<'a> Arbitrary<'a> for FuzzFileCorruption {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let config = ArbitraryArrayConfig {
-            dtype: None,
-            len: 0..=FUZZ_FILE_ARRAY_MAX_LEN,
-        };
-        let array = ArbitraryArray::arbitrary_with_config(u, &config)?.0;
+        let array = arbitrary_array(u, 0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
         Ok(Self {
             array,
             seed: u.arbitrary()?,
