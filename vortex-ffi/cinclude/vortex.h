@@ -740,6 +740,8 @@ const vx_array *vx_array_new_bool(const vx_bool_view *view, const vx_validity *v
  * `nullable` controls the top-level nullability of the resulting array's dtype. For an Arrow
  * record batch (which has no top-level validity) pass `false`.
  *
+ * Plain FixedSizeBinary fields are not supported, including inside nested arrays.
+ *
  * On error, returns NULL and sets `error_out`.
  *
  * Example:
@@ -1016,6 +1018,8 @@ int vx_dtype_to_arrow_schema(const vx_session *session,
  * *consumed*: its `release` callback is invoked by this function and the caller must not use or
  * release it afterwards. The returned dtype is a non-nullable struct, mirroring how Arrow record
  * batches map to Vortex arrays.
+ *
+ * Plain FixedSizeBinary fields are not supported, including inside nested fields.
  *
  * On error, returns NULL and sets `err`.
  */
