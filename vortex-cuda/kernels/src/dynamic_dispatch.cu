@@ -52,6 +52,7 @@
 
 #include <assert.h>
 #include <cuda.h>
+#include <cuda/std/optional>
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <thrust/binary_search.h>
@@ -664,10 +665,11 @@ __device__ void execute_output_stage(T *__restrict output,
     scatter_scalar_patches<T>(stage, output, block_start, block_len);
 }
 
-/// Maps a natural-order position `o` in `[0, FL_CHUNK)` to its index in the FastLanes transposed
-/// layout. `FL_ORDER` is its own inverse, so iterating over `o` keeps global stores coalesced.
-__device__ inline uint32_t fl_untranspose_index(uint32_t o) {
-    return (o % 8) * 128 + FL_ORDER[(o / 8) % 8] * 16 + o / 64;
+/// Maps an output index `output_idx` in `[0, FL_CHUNK)` to its index in the FastLanes transposed
+/// layout. `FL_ORDER` is its own inverse, so iterating in output order keeps global stores
+/// coalesced.
+__device__ inline uint32_t fl_untranspose_index(uint32_t output_idx) {
+    return (output_idx % 8) * 128 + FL_ORDER[(output_idx / 8) % 8] * 16 + output_idx / 64;
 }
 
 /// Undo FastLanes delta in place for one 1024-element chunk staged in shared memory.
@@ -779,14 +781,14 @@ __device__ inline T *decode_stage_to_smem(const Stage &stage,
     return smem_out;
 }
 
-/// Returns the index of `ScalarOp::DELTA` in `stage.scalar_ops`, or `-1` if absent.
-__device__ inline int find_delta_op(const Stage &stage) {
+/// Returns the index of `ScalarOp::DELTA` in `stage.scalar_ops`, or `nullopt` if absent.
+__device__ inline cuda::std::optional<uint8_t> find_delta_op(const Stage &stage) {
     for (uint8_t i = 0; i < stage.num_scalar_ops; ++i) {
         if (stage.scalar_ops[i].op_code == ScalarOp::DELTA) {
             return i;
         }
     }
-    return -1;
+    return cuda::std::nullopt;
 }
 
 /// Execute a stage containing `ScalarOp::DELTA` at `delta_idx`: decodes each 1024-element chunk
@@ -809,10 +811,10 @@ __device__ void execute_delta_stage(T *__restrict dst,
     pre_stage.num_scalar_ops = delta_idx;
 
     for (uint32_t elem_idx = 0; elem_idx < range_len;) {
-        const uint64_t natural_pos = range_start + elem_idx + delta.offset;
-        const uint32_t smem_align = static_cast<uint32_t>(natural_pos % FL_CHUNK);
+        const uint64_t physical_pos = range_start + elem_idx + delta.offset;
+        const uint32_t smem_align = static_cast<uint32_t>(physical_pos % FL_CHUNK);
         const uint32_t chunk_len = min(FL_CHUNK - smem_align, range_len - elem_idx);
-        const uint64_t chunk = natural_pos / FL_CHUNK;
+        const uint64_t chunk = physical_pos / FL_CHUNK;
 
         decode_stage_to_smem<T>(pre_stage, scratch, chunk * FL_CHUNK, FL_CHUNK, smem);
         undelta_chunk_inplace<T>(scratch, bases + chunk * FL_LANES<T>);
@@ -903,11 +905,10 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
     for (uint8_t i = 0; i < last; ++i) {
         Stage input_stage = parse_stage(cursor);
         if constexpr (DELTA_MODE == DeltaMode::Enabled) {
-            const int delta_idx = find_delta_op(input_stage);
-            if (delta_idx >= 0) {
+            if (const auto delta_idx = find_delta_op(input_stage)) {
                 execute_delta_stage<T, false>(reinterpret_cast<T *>(smem + input_stage.smem_byte_offset),
                                               input_stage,
-                                              static_cast<uint8_t>(delta_idx),
+                                              *delta_idx,
                                               reinterpret_cast<T *>(smem + scratch_byte_offset),
                                               smem,
                                               0,
@@ -919,15 +920,16 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
     }
 
     Stage output_stage = parse_stage(cursor);
-    const int output_delta_idx = (DELTA_MODE == DeltaMode::Enabled) ? find_delta_op(output_stage) : -1;
+    const cuda::std::optional<uint8_t> output_delta_idx =
+        (DELTA_MODE == DeltaMode::Enabled) ? find_delta_op(output_stage) : cuda::std::nullopt;
     auto run_range = [&](uint64_t block_start) {
         const uint64_t block_end = min(block_start + ELEMENTS_PER_BLOCK, array_len);
         const uint32_t block_len = static_cast<uint32_t>(block_end - block_start);
         if constexpr (DELTA_MODE == DeltaMode::Enabled) {
-            if (output_delta_idx >= 0) {
+            if (output_delta_idx) {
                 execute_delta_stage<T, true>(output,
                                              output_stage,
-                                             static_cast<uint8_t>(output_delta_idx),
+                                             *output_delta_idx,
                                              reinterpret_cast<T *>(smem + output_stage.smem_byte_offset),
                                              smem,
                                              block_start,
