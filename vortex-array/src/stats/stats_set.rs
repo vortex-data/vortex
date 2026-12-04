@@ -14,7 +14,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
-use crate::aggregate_fn::fns::min_max::has_nan_values;
 use crate::dtype::DType;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
@@ -614,6 +613,13 @@ impl MutTypedStatsSetRef<'_, '_> {
         } else {
             self.set(stat, merged);
         }
+    }
+}
+
+fn has_nan_values(dtype: &DType) -> bool {
+    match dtype {
+        DType::Extension(ext_dtype) => has_nan_values(ext_dtype.storage_dtype()),
+        _ => dtype.is_float(),
     }
 }
 
