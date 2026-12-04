@@ -52,7 +52,8 @@ impl CachedFile {
         let footer_bytes = self.footer.projected_retained_bytes();
         let metadata_bytes = self.metadata.as_deref().map_or(0, metadata_size);
 
-        u32::try_from((footer_bytes + metadata_bytes) / 1024).unwrap_or(u32::MAX)
+        u32::try_from(footer_bytes.saturating_add(metadata_bytes).div_ceil(1024))
+            .unwrap_or(u32::MAX)
     }
 }
 
@@ -137,3 +138,33 @@ pub(super) trait MultiFileSessionExt: SessionExt {
 }
 
 impl<S: SessionExt> MultiFileSessionExt for S {}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vortex_array::dtype::DType;
+    use vortex_layout::layouts::flat::FlatLayout;
+    use vortex_layout::segments::SegmentId;
+    use vortex_session::registry::ReadContext;
+
+    use super::CachedFile;
+    use super::Footer;
+
+    #[test]
+    fn tiny_footer_has_nonzero_cache_weight() {
+        let layout =
+            FlatLayout::new(0, DType::Null, SegmentId::from(0), ReadContext::new([])).into_layout();
+        let footer = Footer::new(layout, Arc::from([]), None, ReadContext::new([]));
+        assert!(footer.projected_retained_bytes() < 1024);
+
+        assert_eq!(
+            CachedFile {
+                footer,
+                metadata: None,
+            }
+            .weight(),
+            1
+        );
+    }
+}
