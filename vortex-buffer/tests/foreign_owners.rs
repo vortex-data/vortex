@@ -7,6 +7,8 @@
 mod tests {
     use std::sync::Arc;
     use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     use vortex_buffer::Buffer;
     use vortex_buffer::BufferMut;
@@ -164,5 +166,50 @@ mod tests {
         drop(buffer);
         assert_eq!(record.get().cloned(), Some(vec![1, 2, 3, 4]));
         Ok(())
+    }
+
+    #[test]
+    fn empty_owners_are_released_immediately() {
+        let (ro_owner, ro_record) = Recorder::new(vec![]);
+        let ro_buf = Buffer::from_owner(ro_owner);
+        assert!(ro_buf.is_empty());
+        assert_eq!(ro_record.get().cloned(), Some(vec![]));
+
+        let (rw_owner, rw_record) = Recorder::new(vec![]);
+        let rw_buf = BufferMut::from_owner(rw_owner);
+        assert!(rw_buf.is_empty());
+        assert_eq!(rw_record.get().cloned(), Some(vec![]));
+    }
+
+    #[test]
+    fn panicking_owner_view_still_drops_owner() {
+        struct PanickingOwner {
+            armed: AtomicBool,
+            dropped: Arc<OnceLock<()>>,
+        }
+
+        impl AsRef<[u8]> for PanickingOwner {
+            fn as_ref(&self) -> &[u8] {
+                assert!(!self.armed.swap(true, Ordering::Relaxed), "boom");
+                &[1]
+            }
+        }
+
+        impl Drop for PanickingOwner {
+            fn drop(&mut self) {
+                let _ = self.dropped.set(());
+            }
+        }
+
+        let dropped = Arc::new(OnceLock::new());
+        let owner = PanickingOwner {
+            armed: AtomicBool::new(false),
+            dropped: Arc::clone(&dropped),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(Buffer::from_owner(owner));
+        }));
+        assert!(result.is_err());
+        assert!(dropped.get().is_some(), "owner must be dropped on unwind");
     }
 }

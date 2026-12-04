@@ -753,9 +753,6 @@ impl TryFrom<ByteBuffer> for SerializedArray {
             vortex_bail!("SerializedArray buffer is too short");
         }
 
-        // We align each buffer individually, so we remove alignment requirements on the buffer.
-        let value = value.aligned(Alignment::none());
-
         let fb_length = u32::try_from_le_bytes(&value.as_slice()[value.len() - 4..])? as usize;
         if value.len() < 4 + fb_length {
             vortex_bail!("SerializedArray buffer is too short for flatbuffer");
@@ -1067,7 +1064,7 @@ mod tests {
         for buf in serialized {
             concat.extend_from_slice(buf.as_ref());
         }
-        let value = concat.freeze().aligned(Alignment::none());
+        let value = concat.freeze();
 
         // Split the blob into the trailing flatbuffer and the leading data segment, mirroring
         // `SerializedArray::try_from`.

@@ -104,4 +104,24 @@ mod tests {
         assert!(values.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn empty_vec_and_non_pow2_types_stay_returnable_after_growth() -> VortexResult<()> {
+        let mut from_empty = BufferMut::from(Vec::<u32>::new());
+        from_empty.extend(0..100);
+        let expected_cap = from_empty.capacity();
+        let values = from_empty
+            .try_into_vec()
+            .map_err(|_| vortex_err!("empty Vec grown in BufferMut must hand back its memory"))?;
+        assert_eq!(values.capacity(), expected_cap);
+        assert_eq!(values, (0..100).collect::<Vec<_>>());
+
+        let mut odd = BufferMut::from(vec![[1u8, 2, 3]]);
+        odd.push([4, 5, 6]);
+        let values = odd
+            .try_into_vec()
+            .map_err(|_| vortex_err!("non-power-of-two Vec grown in BufferMut must stay valid"))?;
+        assert_eq!(values, vec![[1, 2, 3], [4, 5, 6]]);
+        Ok(())
+    }
 }

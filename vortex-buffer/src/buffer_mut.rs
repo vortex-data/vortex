@@ -120,31 +120,49 @@ impl<T> BufferMut<T> {
         preferred_alignment: Option<Alignment>,
         allocator: BufferAllocatorRef,
     ) -> Self {
+        Self::allocate_aligned(capacity, alignment, preferred_alignment, allocator, false)
+    }
+
+    fn allocate_aligned(
+        count: usize,
+        alignment: Alignment,
+        preferred_alignment: Option<Alignment>,
+        allocator: BufferAllocatorRef,
+        zeroed: bool,
+    ) -> Self {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
+        if !alignment.is_aligned_to(Alignment::of::<T>()) {
+            misaligned_scalar_type(alignment, Alignment::of::<T>());
+        }
         let actual = max(
             alignment,
             preferred_alignment.unwrap_or(Alignment::of::<u8>()),
         );
-
-        if !alignment.is_aligned_to(Alignment::of::<T>()) {
-            misaligned_scalar_type(alignment, Alignment::of::<T>());
-        }
-
-        let size = capacity
+        let size = count
             .checked_mul(size_of::<T>())
             .vortex_expect("buffer capacity overflow");
-        let layout = if size == 0 {
-            Layout::from_size_align(0, actual.as_usize())
-                .unwrap_or_else(|_| vortex_panic!("invalid empty buffer alignment"))
+        if size == 0 {
+            let allocation = Allocation::empty(actual, allocator);
+            return Self {
+                ptr: allocation.ptr().cast(),
+                allocation,
+                length: 0,
+                capacity: 0,
+                alignment,
+                _marker: Default::default(),
+            };
+        }
+
+        let allocation_size = size
+            .checked_add(actual.as_usize() - 1)
+            .vortex_expect("buffer capacity overflow");
+        let layout = Layout::from_size_align(allocation_size, 1)
+            .unwrap_or_else(|_| vortex_panic!("buffer capacity exceeds maximum allocation size"));
+        let allocation = if zeroed {
+            Allocation::allocate_zeroed(layout, allocator)
         } else {
-            let allocation_size = size
-                .checked_add(actual.as_usize())
-                .vortex_expect("buffer capacity overflow");
-            Layout::from_size_align(allocation_size, 1).unwrap_or_else(|_| {
-                vortex_panic!("buffer capacity exceeds maximum allocation size")
-            })
+            Allocation::allocate(layout, allocator)
         };
-        let allocation = Allocation::allocate(layout, allocator);
         let offset = allocation.ptr().as_ptr().align_offset(actual.as_usize());
         // SAFETY: the allocation includes enough padding to reach this aligned pointer.
         let ptr = unsafe { allocation.ptr().add(offset).cast() };
@@ -152,7 +170,7 @@ impl<T> BufferMut<T> {
         Self {
             allocation,
             ptr,
-            length: 0,
+            length: if zeroed { count } else { 0 },
             capacity,
             alignment,
             _marker: Default::default(),
@@ -217,41 +235,7 @@ impl<T> BufferMut<T> {
         preferred_alignment: Option<Alignment>,
         allocator: BufferAllocatorRef,
     ) -> Self {
-        const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
-        if !alignment.is_aligned_to(Alignment::of::<T>()) {
-            misaligned_scalar_type(alignment, Alignment::of::<T>());
-        }
-        let preferred_alignment = preferred_alignment.unwrap_or(Alignment::of::<u8>());
-        let actual_alignment = max(preferred_alignment, alignment);
-        let size = len
-            .checked_mul(size_of::<T>())
-            .vortex_expect("buffer length overflow");
-        let layout = if size == 0 {
-            Layout::from_size_align(0, actual_alignment.as_usize())
-                .unwrap_or_else(|_| vortex_panic!("invalid empty buffer alignment"))
-        } else {
-            let allocation_size = size
-                .checked_add(actual_alignment.as_usize())
-                .vortex_expect("buffer length overflow");
-            Layout::from_size_align(allocation_size, 1)
-                .unwrap_or_else(|_| vortex_panic!("buffer length exceeds maximum allocation size"))
-        };
-        let allocation = Allocation::allocate_zeroed(layout, allocator);
-        let offset = allocation
-            .ptr()
-            .as_ptr()
-            .align_offset(actual_alignment.as_usize());
-        // SAFETY: the allocation includes enough padding to reach this aligned pointer.
-        let ptr = unsafe { allocation.ptr().add(offset).cast() };
-        let capacity = (allocation.size() - offset) / size_of::<T>();
-        Self {
-            allocation,
-            ptr,
-            length: len,
-            capacity,
-            alignment,
-            _marker: Default::default(),
-        }
+        Self::allocate_aligned(len, alignment, preferred_alignment, allocator, true)
     }
 
     /// Create a new empty `BufferMut` with the provided alignment.
@@ -525,11 +509,7 @@ impl<T> BufferMut<T> {
         // A block aligned to the buffer's alignment keeps the data aligned at the same offset
         // wherever the allocator moves it. A less aligned block needs padding to realign the data
         // afterwards.
-        let padding = if self.allocation.alignment() >= alignment {
-            0
-        } else {
-            alignment - 1
-        };
+        let padding = alignment.saturating_sub(self.allocation.alignment());
         let offset = self.ptr.cast::<u8>().addr().get() - self.allocation.ptr().addr().get();
 
         // Constructors place the data at an offset of up to the over-alignment, and a realignment
@@ -654,36 +634,32 @@ impl<T> BufferMut<T> {
             .length
             .checked_add(additional)
             .vortex_expect("buffer capacity overflow");
-        let required_bytes = required_capacity
+        let min_capacity = Alignment::DEFAULT_ALIGNMENT
+            .as_usize()
+            .div_ceil(size_of::<T>());
+        let new_capacity = required_capacity
+            .max(self.capacity.saturating_mul(2))
+            .max(min_capacity);
+        let new_capacity_bytes = new_capacity
             .checked_mul(size_of::<T>())
             .vortex_expect("buffer capacity overflow");
-        let capacity_bytes = self
-            .capacity
-            .checked_mul(size_of::<T>())
-            .vortex_expect("buffer capacity overflow");
-        let new_capacity_bytes = required_bytes
-            .max(capacity_bytes.saturating_mul(2))
-            .max(Alignment::DEFAULT_ALIGNMENT.as_usize());
 
-        // Reserve space before the data so its pointer can satisfy the buffer's alignment.
+        // Reserve space before the data when the allocation's alignment is below the buffer's.
         let data_alignment = self.alignment.as_usize();
+        let allocation_alignment = self.allocation.alignment();
+        let padding = data_alignment.saturating_sub(allocation_alignment);
         let new_allocation_bytes = new_capacity_bytes
-            .checked_add(data_alignment)
+            .checked_add(padding)
             .vortex_expect("buffer capacity overflow");
-        let allocation_alignment = if self.allocation.size() == 0 {
-            1
-        } else {
-            self.allocation.alignment()
-        };
         let new_layout = Layout::from_size_align(new_allocation_bytes, allocation_alignment)
             .unwrap_or_else(|_| vortex_panic!("buffer capacity exceeds maximum allocation size"));
         let initialized_bytes = self.length * size_of::<T>();
 
-        // The default global allocator (`is_statically_allocated`) uses allocate-and-copy. Custom
-        // allocators must also allocate and copy when the new layout is smaller, because
-        // `Allocator::grow` forbids shrinking.
-        let needs_new_allocation = self.allocation.allocator().is_statically_allocated()
-            || new_layout.size() < self.allocation.size();
+        // Adopted owners and the global allocator allocate-and-copy. Custom allocators must also
+        // allocate and copy when the new layout is smaller, because `Allocator::grow` forbids
+        // shrinking.
+        let needs_new_allocation =
+            !self.allocation.can_grow_in_place() || new_layout.size() < self.allocation.size();
 
         let data_offset = if needs_new_allocation {
             let new_allocation =
@@ -728,7 +704,7 @@ impl<T> BufferMut<T> {
         // SAFETY: data_offset satisfies the required alignment and leaves new_capacity_bytes
         // available within the allocation.
         self.ptr = unsafe { self.allocation.ptr().add(data_offset).cast() };
-        self.capacity = new_capacity_bytes / size_of::<T>();
+        self.capacity = new_capacity;
     }
 
     /// Returns the spare capacity of the buffer as a slice of `MaybeUninit<T>`.
@@ -959,17 +935,23 @@ impl<T> BufferMut<T> {
     /// assert_eq!(buffer.as_ptr(), ptr);
     /// assert_eq!(buffer.as_slice(), &[7, 2, 3]);
     /// ```
-    pub fn from_owner<O>(owner: O) -> Self
+    pub fn from_owner<O>(mut owner: O) -> Self
     where
         O: AsMut<[T]> + Send + 'static,
         T: Copy,
     {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
+        if owner.as_mut().is_empty() {
+            return Self::empty();
+        }
         let (owner, (ptr, length)) = Owner::new(owner, |owner| {
             let values = owner.as_mut();
             let length = values.len();
             (std::ptr::NonNull::from(values).cast::<T>(), length)
         });
+        if length == 0 {
+            return Self::empty();
+        }
         Self {
             allocation: Allocation::from_owner(ptr.cast(), length * size_of::<T>(), owner),
             ptr,
@@ -1003,27 +985,12 @@ impl<T> BufferMut<T> {
     /// assert_eq!(values, [1, 2, 3, 4]);
     /// ```
     pub fn try_into_vec(self) -> Result<Vec<T>, Self> {
-        if self.allocation.size() != 0 && self.ptr.cast::<u8>() != self.allocation.ptr() {
+        if !self.allocation.can_into_vec(self.ptr) {
             return Err(self);
         }
-        let Self {
-            allocation,
-            ptr,
-            length,
-            capacity,
-            alignment,
-            _marker,
-        } = self;
-        // SAFETY: the first `length` elements from `ptr` are initialised, and `ptr` is the front
-        // of the allocation.
-        unsafe { allocation.try_into_vec(length) }.map_err(|allocation| Self {
-            allocation,
-            ptr,
-            length,
-            capacity,
-            alignment,
-            _marker,
-        })
+        // SAFETY: `can_into_vec` verified layout/alignment/offset, and the first `length`
+        // elements from `ptr` are initialized.
+        Ok(unsafe { self.allocation.into_vec_unchecked(self.length) })
     }
 
     /// Convert the buffer into a `Vec<T>`, without copying where [`try_into_vec`] can and with a
@@ -1043,6 +1010,10 @@ impl<T> BufferMut<T> {
     /// If the data is already properly aligned, this is a metadata-only operation.
     ///
     /// If the data is not aligned, we copy it into a new allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `alignment` is smaller than [`Alignment::of::<T>()`].
     pub fn aligned(self, alignment: Alignment) -> Self
     where
         T: Copy,

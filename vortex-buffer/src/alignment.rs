@@ -129,10 +129,7 @@ impl Alignment {
         reason = "trailing_zeros of a non-zero usize is below usize::BITS"
     )]
     pub const fn of_offset(offset: usize) -> Self {
-        if offset == 0 {
-            return Self::MAX;
-        }
-        Self(offset.trailing_zeros() as u8)
+        Self((offset | Self::MAX.as_usize()).trailing_zeros() as u8)
     }
 
     /// Returns the log2 of the alignment.
@@ -326,5 +323,17 @@ mod test {
     fn into_u32() {
         let alignment = Alignment::new(64);
         assert_eq!(u32::from(alignment), 64u32);
+    }
+
+    #[test]
+    fn of_offset_boundaries() {
+        assert_eq!(Alignment::of_offset(0), Alignment::MAX);
+        assert_eq!(Alignment::of_offset(1), Alignment::none());
+        assert_eq!(Alignment::of_offset(24), Alignment::new(8));
+        assert_eq!(Alignment::of_offset(usize::MAX), Alignment::none());
+        assert_eq!(
+            Alignment::of_offset(Alignment::MAX.as_usize()),
+            Alignment::MAX
+        );
     }
 }

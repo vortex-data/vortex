@@ -44,7 +44,7 @@ fn nullable_array() -> FixedSizeBinaryArray {
 )]
 #[case::misaligned_buffer_handle(
     FixedSizeBinaryArray::try_new_handle(
-        BufferHandle::new_host(ByteBuffer::copy_from(b"abcdef").slice_unaligned(1..5)),
+        BufferHandle::new_host(ByteBuffer::copy_from(b"abcdef").slice(1..5)),
         2,
         Validity::NonNullable,
         2,
@@ -104,7 +104,7 @@ fn required_alignment_matches_width(#[case] byte_width: u32, #[case] expected: A
 #[test]
 fn try_new_aligns_misaligned_host_buffer() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let misaligned = ByteBuffer::copy_from(b"abcdef").slice_unaligned(1..5);
+    let misaligned = ByteBuffer::copy_from(b"abcdef").slice(1..5);
     let array = FixedSizeBinaryArray::try_new(misaligned, 2, Validity::NonNullable, 2)?;
     assert!(array.buffer_handle().is_aligned_to(Alignment::new(2)));
     let expected = FixedSizeBinaryArray::from_iter([b"bc", b"de"], 2);
