@@ -49,7 +49,7 @@ pub(crate) struct CachedFile {
 impl CachedFile {
     /// The approximate size of the entry in KiB, as the cache weigher expects.
     fn weight(&self) -> u32 {
-        let footer_bytes = self.footer.approx_byte_size().unwrap_or(10 * 1024);
+        let footer_bytes = self.footer.projected_retained_bytes();
         let metadata_bytes = self.metadata.as_deref().map_or(0, metadata_size);
 
         u32::try_from((footer_bytes + metadata_bytes) / 1024).unwrap_or(u32::MAX)
