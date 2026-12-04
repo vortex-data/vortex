@@ -232,6 +232,9 @@ impl Footer {
     }
 
     /// Estimates retained heap bytes reachable from this footer.
+    ///
+    /// Malformed metadata and opaque custom-layout state are omitted. Buffers use the longest
+    /// visible slice at each start address, not allocator capacity.
     pub fn projected_retained_bytes(&self) -> usize {
         if let Some(bytes) = self.projected_retained_bytes.get() {
             return *bytes;

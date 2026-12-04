@@ -63,7 +63,7 @@ static LAYOUT_VERIFIER: LazyLock<VerifierOptions> = LazyLock::new(|| {
 });
 
 /// A serialized layout node borrowed from its parent adapter.
-/// Opaque plugin state and lazy struct child dtypes are omitted.
+/// Opaque custom-layout state is omitted.
 pub struct SerializedLayoutView<'a> {
     flatbuffer: &'a FlatBuffer,
     flatbuffer_loc: usize,
@@ -227,7 +227,7 @@ fn projected_layout_node_bytes(
     size.add_bytes(segments.len().saturating_mul(size_of::<SegmentId>()));
 
     if encoding_id == indexed_id {
-        IndexedMetadata::visit_projected_state(metadata, size);
+        IndexedMetadata::visit_projected_state(metadata, session, size);
     } else if encoding_id == zoned_id {
         size.add_bytes(ZonedMetadata::projected_state_bytes(
             metadata, dtype, session,
@@ -668,50 +668,27 @@ mod tests {
         LazyLock::new(|| VortexSession::empty().with::<LayoutSession>());
 
     fn chunked_with_two_lazy_flat_children() -> VortexResult<(FlatBuffer, LayoutRef)> {
-        let mut fbb = FlatBufferBuilder::new();
-        let first_segments = fbb.create_vector(&[0u32]);
-        let first = fbl::Layout::create(
-            &mut fbb,
-            &fbl::LayoutArgs {
-                encoding: 1,
-                row_count: 3,
-                metadata: None,
-                children: None,
-                segments: Some(first_segments),
-            },
-        );
-        let second_segments = fbb.create_vector(&[1u32]);
-        let second = fbl::Layout::create(
-            &mut fbb,
-            &fbl::LayoutArgs {
-                encoding: 1,
-                row_count: 3,
-                metadata: None,
-                children: None,
-                segments: Some(second_segments),
-            },
-        );
-        let children = fbb.create_vector(&[first, second]);
-        let root = fbl::Layout::create(
-            &mut fbb,
-            &fbl::LayoutArgs {
-                encoding: 0,
-                row_count: 6,
-                metadata: None,
-                children: Some(children),
-                segments: None,
-            },
-        );
-        fbb.finish_minimal(root);
-        let (bytes, start) = fbb.collapse();
-        let layout_buffer =
-            FlatBuffer::align_from(vortex_buffer::ByteBuffer::from(bytes).slice(start..));
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let layout_ctx = ReadContext::new([VTable::id(&Chunked), VTable::id(&Flat)]);
+        let layout: LayoutRef = ChunkedLayout::new(
+            6,
+            dtype.clone(),
+            layout_children(vec![
+                FlatLayout::new(3, dtype.clone(), SegmentId::from(0), ReadContext::new([]))
+                    .into_layout(),
+                FlatLayout::new(3, dtype.clone(), SegmentId::from(1), ReadContext::new([]))
+                    .into_layout(),
+            ]),
+        )
+        .into_layout();
+        let layout_ctx = LayoutContext::default();
+        let layout_buffer = layout
+            .as_ref()
+            .flatbuffer_writer(&layout_ctx, &SESSION)
+            .write_flatbuffer_bytes()?;
         let root = layout_from_flatbuffer(
             layout_buffer.clone(),
             &dtype,
-            &layout_ctx,
+            &ReadContext::new(layout_ctx.to_ids()),
             &ReadContext::new([]),
             &SESSION,
         )?;
