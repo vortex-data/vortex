@@ -612,6 +612,8 @@ impl PrimitiveData {
         Buffer::from_byte_buffer(self.buffer.into_host_sync())
     }
 
+    /// Get mutable access to this array's elements.
+    /// Returns None if Array is not uniquely owned.
     pub fn try_buffer_mut<T: NativePType>(&mut self) -> Option<BoundedBufferMut<'_, T>> {
         if T::PTYPE != self.ptype() {
             vortex_panic!(

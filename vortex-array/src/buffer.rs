@@ -130,6 +130,7 @@ impl PartialEq for dyn DeviceBuffer {
 }
 impl Eq for dyn DeviceBuffer {}
 
+/// Buffer which allows you to change elements but not length.
 pub struct BoundedBufferMut<'a, T>(&'a mut [T]);
 
 impl<T> Deref for BoundedBufferMut<'_, T> {
