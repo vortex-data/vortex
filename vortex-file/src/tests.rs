@@ -602,8 +602,8 @@ async fn rejected_decimal_keeps_nested_int_dict() -> VortexResult<()> {
 }
 
 /// Regression test for <https://github.com/vortex-data/vortex/issues/3853>: the default strategy
-/// splits a row block of wide binary rows into segments near the 1 MiB data block target, rather
-/// than writing the whole row block as one segment.
+/// splits a block of wide binary rows into segments near the 1 MiB data block target, rather than
+/// writing the whole block as one segment.
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn wide_binary_rows_are_written_in_segments_near_the_block_target() -> VortexResult<()> {
@@ -626,7 +626,7 @@ async fn wide_binary_rows_are_written_in_segments_near_the_block_target() -> Vor
         .write_options()
         .write(&mut buffer, array.clone().to_array_stream())
         .await?;
-    // The 4 MiB row block splits into four pieces of 8 rows, each just over 1 MiB.
+    // The 4 MiB block halves twice, into four parts of 8 rows, each just over 1 MiB.
     let largest = summary
         .footer()
         .segment_map()
