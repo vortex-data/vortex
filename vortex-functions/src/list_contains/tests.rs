@@ -64,6 +64,7 @@ use super::PreparedSet;
 use super::PreparedSetData;
 use super::process_matches;
 use crate::expr::in_list;
+use crate::expr::in_list_with_mode;
 use crate::expr::list_contains;
 use crate::expr::list_contains_opts;
 use crate::tests::draw_len;
@@ -117,7 +118,7 @@ enum OracleVal {
 type OracleList = Option<Vec<Option<OracleVal>>>;
 
 fn floats_equal(a: f64, b: f64, mode: CompareMode) -> bool {
-    match mode.float_order() {
+    match mode.float_order().expect("explicit float order") {
         FloatOrder::TotalOrder => a.to_bits() == b.to_bits(),
         FloatOrder::ZerosEqual => (a == 0.0 && b == 0.0) || a.to_bits() == b.to_bits(),
         FloatOrder::Canonical => {
@@ -775,8 +776,7 @@ fn check_variable_haystack_oracle(tc: &TestCase) -> VortexResult<()> {
     assert_result_and_probes(tc, &opt, &expected, &mut ctx)?;
 
     // Constant haystack + constant needle folds when float normalization is identity.
-    let identity_float_norm =
-        !spec.contains_float() || options.compare_mode.float_order() == FloatOrder::TotalOrder;
+    let identity_float_norm = !spec.contains_float() || options.compare_mode.is_total_order();
     if list_arr.as_constant().is_some() && needle_arr.as_constant().is_some() && identity_float_norm
     {
         assert!(
@@ -1117,6 +1117,18 @@ fn test_display_and_strictness() {
 }
 
 #[test]
+fn unspecified_order_rejects_float_membership_during_binding() {
+    let predicate = in_list_with_mode(root(), lit(vec![0.0f64]), CompareMode::UNSPECIFIED);
+    let error = predicate.bind(&PType::F64.into()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires an explicit float order"),
+        "{error}"
+    );
+}
+
+#[test]
 fn test_options_serde_roundtrip_and_legacy_formats() -> VortexResult<()> {
     for options in [
         ListContainsOptions::default(),
@@ -1147,7 +1159,6 @@ fn test_options_serde_roundtrip_and_legacy_formats() -> VortexResult<()> {
 }
 
 #[rstest]
-#[case::no_float_order(vec![], "compare mode has no float order")]
 #[case::unknown_type(
     vec![pb::compare_mode::TypeOrder { order: None }],
     "compare mode has the order of an unknown type"

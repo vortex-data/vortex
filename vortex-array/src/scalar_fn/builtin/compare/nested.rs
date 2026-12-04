@@ -144,7 +144,7 @@ pub(super) fn compare_nested(
     let validity = compare_validity(lhs.validity()?, rhs.validity()?, nullability)?;
 
     // The match has no wildcard, so that a new order must select its ordering here.
-    let bits = match mode.float_order() {
+    let bits = match mode.float_order_for(lhs.dtype())? {
         FloatOrder::Ieee754 => {
             let comparator = build_mode_comparator::<Option<Ordering>>(&lhs, &rhs, mode, ctx)?;
             partial_ordering_bits(len, &comparator, op, ctx.allocator())
@@ -303,10 +303,10 @@ fn build_values_comparator<O: RowOrder>(
             Box::new(move |i, j| O::total(lhs.value(i).cmp(&rhs.value(j))))
         }
         DType::Primitive(ptype, _)
-            if ptype.is_float() && mode.float_order() != FloatOrder::TotalOrder =>
+            if ptype.is_float() && mode.float_order() != Some(FloatOrder::TotalOrder) =>
         {
             match_each_float_ptype!(*ptype, |T| {
-                float_comparator::<T, O>(lhs, rhs, mode.float_order(), ctx)?
+                float_comparator::<T, O>(lhs, rhs, mode.float_order_for(lhs.dtype())?, ctx)?
             })
         }
         DType::Primitive(ptype, _) => {

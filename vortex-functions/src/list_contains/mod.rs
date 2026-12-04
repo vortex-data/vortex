@@ -137,7 +137,7 @@ impl Display for ListContainsOptions {
         if self.sql_null_semantics {
             write!(f, "sql_null_semantics")?;
         }
-        if !self.compare_mode.is_total_order() {
+        if self.compare_mode.float_order().is_some() && !self.compare_mode.is_total_order() {
             if self.sql_null_semantics {
                 write!(f, ", ")?;
             }
@@ -318,6 +318,7 @@ impl ScalarFnVTable for ListContains {
             );
         }
 
+        options.compare_mode.float_order_for(needle_dtype)?;
         Ok(DType::Bool(
             options.result_nullability(list_dtype, needle_dtype),
         ))

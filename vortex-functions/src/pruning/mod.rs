@@ -305,11 +305,15 @@ fn list_contains_stat_compare_mode(mode: CompareMode, needle_dtype: &DType) -> O
     if mode.is_total_order() {
         return Some(CompareMode::TOTAL_ORDER);
     }
+    let order = mode.float_order_for(needle_dtype).ok()?;
+    if mode.float_order().is_none() {
+        return Some(CompareMode::UNSPECIFIED);
+    }
     if !needle_dtype.is_float() {
         // Total-order bounds on nested/extension float types do not refine coarser float orders.
         return None;
     }
-    match mode.float_order() {
+    match order {
         FloatOrder::TotalOrder => Some(CompareMode::TOTAL_ORDER),
         // Non-NaN guards exclude NaNs in `needle`, so `ZerosEqual` matches signed-zero equality
         // while keeping bitwise NaN order for `non_null_bounds`.
