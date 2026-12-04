@@ -137,7 +137,6 @@ cbindgen = "0.29.0"
 # `-Tp <file>` and puts `/WX-` before the file, so the Windows CI build of libmimalloc-sys fails.
 # Remove the pin when sccache supports `-Tp`.
 cc = "=1.8.0"
-cfg-if = "1.0.4"
 chrono = "0.4.45"
 clap = "4.5"
 criterion = { package = "codspeed-criterion-compat-walltime", version = "6.0.0" }
