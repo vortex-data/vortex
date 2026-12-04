@@ -144,27 +144,34 @@ mod tests {
     use std::sync::Arc;
 
     use vortex_array::dtype::DType;
+    use vortex_buffer::ByteBuffer;
     use vortex_layout::layouts::flat::FlatLayout;
     use vortex_layout::segments::SegmentId;
     use vortex_session::registry::ReadContext;
+    use vortex_utils::aliases::hash_map::HashMap;
 
     use super::CachedFile;
     use super::Footer;
 
     #[test]
-    fn tiny_footer_has_nonzero_cache_weight() {
+    fn cache_weight_rounds_up_after_adding_metadata() {
         let layout =
             FlatLayout::new(0, DType::Null, SegmentId::from(0), ReadContext::new([])).into_layout();
         let footer = Footer::new(layout, Arc::from([]), None, ReadContext::new([]));
-        assert!(footer.projected_retained_bytes() < 1024);
+        let footer_bytes = footer.projected_retained_bytes();
+        assert!(footer_bytes < 1024);
 
-        assert_eq!(
-            CachedFile {
-                footer,
-                metadata: None,
-            }
-            .weight(),
-            1
-        );
+        let mut file = CachedFile {
+            footer,
+            metadata: None,
+        };
+        assert_eq!(file.weight(), 1);
+
+        // The key and value bring the total to one byte over 1 KiB.
+        file.metadata = Some(Arc::new(HashMap::from_iter([(
+            "a".to_string(),
+            ByteBuffer::zeroed(1024 - footer_bytes),
+        )])));
+        assert_eq!(file.weight(), 2);
     }
 }
