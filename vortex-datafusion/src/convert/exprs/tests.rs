@@ -463,6 +463,10 @@ fn test_native_in_list(
 #[case::binary(ScalarValue::Binary(Some(vec![0])), ScalarValue::Binary(Some(vec![1])))]
 #[case::binary_view(ScalarValue::BinaryView(Some(vec![0])), ScalarValue::BinaryView(Some(vec![1])))]
 #[case::large_binary(ScalarValue::LargeBinary(Some(vec![0])), ScalarValue::LargeBinary(Some(vec![1])))]
+#[case::fixed_size_binary(
+    ScalarValue::FixedSizeBinary(2, Some(vec![0, 255])),
+    ScalarValue::FixedSizeBinary(2, Some(vec![128, 0]))
+)]
 #[case::decimal32(
     ScalarValue::Decimal32(Some(1234), 5, 2),
     ScalarValue::Decimal32(Some(5678), 5, 2)
@@ -505,6 +509,34 @@ fn test_native_in_list_data_types(
         negated,
         batch,
     )
+}
+
+#[rstest]
+#[case::byte_order(
+    DFOperator::Lt,
+    ScalarValue::FixedSizeBinary(2, Some(vec![0x80, 0])),
+    ScalarValue::FixedSizeBinary(2, Some(vec![0x7f, 0xff])),
+)]
+#[case::zero_width(
+    DFOperator::Eq,
+    ScalarValue::FixedSizeBinary(0, Some(Vec::new())),
+    ScalarValue::FixedSizeBinary(0, Some(Vec::new()))
+)]
+fn test_fixed_size_binary_comparison_pushdown(
+    #[case] op: DFOperator,
+    #[case] literal: ScalarValue,
+    #[case] value: ScalarValue,
+) -> anyhow::Result<()> {
+    let null = ScalarValue::try_new_null(&value.data_type())?;
+    let array = ScalarValue::iter_to_array([value, null, literal.clone()])?;
+    let batch = RecordBatch::try_from_iter([("a", array)])?;
+    let expr = Arc::new(df_expr::BinaryExpr::new(
+        Arc::new(df_expr::Column::new("a", 0)),
+        op,
+        Arc::new(df_expr::Literal::new(literal)),
+    ));
+    expr.evaluate(&batch)?;
+    assert_native_matches(expr, batch)
 }
 
 #[rstest]
@@ -807,6 +839,8 @@ fn convert_literal(expr: Arc<dyn PhysicalExpr>) -> anyhow::Result<Scalar> {
 #[case::f64(ScalarValue::Float64(Some(2.5)))]
 #[case::utf8(ScalarValue::Utf8(Some("test string".into())))]
 #[case::binary(ScalarValue::Binary(Some(vec![1, 2, 3])))]
+#[case::fixed_size_binary(ScalarValue::FixedSizeBinary(3, Some(vec![1, 2, 3])))]
+#[case::zero_width_binary(ScalarValue::FixedSizeBinary(0, Some(Vec::new())))]
 #[case::decimal32(ScalarValue::Decimal32(Some(1234), 5, 2))]
 #[case::decimal64(ScalarValue::Decimal64(Some(12345), 10, 2))]
 #[case::decimal128(ScalarValue::Decimal128(Some(12345), 20, 2))]
@@ -833,7 +867,9 @@ fn test_literal_round_trip(
     };
     let converted = convert_literal(Arc::new(df_expr::Literal::new(value.clone())))?;
     assert_eq!(converted.is_null(), value.is_null());
-    assert_eq!(converted.try_to_df()?, value);
+    let converted = converted.try_to_df()?;
+    assert_eq!(converted.data_type(), value.data_type());
+    assert_eq!(converted, value);
     Ok(())
 }
 
@@ -1442,6 +1478,7 @@ fn test_expr_from_df_array_length(test_schema: Schema) -> DFResult<()> {
 #[case::utf8(DataType::Utf8, true)]
 #[case::utf8_view(DataType::Utf8View, true)]
 #[case::binary(DataType::Binary, true)]
+#[case::fixed_size_binary(DataType::FixedSizeBinary(16), true)]
 #[case::binary_view(DataType::BinaryView, true)]
 #[case::date32(DataType::Date32, true)]
 #[case::date64(DataType::Date64, true)]
@@ -1526,12 +1563,6 @@ fn test_can_be_pushed_down_column_supported(test_schema: Schema) -> DFResult<()>
 
 #[rstest]
 #[case::interval(DataType::Interval(IntervalUnit::YearMonth))]
-#[case::fixed_size_binary(DataType::FixedSizeBinary(16))]
-#[case::list_of_fixed_size_binary(DataType::List(Arc::new(Field::new(
-    "item",
-    DataType::FixedSizeBinary(3),
-    true,
-))))]
 #[case::decimal32(DataType::Decimal32(1, 2))]
 #[case::decimal64(DataType::Decimal64(1, 2))]
 #[case::decimal128(DataType::Decimal128(1, 2))]
@@ -1647,7 +1678,11 @@ fn test_referenced_field_preserves_extension_metadata(
     let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new(field.name(), 1));
     let expected = get_item(field.name().as_str(), root());
     let schema = Schema::new(vec![
-        Field::new("unsupported", DataType::FixedSizeBinary(16), true),
+        Field::new(
+            "unsupported",
+            DataType::Interval(IntervalUnit::YearMonth),
+            true,
+        ),
         field,
     ]);
     assert_eq!(convert(expr, &schema)?, expected);
@@ -1684,8 +1719,6 @@ fn test_can_be_pushed_down_literal_supported(test_schema: Schema) -> DFResult<()
 
 #[rstest]
 #[case::interval(ScalarValue::IntervalYearMonth(Some(1)))]
-#[case::fixed_size_binary(ScalarValue::FixedSizeBinary(5, Some(vec![1, 2, 3, 4, 5])))]
-#[case::null_fixed_size_binary(ScalarValue::FixedSizeBinary(5, None))]
 fn test_can_be_pushed_down_literal_unsupported(
     test_schema: Schema,
     #[case] value: ScalarValue,
@@ -1693,6 +1726,19 @@ fn test_can_be_pushed_down_literal_unsupported(
     let lit_expr = Arc::new(df_expr::Literal::new(value)) as Arc<dyn PhysicalExpr>;
     assert!(!converts(&lit_expr, &test_schema)?);
     Ok(())
+}
+
+#[test]
+fn test_fixed_size_binary_literal_rejects_incorrect_length() {
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Literal::new(
+        ScalarValue::FixedSizeBinary(2, Some(vec![0])),
+    ));
+
+    assert!(
+        DefaultExpressionConverter::default()
+            .try_convert(&expr, &Schema::empty())
+            .is_err()
+    );
 }
 
 #[rstest]
@@ -4469,7 +4515,11 @@ fn test_one_step_case_child_order(#[values(false, true)] with_else: bool) -> any
 fn test_one_step_ignores_unreferenced_unsupported_field() -> anyhow::Result<()> {
     let schema = Schema::new(vec![
         Field::new("a", DataType::Int32, false),
-        Field::new("unreferenced", DataType::FixedSizeBinary(16), true),
+        Field::new(
+            "unreferenced",
+            DataType::Interval(IntervalUnit::YearMonth),
+            true,
+        ),
     ]);
     let expr: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(
         Arc::new(df_expr::Column::new("a", 0)),

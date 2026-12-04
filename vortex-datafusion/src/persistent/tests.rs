@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use anyhow::anyhow;
 use datafusion::arrow::array::Array;
 use datafusion::arrow::array::DictionaryArray;
+use datafusion::arrow::array::FixedSizeBinaryArray;
 use datafusion::arrow::array::Int32Array;
 use datafusion::arrow::array::ListArray;
 use datafusion::arrow::array::RecordBatch;
@@ -27,12 +28,15 @@ use datafusion::prelude::SessionConfig;
 use datafusion::prelude::SessionContext;
 use datafusion_common::GetExt;
 use datafusion_common::Result as DFResult;
+use datafusion_common::ScalarValue;
 use datafusion_common::arrow::compute::cast;
 use datafusion_common::arrow::compute::concat_batches;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::stats::Precision;
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
+use datafusion_datasource::file_format::FileFormat;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::source::DataSourceExec;
@@ -47,10 +51,12 @@ use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::collect;
 use datafusion_physical_plan::display::DisplayableExecutionPlan;
 use datafusion_physical_plan::filter::FilterExec;
+use datafusion_physical_plan::metrics::Count;
 use insta::assert_snapshot;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
+use object_store::path::Path;
 use rstest::rstest;
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayRef;
@@ -90,12 +96,72 @@ use vortex_tensor::fixed_shape_tensor::FixedShapeTensorMetadata;
 use vortex_tensor::vector::ARROW_VECTOR_EXTENSION_NAME;
 use vortex_tensor::vector::Vector;
 
+use super::pruning::FilePruner;
+use super::pruning::FilePruningCache;
+use crate::VortexFormat;
 use crate::VortexFormatFactory;
 use crate::VortexSource;
 use crate::common_tests::TestSessionContext;
 use crate::convert::exprs::DefaultExpressionConverter;
 use crate::convert::exprs::ExpressionConverter;
 use crate::convert::exprs::ProcessedProjection;
+
+#[rstest]
+#[case::ordered_bytes(2, [Some(&[0x80, 0][..]), None, Some(&[0xff, 0])], vec![0x80, 0])]
+#[case::empty_bytes(0, [Some(&[][..]), None, Some(&[])], Vec::new())]
+#[tokio::test]
+async fn fixed_size_binary_file_pruning(
+    #[case] width: i32,
+    #[case] values: [Option<&[u8]>; 3],
+    #[case] min: Vec<u8>,
+    #[values(false, true)] use_pruning_cache: bool,
+) -> anyhow::Result<()> {
+    let ctx = TestSessionContext::default();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "key",
+        DataType::FixedSizeBinary(width),
+        true,
+    )]));
+    let array = FixedSizeBinaryArray::try_from_sparse_iter_with_size(values.into_iter(), width)?;
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(array)])?;
+    let path = Path::from("keys.vortex");
+    ctx.write_arrow_batch(path.clone(), &batch).await?;
+    let meta = ctx.store.head(&path).await?;
+    let stats = VortexFormat::new(VortexSession::default())
+        .infer_stats(&ctx.session.state(), &ctx.store, Arc::clone(&schema), &meta)
+        .await?;
+    let min = ScalarValue::FixedSizeBinary(width, Some(min));
+    let column = &stats.column_statistics[0];
+    assert_eq!(column.null_count, Precision::Exact(1));
+    assert_eq!(
+        column.min_value.get_value().map(ScalarValue::data_type),
+        Some(DataType::FixedSizeBinary(width))
+    );
+    assert_eq!(column.min_value, Precision::Exact(min.clone()));
+    let file = PartitionedFile::from(meta).with_statistics(Arc::new(stats));
+
+    for (op, should_prune) in [(Operator::Lt, true), (Operator::Eq, false)] {
+        let filter = df_expr::binary(
+            Arc::new(df_expr::Column::new("key", 0)),
+            op,
+            Arc::new(df_expr::Literal::new(min.clone())),
+            &schema,
+        )?;
+        let errors = Count::new();
+        let mut pruner = FilePruner::try_new(
+            filter,
+            &schema,
+            &file,
+            errors.clone(),
+            use_pruning_cache.then(Arc::<FilePruningCache>::default),
+        )
+        .expect("file has pruning statistics");
+        assert_eq!(pruner.should_prune_initial().await?, should_prune, "{op}");
+        assert_eq!(errors.value(), 0);
+    }
+
+    Ok(())
+}
 
 #[rstest]
 #[tokio::test]

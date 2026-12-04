@@ -6,6 +6,8 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use arrow_array::ArrayRef as ArrowArrayRef;
+use arrow_array::FixedSizeBinaryArray;
 use arrow_schema::Field;
 use arrow_schema::FieldRef;
 use arrow_schema::Schema;
@@ -13,6 +15,7 @@ use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
 use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
 use datafusion_common::DataFusionError;
 use datafusion_common::Result as DFResult;
+use datafusion_common::ScalarValue;
 use datafusion_common::exec_datafusion_err;
 use datafusion_expr::ScalarUDFImpl;
 use datafusion_physical_expr::PhysicalExpr;
@@ -115,12 +118,7 @@ impl<'a> ConvertibleCtx<'a> {
 
     /// Resolve an Arrow field through the session registry for native pushdown.
     pub fn arrow_dtype(&self, field: &Field) -> DFResult<Option<DType>> {
-        Ok(self
-            .session
-            .arrow()
-            .from_arrow_field(field)
-            .ok()
-            .filter(can_push_down_dtype))
+        Ok(self.session.arrow().from_arrow_field(field).ok())
     }
 
     /// Determine a converted expression's dtype in the current input or lambda scope.
@@ -203,7 +201,16 @@ impl<'a> ConvertibleCtx<'a> {
             }
         }
         let field = field.as_ref();
-        let array = literal.value().to_array()?;
+        // DataFusion's to_array assumes the fixed-size binary payload matches its declared width.
+        let array: ArrowArrayRef = match literal.value() {
+            ScalarValue::FixedSizeBinary(width, bytes) => {
+                Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                    std::iter::once(bytes.as_deref()),
+                    *width,
+                )?)
+            }
+            value => value.to_array()?,
+        };
         if array.len() != 1 {
             return Err(exec_datafusion_err!(
                 "Literal must contain exactly one value, got {}",
@@ -242,37 +249,6 @@ impl<'a> ConvertibleCtx<'a> {
                     error.with_context(format!("Failed to convert literal {literal}")),
                 ))
             })
-    }
-}
-
-/// Check the logical dtype independently of whether Arrow can transport it.
-pub(super) fn can_push_down_dtype(dtype: &DType) -> bool {
-    !contains_fixed_size_binary(dtype)
-}
-
-/// Inspect logical children but leave extension storage opaque.
-fn contains_fixed_size_binary(dtype: &DType) -> bool {
-    match dtype {
-        DType::FixedSizeBinary(..) => true,
-        DType::List(element, _) | DType::FixedSizeList(element, ..) => {
-            contains_fixed_size_binary(element)
-        }
-        DType::Struct(fields, _) => fields.field_dtypes().any(contains_fixed_size_binary),
-        DType::Map(map, _) => {
-            contains_fixed_size_binary(&map.key_dtype())
-                || contains_fixed_size_binary(&map.value_dtype())
-        }
-        DType::Union(variants, _) => variants
-            .variants()
-            .any(|variant| contains_fixed_size_binary(&variant)),
-        DType::Null
-        | DType::Bool(_)
-        | DType::Primitive(..)
-        | DType::Decimal(..)
-        | DType::Utf8(_)
-        | DType::Binary(_)
-        | DType::Variant(_)
-        | DType::Extension(_) => false,
     }
 }
 
