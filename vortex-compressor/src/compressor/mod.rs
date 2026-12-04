@@ -6,6 +6,8 @@
 mod cascade;
 mod constant;
 mod encoded;
+#[allow(dead_code)]
+pub(crate) mod plan;
 mod sample;
 mod select;
 mod structural;
