@@ -129,6 +129,7 @@ impl ArrowOrderedDictionaryVTable for EnumArrow {
             return Ok(None);
         }
 
+        // TODO(connor): Use Widen's narrower storage codes as Arrow dictionary keys when possible.
         Ok(Some(
             Field::new_dictionary(name, DataType::UInt32, DataType::Utf8, dtype.is_nullable())
                 .with_dict_is_ordered(true),
