@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::iter;
 use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arbitrary::Arbitrary;
@@ -204,17 +205,18 @@ impl ExpectedValue {
     }
 }
 
+pub fn arbitrary_array(
+    u: &mut Unstructured<'_>,
+    len: RangeInclusive<usize>,
+) -> arbitrary::Result<ArrayRef> {
+    let dtype = u.arbitrary()?;
+    Ok(ArbitraryArray::arbitrary_with_config(u, &ArbitraryArrayConfig { dtype, len })?.0)
+}
+
 impl<'a> Arbitrary<'a> for FuzzArrayAction {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let seed: u32 = u.arbitrary()?;
-        let array = ArbitraryArray::arbitrary_with_config(
-            u,
-            &ArbitraryArrayConfig {
-                dtype: None,
-                len: 0..=FUZZ_ARRAY_MAX_LEN,
-            },
-        )?
-        .0;
+        let array = arbitrary_array(u, 0..=FUZZ_ARRAY_MAX_LEN)?;
         let mut entropy = [0u8; ACTION_ENTROPY_BYTES];
         Xoshiro256PlusPlus::seed_from_u64(seed.into()).fill(&mut entropy);
         Self::with_random_actions(array, &mut Unstructured::new(&entropy))

@@ -355,7 +355,7 @@ impl LogicalKind {
                 ArbitraryArray::arbitrary_with_config(
                     u,
                     &ArbitraryArrayConfig {
-                        dtype: Some(dtype.clone()),
+                        dtype: dtype.clone(),
                         len: len..=len,
                     },
                 )?
