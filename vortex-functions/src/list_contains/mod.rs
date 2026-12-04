@@ -402,7 +402,7 @@ fn fmt_membership(
         expr.display_child(0),
         expr.display_child(1)
     )?;
-    if !compare_mode.is_total_order() {
+    if compare_mode.float_order().is_some() && !compare_mode.is_total_order() {
         write!(f, ", opts={compare_mode}")?;
     }
 
@@ -425,6 +425,7 @@ fn membership_dtype(
         );
     }
 
+    options.compare_mode.float_order_for(needle_dtype)?;
     Ok(DType::Bool(
         options.result_nullability(list_dtype, needle_dtype),
     ))

@@ -125,8 +125,7 @@ impl CompareOperator {
 
 /// How a comparison orders the signed zeros and the `NaN` values of a float.
 ///
-/// The enum is open: a later version can add an order. It has no default: each [`CompareMode`]
-/// names its order of floats.
+/// Each [`CompareMode`] may specify a float order.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -188,8 +187,8 @@ impl Display for FloatOrder {
 
 /// How a type-specific comparison orders the values in its domain.
 ///
-/// A mode has one order for each type whose values have more than one useful order. A type
-/// without an order in the mode has only one order, and compares the same in each mode.
+/// A mode can specify an order for each type with multiple comparison semantics. Comparing
+/// values containing such a type requires its order.
 ///
 /// | Type   | Order          |
 /// |--------|----------------|
@@ -197,15 +196,15 @@ impl Display for FloatOrder {
 ///
 /// Integer, decimal, boolean, and byte comparisons give the same result in each mode.
 ///
-/// [`CompareMode::new`] takes the order of floats. The functions that take no mode, such as `eq`
-/// and `ArrayBuiltins::compare`, use [`CompareMode::TOTAL_ORDER`].
+/// [`CompareMode::new`] takes the order of floats. The expression builders that take no mode, such as
+/// `eq`, require operands whose dtype contains no floats.
 ///
 /// To add the order of another type, add a field and its part of [`CompareMode::for_dtype`] and
 /// [`CompareMode::agrees_with_total_order`].
 ///
 /// | Engine                 | [`FloatOrder`] |
 /// |------------------------|----------------|
-/// | Functions without mode | `TotalOrder`   |
+/// | Scalars and statistics | `TotalOrder`   |
 /// | DataFusion             | `ZerosEqual`   |
 /// | Spark, DuckDB, Polars  | `Canonical`    |
 /// | PyArrow                | `Ieee754`      |
@@ -214,13 +213,16 @@ impl Display for FloatOrder {
 /// `IEEE_754_TOTAL_ORDER` column order is [`FloatOrder::TotalOrder`]. Its older `TYPE_ORDER`
 /// leaves `NaN` and the signed zeros ambiguous, so a reader must take a minimum of `+0.0` and a
 /// maximum of `-0.0` to include the other zero, and must ignore a `NaN` bound.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CompareMode {
-    float_order: FloatOrder,
+    float_order: Option<FloatOrder>,
 }
 
 impl CompareMode {
+    /// The default for comparisons whose operand dtype contains no floats.
+    pub const UNSPECIFIED: Self = Self { float_order: None };
+
     /// The total order of each type. For floats, this is the order over the bit patterns, as in
     /// [`f64::total_cmp`].
     ///
@@ -230,34 +232,39 @@ impl CompareMode {
 
     /// Returns the mode that orders floats in `float_order`.
     pub const fn new(float_order: FloatOrder) -> Self {
-        Self { float_order }
+        Self {
+            float_order: Some(float_order),
+        }
     }
 
     /// Returns how the mode orders floats.
-    pub fn float_order(self) -> FloatOrder {
+    pub fn float_order(self) -> Option<FloatOrder> {
         self.float_order
     }
 
-    /// Returns whether this mode is [`CompareMode::TOTAL_ORDER`], as the functions that take no
-    /// mode use. A display of the comparison then leaves the mode out.
+    /// Resolves the float order for an operand dtype, including nested and extension types.
+    pub fn float_order_for(self, dtype: &DType) -> VortexResult<FloatOrder> {
+        match self.float_order {
+            Some(order) => Ok(order),
+            None if contains_float(dtype) => {
+                vortex_bail!("comparison of {dtype} requires an explicit float order")
+            }
+            None => Ok(FloatOrder::TotalOrder),
+        }
+    }
+
+    /// Returns whether this mode explicitly requests [`CompareMode::TOTAL_ORDER`].
     pub fn is_total_order(self) -> bool {
         self == Self::TOTAL_ORDER
     }
 
-    /// Returns this mode with one fixed order for each type that values of `dtype` do not
-    /// contain, because that order cannot change their comparison. Equal comparisons are then
-    /// equal expressions.
-    ///
-    /// For example, the order of floats is [`FloatOrder::TotalOrder`] when `dtype` contains no
-    /// floats.
+    /// Keeps only orders that can affect a comparison of values of `dtype`.
     pub fn for_dtype(self, dtype: &DType) -> Self {
-        let mut mode = self;
-
-        if !contains_float(dtype) {
-            mode.float_order = FloatOrder::TotalOrder;
+        if contains_float(dtype) {
+            self
+        } else {
+            Self::UNSPECIFIED
         }
-
-        mode
     }
 
     /// Returns whether comparing values of `dtype` with `operator` in this mode always gives the
@@ -290,7 +297,7 @@ impl CompareMode {
         dtype: &DType,
         constant: Option<&Scalar>,
     ) -> bool {
-        if self.float_order == FloatOrder::TotalOrder || !contains_float(dtype) {
+        if self.float_order == Some(FloatOrder::TotalOrder) || !contains_float(dtype) {
             return true;
         }
 
@@ -303,8 +310,9 @@ impl CompareMode {
         }
 
         match self.float_order {
-            FloatOrder::TotalOrder | FloatOrder::ZerosEqual => true,
-            FloatOrder::Canonical | FloatOrder::Ieee754 => {
+            None => false,
+            Some(FloatOrder::TotalOrder | FloatOrder::ZerosEqual) => true,
+            Some(FloatOrder::Canonical | FloatOrder::Ieee754) => {
                 matches!(operator, CompareOperator::Eq | CompareOperator::NotEq) && !value.is_nan()
             }
         }
@@ -324,7 +332,7 @@ impl CompareMode {
         operator: CompareOperator,
         constant: Option<&Scalar>,
     ) -> Option<Scalar> {
-        if self.float_order != FloatOrder::ZerosEqual {
+        if self.float_order != Some(FloatOrder::ZerosEqual) {
             return None;
         }
 
@@ -362,12 +370,14 @@ fn signed_zero<T: NativePType + Float + Into<PValue>>(
 
 impl From<CompareMode> for PbCompareMode {
     fn from(value: CompareMode) -> Self {
-        let float_order = PbTypeOrder {
-            order: Some(PbOrder::Float(PbFloatOrder::from(value.float_order).into())),
-        };
-
         Self {
-            orders: vec![float_order],
+            orders: value
+                .float_order
+                .into_iter()
+                .map(|order| PbTypeOrder {
+                    order: Some(PbOrder::Float(PbFloatOrder::from(order).into())),
+                })
+                .collect(),
         }
     }
 }
@@ -375,8 +385,7 @@ impl From<CompareMode> for PbCompareMode {
 impl TryFrom<PbCompareMode> for CompareMode {
     type Error = VortexError;
 
-    /// Fails when the mode has an order that this version does not know, two orders of one type,
-    /// or no order of floats.
+    /// Fails when the mode has an order that this version does not know, or two orders of one type.
     ///
     /// A later version can add the order of another type. This version decodes that order as an
     /// entry without a value and fails, because a comparison in another order gives wrong rows.
@@ -399,18 +408,17 @@ impl TryFrom<PbCompareMode> for CompareMode {
             }
         }
 
-        let Some(float_order) = float_order else {
-            vortex_bail!("compare mode has no float order");
-        };
-
-        Ok(Self::new(float_order))
+        Ok(Self { float_order })
     }
 }
 
 impl Display for CompareMode {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         // One `type=order` part for each type, separated by a comma.
-        write!(f, "floats={}", self.float_order)
+        match self.float_order {
+            Some(order) => write!(f, "floats={order}"),
+            None => f.write_str("unspecified"),
+        }
     }
 }
 

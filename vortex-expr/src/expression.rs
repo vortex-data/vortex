@@ -205,7 +205,7 @@ impl Expression {
     ///         not(eq(get_item("status", root()), lit("inactive"))),
     ///         and(
     ///             is_not_null(get_item("name", root())),
-    ///             gt(get_item("score", root()), lit(75.0)),
+    ///             gt(get_item("score", root()), lit(75i32)),
     ///         )
     ///     ))],
     ///     Nullability::NonNullable,
@@ -231,7 +231,7 @@ impl Expression {
     ///         └── rhs: Binary(>)
     ///             ├── lhs: GetItem(score)
     ///             │   └── Root
-    ///             └── rhs: Literal(value: 75f64, dtype: f64)
+    ///             └── rhs: Literal(value: 75i32, dtype: i32)
     /// ```
     pub fn display_tree(&self) -> impl Display {
         DisplayTreeExpr(self)
