@@ -47,6 +47,7 @@ use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
 use crate::sequence::SequentialArrayStreamExt;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
@@ -174,15 +175,15 @@ impl LayoutStrategy for ZonedStrategy {
                 // Assign offsets before spawning CPU tasks, while chunks are still in stream order.
                 let chunk_start = next_chunk_start;
 
-                if let Ok((_, chunk)) = &item {
-                    next_chunk_start += chunk.len();
+                if let Ok(chunk) = &item {
+                    next_chunk_start += chunk.array().len();
                 }
 
                 let zone_map = chunk_zone_map.clone();
                 let session = compute_session.clone();
 
                 session.handle().spawn_cpu(move || {
-                    let (sequence_id, chunk) = item?;
+                    let (sequence_id, chunk, defined) = item?.into_parts();
 
                     let aggregates = zone_map.aggregate_chunk(
                         &chunk,
@@ -190,7 +191,7 @@ impl LayoutStrategy for ZonedStrategy {
                         &mut session.create_execution_ctx(),
                     )?;
 
-                    Ok::<_, VortexError>((sequence_id, chunk, aggregates))
+                    Ok::<_, VortexError>((sequence_id, chunk, defined, aggregates))
                 })
             })
             .buffered(self.options.concurrency.get());
@@ -201,10 +202,10 @@ impl LayoutStrategy for ZonedStrategy {
         let stream = SequentialStreamAdapter::new(
             dtype,
             stream.map(move |item| {
-                let (sequence_id, chunk, aggregates) = item?;
+                let (sequence_id, chunk, defined, aggregates) = item?;
                 merge_zone_map.merge_chunk(aggregates)?;
 
-                Ok((sequence_id, chunk))
+                SequentialChunk::try_new(sequence_id, chunk, defined)
             }),
         )
         .sendable();
@@ -269,10 +270,10 @@ impl ZonedStrategy {
                 let stats = Arc::clone(&stats);
                 let session = compute_session.clone();
                 session.handle().spawn_cpu(move || {
-                    let (sequence_id, chunk) = item?;
+                    let (sequence_id, chunk, defined) = item?.into_parts();
                     let values =
                         legacy_stat_values(&chunk, &stats, &mut session.create_execution_ctx())?;
-                    Ok::<_, VortexError>((sequence_id, chunk, values))
+                    Ok::<_, VortexError>((sequence_id, chunk, defined, values))
                 })
             })
             .buffered(concurrency);
@@ -283,9 +284,9 @@ impl ZonedStrategy {
         let stream = SequentialStreamAdapter::new(
             stream_dtype,
             stream.map(move |item| {
-                let (sequence_id, chunk, values) = item?;
+                let (sequence_id, chunk, defined, values) = item?;
                 stats_accumulator2.lock().push_values(values)?;
-                Ok((sequence_id, chunk))
+                SequentialChunk::try_new(sequence_id, chunk, defined)
             }),
         )
         .sendable();
@@ -384,9 +385,9 @@ fn validate_zone_chunks(
     SequentialStreamAdapter::new(
         dtype,
         stream.map(move |item| {
-            let (sequence_id, chunk) = item?;
+            let (sequence_id, chunk, defined) = item?.into_parts();
             validator.validate_chunk(chunk.len())?;
-            Ok((sequence_id, chunk))
+            SequentialChunk::try_new(sequence_id, chunk, defined)
         }),
     )
     .sendable()
@@ -522,7 +523,7 @@ mod tests {
                 let start = next_val;
                 next_val += i32::try_from(len).vortex_expect("chunk len fits i32");
                 let array = PrimitiveArray::from_iter(start..next_val).into_array();
-                Ok((ptr.advance(), array))
+                Ok(SequentialChunk::fully_defined(ptr.advance(), array))
             })
             .collect::<Vec<_>>();
         let stream = SequentialStreamAdapter::new(

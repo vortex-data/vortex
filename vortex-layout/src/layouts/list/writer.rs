@@ -42,14 +42,16 @@ use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::list::ListLayout;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
+#[cfg(test)]
 use crate::sequence::SequenceId;
 use crate::sequence::SequencePointer;
+use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStream;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
 /// Item carried on each child sub-stream: a sequenced, materialized chunk.
-type ChildChunk = VortexResult<(SequenceId, ArrayRef)>;
+type ChildChunk = VortexResult<SequentialChunk>;
 
 /// Strategy for writing list-typed arrays, with a fallback for non-list dtypes.
 ///
@@ -233,7 +235,7 @@ impl LayoutStrategy for ListLayoutStrategy {
 /// `validity_tx` is `Some` exactly when the list is nullable. Errors surface to the caller, which
 /// joins this against the child writers, rather than being hidden as an early channel close.
 async fn transpose_list_column(
-    first_chunk: (SequenceId, ArrayRef),
+    first_chunk: SequentialChunk,
     stream: SendableSequentialStream,
     session: VortexSession,
     elements_tx: Sender<ChildChunk>,
@@ -245,7 +247,7 @@ async fn transpose_list_column(
     let mut first = true;
     let mut chunks = futures::stream::iter([Ok(first_chunk)]).chain(stream);
     while let Some(chunk) = chunks.next().await {
-        let (sequence_id, array) = chunk?;
+        let (sequence_id, array, _) = chunk?.into_parts();
         let mut sp = sequence_id.descend();
         let ListDataParts {
             elements,
@@ -260,10 +262,13 @@ async fn transpose_list_column(
         first = false;
 
         if elements_tx
-            .send(Ok((sp.advance(), elements)))
+            .send(Ok(SequentialChunk::fully_defined(sp.advance(), elements)))
             .await
             .is_err()
-            || offsets_tx.send(Ok((sp.advance(), offsets))).await.is_err()
+            || offsets_tx
+                .send(Ok(SequentialChunk::fully_defined(sp.advance(), offsets)))
+                .await
+                .is_err()
         {
             vortex_bail!("list child writer finished before all chunks were sent");
         }
@@ -272,7 +277,7 @@ async fn transpose_list_column(
                 .execute_mask(row_count, &mut exec_ctx)?
                 .into_array();
             if validity_tx
-                .send(Ok((sp.advance(), validity)))
+                .send(Ok(SequentialChunk::fully_defined(sp.advance(), validity)))
                 .await
                 .is_err()
             {
@@ -470,7 +475,7 @@ mod tests {
     ) -> VortexResult<()> {
         let segments = Arc::new(TestSegments::default());
         let (_, eof) = SequenceId::root().split();
-        let empty = stream::empty::<VortexResult<(SequenceId, ArrayRef)>>().boxed();
+        let empty = stream::empty::<VortexResult<SequentialChunk>>().boxed();
         let stream = SequentialStreamAdapter::new(i32_list_dtype(nullable), empty).sendable();
         let session = layout_test_session();
 
