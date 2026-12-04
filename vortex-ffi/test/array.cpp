@@ -58,6 +58,42 @@ TEST_CASE("Primitive array creation", "[array]") {
     vx_array_free(array);
 }
 
+TEST_CASE("Fixed-size binary C API", "[array]") {
+    vx_error *error = nullptr;
+    const char packed[] = {'a', '\0', 'c', 'd', 'e', 'f'};
+    const vx_validity validity {VX_VALIDITY_ALL_VALID, nullptr};
+    const vx_array *array = vx_array_new_fixed_size_binary({packed, sizeof(packed)}, 3, 2, &validity, &error);
+    require_no_error(error);
+    defer {
+        vx_array_free(array);
+    };
+    REQUIRE(vx_array_has_dtype(array, DTYPE_FIXED_SIZE_BINARY));
+    REQUIRE(vx_array_len(array) == 2);
+
+    const vx_dtype *dtype = vx_array_dtype(array);
+    defer {
+        vx_dtype_free(dtype);
+    };
+    REQUIRE(vx_dtype_fixed_size_binary_width(dtype) == 3);
+    const vx_view first = vx_array_binary_at(array, 0, &error);
+    require_no_error(error);
+    REQUIRE(to_string_view(first) == std::string_view(packed, 3));
+
+    const vx_scalar *scalar = vx_scalar_new_fixed_size_binary(nullptr, 0, false, &error);
+    require_no_error(error);
+    defer {
+        vx_scalar_free(scalar);
+    };
+    const vx_dtype *scalar_dtype = vx_scalar_dtype(scalar);
+    defer {
+        vx_dtype_free(scalar_dtype);
+    };
+    REQUIRE(vx_dtype_get_variant(scalar_dtype) == DTYPE_FIXED_SIZE_BINARY);
+    REQUIRE(vx_dtype_fixed_size_binary_width(scalar_dtype) == 0);
+    REQUIRE_FALSE(vx_scalar_is_null(scalar));
+    REQUIRE(vx_scalar_get_binary(scalar).len == 0);
+}
+
 TEST_CASE("Bool view", "[array]") {
     std::vector<uint8_t> buffer(2, UINT8_MAX);
     constexpr size_t ELEMENTS = 10;
