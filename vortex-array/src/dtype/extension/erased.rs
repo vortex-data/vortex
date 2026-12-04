@@ -49,7 +49,8 @@ impl ExtDTypeRef {
         self.0.storage_dtype()
     }
 
-    pub(crate) fn legacy_storage(&self) -> Option<LegacyExtStorage> {
+    /// Returns the historical storage representation accepted when reading this type.
+    pub fn legacy_storage(&self) -> Option<LegacyExtStorage> {
         self.0.legacy_storage()
     }
 

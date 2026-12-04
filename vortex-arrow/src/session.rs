@@ -13,8 +13,7 @@
 //!   dispatch.
 //! * An [`ArrowImportVTable`] is dispatched by the **source Arrow extension name** carried
 //!   on the incoming [`Field`]. The plugin is responsible for both preserving extension
-//!   identity and re-encoding storage if needed (e.g. Arrow `FixedSizeBinary[16]` for UUID
-//!   becomes Vortex `FixedSizeList<u8; 16>`).
+//!   identity and re-encoding storage if needed.
 //!
 //! Multiple plugins may register against the same key. They are tried in registration order;
 //! each may return [`ArrowExport::Unsupported`] / [`ArrowImport::Unsupported`] to defer to
@@ -71,6 +70,7 @@ use vortex_session::ArcSwapMap;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
+use vortex_session::VortexSession;
 use vortex_session::registry::Id;
 use vortex_temporal::datetime::AnyTemporal;
 
@@ -158,8 +158,7 @@ impl<'a> IntoArrowField<'a> for Nullability {
 /// Plugin layer for exporting a Vortex array to an Arrow extension type.
 ///
 /// A successful export **must** preserve the logical value of each row, including nulls. The
-/// physical layout can change. For example, a UUID stored as a fixed-size list of 16 bytes can
-/// export as Arrow `FixedSizeBinary(16)` with the same bytes.
+/// physical layout can change.
 ///
 /// Importing an inferred field with [`ArrowSession::from_arrow_field`] **must** recover the
 /// complete Vortex dtype passed to [`ArrowSession::to_arrow_field`], including extension IDs,
@@ -994,7 +993,17 @@ impl ArrowSession {
         let imported = self.from_arrow_array_canonical(storage, field)?;
 
         match self.ext_dtype_to_wrap(field, imported.dtype())? {
-            Some(ext_dtype) => Ok(ExtensionArray::try_new(ext_dtype, imported)?.into_array()),
+            Some(ext_dtype) => {
+                let storage = if imported.dtype() != ext_dtype.storage_dtype()
+                    && let Some(legacy) = ext_dtype.legacy_storage()
+                    && imported.dtype() == &legacy.dtype
+                {
+                    (legacy.upgrade_array)(imported, &VortexSession::empty())?
+                } else {
+                    imported
+                };
+                Ok(ExtensionArray::try_new(ext_dtype, storage)?.into_array())
+            }
             None => Ok(imported),
         }
     }

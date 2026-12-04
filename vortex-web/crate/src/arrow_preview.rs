@@ -156,6 +156,7 @@ mod tests {
     use vortex::VortexSessionDefault;
     use vortex::array::IntoArray;
     use vortex::array::arrays::ExtensionArray;
+    use vortex::array::arrays::FixedSizeBinaryArray;
     use vortex::array::arrays::FixedSizeListArray;
     use vortex::array::arrays::ListViewArray;
     use vortex::array::arrays::NullArray;
@@ -396,8 +397,8 @@ mod tests {
         let session = VortexSession::default();
         let uuid_dtype =
             ExtDType::<Uuid>::try_new(UuidMetadata::default(), Nullability::NonNullable)?.erased();
-        let storage = FixedSizeListArray::try_new(
-            PrimitiveArray::from_iter([0u8; 16]).into_array(),
+        let storage = FixedSizeBinaryArray::try_new(
+            ByteBuffer::copy_from([0u8; 16]),
             16,
             Validity::NonNullable,
             1,

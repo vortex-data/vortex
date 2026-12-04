@@ -220,7 +220,7 @@ impl LogicalKind {
 
         let dtype = match self {
             Self::Uuid => ExtDType::try_with_vtable(Uuid, UuidMetadata::default(), nullability)
-                .vortex_expect("UUID storage is a fixed-size list of 16 non-nullable bytes")
+                .vortex_expect("UUID metadata has no version constraint")
                 .erased(),
             Self::Json => ExtDType::try_with_vtable(Json, EmptyMetadata, nullability)
                 .vortex_expect("JSON storage was constructed as UTF-8")

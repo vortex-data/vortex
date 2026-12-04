@@ -140,11 +140,13 @@ mod tests {
 
     use arrow_array::DictionaryArray;
     use arrow_array::FixedSizeBinaryArray;
+    use arrow_array::FixedSizeListArray;
     use arrow_array::Int32Array;
     use arrow_array::MapArray as ArrowMapArray;
     use arrow_array::RecordBatch;
     use arrow_array::RecordBatchIterator;
     use arrow_array::StructArray as ArrowStructArray;
+    use arrow_array::UInt8Array;
     use arrow_array::ffi_stream;
     use arrow_array::new_null_array;
     use arrow_array::types::Int32Type;
@@ -321,6 +323,36 @@ mod tests {
             session.to_arrow_datatype(&DType::Utf8(Nullability::Nullable))?,
             DataType::Utf8View
         );
+        Ok(())
+    }
+
+    #[test]
+    fn import_legacy_storage_named_by_vortex_id() -> VortexResult<()> {
+        let session = uuid_session();
+        let arrow = session.arrow();
+        let bytes = *b"0123456789abcdef";
+        let child = Arc::new(Field::new("item", DataType::UInt8, false));
+        let storage = FixedSizeListArray::try_new(
+            child,
+            UUID_BYTE_LEN,
+            Arc::new(UInt8Array::from_iter_values(
+                bytes.into_iter().chain([0; 16]),
+            )),
+            Some(NullBuffer::from(vec![true, false])),
+        )?;
+        let expected_storage =
+            VortexFixedSizeBinaryArray::from_option_iter([Some(bytes), None], UUID_WIDTH);
+        let dtype = uuid_dtype(true);
+        let field = arrow
+            .to_arrow_storage_field("id", dtype.as_extension())?
+            .with_data_type(storage.data_type().clone());
+        let expected =
+            ExtensionArray::try_new(dtype.as_extension().clone(), expected_storage.into_array())?;
+
+        assert_eq!(arrow.from_arrow_field(&field)?, dtype);
+        let actual = arrow.from_arrow_array(Arc::new(storage), &field)?;
+        assert_arrays_eq!(actual, expected, &mut session.create_execution_ctx());
+
         Ok(())
     }
 
