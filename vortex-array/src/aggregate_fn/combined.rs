@@ -24,6 +24,7 @@ use crate::aggregate_fn::AggregateDTypes;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnVTable;
 use crate::aggregate_fn::DynAccumulator;
+use crate::aggregate_fn::definedness::DefinedBatch;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
@@ -313,6 +314,20 @@ impl<T: BinaryCombined> AggregateFnVTable for Combined<T> {
     ) -> VortexResult<bool> {
         state.0.accumulate(batch, ctx)?;
         state.1.accumulate(batch, ctx)?;
+        Ok(true)
+    }
+
+    /// Hand the definedness to each child, which gives it the child's own semantics. The children
+    /// keep the parent's input dtype, so their states merge with those of undefined batches.
+    fn try_accumulate_defined(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        state: &mut Self::Partial,
+        batch: &mut DefinedBatch<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        state.0.accumulate_defined(batch, ctx)?;
+        state.1.accumulate_defined(batch, ctx)?;
         Ok(true)
     }
 
