@@ -17,7 +17,6 @@ mod utf8;
 
 use std::ops::Deref;
 
-use arrow_schema::DataType;
 use arrow_schema::Field;
 pub(crate) use ptype::*;
 use pyo3::Bound;
@@ -208,18 +207,18 @@ impl PyDType {
     #[pyo3(signature = (arrow_dtype, *, non_nullable = false))]
     fn from_arrow<'py>(
         cls: &Bound<'py, PyType>,
-        #[pyo3(from_py_with = import_arrow_dtype)] arrow_dtype: DataType,
+        #[pyo3(from_py_with = import_arrow_field)] arrow_dtype: Field,
         non_nullable: bool,
     ) -> PyResult<Bound<'py, PyDType>> {
         let dtype = session()
             .arrow()
-            .from_arrow_field(&Field::new("_", arrow_dtype, !non_nullable))
+            .from_arrow_field(&arrow_dtype.with_nullable(!non_nullable))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
         Self::init(cls.py(), dtype)
     }
 }
 
-fn import_arrow_dtype(obj: &Bound<PyAny>) -> PyResult<DataType> {
-    DataType::from_pyarrow(&obj.as_borrowed())
+fn import_arrow_field(obj: &Bound<PyAny>) -> PyResult<Field> {
+    Field::from_pyarrow(&obj.as_borrowed())
 }

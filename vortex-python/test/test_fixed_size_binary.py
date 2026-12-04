@@ -3,6 +3,7 @@
 
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 import pyarrow as pa
 import pytest
@@ -79,6 +80,33 @@ def test_empty_chunked_arrow_round_trip() -> None:
     array = vx.array(arrow)
     assert array.dtype == vx.fixed_size_binary(3)
     assert array.to_arrow_array() == arrow
+
+
+@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pa.uuid() requires pyarrow >= 18")
+def test_uuid_arrow_import_preserves_extension_type() -> None:
+    value = UUID(int=42)
+    dtype = pa.uuid()
+    arrow = pa.array([value.bytes, None], type=dtype)
+    expected_dtype = vx.scalar(value).dtype
+    assert vx.DType.from_arrow(dtype, non_nullable=True) == expected_dtype
+
+    for source in (arrow, pa.chunked_array([arrow])):
+        array = vx.array(source)
+        assert array.scalar_at(0).as_py() == value
+        assert array.scalar_at(1).as_py() is None
+        assert array.to_arrow_array(combine_chunks=True) == arrow
+
+
+def test_ordered_dictionary_import_rejects_fixed_size_binary() -> None:
+    values = pa.array([b"def", b"abc"], type=pa.binary(3))
+    arrow = pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), values, ordered=True)
+
+    with pytest.raises(ValueError, match="ordered dictionary"):
+        vx.DType.from_arrow(arrow.type)
+    with pytest.raises(RuntimeError, match="ordered dictionary"):
+        vx.array(arrow)
+    with pytest.raises(ValueError, match="ordered dictionary"):
+        vx.array(pa.chunked_array([arrow]))
 
 
 def test_nested_arrow_round_trip() -> None:
