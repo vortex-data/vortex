@@ -47,6 +47,7 @@ use crate::array::ArrayView;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::ListView;
+use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::arrays::map::MapArraySlotsExt;
 use crate::arrays::varbinview::BinaryView;
 use crate::dtype::DType;
@@ -239,8 +240,14 @@ pub(crate) fn canonical_uncompressed_size_in_bytes(
         Canonical::Struct(array) => struct_uncompressed_size_in_bytes(array, ctx),
         Canonical::Union(array) => union_uncompressed_size_in_bytes(array, ctx),
         Canonical::Extension(array) => extension_uncompressed_size_in_bytes(array, ctx),
-        Canonical::FixedSizeBinary(_) => {
-            vortex_bail!("UncompressedSizeInBytes is not supported for FixedSizeBinary arrays yet")
+        Canonical::FixedSizeBinary(array) => {
+            let values = checked_len_mul(
+                array.len(),
+                array.byte_width() as usize,
+                "fixed-size binary",
+            )?;
+            let validity = array.validity()?.execute_mask(array.len(), ctx)?;
+            add_validity_size(values, validity)
         }
         Canonical::Variant(_) => {
             vortex_bail!("UncompressedSizeInBytes is not supported for Variant arrays")
@@ -253,7 +260,9 @@ pub(crate) fn constant_uncompressed_size_in_bytes(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<u64> {
     let value_size = match array.dtype() {
-        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
+        DType::FixedSizeBinary(width, _) => {
+            checked_len_mul(array.len(), *width as usize, "fixed-size binary")?
+        }
         DType::Null => return Ok(0),
         DType::Bool(_) => packed_bit_buffer_size_in_bytes(array.len())?,
         DType::Primitive(ptype, _) => {
@@ -286,9 +295,10 @@ pub(crate) fn constant_uncompressed_size_in_bytes(
         }
     };
 
-    value_size
-        .checked_add(constant_validity_size(array, ctx)?)
-        .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))
+    add_validity_size(
+        value_size,
+        array.validity()?.execute_mask(array.len(), ctx)?,
+    )
 }
 
 fn constant_varbinview_value_size(len: usize, scalar_len: Option<usize>) -> VortexResult<u64> {
@@ -307,12 +317,10 @@ fn constant_varbinview_value_size(len: usize, scalar_len: Option<usize>) -> Vort
         .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))
 }
 
-fn constant_validity_size(
-    array: ArrayView<'_, Constant>,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<u64> {
-    let validity = array.validity()?.execute_mask(array.len(), ctx)?;
-    validity_uncompressed_size_in_bytes(validity)
+fn add_validity_size(value_size: u64, validity: Mask) -> VortexResult<u64> {
+    value_size
+        .checked_add(validity_uncompressed_size_in_bytes(validity)?)
+        .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))
 }
 
 fn checked_len_mul(len: usize, width: usize, name: &str) -> VortexResult<u64> {
@@ -327,13 +335,13 @@ fn checked_len_mul(len: usize, width: usize, name: &str) -> VortexResult<u64> {
 
 fn supports_uncompressed_size_in_bytes(dtype: &DType) -> bool {
     match dtype {
-        DType::FixedSizeBinary(..) => false,
         DType::Null
         | DType::Bool(_)
         | DType::Primitive(..)
         | DType::Decimal(..)
         | DType::Utf8(_)
-        | DType::Binary(_) => true,
+        | DType::Binary(_)
+        | DType::FixedSizeBinary(..) => true,
         DType::List(element_dtype, _) | DType::FixedSizeList(element_dtype, ..) => {
             supports_uncompressed_size_in_bytes(element_dtype)
         }

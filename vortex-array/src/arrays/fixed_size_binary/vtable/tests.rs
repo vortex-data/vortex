@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 use futures::future::BoxFuture;
+use hegel::TestCase;
+use hegel::generators as gs;
 use rstest::rstest;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
@@ -18,12 +20,20 @@ use vortex_session::VortexSession;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
+use crate::aggregate_fn::NumericalAggregateOpts;
+use crate::aggregate_fn::fns::is_sorted::is_sorted;
+use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
+use crate::aggregate_fn::fns::min_max::MinMaxResult;
+use crate::aggregate_fn::fns::min_max::min_max;
+use crate::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
+use crate::arrays::ChunkedArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::assert_arrays_eq;
 use crate::buffer::BufferHandle;
 use crate::buffer::DeviceBuffer;
+use crate::builtins::ArrayBuiltins;
 use crate::compute::conformance::filter::test_filter_conformance;
 use crate::compute::conformance::mask::test_mask_conformance;
 use crate::compute::conformance::take::test_take_conformance;
@@ -320,6 +330,112 @@ fn scalar_at_on_device() -> VortexResult<()> {
         array.into_array().execute_scalar(1, &mut ctx)?,
         Scalar::fixed_size_binary(ByteBuffer::copy_from(b"def"), Nullability::NonNullable),
     );
+    Ok(())
+}
+
+#[vortex_hegel::test(test_cases = 16)]
+fn test_fixed_size_binary_order_and_fill(tc: TestCase) {
+    let width = tc.draw(gs::sampled_from(&[0u32, 1, 3, 16]));
+    let width_usize = width as usize;
+    let bytes = gs::vecs(gs::integers::<u8>())
+        .min_size(width_usize)
+        .max_size(width_usize);
+    let mut rows: Vec<Option<Vec<u8>>> = tc.draw(gs::vecs(gs::optional(bytes)).max_size(24));
+    if tc.draw(gs::booleans()) {
+        rows.sort_unstable();
+    }
+
+    let split = tc.draw(gs::integers::<usize>().max_value(rows.len()));
+    check_fixed_size_binary_order_and_fill(width, &rows, split)
+        .vortex_expect("check fixed-size binary order and fill");
+}
+
+fn check_fixed_size_binary_order_and_fill(
+    width: u32,
+    rows: &[Option<Vec<u8>>],
+    split: usize,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let make_array = |rows: &[Option<Vec<u8>>]| {
+        FixedSizeBinaryArray::from_option_iter(rows.iter().map(Option::as_deref), width)
+            .into_array()
+    };
+    let array = make_array(rows);
+    let chunked = ChunkedArray::try_new(
+        [make_array(&rows[..split]), make_array(&rows[split..])],
+        array.dtype().clone(),
+    )?
+    .into_array();
+
+    let make_scalar = |bytes: &[u8]| {
+        Scalar::fixed_size_binary(ByteBuffer::copy_from(bytes), Nullability::NonNullable)
+    };
+    let expected_min_max = rows
+        .iter()
+        .flatten()
+        .min()
+        .zip(rows.iter().flatten().max())
+        .map(|(min, max)| MinMaxResult {
+            min: make_scalar(min),
+            max: make_scalar(max),
+        });
+    let sorted = rows.windows(2).all(|pair| pair[0] <= pair[1]);
+    let strictly_sorted = rows.windows(2).all(|pair| pair[0] < pair[1]);
+
+    for input in [&array, &chunked] {
+        assert_eq!(
+            min_max(input, &mut ctx, NumericalAggregateOpts::default())?,
+            expected_min_max
+        );
+        assert_eq!(is_sorted(input, &mut ctx)?, sorted);
+        assert_eq!(is_strict_sorted(input, &mut ctx)?, strictly_sorted);
+    }
+
+    let fill = vec![0xfe; width as usize];
+    let expected = FixedSizeBinaryArray::from_iter(
+        rows.iter().map(|value| value.as_deref().unwrap_or(&fill)),
+        width,
+    );
+    assert_arrays_eq!(chunked.fill_null(make_scalar(&fill))?, expected, &mut ctx);
+
+    Ok(())
+}
+
+#[rstest]
+#[case::empty_payload(0)]
+#[case::aligned_payload(16)]
+fn test_fixed_size_binary_uncompressed_size(#[case] width: u32) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let bytes = vec![0xff; width as usize];
+    let payload_size = 3 * width as usize;
+    let array = FixedSizeBinaryArray::from_option_iter([None, Some(&bytes), None], width);
+    let constant = ConstantArray::new(
+        Scalar::fixed_size_binary(bytes, Nullability::NonNullable),
+        3,
+    )
+    .into_array();
+
+    // The nullable array uses one packed byte for validity; the constant has no validity buffer.
+    assert_eq!(
+        uncompressed_size_in_bytes(&array.into_array(), &mut ctx)?,
+        payload_size + 1,
+    );
+    assert_eq!(
+        uncompressed_size_in_bytes(&constant, &mut ctx)?,
+        payload_size,
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_fixed_size_binary_sorted_on_device() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes(ByteBuffer::copy_from(b"abcdef"))));
+    let array = FixedSizeBinaryArray::try_new_handle(values, 3, Validity::NonNullable, 2)?;
+
+    assert!(is_strict_sorted(&array.into_array(), &mut ctx)?);
+
     Ok(())
 }
 

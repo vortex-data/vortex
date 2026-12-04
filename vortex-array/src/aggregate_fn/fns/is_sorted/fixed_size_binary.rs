@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! Lexicographic sortedness for fixed-size binary arrays.
+
+use vortex_error::VortexResult;
+use vortex_mask::Mask;
+
+use super::byte_rows_sorted;
+use crate::ExecutionCtx;
+use crate::aggregate_fn::fns::fixed_size_bytes::byte_rows;
+use crate::arrays::FixedSizeBinaryArray;
+use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
+
+/// Check whether fixed-size binary values are sorted by byte, with nulls first.
+pub(super) fn check_fixed_size_binary_sorted(
+    array: &FixedSizeBinaryArray,
+    strict: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    let mask = array.validity()?.execute_mask(array.len(), ctx)?;
+    if array.byte_width() == 0 {
+        return Ok(zero_width_rows_sorted(&mask, strict));
+    }
+
+    let bytes = array.buffer_handle().try_to_host_sync()?;
+    let rows = byte_rows(&bytes, array.len(), array.byte_width() as usize);
+    Ok(byte_rows_sorted(rows, mask.iter(), strict))
+}
+
+fn zero_width_rows_sorted(validity: &Mask, strict: bool) -> bool {
+    // Strict order can contain at most one null followed by one empty value.
+    if strict {
+        return validity.len() < 2 || (validity.len() == 2 && validity.first() == Some(1));
+    }
+
+    // The empty values are all equal, so valid rows must form a suffix.
+    validity
+        .first()
+        .is_none_or(|first_valid| first_valid == validity.false_count())
+}
