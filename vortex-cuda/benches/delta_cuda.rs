@@ -23,14 +23,19 @@ use criterion::Criterion;
 use criterion::Throughput;
 use futures::executor::block_on;
 use mimalloc::MiMalloc;
+use vortex::array::ArrayRef;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
+use vortex::array::arrays::DictArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::validity::Validity;
 use vortex::buffer::Buffer;
 use vortex::dtype::NativePType;
+use vortex::encodings::fastlanes::BitPacked;
 use vortex::encodings::fastlanes::Delta;
 use vortex::encodings::fastlanes::DeltaArray;
+use vortex::encodings::fastlanes::DeltaArraySlotsExt;
+use vortex::encodings::runend::RunEnd;
 use vortex::error::VortexExpect;
 use vortex::session::VortexSession;
 use vortex_array::test_harness::mark_optimized;
@@ -49,19 +54,74 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(vortex_cuda::cuda_sessio
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-/// Builds a delta-encoded array of `len` values that stay inside `T`.
+/// Builds a delta-encoded array of `len` values with small deltas (fitting in 4 bits).
 fn make_delta_array<T>(len: usize) -> DeltaArray
 where
     T: NativePType + From<u8>,
 {
-    // A small repeating step keeps every delta narrow, which is the shape delta is chosen for.
     let data: Vec<T> = (0..len)
-        .map(|i| <T as From<u8>>::from(u8::try_from(i % 251).vortex_expect("modulo fits u8")))
+        .map(|i| {
+            <T as From<u8>>::from(u8::try_from((i / 128) % 251).vortex_expect("modulo fits u8"))
+        })
         .collect();
     let primitive = PrimitiveArray::new(Buffer::from(data), Validity::NonNullable);
 
     let mut ctx = SESSION.create_execution_ctx();
     Delta::try_from_primitive_array(&primitive, &mut ctx).vortex_expect("failed to delta encode")
+}
+
+/// Wraps `delta`'s deltas child in `BitPacked` at `bit_width` bits.
+fn make_delta_bitpacked(delta: &DeltaArray, bit_width: u8) -> ArrayRef {
+    let mut ctx = SESSION.create_execution_ctx();
+    let bp = BitPacked::encode(delta.deltas(), bit_width, &mut ctx)
+        .vortex_expect("failed to bitpack deltas")
+        .into_array();
+    Delta::try_new(
+        delta.bases().clone(),
+        bp,
+        Validity::NonNullable,
+        0,
+        delta.len(),
+    )
+    .vortex_expect("failed to build Delta(BitPacked)")
+    .into_array()
+}
+
+fn bench_array_modes(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    name: &str,
+    len_str: &str,
+    array: &ArrayRef,
+) {
+    mark_optimized(array, &vortex_cuda::cuda_session()).unwrap();
+
+    for (mode_name, mode) in [
+        ("standalone", CudaDispatchMode::StandaloneOnly),
+        ("dispatch", CudaDispatchMode::DynDispatchOnly),
+    ] {
+        group.bench_with_input(
+            BenchmarkId::new(format!("{name}/{mode_name}"), len_str),
+            array,
+            |b, array| {
+                b.iter_custom(|iters| {
+                    let timed = TimedLaunchStrategy::default();
+                    let timer = timed.timer();
+
+                    let mut cuda_ctx =
+                        CudaSession::create_execution_ctx(&vortex_cuda::cuda_session())
+                            .vortex_expect("failed to create execution context")
+                            .with_dispatch_mode(mode)
+                            .with_launch_strategy(Arc::new(timed));
+
+                    for _ in 0..iters {
+                        block_on(array.clone().execute_cuda(&mut cuda_ctx)).unwrap();
+                    }
+
+                    Duration::from_nanos(timer.load(Ordering::Relaxed))
+                });
+            },
+        );
+    }
 }
 
 fn benchmark_delta_typed<T>(c: &mut Criterion, type_name: &str)
@@ -74,29 +134,77 @@ where
         group.throughput(Throughput::Bytes((len * size_of::<T>()) as u64));
 
         let delta = make_delta_array::<T>(len);
-        mark_optimized(delta.as_array(), &vortex_cuda::cuda_session()).unwrap();
+        bench_array_modes(
+            &mut group,
+            &format!("cuda/delta_primitive/{type_name}"),
+            len_str,
+            &delta.clone().into_array(),
+        );
 
-        group.bench_with_input(
-            BenchmarkId::new(format!("cuda/delta/{type_name}"), len_str),
-            &delta,
-            |b, delta| {
-                b.iter_custom(|iters| {
-                    let timed = TimedLaunchStrategy::default();
-                    let timer = timed.timer();
+        let delta_bp = make_delta_bitpacked(&delta, 4);
+        bench_array_modes(
+            &mut group,
+            &format!("cuda/delta_bitpacked_4bw/{type_name}"),
+            len_str,
+            &delta_bp,
+        );
+    }
 
-                    let mut cuda_ctx =
-                        CudaSession::create_execution_ctx(&vortex_cuda::cuda_session())
-                            .vortex_expect("failed to create execution context")
-                            .with_dispatch_mode(CudaDispatchMode::StandaloneOnly)
-                            .with_launch_strategy(Arc::new(timed));
+    group.finish();
+}
 
-                    for _ in 0..iters {
-                        block_on(delta.clone().into_array().execute_cuda(&mut cuda_ctx)).unwrap();
-                    }
+fn benchmark_delta_compositions(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cuda");
+    let mut ctx = SESSION.create_execution_ctx();
 
-                    Duration::from_nanos(timer.load(Ordering::Relaxed))
-                });
-            },
+    for &(len, len_str) in BENCH_SIZES {
+        group.throughput(Throughput::Bytes((len * size_of::<u32>()) as u64));
+
+        // Input-stage Delta: RunEnd(ends = Delta(BitPacked), values = Primitive)
+        let num_runs = 1024u32;
+        let run_len = (len / num_runs as usize).max(1);
+        let ends = PrimitiveArray::from_iter(
+            (1..=num_runs).map(|i| u32::try_from((i as usize * run_len).min(len)).unwrap()),
+        );
+        let ends_delta = Delta::try_from_primitive_array(&ends, &mut ctx).unwrap();
+        let ends_fused = make_delta_bitpacked(&ends_delta, 18);
+        let values = PrimitiveArray::from_iter(0..num_runs).into_array();
+        let runend = RunEnd::new(ends_fused, values, &mut ctx).into_array();
+        bench_array_modes(
+            &mut group,
+            "cuda/runend_delta_bp_ends/u32",
+            len_str,
+            &runend,
+        );
+
+        // Multi-stage output Delta: Delta(deltas = Dict(codes = BitPacked, values = Primitive))
+        let delta = make_delta_array::<u32>(len);
+        let deltas_prim = delta
+            .deltas()
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)
+            .unwrap();
+        let dict_vals = PrimitiveArray::from_iter(0..256u32).into_array();
+        let bp_codes = BitPacked::encode(&deltas_prim.into_array(), 8, &mut ctx)
+            .unwrap()
+            .into_array();
+        let dict_deltas = DictArray::try_new(bp_codes, dict_vals)
+            .unwrap()
+            .into_array();
+        let delta_dict = Delta::try_new(
+            delta.bases().clone(),
+            dict_deltas,
+            Validity::NonNullable,
+            0,
+            len,
+        )
+        .unwrap()
+        .into_array();
+        bench_array_modes(
+            &mut group,
+            "cuda/delta_dict_bp8bw/u32",
+            len_str,
+            &delta_dict,
         );
     }
 
@@ -108,6 +216,7 @@ fn benchmark_delta(c: &mut Criterion) {
     benchmark_delta_typed::<u16>(c, "u16");
     benchmark_delta_typed::<u32>(c, "u32");
     benchmark_delta_typed::<u64>(c, "u64");
+    benchmark_delta_compositions(c);
 }
 
 criterion::criterion_group! {

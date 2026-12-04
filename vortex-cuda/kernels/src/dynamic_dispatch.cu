@@ -779,19 +779,28 @@ __device__ inline T *decode_stage_to_smem(const Stage &stage,
     return smem_out;
 }
 
-/// Output stage containing one `ScalarOp::DELTA`: decodes each 1024-element chunk of pre-delta
-/// values into smem scratch, undoes the FastLanes delta in place, then untransposes, applies
-/// post-delta scalar ops, and streaming-stores to global memory.
-template <typename T>
-__device__ void execute_delta_output_stage(T *__restrict output,
-                                           const Stage &stage,
-                                           char *__restrict smem,
-                                           uint64_t block_start,
-                                           uint32_t block_len) {
-    uint8_t delta_idx = 0;
-    while (delta_idx < stage.num_scalar_ops && stage.scalar_ops[delta_idx].op_code != ScalarOp::DELTA) {
-        ++delta_idx;
+/// Returns the index of `ScalarOp::DELTA` in `stage.scalar_ops`, or `-1` if absent.
+__device__ inline int find_delta_op(const Stage &stage) {
+    for (uint8_t i = 0; i < stage.num_scalar_ops; ++i) {
+        if (stage.scalar_ops[i].op_code == ScalarOp::DELTA) {
+            return i;
+        }
     }
+    return -1;
+}
+
+/// Execute a stage containing `ScalarOp::DELTA` at `delta_idx`: decodes each 1024-element chunk
+/// of pre-delta values into `scratch`, undoes the FastLanes delta in place, then untransposes,
+/// applies post-delta scalar ops, and writes to `dst` (streaming-store for global output, normal
+/// store for shared-memory input stages).
+template <typename T, bool STREAMING_STORE>
+__device__ void execute_delta_stage(T *__restrict dst,
+                                    const Stage &stage,
+                                    uint8_t delta_idx,
+                                    T *__restrict scratch,
+                                    char *__restrict smem,
+                                    uint64_t range_start,
+                                    uint32_t range_len) {
     const auto &delta = stage.scalar_ops[delta_idx].params.delta;
     const T *bases = reinterpret_cast<const T *>(delta.bases_ptr);
     const ScalarOp *post_ops = stage.scalar_ops + delta_idx + 1;
@@ -799,28 +808,30 @@ __device__ void execute_delta_output_stage(T *__restrict output,
     Stage pre_stage = stage;
     pre_stage.num_scalar_ops = delta_idx;
 
-    T *scratch = reinterpret_cast<T *>(smem + stage.smem_byte_offset);
-
-    for (uint32_t elem_idx = 0; elem_idx < block_len;) {
-        const uint64_t natural_pos = block_start + elem_idx + delta.offset;
+    for (uint32_t elem_idx = 0; elem_idx < range_len;) {
+        const uint64_t natural_pos = range_start + elem_idx + delta.offset;
         const uint32_t smem_align = static_cast<uint32_t>(natural_pos % FL_CHUNK);
-        const uint32_t chunk_len = min(FL_CHUNK - smem_align, block_len - elem_idx);
+        const uint32_t chunk_len = min(FL_CHUNK - smem_align, range_len - elem_idx);
         const uint64_t chunk = natural_pos / FL_CHUNK;
 
         decode_stage_to_smem<T>(pre_stage, scratch, chunk * FL_CHUNK, FL_CHUNK, smem);
         undelta_chunk_inplace<T>(scratch, bases + chunk * FL_LANES<T>);
 
         for (uint32_t i = threadIdx.x; i < chunk_len; i += blockDim.x) {
-            const uint64_t gpos = block_start + elem_idx + i;
+            const uint64_t gpos = range_start + elem_idx + i;
             T val = scratch[fl_untranspose_index(smem_align + i)];
             apply_scalar_ops<T, 1>(&val, post_ops, num_post_ops, gpos, smem);
-            __stcs(&output[gpos], val);
+            if constexpr (STREAMING_STORE) {
+                __stcs(&dst[gpos], val);
+            } else {
+                dst[gpos] = val;
+            }
         }
         __syncthreads();
         elem_idx += chunk_len;
     }
 
-    scatter_scalar_patches<T>(stage, output, block_start, block_len);
+    scatter_scalar_patches<T>(stage, dst, range_start, range_len);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -855,11 +866,11 @@ enum class LoopMode {
     LoopRanges,
 };
 
-/// Whether the output stage executes a `ScalarOp::DELTA` chunk scan in shared memory.
+/// Whether any stage in the plan may execute a `ScalarOp::DELTA` chunk scan in shared memory.
 enum class DeltaMode {
-    /// Standard register-batched output stage (`execute_output_stage`).
+    /// Standard path with no delta support compiled in.
     Disabled,
-    /// Chunked smem delta output stage (`execute_delta_output_stage`).
+    /// Delta-capable path supporting `ScalarOp::DELTA` in both input and output stages.
     Enabled,
 };
 
@@ -878,20 +889,53 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
     const uint8_t *cursor = packed_plan + sizeof(struct PlanHeader);
     const uint8_t last = hdr->num_stages - 1;
 
+    // Input stages with `ScalarOp::DELTA` borrow the output stage's scratch tile, which is free
+    // until all input stages finish.
+    uint32_t scratch_byte_offset = 0;
+    if constexpr (DELTA_MODE == DeltaMode::Enabled) {
+        const uint8_t *scan = cursor;
+        for (uint8_t i = 0; i < last; ++i) {
+            parse_stage(scan);
+        }
+        scratch_byte_offset = parse_stage(scan).smem_byte_offset;
+    }
+
     for (uint8_t i = 0; i < last; ++i) {
         Stage input_stage = parse_stage(cursor);
+        if constexpr (DELTA_MODE == DeltaMode::Enabled) {
+            const int delta_idx = find_delta_op(input_stage);
+            if (delta_idx >= 0) {
+                execute_delta_stage<T, false>(reinterpret_cast<T *>(smem + input_stage.smem_byte_offset),
+                                              input_stage,
+                                              static_cast<uint8_t>(delta_idx),
+                                              reinterpret_cast<T *>(smem + scratch_byte_offset),
+                                              smem,
+                                              0,
+                                              input_stage.len);
+                continue;
+            }
+        }
         execute_input_stage<T>(input_stage, smem);
     }
 
     Stage output_stage = parse_stage(cursor);
+    const int output_delta_idx = (DELTA_MODE == DeltaMode::Enabled) ? find_delta_op(output_stage) : -1;
     auto run_range = [&](uint64_t block_start) {
         const uint64_t block_end = min(block_start + ELEMENTS_PER_BLOCK, array_len);
         const uint32_t block_len = static_cast<uint32_t>(block_end - block_start);
         if constexpr (DELTA_MODE == DeltaMode::Enabled) {
-            execute_delta_output_stage<T>(output, output_stage, smem, block_start, block_len);
-        } else {
-            execute_output_stage<T>(output, output_stage, smem, block_start, block_len);
+            if (output_delta_idx >= 0) {
+                execute_delta_stage<T, true>(output,
+                                             output_stage,
+                                             static_cast<uint8_t>(output_delta_idx),
+                                             reinterpret_cast<T *>(smem + output_stage.smem_byte_offset),
+                                             smem,
+                                             block_start,
+                                             block_len);
+                return;
+            }
         }
+        execute_output_stage<T>(output, output_stage, smem, block_start, block_len);
     };
 
     if constexpr (LOOP_MODE == LoopMode::SingleRange) {
@@ -927,7 +971,7 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
                                                 const __grid_constant__ struct DispatchPlanParam plan) {     \
         dynamic_dispatch<Type, LoopMode::LoopRanges, DeltaMode::Disabled>(output, array_len, plan.bytes);    \
     }                                                                                                        \
-    extern "C" __global__ void __launch_bounds__(BLOCK_SIZE, 32)                                             \
+    extern "C" __global__ void __launch_bounds__(BLOCK_SIZE, 16)                                             \
         dynamic_dispatch_##suffix##_delta(Type *__restrict output,                                           \
                                           uint64_t array_len,                                                \
                                           const __grid_constant__ struct DispatchPlanParam plan) {           \

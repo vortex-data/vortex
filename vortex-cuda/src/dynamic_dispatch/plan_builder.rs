@@ -480,13 +480,6 @@ impl Stage {
                 .sum::<usize>()
     }
 
-    /// Returns `true` if this stage contains a `StageOp::Delta`.
-    fn has_delta(&self) -> bool {
-        self.scalar_ops
-            .iter()
-            .any(|op| matches!(op, StageOp::Delta { .. }))
-    }
-
     /// Sub-chunk element offset for `BITUNPACK` sources, or `None` for other source ops.
     fn bitunpack_element_offset(&self) -> Option<u32> {
         match self.source.op_code {
@@ -671,9 +664,6 @@ impl FusedPlan {
 
         let len = array.len() as u32;
         let output = plan.walk(array.clone(), &mut pending_subtrees)?;
-        if plan.stages.iter().any(|(s, _, _)| s.has_delta()) {
-            vortex_bail!("Delta cannot be fused inside an input stage");
-        }
         plan.stages.push((output, plan.smem_byte_cursor, len));
 
         Ok((plan, pending_subtrees))
@@ -944,7 +934,9 @@ impl FusedPlan {
 
         let mut bases = delta.bases().clone();
         if let Some(slice) = bases.as_opt::<Slice>()
-            && let Some(reduced) = PLAN_SESSION.kernels().reduce_parent(slice.child(), &bases, 0)?
+            && let Some(reduced) = PLAN_SESSION
+                .kernels()
+                .reduce_parent(slice.child(), &bases, 0)?
         {
             bases = reduced;
         }
@@ -959,7 +951,11 @@ impl FusedPlan {
         };
 
         let pipeline = self.walk_child(delta.deltas().clone(), pending_subtrees)?;
-        if pipeline.has_delta() || pipeline.bitunpack_element_offset().unwrap_or(0) != 0 {
+        let has_nested_delta = pipeline
+            .scalar_ops
+            .iter()
+            .any(|op| matches!(op, StageOp::Delta { .. }));
+        if has_nested_delta || pipeline.bitunpack_element_offset().unwrap_or(0) != 0 {
             vortex_bail!(
                 "Delta deltas cannot be nested Delta or have a sub-chunk BITUNPACK offset"
             );
@@ -1334,6 +1330,7 @@ mod tests {
     use vortex::array::arrays::DictArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::SliceArray;
+    use vortex::array::arrays::WidenArray;
     use vortex::array::builtins::ArrayBuiltins;
     use vortex::buffer::Buffer;
     use vortex::buffer::ByteBuffer;
@@ -1523,6 +1520,94 @@ mod tests {
             DispatchPlan::new(&dict_shifted, CudaDispatchMode::DynDispatchOnly)?,
             DispatchPlan::Unfused
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_delta_plan_fusion_boundaries() -> VortexResult<()> {
+        let mut ctx = PLAN_SESSION.create_execution_ctx();
+        let prim_u32 = PrimitiveArray::from_iter((0..2048u32).map(|i| i * 3));
+        let delta = Delta::try_from_primitive_array(&prim_u32, &mut ctx)?;
+
+        // Primitive bases + BitPacked deltas -> Fused.
+        let bp_deltas = BitPacked::encode(delta.deltas(), 4, &mut ctx)?.into_array();
+        let fused = Delta::try_new(
+            delta.bases().clone(),
+            bp_deltas.clone(),
+            Validity::NonNullable,
+            0,
+            prim_u32.len(),
+        )?
+        .into_array();
+        assert!(matches!(
+            DispatchPlan::new(&fused, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::Fused(_)
+        ));
+
+        // Encoded bases -> PartiallyFused with bases as the single pending subtree.
+        let bp_bases = BitPacked::encode(delta.bases(), 14, &mut ctx)?.into_array();
+        let partial = Delta::try_new(
+            bp_bases,
+            bp_deltas,
+            Validity::NonNullable,
+            0,
+            prim_u32.len(),
+        )?
+        .into_array();
+        assert!(matches!(
+            DispatchPlan::new(&partial, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::PartiallyFused { pending_subtrees, .. } if pending_subtrees.len() == 1
+        ));
+
+        // Nested Delta -> Unfused.
+        let inner = Delta::try_from_primitive_array(
+            &delta.deltas().clone().execute::<PrimitiveArray>(&mut ctx)?,
+            &mut ctx,
+        )?
+        .into_array();
+        let nested = Delta::try_new(
+            delta.bases().clone(),
+            inner,
+            Validity::NonNullable,
+            0,
+            prim_u32.len(),
+        )?
+        .into_array();
+        assert!(matches!(
+            DispatchPlan::new(&nested, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::Unfused
+        ));
+
+        // Width mismatch (Widen<u32>(Delta<u16>)) -> Unfused.
+        let prim_u16 = PrimitiveArray::from_iter(0..1024u16);
+        let delta_u16 = Delta::try_from_primitive_array(&prim_u16, &mut ctx)?.into_array();
+        let widened = WidenArray::try_new(
+            delta_u16,
+            DType::Primitive(PType::U32, Nullability::NonNullable),
+        )?
+        .into_array();
+        assert!(matches!(
+            DispatchPlan::new(&widened, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::Unfused
+        ));
+
+        // Sub-chunk BitPacked offset inside deltas -> Unfused.
+        let longer = PrimitiveArray::from_iter((0..3072u32).map(|i| i % 8)).into_array();
+        let longer_bp = BitPacked::encode(&longer, 3, &mut ctx)?.into_array();
+        let unaligned_deltas = SliceArray::new(longer_bp, 5..2053).into_array();
+        let unaligned = Delta::try_new(
+            delta.bases().clone(),
+            unaligned_deltas,
+            Validity::NonNullable,
+            0,
+            prim_u32.len(),
+        )?
+        .into_array();
+        assert!(matches!(
+            DispatchPlan::new(&unaligned, CudaDispatchMode::DynDispatchOnly)?,
+            DispatchPlan::Unfused
+        ));
+
         Ok(())
     }
 }

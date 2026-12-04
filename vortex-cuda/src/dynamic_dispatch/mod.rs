@@ -100,11 +100,20 @@ unsafe trait AsPackedBytes: Sized {
     fn as_packed_bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(std::ptr::addr_of!(*self).cast(), size_of::<Self>()) }
     }
+
+    /// Specialized kernel entry-point suffix required by this record, if any.
+    fn kernel_suffix(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 unsafe impl AsPackedBytes for PlanHeader {}
 unsafe impl AsPackedBytes for PackedStage {}
-unsafe impl AsPackedBytes for ScalarOp {}
+unsafe impl AsPackedBytes for ScalarOp {
+    fn kernel_suffix(&self) -> Option<&'static str> {
+        (self.op_code == ScalarOp_ScalarOpCode_DELTA).then_some("delta")
+    }
+}
 
 /// Fixed-size table of left parts indexed by an ALP-RD code on the GPU.
 type AlpRdDictionary = [u16; ALPRD_DICTIONARY_CAPACITY as usize];
@@ -125,6 +134,13 @@ pub(crate) fn pack_alprd_dictionary(entries: &[u16]) -> VortexResult<AlpRdDictio
 /// them down.
 const LOOP_RANGES_MIN_INPUT_LEN: u64 = 64;
 
+/// Kernel entry-point suffix and grid-sizing mode selected while packing a [`CudaDispatchPlan`].
+#[derive(Clone, Copy)]
+struct KernelLaunch {
+    suffix: Option<&'static str>,
+    resident_grid: bool,
+}
+
 /// The kernel and number of blocks for a plan producing `len` elements of `ptype`.
 ///
 /// Plans with large input stages use a single wave of resident blocks so each block decodes
@@ -138,19 +154,11 @@ pub fn dispatch_kernel(
 ) -> VortexResult<(CudaFunction, u32)> {
     let ranges = u32::try_from(len.div_ceil(ELEMENTS_PER_BLOCK as usize))?;
     let ptype = ptype.to_string();
-    let use_resident_grid = plan.input_stage_len >= LOOP_RANGES_MIN_INPUT_LEN;
-    let has_delta = plan
-        .output_scalar_ops()
-        .iter()
-        .any(|op| op.op_code == ScalarOp_ScalarOpCode_DELTA);
-    let function = match (has_delta, use_resident_grid) {
-        (true, _) => ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype, "delta"])?,
-        (false, true) => {
-            ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype, "loop_ranges"])?
-        }
-        (false, false) => ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype])?,
+    let function = match plan.launch.suffix {
+        Some(suffix) => ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype, suffix])?,
+        None => ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype])?,
     };
-    if !use_resident_grid {
+    if !plan.launch.resident_grid {
         return Ok((function, ranges));
     }
 
@@ -184,8 +192,8 @@ unsafe impl DeviceRepr for DispatchPlanParam {}
 #[derive(Clone)]
 pub struct CudaDispatchPlan {
     param: DispatchPlanParam,
-    /// Total elements decoded by the input stages, all stages but the last.
-    input_stage_len: u64,
+    /// Kernel entry point and grid strategy selected while packing the plan.
+    launch: KernelLaunch,
 }
 
 /// Packs a dispatch plan into a single CUDA kernel parameter.
@@ -217,12 +225,16 @@ impl PlanPacker {
             total_size <= MAX_PLAN_BYTES as usize,
             "packed plan size {total_size} exceeds MAX_PLAN_BYTES"
         );
+        let resident_grid = input_stage_len >= LOOP_RANGES_MIN_INPUT_LEN;
         let mut packer = Self {
             packed_plan: CudaDispatchPlan {
                 param: DispatchPlanParam {
                     bytes: [0; MAX_PLAN_BYTES as usize],
                 },
-                input_stage_len,
+                launch: KernelLaunch {
+                    suffix: resident_grid.then_some("loop_ranges"),
+                    resident_grid,
+                },
             },
             unwritten_range: 0..total_size,
         };
@@ -240,6 +252,9 @@ impl PlanPacker {
     /// header followed by its scalar ops. Payloads written by [`Self::push_payload`] do not
     /// interrupt that sequence.
     fn push(&mut self, record: &impl AsPackedBytes) {
+        if let Some(suffix) = record.kernel_suffix() {
+            self.packed_plan.launch.suffix = Some(suffix);
+        }
         let bytes = record.as_packed_bytes();
         self.packed_plan.param.bytes[self.unwritten_range.clone()][..bytes.len()]
             .copy_from_slice(bytes);
@@ -289,30 +304,6 @@ impl CudaDispatchPlan {
     fn header(&self) -> PlanHeader {
         // SAFETY: The plan starts with a `PlanHeader`, and `DispatchPlanParam` is 8-byte aligned.
         unsafe { *self.param.bytes.as_ptr().cast() }
-    }
-
-    /// Scalar ops of the output (last) stage, read directly from the packed plan bytes.
-    fn output_scalar_ops(&self) -> &[ScalarOp] {
-        let num_stages = self.num_stages();
-        let bytes = &self.param.bytes;
-        let mut cursor = size_of::<PlanHeader>();
-        for i in 0..num_stages {
-            // SAFETY: `PlanPacker` writes 8-byte-aligned `PlanHeader`, `PackedStage`, and
-            // `ScalarOp` records contiguously within `param.bytes`.
-            let stage = unsafe { &*bytes.as_ptr().add(cursor).cast::<PackedStage>() };
-            cursor += size_of::<PackedStage>();
-            let num_ops = usize::from(stage.num_scalar_ops);
-            if i + 1 == num_stages {
-                return unsafe {
-                    std::slice::from_raw_parts(
-                        bytes.as_ptr().add(cursor).cast::<ScalarOp>(),
-                        num_ops,
-                    )
-                };
-            }
-            cursor += num_ops * size_of::<ScalarOp>();
-        }
-        &[]
     }
 }
 
