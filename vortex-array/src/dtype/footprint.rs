@@ -21,11 +21,10 @@ use crate::dtype::serde::flatbuffers::ViewedDType;
 use crate::flatbuffers::dtype as fbd;
 
 impl DType {
-    /// Projects heap-owned bytes retained by this dtype without resolving lazy fields.
+    /// Estimates the dtype's heap bytes, including lazy fields without caching them.
     ///
-    /// Excludes the root's inline bytes. Lazy extensions use plugin size hints, while unregistered IDs
-    /// use the foreign wrapper and metadata length. Plugin metadata heap and buffer capacity are
-    /// omitted. The session's current plugin registry and initialized struct-index capacity apply.
+    /// Uses the current extension registry and any initialized struct index. Plugin-owned metadata
+    /// allocations and buffer capacity beyond visible slices are omitted.
     pub fn projected_retained_bytes(&self) -> usize {
         let mut size = RetainedSize::new();
         self.visit_retained(&mut size);
@@ -112,22 +111,14 @@ pub(crate) fn visit_serialized_dtype<'a>(
             }
         }
         fbd::Type::Extension => {
-            if let Some(extension) = dtype.type__as_extension() {
-                if let Some(id) = extension.id() {
-                    if let Some(plugin) = view.extension_plugin(id) {
-                        if let Some(payload_size) = plugin.projected_payload_size() {
-                            size.add_bytes(payload_size);
-                        }
-                    } else {
-                        size.add_bytes(size_of::<ExtDType<ForeignExtDType>>());
-                        if let Some(metadata) = extension.metadata() {
-                            size.add_bytes(metadata.len());
-                        }
-                    }
-                }
-                if let Some(storage) = extension.storage_dtype() {
-                    visit_serialized_dtype(storage, size, view);
-                }
+            let Some(extension) = dtype.type__as_extension() else {
+                return;
+            };
+            if let Some(id) = extension.id() {
+                size.add_bytes(projected_extension_payload_bytes(extension, id, view));
+            }
+            if let Some(storage) = extension.storage_dtype() {
+                visit_serialized_dtype(storage, size, view);
             }
         }
         fbd::Type::Null
@@ -143,6 +134,21 @@ pub(crate) fn visit_serialized_dtype<'a>(
             "DTypeVerifier rejects unknown dtype tags before visiting serialized tables."
         ),
     }
+}
+
+fn projected_extension_payload_bytes(
+    extension: fbd::Extension<'_>,
+    id: &str,
+    view: &ViewedDType,
+) -> usize {
+    if let Some(plugin) = view.extension_plugin(id) {
+        return plugin.projected_payload_size().unwrap_or_default();
+    }
+    if view.allows_unknown() {
+        let metadata_bytes = extension.metadata().map_or(0, |metadata| metadata.len());
+        return size_of::<ExtDType<ForeignExtDType>>().saturating_add(metadata_bytes);
+    }
+    0
 }
 
 fn visit_serialized_named_fields<'a>(

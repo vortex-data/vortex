@@ -715,15 +715,23 @@ mod tests {
             reason = "constructing a test extension ID"
         )]
         let id = ExtId::new("test.unknown-retained-size");
-        let extension = ForeignExtDType::from_parts(id, vec![1; 4096], DType::Null)?;
-        let dtype = DType::struct_(
-            [("unread", DType::Extension(extension))],
-            Nullability::NonNullable,
-        );
-        let buffer = dtype.write_flatbuffer_bytes()?;
         let session = VortexSession::empty();
         session.allow_unknown();
-        let parsed = DType::from_flatbuffer(buffer, &session)?;
+        let parse = |metadata| {
+            let extension = ForeignExtDType::from_parts(id, metadata, DType::Null)?;
+            let dtype = DType::struct_(
+                [("unread", DType::Extension(extension))],
+                Nullability::NonNullable,
+            );
+            let buffer = dtype.write_flatbuffer_bytes()?;
+            let wire_size = buffer.len();
+            Ok::<_, vortex_error::VortexError>((
+                DType::from_flatbuffer(buffer, &session)?,
+                wire_size,
+            ))
+        };
+        let (parsed, wire_size) = parse(vec![1; 4096])?;
+        let (empty, empty_wire_size) = parse(Vec::new())?;
         let DType::Struct(fields, _) = &parsed else {
             vortex_bail!("expected a struct dtype to parse as a struct, got {parsed}");
         };
@@ -733,32 +741,16 @@ mod tests {
         let lazy_estimate = parsed.projected_retained_bytes();
 
         assert!(field.parsed().is_none());
-        assert!(lazy_estimate > 4096);
+        assert_eq!(
+            (lazy_estimate - wire_size) - (empty.projected_retained_bytes() - empty_wire_size),
+            4096,
+        );
 
         let _resolved = fields
             .field_by_index(0)
             .vortex_expect("foreign extension field must deserialize");
         assert!(field.parsed().is_some());
         assert_eq!(lazy_estimate, parsed.projected_retained_bytes());
-        Ok(())
-    }
-
-    #[test]
-    fn test_foreign_extension_metadata_bytes_are_projected() -> VortexResult<()> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "constructing a test extension ID"
-        )]
-        let id = ExtId::new("test.foreign-retained-size");
-        let with_metadata =
-            DType::Extension(ForeignExtDType::from_parts(id, vec![1; 4096], DType::Null)?);
-        let without_metadata =
-            DType::Extension(ForeignExtDType::from_parts(id, Vec::new(), DType::Null)?);
-
-        assert_eq!(
-            with_metadata.projected_retained_bytes() - without_metadata.projected_retained_bytes(),
-            4096
-        );
         Ok(())
     }
 
