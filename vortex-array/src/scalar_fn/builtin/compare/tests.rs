@@ -1430,7 +1430,8 @@ fn compare_options_round_trip(#[case] options: CompareOptions) -> VortexResult<(
     Ok(())
 }
 
-/// Options written before the mode existed have no mode. They compare in total order.
+/// Options written before the mode existed have no mode. They compare in total order, including
+/// over floats.
 #[test]
 fn compare_options_without_mode_use_total_order() -> VortexResult<()> {
     let bytes = pb::CompareOpts {
@@ -1439,24 +1440,28 @@ fn compare_options_without_mode_use_total_order() -> VortexResult<()> {
     }
     .encode_to_vec();
 
+    let options = Compare.deserialize(&bytes, &SESSION)?;
     assert_eq!(
-        Compare.deserialize(&bytes, &SESSION)?,
+        options,
         CompareOptions::new(CompareOperator::Lt, CompareMode::TOTAL_ORDER)
+    );
+    let float = DType::Primitive(PType::F64, Nullability::NonNullable);
+    assert_eq!(
+        Compare.return_dtype(&options, &[float.clone(), float])?,
+        DType::Bool(Nullability::NonNullable)
     );
     Ok(())
 }
 
 /// A later version can write an order that this version does not know: a new float order, or the
 /// order of another type, which decodes as an entry without a value. The read must fail, because
-/// a comparison in another order gives wrong rows. A mode without a float order, or with two,
-/// is also not valid.
+/// a comparison in another order gives wrong rows. Duplicate orders are also invalid.
 #[rstest]
 #[case::unknown_float_order(vec![float_order(99)], "unknown float order code: 99")]
 #[case::unknown_type(
     vec![float_order(0), pb::compare_mode::TypeOrder { order: None }],
     "compare mode has the order of an unknown type"
 )]
-#[case::no_float_order(vec![], "compare mode has no float order")]
 #[case::two_float_orders(
     vec![float_order(0), float_order(2)],
     "compare mode has more than one float order"
@@ -1775,4 +1780,25 @@ fn comparable_fixed_size_binary() -> VortexResult<()> {
     assert!(!comparable(&DType::Variant(Nullability::NonNullable)));
 
     Ok(())
+}
+
+#[test]
+fn unspecified_order_rejects_empty_and_null_float_arrays() {
+    let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
+    for len in [0, 1] {
+        let array = ConstantArray::new(Scalar::null(dtype.clone()), len).into_array();
+        let error = Compare::try_new(
+            array.clone(),
+            array,
+            CompareOperator::Eq,
+            CompareMode::default(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires an explicit float order"),
+            "{error}"
+        );
+    }
 }

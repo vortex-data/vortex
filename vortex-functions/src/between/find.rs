@@ -162,7 +162,11 @@ impl<'a> RangeComparison<'a> {
         let options = expr.as_opt::<Compare>()?;
 
         // `Between` compares in total order.
-        if !options.compare_mode().is_total_order() {
+        if !options.compare_mode().agrees_with_total_order(
+            options.operator(),
+            expr.child(0).dtype(),
+            None,
+        ) {
             return None;
         }
 

@@ -58,7 +58,7 @@ impl StatsRewriteRule for SpatialDistancePrune {
         // radius, the proof needs an order in which `-0.0 = +0.0`.
         let zeros_equal = matches!(
             options.compare_mode().float_order(),
-            FloatOrder::ZerosEqual | FloatOrder::Canonical | FloatOrder::Ieee754
+            Some(FloatOrder::ZerosEqual | FloatOrder::Canonical | FloatOrder::Ieee754)
         );
         if !zeros_equal && !options.compare_mode().is_total_order() {
             return Ok(None);

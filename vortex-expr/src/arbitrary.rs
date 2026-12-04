@@ -8,13 +8,13 @@ use arbitrary::Unstructured;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::scalar::arbitrary::random_scalar;
-use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 
 use crate::Expression;
-use crate::ScalarFnExprExt;
 use crate::and_collect;
 use crate::col;
+use crate::compare_with_mode;
 use crate::lit;
 use crate::pack;
 
@@ -59,9 +59,11 @@ fn random_comparison(
     dtype: &DType,
 ) -> AResult<Expression> {
     let scalar = random_scalar(u, dtype)?;
-    Ok(Compare.new_expr(
-        arbitrary_comparison_operator(u)?.into(),
-        [col(name.clone()), lit(scalar)],
+    Ok(compare_with_mode(
+        arbitrary_comparison_operator(u)?,
+        CompareMode::TOTAL_ORDER,
+        col(name.clone()),
+        lit(scalar),
     ))
 }
 
