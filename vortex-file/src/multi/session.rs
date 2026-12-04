@@ -47,7 +47,7 @@ pub(crate) struct CachedFile {
 }
 
 impl CachedFile {
-    /// The approximate size of the entry in KiB, as the cache weigher expects.
+    /// Returns the retained size rounded up to whole KiB.
     fn weight(&self) -> u32 {
         let footer_bytes = self.footer.projected_retained_bytes();
         let metadata_bytes = self.metadata.as_deref().map_or(0, metadata_size);
@@ -58,18 +58,16 @@ impl CachedFile {
 }
 
 fn metadata_size(metadata: &HashMap<String, ByteBuffer>) -> usize {
-    metadata
-        .iter()
-        .map(|(key, value)| key.len() + value.len())
-        .sum()
+    metadata.iter().fold(0, |bytes, (key, value)| {
+        bytes.saturating_add(key.len()).saturating_add(value.len())
+    })
 }
 
 impl Default for MultiFileSession {
     fn default() -> Self {
         Self {
             footer_cache: moka::sync::Cache::builder()
-                // Capacity and weigher are in KB
-                .max_capacity(100 * 1024) // 100MB
+                .max_capacity(100 * 1024) // 100 MiB in KiB.
                 .weigher(|_k, file: &CachedFile| file.weight())
                 .build(),
         }
