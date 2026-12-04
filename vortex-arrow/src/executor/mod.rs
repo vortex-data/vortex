@@ -15,6 +15,7 @@ mod byte;
 pub mod byte_view;
 mod decimal;
 mod dictionary;
+mod fixed_size_binary;
 mod fixed_size_list;
 mod list;
 mod list_view;
@@ -59,6 +60,7 @@ use crate::executor::byte::to_arrow_byte_array;
 use crate::executor::byte_view::to_arrow_byte_view;
 use crate::executor::decimal::to_arrow_decimal;
 use crate::executor::dictionary::to_arrow_dictionary;
+use crate::executor::fixed_size_binary::to_arrow_fixed_binary;
 use crate::executor::fixed_size_list::to_arrow_fixed_list;
 use crate::executor::list::to_arrow_list;
 use crate::executor::list_view::to_arrow_list_view;
@@ -432,6 +434,7 @@ pub(crate) fn execute_arrow_naive(
         DataType::Float64 => to_arrow_primitive::<Float64Type>(array, ctx),
         DataType::Binary => to_arrow_byte_array::<BinaryType>(array, ctx),
         DataType::LargeBinary => to_arrow_byte_array::<LargeBinaryType>(array, ctx),
+        DataType::FixedSizeBinary(width) => to_arrow_fixed_binary(array, *width, ctx),
         DataType::Utf8 => to_arrow_byte_array::<Utf8Type>(array, ctx),
         DataType::LargeUtf8 => to_arrow_byte_array::<LargeUtf8Type>(array, ctx),
         DataType::BinaryView => to_arrow_byte_view::<BinaryViewType>(array, options, ctx),
@@ -489,7 +492,7 @@ pub(crate) fn execute_arrow_naive(
         DataType::Map(entries_field, keys_sorted) => {
             to_arrow_map(array, entries_field, *keys_sorted, options, ctx)
         }
-        DataType::FixedSizeBinary(_) | DataType::Interval(_) | DataType::Union(..) => {
+        DataType::Interval(_) | DataType::Union(..) => {
             vortex_bail!("Conversion to Arrow type {resolved_type} is not supported");
         }
     }?;

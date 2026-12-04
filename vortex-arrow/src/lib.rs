@@ -53,5 +53,6 @@ pub use null_buffer::to_arrow_null_buffer;
 pub use null_buffer::to_null_buffer;
 pub use options::*;
 pub use scalar::ToArrowDatum;
+pub use scalar::from_arrow_datum;
 pub use scan::ArrowScanExt;
 pub use session::*;

@@ -5,6 +5,7 @@
 
 mod integration {
     mod canonical;
+    mod fixed_size_binary;
     mod fixed_size_list;
     mod vortex_id;
 }
