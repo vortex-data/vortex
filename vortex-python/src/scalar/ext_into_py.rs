@@ -80,25 +80,15 @@ fn temporal_into_py<'py>(
         .call_method0(intern!(py, "as_py"))
 }
 
-/// Convert non-null UUID storage, a fixed-size list of 16 big-endian bytes, into a `uuid.UUID`.
+/// Convert the 16-byte UUID storage into a `uuid.UUID`.
 fn uuid_into_py<'py>(py: Python<'py>, storage: &Scalar) -> PyResult<Bound<'py, PyAny>> {
-    let elements = storage
-        .as_list()
-        .elements()
+    let bytes = storage
+        .as_binary()
+        .value()
         .ok_or_else(|| PyValueError::new_err("UUID storage is null"))?;
 
-    let bytes = elements
-        .iter()
-        .map(|element| {
-            element
-                .as_primitive()
-                .typed_value::<u8>()
-                .ok_or_else(|| PyValueError::new_err("UUID storage has a null byte"))
-        })
-        .collect::<PyResult<Vec<u8>>>()?;
-
     let kwargs = PyDict::new(py);
-    kwargs.set_item(intern!(py, "bytes"), PyBytes::new(py, &bytes))?;
+    kwargs.set_item(intern!(py, "bytes"), PyBytes::new(py, bytes.as_slice()))?;
 
     py.import(intern!(py, "uuid"))?
         .getattr(intern!(py, "UUID"))?
