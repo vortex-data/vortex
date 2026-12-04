@@ -494,6 +494,10 @@ pub fn pushdown_complex_filter(
         debug!(%expr, "failed to push down expression");
         return Ok(false);
     };
+    if let Err(error) = expr.return_dtype(&bind_data.dtype) {
+        debug!(%expr, %error, "cannot type-check pushed expression");
+        return Ok(false);
+    }
 
     // Only table filters may be optional, any complex filter is
     // non-optional by definition.
