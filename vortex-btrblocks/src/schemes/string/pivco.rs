@@ -42,6 +42,12 @@ const MIN_LEN: usize = 1024;
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct PivcoStringScheme;
 
+impl PivcoStringScheme {
+    /// Arrays shorter than this are never coded with this scheme: they stay with the
+    /// lighter-weight schemes.
+    pub const MIN_LEN: usize = MIN_LEN;
+}
+
 impl Scheme for PivcoStringScheme {
     fn scheme_name(&self) -> &'static str {
         "vortex.string.pivco"

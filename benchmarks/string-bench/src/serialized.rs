@@ -30,6 +30,7 @@ use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::ChunkedArray;
+use vortex::array::arrays::VarBinView;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::file::OpenOptionsSessionExt;
@@ -297,7 +298,17 @@ async fn prepare_serialized_file(
     if chunks.is_empty() {
         bail!("empty scan for column {}", column.name);
     }
-    if let Some(unexpected) = chunks.iter().find(|array| !encoder.matches(array)) {
+    // PIVCO leaves arrays shorter than its minimum length, such as a short last row split,
+    // uncompressed.
+    let skipped_by_scheme = |array: &ArrayRef| {
+        matches!(candidate, Candidate::Pivco)
+            && array.len() < PivcoStringScheme::MIN_LEN
+            && array.is::<VarBinView>()
+    };
+    if let Some(unexpected) = chunks
+        .iter()
+        .find(|array| !encoder.matches(array) && !skipped_by_scheme(array))
+    {
         bail!(
             "serialized column {} contains {} instead of {encoder} — the file was not \
              uniformly {label}-encoded",
