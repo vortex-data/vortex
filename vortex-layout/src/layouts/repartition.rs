@@ -16,7 +16,6 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::arrays::ChunkedArray;
-use vortex_array::dtype::DType;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -37,51 +36,26 @@ use crate::sequence::SequentialStreamExt;
 pub struct RepartitionWriterOptions {
     /// The minimum uncompressed size in bytes for a block.
     pub block_size_minimum: u64,
-    /// The multiple of the number of rows in each block.
+    /// The number of rows in each row block. Each block is a run of whole row blocks, or a piece
+    /// of one row block.
     pub block_len_multiple: usize,
     /// Optional target uncompressed size in bytes for a block.
     ///
-    /// The repartition writer attempts to produce partitions with this uncompressed size. This is
-    /// only a best effort attempt: the partitions may be arbitrarily larger or smaller. Reasons for
-    /// this include:
-    ///
-    /// 1. The size of one element may not perfectly divide the target size, resulting in blocks
-    ///    that are either too large or too small.
-    ///
-    /// 2. Variable length types are expensive to pack due to the need to read each element length.
-    ///
-    /// 3. View types are expensive to pack due to each view sharing an arbitrary slice of data.
+    /// A row block that holds at least twice the target is split into contiguous pieces of about
+    /// the target. Each piece holds less than twice the target unless it is a single row, and no
+    /// piece crosses the boundary of its row block, so zones of `block_len_multiple` rows still
+    /// start and end on block boundaries. Row blocks of a dtype whose size cannot be measured,
+    /// such as variant, are never split.
     pub block_size_target: Option<u64>,
     pub canonicalize: bool,
 }
 
-impl RepartitionWriterOptions {
-    /// Compute the effective block length for a given [`DType`].
-    ///
-    /// For fixed-width types where [`DType::element_size`] is known and large enough that
-    /// `element_size * block_len_multiple` would exceed `block_size_target`, this reduces the
-    /// block length so each block stays close to the target byte size.
-    fn effective_block_len(&self, dtype: &DType) -> usize {
-        let Some(block_size_target) = self.block_size_target else {
-            return self.block_len_multiple;
-        };
-        match dtype.element_size() {
-            Some(elem_size) if elem_size > 0 => {
-                // `div_ceil` ensures we overshoot the block_size_target; therefore preventing
-                // `write_stream` from combining adjacent 0.9 MiB chunks into one 1.8 MiB chunk.
-                let max_rows = usize::try_from(block_size_target.div_ceil(elem_size as u64))
-                    .unwrap_or(usize::MAX);
-                self.block_len_multiple.min(max_rows).max(1)
-            }
-            _ => self.block_len_multiple,
-        }
-    }
-}
-
 /// Repartition a stream of arrays into blocks.
 ///
-/// Each emitted block (except the last) is at least `block_size_minimum` bytes and contains a
-/// multiple of `block_len_multiple` rows.
+/// The stream is divided into row blocks of `block_len_multiple` rows. Each emitted block is a run
+/// of whole row blocks that holds at least `block_size_minimum` bytes, or one piece of a row block
+/// that [`block_size_target`](RepartitionWriterOptions::block_size_target) splits. The last block,
+/// and a run of whole row blocks just before a split one, can hold fewer bytes.
 ///
 /// The strategy reserves the blocks that it holds as uncompressed bytes, because a repartition
 /// comes before compression in the default strategy. It counts them in a new child of its
@@ -133,18 +107,13 @@ impl LayoutStrategy for RepartitionStrategy {
         };
 
         let dtype_clone = dtype.clone();
-        let options = self.options.clone();
-
-        // For fixed-width types with large per-element sizes, reduce the block_len_multiple
-        // so that each block targets block_size_target bytes rather than producing oversized
-        // segments.
-        let block_len = options.effective_block_len(&dtype);
-        let block_size_minimum = options.block_size_minimum;
-        // Variable-width dtypes have no element size to derive a block length from up front, so
-        // the buffer measures their bytes per row instead.
-        let adaptive_target = options
+        let block_len = self.options.block_len_multiple;
+        let block_size_minimum = self.options.block_size_minimum;
+        // Row blocks are split by their measured bytes, which variant arrays cannot report.
+        let split_target = self
+            .options
             .block_size_target
-            .filter(|_| dtype.element_size().is_none());
+            .filter(|_| UncompressedSizeInBytes::supports_dtype(&dtype));
         let repartition_session = session.clone();
         let ctx = ctx.with_child_scope();
         let backpressure = ctx.backpressure().clone();
@@ -155,49 +124,40 @@ impl LayoutStrategy for RepartitionStrategy {
 
             let mut ctx = repartition_session.create_execution_ctx();
             let mut chunks = ChunksBuffer::new(block_size_minimum, block_len, backpressure)
-                .with_adaptive_target(adaptive_target);
+                .with_split_target(split_target);
             while let Some(chunk) = canonical_stream.as_mut().next().await {
                 let (sequence_id, chunk) = chunk?;
                 let mut sequence_pointer = sequence_id.descend();
                 let mut offset = 0;
-                while offset < chunk.len() {
-                    let end = (offset + block_len).min(chunk.len());
-                    let sliced = chunk.slice(offset..end)?;
-                    chunks.push_back(sliced, &mut ctx)?;
-                    offset = end;
+                let mut finished = false;
+                loop {
+                    if offset < chunk.len() {
+                        let end = (offset + block_len).min(chunk.len());
+                        chunks.push_back(chunk.slice(offset..end)?, &mut ctx)?;
+                        offset = end;
+                    } else if !finished && canonical_stream.as_mut().peek().await.is_none() {
+                        chunks.finish();
+                        finished = true;
+                    } else {
+                        break;
+                    }
 
-                    // One pushed slice of wide rows can hold several blocks.
-                    while chunks.have_enough() {
-                        let (output_chunks, reservations) = chunks.collect_exact_blocks(&mut ctx)?;
-                        assert!(!output_chunks.is_empty());
-                        let chunked =
-                            ChunkedArray::try_new(output_chunks, dtype_clone.clone())?;
-                        if !chunked.is_empty() {
-                            let canonical = chunked.into_array().execute::<Canonical>(&mut ctx)?.into_array();
-                            yield (
-                                sequence_pointer.advance(),
-                                canonical,
-                            )
+                    while let Some((blocks, reservations)) = chunks.next_blocks(&mut ctx)? {
+                        for block in blocks {
+                            let chunked = ChunkedArray::try_new(block, dtype_clone.clone())?;
+                            if !chunked.is_empty() {
+                                let canonical = chunked.into_array().execute::<Canonical>(&mut ctx)?.into_array();
+                                yield (
+                                    sequence_pointer.advance(),
+                                    canonical,
+                                )
+                            }
                         }
 
                         // The stream resumes when the child asks for the next block, so the
-                        // child counts the emitted block before these reservations release it.
+                        // child counts the emitted blocks before these reservations release them.
                         drop(reservations);
                     }
-                }
-                if canonical_stream.as_mut().peek().await.is_none() {
-                    let (output_chunks, reservations): (Vec<_>, Vec<_>) =
-                        chunks.data.drain(..).unzip();
-                    let to_flush = ChunkedArray::try_new(output_chunks, dtype_clone.clone())?;
-                    if !to_flush.is_empty() {
-                        let canonical = to_flush.into_array().execute::<Canonical>(&mut ctx)?.into_array();
-                        yield (
-                            sequence_pointer.advance(),
-                            canonical,
-                        )
-                    }
-
-                    drop(reservations);
                 }
             }
         };
@@ -214,140 +174,246 @@ impl LayoutStrategy for RepartitionStrategy {
     }
 }
 
-/// Buffers blocks until they hold enough rows and bytes to emit.
+/// The blocks to emit next, each as the chunks to concatenate, with the reservations of their
+/// bytes, which the caller drops once it has emitted them all.
+type NextBlocks = (Vec<Vec<ArrayRef>>, Vec<BackpressureReservation>);
+
+/// Buffers row blocks until they hold enough bytes to emit.
 ///
 /// Bytes are the exact uncompressed size of each block, not the buffers it holds: a view array
 /// read from Arrow points into whole decompressed pages, which `nbytes()` would count in full.
 struct ChunksBuffer {
+    /// Row blocks of `block_len_multiple` rows, oldest first. Only the last can be partial.
+    blocks: VecDeque<RowBlock>,
+    /// The number of complete row blocks in `blocks` that are split.
+    split_blocks: usize,
+    nbytes: u64,
+    block_size_minimum: u64,
+    block_len_multiple: usize,
+    /// When set, a complete row block of at least twice this many bytes is split into pieces.
+    split_target: Option<u64>,
+    /// Whether the stream has ended, which completes the last row block and lets runs of row
+    /// blocks below `block_size_minimum` be emitted.
+    finished: bool,
+    backpressure: Backpressure,
+}
+
+/// A row block, or the start of one.
+#[derive(Default)]
+struct RowBlock {
     /// Each entry stores the chunk and a reservation of the size snapshot taken at push time.
     /// This avoids accounting mismatches when interior-mutable arrays (e.g. `SharedArray`)
     /// change their reported size after being pushed.
-    data: VecDeque<(ArrayRef, BackpressureReservation)>,
-    row_count: usize,
+    chunks: Vec<(ArrayRef, BackpressureReservation)>,
+    len: usize,
     nbytes: u64,
-    block_size_minimum: u64,
-    /// The largest block length. Blocks are a multiple of it unless `adaptive_target` shortens
-    /// them.
-    block_len_multiple: usize,
-    /// When set, a block whose rows average enough bytes to reach this target before
-    /// `block_len_multiple` rows is cut short, at the smallest power-of-two divisor of
-    /// `block_len_multiple` that reaches it.
-    adaptive_target: Option<u64>,
-    backpressure: Backpressure,
+}
+
+impl RowBlock {
+    fn is_split(&self, split_target: Option<u64>) -> bool {
+        self.len > 1 && split_target.is_some_and(|target| self.nbytes >= target.saturating_mul(2))
+    }
 }
 
 impl ChunksBuffer {
     fn new(block_size_minimum: u64, block_len_multiple: usize, backpressure: Backpressure) -> Self {
         Self {
-            data: Default::default(),
-            row_count: 0,
+            blocks: VecDeque::new(),
+            split_blocks: 0,
             nbytes: 0,
             block_size_minimum,
             block_len_multiple,
-            adaptive_target: None,
+            split_target: None,
+            finished: false,
             backpressure,
         }
     }
 
-    fn with_adaptive_target(mut self, adaptive_target: Option<u64>) -> Self {
-        self.adaptive_target = adaptive_target;
+    fn with_split_target(mut self, split_target: Option<u64>) -> Self {
+        self.split_target = split_target;
         self
     }
 
-    /// The number of rows in the next block.
-    ///
-    /// Power-of-two divisors of `block_len_multiple` keep block boundaries on the boundaries of
-    /// full-length blocks, so they still line up with zones of `block_len_multiple` rows.
-    fn block_len(&self) -> usize {
-        let Some(target) = self.adaptive_target else {
-            return self.block_len_multiple;
-        };
-        if self.row_count == 0 {
-            return self.block_len_multiple;
-        }
-        let row_count = u64::try_from(self.row_count).vortex_expect("row count fits in u64");
-        let bytes_per_row = (self.nbytes / row_count).max(1);
-        let mut len = usize::try_from(target.div_ceil(bytes_per_row))
-            .ok()
-            .and_then(usize::checked_next_power_of_two)
-            .unwrap_or(usize::MAX)
-            .min(self.block_len_multiple);
-        while !self.block_len_multiple.is_multiple_of(len) {
-            len /= 2;
-        }
-        len
-    }
-
-    fn have_enough(&self) -> bool {
-        self.nbytes >= self.block_size_minimum && self.row_count >= self.block_len()
-    }
-
-    /// Removes the leading whole blocks, and returns them with the reservations of their bytes.
-    ///
-    /// A chunk that is split counts in full in the returned reservations, and its remainder gets
-    /// a new reservation. So the bytes are counted twice until the caller drops the returned
-    /// reservations, but they are never not counted.
-    fn collect_exact_blocks(
-        &mut self,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<(Vec<ArrayRef>, Vec<BackpressureReservation>)> {
-        let block_len = self.block_len();
-        // A shortened block already reaches the byte target, so it is emitted alone.
-        let nblocks = if block_len < self.block_len_multiple {
-            1
-        } else {
-            self.row_count / block_len
-        };
-        let mut res = Vec::with_capacity(self.data.len());
-        let mut reservations = Vec::with_capacity(self.data.len());
-        let mut remaining = nblocks * block_len;
-        while remaining > 0 {
-            let (chunk, reservation) = self
-                .pop_front()
-                .vortex_expect("must have at least one chunk");
-            reservations.push(reservation);
-            let len = chunk.len();
-
-            if len > remaining {
-                let left = chunk.slice(0..remaining)?;
-                let right = chunk.slice(remaining..len)?;
-                self.push_front(right, ctx)?;
-                res.push(left);
-                remaining = 0;
+    /// Appends `chunk`, cut where it completes a row block, so that every buffered chunk lies in
+    /// one row block.
+    fn push_back(&mut self, chunk: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let mut offset = 0;
+        while offset < chunk.len() {
+            let filled = self
+                .blocks
+                .back()
+                .map_or(self.block_len_multiple, |block| block.len);
+            if filled == self.block_len_multiple {
+                self.blocks.push_back(RowBlock::default());
+            }
+            let room = self.block_len_multiple - filled % self.block_len_multiple;
+            let end = chunk.len().min(offset + room);
+            let piece = if offset == 0 && end == chunk.len() {
+                chunk.clone()
             } else {
-                res.push(chunk);
-                remaining -= len;
+                chunk.slice(offset..end)?
+            };
+            offset = end;
+
+            let nb = exact_size(&piece, ctx)?;
+            self.nbytes += nb;
+            let reservation = self.backpressure.reserve_pending(nb);
+            let block = self.blocks.back_mut().vortex_expect("a row block to fill");
+            block.len += piece.len();
+            block.nbytes += nb;
+            block.chunks.push((piece, reservation));
+            if block.len == self.block_len_multiple && block.is_split(self.split_target) {
+                self.split_blocks += 1;
             }
         }
-        Ok((res, reservations))
-    }
-
-    fn push_back(&mut self, chunk: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        let nb = exact_size(&chunk, ctx)?;
-        self.row_count += chunk.len();
-        self.nbytes += nb;
-        self.data
-            .push_back((chunk, self.backpressure.reserve_pending(nb)));
         Ok(())
     }
 
-    fn push_front(&mut self, chunk: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        let nb = exact_size(&chunk, ctx)?;
-        self.row_count += chunk.len();
-        self.nbytes += nb;
-        self.data
-            .push_front((chunk, self.backpressure.reserve_pending(nb)));
-        Ok(())
-    }
-
-    fn pop_front(&mut self) -> Option<(ArrayRef, BackpressureReservation)> {
-        let res = self.data.pop_front();
-        if let Some((chunk, reservation)) = res.as_ref() {
-            self.row_count -= chunk.len();
-            self.nbytes -= reservation.bytes();
+    /// Marks the end of the stream, which completes the last row block with the rows it has.
+    fn finish(&mut self) {
+        if !self.finished
+            && let Some(last) = self.blocks.back()
+            && last.len < self.block_len_multiple
+            && last.is_split(self.split_target)
+        {
+            self.split_blocks += 1;
         }
-        res
+        self.finished = true;
     }
+
+    /// Removes the blocks to emit next, if the buffer holds enough.
+    ///
+    /// These are the pieces of the first row block when it is split. Otherwise they are one block
+    /// of the leading whole row blocks, once the buffer holds `block_size_minimum` bytes, a split
+    /// row block follows them, or the stream has ended.
+    fn next_blocks(&mut self, ctx: &mut ExecutionCtx) -> VortexResult<Option<NextBlocks>> {
+        let complete = match self.blocks.back() {
+            None => return Ok(None),
+            Some(last) if !self.finished && last.len < self.block_len_multiple => {
+                self.blocks.len() - 1
+            }
+            Some(_) => self.blocks.len(),
+        };
+        if complete == 0 {
+            return Ok(None);
+        }
+
+        let run = if self.split_blocks == 0 {
+            complete
+        } else {
+            self.blocks
+                .iter()
+                .take(complete)
+                .position(|block| block.is_split(self.split_target))
+                .unwrap_or(complete)
+        };
+
+        if run == 0 {
+            let block = self.pop_block().vortex_expect("a complete row block");
+            self.split_blocks -= 1;
+            let target = self
+                .split_target
+                .vortex_expect("only a split target splits row blocks");
+            let (chunks, reservations): (Vec<_>, Vec<_>) = block
+                .chunks
+                .into_iter()
+                .map(|(chunk, reservation)| {
+                    let nbytes = reservation.bytes();
+                    ((chunk, nbytes), reservation)
+                })
+                .unzip();
+            return Ok(Some((split_row_block(chunks, target, ctx)?, reservations)));
+        }
+
+        if run == complete && !self.finished && self.nbytes < self.block_size_minimum {
+            return Ok(None);
+        }
+        let mut chunks = Vec::new();
+        let mut reservations = Vec::new();
+        for _ in 0..run {
+            let block = self.pop_block().vortex_expect("a complete row block");
+            for (chunk, reservation) in block.chunks {
+                chunks.push(chunk);
+                reservations.push(reservation);
+            }
+        }
+        Ok(Some((vec![chunks], reservations)))
+    }
+
+    fn pop_block(&mut self) -> Option<RowBlock> {
+        let block = self.blocks.pop_front()?;
+        self.nbytes -= block.nbytes;
+        Some(block)
+    }
+}
+
+/// Splits the chunks of a row block into contiguous pieces of about `target` bytes, in order.
+///
+/// Each piece holds less than twice `target` bytes unless it is a single row. Each chunk is first
+/// cut into pieces of equal rows, which is exact when its rows have equal sizes. Pieces that skewed
+/// rows leave too large are then halved, and neighbouring pieces below `target` are merged.
+fn split_row_block(
+    chunks: Vec<(ArrayRef, u64)>,
+    target: u64,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<Vec<ArrayRef>>> {
+    let mut pieces = Vec::new();
+    for (chunk, nbytes) in chunks {
+        let len = chunk.len();
+        let count = usize::try_from(nbytes / target)
+            .unwrap_or(usize::MAX)
+            .clamp(1, len.max(1));
+        if count == 1 {
+            halve_large_piece(chunk, nbytes, target, ctx, &mut pieces)?;
+            continue;
+        }
+        let (rows, extra) = (len / count, len % count);
+        let mut start = 0;
+        for i in 0..count {
+            let end = start + rows + usize::from(i < extra);
+            let piece = chunk.slice(start..end)?;
+            let piece_bytes = exact_size(&piece, ctx)?;
+            halve_large_piece(piece, piece_bytes, target, ctx, &mut pieces)?;
+            start = end;
+        }
+    }
+
+    let limit = target.saturating_mul(2);
+    let mut blocks: Vec<(Vec<ArrayRef>, u64)> = Vec::new();
+    for (piece, nbytes) in pieces {
+        match blocks.last_mut() {
+            Some((block, block_bytes))
+                if *block_bytes < target && block_bytes.saturating_add(nbytes) < limit =>
+            {
+                block.push(piece);
+                *block_bytes += nbytes;
+            }
+            _ => blocks.push((vec![piece], nbytes)),
+        }
+    }
+    Ok(blocks.into_iter().map(|(block, _)| block).collect())
+}
+
+/// Appends `piece` to `pieces`, halved by rows until each part holds less than twice `target`
+/// bytes or is a single row.
+fn halve_large_piece(
+    piece: ArrayRef,
+    nbytes: u64,
+    target: u64,
+    ctx: &mut ExecutionCtx,
+    pieces: &mut Vec<(ArrayRef, u64)>,
+) -> VortexResult<()> {
+    if piece.len() <= 1 || nbytes < target.saturating_mul(2) {
+        pieces.push((piece, nbytes));
+        return Ok(());
+    }
+    let mid = piece.len() / 2;
+    let left = piece.slice(0..mid)?;
+    let right = piece.slice(mid..piece.len())?;
+    let left_bytes = exact_size(&left, ctx)?;
+    let right_bytes = exact_size(&right, ctx)?;
+    halve_large_piece(left, left_bytes, target, ctx, pieces)?;
+    halve_large_piece(right, right_bytes, target, ctx, pieces)
 }
 
 /// The bytes a block's rows reference, or the bytes it holds for a dtype that cannot be
@@ -362,9 +428,13 @@ fn exact_size(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::sync::Arc;
     use std::sync::LazyLock;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use rstest::rstest;
     use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
@@ -376,9 +446,9 @@ mod tests {
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::VariantArray;
     use vortex_array::arrays::varbinview::BinaryView;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::NonNullable;
-    use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
@@ -389,7 +459,6 @@ mod tests {
     use vortex_io::Backpressure;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
-    use rstest::rstest;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -407,42 +476,10 @@ mod tests {
     const ONE_MEG: u64 = 1 << 20;
 
     #[test]
-    fn effective_block_len_variable_width() {
-        // Utf8 has no known element_size, so block_len_multiple is unchanged.
-        let dtype = DType::Utf8(NonNullable);
-        let options = RepartitionWriterOptions {
-            block_size_minimum: 0,
-            block_len_multiple: 8192,
-            block_size_target: Some(ONE_MEG),
-            canonicalize: false,
-        };
-        assert_eq!(options.effective_block_len(&dtype), 8192);
-    }
-
-    #[test]
-    fn effective_block_len_very_large_elements() {
-        // FixedSizeList(f64, 1_000_000) = 8_000_000 bytes/element.
-        // 1 MiB / 8_000_000 = 0, clamped to max(1) = 1.
-        let dtype = DType::FixedSizeList(
-            Arc::new(DType::Primitive(PType::F64, NonNullable)),
-            1_000_000,
-            NonNullable,
-        );
-        let options = RepartitionWriterOptions {
-            block_size_minimum: 0,
-            block_len_multiple: 8192,
-            block_size_target: Some(ONE_MEG),
-            canonicalize: false,
-        };
-        assert_eq!(options.effective_block_len(&dtype), 1);
-    }
-
-    #[test]
     fn repartition_large_element_type_produces_small_blocks() -> VortexResult<()> {
         // Create a FixedSizeList(f64, 1000) array with 1000 lists.
-        // Each list is 8000 bytes, so 1000 lists = 8 MiB total.
-        // With block_size_target = 1 MiB, effective block_len = 132.
-        // We expect the repartition to produce blocks of 132 rows each.
+        // Each list is 8000 bytes, so the row block of 1000 lists holds 8_000_000 bytes, which
+        // splits into 7 pieces of 142 or 143 rows, each between 1 and 2 MiB.
         let list_size: u32 = 1000;
         let num_lists: usize = 1000;
         let total_elements = list_size as usize * num_lists;
@@ -484,32 +521,19 @@ mod tests {
                 .await
         })?;
 
-        // The layout should be a ChunkedLayout with multiple children.
-        // With 1000 rows and effective block_len = 132:
-        //   - 7 full blocks of 132 rows = 924 rows
-        //   - 1 remainder block of 76 rows
-        //   - Total: 8 blocks, 1000 rows
         assert_eq!(layout.row_count(), num_lists as u64);
-
-        // All non-last children should have 132 rows.
-        let nchildren = layout.nchildren();
-        assert!(nchildren > 1, "expected multiple chunks, got {nchildren}");
-
-        for i in 0..nchildren - 1 {
-            let child = layout.slot(i)?.vortex_expect("chunk slot present");
-            assert_eq!(
-                child.row_count(),
-                132,
-                "chunk {i} has {} rows, expected 132",
-                child.row_count()
+        assert_eq!(layout.nchildren(), 7);
+        for i in 0..7 {
+            let rows = layout
+                .slot(i)?
+                .vortex_expect("chunk slot present")
+                .row_count();
+            let bytes = rows * 8 * u64::from(list_size);
+            assert!(
+                (ONE_MEG..2 * ONE_MEG).contains(&bytes),
+                "chunk {i} has {rows} rows of {bytes} bytes"
             );
         }
-
-        // Last child gets the remainder.
-        let last = layout
-            .slot(nchildren - 1)?
-            .vortex_expect("chunk slot present");
-        assert_eq!(last.row_count(), 1000 - 132 * (nchildren as u64 - 1));
 
         Ok(())
     }
@@ -623,8 +647,8 @@ mod tests {
     }
 
     /// View blocks sharing a buffer far larger than the bytes they reference must still coalesce
-    /// up to `block_size_minimum`. Short rows reach no byte target before a full block, so a
-    /// target leaves the blocks unchanged.
+    /// up to `block_size_minimum`. No row block holds twice the target, so a target leaves the
+    /// blocks unchanged.
     #[rstest]
     #[case::no_target(None)]
     #[case::target(Some(ONE_MEG))]
@@ -698,9 +722,8 @@ mod tests {
         Ok(())
     }
 
-    /// Regression test for <https://github.com/vortex-data/vortex/issues/3853>: rows wide enough
-    /// to reach the byte target in fewer than `block_len_multiple` rows must not be written as
-    /// one block of `block_len_multiple` rows.
+    /// Regression test for <https://github.com/vortex-data/vortex/issues/3853>: a row block whose
+    /// rows hold far more than the byte target must be split rather than written as one block.
     #[test]
     fn repartition_wide_binary_rows_meet_block_size_target() -> VortexResult<()> {
         const ROW_BYTES: usize = 64 << 10;
@@ -736,8 +759,8 @@ mod tests {
                 .await
         })?;
 
-        // Each row references a 16-byte view plus 64 KiB, so 16 rows are the smallest
-        // power-of-two block that reaches 1 MiB: four blocks of 16 rows.
+        // Each row references a 16-byte view plus 64 KiB, so the row block, which the end of the
+        // stream completes at 64 rows, holds just over 4 MiB: four pieces of 16 rows.
         assert_eq!(layout.row_count(), NUM_ROWS as u64);
         assert_eq!(layout.nchildren(), 4);
         for i in 0..4 {
@@ -747,29 +770,130 @@ mod tests {
         Ok(())
     }
 
-    /// A shortened block length must divide `block_len_multiple`, so it halves past a power of
-    /// two that does not.
-    #[rstest]
-    #[case::divides(16, 64, 8)]
-    #[case::rounds_down_to_divisor(12, 64, 4)]
-    #[case::reaches_full_block(12, 1 << 20, 12)]
-    #[case::no_target(12, 0, 12)]
-    fn chunks_buffer_block_len(
-        #[case] block_len_multiple: usize,
-        #[case] target: u64,
-        #[case] expected: usize,
-    ) -> VortexResult<()> {
+    /// The bytes of a non-nullable binary row: its view, plus its value unless the view inlines it.
+    fn binary_row_bytes(len: usize) -> u64 {
+        16 + if len > BinaryView::MAX_INLINED_SIZE {
+            len as u64
+        } else {
+            0
+        }
+    }
+
+    /// Pushes `rows` in chunks of `chunk_lens` rows, cycling through them, and drains the buffer
+    /// as the stream does. Returns the row ranges of the emitted blocks.
+    fn drain_blocks(
+        rows: &ArrayRef,
+        chunk_lens: &[usize],
+        block_len: usize,
+        block_size_minimum: u64,
+        split_target: Option<u64>,
+    ) -> VortexResult<Vec<Range<usize>>> {
         let mut ctx = SESSION.create_execution_ctx();
-        let adaptive_target = (target > 0).then_some(target);
-        let mut buf = ChunksBuffer::new(0, block_len_multiple, Backpressure::new())
-            .with_adaptive_target(adaptive_target);
-        // 8 bytes per row.
-        buf.push_back(
-            PrimitiveArray::from_iter(0..block_len_multiple as u64).into_array(),
-            &mut ctx,
-        )?;
-        assert_eq!(buf.block_len(), expected);
-        Ok(())
+        let backpressure = Backpressure::new();
+        let mut buf = ChunksBuffer::new(block_size_minimum, block_len, backpressure.clone())
+            .with_split_target(split_target);
+        let mut emitted = Vec::new();
+        let mut chunk_lens = chunk_lens.iter().cycle();
+        let mut offset = 0;
+        loop {
+            if offset < rows.len() {
+                let len = *chunk_lens.next().vortex_expect("chunk lengths");
+                let end = rows.len().min(offset + len);
+                buf.push_back(rows.slice(offset..end)?, &mut ctx)?;
+                offset = end;
+            } else if !buf.finished {
+                buf.finish();
+            } else {
+                break;
+            }
+            while let Some((blocks, reservations)) = buf.next_blocks(&mut ctx)? {
+                for block in blocks {
+                    let block = ChunkedArray::try_new(block, rows.dtype().clone())?.into_array();
+                    assert!(!block.is_empty());
+                    emitted.push(block);
+                }
+                drop(reservations);
+            }
+        }
+        assert_eq!(backpressure.pending_bytes(), 0);
+
+        let ranges = emitted
+            .iter()
+            .scan(0, |start, block| {
+                let range = *start..*start + block.len();
+                *start = range.end;
+                Some(range)
+            })
+            .collect();
+        let emitted = ChunkedArray::try_new(emitted, rows.dtype().clone())?;
+        assert_arrays_eq!(emitted, rows, &mut ctx);
+        Ok(ranges)
+    }
+
+    /// Every row block boundary is a block boundary. A row block that holds twice the target is
+    /// split into pieces under twice the target, unless they are single rows, and a target
+    /// changes nothing when no row block holds that much.
+    #[vortex_hegel::test]
+    fn chunks_buffer_splits_wide_row_blocks_within_their_bounds(tc: TestCase) {
+        let block_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(40));
+        let target_len = tc.draw(gs::integers::<usize>().min_value(32).max_value(1024));
+        let target = target_len as u64;
+        let minimum = tc.draw(gs::sampled_from(&[0, target, 4 * target]));
+        let max_row = tc.draw(gs::sampled_from(&[12, 64, 4 * target_len]));
+        let lens = tc.draw(gs::vecs(gs::integers::<usize>().max_value(max_row)).max_size(160));
+        let chunk_lens = tc.draw(
+            gs::vecs(
+                gs::integers::<usize>()
+                    .min_value(1)
+                    .max_value(2 * block_len + 1),
+            )
+            .min_size(1)
+            .max_size(8),
+        );
+
+        let rows = VarBinViewArray::from_iter_bin(lens.iter().map(|&len| vec![b'x'; len]))
+            .into_array();
+        let blocks = drain_blocks(&rows, &chunk_lens, block_len, minimum, Some(target)).unwrap();
+
+        let prefix: Vec<u64> = std::iter::once(0)
+            .chain(lens.iter().scan(0, |total, &len| {
+                *total += binary_row_bytes(len);
+                Some(*total)
+            }))
+            .collect();
+        let bytes = |range: &Range<usize>| prefix[range.end] - prefix[range.start];
+        let is_split = |row_block: usize| {
+            let range = row_block * block_len..((row_block + 1) * block_len).min(lens.len());
+            range.len() > 1 && bytes(&range) >= 2 * target
+        };
+
+        let ends: Vec<usize> = blocks.iter().map(|range| range.end).collect();
+        for boundary in (block_len..lens.len()).step_by(block_len) {
+            assert!(
+                ends.binary_search(&boundary).is_ok(),
+                "row {boundary} is inside a block"
+            );
+        }
+        for range in &blocks {
+            let first = range.start / block_len;
+            let last = (range.end - 1) / block_len;
+            let whole = range.start % block_len == 0
+                && (range.end % block_len == 0 || range.end == lens.len());
+            if whole && (first..=last).all(|row_block| !is_split(row_block)) {
+                continue;
+            }
+            assert_eq!(first, last, "piece {range:?} crosses a row block boundary");
+            assert!(
+                range.len() == 1 || bytes(range) < 2 * target,
+                "piece {range:?} holds {} bytes",
+                bytes(range)
+            );
+        }
+
+        if (0..lens.len().div_ceil(block_len)).all(|row_block| !is_split(row_block)) {
+            let untargeted = drain_blocks(&rows, &chunk_lens, block_len, minimum, None).unwrap();
+            assert_eq!(blocks, untargeted);
+        }
     }
 
     #[test]
@@ -782,11 +906,14 @@ mod tests {
         buf.push_back(buffer![5u64, 6, 7, 8].into_array(), &mut ctx)?;
         assert_eq!(tracker.pending_bytes(), 64);
 
-        // The split chunk counts in full until the caller drops the returned reservations, and
-        // its remainder has its own reservation.
-        let (blocks, reservations) = buf.collect_exact_blocks(&mut ctx)?;
-        assert_eq!(blocks.iter().map(|block| block.len()).sum::<usize>(), 6);
-        assert_eq!(tracker.pending_bytes(), 80);
+        // The second chunk is cut where it completes the row block, so the emitted block's
+        // reservations hold its bytes until the caller drops them, and the rest keeps its own.
+        let (blocks, reservations) = buf
+            .next_blocks(&mut ctx)?
+            .vortex_expect("a complete row block");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].iter().map(|chunk| chunk.len()).sum::<usize>(), 6);
+        assert_eq!(tracker.pending_bytes(), 64);
 
         drop(reservations);
         assert_eq!(tracker.pending_bytes(), 16);
@@ -798,11 +925,11 @@ mod tests {
 
     /// Regression test: `SharedArray` slices sharing an `Arc<Mutex<SharedState>>` can
     /// transition from Source to Cached when any one of them is canonicalized. This caused
-    /// `pop_front` to panic with `attempt to subtract with overflow` because the buffer's
-    /// running `nbytes` total was accumulated with the smaller Source-era values while
-    /// `pop_front` subtracted the larger Cached-era values.
+    /// popping a chunk to panic with `attempt to subtract with overflow` because the buffer's
+    /// running `nbytes` total was accumulated with the smaller Source-era values while the pop
+    /// subtracted the larger Cached-era values.
     #[test]
-    fn chunks_buffer_pop_front_no_panic_after_shared_execution() -> VortexResult<()> {
+    fn chunks_buffer_pop_block_no_panic_after_shared_execution() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let n = 20_000usize;
         let block_len = 10_000usize;
@@ -819,7 +946,7 @@ mod tests {
         buf.push_back(s1, &mut ctx)?;
         buf.push_back(s2, &mut ctx)?;
 
-        let _output = buf.pop_front().unwrap();
+        let _output = buf.pop_block().unwrap();
 
         // Transition SharedState from Source to Cached for ALL slices sharing this Arc.
         use crate::arrays::shared::SharedArrayExt;
@@ -827,9 +954,9 @@ mod tests {
             shared_handle.get_or_compute(|source| source.clone().execute::<Canonical>(&mut ctx))?;
 
         // Before the fix this panicked with "attempt to subtract with overflow".
-        let _s2 = buf.pop_front().unwrap();
+        let _s2 = buf.pop_block().unwrap();
         assert_eq!(buf.nbytes, 0);
-        assert_eq!(buf.row_count, 0);
+        assert!(buf.blocks.is_empty());
 
         Ok(())
     }
