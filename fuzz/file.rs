@@ -11,6 +11,7 @@ use arbitrary::Unstructured;
 use vortex::expr::Expression;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_array::ArrayRef;
+use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::arbitrary::ArbitraryArray;
 use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
 use vortex_array::arrays::arbitrary::ArbitraryWith;
@@ -123,9 +124,9 @@ impl<'a> Arbitrary<'a> for FuzzFileAction {
         let (array, write_settings) = file_input(u)?;
         let dtype = array.dtype().clone();
         Ok(FuzzFileAction {
-            array,
             projection_expr: projection_expr(u, &dtype)?,
-            filter_expr: filter_expr(u, &dtype)?,
+            filter_expr: filter_expr(u, &array, &mut SESSION.create_execution_ctx())?,
+            array,
             write_settings,
         })
     }
