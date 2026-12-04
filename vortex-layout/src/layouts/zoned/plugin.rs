@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [`LayoutPlugin`] implementations for [`Zoned`] and [`LegacyStats`]: the wire format of the layout.
+//! [`LayoutPlugin`] implementation for [`Zoned`]: the wire format of the layout.
 
 use std::any::Any;
 use std::sync::Arc;
 
 use prost::Message;
-use vortex_array::dtype::TryFromBytes;
 use vortex_array::proto::expr as pb;
-use vortex_array::stats::Stat;
-use vortex_array::stats::as_stat_bitset_bytes;
-use vortex_array::stats::stats_from_bitset_bytes;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -19,9 +15,6 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 
-use super::LegacyStats;
-use super::ZoneMapSchema;
-use super::ZoneMapSpec;
 use super::Zoned;
 use super::ZonedData;
 use crate::DynLayout;
@@ -32,8 +25,8 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
-use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
+use crate::layouts::zoned::spec::ZoneMapSpec;
 
 /// Serialized zoned-layout metadata.
 ///
@@ -43,15 +36,6 @@ use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
 pub struct ZonedMetadata {
     pub(super) zone_len: u32,
     pub(super) aggregate_specs: Arc<[pb::AggregateFn]>,
-}
-
-/// Serialized metadata for legacy `vortex.stats` layouts.
-///
-/// `stats` is the sorted list of statistics stored in the auxiliary stats-table child.
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub struct LegacyStatsMetadata {
-    pub(super) zone_len: u32,
-    pub(super) stats: Arc<[Stat]>,
 }
 
 const ZONED_METADATA_PROTO_VERSION: u8 = 1;
@@ -99,34 +83,6 @@ impl ZonedMetadata {
     }
 }
 
-impl LegacyStatsMetadata {
-    /// Decodes the metadata of a layout node.
-    pub(super) fn deserialize(metadata: &[u8]) -> VortexResult<Self> {
-        vortex_ensure!(
-            metadata.len() >= 4,
-            "Legacy zoned metadata must contain at least 4 bytes for zone length, got {}",
-            metadata.len()
-        );
-
-        // Backward compat: older files may encode `zone_len == 0`. Preserve the raw metadata on
-        // read and let the reader disable zoned pruning for those layouts instead of rejecting
-        // deserialization outright.
-        let zone_len = u32::try_from_le_bytes(&metadata[0..4])?;
-        let stats: Arc<[Stat]> = stats_from_bitset_bytes(&metadata[4..]).into();
-
-        Ok(Self { zone_len, stats })
-    }
-}
-
-impl LegacyStatsMetadata {
-    /// Encodes the metadata of a layout node.
-    pub(super) fn serialize(self) -> Vec<u8> {
-        let mut metadata = self.zone_len.to_le_bytes().to_vec();
-        metadata.extend(as_stat_bitset_bytes(&self.stats));
-        metadata
-    }
-}
-
 impl LayoutPlugin for Zoned {
     fn as_any(&self) -> &dyn Any {
         self
@@ -147,25 +103,10 @@ impl LayoutPlugin for Zoned {
                 LayoutPlugin::id(self)
             );
         };
-        let zone_map = layout.data().only_zone_map()?;
         let metadata = ZonedMetadata {
-            zone_len: u32::try_from(zone_map.zone_len()).vortex_expect("Invalid zone length"),
-            aggregate_specs: match zone_map.schema() {
-                ZoneMapSchema::AggregateFns(aggregate_fns) => {
-                    aggregate_specs_from_fns(aggregate_fns).vortex_expect(
-                        "aggregate functions should be validated as serializable during build",
-                    )
-                }
-                // The session could not read these, so they are written back as the file stores
-                // them.
-                ZoneMapSchema::Unresolved(aggregate_specs) => Arc::clone(aggregate_specs),
-                ZoneMapSchema::LegacyStats(_) => {
-                    vortex_bail!(
-                        "{} cannot store a legacy stats table",
-                        LayoutPlugin::id(self)
-                    )
-                }
-            },
+            zone_len: u32::try_from(layout.zone_map.zone_len())
+                .vortex_expect("Invalid zone length"),
+            aggregate_specs: Arc::clone(&layout.aggregate_specs),
         };
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
@@ -194,86 +135,24 @@ impl LayoutPlugin for Zoned {
         let Some(aggregate_fns) =
             try_aggregate_fns_from_specs(&metadata.aggregate_specs, ctx.session)?
         else {
-            // The session does not know one of the aggregates, so the zone map cannot be read. It
-            // keeps what the file stores for it, and the dtype of its table stays unchecked.
+            // The session does not know one of the aggregates, so there is no zone map to prune
+            // with: an empty table stands in for the zone table, which is never read. The layout
+            // keeps what the file stores, so writing it again loses nothing.
             parts.children.child(0, parts.dtype)?;
-            let data = ZonedData::new(ZoneMapSpec::unresolved(
-                metadata.zone_len as usize,
-                metadata.aggregate_specs,
-            ));
+            let data = ZonedData {
+                zone_map: ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, Arc::new([])),
+                aggregate_specs: metadata.aggregate_specs,
+            };
             return Ok(parts.into_layout(self, data));
         };
-        aggregate_specs_from_fns(&aggregate_fns)?;
-        let zone_map =
-            ZoneMapSpec::aggregates(parts.dtype, metadata.zone_len as usize, aggregate_fns);
+        let zone_map = ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, aggregate_fns);
         parts.children.child(0, parts.dtype)?;
-        parts.children.child(1, &zone_map.child_dtype())?;
-        Ok(parts.into_layout(self, ZonedData::new(zone_map)))
-    }
-
-    fn is_indivisible(&self) -> bool {
-        VTable::is_indivisible(self)
-    }
-}
-
-impl LayoutPlugin for LegacyStats {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn id(&self) -> LayoutId {
-        VTable::id(self)
-    }
-
-    fn serialize(
-        &self,
-        layout: &dyn DynLayout,
-        _session: &VortexSession,
-    ) -> VortexResult<LayoutSerialization> {
-        let Some(layout) = layout.as_opt::<Self>() else {
-            vortex_bail!(
-                "{} plugin cannot serialize a layout of another encoding",
-                LayoutPlugin::id(self)
-            );
+        parts.children.child(1, zone_map.table_dtype())?;
+        let data = ZonedData {
+            zone_map,
+            aggregate_specs: metadata.aggregate_specs,
         };
-        let zone_map = layout.data().only_zone_map()?;
-        let ZoneMapSchema::LegacyStats(stats) = zone_map.schema() else {
-            vortex_bail!(
-                "{} can only store a legacy stats table",
-                LayoutPlugin::id(self)
-            );
-        };
-        let metadata = LegacyStatsMetadata {
-            zone_len: u32::try_from(zone_map.zone_len()).vortex_expect("Invalid zone length"),
-            stats: Arc::clone(stats),
-        };
-        Ok(LayoutSerialization {
-            serialized_id: LayoutPlugin::id(self),
-            metadata: metadata.serialize(),
-        })
-    }
-
-    fn deserialize(
-        &self,
-        parts: LayoutDeserialization<'_>,
-        _ctx: &LayoutBuildContext<'_>,
-    ) -> VortexResult<LayoutRef> {
-        vortex_ensure_eq!(
-            parts.serialized_id,
-            LayoutPlugin::id(self),
-            "{} plugin does not recognize the serialized ID",
-            LayoutPlugin::id(self)
-        );
-        let metadata = LegacyStatsMetadata::deserialize(parts.metadata)?;
-        vortex_ensure_eq!(
-            parts.children.nchildren(),
-            2,
-            "LegacyStatsLayout expects exactly 2 children (data, zones)"
-        );
-        let zone_map = ZoneMapSpec::legacy(parts.dtype, metadata.zone_len as usize, metadata.stats);
-        parts.children.child(0, parts.dtype)?;
-        parts.children.child(1, &zone_map.child_dtype())?;
-        Ok(parts.into_layout(self, ZonedData::new(zone_map)))
+        Ok(parts.into_layout(self, data))
     }
 
     fn is_indivisible(&self) -> bool {
@@ -299,7 +178,6 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::stats::as_stat_bitset_bytes;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
@@ -308,11 +186,9 @@ mod tests {
     use crate::build_from_metadata;
     use crate::children::OwnedLayoutChildren;
     use crate::layouts::flat::FlatLayout;
-    use crate::layouts::zoned::LegacyStatsLayoutEncoding;
     use crate::layouts::zoned::ZonedLayoutEncoding;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomOptions;
-    use crate::layouts::zoned::schema::legacy_stats_table_dtype;
     use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
     use crate::layouts::zoned::schema::unknown_aggregate_spec;
     use crate::segments::SegmentId;
@@ -386,24 +262,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_deserialize_legacy_stat_bitset_as_legacy_stats() {
-        let mut serialized = u32::MAX.to_le_bytes().to_vec();
-        serialized.extend(as_stat_bitset_bytes(&[
-            Stat::IsStrictSorted,
-            Stat::IsSorted,
-            Stat::Max,
-        ]));
-        let deserialized = LegacyStatsMetadata::deserialize(&serialized).unwrap();
-        let legacy_stats = deserialized.stats;
-
-        assert!(legacy_stats.is_sorted());
-        assert_eq!(
-            legacy_stats.as_ref(),
-            &[Stat::IsSorted, Stat::IsStrictSorted, Stat::Max]
-        );
-    }
-
     #[rstest]
     #[case::empty(vec![])]
     #[case::unsupported_version(vec![0])]
@@ -411,54 +269,6 @@ mod tests {
     #[case::malformed_proto(vec![ZONED_METADATA_PROTO_VERSION, 0])]
     fn test_deserialize_short_metadata_errors(#[case] metadata: Vec<u8>) {
         assert!(ZonedMetadata::deserialize(&metadata).is_err());
-    }
-
-    #[test]
-    fn test_deserialize_zero_zone_len_is_allowed_for_backcompat() {
-        let metadata = 0u32.to_le_bytes();
-        let deserialized = LegacyStatsMetadata::deserialize(&metadata).unwrap();
-        assert_eq!(deserialized.zone_len, 0);
-        assert!(deserialized.stats.is_empty());
-    }
-
-    #[test]
-    fn test_build_allows_zero_zone_len_for_backcompat() -> VortexResult<()> {
-        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let read_ctx = ReadContext::new([]);
-        let children = OwnedLayoutChildren::layout_children(vec![
-            FlatLayout::new(0, dtype.clone(), SegmentId::from(0), read_ctx.clone()).into_layout(),
-            FlatLayout::new(
-                0,
-                legacy_stats_table_dtype(&dtype, &[]),
-                SegmentId::from(1),
-                read_ctx,
-            )
-            .into_layout(),
-        ]);
-        let build_read_ctx = ReadContext::new([]);
-        let build_ctx = LayoutBuildContext {
-            session: &SESSION,
-            array_read_ctx: &build_read_ctx,
-        };
-
-        let layout = build_from_metadata(
-            &LegacyStatsLayoutEncoding,
-            &dtype,
-            0,
-            &LegacyStatsMetadata {
-                zone_len: 0,
-                stats: Arc::new([]),
-            }
-            .serialize(),
-            vec![],
-            children.as_ref(),
-            &build_ctx,
-        )?;
-
-        let zone_map = layout.data().only_zone_map()?;
-        assert_eq!(zone_map.zone_len(), 0);
-        assert!(!zone_map.is_readable());
-        Ok(())
     }
 
     #[test]
@@ -521,14 +331,11 @@ mod tests {
 
         // An unknown aggregate disables zoned pruning while leaving the data child readable, so
         // the index is ignored rather than turned into a hard read error.
-        let zone_map = layout.data().only_zone_map()?;
-        assert!(!zone_map.is_readable());
-        assert!(zone_map.aggregate_fns().is_none());
-        assert!(zone_map.table_dtype().is_none());
+        assert!(!layout.zone_map.is_readable());
 
-        // The zone map keeps what the file stores for it, so writing the layout again gives a
-        // session that knows the aggregate the same zone map.
-        assert_eq!(zone_map.zone_len(), 8);
+        // The layout keeps what the file stores, so writing it again gives a session that knows
+        // the aggregate the same zone map.
+        assert_eq!(layout.zone_len(), 8);
         assert_eq!(
             LayoutPlugin::serialize(&ZonedLayoutEncoding, &layout, &session)?.metadata,
             serialized

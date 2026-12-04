@@ -634,7 +634,7 @@ mod tests {
 
         let layout = write(&dispatcher, list).await?;
         let zoned = layout.as_::<Zoned>();
-        assert_eq!(zoned.data().only_zone_map()?.zone_len(), 4);
+        assert_eq!(zoned.zone_len(), 4);
         assert_eq!(zoned.nzones(), 3);
 
         let data = layout

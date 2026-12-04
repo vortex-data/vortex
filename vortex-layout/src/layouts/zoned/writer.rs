@@ -37,11 +37,11 @@ use crate::LayoutWriterContext;
 use crate::VTable;
 use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
-use crate::layouts::zoned::LegacyStatsAccumulator;
 use crate::layouts::zoned::LegacyStatsLayout;
 use crate::layouts::zoned::Zoned;
 use crate::layouts::zoned::ZonedLayout;
-use crate::layouts::zoned::legacy_stat_values;
+use crate::layouts::zoned::legacy_stats::LegacyStatsAccumulator;
+use crate::layouts::zoned::legacy_stats::legacy_stat_values;
 use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
@@ -494,10 +494,8 @@ mod tests {
     fn write_zones(ctx: LayoutWriterContext) -> VortexResult<Vec<String>> {
         Ok(write_layout(ctx)?
             .as_::<Zoned>()
-            .data()
-            .only_zone_map()?
+            .zone_map
             .aggregate_fns()
-            .vortex_expect("ZonedStrategy writes aggregate functions")
             .iter()
             .map(|aggregate_fn| aggregate_fn.id().to_string())
             .collect())
@@ -722,17 +720,14 @@ mod tests {
     /// The zone table that `layout` should hold for `column`: the partials of each aggregate the
     /// layout kept, computed over the rows of each zone as one array, so nothing is merged.
     fn expected_zone_table(layout: &LayoutRef, column: Column) -> VortexResult<ArrayRef> {
-        let zone_map = layout.as_::<Zoned>().data().only_zone_map()?;
-        let aggregate_fns = zone_map
-            .aggregate_fns()
-            .vortex_expect("ZonedStrategy writes aggregate functions");
+        let zoned_layout = layout.as_::<Zoned>();
         let mut ctx = SESSION.create_execution_ctx();
-        let zones = arrays_of(column, zone_map.zone_len());
+        let zones = arrays_of(column, zoned_layout.zone_len());
         let column_dtype = zones[0].dtype();
 
         let mut names = Vec::new();
         let mut fields = Vec::new();
-        for aggregate_fn in aggregate_fns.iter() {
+        for aggregate_fn in zoned_layout.zone_map.aggregate_fns().iter() {
             let dtype = aggregate_state_dtype(column_dtype, aggregate_fn)
                 .vortex_expect("kept state")
                 .as_nullable();
@@ -797,7 +792,7 @@ mod tests {
         let chunks = ChunkedArray::from_iter(arrays_of(column, chunk_len)).into_array();
         let (segments, layout) = write(strategy, chunks)?;
 
-        assert_eq!(layout.as_::<Zoned>().data().only_zone_map()?.zone_len(), 5);
+        assert_eq!(layout.as_::<Zoned>().zone_len(), 5);
         assert_eq!(layout.as_::<Zoned>().nzones(), ROWS.div_ceil(5));
         assert_arrays_eq!(
             zone_table(&layout, &segments)?,
