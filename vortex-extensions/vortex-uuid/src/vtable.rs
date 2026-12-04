@@ -147,7 +147,7 @@ fn upgrade_legacy_scalar(value: ScalarValue) -> VortexResult<ScalarValue> {
         *byte = value;
     }
 
-    Ok(ScalarValue::Binary(ByteBuffer::copy_from(&bytes)))
+    Ok(ScalarValue::Binary(ByteBuffer::copy_from(bytes)))
 }
 
 /// Validate the optional version constraint shared by scalar and batch operations.

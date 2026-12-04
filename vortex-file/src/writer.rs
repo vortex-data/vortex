@@ -23,7 +23,6 @@ use itertools::Itertools;
 use parking_lot::Mutex;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayId;
-use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
@@ -612,7 +611,7 @@ fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResu
     // Even a constant may carry this dtype without using the FixedSizeBinary array encoding.
     let allow_fixed_size_binary = session
         .enabled_component_ids(ComponentKind::Array)
-        .contains(&ArrayPlugin::id(&FixedSizeBinary));
+        .contains(&vortex_array::ArrayPlugin::id(&FixedSizeBinary));
 
     fn validate(
         dtype: &DType,

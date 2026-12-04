@@ -185,7 +185,7 @@ mod tests {
         let uuid = |leading_byte: u8| {
             let mut bytes = [0u8; 16];
             bytes[0] = leading_byte;
-            Scalar::fixed_size_binary(Buffer::copy_from(&bytes), Nullability::NonNullable)
+            Scalar::fixed_size_binary(Buffer::copy_from(bytes), Nullability::NonNullable)
         };
         assert_eq!(
             MinMaxResult::from_scalar(&acc.finish()?)?,
