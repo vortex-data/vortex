@@ -94,7 +94,7 @@ use crate::persistent::pruning::FilePruner;
 use crate::persistent::pruning::FilePruningCache;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::stream::PrunableStream;
-use crate::v2::dynamic_filters::convert_dynamic_filter;
+use crate::table::dynamic_filters::convert_dynamic_filter;
 
 #[derive(Clone)]
 pub(crate) struct VortexOpener {
