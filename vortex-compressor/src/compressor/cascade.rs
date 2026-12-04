@@ -200,7 +200,6 @@ impl CascadingCompressor {
     }
 
     /// Like [`compress`](Self::compress), but replays and records decisions through `plan`.
-    #[allow(dead_code)]
     pub(super) fn compress_in_plan(
         &self,
         array: &ArrayRef,
