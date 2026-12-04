@@ -17,7 +17,7 @@ use vortex::aggregates::first::First;
 use vortex::aggregate_fn::fns::max::Max;
 use vortex::aggregates::mean::Mean;
 use vortex::aggregate_fn::fns::min::Min;
-use vortex::aggregate_fn::fns::sum_v2::SumV2;
+use vortex::aggregates::sum_v2::SumV2;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;

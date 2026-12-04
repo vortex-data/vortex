@@ -15,17 +15,17 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use vortex_array::aggregate_fn::fns::nan_count::columnar_nan_count;
-use vortex_array::aggregate_fn::fns::nan_count::nan_count;
+use crate::nan_count::columnar_nan_count;
+use crate::nan_count::nan_count;
 
 /// Compute whether every value in an array is NaN.
 ///
 /// Like other `all` aggregates, this is vacuously true for empty input.
 ///
 /// This is a pruning aggregate, not just a convenience wrapper around
-/// [`NanCount`][vortex_array::aggregate_fn::fns::nan_count::NanCount]. Pruning aggregates must prove a
+/// [`NanCount`][crate::nan_count::NanCount]. Pruning aggregates must prove a
 /// row-wise fact for every value in the scope, so their partials remain valid when a stats column is
-/// sliced or concatenated alongside the data. [`NanCount`][vortex_array::aggregate_fn::fns::nan_count::NanCount]
+/// sliced or concatenated alongside the data. [`NanCount`][crate::nan_count::NanCount]
 /// carries cross-row count information instead, so it is useful as a legacy storage format but not
 /// as the pruning expression itself.
 #[derive(Clone, Debug)]

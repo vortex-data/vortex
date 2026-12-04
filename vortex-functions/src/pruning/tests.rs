@@ -16,12 +16,13 @@ use hegel::PrintableGenerator;
 use hegel::TestCase;
 use hegel::generators as gs;
 use rstest::rstest;
+use vortex_aggregates as fns;
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns;
 use vortex_array::arrays;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::builders::builder_with_capacity_in;
@@ -80,6 +81,7 @@ use crate::list_contains::PreparedSetData;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     crate::initialize(&session);
+    vortex_aggregates::initialize(&session);
     vortex_temporal::initialize(&session);
     session
 });
@@ -128,14 +130,14 @@ impl StatMask {
     fn allows(self, a: &AggregateFnRef) -> bool {
         let bits = self.bits();
         [
-            a.is::<fns::min::Min>(),
-            a.is::<fns::max::Max>(),
+            a.is::<vortex_array::aggregate_fn::fns::min::Min>(),
+            a.is::<vortex_array::aggregate_fn::fns::max::Max>(),
             a.is::<fns::null_count::NullCount>(),
             a.is::<fns::nan_count::NanCount>(),
-            a.is::<vortex_aggregates::all_null::AllNull>(),
-            a.is::<vortex_aggregates::all_non_null::AllNonNull>(),
-            a.is::<vortex_aggregates::all_nan::AllNan>(),
-            a.is::<vortex_aggregates::all_non_nan::AllNonNan>(),
+            a.is::<fns::all_null::AllNull>(),
+            a.is::<fns::all_non_null::AllNonNull>(),
+            a.is::<fns::all_nan::AllNan>(),
+            a.is::<fns::all_non_nan::AllNonNan>(),
         ]
         .iter()
         .enumerate()
@@ -856,7 +858,7 @@ fn structural_scope() -> DType {
 }
 
 fn stat_expr_for(e: Expression, s: Stat) -> Expression {
-    vortex_expr::stats::stat(e, s.aggregate_fn().expect("stat agg"))
+    vortex_expr::stats::stat(e, stat_aggregate_fn(s).expect("stat agg"))
 }
 
 /// Chained f32 -> f64 -> f64? cast guards NaN on [1.0, NaN] and prunes [1.0, 2.0].

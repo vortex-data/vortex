@@ -25,7 +25,7 @@ use vortex_session::VortexSession;
 use crate::combined::PairOptions;
 use crate::count::Count;
 use crate::mean::Mean;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
+use crate::null_count::NullCount;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 

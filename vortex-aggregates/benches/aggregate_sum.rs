@@ -6,21 +6,30 @@
 use std::sync::LazyLock;
 
 use divan::Bencher;
+use divan::black_box;
+use divan::counter::ItemsCount;
 use mimalloc::MiMalloc;
 use rand::prelude::*;
+use vortex_aggregates::sum::sum;
+use vortex_aggregates::sum_v2::SumV2;
+use vortex_aggregates::sum_v2::sum_v2;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::sum::sum;
-use vortex_array::aggregate_fn::fns::sum_v2::sum_v2;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::stats::Stat;
 use vortex_array::test_harness::mark_optimized;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
+use vortex_error::VortexExpect;
 use vortex_session::VortexSession;
 
 #[global_allocator]
@@ -35,9 +44,11 @@ fn main() {
 const N: usize = 15_000;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    VortexSession::empty()
+    let session = VortexSession::empty()
         .with::<KernelSession>()
-        .with::<AggregateFnSession>()
+        .with::<AggregateFnSession>();
+    vortex_aggregates::initialize(&session);
+    session
 });
 
 #[divan::bench]
@@ -296,4 +307,24 @@ fn sum_decimal_i32_nulls_scattered(bencher: Bencher) {
             (array, ctx)
         })
         .bench_refs(|(array, ctx)| sum(array, ctx));
+}
+
+/// Number of accumulators created per iteration of `accumulator_sum_v2`.
+const ACCUMULATORS: usize = 1024;
+
+#[divan::bench]
+fn accumulator_sum_v2(bencher: Bencher) {
+    let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+    let aggregate_fn = SumV2.bind(NumericalAggregateOpts::default());
+    bencher
+        .counter(ItemsCount::new(ACCUMULATORS))
+        .bench_local(|| {
+            for _ in 0..ACCUMULATORS {
+                black_box(
+                    aggregate_fn
+                        .accumulator(black_box(&dtype))
+                        .vortex_expect("accumulator"),
+                );
+            }
+        });
 }

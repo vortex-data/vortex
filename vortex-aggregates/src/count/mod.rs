@@ -19,7 +19,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use vortex_array::aggregate_fn::fns::nan_count::nan_count;
+use crate::nan_count::nan_count;
 
 /// Count the number of non-null elements in an array.
 ///

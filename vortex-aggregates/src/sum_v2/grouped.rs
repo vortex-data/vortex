@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::GroupRanges;
+use vortex_array::aggregate_fn::GroupedArray;
+use vortex_array::aggregate_fn::kernels::DynGroupedAggregateKernel;
+use vortex_array::arrays::Bool;
+use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::Primitive;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::dtype::NativePType;
+use vortex_array::dtype::Nullability;
+use vortex_array::match_each_native_ptype;
+use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
@@ -10,26 +27,9 @@ use vortex_mask::Mask;
 
 use super::SumV2;
 use super::sum_v2_partial_fields;
-use crate::ArrayRef;
-use crate::ExecutionCtx;
-use crate::IntoArray;
-use crate::aggregate_fn::AggregateFnRef;
-use crate::aggregate_fn::GroupRanges;
-use crate::aggregate_fn::GroupedArray;
-use crate::aggregate_fn::fns::sum::sum_float_all;
-use crate::aggregate_fn::fns::sum::sum_signed_all;
-use crate::aggregate_fn::fns::sum::sum_unsigned_all;
-use crate::aggregate_fn::kernels::DynGroupedAggregateKernel;
-use crate::arrays::Bool;
-use crate::arrays::BoolArray;
-use crate::arrays::Primitive;
-use crate::arrays::PrimitiveArray;
-use crate::arrays::StructArray;
-use crate::arrays::bool::BoolArrayExt;
-use crate::dtype::NativePType;
-use crate::dtype::Nullability;
-use crate::match_each_native_ptype;
-use crate::validity::Validity;
+use crate::sum::sum_float_all;
+use crate::sum::sum_signed_all;
+use crate::sum::sum_unsigned_all;
 
 /// Encoding-specific grouped [`SumV2`] kernel for primitive element arrays.
 #[derive(Debug)]

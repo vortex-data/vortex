@@ -17,15 +17,6 @@ use super::StatsSetIntoIter;
 use super::TypedStatsSetRef;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::is_constant::is_constant;
-use crate::aggregate_fn::fns::is_sorted::is_sorted;
-use crate::aggregate_fn::fns::is_sorted::is_strict_sorted;
-use crate::aggregate_fn::fns::min_max::MinMaxResult;
-use crate::aggregate_fn::fns::min_max::min_max;
-use crate::aggregate_fn::fns::nan_count::nan_count;
-use crate::aggregate_fn::fns::sum::sum;
-use crate::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use crate::aggregate_fn::session::AggregateFnSessionExt;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
@@ -285,46 +276,6 @@ impl StatsSetRef<'_> {
         }
         Ok(stats_set)
     }
-}
-
-pub(crate) fn compute_uncached_builtin(
-    array: &ArrayRef,
-    stat: Stat,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<Scalar>> {
-    Ok(match stat {
-        Stat::Min => min_max(array, ctx, NumericalAggregateOpts::default())?
-            .map(|MinMaxResult { min, max: _ }| min),
-        Stat::Max => min_max(array, ctx, NumericalAggregateOpts::default())?
-            .map(|MinMaxResult { min: _, max }| max),
-        Stat::Sum => Stat::Sum
-            .dtype(array.dtype())
-            .is_some()
-            .then(|| sum(array, ctx))
-            .transpose()?,
-        Stat::NullCount => array.invalid_count(ctx).ok().map(Into::into),
-        Stat::IsConstant => {
-            if array.is_empty() {
-                None
-            } else {
-                Some(is_constant(array, ctx)?.into())
-            }
-        }
-        Stat::IsSorted => Some(is_sorted(array, ctx)?.into()),
-        Stat::IsStrictSorted => Some(is_strict_sorted(array, ctx)?.into()),
-        Stat::UncompressedSizeInBytes => Stat::UncompressedSizeInBytes
-            .dtype(array.dtype())
-            .is_some()
-            .then(|| uncompressed_size_in_bytes(array, ctx))
-            .transpose()?
-            .map(|s| s.into()),
-        Stat::NaNCount => Stat::NaNCount
-            .dtype(array.dtype())
-            .is_some()
-            .then(|| nan_count(array, ctx))
-            .transpose()?
-            .map(|s| s.into()),
-    })
 }
 
 impl StatsSetRef<'_> {

@@ -45,8 +45,8 @@ use crate::last::Last;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::min_max::MinMax;
-use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use crate::sum::Sum;
+use crate::sum_v2::SumV2;
 
 /// Decimal aggregates paired with whether the [`Widen`] kernel must return a partial.
 fn aggregates() -> Vec<(AggregateFnRef, bool)> {

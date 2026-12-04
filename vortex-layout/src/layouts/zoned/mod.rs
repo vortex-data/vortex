@@ -33,6 +33,7 @@ pub use schema::MAX_IS_TRUNCATED;
 pub use schema::MIN_IS_TRUNCATED;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 pub(crate) use schema::legacy_stats_to_aggregates;
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::stats::Stat;
@@ -395,7 +396,7 @@ impl ZonedData {
         match &self.zone_map_schema {
             ZoneMapSchema::LegacyStats(stats) => stats
                 .iter()
-                .filter_map(Stat::aggregate_fn)
+                .filter_map(|stat| stat_aggregate_fn(*stat))
                 .collect::<Vec<_>>()
                 .into(),
             ZoneMapSchema::AggregateFns(aggregate_fns) => Arc::clone(aggregate_fns),
@@ -407,7 +408,7 @@ fn present_aggregates(schema: &ZoneMapSchema) -> Arc<[String]> {
     match schema {
         ZoneMapSchema::LegacyStats(stats) => stats
             .iter()
-            .filter_map(Stat::aggregate_fn)
+            .filter_map(|stat| stat_aggregate_fn(*stat))
             .map(|aggregate_fn| aggregate_fn.to_string())
             .collect::<Vec<_>>()
             .into(),

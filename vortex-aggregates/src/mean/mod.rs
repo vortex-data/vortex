@@ -34,8 +34,8 @@ use crate::combined::Combined;
 use crate::combined::CombinedOptions;
 use crate::combined::PairOptions;
 use crate::count::Count;
-use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_array::aggregate_fn::fns::sum::sum_decimal_dtype;
+use crate::sum::Sum;
+use crate::sum::sum_decimal_dtype;
 
 /// Compute the arithmetic mean of an array.
 ///
