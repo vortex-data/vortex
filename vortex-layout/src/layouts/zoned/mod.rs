@@ -79,12 +79,13 @@ pub struct ZonedData {
     ///
     /// Each has its own zone length and aggregates. The metadata stores one zone map, so a layout
     /// that a file holds or that [`ZonedStrategy`](writer::ZonedStrategy) writes has exactly one.
-    zone_maps: Arc<[ZonedZoneMap]>,
+    zone_maps: Arc<[ZoneMapEntry]>,
 }
 
-/// One zone map of a zoned layout.
+/// One zone map in the list of a zoned layout: the spec that a reader prunes with, and the
+/// aggregates as the metadata stores them.
 #[derive(Clone, Debug)]
-struct ZonedZoneMap {
+struct ZoneMapEntry {
     /// The zone map to prune with. It has no aggregates when the session does not know one of
     /// `aggregate_specs`.
     spec: ZoneMapSpec,
@@ -97,7 +98,7 @@ impl ZonedData {
     /// The data of a layout with one zone map, which stores `aggregate_specs`.
     fn new(spec: ZoneMapSpec, aggregate_specs: Arc<[pb::AggregateFn]>) -> Self {
         Self {
-            zone_maps: Arc::new([ZonedZoneMap {
+            zone_maps: Arc::new([ZoneMapEntry {
                 spec,
                 aggregate_specs,
             }]),
@@ -108,7 +109,7 @@ impl ZonedData {
     ///
     /// Plans and the metadata handle one zone map, so they fail on a layout with several instead
     /// of ignoring the others.
-    fn only_zone_map(&self) -> VortexResult<&ZonedZoneMap> {
+    fn only_zone_map(&self) -> VortexResult<&ZoneMapEntry> {
         match self.zone_maps.as_ref() {
             [zone_map] => Ok(zone_map),
             zone_maps => vortex_bail!(
@@ -246,7 +247,7 @@ impl ZonedLayout {
             let aggregate_specs = aggregate_specs_from_fns(spec.aggregate_fns())?;
 
             children.push(zones);
-            specs.push(ZonedZoneMap {
+            specs.push(ZoneMapEntry {
                 spec,
                 aggregate_specs,
             });
