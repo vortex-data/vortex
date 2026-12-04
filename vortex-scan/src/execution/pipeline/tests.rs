@@ -960,6 +960,39 @@ fn sparse_dict_threshold_boundaries_and_cache_sharing() -> VortexResult<()> {
         assert_view(&expected, &(0..codes_len as u64), &mask, result.arrays)?;
     }
 
+    // Already-canonical string dictionaries stay Shared even when sparse.
+    let store = Store::default();
+    let canonical_values =
+        VarBinViewArray::from_iter_str((0..1024).map(|i| format!("val-{i}"))).into_array();
+    let canonical_codes = PrimitiveArray::from_iter([1023u32, 0, 1023]).into_array();
+    let canonical_plan = dict(
+        store.flat(&canonical_values)?,
+        store.flat(&canonical_codes)?,
+    );
+    let canonical_mask = Mask::new_true(3);
+    let canonical_run = run_with_values(
+        &store,
+        &canonical_plan,
+        0..3,
+        canonical_mask.clone(),
+        ValueCache::default(),
+        delivery(Delivery::Fifo),
+    )?;
+    assert!(
+        canonical_run.arrays[0]
+            .as_::<Dict>()
+            .values()
+            .is::<Shared>()
+    );
+    let canonical_expected =
+        VarBinViewArray::from_iter_str(["val-1023", "val-0", "val-1023"]).into_array();
+    assert_view(
+        &canonical_expected,
+        &(0..3),
+        &canonical_mask,
+        canonical_run.arrays,
+    )?;
+
     // Primitive dictionaries stay Shared even when sparse.
     let store = Store::default();
     let prim_values = PrimitiveArray::from_iter(0..1024i32).into_array();
