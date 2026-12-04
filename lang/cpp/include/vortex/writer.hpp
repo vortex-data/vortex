@@ -14,6 +14,22 @@
 namespace vortex {
 
 /**
+ * File write configuration. Fields are append-only and should be set via
+ * designated initializers.
+ *
+ * Example:
+ *
+ * Writer writer = Writer::open(session, "file.vortex", dtype, {.content_defined_chunking = true});
+ */
+struct WriteOptions {
+    // If true, prefer smaller file size over read throughput and latency.
+    bool compact = false;
+    // If true, partition columns at content-defined boundaries so edited versions of
+    // a dataset deduplicate well on content-addressed storage (e.g. Hugging Face Xet).
+    bool content_defined_chunking = false;
+};
+
+/**
  * Writes arrays into a Vortex file.
  *
  * finish() writes the footer and finalizes the file.
@@ -24,6 +40,8 @@ namespace vortex {
 class Writer {
 public:
     static Writer open(const Session &session, std::string_view path, const DataType &dtype);
+    static Writer
+    open(const Session &session, std::string_view path, const DataType &dtype, const WriteOptions &options);
 
     Writer(const Writer &) = delete;
     Writer &operator=(const Writer &) = delete;

@@ -105,6 +105,7 @@ public final class VortexWriter implements AutoCloseable {
         private final Map<String, byte[]> metadata = new HashMap<>();
         private String[] editions = new String[0];
         private boolean compact;
+        private boolean contentDefinedChunking;
 
         private Builder(
                 Session session, String uri, NativeWritable writable, Schema arrowSchema, BufferAllocator allocator) {
@@ -178,6 +179,20 @@ public final class VortexWriter implements AutoCloseable {
         }
 
         /**
+         * Partition columns at content-defined boundaries instead of fixed row counts, so edited versions of the same
+         * dataset share most of their encoded bytes on content-addressed storage such as Hugging Face Xet. Off by
+         * default.
+         *
+         * <p>This is an experimental write mode that trades cross-chunk dictionary encoding and block coalescing for
+         * deduplication-friendly output. Zone maps and per-chunk compression still apply, and the file is read like any
+         * other.
+         */
+        public Builder contentDefinedChunking(boolean contentDefinedChunking) {
+            this.contentDefinedChunking = contentDefinedChunking;
+            return this;
+        }
+
+        /**
          * Open the writer.
          *
          * @throws IOException if the writer cannot be opened, including when the native side rejects the configured
@@ -194,8 +209,21 @@ public final class VortexWriter implements AutoCloseable {
                         writeSession = NativeSession.newWriteSession(writeSession, editions);
                     }
                     pointer = uri != null
-                            ? NativeWriter.create(writeSession, uri, ffi.memoryAddress(), options, metadata, compact)
-                            : NativeWriter.createStream(writeSession, writable, ffi.memoryAddress(), metadata, compact);
+                            ? NativeWriter.createWithOptions(
+                                    writeSession,
+                                    uri,
+                                    ffi.memoryAddress(),
+                                    options,
+                                    metadata,
+                                    compact,
+                                    contentDefinedChunking)
+                            : NativeWriter.createStreamWithOptions(
+                                    writeSession,
+                                    writable,
+                                    ffi.memoryAddress(),
+                                    metadata,
+                                    compact,
+                                    contentDefinedChunking);
                 } catch (RuntimeException e) {
                     // Native failures arrive as RuntimeException. Wrap them so callers can handle every
                     // failure to open a writer as an IOException, as writeBatch and finish already do.
