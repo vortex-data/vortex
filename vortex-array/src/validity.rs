@@ -13,7 +13,6 @@ use std::ops::Range;
 
 use itertools::Itertools as _;
 use vortex_buffer::BitBuffer;
-use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
@@ -31,6 +30,7 @@ use crate::arrays::BoolArray;
 use crate::arrays::ChunkedArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::bool::BoolArrayExt;
+use crate::arrays::bool::bool_bounds;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
@@ -38,7 +38,6 @@ use crate::patches::Patches;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
-use crate::stats::Stat;
 
 /// Validity information for an array.
 #[derive(Clone)]
@@ -429,14 +428,9 @@ impl Validity {
             Self::NonNullable => Some(Self::NonNullable),
             Self::AllValid => Some(Self::NonNullable),
             Self::AllInvalid => None,
-            Self::Array(is_valid) => {
-                let min = is_valid
-                    .statistics()
-                    .compute_stat(Stat::Min, ctx)?
-                    .vortex_expect("validity array must support min");
-                // min true => all true
-                bool::try_from(&min)?.then_some(Self::NonNullable)
-            }
+            Self::Array(is_valid) => bool_bounds(&is_valid, ctx)?
+                .is_some_and(|bounds| bounds.all_true)
+                .then_some(Self::NonNullable),
         })
     }
 
