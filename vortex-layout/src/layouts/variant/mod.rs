@@ -14,6 +14,7 @@
 //! lead to unreadable files in the future.
 
 mod reader;
+mod sample;
 #[cfg(test)]
 mod tests;
 pub mod writer;

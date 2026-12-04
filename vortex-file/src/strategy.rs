@@ -13,6 +13,7 @@ use vortex_btrblocks::schemes::integer::IntDictScheme;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionSessionExt;
 use vortex_error::VortexExpect;
+use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::VTable;
 use vortex_layout::layouts::buffered::BufferedStrategy;
@@ -121,6 +122,7 @@ fn coalesce_then_compress(
 /// layouts.
 pub struct WriteStrategyBuilder {
     compressor: CompressorConfig,
+    variant_shredding: Option<Arc<dyn VariantShreddingPolicy>>,
     row_block_size: usize,
     data_block_target_bytes: Option<u64>,
     dict_max_bytes: usize,
@@ -139,6 +141,7 @@ impl WriteStrategyBuilder {
     /// further configured, and then finally built yielding the [`LayoutStrategy`].
     pub fn from_session(session: &VortexSession) -> Self {
         Self {
+            variant_shredding: None,
             compressor: CompressorConfig::BtrBlocks(BtrBlocksCompressorBuilder::from_session(
                 session,
             )),
@@ -153,6 +156,33 @@ impl WriteStrategyBuilder {
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
         }
+    }
+
+    /// Chooses typed fields for Variant columns when the write edition permits the Variant layout.
+    /// By default the writer preserves the shredding supplied by the input.
+    ///
+    /// A policy may select a fixed schema, infer one from a bounded sample spanning input chunks,
+    /// or return `None` for a column. For example, to shred only `event.payload.kind` when
+    /// `event.payload` is a Variant column:
+    ///
+    /// ```
+    /// use vortex_array::dtype::{DType, FieldPath, Nullability::Nullable};
+    /// use vortex_array::field_path;
+    /// use vortex_file::WriteStrategyBuilder;
+    /// # use vortex_session::VortexSession;
+    /// # fn example(session: &VortexSession) {
+    /// let payload = field_path!(event.payload);
+    /// let schema = DType::struct_([("kind", DType::Utf8(Nullable))], Nullable);
+    /// let strategy = WriteStrategyBuilder::from_session(session)
+    ///     .with_variant_shredding(move |column: &FieldPath| {
+    ///         Ok((column == &payload).then(|| schema.clone()))
+    ///     })
+    ///     .build();
+    /// # }
+    /// ```
+    pub fn with_variant_shredding(mut self, policy: impl VariantShreddingPolicy) -> Self {
+        self.variant_shredding = Some(Arc::new(policy));
+        self
     }
 
     /// Override the row block size used for row repartitioning and zoned statistics.
@@ -332,6 +362,10 @@ impl WriteStrategyBuilder {
         let mut table_strategy =
             TableStrategy::new(Arc::new(validity_strategy), Arc::new(constant))
                 .with_field_writers(self.field_writers);
+
+        if let Some(policy) = self.variant_shredding {
+            table_strategy = table_strategy.with_variant_shredding(policy);
+        }
 
         if self.use_list_layout {
             // We need a closure here to enable recursive application of list layout.
