@@ -8117,7 +8117,7 @@ dependencies = [
 [[package]]
 name = "pivco"
 version = "0.0.1"
-source = "git+https://github.com/spiraldb/pivco?rev=22ae117cfc465e392939ce97ac392781d083cdbe#22ae117cfc465e392939ce97ac392781d083cdbe"
+source = "git+https://github.com/spiraldb/pivco?rev=f41c3f96ac028522aee4049897cecf81dacaf4ab#f41c3f96ac028522aee4049897cecf81dacaf4ab"
 dependencies = [
  "num-traits",
 ]
@@ -11078,6 +11078,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-pivco-bytes",
  "vortex-scan",
  "vortex-sequence",
@@ -11306,6 +11307,7 @@ dependencies = [
  "insta",
  "itertools 0.14.0",
  "mimalloc",
+ "num-traits",
  "parking_lot 0.12.5",
  "pco",
  "rand 0.10.4",
@@ -11325,6 +11327,7 @@ dependencies = [
  "vortex-onpair",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-pivco-bytes",
  "vortex-sequence",
  "vortex-session",
@@ -11839,6 +11842,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-onpair",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-pivco-bytes",
  "vortex-scan",
  "vortex-sequence",
@@ -12219,6 +12223,26 @@ dependencies = [
  "rstest",
  "vortex-array",
  "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-zigzag",
+]
+
+[[package]]
+name = "vortex-pivco"
+version = "0.1.0"
+dependencies = [
+ "codspeed-divan-compat",
+ "hegeltest",
+ "mimalloc",
+ "num-traits",
+ "pivco",
+ "prost 0.14.6",
+ "rand 0.10.4",
+ "rstest",
+ "vortex-array",
  "vortex-buffer",
  "vortex-error",
  "vortex-mask",

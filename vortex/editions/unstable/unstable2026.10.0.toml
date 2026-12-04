@@ -17,6 +17,7 @@ arrays = [
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
+    "vortex.pivco",
     "vortex.pivco_bytes",
     "vortex.pivco_string",
 ]
@@ -34,6 +35,7 @@ arrays = [
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
+    "vortex.pivco",
     "vortex.pivco_bytes",
     "vortex.pivco_string",
 ]

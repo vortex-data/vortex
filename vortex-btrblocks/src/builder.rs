@@ -89,6 +89,7 @@ impl CompressionMode {
                     binary::VarBinScheme.id(),
                     // No CUDA decoder for PIVCO wavelet trees yet.
                     integer::PivcoBytesScheme.id(),
+                    integer::PivcoScheme::default().id(),
                     string::PivcoStringScheme.id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
