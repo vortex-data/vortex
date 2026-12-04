@@ -778,7 +778,27 @@ impl<W> Writer<W> {
     ///
     /// An error from the stream fails the write.
     pub async fn push_stream(&mut self, mut stream: SendableArrayStream) -> VortexResult<()> {
-        while let Some(chunk) = stream.next().await {
+        if let Some(err) = &self.terminal_error {
+            return Err(err.clone());
+        }
+
+        loop {
+            let next = {
+                let arrays = self.arrays.as_ref().vortex_expect("missing arrays sender");
+                let closed_fut = arrays.closed();
+                let next_fut = stream.next();
+                pin_mut!(closed_fut, next_fut);
+                match select(closed_fut, next_fut).await {
+                    Either::Left(_) => None,
+                    Either::Right((chunk, _)) => Some(chunk),
+                }
+            };
+            let Some(chunk) = next else {
+                return Err(self.record_task_error().await);
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
             let bytes = chunk.as_ref().map_or(0, |chunk| chunk.nbytes());
             self.send(chunk, bytes).await?;
         }

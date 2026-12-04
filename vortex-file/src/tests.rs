@@ -4203,4 +4203,34 @@ mod writer_terminal_error_tests {
         assert_eq!(write_calls.load(Ordering::SeqCst), 1);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_writer_push_stream_reports_failure_while_input_pending() -> VortexResult<()> {
+        let dtype = make_chunk(&[1, 2, 3])?.dtype().clone();
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let msg = "controlled push_stream sink failure";
+
+        let mut writer = SESSION.write_options().writer(
+            FailingWrite {
+                write_calls: Arc::clone(&write_calls),
+                message: msg,
+            },
+            dtype.clone(),
+        );
+
+        let pending = ArrayStreamExt::boxed(ArrayStreamAdapter::new(
+            dtype.clone(),
+            stream::pending::<VortexResult<ArrayRef>>(),
+        ));
+        expect_replayed(writer.push_stream(pending), msg).await;
+
+        let pending_again = ArrayStreamExt::boxed(ArrayStreamAdapter::new(
+            dtype,
+            stream::pending::<VortexResult<ArrayRef>>(),
+        ));
+        expect_replayed(writer.push_stream(pending_again), msg).await;
+        expect_replayed(writer.finish(), msg).await;
+        assert_eq!(write_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
 }
