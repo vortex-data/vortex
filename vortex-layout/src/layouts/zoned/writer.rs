@@ -494,7 +494,8 @@ mod tests {
     fn write_zones(ctx: LayoutWriterContext) -> VortexResult<Vec<String>> {
         Ok(write_layout(ctx)?
             .as_::<Zoned>()
-            .zone_map
+            .only_zone_map()?
+            .spec
             .aggregate_fns()
             .iter()
             .map(|aggregate_fn| aggregate_fn.id().to_string())
@@ -727,7 +728,7 @@ mod tests {
 
         let mut names = Vec::new();
         let mut fields = Vec::new();
-        for aggregate_fn in zoned_layout.zone_map.aggregate_fns().iter() {
+        for aggregate_fn in zoned_layout.only_zone_map()?.spec.aggregate_fns().iter() {
             let dtype = aggregate_state_dtype(column_dtype, aggregate_fn)
                 .vortex_expect("kept state")
                 .as_nullable();

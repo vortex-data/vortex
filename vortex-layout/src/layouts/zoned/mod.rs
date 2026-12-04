@@ -71,25 +71,66 @@ pub struct Zoned;
 /// Backwards-compatible plugin name.
 pub use Zoned as ZonedLayoutEncoding;
 
-/// Zoned-layout-specific data: the zone map of the layout.
+/// Zoned-layout-specific data: the zone maps of the layout.
 #[derive(Clone, Debug)]
 pub struct ZonedData {
+    /// The zone maps in child order: the table of zone map `i` is child `i + 1`.
+    ///
+    /// The metadata stores one zone map, so there is exactly one.
+    zone_maps: Arc<[ZonedZoneMap]>,
+}
+
+/// One zone map of a zoned layout.
+#[derive(Clone, Debug)]
+struct ZonedZoneMap {
     /// The zone map to prune with. It has no aggregates when the session does not know one of
     /// `aggregate_specs`.
-    zone_map: ZoneMapSpec,
+    spec: ZoneMapSpec,
     /// The aggregates of the zone table as the metadata stores them, which is how the layout
     /// writes them back.
     aggregate_specs: Arc<[pb::AggregateFn]>,
 }
 
+impl ZonedData {
+    /// The data of a layout with one zone map, which stores `aggregate_specs`.
+    fn new(spec: ZoneMapSpec, aggregate_specs: Arc<[pb::AggregateFn]>) -> Self {
+        Self {
+            zone_maps: Arc::new([ZonedZoneMap {
+                spec,
+                aggregate_specs,
+            }]),
+        }
+    }
+
+    /// The zone map of a layout that has exactly one.
+    ///
+    /// Readers, plans and the metadata handle one zone map, so they fail on a layout with several
+    /// instead of ignoring the others.
+    fn only_zone_map(&self) -> VortexResult<&ZonedZoneMap> {
+        match self.zone_maps.as_ref() {
+            [zone_map] => Ok(zone_map),
+            zone_maps => vortex_bail!(
+                "Zoned layout has {} zone maps, expected exactly one",
+                zone_maps.len()
+            ),
+        }
+    }
+}
+
 impl std::fmt::Display for ZonedData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "zone_len: {}, aggregates: [{}]",
-            self.zone_map.zone_len(),
-            present_aggregates(self.zone_map.aggregate_fns()).join(", ")
-        )
+        for (idx, zone_map) in self.zone_maps.iter().enumerate() {
+            if idx > 0 {
+                write!(f, "; ")?;
+            }
+            write!(
+                f,
+                "zone_len: {}, aggregates: [{}]",
+                zone_map.spec.zone_len(),
+                present_aggregates(zone_map.spec.aggregate_fns()).join(", ")
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -107,8 +148,10 @@ impl VTable for Zoned {
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
         match idx {
             0 => Ok(layout.dtype().clone()),
-            1 => Ok(layout.zone_map.table_dtype().clone()),
-            _ => vortex_bail!("Invalid child index: {idx}"),
+            _ => match layout.zone_maps.get(idx - 1) {
+                Some(zone_map) => Ok(zone_map.spec.table_dtype().clone()),
+                None => vortex_bail!("Invalid child index: {idx}"),
+            },
         }
     }
 
@@ -127,10 +170,12 @@ impl VTable for Zoned {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        // The zone table already has the schema of the zone map, so it is read as it is.
+        // The only zone map is zone map 0, whose table is child 1. The table already has the
+        // schema of the zone map, so it is read as it is.
         ZonedReader::new_reader(
             layout,
-            &layout.zone_map,
+            &layout.only_zone_map()?.spec,
+            1,
             root(),
             name,
             segment_source,
@@ -142,7 +187,7 @@ impl VTable for Zoned {
     /// Unoptimized, the plan reads only its data; the optimizer rewrites a statistics predicate
     /// over it into a pruning plan. Without zones or statistics it plans the data child directly.
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
-        let zone_map = &layout.zone_map;
+        let zone_map = &layout.only_zone_map()?.spec;
         if !zone_map.is_readable() {
             let data = layout
                 .slot(0)?
@@ -186,21 +231,26 @@ impl ZonedLayout {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(vec![data, zones]),
-            ZonedData {
-                zone_map,
-                aggregate_specs,
-            },
+            ZonedData::new(zone_map, aggregate_specs),
         )
         .into_typed())
     }
 
+    /// The zone length of the layout's only zone map.
     pub fn zone_len(&self) -> usize {
-        self.zone_map.zone_len()
+        self.only_zone_map()
+            .vortex_expect("the metadata of a zoned layout stores one zone map")
+            .spec
+            .zone_len()
     }
 
     /// Returns display names for the zone-map aggregates stored by this layout.
     pub fn present_aggregates(&self) -> Arc<[String]> {
-        present_aggregates(self.zone_map.aggregate_fns())
+        self.zone_maps
+            .iter()
+            .flat_map(|zone_map| zone_map.spec.aggregate_fns().iter())
+            .map(ToString::to_string)
+            .collect()
     }
 
     pub fn nzones(&self) -> usize {

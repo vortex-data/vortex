@@ -103,10 +103,10 @@ impl LayoutPlugin for Zoned {
                 LayoutPlugin::id(self)
             );
         };
+        let zone_map = layout.only_zone_map()?;
         let metadata = ZonedMetadata {
-            zone_len: u32::try_from(layout.zone_map.zone_len())
-                .vortex_expect("Invalid zone length"),
-            aggregate_specs: Arc::clone(&layout.aggregate_specs),
+            zone_len: u32::try_from(zone_map.spec.zone_len()).vortex_expect("Invalid zone length"),
+            aggregate_specs: Arc::clone(&zone_map.aggregate_specs),
         };
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
@@ -139,19 +139,14 @@ impl LayoutPlugin for Zoned {
             // with: an empty table stands in for the zone table, which is never read. The layout
             // keeps what the file stores, so writing it again loses nothing.
             parts.children.child(0, parts.dtype)?;
-            let data = ZonedData {
-                zone_map: ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, Arc::new([])),
-                aggregate_specs: metadata.aggregate_specs,
-            };
+            let zone_map = ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, Arc::new([]));
+            let data = ZonedData::new(zone_map, metadata.aggregate_specs);
             return Ok(parts.into_layout(self, data));
         };
         let zone_map = ZoneMapSpec::new(parts.dtype, metadata.zone_len as usize, aggregate_fns);
         parts.children.child(0, parts.dtype)?;
         parts.children.child(1, zone_map.table_dtype())?;
-        let data = ZonedData {
-            zone_map,
-            aggregate_specs: metadata.aggregate_specs,
-        };
+        let data = ZonedData::new(zone_map, metadata.aggregate_specs);
         Ok(parts.into_layout(self, data))
     }
 
@@ -331,7 +326,7 @@ mod tests {
 
         // An unknown aggregate disables zoned pruning while leaving the data child readable, so
         // the index is ignored rather than turned into a hard read error.
-        assert!(!layout.zone_map.is_readable());
+        assert!(!layout.only_zone_map()?.spec.is_readable());
 
         // The layout keeps what the file stores, so writing it again gives a session that knows
         // the aggregate the same zone map.

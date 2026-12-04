@@ -43,14 +43,19 @@ pub struct ZonedReader {
 }
 
 impl ZonedReader {
-    /// Creates the reader of `layout`, whose zones child holds `zone_map` once it is read through
-    /// `zones_projection`.
+    /// Creates the reader of `layout`, whose child `zones_child` holds `zone_map` once it is read
+    /// through `zones_projection`.
     ///
     /// A layout whose zone map is not [readable](ZoneMapSpec::is_readable) has nothing to prune
     /// with, so its reader is the reader of its data child.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments of `VTable::new_reader`, and the zone map to read"
+    )]
     pub(super) fn new_reader<V: VTable>(
         layout: &Layout<V>,
         zone_map: &ZoneMapSpec,
+        zones_child: usize,
         zones_projection: Expression,
         name: Arc<str>,
         segment_source: Arc<dyn SegmentSource>,
@@ -64,8 +69,15 @@ impl ZonedReader {
                 .new_reader(name, segment_source, session, ctx);
         }
 
-        let dtypes = vec![layout.dtype().clone(), V::child_dtype(layout, 1)?];
-        let names = vec![Arc::clone(&name), format!("{name}.zones").into()];
+        // Child 0 is the data, and every other child is the table of a zone map.
+        let nchildren = layout.children().nchildren();
+        let dtypes = (0..nchildren)
+            .map(|idx| V::child_dtype(layout, idx))
+            .try_collect()?;
+        let zones_name: Arc<str> = format!("{name}.zones").into();
+        let names = (0..nchildren)
+            .map(|idx| Arc::clone(if idx == 0 { &name } else { &zones_name }))
+            .collect();
         let lazy_children = Arc::new(LazyReaderChildren::new(
             Arc::clone(layout.children()),
             dtypes,
@@ -79,6 +91,7 @@ impl ZonedReader {
             pruning: PruningState::try_new(
                 layout,
                 zone_map,
+                zones_child,
                 zones_projection,
                 Arc::clone(&lazy_children),
                 session.clone(),
@@ -478,11 +491,12 @@ mod test {
         #[from(stats_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
         #[case] zone_len: usize,
     ) {
+        let zone_map = layout.as_::<Zoned>().only_zone_map().unwrap();
         let invalid_layout = ZonedLayout::try_new(
             layout.slot(0).unwrap().vortex_expect("data child"),
             layout.slot(1).unwrap().vortex_expect("zones child"),
             NonZeroUsize::new(zone_len).vortex_expect("non zero"),
-            Arc::clone(layout.as_::<Zoned>().zone_map.aggregate_fns()),
+            Arc::clone(zone_map.spec.aggregate_fns()),
         )
         .unwrap()
         .into_layout();

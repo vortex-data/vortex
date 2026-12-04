@@ -135,6 +135,7 @@ impl VTable for LegacyStats {
         ZonedReader::new_reader(
             layout,
             &layout.zone_map,
+            1,
             layout.zones_projection.clone(),
             name,
             segment_source,
