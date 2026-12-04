@@ -62,8 +62,14 @@ impl ZonedReader {
         session: VortexSession,
         ctx: crate::LayoutReaderContext,
     ) -> VortexResult<Self> {
+        let ZoneMapRead {
+            zone_len,
+            aggregate_fns,
+            zones_projection,
+        } = zone_map;
         let zones_dtype = V::child_dtype(&layout, 1)?;
-        let dtypes = vec![layout.dtype().clone(), zones_dtype.clone()];
+        let zones_projection = zones_projection.bind(&zones_dtype)?;
+        let dtypes = vec![layout.dtype().clone(), zones_dtype];
         let names = vec![Arc::clone(&name), format!("{}.zones", name).into()];
         let lazy_children = Arc::new(LazyReaderChildren::new(
             Arc::clone(layout.children()),
@@ -75,7 +81,6 @@ impl ZonedReader {
         ));
         let dtype = layout.dtype().clone();
         let row_count = layout.row_count();
-        let zone_len = zone_map.zone_len;
 
         // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
         vortex_ensure!(
@@ -90,15 +95,15 @@ impl ZonedReader {
         );
 
         Ok(Self {
-            pruning: PruningState::try_new(
-                dtype.clone(),
-                row_count,
+            pruning: PruningState::new(
+                layout,
                 zone_count,
-                zone_map,
-                &zones_dtype,
+                zone_len,
+                aggregate_fns,
+                zones_projection,
                 Arc::clone(&lazy_children),
                 session,
-            )?,
+            ),
             dtype,
             row_count,
             zone_len,
