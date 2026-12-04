@@ -78,7 +78,6 @@ impl CompressorContext {
     }
 
     /// Returns a context that replays and records decisions through `plan`.
-    #[allow(dead_code)]
     pub(crate) fn with_plan(mut self, plan: Arc<PlanState>) -> Self {
         self.replay = Replay::Pending;
         self.plan = Some(plan);
