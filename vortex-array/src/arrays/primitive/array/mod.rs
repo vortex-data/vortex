@@ -24,6 +24,7 @@ use crate::array::TypedArrayRef;
 use crate::arrays::BoolArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
+use crate::buffer::BoundedBufferMut;
 use crate::dtype::DType;
 use crate::dtype::NativePType;
 use crate::dtype::Nullability;
@@ -609,6 +610,17 @@ impl PrimitiveData {
             )
         }
         Buffer::from_byte_buffer(self.buffer.into_host_sync())
+    }
+
+    pub fn try_buffer_mut<T: NativePType>(&mut self) -> Option<BoundedBufferMut<'_, T>> {
+        if T::PTYPE != self.ptype() {
+            vortex_panic!(
+                "Attempted to get buffer_mut of type {} from array of type {}",
+                T::PTYPE,
+                self.ptype()
+            )
+        }
+        self.buffer.try_bounded_mut()
     }
 
     /// Extract a mutable buffer from the PrimitiveData. Attempts to do this with zero-copy
