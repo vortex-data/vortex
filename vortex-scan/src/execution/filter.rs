@@ -11,6 +11,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
@@ -46,6 +47,7 @@ use crate::plan::RowIdx;
 use crate::plan::Zoned;
 use crate::plan::builtins::zoned::contains_stat_fn;
 use crate::plan::optimize;
+use crate::plan::optimize::optimize_pruning;
 use crate::plan::plan_row_idx_expression;
 use crate::planning::planner::Planner;
 use crate::planning::planner::PlannerOutput;
@@ -137,11 +139,11 @@ impl FilterPlans {
                     let Some(falsified) = member.falsify(session)? else {
                         continue;
                     };
-                    let plan = optimize(
+                    let plan = optimize_pruning(
                         plan_row_idx_expression(falsified, root.clone(), session)?,
                         session,
                     )?;
-                    if metadata_only(&plan)? {
+                    if metadata_only(&plan)? && may_prune(&plan)? {
                         pruning.push(plan);
                     }
                 }
@@ -243,9 +245,27 @@ impl FilterPlans {
     }
 }
 
+/// Returns false for a pruning plan that folds to a constant false or null.
+///
+/// Such a plan never discards a row, so running it only costs time. This happens when the
+/// optimizer drops every clause of a proof that it cannot keep, for example a null-count clause
+/// beneath a nullable struct. A plan that folds to true still runs, because it discards every row
+/// without reading them.
+fn may_prune(plan: &PlanRef) -> VortexResult<bool> {
+    let Some(eval) = plan.as_opt::<Eval>() else {
+        return Ok(true);
+    };
+
+    let expression = eval.expression().clone().optimize()?;
+
+    Ok(expression
+        .as_opt::<Literal>()
+        .is_none_or(|value| value.as_bool().value() == Some(true)))
+}
+
 /// A pruning plan must not fetch data, materialize row indices, or execute unresolved statistics
 /// when its requested statistics are unavailable.
-fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
+pub(super) fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
     if plan
         .as_opt::<Zoned>()
         .is_some_and(|zoned| zoned.is_pruning())
