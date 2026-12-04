@@ -95,7 +95,7 @@ pub struct ColumnStatisticsAggregate {
 impl ColumnStatisticsAggregate {
     pub fn new(aggregates: &AggregateStats) -> Self {
         let exact = |aggregate_fn: AggregateFnRef| match aggregates.get(&aggregate_fn) {
-            Precision::Exact(scalar) => Some(scalar),
+            Precision::Exact(scalar) if !scalar.is_null() => Some(scalar),
             _ => None,
         };
         let exact_u64 = |aggregate_fn: AggregateFnRef| {
@@ -202,6 +202,9 @@ static MERGED_CACHE: LazyLock<Mutex<Vec<CachedStatistics>>> =
 /// The statistics of the columns of the files at `paths`, if the footers of all of them are
 /// cached and have statistics.
 pub fn merged_statistics(paths: &[&str]) -> Option<Arc<MergedStatistics>> {
+    if paths.is_empty() {
+        return None;
+    }
     let session = SESSION
         .get_opt::<MultiFileSession>()
         .vortex_expect("MultiFileSession not found");
@@ -262,4 +265,126 @@ pub fn merged_statistics(paths: &[&str]) -> Option<Arc<MergedStatistics>> {
         merged: Arc::clone(&merged),
     });
     Some(merged)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr;
+
+    use vortex::aggregate_fn::AggregateFnVTableExt;
+    use vortex::aggregate_fn::EmptyOptions;
+    use vortex::aggregate_fn::NumericalAggregateOpts;
+    use vortex::aggregate_fn::fns::max::Max;
+    use vortex::aggregate_fn::fns::min::Min;
+    use vortex::aggregate_fn::fns::nan_count::NanCount;
+    use vortex::aggregate_fn::fns::null_count::NullCount;
+    use vortex::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
+    use vortex::dtype::DType;
+    use vortex::dtype::Nullability;
+    use vortex::dtype::PType;
+    use vortex::expr::stats::Precision;
+    use vortex::layout::layouts::file_stats::AggregateStat;
+    use vortex::layout::layouts::file_stats::AggregateStats;
+    use vortex::scalar::Scalar;
+
+    use super::*;
+    use crate::ffi::duckdb_scan_merged_statistics;
+
+    fn i32_stats(min: Option<i32>, max: Option<i32>, null_count: Option<u64>) -> AggregateStats {
+        let mut stats = Vec::new();
+        let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
+        if let Some(min) = min {
+            stats.push(AggregateStat::from_value(
+                Min.bind(NumericalAggregateOpts::skip_nans()),
+                Precision::exact(Scalar::primitive(min, Nullability::Nullable)),
+            ));
+        } else {
+            stats.push(AggregateStat::from_value(
+                Min.bind(NumericalAggregateOpts::skip_nans()),
+                Precision::exact(Scalar::null(dtype.clone())),
+            ));
+        }
+        if let Some(max) = max {
+            stats.push(AggregateStat::from_value(
+                Max.bind(NumericalAggregateOpts::skip_nans()),
+                Precision::exact(Scalar::primitive(max, Nullability::Nullable)),
+            ));
+        } else {
+            stats.push(AggregateStat::from_value(
+                Max.bind(NumericalAggregateOpts::skip_nans()),
+                Precision::exact(Scalar::null(dtype)),
+            ));
+        }
+        if let Some(null_count) = null_count {
+            stats.push(AggregateStat::from_value(
+                NullCount.bind(EmptyOptions),
+                Precision::exact(Scalar::primitive(null_count, Nullability::NonNullable)),
+            ));
+        }
+        AggregateStats::new(stats)
+    }
+
+    #[test]
+    fn null_min_max_scalars_are_ignored() {
+        let agg = ColumnStatisticsAggregate::new(&i32_stats(None, None, Some(3)));
+        assert!(agg.min.is_none());
+        assert!(agg.max.is_none());
+        assert!(agg.has_null);
+    }
+
+    #[test]
+    fn merge_bounds_across_files() {
+        let mut a = ColumnStatisticsAggregate::new(&i32_stats(Some(10), Some(20), Some(0)));
+        let b = ColumnStatisticsAggregate::new(&i32_stats(Some(3), Some(15), Some(0)));
+        a.merge(b);
+
+        assert_eq!(a.min, Some(Scalar::primitive(3i32, Nullability::Nullable)));
+        assert_eq!(a.max, Some(Scalar::primitive(20i32, Nullability::Nullable)));
+        assert!(!a.has_null);
+    }
+
+    #[test]
+    fn merge_with_all_null_file_drops_bounds() {
+        let mut a = ColumnStatisticsAggregate::new(&i32_stats(Some(1), Some(5), Some(0)));
+        let all_null = ColumnStatisticsAggregate::new(&i32_stats(None, None, Some(2)));
+        a.merge(all_null);
+
+        assert!(a.min.is_none());
+        assert!(a.max.is_none());
+        assert!(a.has_null);
+    }
+
+    #[test]
+    fn merge_float_nan_and_string_length() {
+        let mut a = ColumnStatisticsAggregate::new(&AggregateStats::new(vec![
+            AggregateStat::from_value(
+                NanCount.bind(EmptyOptions),
+                Precision::exact(Scalar::primitive(0u64, Nullability::NonNullable)),
+            ),
+            AggregateStat::from_value(
+                UncompressedSizeInBytes.bind(EmptyOptions),
+                Precision::exact(Scalar::primitive(12u64, Nullability::NonNullable)),
+            ),
+        ]));
+        let b = ColumnStatisticsAggregate::new(&AggregateStats::new(vec![
+            AggregateStat::from_value(
+                NanCount.bind(EmptyOptions),
+                Precision::exact(Scalar::primitive(2u64, Nullability::NonNullable)),
+            ),
+            AggregateStat::from_value(
+                UncompressedSizeInBytes.bind(EmptyOptions),
+                Precision::exact(Scalar::primitive(40u64, Nullability::NonNullable)),
+            ),
+        ]));
+        a.merge(b);
+
+        assert_eq!(a.nan_count, Some(2));
+        assert_eq!(a.max_string_length, Some(40));
+    }
+
+    #[test]
+    fn ffi_merged_statistics_handles_empty_and_null_inputs() {
+        assert!(unsafe { duckdb_scan_merged_statistics(ptr::null(), ptr::null(), 0) }.is_null());
+        assert!(unsafe { duckdb_scan_merged_statistics(ptr::null(), ptr::null(), 1) }.is_null());
+    }
 }

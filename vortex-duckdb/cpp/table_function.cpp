@@ -360,11 +360,15 @@ static unique_ptr<BaseStatistics> scan_statistics(ClientContext &context,
     }
 
     const VortexBindData &bind = bind_data.bind_data->Cast<VortexBindData>();
-    if (!bind.ffi_bind_data || duckdb_reader_is_aggregate(bind.ffi_bind_data->DataPtr())) {
+    if (!bind.ffi_bind_data || duckdb_reader_is_aggregate(bind.ffi_bind_data->DataPtr()) ||
+        duckdb_reader_has_projection_expression(bind.ffi_bind_data->DataPtr(), primary_index)) {
         return nullptr;
     }
     std::call_once(bind.merged_statistics_once, [&] {
         const vector<OpenFileInfo> files = bind_data.file_list->GetAllFiles();
+        if (files.empty()) {
+            return;
+        }
         vector<const char *> paths;
         vector<size_t> path_lens;
         paths.reserve(files.size());

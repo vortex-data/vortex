@@ -341,12 +341,21 @@ pub unsafe extern "C-unwind" fn duckdb_scan_merged_statistics(
     path_lens: *const usize,
     count: usize,
 ) -> cpp::duckdb_vx_data {
+    if count == 0 || paths.is_null() || path_lens.is_null() {
+        return ptr::null_mut();
+    }
     let paths = unsafe { std::slice::from_raw_parts(paths, count) };
     let path_lens = unsafe { std::slice::from_raw_parts(path_lens, count) };
     let Some(paths) = paths
         .iter()
         .zip(path_lens)
         .map(|(&path, &len)| {
+            if len == 0 {
+                return Some("");
+            }
+            if path.is_null() {
+                return None;
+            }
             let path = unsafe { std::slice::from_raw_parts(path.cast::<u8>(), len) };
             str::from_utf8(path).ok()
         })
@@ -371,7 +380,13 @@ pub unsafe extern "C-unwind" fn duckdb_merged_statistics_get(
 ) -> bool {
     let merged =
         unsafe { merged.cast::<Arc<MergedStatistics>>().as_ref() }.vortex_expect("null pointer");
-    let name = unsafe { std::slice::from_raw_parts(name.cast::<u8>(), len) };
+    let name = if len == 0 {
+        &[]
+    } else if name.is_null() {
+        return false;
+    } else {
+        unsafe { std::slice::from_raw_parts(name.cast::<u8>(), len) }
+    };
     let Some(stats) = str::from_utf8(name)
         .ok()
         .and_then(|name| merged.column(name))
@@ -410,7 +425,9 @@ pub unsafe extern "C-unwind" fn duckdb_reader_has_projection_expression(
     index: usize,
 ) -> bool {
     let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
-    bind.columns[index].projection_expr.is_some()
+    bind.columns
+        .get(index)
+        .is_some_and(|col| col.projection_expr.is_some())
 }
 
 #[unsafe(no_mangle)]
