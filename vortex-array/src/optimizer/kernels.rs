@@ -461,6 +461,9 @@ impl ArrayKernels {
     ///
     /// If functions have already been registered for the same pair, these functions are appended
     /// after them.
+    ///
+    /// Registers execution functions only; use [`Self::register_execute_parent_kernel`] to also
+    /// declare dtype support.
     pub fn register_execute_parent(&self, parent: Id, child: Id, fns: &[ExecuteParentFn]) {
         let kernels: Vec<ExecuteParentKernelRef> = fns
             .iter()
@@ -575,11 +578,9 @@ impl ArrayKernels {
 
     /// Returns whether `parent` can execute children of these dtypes, one per slot.
     ///
-    /// Every support declaration lives in one map on the session, keyed by parent id, and is
-    /// registered with the execution it describes: an execute-parent kernel's with
-    /// [`Self::register_execute_parent_kernel`], and a scalar function's own with
-    /// [`Self::register_scalar_fn`]. The children are supported if any declaration for the
-    /// parent says so.
+    /// Returns `true` if any declaration for the parent accepts these dtypes. Register declarations
+    /// through [`Self::register_execute_parent_kernel`] or [`Self::register_scalar_fn`]. Execution
+    /// can still fail on specific values, for example when a cast overflows.
     ///
     /// `parent` is anything that converts into its vtable and data, without children: a bound
     /// scalar function, which is the `ScalarFn` encoding bound to it, or an existing array. So

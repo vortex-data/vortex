@@ -13,6 +13,7 @@ rust-version = { workspace = true }
 version = { workspace = true }
 
 [dependencies]
+hegeltest = { workspace = true, optional = true }
 jiff = { workspace = true }
 num_enum = { workspace = true }
 prost = { workspace = true }
@@ -25,6 +26,7 @@ vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
 [features]
+_test-harness-hegel = ["dep:hegeltest", "vortex-array/_test-harness-hegel"]
 serde = ["dep:serde"]
 
 [lints]
@@ -36,7 +38,8 @@ hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
 serde_json = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness", "serde"] }
+vortex-array = { workspace = true, features = ["_test-harness-hegel", "serde"] }
+vortex-hegel = { workspace = true }
 
 [[bench]]
 name = "timestamp_compare"

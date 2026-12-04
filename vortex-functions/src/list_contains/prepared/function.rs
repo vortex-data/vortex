@@ -11,6 +11,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::scalar as pb;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
@@ -121,6 +122,15 @@ impl ScalarFnVTable for PreparedSet {
 
     fn return_dtype(&self, set: &Self::Options, _arg_dtypes: &[DType]) -> VortexResult<DType> {
         Ok(set.list().dtype().clone())
+    }
+
+    fn supports(
+        &self,
+        _supports: SupportsFn<'_>,
+        _options: &Self::Options,
+        args: &[DType],
+    ) -> bool {
+        args.is_empty()
     }
 
     fn execute(

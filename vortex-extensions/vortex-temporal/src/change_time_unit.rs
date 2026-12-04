@@ -463,7 +463,7 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 100, print_blob = true)]
     fn test_change_time_unit_roundtrips_supported_values(tc: TestCase) {
         check_supported_unit_changes_roundtrip(&tc)
             .vortex_expect("exact temporal unit changes must roundtrip representable counts");
@@ -539,7 +539,7 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(test_cases = 100, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 100, print_blob = true)]
     fn test_change_time_unit_matches_rounding_reference(tc: TestCase) {
         check_rounding_matches_reference(&tc)
             .vortex_expect("temporal rounding must match wide-integer reference arithmetic");

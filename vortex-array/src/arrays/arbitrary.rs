@@ -24,6 +24,7 @@ use crate::arrays::NullArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::StructArray;
+use crate::arrays::UnionArray;
 use crate::arrays::VarBinArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::primitive::PrimitiveArrayExt;
@@ -39,6 +40,7 @@ use crate::dtype::NativePType;
 use crate::dtype::Nullability;
 use crate::dtype::OffsetBuilderPType;
 use crate::dtype::PType;
+use crate::dtype::UnionVariants;
 use crate::scalar::Scalar;
 use crate::scalar::arbitrary::random_scalar;
 use crate::validity::Validity;
@@ -56,8 +58,8 @@ pub trait ArbitraryWith<'a, C>: Sized {
 /// Configuration for arbitrary array generation.
 #[derive(Clone, Debug)]
 pub struct ArbitraryArrayConfig {
-    /// Fixed dtype, or `None` to generate one from [`Unstructured`].
-    pub dtype: Option<DType>,
+    /// Dtype of the generated array.
+    pub dtype: DType,
     /// Inclusive range for the total array length.
     pub len: RangeInclusive<usize>,
 }
@@ -71,17 +73,13 @@ impl<'a> ArbitraryWith<'a, ArbitraryArrayConfig> for ArbitraryArray {
             return Err(IncorrectFormat);
         }
 
-        let dtype = match &config.dtype {
-            Some(dtype) => dtype.clone(),
-            None => u.arbitrary()?,
-        };
         // When the input runs out, every value reads as zero. Rows past the remaining input
         // bytes are therefore not controlled by the input, so they only make each run slower.
         let min_len = *config.len.start();
         let max_len = (*config.len.end()).min(u.len()).max(min_len);
         let len = u.int_in_range(min_len..=max_len)?;
 
-        random_array(u, &dtype, Some(len)).map(ArbitraryArray)
+        random_array(u, &config.dtype, Some(len)).map(ArbitraryArray)
     }
 }
 
@@ -95,7 +93,11 @@ fn split_number_into_parts(n: usize, parts: usize) -> Vec<usize> {
 
 /// Creates a random array with a random number of chunks.
 fn random_array(u: &mut Unstructured, dtype: &DType, len: Option<usize>) -> Result<ArrayRef> {
-    let num_chunks = u.int_in_range(1..=3)?;
+    let num_chunks = if contains_union(dtype) {
+        1
+    } else {
+        u.int_in_range(1..=3)?
+    };
     let chunk_lens = len.map(|l| split_number_into_parts(l, num_chunks));
     let mut chunks = (0..num_chunks)
         .map(|i| {
@@ -204,8 +206,46 @@ fn random_array_chunk(
             .vortex_expect("operation should succeed in arbitrary impl")
             .into_array())
         }
-        DType::Union(..) | DType::Variant(_) | DType::Extension(..) => Err(IncorrectFormat),
+        DType::Union(variants, n) => random_union(u, variants, *n, chunk_len),
+        DType::Variant(_) | DType::Extension(..) => Err(IncorrectFormat),
     }
+}
+
+fn contains_union(dtype: &DType) -> bool {
+    match dtype {
+        DType::Union(..) => true,
+        DType::Struct(fields, _) => fields.fields().any(|field| contains_union(&field)),
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => contains_union(element),
+        DType::Map(map, _) => {
+            contains_union(&map.key_dtype()) || contains_union(&map.value_dtype())
+        }
+        _ => false,
+    }
+}
+
+fn random_union(
+    u: &mut Unstructured,
+    variants: &UnionVariants,
+    nullability: Nullability,
+    chunk_len: Option<usize>,
+) -> Result<ArrayRef> {
+    let len = chunk_len.unwrap_or(u.int_in_range(0..=20)?);
+    let type_ids = (0..len)
+        .map(|_| u.choose(variants.type_ids()).copied())
+        .collect::<Result<Buffer<u8>>>()?;
+    let type_ids = PrimitiveArray::new(type_ids, random_validity(u, nullability, len)?);
+    let children = (0..variants.len())
+        .map(|index| {
+            let dtype = variants
+                .variant_by_index(index)
+                .vortex_expect("variant index");
+            random_array_chunk(u, &dtype, Some(len))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let array = UnionArray::try_new(type_ids.into_array(), variants.clone(), children)
+        .vortex_expect("union creation")
+        .into_array();
+    Ok(array)
 }
 
 fn random_map(
@@ -421,10 +461,10 @@ fn random_fixed_size_binary(
 ) -> Result<ArrayRef> {
     let len = len.map(Ok).unwrap_or_else(|| u.int_in_range(0..=100))?;
     let values_len = len.checked_mul(byte_width as usize).ok_or(NotEnoughData)?;
-    let values = u.bytes(values_len)?.to_vec();
+    let values = ByteBuffer::copy_from(u.bytes(values_len)?);
     let validity = random_validity(u, nullability, len)?;
     Ok(
-        FixedSizeBinaryArray::try_new(ByteBuffer::from(values), byte_width, validity, len)
+        FixedSizeBinaryArray::try_new(values, byte_width, validity, len)
             .vortex_expect("random fixed-size binary values match their length")
             .into_array(),
     )

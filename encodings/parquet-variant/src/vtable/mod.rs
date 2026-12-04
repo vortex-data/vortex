@@ -280,6 +280,7 @@ mod tests {
 
     use crate::ParquetVariant;
     use crate::array::ParquetVariantArraySlotsExt;
+    use crate::unify_variant_shredding;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -651,18 +652,20 @@ mod tests {
         ParquetVariant::from_arrow_variant_nullable(&shredded, &SESSION.arrow())
     }
 
-    /// Arrow export must preserve every row when a file read combines chunks with different
-    /// shredded fields or incompatible types at the same path.
+    /// Arrow export rejects un-unified conflicting or shadowed shredding, and preserves every row
+    /// once `unify_variant_shredding` has been applied.
     #[rstest]
     #[case::conflicting_object_and_scalar(
         shredded_chunk(&[None, Some(r#"{"a":{"x":7,"y":"z"}}"#)], "a.x", &DataType::Int64),
         shredded_chunk(&[None, Some(r#"{"a":42,"extra":0}"#)], "a", &DataType::Int32),
         Some(2),
+        true,
     )]
     #[case::missing_field(
         shredded_chunk(&[Some("[]")], "b", &DataType::Boolean),
         shredded_chunk(&[Some(r#"{"a":[{"x":2},{"y":4},null]}"#)], "a", &DataType::Utf8),
         Some(2),
+        false,
     )]
     #[case::nested_field(
         shredded_chunk(&[None], "a", &DataType::Int32),
@@ -672,17 +675,26 @@ mod tests {
             &DataType::Int32,
         ),
         None,
+        true,
+    )]
+    #[case::residual_field_shredded_elsewhere(
+        shredded_chunk(&[Some(r#"{"a":{"x":7,"y":"z"}}"#)], "b", &DataType::Boolean),
+        shredded_chunk(&[Some("{}")], "a.x", &DataType::Int64),
+        Some(8),
+        true,
     )]
     #[case::top_level(
         shredded_chunk(&[Some("3")], "", &DataType::Int32),
         shredded_chunk(&[Some(r#""hello""#); 2], "", &DataType::Utf8),
         None,
+        true,
     )]
     #[tokio::test]
     async fn test_file_roundtrip_mixed_shredding_exports_to_arrow(
         #[case] first: VortexResult<ArrayRef>,
         #[case] second: VortexResult<ArrayRef>,
         #[case] row_block_size: Option<usize>,
+        #[case] requires_unify: bool,
         parquet_variant_file_session: VortexResult<VortexSession>,
     ) -> VortexResult<()> {
         let session = parquet_variant_file_session?;
@@ -709,7 +721,15 @@ mod tests {
 
         let field = SESSION.arrow().to_arrow_field("v", &dtype)?;
         let mut ctx = SESSION.create_execution_ctx();
-        let exported = actual.execute_arrow(Some(&field), &mut ctx)?;
+        if requires_unify {
+            let err = actual
+                .clone()
+                .execute_arrow(Some(&field), &mut ctx)
+                .unwrap_err();
+            assert!(err.to_string().contains("unify_variant_shredding"), "{err}");
+        }
+        let unified = unify_variant_shredding(actual, &mut ctx)?;
+        let exported = unified.execute_arrow(Some(&field), &mut ctx)?;
         let restored = SESSION.arrow().from_arrow_array(exported, &field)?;
         assert_eq!(restored.len(), expected.len());
         for row in 0..expected.len() {

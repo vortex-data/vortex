@@ -19,6 +19,7 @@ use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -91,6 +92,13 @@ impl ScalarFnVTable for Apply {
             ApplyOptions::Lambda(lambda) => lambda.return_dtype(args)?,
             ApplyOptions::Bound(lambda) => lambda.dtype().clone(),
         })
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, options: &ApplyOptions, args: &[DType]) -> bool {
+        match options {
+            ApplyOptions::Lambda(lambda) => lambda.bind(args).is_ok(),
+            ApplyOptions::Bound(lambda) => lambda.is_bound_to(args),
+        }
     }
 
     fn bind_options(

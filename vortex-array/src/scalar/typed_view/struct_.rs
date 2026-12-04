@@ -1324,7 +1324,7 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(test_cases = 50)]
+    #[vortex_hegel::test(test_cases = 50)]
     fn prop_constant_and_struct_array_cast_match_by_name(tc: TestCase) {
         let mut ctx = VortexSession::empty().create_execution_ctx();
         let name_pool = ["a", "b", "c", "d", "e"];

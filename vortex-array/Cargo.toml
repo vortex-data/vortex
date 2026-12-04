@@ -28,7 +28,6 @@ arc-swap = { workspace = true }
 arcref = { workspace = true }
 arrow-buffer = { workspace = true }
 bytes = { workspace = true }
-cfg-if = { workspace = true }
 enum-iterator = { workspace = true }
 fearless_simd = { workspace = true }
 fearless_simd_macros = { workspace = true }
@@ -100,6 +99,11 @@ vortex-array = { path = ".", features = [
 vortex-bench-support = { workspace = true }
 # Path-only to avoid a publish cycle with vortex-functions -> vortex-array.
 vortex-functions = { path = "../vortex-functions" }
+vortex-hegel = { workspace = true }
+
+[[bench]]
+name = "array_drop"
+harness = false
 
 [[bench]]
 name = "block_program"

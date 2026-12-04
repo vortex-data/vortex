@@ -150,8 +150,9 @@ impl ScalarFnVTable for ConvertTimeZone {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::LazyLock;
-
+    use hegel::Generator;
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -168,12 +169,12 @@ mod tests {
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
     use vortex_expr::proto::ExprSerializeProtoExt;
     use vortex_expr::root;
-    use vortex_session::VortexSession;
 
     use super::ConvertTimeZone;
     use super::ConvertTimeZoneOptions;
@@ -181,13 +182,11 @@ mod tests {
     use crate::datetime::TimeUnit;
     use crate::datetime::Timestamp;
     use crate::expr::convert_time_zone;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = VortexSession::empty();
-        vortex_array::initialize(&session);
-        crate::initialize(&session);
-        session
-    });
+    use crate::hegel::nullable_values;
+    use crate::hegel::sub_day_time_units;
+    use crate::hegel::time_zones;
+    use crate::tests::common::SESSION;
+    use crate::tests::common::timestamp_array;
 
     fn zoned(zone: &str, nullability: Nullability) -> ExtDTypeRef {
         Timestamp::new_with_tz(TimeUnit::Seconds, Some(zone.into()), nullability).erased()
@@ -233,28 +232,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_convert_time_zone_keeps_instants() -> VortexResult<()> {
-        let input = ExtensionArray::try_new(
-            zoned("America/New_York", Nullability::Nullable),
-            PrimitiveArray::from_option_iter([Some(0i64), None, Some(1_710_054_000)]).into_array(),
+    fn check_convert_time_zone_roundtrip(tc: &TestCase) -> VortexResult<()> {
+        let source_zone = tc.draw(time_zones());
+        let target_zone = tc.draw(time_zones().filter(|&zone| zone != source_zone));
+        let unit = tc.draw(sub_day_time_units());
+        let (counts, nullability) = tc.draw(nullable_values(gs::integers::<i64>, 4));
+
+        let input = timestamp_array(source_zone, unit, &counts, nullability)?;
+        let expected_target = timestamp_array(target_zone, unit, &counts, nullability)?;
+        let expected_source = timestamp_array(source_zone, unit, &counts, nullability)?;
+        let to_target = Expression::from_proto(
+            &convert_time_zone(root(), target_zone).serialize_proto()?,
+            &SESSION,
         )?;
-        let expected = ExtensionArray::try_new(
-            zoned("UTC", Nullability::Nullable),
-            PrimitiveArray::from_option_iter([Some(0i64), None, Some(1_710_054_000)]).into_array(),
+        let to_source = Expression::from_proto(
+            &convert_time_zone(root(), source_zone).serialize_proto()?,
+            &SESSION,
         )?;
-        let session = VortexSession::empty();
-        crate::initialize(&session);
-        let operation = convert_time_zone(root(), "UTC");
-        let restored = Expression::from_proto(&operation.serialize_proto()?, &session)?;
+        let mut ctx = SESSION.create_execution_ctx();
 
         assert_execution_paths(
-            &[input.into_array()],
-            |inputs| inputs[0].clone().apply(&restored),
-            ExpectedOutcome::Array(expected.into_array()),
-            &mut session.create_execution_ctx(),
+            std::slice::from_ref(&input),
+            |inputs| inputs[0].clone().apply(&to_target),
+            ExpectedOutcome::Array(expected_target),
+            &mut ctx,
         );
+        assert_execution_paths(
+            &[input],
+            |inputs| inputs[0].clone().apply(&to_target)?.apply(&to_source),
+            ExpectedOutcome::Array(expected_source),
+            &mut ctx,
+        );
+
         Ok(())
+    }
+
+    #[vortex_hegel::test(print_blob = true)]
+    fn test_convert_time_zone_roundtrips_preserved_instants(tc: TestCase) {
+        check_convert_time_zone_roundtrip(&tc)
+            .vortex_expect("converting timestamp zones must preserve stored instants");
     }
 
     #[test]
@@ -268,7 +284,7 @@ mod tests {
             )?
             .into_array(),
         )?;
-        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let mut ctx = SESSION.create_execution_ctx();
 
         let result = input
             .into_array()

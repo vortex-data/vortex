@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::iter;
 use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arbitrary::Arbitrary;
@@ -41,6 +42,7 @@ use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::arbitrary::ArbitraryArray;
 use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
@@ -55,6 +57,8 @@ use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::map::MapArrayExt;
 use vortex_array::arrays::primitive::NativeValue;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::union::UnionArrayExt;
+use vortex_array::arrays::union::UnionArraySlotsExt;
 use vortex_array::arrays::varbin::varbin_scalar;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
@@ -204,17 +208,18 @@ impl ExpectedValue {
     }
 }
 
+pub fn arbitrary_array(
+    u: &mut Unstructured<'_>,
+    len: RangeInclusive<usize>,
+) -> arbitrary::Result<ArrayRef> {
+    let dtype = u.arbitrary()?;
+    Ok(ArbitraryArray::arbitrary_with_config(u, &ArbitraryArrayConfig { dtype, len })?.0)
+}
+
 impl<'a> Arbitrary<'a> for FuzzArrayAction {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let seed: u32 = u.arbitrary()?;
-        let array = ArbitraryArray::arbitrary_with_config(
-            u,
-            &ArbitraryArrayConfig {
-                dtype: None,
-                len: 0..=FUZZ_ARRAY_MAX_LEN,
-            },
-        )?
-        .0;
+        let array = arbitrary_array(u, 0..=FUZZ_ARRAY_MAX_LEN)?;
         let mut entropy = [0u8; ACTION_ENTROPY_BYTES];
         Xoshiro256PlusPlus::seed_from_u64(seed.into()).fill(&mut entropy);
         Self::with_random_actions(array, &mut Unstructured::new(&entropy))
@@ -496,23 +501,6 @@ fn actions_for_dtype(dtype: &DType) -> HashSet<ActionType> {
     use ActionType::*;
 
     match dtype {
-        DType::FixedSizeBinary(..) => vortex_panic!("FixedSizeBinary is not supported yet"),
-        DType::Null => {
-            // Null arrays support most operations but not Sum or MinMax (return None for dtype)
-            [
-                Compress,
-                Slice,
-                Take,
-                SearchSorted,
-                Filter,
-                Compare,
-                Cast,
-                FillNull,
-                Mask,
-                ScalarAt,
-            ]
-            .into()
-        }
         DType::Bool(_) | DType::Primitive(..) | DType::Decimal(..) => ActionType::iter().collect(),
         DType::Utf8(_) | DType::Binary(_) => [
             Compress,
@@ -538,8 +526,15 @@ fn actions_for_dtype(dtype: &DType) -> HashSet<ActionType> {
                     acc.intersection(&actions).copied().collect()
                 })
         }
-        DType::Map(..) => [Compress, Slice, Take, Filter, Mask, ScalarAt].into(),
-        DType::Union(..) => vortex_panic!("TODO(connor)[Union]: unimplemented"),
+        DType::Null | DType::FixedSizeBinary(..) | DType::Map(..) => {
+            [Compress, Slice, Take, Filter, Mask, ScalarAt].into()
+        }
+        DType::Union(variants, _) => variants
+            .variants()
+            .map(|variant| actions_for_dtype(&variant))
+            .fold([Compress, Slice, Take, Filter].into(), |acc, actions| {
+                acc.intersection(&actions).copied().collect()
+            }),
         DType::Variant(_) => unreachable!("Variant dtype shouldn't be fuzzed"),
         DType::Extension(_) => {
             // Extension types delegate to storage dtype, support most operations
@@ -1518,7 +1513,6 @@ fn filter_canonical_array(
     };
 
     match array.dtype() {
-        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         DType::Bool(_) => {
             let bool_array = array.clone().execute::<BoolArray>(ctx)?;
             Ok(BoolArray::new(
@@ -1598,7 +1592,7 @@ fn filter_canonical_array(
             )
             .map(|a| a.into_array())
         }
-        DType::Map(..) => {
+        DType::Null | DType::FixedSizeBinary(..) | DType::Map(..) => {
             let mut builder = builder_with_capacity_in(
                 array.dtype(),
                 filter.iter().filter(|b| **b).count(),
@@ -1611,7 +1605,13 @@ fn filter_canonical_array(
             }
             Ok(builder.finish())
         }
-        d @ (DType::Null | DType::Union(..) | DType::Variant(_) | DType::Extension(_)) => {
+        DType::Union(..) => {
+            let kept = (0..filter.len())
+                .filter(|&idx| filter[idx])
+                .collect::<Vec<_>>();
+            take_canonical_array_non_nullable_indices(array, &kept, ctx)
+        }
+        d @ (DType::Variant(_) | DType::Extension(_)) => {
             unreachable!("DType {d} not supported for fuzzing")
         }
     }
@@ -2059,7 +2059,6 @@ fn slice_canonical_array(
     };
 
     match array.dtype() {
-        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         DType::Bool(_) => {
             let bool_array = array.clone().execute::<BoolArray>(ctx)?;
             let sliced_bools = bool_array.to_bit_buffer().slice(start..stop);
@@ -2147,7 +2146,7 @@ fn slice_canonical_array(
             )
             .map(|a| a.into_array())
         }
-        DType::Map(..) => {
+        DType::Null | DType::FixedSizeBinary(..) | DType::Map(..) => {
             let mut builder =
                 builder_with_capacity_in(array.dtype(), stop - start, ctx.allocator());
             for idx in start..stop {
@@ -2155,7 +2154,12 @@ fn slice_canonical_array(
             }
             Ok(builder.finish())
         }
-        d @ (DType::Null | DType::Union(..) | DType::Variant(_) | DType::Extension(_)) => {
+        DType::Union(..) => take_canonical_array_non_nullable_indices(
+            array,
+            &(start..stop).collect::<Vec<_>>(),
+            ctx,
+        ),
+        d @ (DType::Variant(_) | DType::Extension(_)) => {
             unreachable!("DType {d} not supported for fuzzing")
         }
     }
@@ -2423,7 +2427,6 @@ fn take_canonical_array(
     let indices_slice_non_opt = indices_non_opt.as_slice();
 
     match array.dtype() {
-        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         DType::Bool(_) => {
             let bool_array = array.clone().execute::<BoolArray>(ctx)?;
             let vec_values = bool_array.to_bit_buffer().iter().collect::<Vec<_>>();
@@ -2508,7 +2511,7 @@ fn take_canonical_array(
             )
             .map(|a| a.into_array())
         }
-        DType::Map(..) => {
+        DType::Null | DType::FixedSizeBinary(..) | DType::Map(..) => {
             let result_dtype = array.dtype().union_nullability(nullable);
             let mut builder =
                 builder_with_capacity_in(&result_dtype, indices.len(), ctx.allocator());
@@ -2522,7 +2525,16 @@ fn take_canonical_array(
             }
             Ok(builder.finish())
         }
-        d @ (DType::Null | DType::Union(..) | DType::Variant(_) | DType::Extension(_)) => {
+        DType::Union(variants, _) => {
+            let union = array.clone().execute::<UnionArray>(ctx)?;
+            let type_ids = take_canonical_array(union.type_ids(), indices, ctx)?;
+            let children = union
+                .iter_children()
+                .map(|c| take_canonical_array_non_nullable_indices(c, indices_slice_non_opt, ctx))
+                .collect::<VortexResult<Vec<_>>>()?;
+            UnionArray::try_new(type_ids, variants.clone(), children).map(|a| a.into_array())
+        }
+        d @ (DType::Variant(_) | DType::Extension(_)) => {
             unreachable!("DType {d} not supported for fuzzing")
         }
     }

@@ -326,8 +326,10 @@ fn replace(
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::sync::LazyLock;
 
+    use hegel::Generator;
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
@@ -346,13 +348,17 @@ mod tests {
     use vortex_array::scalar_fn::ScalarFnVTable;
     use vortex_array::scalar_fn::ScalarFnVTableExt;
     use vortex_array::scalar_fn::builtin::literal::Literal;
+    use vortex_array::test_harness::ExpectedOutcome;
+    use vortex_array::test_harness::assert_execution_paths;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_expr::ArrayExprExt;
+    use vortex_expr::Expression;
     use vortex_expr::get_item;
     use vortex_expr::lit;
+    use vortex_expr::proto::ExprSerializeProtoExt;
     use vortex_expr::root;
-    use vortex_session::VortexSession;
 
     use super::ReplaceTimeZone;
     use super::ReplaceTimeZoneOptions;
@@ -362,16 +368,11 @@ mod tests {
     use crate::datetime::TimeUnit;
     use crate::datetime::Timestamp;
     use crate::expr::replace_time_zone;
-
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        let session = VortexSession::empty();
-
-        vortex_array::initialize(&session);
-
-        crate::initialize(&session);
-
-        session
-    });
+    use crate::hegel::nullable_values;
+    use crate::hegel::sub_day_time_units;
+    use crate::hegel::time_zones;
+    use crate::tests::common::SESSION;
+    use crate::tests::common::timestamp_array;
 
     fn timestamp() -> DType {
         DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullability::NonNullable).erased())
@@ -416,34 +417,84 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case(TimeUnit::Seconds, 1)]
-    #[case(TimeUnit::Milliseconds, 1_000)]
-    #[case(TimeUnit::Microseconds, 1_000_000)]
-    #[case(TimeUnit::Nanoseconds, 1_000_000_000)]
-    fn preserves_units_and_fractional_values(
-        #[case] unit: TimeUnit,
-        #[case] scale: i64,
-    ) -> VortexResult<()> {
-        let utc = resolve_zone(None)?;
-        let new_york = resolve_zone(Some("America/New_York"))?;
-        let value = 1_705_320_000 * scale + scale / 2;
-        assert_eq!(
-            replace(value, unit, &utc, &new_york, "raise", false)?,
-            Some(value + 18_000 * scale)
+    fn winter_offset_seconds(zone: &str) -> i64 {
+        match zone {
+            "UTC" => 0,
+            "America/New_York" => -18_000,
+            "Asia/Tokyo" => 32_400,
+            _ => unreachable!("generated timezone must have a known winter offset"),
+        }
+    }
+
+    fn check_replace_time_zone_roundtrip(tc: &TestCase) -> VortexResult<()> {
+        let source_zone = tc.draw(time_zones());
+        let target_zone = tc.draw(time_zones().filter(|&zone| zone != source_zone));
+        let unit = tc.draw(sub_day_time_units());
+        let units_per_second = 1_000_000_000 / unit.nanos_per_unit();
+        // The mid-January window stays away from DST transitions in all generated zones.
+        let winter_instant = move || {
+            gs::integers::<i64>()
+                .min_value(-3_600 * units_per_second)
+                .max_value(3_600 * units_per_second - 1)
+                .map(move |delta| 1_705_320_000 * units_per_second + delta)
+        };
+        let (values, nullability) = tc.draw(nullable_values(winter_instant, 4));
+
+        let input = timestamp_array(source_zone, unit, &values, nullability)?;
+        let adjustment = (winter_offset_seconds(source_zone) - winter_offset_seconds(target_zone))
+            * units_per_second;
+        let target_values = values
+            .iter()
+            .map(|value| value.map(|value| value + adjustment))
+            .collect::<Vec<_>>();
+        let expected_target =
+            timestamp_array(target_zone, unit, &target_values, Nullability::Nullable)?;
+        let expected = timestamp_array(source_zone, unit, &values, Nullability::Nullable)?;
+        let target_dtype = DType::Extension(
+            Timestamp::new_with_tz(unit, Some(target_zone.into()), Nullability::Nullable).erased(),
         );
-        assert_eq!(
-            replace(
-                value + 18_000 * scale,
-                unit,
-                &new_york,
-                &utc,
-                "raise",
-                false
-            )?,
-            Some(value)
+        let options = |time_zone: &str| ReplaceTimeZoneOptions {
+            time_zone: Some(time_zone.into()),
+            null_on_non_existent: false,
+        };
+        let to_target = Expression::from_proto(
+            &replace_time_zone(root(), lit("raise"), options(target_zone)).serialize_proto()?,
+            &SESSION,
+        )?;
+        let to_source = Expression::from_proto(
+            &replace_time_zone(root(), lit("raise"), options(source_zone)).serialize_proto()?,
+            &SESSION,
+        )?;
+        let mut ctx = SESSION.create_execution_ctx();
+
+        assert_execution_paths(
+            std::slice::from_ref(&input),
+            |inputs| {
+                let changed = inputs[0].clone().apply(&to_target)?;
+                assert_eq!(changed.dtype(), &target_dtype);
+                Ok(changed)
+            },
+            ExpectedOutcome::Array(expected_target),
+            &mut ctx,
         );
+        assert_execution_paths(
+            &[input],
+            |inputs| {
+                let changed = inputs[0].clone().apply(&to_target)?;
+                assert_eq!(changed.dtype(), &target_dtype);
+                changed.apply(&to_source)
+            },
+            ExpectedOutcome::Array(expected),
+            &mut ctx,
+        );
+
         Ok(())
+    }
+
+    #[vortex_hegel::test(print_blob = true)]
+    fn test_replace_time_zone_roundtrips_unambiguous_wall_times(tc: TestCase) {
+        check_replace_time_zone_roundtrip(&tc)
+            .vortex_expect("unambiguous wall-time replacement must roundtrip across zones");
     }
 
     #[test]
@@ -536,7 +587,7 @@ mod tests {
         let micros = Scalar::primitive(1_704_153_600_000_000i64, Nullability::Nullable);
         let expr = replace_time_zone(
             lit(Scalar::extension_ref(timestamp(source), micros)),
-            lit("earliest"),
+            lit("raise"),
             ReplaceTimeZoneOptions {
                 time_zone: target.map(Into::into),
                 null_on_non_existent: false,
