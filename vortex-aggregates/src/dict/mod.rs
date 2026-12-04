@@ -3,4 +3,6 @@
 
 //! Aggregate kernels for dictionary-encoded arrays.
 
+pub(crate) mod is_constant;
+pub(crate) mod is_sorted;
 pub(crate) mod min_max;

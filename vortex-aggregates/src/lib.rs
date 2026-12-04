@@ -2,6 +2,16 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! The built-in aggregate functions, built on the `vortex_array::aggregate_fn` framework.
+//!
+//! This includes the aggregates that back array statistics (min/max, sum, null and NaN counts,
+//! sortedness, constancy, uncompressed size and the `all_*` predicates), the general-purpose
+//! [`count`], [`first`], [`last`] and [`mean`], the byte-bounded [`bounded_min`]/[`bounded_max`]
+//! used by zone maps, and the [`combined`] adapter that composes two aggregates into one.
+//!
+//! [`initialize`] registers these aggregates in a session, together with the function that
+//! computes array statistics with them. A session without it computes only the `NullCount`
+//! statistic. Crates that depend on this crate can use [`compute_stat`] and
+//! [`resolve_aggregate_fn`], which do not need the aggregates to be registered.
 
 use vortex_array::VTable;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -10,9 +20,6 @@ use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::ExtensionStoragePushdown;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::is_constant;
-use vortex_array::aggregate_fn::fns::is_sorted;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::Bool;
 use vortex_array::arrays::Dict;
@@ -34,6 +41,8 @@ pub mod count;
 mod dict;
 pub mod first;
 mod fixed_size_bytes;
+pub mod is_constant;
+pub mod is_sorted;
 pub mod last;
 pub mod max;
 pub mod mean;
@@ -45,6 +54,7 @@ mod runend;
 mod stats;
 pub mod sum;
 pub mod sum_v2;
+pub mod uncompressed_size_in_bytes;
 mod widen;
 
 #[cfg(test)]
@@ -67,6 +77,8 @@ pub fn initialize(session: &VortexSession) {
     aggregate_fns.register(bounded_min::BoundedMin);
     aggregate_fns.register(count::Count);
     aggregate_fns.register(first::First);
+    aggregate_fns.register(is_constant::IsConstant);
+    aggregate_fns.register(is_sorted::IsSorted);
     aggregate_fns.register(last::Last);
     aggregate_fns.register(mean::Mean::combined());
     aggregate_fns.register(max::Max);
@@ -76,6 +88,7 @@ pub fn initialize(session: &VortexSession) {
     aggregate_fns.register(null_count::NullCount);
     aggregate_fns.register(sum::Sum);
     aggregate_fns.register(sum_v2::SumV2);
+    aggregate_fns.register(uncompressed_size_in_bytes::UncompressedSizeInBytes);
 
     aggregate_fns.register_aggregate_kernel(
         Dict.id(),
@@ -83,9 +96,30 @@ pub fn initialize(session: &VortexSession) {
         &dict::min_max::DictMinMaxKernel,
     );
     aggregate_fns.register_aggregate_kernel(
+        Dict.id(),
+        Some(is_constant::IsConstant.id()),
+        &dict::is_constant::DictIsConstantKernel,
+    );
+    aggregate_fns.register_aggregate_kernel(
+        Dict.id(),
+        Some(is_sorted::IsSorted.id()),
+        &dict::is_sorted::DictIsSortedKernel,
+    );
+
+    aggregate_fns.register_aggregate_kernel(
         RunEnd.id(),
         Some(min_max::MinMax.id()),
         &runend::min_max::RunEndMinMaxKernel,
+    );
+    aggregate_fns.register_aggregate_kernel(
+        RunEnd.id(),
+        Some(is_constant::IsConstant.id()),
+        &runend::is_constant::RunEndIsConstantKernel,
+    );
+    aggregate_fns.register_aggregate_kernel(
+        RunEnd.id(),
+        Some(is_sorted::IsSorted.id()),
+        &runend::is_sorted::RunEndIsSortedKernel,
     );
     aggregate_fns.register_aggregate_kernel(
         RunEnd.id(),
@@ -131,8 +165,17 @@ pub fn initialize(session: &VortexSession) {
     );
 }
 
-/// Push the comparison-based aggregates `is_sorted` and [`MinMax`](min_max::MinMax) down into the
-/// storage of extension type `ext`, through [`ExtensionStoragePushdown`].
+/// Push the comparison-based aggregates [`IsSorted`](is_sorted::IsSorted) and
+/// [`MinMax`](min_max::MinMax) down into the storage of extension type `ext`, through
+/// [`ExtensionStoragePushdown`].
+///
+/// Only call this when comparing two values of `ext` is the same as comparing their storage, as
+/// for the temporal types and for UUIDs, which are stored big-endian. See
+/// [`ExtensionStoragePushdown`] for how to check.
+///
+/// # Example
+///
+/// Registering one pair by hand and binding it like any other aggregate:
 pub fn register_storage_ordered<E: ExtVTable>(session: &VortexSession, ext: E) {
     let aggregate_fns = session.aggregate_fns();
     aggregate_fns.register(ExtensionStoragePushdown::new(

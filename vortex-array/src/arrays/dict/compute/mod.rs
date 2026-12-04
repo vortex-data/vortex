@@ -5,8 +5,6 @@ mod cast;
 mod compare;
 mod fill_null;
 mod filter;
-pub(crate) mod is_constant;
-pub(crate) mod is_sorted;
 mod mask;
 pub(crate) mod rules;
 pub(crate) mod select;

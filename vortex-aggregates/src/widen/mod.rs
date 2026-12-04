@@ -22,8 +22,8 @@ use vortex_array::stats::Stat;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
-use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
+use crate::is_constant::IsConstant;
+use crate::is_sorted::IsSorted;
 use crate::max::Max;
 use crate::min::Min;
 use crate::min_max::MinMax;
