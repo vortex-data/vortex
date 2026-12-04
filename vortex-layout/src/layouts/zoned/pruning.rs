@@ -103,6 +103,11 @@ impl PruningState {
         })
     }
 
+    /// The number of rows in each zone of the zone map, except possibly the last.
+    pub(super) fn zone_len(&self) -> u64 {
+        self.zone_len
+    }
+
     pub(super) fn pruning_mask_future(
         &self,
         expr: &BoundExpression,
