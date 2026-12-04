@@ -27,7 +27,6 @@ _test-harness = [
 _test-harness-hegel = ["_test-harness", "dep:hegeltest", "dep:half"]
 
 [dependencies]
-arc-swap = { workspace = true }
 arrow-array = { workspace = true, features = ["ffi"] }
 arrow-buffer = { workspace = true }
 arrow-cast = { workspace = true }
@@ -45,6 +44,7 @@ simdutf8 = { workspace = true }
 tracing = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true, features = ["arrow"] }
+vortex-enum = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }

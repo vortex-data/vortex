@@ -7,7 +7,6 @@ use arrow_array::Array;
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::DictionaryArray;
 use arrow_array::Int8Array;
-use arrow_array::Int32Array;
 use arrow_array::LargeStringArray;
 use arrow_array::ListArray;
 use arrow_array::StringArray;
@@ -36,20 +35,14 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
-use vortex_arrow::ArrowSessionExt;
-use vortex_arrow::ExecuteArrowExt;
+use vortex_enum::Enum;
+use vortex_enum::EnumMetadata;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-use crate::Enum;
-use crate::EnumMetadata;
-
-fn session() -> VortexSession {
-    let session = VortexSession::empty();
-    crate::initialize(&session);
-    session
-}
+use crate::ArrowSessionExt;
+use crate::ExecuteArrowExt;
 
 fn enum_dtype(variants: &[impl AsRef<str>], nullability: Nullability) -> VortexResult<DType> {
     let metadata = EnumMetadata::try_new(variants)?;
@@ -73,7 +66,7 @@ fn strings(values: &[&str]) -> ArrowArrayRef {
 }
 
 fn check_round_trip(tc: &TestCase) -> VortexResult<()> {
-    let session = session();
+    let session = VortexSession::empty();
     let mut ctx = session.create_execution_ctx();
 
     let variants: Vec<String> = tc.draw(
@@ -151,16 +144,14 @@ fn test_ordered_dictionary_round_trips(tc: TestCase) {
     Arc::new(StringArray::from(vec![Some("a"), None])),
     "must not contain nulls"
 )]
-#[case::non_string_values(
-    Arc::new(Int32Array::from(vec![1, 2])),
-    "no registered plugin imports"
-)]
 fn test_import_rejects_invalid_dictionary(
     #[case] values: ArrowArrayRef,
     #[case] message: &str,
 ) -> VortexResult<()> {
     let (array, field) = ordered_dictionary(values, &[Some(0)])?;
-    let result = session().arrow().from_arrow_array(array, &field);
+    let result = VortexSession::empty()
+        .arrow()
+        .from_arrow_array(array, &field);
     assert!(result.is_err_and(|error| error.to_string().contains(message)));
     Ok(())
 }
@@ -168,7 +159,7 @@ fn test_import_rejects_invalid_dictionary(
 #[test]
 fn test_import_field_needs_dictionary_data() -> VortexResult<()> {
     let (_, field) = ordered_dictionary(strings(&["a"]), &[])?;
-    let result = session().arrow().from_arrow_field(&field);
+    let result = VortexSession::empty().arrow().from_arrow_field(&field);
     assert!(result.is_err_and(|error| {
         error
             .to_string()
@@ -179,7 +170,7 @@ fn test_import_field_needs_dictionary_data() -> VortexResult<()> {
 
 #[test]
 fn test_import_keeps_unused_variants() -> VortexResult<()> {
-    let session = session();
+    let session = VortexSession::empty();
     let mut ctx = session.create_execution_ctx();
     let (array, field) = ordered_dictionary(strings(&["low", "mid", "high"]), &[Some(2)])?;
 
@@ -199,7 +190,7 @@ fn test_import_keeps_unused_variants() -> VortexResult<()> {
 
 #[test]
 fn test_different_dictionaries_give_different_dtypes() -> VortexResult<()> {
-    let session = session();
+    let session = VortexSession::empty();
     let (left, field) = ordered_dictionary(strings(&["a", "b"]), &[Some(0)])?;
     let (right, _) = ordered_dictionary(strings(&["b", "a"]), &[Some(1)])?;
 
@@ -211,7 +202,7 @@ fn test_different_dictionaries_give_different_dtypes() -> VortexResult<()> {
 
 #[test]
 fn test_compare_orders_by_variant_position() -> VortexResult<()> {
-    let session = session();
+    let session = VortexSession::empty();
     let mut ctx = session.create_execution_ctx();
     let (left, field) = ordered_dictionary(strings(&["d", "a"]), &[Some(0), Some(1)])?;
     let (right, _) = ordered_dictionary(strings(&["d", "a"]), &[Some(1), Some(0)])?;
@@ -257,7 +248,7 @@ fn struct_of(dict: ArrowArrayRef) -> VortexResult<(ArrowArrayRef, Field)> {
 fn test_nested_ordered_dictionary_round_trips(
     #[case] nest: fn(ArrowArrayRef) -> VortexResult<(ArrowArrayRef, Field)>,
 ) -> VortexResult<()> {
-    let session = session();
+    let session = VortexSession::empty();
     let mut ctx = session.create_execution_ctx();
     let values = strings(&["a", "b"]);
     let (array, field) = nest(Arc::new(DictionaryArray::try_new(
@@ -291,7 +282,7 @@ fn test_nested_ordered_dictionary_round_trips(
 fn test_nested_default_export_round_trips(
     #[case] nest: fn(ArrowArrayRef) -> VortexResult<(ArrowArrayRef, Field)>,
 ) -> VortexResult<()> {
-    let session = session();
+    let session = VortexSession::empty();
     let mut ctx = session.create_execution_ctx();
     let dict = DictionaryArray::try_new(UInt32Array::from(vec![1, 0, 0]), strings(&["a", "b"]))?;
     let (array, field) = nest(Arc::new(dict))?;

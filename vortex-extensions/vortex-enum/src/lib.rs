@@ -13,32 +13,23 @@
 //! variants has no values at all, so materializing a null struct or fixed-size list that holds
 //! one panics, since [`Scalar::default_value`] has no code to fill the masked rows with.
 //!
-//! [`initialize`] registers the `vortex.enum` extension dtype and its conversion to and from Arrow
-//! ordered dictionaries of strings.
+//! [`initialize`] registers the `vortex.enum` extension dtype.
 //!
 //! [`Scalar::default_value`]: vortex_array::scalar::Scalar::default_value
-
-mod arrow;
 
 mod metadata;
 pub use metadata::EnumMetadata;
 
 mod vtable;
 
-use std::sync::Arc;
-
 use vortex_array::dtype::session::DTypeSessionExt;
-use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 /// The VTable for the enum extension type.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Enum;
 
-/// Registers the `vortex.enum` extension dtype and its Arrow conversion with a session.
+/// Registers the `vortex.enum` extension dtype with a session.
 pub fn initialize(session: &VortexSession) {
     session.dtypes().register(Enum);
-    session
-        .arrow()
-        .register_ordered_dictionary(Arc::new(arrow::EnumArrow));
 }

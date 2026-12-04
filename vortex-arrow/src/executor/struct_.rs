@@ -186,11 +186,8 @@ fn create_from_fields(
             for (name, vx_field) in names.iter().zip_eq(vortex_fields.iter()) {
                 let inferred = infer_nearest_arrow_field(vx_field, name.as_ref(), ctx)?;
 
-                // A child with an Arrow extension name or an ordered dictionary exports to its
-                // inferred field. With `None`, the export would fail for a type without an Arrow
-                // plugin, because an export without a target has no field to hold its extension
-                // metadata or ordered flag. Other children keep `None`, so that their Arrow type
-                // still follows their encoding.
+                // Pass the inferred field when the child needs extension metadata or ordering.
+                // Other children infer their Arrow type from their encoding.
                 let is_ordered = inferred.dict_is_ordered() == Some(true);
                 let target =
                     (inferred.extension_type_name().is_some() || is_ordered).then_some(&inferred);

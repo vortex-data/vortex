@@ -5,12 +5,10 @@
 //!
 //! [`ExecuteArrowExt`] is the entry point for every export of a Vortex array to Arrow. Most targets
 //! go to the canonical export, which maps the array to the Arrow type of the target. Only a target
-//! with an Arrow extension name goes to the export plugins of the [`ArrowSession`] first, and only
-//! an extension array with an ordered dictionary target goes to its
-//! [`ArrowOrderedDictionaryVTable`] plugins first. Each submodule exports one family of Arrow types.
+//! with an Arrow extension name goes to the export plugins of the [`ArrowSession`] first.
+//! An enum exports directly to an ordered dictionary.
 //!
 //! [`ArrowSession`]: crate::ArrowSession
-//! [`ArrowOrderedDictionaryVTable`]: crate::ArrowOrderedDictionaryVTable
 
 pub mod bool;
 mod byte;
@@ -45,6 +43,7 @@ use vortex_array::arrays::varbin::VarBinArraySlotsExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::extension::ExtDTypeRef;
+use vortex_enum::Enum;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -176,10 +175,14 @@ fn execute_arrow_array(
         }
     };
 
-    let array = match export_ordered_dictionary(array, target_field, options, ctx)? {
-        ArrowExport::Exported(arrow) => return Ok(arrow),
-        ArrowExport::Unsupported(array) => array,
-    };
+    if target_field.dict_is_ordered() == Some(true)
+        && let Some(metadata) = array
+            .dtype()
+            .as_extension_opt()
+            .and_then(|dtype| dtype.metadata_opt::<Enum>())
+    {
+        return export_ordered_dictionary(&array, metadata, target_field, options, ctx);
+    }
 
     if let Some(target) = target
         && let Some(ext_dtype) = array.dtype().as_extension_opt()

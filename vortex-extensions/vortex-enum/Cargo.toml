@@ -16,18 +16,13 @@ version = { workspace = true }
 workspace = true
 
 [dependencies]
-arrow-array = { workspace = true }
-arrow-schema = { workspace = true }
 prost = { workspace = true }
 vortex-array = { workspace = true }
-vortex-arrow = { workspace = true }
 vortex-error = { workspace = true }
 vortex-session = { workspace = true }
 vortex-utils = { workspace = true }
 
 [dev-dependencies]
-arrow-buffer = { workspace = true }
 hegeltest = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-hegel = { workspace = true }

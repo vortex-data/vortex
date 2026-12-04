@@ -35,11 +35,7 @@ pub use import_nullability::level_validity;
 mod iter;
 mod null_buffer;
 mod options;
-
 mod ordered_dictionary;
-pub use ordered_dictionary::ArrowOrderedDictionaryVTable;
-pub use ordered_dictionary::ArrowOrderedDictionaryVTableRef;
-
 mod run_end_import;
 mod scalar;
 mod scan;
