@@ -7,12 +7,15 @@
 //! names its fields by [`Stat`], where a `vortex.zoned` table names them by aggregate function.
 //! Readers convert the table to the aggregate schema and prune with it as with `vortex.zoned`.
 
+mod builder;
 mod plugin;
 mod schema;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+pub(crate) use builder::LegacyStatsAccumulator;
+pub(crate) use builder::legacy_stat_values;
 pub use plugin::LegacyStatsMetadata;
 pub use schema::MAX_IS_TRUNCATED;
 pub use schema::MIN_IS_TRUNCATED;
@@ -57,7 +60,7 @@ pub struct LegacyStatsData {
     zone_len: usize,
     /// The stats the zone table stores, in [`Stat`] order.
     stats: Arc<[Stat]>,
-    zones_dtype: DType,
+    stats_table_dtype: DType,
 }
 
 impl std::fmt::Display for LegacyStatsData {
@@ -85,7 +88,7 @@ impl VTable for LegacyStats {
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
         match idx {
             0 => Ok(layout.dtype().clone()),
-            1 => Ok(layout.zones_dtype.clone()),
+            1 => Ok(layout.stats_table_dtype.clone()),
             _ => vortex_bail!("Invalid child index: {idx}"),
         }
     }
@@ -113,7 +116,7 @@ impl VTable for LegacyStats {
     /// zones or statistics it plans the data child directly.
     fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
         let no_stats = layout
-            .zones_dtype
+            .stats_table_dtype
             .as_struct_fields_opt()
             .is_none_or(|fields| fields.nfields() == 0);
         if layout.zone_len == 0 || no_stats {
@@ -145,12 +148,12 @@ impl LegacyStatsLayout {
         zone_len: NonZeroUsize,
         stats: Arc<[Stat]>,
     ) -> VortexResult<Self> {
-        let zones_dtype = legacy_stats_table_dtype(data.dtype(), &stats);
-        if zones.dtype() != &zones_dtype {
+        let expected_dtype = legacy_stats_table_dtype(data.dtype(), &stats);
+        if zones.dtype() != &expected_dtype {
             vortex_bail!(
                 "Invalid legacy zone map layout: zones dtype {} does not match expected dtype {}",
                 zones.dtype(),
-                zones_dtype
+                expected_dtype
             );
         }
 
@@ -165,7 +168,7 @@ impl LegacyStatsLayout {
             LegacyStatsData {
                 zone_len: zone_len.get(),
                 stats,
-                zones_dtype,
+                stats_table_dtype: expected_dtype,
             },
         )
         .into_typed())
@@ -183,7 +186,7 @@ impl LegacyStatsLayout {
         // The zone table names its fields by `Stat`, so read it as the aggregates it converts to,
         // as the scan plan does.
         let (aggregate_fns, zones_projection) =
-            legacy_stats_to_aggregates(self.dtype(), &self.zones_dtype, &self.stats);
+            legacy_stats_to_aggregates(self.dtype(), &self.stats_table_dtype, &self.stats);
         // Older files may record a zero zone length, and a table with no stat that converts to an
         // aggregate has nothing to prune with.
         if self.zone_len == 0 || aggregate_fns.is_empty() {

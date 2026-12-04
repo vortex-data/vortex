@@ -112,13 +112,13 @@ impl LayoutPlugin for LegacyStats {
             2,
             "LegacyStatsLayout expects exactly 2 children (data, zones)"
         );
-        let zones_dtype = legacy_stats_table_dtype(parts.dtype, &metadata.stats);
+        let stats_table_dtype = legacy_stats_table_dtype(parts.dtype, &metadata.stats);
         parts.children.child(0, parts.dtype)?;
-        parts.children.child(1, &zones_dtype)?;
+        parts.children.child(1, &stats_table_dtype)?;
         let data = LegacyStatsData {
             zone_len: metadata.zone_len as usize,
             stats: metadata.stats,
-            zones_dtype,
+            stats_table_dtype,
         };
         Ok(parts.into_layout(self, data))
     }

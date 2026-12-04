@@ -302,7 +302,6 @@ mod test {
 
     use crate::LayoutRef;
     use crate::LayoutStrategy;
-    use crate::LayoutWriterContext;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::zoned::Zoned;
@@ -329,11 +328,7 @@ mod test {
     #[fixture]
     /// Create a stats layout with three chunks of primitive arrays.
     fn stats_layout() -> (Arc<dyn SegmentSource>, LayoutRef) {
-        write_stats_layout(ArrayContext::empty().into())
-    }
-
-    /// Writes the values 1 to 9 in zones of 3 rows, with the layouts that `ctx` permits.
-    fn write_stats_layout(ctx: LayoutWriterContext) -> (Arc<dyn SegmentSource>, LayoutRef) {
+        let ctx = ArrayContext::empty();
         let segments = Arc::new(TestSegments::default());
         let (ptr, eof) = SequenceId::root().split();
         let strategy = ZonedStrategy::new(
@@ -356,7 +351,7 @@ mod test {
         let layout = block_on(|handle| async move {
             let session = session_with_handle(handle);
             strategy
-                .write_stream(ctx, segments2, array_stream, eof, &session)
+                .write_stream(ctx.into(), segments2, array_stream, eof, &session)
                 .await
         })
         .unwrap();
