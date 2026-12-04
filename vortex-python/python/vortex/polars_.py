@@ -119,12 +119,12 @@ def _with_polars_enum(field: pa.Field[Any], array: pa.Array[Any]) -> pa.Field[An
             return field
         assert isinstance(array, pa.DictionaryArray)
         # Each variant is its UTF-8 byte length, a semicolon, and its bytes.
-        enum_values = b""
+        encoded_variants = []
         for variant in array.dictionary.to_pylist():
             assert variant is not None
             encoded = variant.encode()
-            enum_values += b"%d;%s" % (len(encoded), encoded)
-        return field.with_metadata({**(field.metadata or {}), _POLARS_ENUM_KEY: enum_values})
+            encoded_variants.append(b"%d;%s" % (len(encoded), encoded))
+        return field.with_metadata({**(field.metadata or {}), _POLARS_ENUM_KEY: b"".join(encoded_variants)})
     if isinstance(arrow_type, pa.StructType):
         assert isinstance(array, pa.StructArray)
         children = [_with_polars_enum(arrow_type.field(i), array.field(i)) for i in range(arrow_type.num_fields)]
