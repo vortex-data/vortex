@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -44,7 +45,7 @@ pub struct Backpressure {
 struct WriteState {
     written: Arc<AtomicU64>,
     buffered: AtomicU64,
-    scopes: Mutex<Vec<Arc<Scope>>>,
+    scopes: Mutex<Vec<Weak<Scope>>>,
     overall: Ratio,
     /// The uncompressed bytes of the chunks that were written as constants, which take no space.
     constant: AtomicU64,
@@ -55,6 +56,7 @@ struct WriteState {
 struct Scope {
     pending: AtomicU64,
     ratio: Ratio,
+    probe: Ratio,
     parent: Option<Arc<Scope>>,
 }
 
@@ -92,6 +94,7 @@ impl Scope {
     fn ratio(&self) -> Option<f64> {
         self.ratio
             .measured(0)
+            .or_else(|| self.probe.measured(0))
             .or_else(|| self.parent.as_ref().and_then(|parent| parent.ratio()))
     }
 }
@@ -111,7 +114,7 @@ impl Backpressure {
             write: Arc::new(WriteState {
                 written: Arc::default(),
                 buffered: AtomicU64::new(0),
-                scopes: Mutex::new(vec![Arc::clone(&scope)]),
+                scopes: Mutex::new(vec![Arc::downgrade(&scope)]),
                 overall: Ratio::default(),
                 constant: AtomicU64::new(0),
             }),
@@ -128,9 +131,14 @@ impl Backpressure {
         });
 
         let mut scopes = self.write.scopes.lock();
-        // Remove the scopes that no handle or reservation uses.
-        scopes.retain(|scope| Arc::strong_count(scope) > 1);
-        scopes.push(Arc::clone(&scope));
+        // Sweep only when the registry fills. Leave room for as many insertions as the
+        // sweep visited live scopes, so opening a wide table's columns takes linear work.
+        if scopes.len() == scopes.capacity() {
+            scopes.retain(|scope| scope.strong_count() != 0);
+            let additional = scopes.len().max(1);
+            scopes.reserve(additional);
+        }
+        scopes.push(Arc::downgrade(&scope));
         drop(scopes);
 
         Self {
@@ -155,6 +163,7 @@ impl Backpressure {
             .scopes
             .lock()
             .iter()
+            .filter_map(Weak::upgrade)
             .map(|scope| scope.pending.load(Ordering::Relaxed))
             .sum()
     }
@@ -184,6 +193,7 @@ impl Backpressure {
             .scopes
             .lock()
             .iter()
+            .filter_map(Weak::upgrade)
             .map(|scope| {
                 let pending = scope.pending.load(Ordering::Relaxed);
                 if pending == 0 {
@@ -214,6 +224,13 @@ impl Backpressure {
     /// bytes.
     pub fn record_ratio(&self, uncompressed: u64, compressed: u64) {
         self.scope.ratio.record(uncompressed, compressed);
+        self.write.overall.record(uncompressed, compressed);
+    }
+
+    /// Records an estimated compression ratio for this scope. The first measured chunk
+    /// replaces the probe for this scope and its unsampled descendants.
+    pub fn record_probe(&self, uncompressed: u64, compressed: u64) {
+        self.scope.probe.record(uncompressed, compressed);
         self.write.overall.record(uncompressed, compressed);
     }
 
@@ -320,6 +337,16 @@ mod tests {
         assert_eq!(root.estimated_pending_bytes(), 200 + 400);
         codes.record_ratio(100, 50);
         assert_eq!(root.estimated_pending_bytes(), 300 + 500);
+    }
+
+    #[test]
+    fn measured_chunks_replace_probe_estimates() {
+        let scope = Backpressure::new();
+        let _pending = scope.child().reserve_pending(1000);
+        scope.record_probe(100, 50);
+        assert_eq!(scope.estimated_pending_bytes(), 500);
+        scope.record_ratio(100, 10);
+        assert_eq!(scope.estimated_pending_bytes(), 100);
     }
 
     #[test]
