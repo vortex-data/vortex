@@ -1523,50 +1523,6 @@ mod tests {
         Ok(())
     }
 
-    fn ordered_integer_dictionary() -> (ArrowArrayRef, Field) {
-        let dict: ArrowArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
-            Int32Array::from(vec![0, 1, 0]),
-            Arc::new(Int32Array::from(vec![4, 1])),
-        ));
-        let field = Field::new("e", dict.data_type().clone(), true).with_dict_is_ordered(true);
-        (dict, field)
-    }
-
-    fn ordered_dictionary_in_list() -> (ArrowArrayRef, Field) {
-        let (dict, element) = ordered_integer_dictionary();
-        let element = Arc::new(element);
-        let list = GenericListArray::<i32>::new(
-            Arc::clone(&element),
-            OffsetBuffer::from_lengths([3]),
-            dict,
-            None,
-        );
-        (Arc::new(list), Field::new_list("l", element, true))
-    }
-
-    fn ordered_dictionary_in_struct() -> (ArrowArrayRef, Field) {
-        let (dict, child) = ordered_integer_dictionary();
-        let fields = Fields::from(vec![child]);
-        let rows = StructArray::new(fields.clone(), vec![dict], None);
-        (Arc::new(rows), Field::new_struct("s", fields, true))
-    }
-
-    /// Only ordered dictionaries of strings can import as an enum, even in nested fields.
-    #[rstest]
-    #[case::top_level(ordered_integer_dictionary())]
-    #[case::list_element(ordered_dictionary_in_list())]
-    #[case::struct_field(ordered_dictionary_in_struct())]
-    fn test_ordered_integer_dictionary_import_fails(#[case] input: (ArrowArrayRef, Field)) {
-        let (array, field) = input;
-        let session = SESSION.arrow();
-
-        let err = session.from_arrow_field(&field).unwrap_err();
-        assert!(err.to_string().contains("must have string values"), "{err}");
-
-        let err = session.from_arrow_array(array, &field).unwrap_err();
-        assert!(err.to_string().contains("must have string values"), "{err}");
-    }
-
     static TRUNCATE_ID: CachedId = CachedId::new("test.truncate");
 
     /// An importer that drops the last element of every array it is given, then either imports
