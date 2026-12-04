@@ -7,6 +7,9 @@ pub mod variant;
 
 use std::sync::Arc;
 
+use datafusion::common::tree_node::Transformed;
+use datafusion::common::tree_node::TreeNode;
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::file_format::csv::CsvFormat;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
@@ -14,9 +17,13 @@ use datafusion::datasource::provider::DefaultTableFactory;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::prelude::SessionConfig;
 use datafusion::prelude::SessionContext;
 use datafusion_common::GetExt;
+use datafusion_common::Result as DFResult;
+use datafusion_physical_plan::ExecutionPlan;
+use datafusion_physical_plan::aggregates::AggregateExec;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use object_store::gcp::GoogleCloudStorageBuilder;
@@ -24,9 +31,57 @@ use object_store::local::LocalFileSystem;
 use url::Url;
 use vortex_bench::Format;
 use vortex_bench::SESSION;
+use vortex_datafusion::VortexDistinctCountExec;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexFormatFactory;
+use vortex_datafusion::VortexFusedDistinctExec;
+use vortex_datafusion::VortexFusedSingleAggExec;
+use vortex_datafusion::VortexPartialAggregateExec;
 use vortex_datafusion::VortexTableOptions;
+
+/// Physical optimizer rule that fuses supported `Partial` `AggregateExec` nodes directly above a
+/// Vortex V2 `DataSourceExec` into a dictionary-aware [`VortexPartialAggregateExec`].
+#[derive(Debug)]
+struct VortexAggregatePushdown;
+
+impl PhysicalOptimizerRule for VortexAggregatePushdown {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        if std::env::var_os("VORTEX_DISABLE_AGG_PUSHDOWN").is_some() {
+            return Ok(plan);
+        }
+        Ok(plan
+            .transform_up(|node| {
+                if let Some(agg) = node.downcast_ref::<AggregateExec>() {
+                    if let Some(fused) = VortexPartialAggregateExec::try_from_aggregate(agg)? {
+                        return Ok(Transformed::yes(fused));
+                    }
+                    if let Some(fused) = VortexFusedDistinctExec::try_from_aggregate(agg)? {
+                        return Ok(Transformed::yes(fused));
+                    }
+                    if let Some(fused) = VortexFusedSingleAggExec::try_from_aggregate(agg)? {
+                        return Ok(Transformed::yes(fused));
+                    }
+                    if let Some(fused) = VortexDistinctCountExec::try_from_aggregate(agg)? {
+                        return Ok(Transformed::yes(fused));
+                    }
+                }
+                Ok(Transformed::no(node))
+            })?
+            .data)
+    }
+
+    fn name(&self) -> &str {
+        "vortex_aggregate_pushdown"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
 
 /// The file metadata cache budget, large enough to hold the footers of every benchmark dataset.
 ///
@@ -54,7 +109,8 @@ pub fn get_session_context() -> SessionContext {
     let mut session_state_builder = SessionStateBuilder::new()
         .with_config(SessionConfig::from_env().expect("shouldn't fail"))
         .with_runtime_env(rt)
-        .with_default_features();
+        .with_default_features()
+        .with_physical_optimizer_rule(Arc::new(VortexAggregatePushdown));
 
     if let Some(table_factories) = session_state_builder.table_factories() {
         table_factories.insert(

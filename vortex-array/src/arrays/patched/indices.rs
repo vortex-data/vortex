@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::sync::atomic::Ordering;
-
 use num_traits::ToPrimitive;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -154,7 +152,7 @@ pub(super) fn visit_positions(
         start = stop;
     }
     if validate {
-        array.share_position_check().store(true, Ordering::Relaxed);
+        array.mark_positions_checked();
     }
     Ok(())
 }

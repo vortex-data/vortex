@@ -138,6 +138,8 @@ impl TakeExecute for PivcoString {
         let idx = indices.clone().execute::<PrimitiveArray>(ctx)?;
         let valid = idx.validity()?.execute_mask(idx.len(), ctx)?;
         let len = array.len();
+        let mut prev: Option<usize> = None;
+        let mut is_sorted = true;
         let rows: Vec<Option<usize>> = match_each_integer_ptype!(idx.ptype(), |P| {
             idx.as_slice::<P>()
                 .iter()
@@ -148,12 +150,27 @@ impl TakeExecute for PivcoString {
                     }
                     let index: i128 = index.as_();
                     match usize::try_from(index) {
-                        Ok(row) if row < len => Ok(Some(row)),
+                        Ok(row) if row < len => {
+                            if prev.is_some_and(|p| row < p) {
+                                is_sorted = false;
+                            }
+                            prev = Some(row);
+                            Ok(Some(row))
+                        }
                         _ => vortex_bail!("Take index {index} out of bounds for length {len}"),
                     }
                 })
                 .collect::<VortexResult<_>>()?
         });
+        // `gather` keeps only one decoded block at a time, so unsorted takes thrash the block
+        // cache once the number of rows approaches or exceeds the block count. Fall back to full
+        // linear decode (followed by VarBinView::take) so every block decodes at most once.
+        if !is_sorted
+            && let Some(pivco) = array.bytes().as_opt::<PivcoBytes>()
+            && rows.len().saturating_mul(2) >= pivco.data().num_blocks().max(1)
+        {
+            return Ok(None);
+        }
         let dtype = array
             .dtype()
             .clone()
@@ -217,15 +234,20 @@ impl CompareKernel for PivcoString {
 /// below `array.len()`.
 fn gather(
     array: ArrayView<'_, PivcoString>,
-    rows: impl ExactSizeIterator<Item = Option<usize>>,
+    rows: impl ExactSizeIterator<Item = Option<usize>> + Clone,
     dtype: DType,
     validity: Validity,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let offsets = widen_offsets(array.offsets(), array.bytes().len(), ctx)?;
     let n = rows.len();
+    let total_bytes: usize = rows
+        .clone()
+        .flatten()
+        .map(|row| offsets[row + 1] - offsets[row])
+        .sum();
     let (bytes, ends) = with_reader(array.bytes(), ctx, |read| {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(total_bytes);
         let mut ends = Vec::with_capacity(n + 1);
         ends.push(0u64);
         for row in rows {
