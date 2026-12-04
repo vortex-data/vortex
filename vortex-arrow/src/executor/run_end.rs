@@ -24,6 +24,7 @@ use arrow_schema::Field;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -43,6 +44,8 @@ use crate::ArrowExportOptions;
 use crate::ExecuteArrowExt;
 use crate::executor::execute_arrow_naive;
 
+mod chunked;
+
 /// Matches the encodings [`to_arrow_run_end`] requires for export.
 struct ArrowRunEndExportable;
 
@@ -51,6 +54,16 @@ impl Matcher for ArrowRunEndExportable {
 
     fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
         (array.is::<RunEnd>() || array.is::<Constant>()).then_some(array)
+    }
+}
+
+struct ArrowRunEndChunks;
+
+impl Matcher for ArrowRunEndChunks {
+    type Match<'a> = &'a ArrayRef;
+
+    fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
+        (ArrowRunEndExportable::matches(array) || array.is::<Chunked>()).then_some(array)
     }
 }
 
@@ -89,7 +102,11 @@ fn build_run_end_array(
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
-    let array = array.execute_until::<ArrowRunEndExportable>(ctx)?;
+    let array = array.execute_until::<ArrowRunEndChunks>(ctx)?;
+    let array = match array.try_downcast::<Chunked>() {
+        Ok(chunks) => chunked::combine_runs(chunks, ends_type, ctx)?,
+        Err(array) => array,
+    };
 
     let array = match array.try_downcast::<Constant>() {
         Ok(constant) => {
