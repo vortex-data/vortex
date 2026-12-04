@@ -17,6 +17,8 @@ arrays = [
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
+    "vortex.pivco_bytes",
+    "vortex.pivco_string",
 ]
 layouts = [
     "vortex.variant",
@@ -34,6 +36,8 @@ arrays = [
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
+    "vortex.pivco_bytes",
+    "vortex.pivco_string",
 ]
 layouts = [
     "vortex.variant",

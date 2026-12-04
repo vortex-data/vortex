@@ -8115,6 +8115,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pivco"
+version = "0.0.1"
+source = "git+https://github.com/spiraldb/pivco?rev=22ae117cfc465e392939ce97ac392781d083cdbe#22ae117cfc465e392939ce97ac392781d083cdbe"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10064,6 +10072,7 @@ dependencies = [
  "vortex-cloud",
  "vortex-fsst",
  "vortex-onpair",
+ "vortex-pivco-bytes",
 ]
 
 [[package]]
@@ -11056,6 +11065,7 @@ dependencies = [
  "vortex-decimal-byte-parts",
  "vortex-edition",
  "vortex-elias-fano",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-fastlanes",
@@ -11069,6 +11079,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco-bytes",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
@@ -11116,7 +11127,6 @@ dependencies = [
  "arcref",
  "arrow-buffer 60.2.0",
  "bytes",
- "cfg-if",
  "codspeed-divan-compat",
  "enum-iterator",
  "fearless_simd",
@@ -11315,6 +11325,7 @@ dependencies = [
  "vortex-onpair",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco-bytes",
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
@@ -11693,6 +11704,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vortex-enum"
+version = "0.1.0"
+dependencies = [
+ "hegeltest",
+ "prost 0.14.6",
+ "rstest",
+ "vortex-array",
+ "vortex-error",
+ "vortex-hegel",
+ "vortex-session",
+ "vortex-utils",
+]
+
+[[package]]
 name = "vortex-error"
 version = "0.1.0"
 dependencies = [
@@ -11828,6 +11853,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-onpair",
  "vortex-pco",
+ "vortex-pivco-bytes",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
@@ -12212,6 +12238,24 @@ dependencies = [
  "vortex-mask",
  "vortex-session",
  "vortex-zigzag",
+]
+
+[[package]]
+name = "vortex-pivco-bytes"
+version = "0.1.0"
+dependencies = [
+ "codspeed-divan-compat",
+ "num-traits",
+ "pivco",
+ "prost 0.14.6",
+ "rand 0.10.4",
+ "rstest",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
 ]
 
 [[package]]

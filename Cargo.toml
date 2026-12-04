@@ -58,6 +58,7 @@ members = [
     "encodings/datetime-parts",
     "encodings/fsst",
     "encodings/pco",
+    "encodings/pivco-bytes",
     "encodings/sparse",
     "encodings/zigzag",
     "encodings/zstd",
@@ -66,6 +67,7 @@ members = [
     "encodings/onpair",
     "encodings/elias-fano",
     # Extensions
+    "vortex-extensions/vortex-enum",
     "vortex-extensions/vortex-json",
     "vortex-extensions/vortex-spatial",
     "vortex-extensions/vortex-tensor",
@@ -137,7 +139,6 @@ cbindgen = "0.29.0"
 # `-Tp <file>` and puts `/WX-` before the file, so the Windows CI build of libmimalloc-sys fails.
 # Remove the pin when sccache supports `-Tp`.
 cc = "=1.8.0"
-cfg-if = "1.0.4"
 chrono = "0.4.45"
 clap = "4.5"
 criterion = { package = "codspeed-criterion-compat-walltime", version = "6.0.0" }
@@ -226,6 +227,10 @@ paste = "1.0.15"
 pco = "1.1.0"
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.15"
+# spiraldb/pivco `develop` (includes `BytesView`, spiraldb/pivco#52, and the encode speed-ups up to spiraldb/pivco#58).
+pivco = { git = "https://github.com/spiraldb/pivco", rev = "22ae117cfc465e392939ce97ac392781d083cdbe", features = [
+    "std",
+] }
 primitive-types = { version = "0.14.0" }
 proc-macro2 = "1.0.95"
 prost = "0.14"
@@ -320,6 +325,7 @@ vortex-datetime-parts = { version = "0.1.0", path = "./encodings/datetime-parts"
 vortex-decimal-byte-parts = { version = "0.1.0", path = "encodings/decimal-byte-parts", default-features = false }
 vortex-edition = { version = "0.1.0", path = "./vortex-edition", default-features = false }
 vortex-elias-fano = { version = "0.1.0", path = "./encodings/elias-fano", default-features = false }
+vortex-enum = { version = "0.1.0", path = "./vortex-extensions/vortex-enum", default-features = false }
 vortex-error = { version = "0.1.0", path = "./vortex-error", default-features = false }
 vortex-expr = { version = "0.1.0", path = "./vortex-expr", default-features = false }
 vortex-fastlanes = { version = "0.1.0", path = "./encodings/fastlanes", default-features = false }
@@ -337,6 +343,7 @@ vortex-metrics = { version = "0.1.0", path = "./vortex-metrics", default-feature
 vortex-onpair = { version = "0.1.0", path = "./encodings/onpair", default-features = false }
 vortex-parquet-variant = { version = "0.1.0", path = "./encodings/parquet-variant" }
 vortex-pco = { version = "0.1.0", path = "./encodings/pco", default-features = false }
+vortex-pivco-bytes = { version = "0.1.0", path = "./encodings/pivco-bytes", default-features = false }
 vortex-row = { version = "0.1.0", path = "./vortex-row", default-features = false }
 vortex-scan = { version = "0.1.0", path = "./vortex-scan", default-features = false }
 vortex-sequence = { version = "0.1.0", path = "encodings/sequence", default-features = false }

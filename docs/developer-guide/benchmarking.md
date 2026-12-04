@@ -151,8 +151,9 @@ defines the measurement jobs. Rust CPU benchmarks use two instruments:
 - [CPU simulation](https://codspeed.io/docs/instruments/cpu) runs benchmarks without
   `#[vortex_bench_support::cpu_features]`. It estimates cycles from one execution's instruction
   trace, including cache and memory access costs. Divan's sampling settings have no effect.
-- [Walltime](https://codspeed.io/docs/instruments/walltime) runs CPU feature variants on dedicated
-  AVX2, AVX-512, and NEON machines. It measures elapsed time, so sampling and machine state matter.
+- [Walltime](https://codspeed.io/docs/instruments/walltime) runs AVX2 and AVX-512 builds on the
+  same x86 CPU family and the NEON build on AArch64. Runtime dispatch can select AVX-512 in
+  both x86 builds. Walltime measures elapsed time, so sampling and machine state matter.
 
 ### Give short benchmarks enough measured work
 

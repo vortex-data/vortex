@@ -40,6 +40,7 @@
     "filter_fsl": 4,
     "filter_list": 12,
     "interleave": 18,
+    "is_compound_sorted": 15,
     "kleene_bool": 14,
     "listview_builder_extend": 4,
     "listview_rebuild": 9,
@@ -189,6 +190,9 @@
   "vortex-pco": {
     "pco_decode": 1,
     "scalar": 4
+  },
+  "vortex-pivco-bytes": {
+    "pivco_bytes": 4
   },
   "vortex-row": {
     "row_encode": 5

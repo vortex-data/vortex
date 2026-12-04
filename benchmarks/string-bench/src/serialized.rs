@@ -30,6 +30,7 @@ use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::ChunkedArray;
+use vortex::array::arrays::VarBinView;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::file::OpenOptionsSessionExt;
@@ -50,6 +51,7 @@ use vortex_btrblocks::schemes::integer::DeltaScheme;
 use vortex_btrblocks::schemes::string::FSSTScheme;
 use vortex_btrblocks::schemes::string::NullDominatedSparseScheme;
 use vortex_btrblocks::schemes::string::OnPairScheme;
+use vortex_btrblocks::schemes::string::PivcoStringScheme;
 use vortex_btrblocks::schemes::string::StringDictScheme;
 
 use crate::Candidate;
@@ -69,6 +71,7 @@ fn default_string_scheme_ids() -> Vec<SchemeId> {
         StringDictScheme.id(),
         FSSTScheme.id(),
         OnPairScheme::default().id(),
+        PivcoStringScheme.id(),
         NullDominatedSparseScheme.id(),
     ]
 }
@@ -83,6 +86,7 @@ impl Candidate {
         match self {
             Self::OnPair(config) => Box::leak(Box::new(OnPairScheme::new(config.max_dict_bits))),
             Self::Fsst => &FSSTScheme,
+            Self::Pivco => &PivcoStringScheme,
         }
     }
 }
@@ -294,7 +298,17 @@ async fn prepare_serialized_file(
     if chunks.is_empty() {
         bail!("empty scan for column {}", column.name);
     }
-    if let Some(unexpected) = chunks.iter().find(|array| !encoder.matches(array)) {
+    // PIVCO leaves arrays shorter than its minimum length, such as a short last row split,
+    // uncompressed.
+    let skipped_by_scheme = |array: &ArrayRef| {
+        matches!(candidate, Candidate::Pivco)
+            && array.len() < PivcoStringScheme::MIN_LEN
+            && array.is::<VarBinView>()
+    };
+    if let Some(unexpected) = chunks
+        .iter()
+        .find(|array| !encoder.matches(array) && !skipped_by_scheme(array))
+    {
         bail!(
             "serialized column {} contains {} instead of {encoder} — the file was not \
              uniformly {label}-encoded",
