@@ -31,7 +31,6 @@ use vortex_session::registry::CachedId;
 
 use crate::extension::LineString;
 use crate::extension::Point;
-use crate::extension::SpatialMetadata;
 use crate::extension::flatten_coordinates;
 use crate::extension::linestring_array_from_point_pairs;
 use crate::scalar_fn::execute::Execution;
@@ -60,13 +59,15 @@ fn validate_make_line_operands(dtypes: &[DType]) -> VortexResult<()> {
 /// The native `LineString` dtype emitted by `ST_MakeLine`.
 fn make_line_dtype(dtypes: &[DType]) -> VortexResult<ExtDType<LineString>> {
     validate_make_line_operands(dtypes)?;
+    ensure_eq_crs(dtypes)?;
+
     let left = dtypes[0].as_extension().metadata::<Point>();
     let right = dtypes[1].as_extension().metadata::<Point>();
     let dimension = left.native_dimension().promote(right.native_dimension());
-    ensure_eq_crs(dtypes)?;
-    let metadata = SpatialMetadata::new(left.get_crs().map(str::to_owned));
+    let metadata = left.clone().with_dimension(dimension);
     let nullability = Nullability::from(dtypes.iter().any(DType::is_nullable));
-    ExtDType::try_new(metadata.with_dimension(dimension), nullability)
+
+    ExtDType::try_new(metadata, nullability)
 }
 
 /// Expose a point operand as coordinate fields without expanding a constant into value buffers.
@@ -471,10 +472,7 @@ mod tests {
             &EmptyOptions,
             &[left.dtype().clone(), right.dtype().clone()],
         )?;
-        assert_eq!(
-            dtype.as_extension().metadata::<LineString>().crs.as_deref(),
-            crs
-        );
+        assert_eq!(dtype.as_extension().metadata::<LineString>().get_crs(), crs);
         Ok(())
     }
 

@@ -29,11 +29,10 @@ use crate::extension::geometries;
 use crate::extension::is_native_geometry;
 use crate::extension::polygon_storage_dtype;
 
-/// Check that the two operand dtypes of a binary geometry function have equal CRSs.
+/// Require two native geometries to have the same coordinate reference system (CRS).
 ///
-/// Each geometry kind is its own extension type, so geometry functions cannot require equal
-/// operand dtypes the way Vortex's binary comparison and arithmetic do; they require equal CRSs
-/// instead and never convert between them. A missing CRS matches only another missing CRS.
+/// The geometry kinds can differ. A missing CRS matches only another missing CRS, not an empty
+/// string. The caller still validates arity and operand types.
 pub(crate) fn ensure_eq_crs(args: &[DType]) -> VortexResult<()> {
     if let [left, right] = args
         && let Some(left) = left
@@ -43,13 +42,14 @@ pub(crate) fn ensure_eq_crs(args: &[DType]) -> VortexResult<()> {
             .as_extension_opt()
             .and_then(AnyNativeGeometry::try_match)
     {
+        let left_crs = left.get_crs();
+        let right_crs = right.get_crs();
         vortex_ensure!(
-            left.get_crs() == right.get_crs(),
-            "geometry operands have different coordinate reference systems: {:?} != {:?}",
-            left.get_crs(),
-            right.get_crs()
+            left_crs == right_crs,
+            "geometry operands must have the same coordinate reference system, got {left_crs:?} and {right_crs:?}"
         );
     }
+
     Ok(())
 }
 
@@ -229,47 +229,47 @@ mod tests {
     }
 
     #[rstest]
-    fn rejects_different_crs(
+    #[case::different(Some("EPSG:4326"), Some("EPSG:32633"))]
+    #[case::left_only(Some("EPSG:4326"), None)]
+    #[case::right_only(None, Some("EPSG:32633"))]
+    #[case::empty_is_not_missing(Some(""), None)]
+    fn test_binary_geometry_rejects_different_crs(
+        #[case] left_crs: Option<&str>,
+        #[case] right_crs: Option<&str>,
         #[values(
             SpatialDistance::try_new,
             SpatialIntersects::try_new,
             SpatialContains::try_new
         )]
         binary_fn: BinaryGeometryFn,
-        #[values(
-            (Some("EPSG:4326"), Some("EPSG:32633")),
-            (Some("EPSG:4326"), None),
-            (None, Some("EPSG:32633")),
-            (Some(""), None)
-        )]
-        crs: (Option<&str>, Option<&str>),
     ) -> VortexResult<()> {
-        let error = binary_fn(point(crs.0)?, point(crs.1)?)
-            .expect_err("operands in different coordinate reference systems");
+        let error = binary_fn(point(left_crs)?, point(right_crs)?)
+            .expect_err("the operands have different coordinate reference systems");
+
         assert!(
             error
                 .to_string()
-                .contains("different coordinate reference systems"),
+                .contains("must have the same coordinate reference system"),
             "{error}"
         );
+
         Ok(())
     }
 
     #[rstest]
-    fn accepts_common_crs(
+    #[case::referenced(Some("EPSG:4326"))]
+    #[case::unreferenced(None)]
+    fn test_binary_geometry_accepts_common_crs(
+        #[case] crs: Option<&str>,
         #[values(
             SpatialDistance::try_new,
             SpatialIntersects::try_new,
             SpatialContains::try_new
         )]
         binary_fn: BinaryGeometryFn,
-        #[values(
-            (Some("EPSG:4326"), Some("EPSG:4326")),
-            (None, None)
-        )]
-        crs: (Option<&str>, Option<&str>),
     ) -> VortexResult<()> {
-        binary_fn(point(crs.0)?, point(crs.1)?)?;
+        binary_fn(point(crs)?, point(crs)?)?;
+
         Ok(())
     }
 }

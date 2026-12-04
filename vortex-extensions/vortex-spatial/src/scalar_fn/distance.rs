@@ -66,6 +66,7 @@ impl RowFn for SpatialDistance {
         visitor: V,
     ) -> VortexResult<V::VisitResult> {
         ensure_eq_crs(args)?;
+
         // Distance is a value, not a verdict: no bounding-rect test can decide it.
         visitor.visit::<(GeometryRow, GeometryRow), f64>(|(a, b)| Euclidean.distance(a, b))
     }

@@ -813,6 +813,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalTime(
 }
 
 /// Build an unreferenced geometry literal from WKB.
+///
+/// See [`Java_dev_vortex_jni_NativeExpression_literalGeometryWithCrs`].
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalGeometry(
     env: EnvUnowned,
@@ -823,6 +825,9 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalGeometry(
 }
 
 /// Build a geometry literal from WKB and an optional coordinate reference system.
+///
+/// A null `crs` means the geometry is unreferenced. This does not transform the coordinates.
+/// Null bytes, malformed WKB, and unsupported geometry types are reported as Java exceptions.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalGeometryWithCrs(
     mut env: EnvUnowned,
@@ -834,15 +839,17 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalGeometryWithC
         if wkb.is_null() {
             throw_runtime!("geometry literal WKB bytes must not be null");
         }
+
         let bytes = env.convert_byte_array(&wkb)?;
-        let crs: Option<String> = if crs.is_null() {
+        let crs = if crs.is_null() {
             None
         } else {
             Some(crs.try_to_string(env)?)
         };
-        let scalar =
-            native_geometry_scalar_from_wkb(&bytes, crs.as_deref(), &VortexSession::default())?
-                .ok_or_else(|| vortex_err!("unsupported WKB geometry type for a geometry literal"))?;
+        let session = VortexSession::default();
+        let scalar = native_geometry_scalar_from_wkb(&bytes, crs.as_deref(), &session)?
+            .ok_or_else(|| vortex_err!("unsupported WKB geometry type for a geometry literal"))?;
+
         Ok(into_raw(lit(scalar)))
     })
 }

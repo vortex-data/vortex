@@ -489,15 +489,17 @@ public final class Expression {
      * malformed WKB are rejected.
      *
      * @param wkb the geometry's WKB encoding
-     * @param crs the coordinate reference system, or {@code null} for unreferenced geometry. Use the exact CRS of
-     *     the other operand when comparing geometries. This does not transform the coordinates.
+     * @param crs the coordinate reference system, or {@code null} for unreferenced geometry. Use the exact CRS of the
+     *     other operand when comparing geometries. This does not transform the coordinates.
      */
     public static Expression literalGeometry(byte[] wkb, String crs) {
         if (wkb == null) {
             throw new IllegalArgumentException("geometry literal WKB must not be null");
         }
         return new Expression(
-                crs == null ? NativeExpression.literalGeometry(wkb) : NativeExpression.literalGeometryWithCrs(wkb, crs));
+                crs == null
+                        ? NativeExpression.literalGeometry(wkb)
+                        : NativeExpression.literalGeometryWithCrs(wkb, crs));
     }
 
     /**
