@@ -20,8 +20,9 @@
 //! each may return [`ArrowExport::Unsupported`] / [`ArrowImport::Unsupported`] to defer to
 //! the next. [`ArrowImportVTable`] states when an importer may defer.
 //!
-//! An Arrow ordered dictionary has no extension name to dispatch on, so an
-//! [`ArrowOrderedDictionaryVTable`] claims it in both directions instead.
+//! An Arrow ordered dictionary can have no extension name to dispatch on. An
+//! [`ArrowOrderedDictionaryVTable`](crate::ArrowOrderedDictionaryVTable) can claim it in both
+//! directions instead.
 //!
 //! A Vortex extension type that does not have a plugin exports its storage, plus Arrow extension
 //! metadata that holds its Vortex ID. [`ArrowSession`] describes this format.
@@ -31,7 +32,6 @@ use std::borrow::Cow;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use arrow_array::Array as ArrowArray;
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::GenericListArray;
@@ -79,6 +79,7 @@ use vortex_session::registry::Id;
 use vortex_temporal::datetime::AnyTemporal;
 
 use crate::ArrowExportOptions;
+use crate::ArrowOrderedDictionaryVTableRef;
 use crate::IntoVortexArray;
 use crate::convert::from_arrow_dyn;
 use crate::convert::import_dictionary;
@@ -91,6 +92,7 @@ use crate::ext_metadata::decode_arrow_ext_metadata;
 use crate::ext_metadata::encode_arrow_ext_metadata;
 use crate::import_nullability::level_validity;
 use crate::import_nullability::storage_import_field;
+use crate::ordered_dictionary::OrderedDictionaryRegistry;
 use crate::run_end_import::run_end_from_arrow_dyn;
 
 /// Outcome of a successful call to [`ArrowExportVTable::execute_arrow`].
@@ -120,16 +122,12 @@ pub enum ArrowImport {
 
 /// The Arrow type description of an array being imported by [`ArrowSession::from_arrow_array`].
 ///
-/// Callers holding an Arrow [`Field`] (or [`FieldRef`]) should pass it: its
-/// `ARROW:extension:name` metadata is what dispatches the array to a registered
-/// [`ArrowImportVTable`].
+/// Pass the Arrow [`Field`] (or [`FieldRef`]) when it is available. Its extension name and
+/// ordered dictionary flag dispatch the array to registered plugins.
 ///
-/// An Arrow array can carry a validity (null) buffer regardless of whether its schema declares
-/// the field nullable, so when no [`Field`] is in hand the caller passes the desired nullability
-/// instead, as a [`bool`] or a [`Nullability`]. An anonymous field is then synthesized from the
-/// array's own data type, which means no extension plugin is dispatched for the array itself;
-/// fields nested inside container data types still carry their metadata and are routed through
-/// their importers.
+/// Without a field, pass the desired nullability as a [`bool`] or [`Nullability`]. The session
+/// synthesizes a field from the array's data type, which has no top-level extension metadata or
+/// ordered dictionary flag. Fields nested inside container types retain their own metadata.
 pub trait IntoArrowField<'a> {
     /// Resolve to the Arrow [`Field`] describing an array of `data_type`.
     fn into_arrow_field(self, data_type: &DataType) -> Cow<'a, Field>;
@@ -296,77 +294,8 @@ pub trait ArrowImportVTable: 'static + Send + Sync + Debug {
     ) -> VortexResult<ArrowImport>;
 }
 
-/// Plugin layer for converting Arrow ordered dictionaries to and from a Vortex type.
-///
-/// An ordered dictionary is a dictionary [`Field`] with [`Field::dict_is_ordered`] set. Its values
-/// order by their position in the dictionary rather than by value, as a Polars `Enum` or an ordered
-/// pandas `Categorical` does. It has no `ARROW:extension:name`, so [`ArrowImportVTable`] and
-/// [`ArrowExportVTable`] cannot dispatch it. [`ArrowSession`] tries these plugins in registration
-/// order for every ordered dictionary that it imports, and for every extension array that it
-/// exports to an ordered dictionary field. An ordered dictionary that no plugin claims fails to
-/// import, since importing it as its values would lose their order.
-///
-/// A plugin **must** defer every input that it does not own, and fail for an input that it owns but
-/// cannot convert, as [`ArrowImportVTable`] states.
-///
-/// The Vortex dtype can depend on the dictionary values, which only the array data holds. So unlike
-/// with [`ArrowExportVTable`], importing the field from [`Self::to_arrow_field`] can fail, and the
-/// session checks only the length of an imported array. Importing an exported array **must** still
-/// recover the original dtype and values.
-///
-/// An exported ordered dictionary orders by position, which the Arrow comparison kernels ignore:
-/// they compare the dictionary values. So the comparison rule of
-/// [`ArrowExportVTable::execute_arrow`] does not apply, but the null rule does.
-///
-/// This is purely an implementation trait, its methods should not be called directly. Instead,
-/// use the methods on [`ArrowSession`] and [`ExecuteArrowExt`].
-///
-/// [`ExecuteArrowExt`]: crate::ExecuteArrowExt
-pub trait ArrowOrderedDictionaryVTable: 'static + Send + Sync + Debug {
-    /// Build the Vortex [`DType`] for the ordered dictionary `field`, or `None` to defer it.
-    #[allow(clippy::wrong_self_convention)]
-    fn from_arrow_field(
-        &self,
-        field: &Field,
-        session: &ArrowSession,
-    ) -> VortexResult<Option<DType>>;
-
-    /// Convert `array`, an ordered dictionary that `field` describes, into a Vortex array.
-    ///
-    /// Returns ownership of `array` via [`ArrowImport::Unsupported`] to defer it. The import
-    /// **must** apply the [import nullability rules](ArrowSession::from_arrow_array).
-    #[allow(clippy::wrong_self_convention)]
-    fn from_arrow_array(
-        &self,
-        array: ArrowArrayRef,
-        field: &Field,
-        session: &ArrowSession,
-    ) -> VortexResult<ArrowImport>;
-
-    /// Build the ordered dictionary [`Field`] for `dtype`, or `None` to defer it.
-    fn to_arrow_field(
-        &self,
-        name: &str,
-        dtype: &DType,
-        session: &ArrowSession,
-    ) -> VortexResult<Option<Field>>;
-
-    /// Convert an extension array into an Arrow array shaped to the ordered dictionary `target`.
-    ///
-    /// Returns ownership of `array` via [`ArrowExport::Unsupported`] to defer it. Storage exports
-    /// **must** receive the same `options`, as [`ArrowExportVTable::execute_arrow`] states.
-    fn execute_arrow(
-        &self,
-        array: ArrayRef,
-        target: &Field,
-        options: &ArrowExportOptions,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrowExport>;
-}
-
 pub type ArrowExportVTableRef = Arc<dyn ArrowExportVTable>;
 pub type ArrowImportVTableRef = Arc<dyn ArrowImportVTable>;
-pub type ArrowOrderedDictionaryVTableRef = Arc<dyn ArrowOrderedDictionaryVTable>;
 
 /// Registry of Arrow exporters, keyed by target Arrow extension [`Id`].
 type ArrowExporterRegistry = ArcSwapMap<Id, Arc<[ArrowExportVTableRef]>>;
@@ -374,9 +303,6 @@ type ArrowExporterRegistry = ArcSwapMap<Id, Arc<[ArrowExportVTableRef]>>;
 type VortexExporterRegistry = ArcSwapMap<ExtId, Arc<[ArrowExportVTableRef]>>;
 /// Registry of Arrow importers, keyed by source Arrow extension [`Id`].
 type ArrowImporterRegistry = ArcSwapMap<Id, Arc<[ArrowImportVTableRef]>>;
-/// Registry of ordered dictionary plugins in registration order. It is shared between clones, like
-/// [`ArcSwapMap`].
-type OrderedDictionaryRegistry = Arc<ArcSwap<Vec<ArrowOrderedDictionaryVTableRef>>>;
 
 /// Session-scoped registry of Arrow extension plugins.
 ///
@@ -469,17 +395,14 @@ impl ArrowSession {
         self.importers.push(importer.arrow_ext_id(), importer);
     }
 
-    /// Register an [`ArrowOrderedDictionaryVTable`] for both import and export.
+    /// Register an [`ArrowOrderedDictionaryVTable`](crate::ArrowOrderedDictionaryVTable) for both
+    /// import and export.
     pub fn register_ordered_dictionary(&self, plugin: ArrowOrderedDictionaryVTableRef) {
-        self.ordered_dictionaries.rcu(|plugins| {
-            let mut plugins = Vec::clone(plugins);
-            plugins.push(ArrowOrderedDictionaryVTableRef::clone(&plugin));
-            plugins
-        });
+        self.ordered_dictionaries.register(plugin);
     }
 
-    pub(crate) fn ordered_dictionaries(&self) -> Arc<Vec<ArrowOrderedDictionaryVTableRef>> {
-        self.ordered_dictionaries.load_full()
+    pub(crate) fn ordered_dictionaries(&self) -> &OrderedDictionaryRegistry {
+        &self.ordered_dictionaries
     }
 
     pub(crate) fn exporters(&self, id: &Id) -> Arc<[ArrowExportVTableRef]> {
@@ -498,9 +421,8 @@ impl ArrowSession {
 
     /// Build the Arrow [`Field`] for a Vortex [`DType`].
     ///
-    /// For [`DType::Extension`]s, plugins registered against the extension's `Id`
-    /// are tried in registration order, then every [`ArrowOrderedDictionaryVTable`]; the first
-    /// plugin to return `Some(field)` wins.
+    /// For [`DType::Extension`]s, try plugins registered against the extension's ID first, then
+    /// ordered dictionary plugins. The first plugin to return `Some(field)` wins.
     ///
     /// An extension type without a plugin exports through [`Self::to_arrow_storage_field`].
     pub fn to_arrow_field(&self, name: &str, dtype: &DType) -> VortexResult<Field> {
@@ -648,22 +570,7 @@ impl ArrowSession {
             }
         }
 
-        // An ordered dictionary field cannot be checked like the fields above, because its import
-        // can need the dictionary values (see `ArrowOrderedDictionaryVTable`).
-        for plugin in self.ordered_dictionaries().iter() {
-            if let Some(field) = plugin.to_arrow_field(name, &dtype, self)? {
-                vortex_ensure!(
-                    field.dict_is_ordered() == Some(true),
-                    "Arrow ordered dictionary plugin {plugin:?} must build an ordered dictionary \
-                     field for {dtype}, got {}",
-                    field.data_type()
-                );
-
-                return Ok(Some(field));
-            }
-        }
-
-        Ok(None)
+        self.ordered_dictionaries.infer_field(name, &dtype, self)
     }
 
     /// Returns the storage field of `ext_dtype`, with field metadata that holds the extension type
@@ -759,11 +666,11 @@ impl ArrowSession {
         !self.reaches_plugin(field, &|id| !self.importers(id).is_empty())
     }
 
-    /// Returns whether `field` has, at any depth, an extension name that `is_registered` accepts,
-    /// or an ordered dictionary while an [`ArrowOrderedDictionaryVTable`] is registered.
+    /// Returns whether `field` has an extension name that `is_registered` accepts or an ordered
+    /// dictionary with a registered plugin, including in nested fields.
     #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
     fn reaches_plugin(&self, field: &Field, is_registered: &impl Fn(&Id) -> bool) -> bool {
-        let has_ordered_dictionary_plugin = !self.ordered_dictionaries().is_empty();
+        let has_ordered_dictionary_plugin = !self.ordered_dictionaries.is_empty();
 
         field_uses_plugin(field, &|field| {
             (has_ordered_dictionary_plugin && field.dict_is_ordered() == Some(true))
@@ -841,9 +748,8 @@ impl ArrowSession {
     /// Build the Vortex [`DType`] for an Arrow [`Field`].
     ///
     /// A [`DataType::Dictionary`] field converts as its value field with the same metadata. An
-    /// ordered dictionary goes to the [`ArrowOrderedDictionaryVTable`] plugins instead, and fails
-    /// if none claims it. A plugin can also fail it, as `vortex.enum` does for a dictionary of
-    /// strings, whose variants only the dictionary data holds.
+    /// ordered dictionary requires a registered plugin. A plugin can still reject the field:
+    /// `vortex.enum` needs the dictionary values, which only the array data holds.
     ///
     /// Plugins registered against the field's Arrow extension name are tried in
     /// registration order; the first plugin to return `Some(dtype)` wins. If no plugin is
@@ -856,7 +762,7 @@ impl ArrowSession {
     /// that extension type over the converted storage (see [`ArrowSession`]).
     pub fn from_arrow_field(&self, field: &Field) -> VortexResult<DType> {
         if let DataType::Dictionary(_, value_type) = field.data_type() {
-            if let Some(dtype) = self.infer_field_dtype_with_ordered_dictionaries(field)? {
+            if let Some(dtype) = self.ordered_dictionaries.infer_dtype(field, self)? {
                 return Ok(dtype);
             }
             ensure_unordered_dictionary(field)?;
@@ -908,26 +814,6 @@ impl ArrowSession {
                 ))
             })?;
             if let Some(dtype) = dtype {
-                return Ok(Some(dtype));
-            }
-        }
-
-        Ok(None)
-    }
-
-    /// Returns the dtype that the first [`ArrowOrderedDictionaryVTable`] to claim `field` infers.
-    ///
-    /// Returns `None` if `field` is not an ordered dictionary or if no plugin claims it.
-    fn infer_field_dtype_with_ordered_dictionaries(
-        &self,
-        field: &Field,
-    ) -> VortexResult<Option<DType>> {
-        if field.dict_is_ordered() != Some(true) {
-            return Ok(None);
-        }
-
-        for plugin in self.ordered_dictionaries().iter() {
-            if let Some(dtype) = plugin.from_arrow_field(field, self)? {
                 return Ok(Some(dtype));
             }
         }
@@ -1077,9 +963,8 @@ impl ArrowSession {
     /// row whose nullable fields stay null.
     /// A run-end encoded array applies the requested nullability to its run values.
     ///
-    /// An ordered dictionary, at any depth, imports through the first
-    /// [`ArrowOrderedDictionaryVTable`] that claims it. For example, `vortex.enum` imports an ordered
-    /// dictionary of strings, using the dictionary values as its variants.
+    /// An ordered dictionary, at any depth, imports through the first ordered dictionary plugin
+    /// that claims it. For example, `vortex.enum` uses the dictionary's strings as its variants.
     ///
     /// # Errors
     ///
@@ -1330,15 +1215,15 @@ impl ArrowSession {
         )
     }
 
-    /// Import the dictionary values with the dictionary field's extension metadata, unless an
-    /// [`ArrowOrderedDictionaryVTable`] claims the whole dictionary.
+    /// Import the dictionary values with the field's extension metadata unless an ordered
+    /// dictionary plugin claims the whole dictionary.
     fn import_dictionary_values(
         &self,
         array: ArrowArrayRef,
         field: &Field,
         values_type: &DataType,
     ) -> VortexResult<ArrayRef> {
-        let array = match self.from_arrow_array_with_ordered_dictionaries(array, field)? {
+        let array = match self.ordered_dictionaries.import_array(array, field, self)? {
             ArrowImport::Imported(imported) => return Ok(imported),
             ArrowImport::Unsupported(array) => array,
         };
@@ -1358,52 +1243,9 @@ impl ArrowSession {
         })?
         .into_array())
     }
-
-    /// Probe the ordered dictionary plugins if `field` is an ordered dictionary, checking the
-    /// length of every array that they return.
-    ///
-    /// If `field` is not an ordered dictionary or every plugin declines, return
-    /// [`ArrowImport::Unsupported`] with the remaining array.
-    #[allow(clippy::wrong_self_convention)]
-    fn from_arrow_array_with_ordered_dictionaries(
-        &self,
-        mut array: ArrowArrayRef,
-        field: &Field,
-    ) -> VortexResult<ArrowImport> {
-        if field.dict_is_ordered() != Some(true) {
-            return Ok(ArrowImport::Unsupported(array));
-        }
-
-        let len = array.len();
-        for plugin in self.ordered_dictionaries().iter() {
-            // Parents reuse Arrow offsets into this array, as in `from_arrow_array_with_importers`.
-            match plugin.from_arrow_array(array, field, self)? {
-                ArrowImport::Imported(imported) => {
-                    vortex_ensure_eq!(
-                        imported.len(),
-                        len,
-                        "Arrow ordered dictionary plugin {plugin:?} must import every element"
-                    );
-
-                    return Ok(ArrowImport::Imported(imported));
-                }
-                ArrowImport::Unsupported(declined) => {
-                    vortex_ensure_eq!(
-                        declined.len(),
-                        len,
-                        "Arrow ordered dictionary plugin {plugin:?} must decline every element"
-                    );
-                    array = declined;
-                }
-            }
-        }
-
-        Ok(ArrowImport::Unsupported(array))
-    }
 }
 
-/// Fails if `field` is an ordered Arrow dictionary, which the caller has already offered to every
-/// [`ArrowOrderedDictionaryVTable`].
+/// Fails if `field` is an ordered Arrow dictionary that no plugin claimed.
 ///
 /// An ordered dictionary orders its values by their position in the dictionary rather than by
 /// value, as a Polars `Enum` or an ordered pandas `Categorical` does. Only a plugin's dtype, such as

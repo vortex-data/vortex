@@ -5,8 +5,8 @@
 //!
 //! An enum is the Vortex form of an Arrow ordered dictionary of strings, which is how a Polars
 //! `Enum` or a pandas ordered categorical reaches Arrow. The dictionary values are every variant in
-//! declared order, including unused ones, and the keys are the codes. An ordered dictionary has no
-//! Arrow extension name, so [`EnumArrow`] is an [`ArrowOrderedDictionaryVTable`] rather than an
+//! declared order, including unused ones, and the keys are the codes. An ordered dictionary needs
+//! no Arrow extension name, so [`EnumArrow`] is an [`ArrowOrderedDictionaryVTable`] rather than an
 //! [`ArrowExtVTable`]. An Arrow field does not carry the dictionary values, so an enum imports only
 //! from an array, and importing a field alone fails.
 //!
