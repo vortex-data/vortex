@@ -121,6 +121,11 @@ impl CascadingCompressor {
         self.variant_storage = Some(Arc::new(compressor));
         self
     }
+
+    /// Returns `true` if a scheme with `id` is enabled on this compressor.
+    pub fn has_scheme(&self, id: SchemeId) -> bool {
+        self.schemes.iter().any(|scheme| scheme.id() == id)
+    }
 }
 
 // NB: Cascading compression logic is located in `vortex-compressor/src/compressor/cascade.rs`.
