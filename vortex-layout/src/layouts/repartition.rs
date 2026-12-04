@@ -42,10 +42,9 @@ pub struct RepartitionWriterOptions {
     /// Optional target uncompressed size in bytes for a block.
     ///
     /// A row block that holds at least twice the target is split into contiguous pieces of about
-    /// the target. Each piece holds less than twice the target unless it is a single row, and no
-    /// piece crosses the boundary of its row block, so zones of `block_len_multiple` rows still
-    /// start and end on block boundaries. Row blocks of a dtype whose size cannot be measured,
-    /// such as variant, are never split.
+    /// the target, within the row block. Each piece holds less than twice the target unless it is
+    /// a single row. Row blocks of a dtype whose size cannot be measured, such as variant, are
+    /// never split.
     pub block_size_target: Option<u64>,
     pub canonicalize: bool,
 }
