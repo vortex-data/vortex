@@ -36,25 +36,27 @@ use crate::sequence::SequentialStreamExt;
 pub struct RepartitionWriterOptions {
     /// The minimum uncompressed size in bytes for a block.
     pub block_size_minimum: u64,
-    /// The number of rows in each row block. Each block is a run of whole row blocks, or a piece
-    /// of one row block.
+    /// The multiple of the number of rows in each block, except the last.
+    ///
+    /// [`block_size_target`](Self::block_size_target) can split a span of this many rows into
+    /// smaller blocks, but every multiple of this many rows from the start of the stream remains a
+    /// block boundary.
     pub block_len_multiple: usize,
     /// Optional target uncompressed size in bytes for a block.
     ///
-    /// A row block that holds at least twice the target is split into contiguous pieces of about
-    /// the target, within the row block. Each piece holds less than twice the target unless it is
-    /// a single row. Row blocks of a dtype whose size cannot be measured, such as variant, are
-    /// never split.
+    /// A span of `block_len_multiple` rows that holds at least twice the target is split into
+    /// blocks of about the target. Each holds less than twice the target unless it is a single
+    /// row. Spans of a dtype whose size cannot be measured, such as variant, are never split.
     pub block_size_target: Option<u64>,
     pub canonicalize: bool,
 }
 
 /// Repartition a stream of arrays into blocks.
 ///
-/// The stream is divided into row blocks of `block_len_multiple` rows. Each emitted block is a run
-/// of whole row blocks that holds at least `block_size_minimum` bytes, or one piece of a row block
-/// that [`block_size_target`](RepartitionWriterOptions::block_size_target) splits. The last block,
-/// and a run of whole row blocks just before a split one, can hold fewer bytes.
+/// Each emitted block holds a multiple of `block_len_multiple` rows and at least
+/// `block_size_minimum` bytes, or is part of a span of `block_len_multiple` rows that
+/// [`block_size_target`](RepartitionWriterOptions::block_size_target) splits. The last block, and
+/// a block just before a split span, can hold fewer bytes.
 ///
 /// The strategy reserves the blocks that it holds as uncompressed bytes, because a repartition
 /// comes before compression in the default strategy. It counts them in a new child of its
