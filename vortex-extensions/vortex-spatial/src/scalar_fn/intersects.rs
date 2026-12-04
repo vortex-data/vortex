@@ -143,7 +143,7 @@ mod tests {
         wkb::writer::write_geometry(&mut buf, geometry, &WriteOptions::default())
             .map_err(|e| vortex_err!("writing WKB failed: {e}"))?;
         let session = VortexSession::empty();
-        let scalar = crate::extension::native_geometry_scalar_from_wkb(&buf, &session)?
+        let scalar = crate::extension::native_geometry_scalar_from_wkb(&buf, None, &session)?
             .ok_or_else(|| vortex_err!("unsupported geometry type"))?;
         Ok(ConstantArray::new(scalar, len).into_array())
     }

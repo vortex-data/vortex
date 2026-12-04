@@ -829,7 +829,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalGeometry(
             throw_runtime!("geometry literal WKB bytes must not be null");
         }
         let bytes = env.convert_byte_array(&wkb)?;
-        let scalar = native_geometry_scalar_from_wkb(&bytes, &VortexSession::default())?
+        let scalar = native_geometry_scalar_from_wkb(&bytes, None, &VortexSession::default())?
             .ok_or_else(|| vortex_err!("unsupported WKB geometry type for a geometry literal"))?;
         Ok(into_raw(lit(scalar)))
     })

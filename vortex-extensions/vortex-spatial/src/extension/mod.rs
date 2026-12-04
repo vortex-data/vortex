@@ -197,12 +197,15 @@ pub(crate) fn geometries(
     }
 }
 
-/// Decode a WKB geometry literal (DuckDB's wire form for `GEOMETRY` constants) to its native
-/// `Point`/`Polygon`/`MultiPolygon` scalar. `None` for unsupported types. Plan-time, one value only.
+/// Decode a WKB geometry literal to its native geometry scalar, preserving `crs`.
+///
+/// Returns `None` for an unsupported geometry type (such as a geometry collection).
 pub fn native_geometry_scalar_from_wkb(
     bytes: &[u8],
+    crs: Option<&str>,
     session: &VortexSession,
 ) -> VortexResult<Option<Scalar>> {
+    let stored_metadata = SpatialStoredMetadata::new(crs.map(str::to_owned));
     let metadata = geoarrow_metadata(&SpatialMetadata::default());
     let binary = BinaryArray::from(vec![Some(bytes)]);
     let wkb = GenericWkbArray::<i32>::try_from((
@@ -226,56 +229,63 @@ pub fn native_geometry_scalar_from_wkb(
                 PointType::new(GeoArrowDimension::XY, metadata)
                     .with_coord_type(CoordType::Separated),
             );
-            spatial_ext_scalar(Point, to_storage(&target)?, session)?
+            spatial_ext_scalar(Point, stored_metadata, to_storage(&target)?, session)?
         }
         GeometryType::LineString => {
             let target = GeoArrowType::LineString(
                 LineStringType::new(GeoArrowDimension::XY, metadata)
                     .with_coord_type(CoordType::Separated),
             );
-            spatial_ext_scalar(LineString, to_storage(&target)?, session)?
+            spatial_ext_scalar(LineString, stored_metadata, to_storage(&target)?, session)?
         }
         GeometryType::Polygon => {
             let target = GeoArrowType::Polygon(
                 PolygonType::new(GeoArrowDimension::XY, metadata)
                     .with_coord_type(CoordType::Separated),
             );
-            spatial_ext_scalar(Polygon, to_storage(&target)?, session)?
+            spatial_ext_scalar(Polygon, stored_metadata, to_storage(&target)?, session)?
         }
         GeometryType::MultiPoint => {
             let target = GeoArrowType::MultiPoint(
                 MultiPointType::new(GeoArrowDimension::XY, metadata)
                     .with_coord_type(CoordType::Separated),
             );
-            spatial_ext_scalar(MultiPoint, to_storage(&target)?, session)?
+            spatial_ext_scalar(MultiPoint, stored_metadata, to_storage(&target)?, session)?
         }
         GeometryType::MultiLineString => {
             let target = GeoArrowType::MultiLineString(
                 MultiLineStringType::new(GeoArrowDimension::XY, metadata)
                     .with_coord_type(CoordType::Separated),
             );
-            spatial_ext_scalar(MultiLineString, to_storage(&target)?, session)?
+            spatial_ext_scalar(
+                MultiLineString,
+                stored_metadata,
+                to_storage(&target)?,
+                session,
+            )?
         }
         GeometryType::MultiPolygon => {
             let target = GeoArrowType::MultiPolygon(
                 MultiPolygonType::new(GeoArrowDimension::XY, metadata)
                     .with_coord_type(CoordType::Separated),
             );
-            spatial_ext_scalar(MultiPolygon, to_storage(&target)?, session)?
+            spatial_ext_scalar(MultiPolygon, stored_metadata, to_storage(&target)?, session)?
         }
         _ => return Ok(None),
     };
+
     Ok(Some(scalar))
 }
 
-/// Wrap cast-from-WKB `storage`, which has XY coordinates, in its `vtable` extension type and pull
-/// out the single scalar.
+/// Wrap cast-from-WKB `storage`, which has XY coordinates, in its `vtable` extension type with
+/// `metadata` and pull out the single scalar.
 fn spatial_ext_scalar<V: ExtVTable<StoredMetadata = SpatialStoredMetadata>>(
     vtable: V,
+    metadata: SpatialStoredMetadata,
     storage: ArrayRef,
     session: &VortexSession,
 ) -> VortexResult<Scalar> {
-    ExtensionArray::try_from_storage_with_vtable(vtable, SpatialStoredMetadata::default(), storage)?
+    ExtensionArray::try_from_storage_with_vtable(vtable, metadata, storage)?
         .into_array()
         .execute_scalar(0, &mut session.create_execution_ctx())
 }
@@ -485,11 +495,10 @@ mod tests {
         SpatialMetadata::default().with_dimension(Dimension::Xy)
     }
 
-    /// Test shim: decode with an explicitly constructed session.
     fn native_geometry_scalar_from_wkb(
         bytes: &[u8],
     ) -> VortexResult<Option<vortex_array::scalar::Scalar>> {
-        super::native_geometry_scalar_from_wkb(bytes, &VortexSession::empty())
+        super::native_geometry_scalar_from_wkb(bytes, None, &VortexSession::empty())
     }
 
     #[test]
@@ -567,6 +576,30 @@ mod tests {
     ) {
         let result = ExtDType::try_with_vtable(vtable, metadata, Nullability::NonNullable);
         assert!(result.is_err_and(|error| error.to_string().contains(expected)));
+    }
+
+    #[test]
+    fn wkb_literal_keeps_crs() -> VortexResult<()> {
+        let mut wkb = vec![1u8]; // little-endian byte order
+        wkb.extend_from_slice(&1u32.to_le_bytes()); // geometry type: point
+        wkb.extend_from_slice(&1.0f64.to_le_bytes()); // x
+        wkb.extend_from_slice(&2.0f64.to_le_bytes()); // y
+
+        let scalar = super::native_geometry_scalar_from_wkb(
+            &wkb,
+            Some("EPSG:32633"),
+            &VortexSession::empty(),
+        )?
+        .ok_or_else(|| vortex_err!("expected a point scalar"))?;
+        let DType::Extension(ext) = scalar.dtype() else {
+            return Err(vortex_err!(
+                "expected an extension dtype, got {}",
+                scalar.dtype()
+            ));
+        };
+        assert_eq!(ext.metadata::<Point>().get_crs(), Some("EPSG:32633"));
+
+        Ok(())
     }
 
     /// A little-endian WKB `POINT` literal decodes to the native `Point` extension scalar.
