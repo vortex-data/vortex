@@ -34,6 +34,8 @@ fn bounds_stats(value: &DFScalarValue) -> VortexResult<(StatsSet, DType)> {
 #[case::unsigned(DFScalarValue::UInt64(Some(7)))]
 #[case::string(DFScalarValue::Utf8(Some("TN".into())))]
 #[case::binary(DFScalarValue::Binary(Some(vec![0, 255])))]
+#[case::fixed_size_binary(DFScalarValue::FixedSizeBinary(2, Some(vec![0, 255])))]
+#[case::zero_width_binary(DFScalarValue::FixedSizeBinary(0, Some(Vec::new())))]
 #[case::decimal(DFScalarValue::Decimal128(Some(123), 12, 2))]
 #[case::date(DFScalarValue::Date32(Some(123)))]
 #[case::time(DFScalarValue::Time64Microsecond(Some(123)))]
@@ -44,6 +46,26 @@ fn exact_non_float_bounds_prove_constant(#[case] value: DFScalarValue) -> Vortex
         stats_set_to_df(&stats, &dtype)?.distinct_count,
         Precision::Exact(1)
     );
+    Ok(())
+}
+
+#[test]
+fn fixed_size_binary_bounds_keep_width_and_precision() -> VortexResult<()> {
+    let min = DFScalarValue::FixedSizeBinary(2, Some(vec![0, 255]));
+    let max = DFScalarValue::FixedSizeBinary(2, Some(vec![128, 0]));
+    let (mut stats, dtype) = bounds_stats(&min)?;
+    stats.set(
+        Stat::Max,
+        VortexPrecision::inexact(ScalarValue::Binary(vec![128, 0].into())),
+    );
+    stats.set(Stat::NullCount, VortexPrecision::exact(1u64));
+
+    let converted = stats_set_to_df(&stats, &dtype)?;
+    assert_eq!(converted.null_count, Precision::Exact(1));
+    assert_eq!(converted.distinct_count, Precision::Absent);
+    assert_eq!(converted.min_value, Precision::Exact(min));
+    assert_eq!(converted.max_value, Precision::Inexact(max));
+
     Ok(())
 }
 
