@@ -121,7 +121,8 @@ fn test_fixed_size_binary_zero_width_round_trip() -> VortexResult<()> {
             nulls,
             3,
         )?);
-        let imported = session.arrow().from_arrow_array(arrow.clone(), true)?;
+        let arrow_ref = Arc::clone(&arrow);
+        let imported = session.arrow().from_arrow_array(arrow_ref, true)?;
         let exported = imported.execute_arrow(None, ctx)?;
         let exported = exported.as_fixed_size_binary();
         assert_eq!(exported, arrow.as_ref());
@@ -215,7 +216,8 @@ mod property_tests {
         )?);
         let session = VortexSession::empty();
         let ctx = &mut session.create_execution_ctx();
-        let imported = session.arrow().from_arrow_array(arrow.clone(), true)?;
+        let arrow_ref = Arc::clone(&arrow);
+        let imported = session.arrow().from_arrow_array(arrow_ref, true)?;
         let exported = imported.execute_arrow(None, ctx)?;
         assert_eq!(exported.as_fixed_size_binary(), arrow.as_ref());
         Ok(())
