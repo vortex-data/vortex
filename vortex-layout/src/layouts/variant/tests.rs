@@ -3,25 +3,47 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt;
+use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::stream;
+use parking_lot::Mutex;
 use prost::Message;
 use vortex_array::ArrayContext;
+use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::definedness::Definedness;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VariantArray;
+use vortex_array::arrays::scalar_fn::ExactScalarFn;
+use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::kernel::ExecuteParentKernel;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::test_harness::check_metadata;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_expr::get_item;
 use vortex_expr::lit;
 use vortex_expr::mask;
+use vortex_expr::root;
+use vortex_functions::variant_shred::VariantShred;
+use vortex_functions::variant_shred::VariantShreddingPolicy;
+use vortex_io::Backpressure;
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::RuntimeSession;
 use vortex_io::session::RuntimeSessionExt;
@@ -32,6 +54,7 @@ use vortex_session::registry::ReadContext;
 use super::Variant;
 use super::VariantLayout;
 use super::VariantLayoutMetadata;
+use super::sample::sample_prefix;
 use super::storage_dtype;
 use super::writer::VariantStrategy;
 use crate::LayoutBuildContext;
@@ -48,16 +71,20 @@ use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::struct_::Struct;
 use crate::layouts::struct_::StructLayout;
 use crate::layouts::struct_::writer::StructStrategy;
+use crate::layouts::table::TableStrategy;
 use crate::plan::physical::EvalPlan;
 use crate::segments::SegmentId;
+use crate::segments::SegmentSource;
 use crate::segments::TestSegments;
 use crate::sequence::SequenceId;
+use crate::sequence::SequentialArrayStreamExt;
 use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 use crate::session::LayoutSession;
 use crate::session::LayoutSessionExt;
 use crate::test::SESSION;
+use crate::test::new_session;
 
 fn flat_child(dtype: DType, segment: u32) -> LayoutRef {
     FlatLayout::new(3, dtype, SegmentId::from(segment), ReadContext::new([])).into_layout()
@@ -252,6 +279,41 @@ fn variant_rejects_invalid_shredded_dtype() -> VortexResult<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> VortexResult<()> {
+    let core = ConstantArray::new(Scalar::variant(1i32.into()), 1).into_array();
+    let chunk = VariantArray::try_new(core, None)?.into_array();
+    let (mut producer, eof) = SequenceId::root().split();
+    let tail = stream::iter([chunk.clone(), chunk.clone()]).map(move |chunk| {
+        let mut id = producer.advance();
+        // A sibling can finish its preceding writes before delivering this batch.
+        assert!(id.collapse().now_or_never().is_some());
+        Ok(SequentialChunk::fully_defined(id, chunk))
+    });
+    let input = SequentialStreamAdapter::new(chunk.dtype().clone(), tail).sendable();
+    let first_defined = Definedness::new_true(chunk.len());
+    let (sample, mut replay) = sample_prefix(
+        chunk,
+        first_defined,
+        10,
+        input,
+        eof,
+        &Backpressure::new(),
+        &mut SESSION.create_execution_ctx(),
+    )
+    .await?;
+    assert_eq!(sample.len(), 3);
+    let mut count = 0;
+    while let Some(item) = replay.try_next().await? {
+        let (mut id, ..) = item.into_parts();
+        // Even an exhausted producer can hold an earlier sequence pointer until dropped.
+        assert!(id.collapse().now_or_never().is_some());
+        count += 1;
+    }
+    assert_eq!(count, 3);
+    Ok(())
+}
+
 #[test]
 fn variant_rejects_invalid_shredded_is_masked() -> VortexResult<()> {
     let (_, layout) = layouts()?;
@@ -331,5 +393,145 @@ fn alternating_completeness_writes_separate_runs() -> VortexResult<()> {
         [4, 2, 2]
     );
     assert!(runs.iter().all(|child| child.is::<Variant>()));
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ConstantVariantShredKernel;
+
+impl ExecuteParentKernel<Constant> for ConstantVariantShredKernel {
+    type Parent = ExactScalarFn<VariantShred>;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, Constant>,
+        parent: ScalarFnArrayView<'_, VariantShred>,
+        child_idx: usize,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if child_idx != 0 {
+            return Ok(None);
+        }
+        let target = parent.options.schema().as_nullable();
+        let value = array
+            .scalar()
+            .as_variant()
+            .value()
+            .map(|inner| inner.cast(&target))
+            .transpose()?
+            .unwrap_or_else(|| Scalar::null(target));
+        let shredded = ConstantArray::new(value, array.len()).into_array();
+        Ok(Some(
+            VariantArray::try_new(array.into_owned().into_array(), Some(shredded))?.into_array(),
+        ))
+    }
+}
+
+struct RecordingShreddingPolicy {
+    sample_rows: usize,
+    schema: DType,
+    calls: Mutex<Vec<(FieldPath, usize)>>,
+}
+
+impl VariantShreddingPolicy for RecordingShreddingPolicy {
+    fn sample_rows(&self, _column: &FieldPath) -> usize {
+        self.sample_rows
+    }
+
+    fn schema(
+        &self,
+        column: &FieldPath,
+        sample: &ArrayRef,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<DType>> {
+        self.calls.lock().push((column.clone(), sample.len()));
+        Ok(Some(self.schema.clone()))
+    }
+}
+
+/// A policy-driven write samples across multiple unshredded chunks, passes the logical column
+/// path, stores the typed shredded child, and preserves logical values when read back.
+#[test]
+fn shredding_policy_selects_schema_for_multi_chunk_column() -> VortexResult<()> {
+    let chunk0 = StructArray::from_fields(&[(
+        "payload",
+        ConstantArray::new(Scalar::variant(Scalar::from(7i32)), 2).into_array(),
+    )])?
+    .into_array();
+    let chunk1 = StructArray::from_fields(&[(
+        "payload",
+        ConstantArray::new(Scalar::variant(Scalar::from(9i32)), 2).into_array(),
+    )])?
+    .into_array();
+    let input = ChunkedArray::from_iter([chunk0, chunk1]).into_array();
+    let target_dtype = DType::Primitive(PType::I32, Nullability::Nullable);
+
+    let policy = Arc::new(RecordingShreddingPolicy {
+        sample_rows: 3,
+        schema: target_dtype.clone(),
+        calls: Mutex::new(Vec::new()),
+    });
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let strategy = TableStrategy::new(
+        Arc::clone(&flat),
+        Arc::new(ChunkedLayoutStrategy::new(flat)),
+    )
+    .with_variant_shredding(Arc::clone(&policy) as Arc<dyn VariantShreddingPolicy>);
+
+    let segments = Arc::new(TestSegments::default());
+    let (ptr, eof) = SequenceId::root().split();
+    let stream = input.to_array_stream().sequenced(ptr);
+
+    let (layout, actual) = block_on(|handle| {
+        let segments = Arc::clone(&segments);
+        async move {
+            let session = new_session().with_handle(handle);
+            session.kernels().register_execute_parent_kernel(
+                VariantShred.id(),
+                Constant,
+                ConstantVariantShredKernel,
+            );
+            let layout = strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    stream,
+                    eof,
+                    &session,
+                )
+                .await?;
+            let reader = layout.new_reader(
+                "".into(),
+                segments as Arc<dyn SegmentSource>,
+                &session,
+                &Default::default(),
+            )?;
+            let expr = get_item("payload", root()).bind(reader.dtype())?;
+            let actual = reader
+                .projection_evaluation(&(0..4), &expr, MaskFuture::new_true(4))?
+                .await?;
+            VortexResult::Ok((layout, actual))
+        }
+    })?;
+
+    // Policy was invoked once with the logical column path and a 3-row sample spanning both chunks.
+    assert_eq!(
+        policy.calls.lock().as_slice(),
+        &[(FieldPath::from_name("payload"), 3)]
+    );
+
+    // The written payload child uses the Variant layout with the policy's typed shredded column.
+    let payload_layout = &layout.children()?[0];
+    assert!(payload_layout.is::<Variant>());
+    assert_eq!(payload_layout.children()?[1].dtype(), &target_dtype);
+
+    // Reading back preserves the logical Variant values across both chunks.
+    let expected = ChunkedArray::from_iter([
+        ConstantArray::new(Scalar::variant(Scalar::from(7i32)), 2).into_array(),
+        ConstantArray::new(Scalar::variant(Scalar::from(9i32)), 2).into_array(),
+    ])
+    .into_array();
+    let mut ctx = new_session().create_execution_ctx();
+    assert_arrays_eq!(actual, expected, &mut ctx);
     Ok(())
 }

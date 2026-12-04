@@ -10,6 +10,7 @@
 //! **Note**: this is an unstable and experimental format that is expected to change. Using it may
 //! lead to unreadable files in the future.
 
+mod sample;
 #[cfg(test)]
 mod tests;
 pub mod writer;
