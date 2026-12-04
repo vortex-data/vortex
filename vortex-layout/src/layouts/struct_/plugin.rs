@@ -13,6 +13,7 @@ use vortex_session::VortexSession;
 
 use super::Struct;
 use crate::DynLayout;
+use crate::EmptyLayoutData;
 use crate::Layout;
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
@@ -75,7 +76,7 @@ impl LayoutPlugin for Struct {
                 "Struct child {idx} row count does not match parent"
             );
         }
-        Ok(parts.into_layout(self, ()))
+        Ok(parts.into_layout(self, EmptyLayoutData))
     }
 
     fn is_indivisible(&self) -> bool {

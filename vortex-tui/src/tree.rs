@@ -138,8 +138,7 @@ async fn exec_layout_tree(
         let output = footer
             .layout()
             .display_tree_with_segments(vxf.segment_source())
-            .await?
-            .with_session(session);
+            .await?;
         println!("{output}");
     } else {
         // In non-verbose mode, just display layout tree without fetching segments.

@@ -8,7 +8,9 @@ use hegel::generators as gs;
 use onpair::CompactDictionaryView;
 use prost::Message;
 use rstest::rstest;
+use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
+use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
@@ -36,12 +38,16 @@ use vortex_array::match_each_integer_ptype;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::serde::SerializeOptions;
+use vortex_array::serde::SerializedArray;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_session::VortexSession;
+use vortex_session::registry::ReadContext;
 
 use crate::DEFAULT_CONFIG;
 use crate::OnPair;
@@ -962,4 +968,34 @@ fn test_onpair_dict_dense_repeated_takes(tc: TestCase) {
                 .vortex_expect("probe expected"),
         );
     }
+}
+
+/// A corrupt array tree can hold an OnPair node without children (issue
+/// #12682). Decoding it must return an error rather than panic.
+#[test]
+fn test_onpair_decode_rejects_missing_children() -> vortex_error::VortexResult<()> {
+    let array_ctx = ArrayContext::empty();
+    let primitive = PrimitiveArray::from_iter([1u8, 2, 3]).into_array();
+    let mut bytes = ByteBufferMut::empty();
+    for buffer in primitive.serialize(&array_ctx, &SESSION, &SerializeOptions::default())? {
+        bytes.extend_from_slice(&buffer);
+    }
+    let serialized = SerializedArray::try_from(bytes.freeze())?;
+    assert_eq!(serialized.nchildren(), 0);
+
+    // Resolve the node's encoding index to OnPair instead of Primitive.
+    let err = serialized
+        .decode(
+            &DType::Utf8(Nullability::NonNullable),
+            3,
+            &ReadContext::new([VTable::id(&OnPair)]),
+            &SESSION,
+        )
+        .err()
+        .ok_or_else(|| vortex_error::vortex_err!("decoding without children must fail"))?;
+    assert!(
+        err.to_string().contains("Expected 4 or 5 children, got 0"),
+        "unexpected error: {err}"
+    );
+    Ok(())
 }

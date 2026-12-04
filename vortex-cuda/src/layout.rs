@@ -16,6 +16,8 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
+pub use plugin::CudaFlatLayoutMetadata;
+pub use plugin::InlinedBuffer;
 use vortex::array::ArrayRef;
 use vortex::array::ArrayVTable;
 use vortex::array::MaskFuture;
@@ -82,24 +84,6 @@ use vortex::session::registry::CachedId;
 use vortex::session::registry::ReadContext;
 use vortex::utils::aliases::hash_map::HashMap;
 
-/// A buffer inlined into layout metadata for host-side access.
-#[derive(Clone, prost::Message)]
-pub struct InlinedBuffer {
-    #[prost(uint32, tag = "1")]
-    pub(crate) buffer_index: u32,
-    #[prost(bytes, tag = "2")]
-    pub(crate) data: Vec<u8>,
-}
-
-/// Protobuf metadata for [`CudaFlatLayout`].
-#[derive(prost::Message)]
-pub struct CudaFlatLayoutMetadata {
-    #[prost(bytes, tag = "1")]
-    pub(crate) array_encoding_tree: Vec<u8>,
-    #[prost(message, repeated, tag = "2")]
-    pub(crate) host_buffers: Vec<InlinedBuffer>,
-}
-
 /// CUDA flat layout vtable.
 #[derive(Clone, Debug)]
 pub struct CudaFlat;
@@ -115,6 +99,12 @@ pub struct CudaFlatData {
     array_tree: ByteBuffer,
     /// Small buffers kept on host, keyed by global buffer index.
     host_buffers: Arc<HashMap<u32, ByteBuffer>>,
+}
+
+impl std::fmt::Display for CudaFlatData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "host_buffers: {}", self.host_buffers.len())
+    }
 }
 
 /// A CUDA-optimized terminal layout.

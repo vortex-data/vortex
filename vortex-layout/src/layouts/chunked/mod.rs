@@ -43,6 +43,13 @@ pub struct ChunkedData {
     chunk_offsets: Vec<u64>,
 }
 
+/// The chunks are the layout's children, so there is nothing more to describe.
+impl std::fmt::Display for ChunkedData {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
 /// A layout partitioned into independently readable row chunks.
 pub type ChunkedLayout = Layout<Chunked>;
 
