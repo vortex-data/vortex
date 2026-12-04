@@ -18,7 +18,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
-use vortex_utils::ProjectRetainedSize;
 use vortex_utils::retained_size::RetainedSize;
 
 use crate::DynLayout;
@@ -30,7 +29,6 @@ use crate::VTable;
 use crate::children::ViewedLayoutChildren;
 use crate::flatbuffers::layout;
 use crate::layout::core_layout_allocation_bytes;
-use crate::layout::core_layout_child_dtype_is_metadata;
 use crate::layouts::chunked::Chunked;
 use crate::layouts::flat::Flat;
 use crate::layouts::flat::FlatLayoutMetadata;
@@ -130,8 +128,7 @@ impl<'a> SerializedLayoutView<'a> {
             total = total.saturating_add(local.total_bytes());
 
             let children = node.children().unwrap_or_default();
-            let (child_dtypes, child_dtype_bytes) = view.child_dtypes(children.len());
-            total = total.saturating_add(child_dtype_bytes);
+            let child_dtypes = view.child_dtypes(children.len());
             for (idx, child) in children.iter().enumerate() {
                 let child_dtype = child_dtypes
                     .get(idx)
@@ -153,13 +150,13 @@ impl<'a> SerializedLayoutView<'a> {
         size.add_bytes(self.projected_bytes());
     }
 
-    fn child_dtypes(&self, child_count: usize) -> (Vec<Option<DType>>, usize) {
+    fn child_dtypes(&self, child_count: usize) -> Vec<Option<DType>> {
         let child_dtypes = vec![Some(self.dtype.clone()); child_count];
         let Some(encoding_id) = self.layout_ctx.resolve(self.layout().encoding()) else {
-            return (child_dtypes, 0);
+            return child_dtypes;
         };
         let Some(plugin) = self.layouts.get(&encoding_id) else {
-            return (child_dtypes, 0);
+            return child_dtypes;
         };
         let node = self.layout();
         let metadata = node.metadata().map_or(&[][..], |metadata| metadata.bytes());
@@ -170,21 +167,12 @@ impl<'a> SerializedLayoutView<'a> {
             child_count,
             self.session,
         ) else {
-            return (child_dtypes, 0);
+            return child_dtypes;
         };
         if derived.len() != child_count {
-            return (child_dtypes, 0);
+            return child_dtypes;
         }
-        let mut local = RetainedSize::new();
-        self.dtype.visit_retained(&mut local);
-        let baseline = local.total_bytes();
-        for (slot, dtype) in derived.iter().enumerate() {
-            if !core_layout_child_dtype_is_metadata(encoding_id, slot) {
-                dtype.visit_retained(&mut local);
-            }
-        }
-        let added_bytes = local.total_bytes().saturating_sub(baseline);
-        (derived.into_iter().map(Some).collect(), added_bytes)
+        derived.into_iter().map(Some).collect()
     }
 }
 

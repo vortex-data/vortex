@@ -12,6 +12,7 @@ use std::sync::Arc;
 use itertools::Itertools;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
+use vortex_array::dtype::Nullability;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -117,13 +118,6 @@ pub(crate) fn core_layout_allocation_bytes(encoding_id: LayoutId) -> Option<usiz
     } else {
         None
     }
-}
-
-pub(crate) fn core_layout_child_dtype_is_metadata(encoding_id: LayoutId, slot: usize) -> bool {
-    slot > 0
-        && (encoding_id == Indexed.id()
-            || encoding_id == Zoned.id()
-            || encoding_id == LegacyStats.id())
 }
 
 impl<V: VTable> Layout<V> {
@@ -253,29 +247,18 @@ impl<V: VTable> Layout<V> {
                     };
                     if children.cached_child_view(child_idx).is_none() {
                         child_dtypes[child_idx] = if encoding_id == Struct.id() {
-                            Some(inner.dtype.clone())
+                            if slot == 0 {
+                                Some(DType::Bool(Nullability::NonNullable))
+                            } else {
+                                inner.dtype.as_struct_fields_opt().and_then(|fields| {
+                                    fields.field_by_index_without_caching(slot - 1)
+                                })
+                            }
                         } else {
                             V::child_dtype(self, slot).ok()
                         };
                     }
                 }
-                let child_dtype_bytes = {
-                    let mut local = RetainedSize::new();
-                    inner.dtype.visit_retained(&mut local);
-                    let baseline = local.total_bytes();
-                    for slot in 0..V::nslots(self) {
-                        let Some(child_idx) = V::slot_to_child(self, slot) else {
-                            continue;
-                        };
-                        if !core_layout_child_dtype_is_metadata(encoding_id, slot)
-                            && let Some(dtype) = child_dtypes[child_idx].as_ref()
-                        {
-                            dtype.visit_retained(&mut local);
-                        }
-                    }
-                    local.total_bytes().saturating_sub(baseline)
-                };
-                size.add_bytes(child_dtype_bytes);
                 children.visit_retained_with_dtypes(size, &child_dtypes);
             });
             V::visit_retained(&inner.data, size);

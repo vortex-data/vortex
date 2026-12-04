@@ -122,6 +122,16 @@ impl FieldDType {
         self.inner.value()
     }
 
+    fn value_without_caching(&self) -> VortexResult<DType> {
+        match &self.inner {
+            FieldDTypeInner::Owned(dtype) => Ok(dtype.clone()),
+            FieldDTypeInner::View(view, lock) => match lock.get() {
+                Some(dtype) => Ok(dtype.clone()),
+                None => DType::try_from(view.clone()),
+            },
+        }
+    }
+
     /// Returns an owned or cached dtype without parsing a lazy field.
     pub(crate) fn parsed(&self) -> Option<&DType> {
         match &self.inner {
@@ -468,6 +478,17 @@ impl StructFields {
         )
     }
 
+    /// Get a field dtype by index without populating its lazy cache.
+    pub fn field_by_index_without_caching(&self, index: usize) -> Option<DType> {
+        Some(
+            self.0
+                .dtypes
+                .get(index)?
+                .value_without_caching()
+                .vortex_expect("field DType must be valid"),
+        )
+    }
+
     /// Returns an ordered iterator over the fields.
     pub fn fields(&self) -> impl ExactSizeIterator<Item = DType> + '_ {
         self.0
@@ -716,8 +737,9 @@ mod tests {
         )]
         let id = ExtId::new("test.unknown-retained-size");
         let extension = ForeignExtDType::from_parts(id, vec![1; 4096], DType::Null)?;
+        let expected_field_dtype = DType::Extension(extension);
         let dtype = DType::struct_(
-            [("unread", DType::Extension(extension))],
+            [("unread", expected_field_dtype.clone())],
             Nullability::NonNullable,
         );
         let buffer = dtype.write_flatbuffer_bytes()?;
@@ -729,6 +751,11 @@ mod tests {
         };
         let field = &fields.0.dtypes[0];
         assert!(field.parsed().is_none());
+        assert_eq!(
+            fields.field_by_index_without_caching(0),
+            Some(expected_field_dtype.clone())
+        );
+        assert!(field.parsed().is_none());
 
         let lazy_estimate = parsed.projected_retained_bytes();
 
@@ -739,6 +766,10 @@ mod tests {
             .field_by_index(0)
             .vortex_expect("foreign extension field must deserialize");
         assert!(field.parsed().is_some());
+        assert_eq!(
+            fields.field_by_index_without_caching(0),
+            Some(expected_field_dtype)
+        );
         assert_eq!(lazy_estimate, parsed.projected_retained_bytes());
         Ok(())
     }

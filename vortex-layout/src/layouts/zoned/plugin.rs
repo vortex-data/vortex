@@ -389,6 +389,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::sync::LazyLock;
 
+    use flatbuffers::FlatBufferBuilder;
     use rstest::rstest;
     use vortex_array::aggregate_fn::AggregateFnRef;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -402,7 +403,10 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::flatbuffers::FlatBuffer;
+    use vortex_array::flatbuffers::WriteFlatBufferExt;
     use vortex_array::stats::as_stat_bitset_bytes;
+    use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_session::VortexSession;
@@ -412,12 +416,108 @@ mod tests {
     use crate::LayoutBuildContext;
     use crate::build_from_metadata;
     use crate::children::OwnedLayoutChildren;
+    use crate::flatbuffers::layout as fbl;
+    use crate::layouts::chunked::Chunked;
+    use crate::layouts::flat::Flat;
     use crate::layouts::flat::FlatLayout;
+    use crate::layouts::struct_::Struct;
     use crate::layouts::zoned::LegacyStatsLayoutEncoding;
     use crate::layouts::zoned::ZonedLayoutEncoding;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomOptions;
     use crate::layouts::zoned::schema::try_aggregate_fns_from_specs;
+    use crate::session::LayoutSession;
+
+    fn nested_struct_zoned_buffer(metadata: &[u8], chunked_root: bool) -> FlatBuffer {
+        let struct_encoding = u16::from(chunked_root);
+        let zoned_encoding = struct_encoding + 1;
+        let flat_encoding = zoned_encoding + 1;
+        let mut fbb = FlatBufferBuilder::new();
+        let data = fbl::Layout::create(
+            &mut fbb,
+            &fbl::LayoutArgs {
+                encoding: flat_encoding,
+                row_count: 3,
+                metadata: None,
+                children: None,
+                segments: None,
+            },
+        );
+        let zones = fbl::Layout::create(
+            &mut fbb,
+            &fbl::LayoutArgs {
+                encoding: flat_encoding,
+                row_count: 1,
+                metadata: None,
+                children: None,
+                segments: None,
+            },
+        );
+        let zoned_children = fbb.create_vector(&[data, zones]);
+        let metadata = fbb.create_vector(metadata);
+        let zoned = fbl::Layout::create(
+            &mut fbb,
+            &fbl::LayoutArgs {
+                encoding: zoned_encoding,
+                row_count: 3,
+                metadata: Some(metadata),
+                children: Some(zoned_children),
+                segments: None,
+            },
+        );
+        let struct_children = fbb.create_vector(&[zoned]);
+        let struct_layout = fbl::Layout::create(
+            &mut fbb,
+            &fbl::LayoutArgs {
+                encoding: struct_encoding,
+                row_count: 3,
+                metadata: None,
+                children: Some(struct_children),
+                segments: None,
+            },
+        );
+        let root = if chunked_root {
+            let children = fbb.create_vector(&[struct_layout]);
+            fbl::Layout::create(
+                &mut fbb,
+                &fbl::LayoutArgs {
+                    encoding: 0,
+                    row_count: 3,
+                    metadata: None,
+                    children: Some(children),
+                    segments: None,
+                },
+            )
+        } else {
+            struct_layout
+        };
+        fbb.finish_minimal(root);
+        let (bytes, start) = fbb.collapse();
+        FlatBuffer::align_from(ByteBuffer::from(bytes).slice(start..))
+    }
+
+    fn retained_nested_layout(
+        buffer: FlatBuffer,
+        dtype: &DType,
+        layout_ids: Vec<LayoutId>,
+        session: &VortexSession,
+    ) -> VortexResult<(usize, usize)> {
+        let buffer_bytes = {
+            let mut buffer_size = RetainedSize::new();
+            buffer_size.visit_buffer(buffer.as_ref());
+            buffer_size.total_bytes()
+        };
+        let root = crate::layout_from_flatbuffer(
+            buffer,
+            dtype,
+            &ReadContext::new(layout_ids),
+            &ReadContext::new([]),
+            session,
+        )?;
+        let mut retained_size = RetainedSize::new();
+        crate::visit_layout_retained(&root, &mut retained_size);
+        Ok((retained_size.total_bytes(), buffer_bytes))
+    }
     use crate::layouts::zoned::schema::unknown_aggregate_spec;
     use crate::segments::SegmentId;
 
@@ -514,6 +614,76 @@ mod tests {
             LegacyStatsMetadata::projected_state_bytes(&legacy, &dtype),
             expected.total_bytes()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_struct_field_projects_nested_zoned_metadata() -> VortexResult<()> {
+        let field_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let dtype = DType::struct_([("value", field_dtype.clone())], Nullability::NonNullable);
+        let session = VortexSession::empty()
+            .with::<LayoutSession>()
+            .with::<AggregateFnSession>();
+        let dtype_buffer = dtype.write_flatbuffer_bytes()?;
+        let lazy_dtype = DType::from_flatbuffer(dtype_buffer, &session)?;
+
+        let empty_metadata = ZonedMetadata {
+            zone_len: 3,
+            aggregate_specs: Arc::new([]),
+        }
+        .serialize();
+        let aggregate_fn = BoundedMax.bind(BoundedMaxOptions {
+            max_bytes: NonZeroUsize::new(8).unwrap(),
+        });
+        let metadata = ZonedMetadata {
+            zone_len: 3,
+            aggregate_specs: Arc::new([aggregate_fn.serialize_proto()?]),
+        }
+        .serialize();
+        let expected_state_bytes =
+            ZonedMetadata::projected_state_bytes(&metadata, &field_dtype, &session).saturating_sub(
+                ZonedMetadata::projected_state_bytes(&empty_metadata, &field_dtype, &session),
+            );
+        let wrong_state_bytes =
+            ZonedMetadata::projected_state_bytes(&metadata, &lazy_dtype, &session).saturating_sub(
+                ZonedMetadata::projected_state_bytes(&empty_metadata, &lazy_dtype, &session),
+            );
+        assert_ne!(expected_state_bytes, wrong_state_bytes);
+
+        for (chunked_root, layout_ids) in [
+            (
+                false,
+                vec![VTable::id(&Struct), VTable::id(&Zoned), VTable::id(&Flat)],
+            ),
+            (
+                true,
+                vec![
+                    VTable::id(&Chunked),
+                    VTable::id(&Struct),
+                    VTable::id(&Zoned),
+                    VTable::id(&Flat),
+                ],
+            ),
+        ] {
+            let (empty_total, empty_buffer) = retained_nested_layout(
+                nested_struct_zoned_buffer(&empty_metadata, chunked_root),
+                &lazy_dtype,
+                layout_ids.clone(),
+                &session,
+            )?;
+            let (total, buffer) = retained_nested_layout(
+                nested_struct_zoned_buffer(&metadata, chunked_root),
+                &lazy_dtype,
+                layout_ids,
+                &session,
+            )?;
+            assert_eq!(
+                total.saturating_sub(empty_total),
+                buffer
+                    .saturating_sub(empty_buffer)
+                    .saturating_add(expected_state_bytes)
+            );
+        }
         Ok(())
     }
 
