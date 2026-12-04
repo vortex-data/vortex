@@ -21,6 +21,7 @@ arrays = [
 layouts = []
 dtypes = [
     "vortex.duration",
+    "vortex.enum",
 ]
 aggregates = []
 
@@ -36,5 +37,6 @@ arrays = [
 layouts = []
 dtypes = [
     "vortex.duration",
+    "vortex.enum",
 ]
 aggregates = []
