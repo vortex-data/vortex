@@ -35,37 +35,41 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::i256;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::FloatOrder;
+use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
 use vortex_expr::bound;
 use vortex_expr::col;
 use vortex_expr::get_item;
 use vortex_expr::lit;
+use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::root;
 use vortex_session::VortexSession;
 
+use super::InList;
 use super::ListContains;
-use super::ListContainsOptions;
+use super::MembershipOptions;
 use super::PreparedSet;
 use super::PreparedSetData;
 use super::process_matches;
 use crate::expr::in_list;
+use crate::expr::in_list_with_mode;
 use crate::expr::list_contains;
-use crate::expr::list_contains_opts;
+use crate::expr::list_contains_with_mode;
 use crate::tests::draw_len;
 use crate::tests::draw_nullability;
 use crate::tests::slice_with_padding;
@@ -77,10 +81,16 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     session
 });
 
-const SQL: ListContainsOptions = ListContainsOptions {
-    sql_null_semantics: true,
-    compare_mode: CompareMode::TOTAL_ORDER,
-};
+const DEFAULT: MembershipOptions = MembershipOptions::list_contains(CompareMode::TOTAL_ORDER);
+const SQL: MembershipOptions = MembershipOptions::in_list(CompareMode::TOTAL_ORDER);
+
+fn membership_expr(list: Expression, needle: Expression, options: MembershipOptions) -> Expression {
+    if options.sql_null_semantics {
+        in_list_with_mode(needle, list, options.compare_mode)
+    } else {
+        list_contains_with_mode(list, needle, options.compare_mode)
+    }
+}
 const ZEROS_EQUAL: CompareMode = CompareMode::new(FloatOrder::ZerosEqual);
 const CANONICAL: CompareMode = CompareMode::new(FloatOrder::Canonical);
 const IEEE754: CompareMode = CompareMode::new(FloatOrder::Ieee754);
@@ -169,7 +179,7 @@ fn expected_result_nullability(
 fn eval_row_oracle(
     list: Option<&[Option<OracleVal>]>,
     needle: Option<&OracleVal>,
-    options: ListContainsOptions,
+    options: MembershipOptions,
 ) -> Option<bool> {
     let elements = list?;
     let Some(needle) = needle else {
@@ -732,7 +742,7 @@ fn check_variable_haystack_oracle(tc: &TestCase) -> VortexResult<()> {
     let elem_nullability = draw_nullability(tc);
     let list_nullability = draw_nullability(tc);
     let needle_nullability = draw_nullability(tc);
-    let options = ListContainsOptions {
+    let options = MembershipOptions {
         sql_null_semantics: tc.draw(gs::booleans()),
         compare_mode: tc.draw(gs::sampled_from(&ALL_COMPARE_MODES)),
     };
@@ -769,8 +779,9 @@ fn check_variable_haystack_oracle(tc: &TestCase) -> VortexResult<()> {
         .collect();
     let expected = oracle_bool_array(&expected_rows, expected_nullability);
 
-    let unopt =
-        ListContains::try_new_opts(list_arr.clone(), needle_arr.clone(), options)?.into_array();
+    let unopt = options
+        .try_new_array(list_arr.clone(), needle_arr.clone())?
+        .into_array();
     let opt = unopt.clone().optimize_ctx(&SESSION)?;
 
     assert_result_and_probes(tc, &unopt, &expected, &mut ctx)?;
@@ -819,7 +830,7 @@ fn check_prepared_set_oracle(tc: &TestCase) -> VortexResult<()> {
     let elem_nullability = draw_nullability(tc);
     let list_nullability = draw_nullability(tc);
     let needle_nullability = draw_nullability(tc);
-    let options = ListContainsOptions {
+    let options = MembershipOptions {
         sql_null_semantics: tc.draw(gs::booleans()),
         compare_mode: tc.draw(gs::sampled_from(&ALL_COMPARE_MODES)),
     };
@@ -872,13 +883,14 @@ fn check_prepared_set_oracle(tc: &TestCase) -> VortexResult<()> {
     let expected = oracle_bool_array(&expected_rows, result_nullability);
 
     // 1. Expression path (unoptimized + optimized with PreparedSet fixed-point & batch reuse).
-    let expr = list_contains_opts(lit(list_scalar.clone()), root(), options);
+    let expr = membership_expr(lit(list_scalar.clone()), root(), options);
     assert_result_and_probes(tc, &needles.clone().apply(&expr)?, &expected, &mut ctx)?;
 
     let bound = expr.bind(needles.dtype())?.optimize()?;
+    let list_idx = usize::from(options.sql_null_semantics);
     assert_eq!(
         bound
-            .child(0)
+            .child(list_idx)
             .as_opt::<PreparedSet>()
             .map(PreparedSetData::list),
         Some(&list_scalar)
@@ -923,13 +935,13 @@ fn check_prepared_set_oracle(tc: &TestCase) -> VortexResult<()> {
     }
 
     // 3. Array-level optimize_ctx path (Chunked / Dict / RunEnd reduce rules).
-    let array_opt = ListContains::try_new_opts(
-        ConstantArray::new(list_scalar, actual_len).into_array(),
-        needles,
-        options,
-    )?
-    .into_array()
-    .optimize_ctx(&SESSION)?;
+    let array_opt = options
+        .try_new_array(
+            ConstantArray::new(list_scalar, actual_len).into_array(),
+            needles,
+        )?
+        .into_array()
+        .optimize_ctx(&SESSION)?;
     assert_result_and_probes(tc, &array_opt, &expected, &mut ctx)?;
     Ok(())
 }
@@ -1017,9 +1029,9 @@ fn test_decimal_haystack_all_storage_widths(
     let set = PreparedSetData::try_new(Scalar::list(dtype, elements, Nullability::NonNullable))?;
     let needles =
         DecimalArray::from_option_iter([Some(-2i8), Some(0), Some(1), None], decimal).into_array();
-    let options = ListContainsOptions {
+    let options = MembershipOptions {
         sql_null_semantics,
-        ..Default::default()
+        compare_mode: CompareMode::TOTAL_ORDER,
     };
     let non_match = (!sql_null_semantics).then_some(false);
     assert_arrays_eq!(
@@ -1065,7 +1077,7 @@ fn test_decimal_wide_values_low_64_bit_collision(
     .into_array();
     let set = PreparedSetData::try_new(list)?;
     assert_arrays_eq!(
-        set.contains(&needles, &ListContainsOptions::default(), &mut ctx)?,
+        set.contains(&needles, &DEFAULT, &mut ctx)?,
         BoolArray::from_iter([
             Some(true),
             Some(true),
@@ -1110,6 +1122,12 @@ fn test_display_and_strictness() {
     let empty = i32_set(vec![]);
     let default = list_contains(lit(empty.clone()), root());
     let sql = in_list(root(), lit(empty));
+    assert!(default.is::<ListContains>());
+    assert!(sql.is::<InList>());
+    assert_eq!(
+        in_list(lit(42), root()).to_string(),
+        "vortex.in_list(42i32, $)"
+    );
     assert!(
         !default
             .as_scalar()
@@ -1119,32 +1137,53 @@ fn test_display_and_strictness() {
 }
 
 #[test]
-fn test_options_serde_roundtrip_and_legacy_formats() -> VortexResult<()> {
-    for options in [
-        ListContainsOptions::default(),
-        SQL,
-        ListContainsOptions {
-            sql_null_semantics: true,
-            compare_mode: IEEE754,
-        },
-    ] {
-        let bytes = ListContains
-            .serialize(&options)?
-            .ok_or_else(|| vortex_err!("list contains options serialize"))?;
-        assert_eq!(ListContains.deserialize(&bytes, &SESSION)?, options);
-    }
+fn test_membership_supports_comparable_elements() {
+    let element = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let list = DType::List(Arc::new(element.clone()), Nullability::NonNullable);
+    let variant = DType::Variant(Nullability::NonNullable);
+    let variant_list = DType::List(Arc::new(variant.clone()), Nullability::NonNullable);
 
-    assert_eq!(
-        ListContains.deserialize(&[], &SESSION)?,
-        ListContainsOptions::default()
+    assert!(SESSION.kernels().supports(
+        &ListContains.bind(CompareMode::TOTAL_ORDER),
+        &[list.clone(), element.clone()],
+    ));
+    assert!(
+        SESSION
+            .kernels()
+            .supports(&InList.bind(CompareMode::TOTAL_ORDER), &[element, list],)
     );
+    assert!(!SESSION.kernels().supports(
+        &ListContains.bind(CompareMode::TOTAL_ORDER),
+        &[variant_list.clone(), variant.clone()],
+    ));
+    assert!(!SESSION.kernels().supports(
+        &InList.bind(CompareMode::TOTAL_ORDER),
+        &[variant, variant_list],
+    ));
+}
 
-    let no_mode = pb::ListContainsOpts {
-        sql_null_semantics: true,
-        compare_mode: None,
+#[test]
+fn test_options_serde_roundtrip() -> VortexResult<()> {
+    let list = lit(vec![1.0f64]);
+    let contains = list_contains(list.clone(), root());
+    let sql_total_order = in_list(root(), list.clone());
+    let sql_ieee = in_list_with_mode(root(), list, IEEE754);
+
+    for expr in [&contains, &sql_total_order, &sql_ieee] {
+        let proto = expr.serialize_proto()?;
+        assert_eq!(&Expression::from_proto(&proto, &SESSION)?, expr);
     }
-    .encode_to_vec();
-    assert_eq!(ListContains.deserialize(&no_mode, &SESSION)?, SQL);
+
+    Ok(())
+}
+
+#[cfg_attr(miri, ignore)]
+#[test]
+fn test_in_list_wire_metadata() -> VortexResult<()> {
+    let expr = in_list_with_mode(root(), lit(vec![1.0f64]), IEEE754);
+    let proto = expr.serialize_proto()?;
+    assert_eq!(proto.id, "vortex.in_list");
+    check_metadata("in_list.metadata", proto.metadata());
     Ok(())
 }
 
@@ -1157,21 +1196,23 @@ fn test_options_serde_roundtrip_and_legacy_formats() -> VortexResult<()> {
 fn test_deserialize_rejects_invalid_mode(
     #[case] orders: Vec<pb::compare_mode::TypeOrder>,
     #[case] message: &str,
-) {
-    let bytes = pb::ListContainsOpts {
-        sql_null_semantics: false,
-        compare_mode: Some(pb::CompareMode { orders }),
+) -> VortexResult<()> {
+    let metadata = pb::CompareMode { orders }.encode_to_vec();
+    for expr in [list_contains(root(), lit(42)), in_list(lit(42), root())] {
+        let mut proto = expr.serialize_proto()?;
+        proto.metadata = Some(metadata.clone());
+        let error = Expression::from_proto(&proto, &SESSION).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
     }
-    .encode_to_vec();
-    let error = ListContains.deserialize(&bytes, &SESSION).unwrap_err();
-    assert!(error.to_string().contains(message), "{error}");
+
+    Ok(())
 }
 
 #[rstest]
 #[case::non_list_arg0(
     DType::Primitive(PType::I32, Nullability::NonNullable),
     DType::Primitive(PType::I32, Nullability::NonNullable),
-    "First argument to ListContains must be a List"
+    "Expected a List for the membership check"
 )]
 #[case::fixed_size_list_arg0(
     DType::FixedSizeList(
@@ -1180,7 +1221,7 @@ fn test_deserialize_rejects_invalid_mode(
         Nullability::NonNullable
     ),
     DType::Primitive(PType::I32, Nullability::NonNullable),
-    "First argument to ListContains must be a List"
+    "Expected a List for the membership check"
 )]
 #[case::mismatched_needle(
     DType::List(
@@ -1194,11 +1235,18 @@ fn test_return_dtype_error_guards(
     #[case] list_dtype: DType,
     #[case] needle_dtype: DType,
     #[case] expected_msg: &str,
-    #[values(ListContainsOptions::default(), SQL)] options: ListContainsOptions,
+    #[values(DEFAULT, SQL)] options: MembershipOptions,
 ) {
-    let err = ListContains
-        .return_dtype(&options, &[list_dtype, needle_dtype])
-        .unwrap_err();
+    let err = if options.sql_null_semantics {
+        InList
+            .bind(options.compare_mode)
+            .return_dtype(&[needle_dtype, list_dtype])
+    } else {
+        ListContains
+            .bind(options.compare_mode)
+            .return_dtype(&[list_dtype, needle_dtype])
+    }
+    .unwrap_err();
     assert!(err.to_string().contains(expected_msg), "{err}");
 }
 
@@ -1252,10 +1300,10 @@ fn test_validity_reduction_and_null_list_optimization() -> VortexResult<()> {
 }
 
 #[rstest]
-#[case::default(ListContainsOptions::default(), Some(false))]
+#[case::default(DEFAULT, Some(false))]
 #[case::sql(SQL, None)]
 fn test_constant_needle_in_constant_set_folds(
-    #[case] options: ListContainsOptions,
+    #[case] options: MembershipOptions,
     #[case] expected: Option<bool>,
 ) -> VortexResult<()> {
     let set = i32_set(vec![Some(2), None]);
@@ -1265,18 +1313,18 @@ fn test_constant_needle_in_constant_set_folds(
         None => Scalar::null(DType::Bool(Nullability::Nullable)),
     };
 
-    let expr = list_contains_opts(lit(set.clone()), lit(needle.clone()), options)
+    let expr = membership_expr(lit(set.clone()), lit(needle.clone()), options)
         .bind(&DType::Primitive(PType::I32, Nullability::Nullable))?
         .optimize()?;
     assert_eq!(expr.as_opt::<Literal>(), Some(&expected));
 
-    let array = ListContains::try_new_opts(
-        ConstantArray::new(set, 3).into_array(),
-        ConstantArray::new(needle, 3).into_array(),
-        options,
-    )?
-    .into_array()
-    .optimize_ctx(&SESSION)?;
+    let array = options
+        .try_new_array(
+            ConstantArray::new(set, 3).into_array(),
+            ConstantArray::new(needle, 3).into_array(),
+        )?
+        .into_array()
+        .optimize_ctx(&SESSION)?;
     assert_eq!(array.as_constant(), Some(&expected));
     Ok(())
 }
@@ -1346,13 +1394,8 @@ fn test_constant_float_needle_overlapping_list_view(
     )?
     .into_array();
     let needle = ConstantArray::new(-0.0f64, n as usize).into_array();
-    let options = ListContainsOptions {
-        sql_null_semantics: true,
-        compare_mode: mode,
-    };
-
     assert_arrays_eq!(
-        ListContains::try_new_opts(lists, needle, options)?.into_array(),
+        InList::try_new_with_mode(needle, lists, mode)?.into_array(),
         BoolArray::from_iter(vec![expected; n as usize]),
         &mut ctx
     );
@@ -1360,10 +1403,10 @@ fn test_constant_float_needle_overlapping_list_view(
 }
 
 #[rstest]
-#[case::default(ListContainsOptions::default(), Some(false))]
+#[case::default(DEFAULT, Some(false))]
 #[case::sql(SQL, None)]
 fn test_constant_needle_ignores_null_value_bits(
-    #[case] options: ListContainsOptions,
+    #[case] options: MembershipOptions,
     #[case] null_element_result: Option<bool>,
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
@@ -1380,7 +1423,7 @@ fn test_constant_needle_ignores_null_value_bits(
     )?
     .into_array();
     assert_arrays_eq!(
-        lists.apply(&list_contains_opts(root(), lit(7i32), options))?,
+        lists.apply(&membership_expr(root(), lit(7i32), options))?,
         BoolArray::from_iter([null_element_result, Some(true), Some(false), Some(false)]),
         &mut ctx
     );

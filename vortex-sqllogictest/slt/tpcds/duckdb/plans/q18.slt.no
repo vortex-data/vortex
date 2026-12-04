@@ -525,7 +525,7 @@ logical_opt [
                                                                                                 "name": "READ_VORTEX",
                                                                                                 "children": [],
                                                                                                 "extra_info": {
-                                                                                                    "Filters": "vortex.list.contains([\"IN\", \"MS\", \"ND\", \"NM\", \"OK\", \"VA\"], $.ca_state, opts=sql_null_semantics)",
+                                                                                                    "Filters": "vortex.in_list($.ca_state, [\"IN\", \"MS\", \"ND\", \"NM\", \"OK\", \"VA\"])",
                                                                                                     "Function": "Vortex Scan",
                                                                                                     "Estimated Cardinality": "1000"
                                                                                                 }
@@ -534,7 +534,7 @@ logical_opt [
                                                                                                 "name": "READ_VORTEX",
                                                                                                 "children": [],
                                                                                                 "extra_info": {
-                                                                                                    "Filters": "vortex.list.contains([1i32, 2i32, 6i32, 8i32, 9i32, 12i32], $.c_birth_month, opts=sql_null_semantics)",
+                                                                                                    "Filters": "vortex.in_list($.c_birth_month, [1i32, 2i32, 6i32, 8i32, 9i32, 12i32])",
                                                                                                     "Function": "Vortex Scan",
                                                                                                     "Estimated Cardinality": "2000"
                                                                                                 }
@@ -1185,7 +1185,7 @@ physical_plan [
                                                                                         "children": [],
                                                                                         "extra_info": {
                                                                                             "Function": "Vortex Scan",
-                                                                                            "Filters": "vortex.list.contains([\"IN\", \"MS\", \"ND\", \"NM\", \"OK\", \"VA\"], $.ca_state, opts=sql_null_semantics)",
+                                                                                            "Filters": "vortex.in_list($.ca_state, [\"IN\", \"MS\", \"ND\", \"NM\", \"OK\", \"VA\"])",
                                                                                             "Projections": [
                                                                                                 "ca_address_sk",
                                                                                                 "ca_county",
@@ -1200,7 +1200,7 @@ physical_plan [
                                                                                         "children": [],
                                                                                         "extra_info": {
                                                                                             "Function": "Vortex Scan",
-                                                                                            "Filters": "vortex.list.contains([1i32, 2i32, 6i32, 8i32, 9i32, 12i32], $.c_birth_month, opts=sql_null_semantics)",
+                                                                                            "Filters": "vortex.in_list($.c_birth_month, [1i32, 2i32, 6i32, 8i32, 9i32, 12i32])",
                                                                                             "Projections": [
                                                                                                 "c_customer_sk",
                                                                                                 "c_current_cdemo_sk",

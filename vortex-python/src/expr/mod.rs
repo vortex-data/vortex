@@ -23,7 +23,6 @@ use vortex::extension::datetime::TemporalRounding;
 use vortex::extension::datetime::TimeUnit;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
-use vortex::functions::list_contains::ListContainsOptions;
 use vortex::functions::merge::DuplicateHandling;
 use vortex::functions::variant_get::VariantPath;
 use vortex::functions::variant_get::VariantPathElement;
@@ -1186,8 +1185,10 @@ pub fn merge(exprs: &Bound<'_, PyAny>, duplicate_handling: &str) -> PyResult<PyE
 /// value : :class:`Any`
 ///     The value to search for.
 /// sql_null_semantics : :class:`bool`
-///     If ``True``, a non-match against a list containing null produces null, and a null value
-///     produces null even against an empty list. Defaults to ``False``.
+///     If ``True``, use SQL null rules, as :func:`.in_list` does. A non-match against a list
+///     containing null produces null, and a null value produces null even against an empty list.
+///     With the default ``float_order``, the result is the same expression as :func:`.in_list`.
+///     Defaults to ``False``.
 /// float_order : :class:`str`
 ///     How the value and the elements compare floats, as for :func:`.compare`.
 ///
@@ -1208,16 +1209,13 @@ pub fn list_contains(
     sql_null_semantics: bool,
     float_order: &str,
 ) -> PyResult<PyExpr> {
-    Ok(PyExpr {
-        inner: expr::list_contains_opts(
-            child.into_inner(),
-            value.into_inner(),
-            ListContainsOptions {
-                sql_null_semantics,
-                compare_mode: compare_mode(float_order)?,
-            },
-        ),
-    })
+    let mode = compare_mode(float_order)?;
+    let inner = if sql_null_semantics {
+        expr::in_list_with_mode(value.into_inner(), child.into_inner(), mode)
+    } else {
+        expr::list_contains_with_mode(child.into_inner(), value.into_inner(), mode)
+    };
+    Ok(PyExpr { inner })
 }
 
 /// SQL ``value IN (list)`` with SQL null semantics.
