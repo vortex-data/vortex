@@ -66,11 +66,13 @@ impl Default for CompressionSession {
             &integer::ZigZagScheme,
             &integer::BITPACKING_V1,
             &integer::SparseScheme,
+            // NOTE: Delta runs its fast Pass-2 callback before IntDictScheme so monotone
+            // columns raise `best_so_far` before dictionary probing and pre-trials run.
+            &DELTA_SCHEME,
             &integer::IntDictScheme,
             &integer::RunEndScheme,
             &integer::SequenceScheme,
             &integer::IntRLEScheme,
-            &DELTA_SCHEME,
             #[cfg(feature = "pco")]
             &integer::PcoScheme,
             ////////////////////////////////////////////////////////////////////////////////////

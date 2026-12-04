@@ -13,15 +13,20 @@ mod structural;
 use std::sync::Arc;
 
 pub(crate) use cascade::TrialOutput;
+pub(crate) use cascade::TrialOutputs;
 pub(crate) use cascade::exact_uncompressed_size;
 pub(crate) use sample::estimate_compression_ratio_with_sampling;
 pub use sample::sample_aligned_chunks;
 pub(crate) use sample::sample_slices;
 pub(crate) use structural::leaf_validity_slot;
+use vortex_array::ArrayRef;
+use vortex_array::arrays::Masked;
+use vortex_array::arrays::masked::MaskedArraySlotsExt;
 
 use crate::builtins::IntDictScheme;
 use crate::scheme::ChildPolicy;
 use crate::scheme::ChildSelection;
+use crate::scheme::CompressorContext;
 use crate::scheme::DescendantExclusion;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
@@ -70,6 +75,9 @@ pub struct CascadingCompressor {
 
     /// Compresses the storage children of Variant arrays in place of this compressor, if set.
     variant_storage: Option<Arc<CascadingCompressor>>,
+
+    /// Whether an integer entropy-coding scheme (such as `vortex.int.pco`) is enabled in `schemes`.
+    has_int_entropy_scheme: bool,
 }
 
 impl CascadingCompressor {
@@ -83,6 +91,7 @@ impl CascadingCompressor {
             excluded: IntDictScheme.id(),
             children: ChildSelection::One(structural::root_list_children::OFFSETS),
         }];
+        let has_int_entropy_scheme = schemes.iter().any(|s| s.is_int_entropy_coder());
 
         Self {
             schemes,
@@ -91,7 +100,89 @@ impl CascadingCompressor {
             allow_constant: true,
             allow_masked: true,
             variant_storage: None,
+            has_int_entropy_scheme,
         }
+    }
+
+    /// Returns whether `schemes` includes an integer entropy coder (such as `vortex.int.pco`).
+    pub(crate) fn has_int_entropy_scheme(&self) -> bool {
+        self.has_int_entropy_scheme
+    }
+
+    /// Returns whether `array` (unwrapping `Masked`) is directly encoded by a registered integer
+    /// entropy coder (`Scheme::is_int_entropy_coder`).
+    pub(crate) fn is_int_entropy_encoded(&self, array: &ArrayRef) -> bool {
+        let inner = match array.as_opt::<Masked>() {
+            Some(masked) => masked.child(),
+            None => array,
+        };
+        let id = inner.encoding_id();
+        self.schemes
+            .iter()
+            .any(|s| s.is_int_entropy_coder() && s.produced_encodings().contains(&id))
+    }
+
+    /// Returns whether `array` (unwrapping `Masked`) is directly encoded by a registered
+    /// run-encoding scheme (`Scheme::is_run_encoding`).
+    pub(crate) fn is_run_encoded(&self, array: &ArrayRef) -> bool {
+        let inner = match array.as_opt::<Masked>() {
+            Some(masked) => masked.child(),
+            None => array,
+        };
+        let id = inner.encoding_id();
+        self.schemes
+            .iter()
+            .any(|s| s.is_run_encoding() && s.produced_encodings().contains(&id))
+    }
+
+    /// Returns whether an eligible peer scheme in `compress_ctx` is a run-encoding scheme
+    /// (`Scheme::is_run_encoding`) that directly produces `array`'s encoding (unwrapping `Masked`).
+    pub(crate) fn has_matching_peer_run_encoding(
+        &self,
+        array: &ArrayRef,
+        compress_ctx: &CompressorContext,
+    ) -> bool {
+        let inner = match array.as_opt::<Masked>() {
+            Some(masked) => masked.child(),
+            None => array,
+        };
+        let id = inner.encoding_id();
+        self.schemes.iter().any(|s| {
+            s.is_run_encoding()
+                && compress_ctx.has_peer_scheme(s.id())
+                && s.produced_encodings().contains(&id)
+        })
+    }
+
+    /// Sums fixed-overhead bytes reported by registered schemes' [`Scheme::fixed_nbytes`] hooks
+    /// across `array`'s tree, returning `(raw_fixed_bytes, scaled_fixed_bytes)` for
+    /// `full_valid_rows`.
+    pub(crate) fn scaled_tree_fixed_nbytes(
+        &self,
+        array: &ArrayRef,
+        full_valid_rows: usize,
+    ) -> (u64, f64) {
+        let mut raw_fixed = 0u64;
+        let mut scaled_fixed = 0.0f64;
+        for node in array.depth_first_traversal() {
+            let node_id = node.encoding_id();
+            for scheme in &self.schemes {
+                if !scheme.produced_encodings().contains(&node_id) {
+                    continue;
+                }
+                let fixed = scheme.fixed_nbytes(&node);
+                if fixed > 0 {
+                    raw_fixed = raw_fixed.saturating_add(fixed);
+                    let chunks = scheme
+                        .fixed_nbytes_chunk_rows()
+                        .map_or(1, |chunk_rows| full_valid_rows.div_ceil(chunk_rows).max(1))
+                        as f64;
+                    scaled_fixed += (fixed as f64) * chunks;
+                    break;
+                }
+            }
+        }
+        (raw_fixed, scaled_fixed)
     }
 
     /// Sets a policy that decides, child by child, whether to compress what schemes register,

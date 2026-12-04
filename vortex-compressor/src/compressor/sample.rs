@@ -58,13 +58,14 @@ pub(crate) fn sample(input: &ArrayRef, sample_size: u32, sample_count: u32) -> A
     unsafe { ChunkedArray::new_unchecked(chunks, input.dtype().clone()) }.into_array()
 }
 
-/// Samples `chunk_count` whole chunks of `chunk_len` rows that start at multiples of
-/// `chunk_len`, one from each of `chunk_count` equal partitions of the array's full chunks.
+/// Samples `chunk_count` whole chunks of `chunk_len` rows that start at multiples of `chunk_len`,
+/// taking the midpoint chunk of each of `chunk_count` equal strata across the array's full chunks.
 ///
 /// Use this instead of the default compression sample for schemes that encode each chunk
 /// independently, such as the FastLanes encodings with `chunk_len = 1024`. The default sample
 /// joins short runs from across the array, so a chunk of it mixes rows that were never adjacent;
-/// an aligned chunk here holds exactly the rows the scheme would encode together.
+/// an aligned chunk here holds exactly the rows the scheme would encode together, and centered
+/// strata represent head, middle, and tail regimes without endpoint distortion.
 ///
 /// Returns `None` when the array has no more than `chunk_count` full chunks, in which case the
 /// caller should use the whole array. The trailing partial chunk is never sampled. Sampling is
@@ -89,8 +90,8 @@ pub fn sample_aligned_chunks(
     Some(unsafe { ChunkedArray::new_unchecked(chunks, input.dtype().clone()) }.into_array())
 }
 
-/// Returns the deterministic ranges [`sample_aligned_chunks`] slices, or `None` when the array
-/// has no more than `chunk_count` full chunks.
+/// Returns the deterministic centered-stratum ranges [`sample_aligned_chunks`] slices, or `None`
+/// when the array has no more than `chunk_count` full chunks.
 fn aligned_chunk_slices(
     length: usize,
     chunk_len: usize,
@@ -104,12 +105,14 @@ fn aligned_chunk_slices(
         return None;
     }
 
-    let mut rng = StdRng::seed_from_u64(SAMPLE_SEED);
+    let count = chunk_count as usize;
     Some(
-        partition_indices(full_chunks, chunk_count)
-            .into_iter()
-            .map(|(start, stop)| {
-                let chunk = rng.random_range(start..stop);
+        (0..count)
+            .map(|i| {
+                let chunk = usize::try_from(
+                    ((2 * i + 1) as u128 * full_chunks as u128) / (2 * count) as u128,
+                )
+                .vortex_expect("chunk index fits in usize");
                 (chunk * chunk_len, (chunk + 1) * chunk_len)
             })
             .collect(),
@@ -502,13 +505,34 @@ mod tests {
     #[test]
     fn aligned_chunk_slices_are_whole_aligned_and_spread() {
         let slices = aligned_chunk_slices(100 * 1024 + 7, 1024, 4).unwrap();
-        assert_eq!(slices.len(), 4);
+        assert_eq!(
+            slices,
+            vec![
+                (12 * 1024, 13 * 1024),
+                (37 * 1024, 38 * 1024),
+                (62 * 1024, 63 * 1024),
+                (87 * 1024, 88 * 1024),
+            ]
+        );
         for (i, &(start, end)) in slices.iter().enumerate() {
             assert_eq!(start % 1024, 0);
             assert_eq!(end - start, 1024);
             // One chunk from each quarter of the 100 full chunks; the partial tail is excluded.
             assert!((i * 25 * 1024..(i + 1) * 25 * 1024).contains(&start));
         }
+
+        // On 20,000 rows (19 full chunks), centered strata hit chunk 16 (rows 16,384..17,408)
+        // so tail-heavy regimes after row 16,000 are represented without endpoint distortion.
+        let tail_slices = aligned_chunk_slices(20_000, 1024, 4).unwrap();
+        assert_eq!(
+            tail_slices,
+            vec![
+                (2 * 1024, 3 * 1024),
+                (7 * 1024, 8 * 1024),
+                (11 * 1024, 12 * 1024),
+                (16 * 1024, 17 * 1024),
+            ]
+        );
     }
 
     #[test]

@@ -90,6 +90,10 @@ impl Scheme for BoolRunEndScheme {
         vec![RunEnd.id()]
     }
 
+    fn is_run_encoding(&self) -> bool {
+        true
+    }
+
     /// Children: ends=0.
     fn num_children(&self) -> usize {
         1

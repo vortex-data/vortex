@@ -4,12 +4,17 @@
 //! Compression context for recursive compression.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::LazyLock;
 
 use vortex_error::VortexExpect;
 
 use crate::compressor::ROOT_SCHEME_ID;
 use crate::scheme::SchemeId;
 use crate::stats::GenerateStatsOptions;
+
+/// Shared empty slice for contexts without peer scheme metadata.
+static EMPTY_PEER_SCHEMES: LazyLock<Arc<[SchemeId]>> = LazyLock::new(|| Arc::from([]));
 
 // TODO(connor): Why is this 3??? This doesn't seem smart or adaptive.
 /// Maximum cascade depth for compression.
@@ -23,6 +28,10 @@ pub const MAX_CASCADE: usize = 3;
 pub struct CompressorContext {
     /// Whether we're compressing a sample (for ratio estimation).
     is_sample: bool,
+
+    /// Whether we're encoding a runner-up scheme to verify a winning trial output, which disables
+    /// nested runner-up verification to prevent recursive amplification.
+    in_runner_up_check: bool,
 
     /// Remaining cascade depth allowed.
     allowed_cascading: usize,
@@ -38,6 +47,9 @@ pub struct CompressorContext {
     /// [`descendant_exclusions`]: crate::scheme::Scheme::descendant_exclusions
     /// [`ancestor_exclusions`]: crate::scheme::Scheme::ancestor_exclusions
     cascade_history: Vec<(SchemeId, usize)>,
+
+    /// Eligible peer schemes at the current compression site.
+    peer_schemes: Arc<[SchemeId]>,
 }
 
 impl CompressorContext {
@@ -47,9 +59,11 @@ impl CompressorContext {
     pub(crate) fn new() -> Self {
         Self {
             is_sample: false,
+            in_runner_up_check: false,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
+            peer_schemes: Arc::clone(&EMPTY_PEER_SCHEMES),
         }
     }
 }
@@ -58,6 +72,11 @@ impl CompressorContext {
     /// Whether this context is for sample compression (ratio estimation).
     pub fn is_sample(&self) -> bool {
         self.is_sample
+    }
+
+    /// Whether this context is inside a runner-up verification encode.
+    pub(crate) fn in_runner_up_check(&self) -> bool {
+        self.in_runner_up_check
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -94,9 +113,20 @@ impl CompressorContext {
         self
     }
 
+    /// Returns whether `scheme_id` is an eligible peer scheme at the current compression site.
+    pub fn has_peer_scheme(&self, scheme_id: SchemeId) -> bool {
+        self.peer_schemes.contains(&scheme_id)
+    }
+
     /// Returns a context with the given stats options.
     pub(crate) fn with_merged_stats_options(mut self, opts: GenerateStatsOptions) -> Self {
         self.merged_stats_options = opts;
+        self
+    }
+
+    /// Returns a context carrying the eligible peer schemes at the current compression site.
+    pub(crate) fn with_peer_schemes(mut self, peer_schemes: Arc<[SchemeId]>) -> Self {
+        self.peer_schemes = peer_schemes;
         self
     }
 
@@ -106,10 +136,18 @@ impl CompressorContext {
         self
     }
 
-    /// Returns a fresh root context, preserving sampling mode from `self`.
+    /// Returns a context that suppresses nested runner-up verification checks.
+    pub(crate) fn without_runner_up_verification(mut self) -> Self {
+        self.in_runner_up_check = true;
+        self
+    }
+
+    /// Returns a fresh root context, preserving sampling and runner-up verification modes from
+    /// `self`.
     pub(crate) fn fresh_root(&self) -> Self {
         Self {
             is_sample: self.is_sample,
+            in_runner_up_check: self.in_runner_up_check,
             ..Self::new()
         }
     }
@@ -125,6 +163,7 @@ impl CompressorContext {
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
         self.cascade_history.push((id, child_index));
+        self.peer_schemes = Arc::clone(&EMPTY_PEER_SCHEMES);
         self
     }
 }

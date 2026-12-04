@@ -57,6 +57,18 @@ impl Scheme for PcoScheme {
         crate::schemes::pco_fixed_nbytes_chunks(data, exec_ctx)
     }
 
+    fn fixed_nbytes_chunk_rows(&self) -> Option<usize> {
+        Some(pco::DEFAULT_MAX_PAGE_N)
+    }
+
+    fn is_int_entropy_coder(&self) -> bool {
+        true
+    }
+
+    fn verify_as_runner_up(&self) -> bool {
+        false
+    }
+
     fn expected_compression_ratio(
         &self,
         data: &ArrayAndStats,
@@ -121,11 +133,11 @@ mod tests {
         session
     });
 
-    /// 160 distinct values across 20 irregularly spaced clusters of 8: produces a multi-bin Pco
+    /// 192 distinct values across 24 irregularly spaced clusters of 8: produces a multi-bin Pco
     /// chunk_meta without periodic lookback artifacts.
     fn skewed_int_values(len: usize) -> Buffer<i32> {
-        let palette: [i32; 160] = std::array::from_fn(|idx| {
-            let group = i32::try_from(idx / 8).expect("group < 20");
+        let palette: [i32; 192] = std::array::from_fn(|idx| {
+            let group = i32::try_from(idx / 8).expect("group < 24");
             let member = i32::try_from(idx % 8).expect("member < 8");
             let jitter = (group * group * 7 + group * 3) % 19;
             group * 1_000 + jitter * 17 + member

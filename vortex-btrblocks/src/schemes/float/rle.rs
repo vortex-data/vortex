@@ -41,6 +41,10 @@ impl Scheme for FloatRLEScheme {
         vec![RLE.id()]
     }
 
+    fn is_run_encoding(&self) -> bool {
+        true
+    }
+
     /// Children: values=0, indices=1, offsets=2.
     fn num_children(&self) -> usize {
         3

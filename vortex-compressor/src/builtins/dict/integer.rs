@@ -17,16 +17,16 @@ use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::primitive::NativeValue;
-use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::IntegerPType;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use super::dictionary_encoded;
+use super::numeric_candidate::encode_numeric_dict_unconstrained;
+use super::numeric_candidate::numeric_dictionary_estimate;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::Encoded;
-use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::stats::ArrayAndStats;
 use crate::stats::GenerateStatsOptions;
@@ -53,7 +53,7 @@ impl Scheme for IntDictScheme {
 
     fn stats_options(&self) -> GenerateStatsOptions {
         GenerateStatsOptions {
-            count_distinct_values: true,
+            count_distinct_values: false,
         }
     }
 
@@ -64,47 +64,11 @@ impl Scheme for IntDictScheme {
 
     fn expected_compression_ratio(
         &self,
-        data: &ArrayAndStats,
+        _data: &ArrayAndStats,
         _compress_ctx: CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
+        _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        let bit_width = data.array_as_primitive().ptype().bit_width();
-        let stats = data.integer_stats(exec_ctx);
-
-        if stats.value_count() == 0 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        }
-
-        let distinct_values_count = stats.distinct_count().vortex_expect(
-            "this must be present since `DictScheme` declared that we need distinct values",
-        );
-
-        // If > 50% of the values are distinct, skip dictionary scheme.
-        if distinct_values_count > stats.value_count() / 2 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        }
-
-        // Ignore nulls encoding for the estimate. We only focus on values.
-
-        let values_size = bit_width * distinct_values_count as usize;
-
-        // TODO(connor): Should we just hardcode this instead of let the compressor choose?
-        // Assume codes are compressed RLE + BitPacking.
-        let codes_bw = u32::BITS - distinct_values_count.leading_zeros();
-
-        let n_runs = (stats.value_count() / stats.average_run_length()) as usize;
-
-        // Assume that codes will either be BitPack or RLE-BitPack.
-        let codes_size_bp = codes_bw as usize * stats.value_count() as usize;
-        let codes_size_rle_bp = usize::checked_mul(codes_bw as usize + 32, n_runs);
-
-        let codes_size = usize::min(codes_size_bp, codes_size_rle_bp.unwrap_or(usize::MAX));
-
-        let before = stats.value_count() as usize * bit_width;
-
-        CompressionEstimate::Verdict(EstimateVerdict::Ratio(
-            before as f64 / (values_size + codes_size) as f64,
-        ))
+        numeric_dictionary_estimate(&IntDictScheme)
     }
 
     /// Children: values=0, codes=1. The codes carry the validity.
@@ -114,8 +78,7 @@ impl Scheme for IntDictScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        let stats = data.integer_stats(exec_ctx);
-        let dict = dictionary_encode(data.array_as_primitive(), &stats)?;
+        let dict = encode_numeric_dict_unconstrained(data.array(), exec_ctx)?;
         Ok(dictionary_encoded(self, &dict))
     }
 }

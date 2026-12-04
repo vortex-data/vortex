@@ -22,14 +22,14 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use super::dictionary_encoded;
+use super::numeric_candidate::encode_numeric_dict_unconstrained;
+use super::numeric_candidate::numeric_dictionary_estimate;
 use crate::builtins::IntDictScheme;
 use crate::scheme::ChildSelection;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
-use crate::scheme::DeferredEstimate;
 use crate::scheme::DescendantExclusion;
 use crate::scheme::Encoded;
-use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::stats::ArrayAndStats;
@@ -57,7 +57,7 @@ impl Scheme for FloatDictScheme {
 
     fn stats_options(&self) -> GenerateStatsOptions {
         GenerateStatsOptions {
-            count_distinct_values: true,
+            count_distinct_values: false,
         }
     }
 
@@ -89,27 +89,11 @@ impl Scheme for FloatDictScheme {
 
     fn expected_compression_ratio(
         &self,
-        data: &ArrayAndStats,
+        _data: &ArrayAndStats,
         _compress_ctx: CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
+        _exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
-        let stats = data.float_stats(exec_ctx);
-
-        if stats.value_count() == 0 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        }
-
-        let distinct_values_count = stats.distinct_count().vortex_expect(
-            "this must be present since `DictScheme` declared that we need distinct values",
-        );
-
-        // If > 50% of the values are distinct, skip dictionary scheme.
-        if distinct_values_count > stats.value_count() / 2 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
-        }
-
-        // Let sampling determine the expected ratio.
-        CompressionEstimate::Deferred(DeferredEstimate::Sample)
+        numeric_dictionary_estimate(&FloatDictScheme)
     }
 
     /// Children: values=0, codes=1. The codes carry the validity.
@@ -119,8 +103,7 @@ impl Scheme for FloatDictScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        let stats = data.float_stats(exec_ctx);
-        let dict = dictionary_encode(data.array_as_primitive(), &stats)?;
+        let dict = encode_numeric_dict_unconstrained(data.array(), exec_ctx)?;
         Ok(dictionary_encoded(self, &dict))
     }
 }

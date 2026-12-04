@@ -34,6 +34,10 @@ impl Scheme for ZstdBuffersScheme {
         vec![vortex_zstd::ZstdBuffers.id()]
     }
 
+    fn verify_as_runner_up(&self) -> bool {
+        false
+    }
+
     fn expected_compression_ratio(
         &self,
         _data: &ArrayAndStats,

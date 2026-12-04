@@ -56,6 +56,14 @@ impl Scheme for PcoScheme {
         crate::schemes::pco_fixed_nbytes_chunks(data, exec_ctx)
     }
 
+    fn fixed_nbytes_chunk_rows(&self) -> Option<usize> {
+        Some(pco::DEFAULT_MAX_PAGE_N)
+    }
+
+    fn verify_as_runner_up(&self) -> bool {
+        false
+    }
+
     fn expected_compression_ratio(
         &self,
         _data: &ArrayAndStats,
@@ -86,20 +94,25 @@ impl Scheme for PcoScheme {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::FRAC_1_PI;
     use std::sync::LazyLock;
 
     use vortex_alp::ALPRD;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::Dict;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_compressor::CascadingCompressor;
+    use vortex_compressor::builtins::FloatDictScheme;
     use vortex_error::VortexResult;
     use vortex_pco::Pco;
     use vortex_session::VortexSession;
 
     use crate::schemes::float::ALPRDScheme;
+    use crate::schemes::float::ALPScheme;
     use crate::schemes::float::PcoScheme;
+    use crate::schemes::integer::PcoScheme as IntPcoScheme;
     use crate::schemes::test_utils::UnamortizedScheme;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -161,6 +174,55 @@ mod tests {
             unamortized.nbytes(),
         );
         assert_arrays_eq!(compressed, array, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_alp_and_float_pco_skip_runner_up_verification() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let palette: [i32; 192] = std::array::from_fn(|idx| {
+            let group = i32::try_from(idx / 8).expect("group < 24");
+            let member = i32::try_from(idx % 8).expect("member < 8");
+            let jitter = (group * group * 7 + group * 3) % 19;
+            group * 1_000 + jitter * 17 + member
+        });
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let ints: Vec<i32> = (0..131_072)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                palette[((state >> 32) as usize) % palette.len()]
+            })
+            .collect();
+
+        // `ALPScheme` pays unamortized `IntPcoScheme` `chunk_meta` on its sample, so `FloatDict`
+        // wins selection and stays `Dict` iff `ALPScheme::verify_as_runner_up()` is `false`.
+        let exact_floats = PrimitiveArray::from_iter(ints.iter().map(|&v| f64::from(v) * 0.25));
+        let alp_out = CascadingCompressor::new(vec![&FloatDictScheme, &ALPScheme, &IntPcoScheme])
+            .compress(&exact_floats.clone().into_array(), &mut ctx)?;
+        assert!(
+            alp_out.is::<Dict>(),
+            "expected FloatDict to keep win when ALPScheme::verify_as_runner_up() is false, got {} ({} B)",
+            alp_out.encoding_id(),
+            alp_out.nbytes()
+        );
+        assert_arrays_eq!(&alp_out, &exact_floats, &mut ctx);
+
+        // `UnamortizedScheme(PcoScheme)` loses selection on the sample and stays skipped iff
+        // `float::PcoScheme::verify_as_runner_up()` is `false`.
+        let non_alp_floats =
+            PrimitiveArray::from_iter(ints.iter().map(|&v| f64::from(v) * FRAC_1_PI));
+        let pco_out =
+            CascadingCompressor::new(vec![&FloatDictScheme, &UnamortizedScheme(PcoScheme)])
+                .compress(&non_alp_floats.clone().into_array(), &mut ctx)?;
+        assert!(
+            pco_out.is::<Dict>(),
+            "expected FloatDict to keep win when float::PcoScheme::verify_as_runner_up() is false, got {} ({} B)",
+            pco_out.encoding_id(),
+            pco_out.nbytes()
+        );
+        assert_arrays_eq!(&pco_out, &non_alp_floats, &mut ctx);
         Ok(())
     }
 }

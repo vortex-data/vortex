@@ -52,6 +52,10 @@ impl Scheme for RunEndScheme {
         vec![RunEnd.id()]
     }
 
+    fn is_run_encoding(&self) -> bool {
+        true
+    }
+
     /// RunEnd ends (child 1) are monotonically increasing positions with all unique values.
     /// Dict, RunEnd, RLE, and Sparse are all pointless on such data.
     fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {

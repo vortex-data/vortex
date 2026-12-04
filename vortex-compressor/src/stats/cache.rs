@@ -23,6 +23,9 @@ use super::FloatStats;
 use super::GenerateStatsOptions;
 use super::IntegerStats;
 use super::StringStats;
+use crate::compressor::TrialOutput;
+use crate::compressor::TrialOutputs;
+use crate::scheme::SchemeId;
 use crate::trace;
 
 /// A single cache entry: a concrete [`TypeId`] paired with a type-erased value.
@@ -56,27 +59,38 @@ impl StatsCache {
     /// Concurrent or re-entrant misses for the same type may each invoke `f`; the first
     /// published value is retained and returned.
     fn get_or_insert_with<T: Send + Sync + 'static>(&self, f: impl FnOnce() -> T) -> Arc<T> {
+        match self.get_or_try_insert_with::<T, std::convert::Infallible>(|| Ok(f())) {
+            Ok(arc) => arc,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Fallible variant of [`Self::get_or_insert_with`]; errors are propagated without caching.
+    fn get_or_try_insert_with<T: Send + Sync + 'static, E>(
+        &self,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E> {
         if let Some(existing) = self.get::<T>() {
-            return existing;
+            return Ok(existing);
         }
 
         // Compute outside the lock so `f` may re-enter the cache to derive dependent stats.
         let new_arc: Arc<T> = {
             let _span = trace::generate_stats_span(std::any::type_name::<T>()).entered();
-            Arc::new(f())
+            Arc::new(f()?)
         };
 
         let type_id = TypeId::of::<T>();
         let mut guard = self.entries.lock();
         if let Some(pos) = guard.iter().position(|(id, _)| *id == type_id) {
-            return Arc::clone(&guard[pos].1)
+            return Ok(Arc::clone(&guard[pos].1)
                 .downcast::<T>()
                 .ok()
-                .vortex_expect("we just checked the TypeID");
+                .vortex_expect("we just checked the TypeID"));
         }
 
         guard.push((type_id, Arc::clone(&new_arc) as Arc<dyn Any + Send + Sync>));
-        new_arc
+        Ok(new_arc)
     }
 
     /// Returns a cached value when one exists.
@@ -268,9 +282,45 @@ impl ArrayAndStats {
         self.cache.get_or_insert_with::<T>(f)
     }
 
+    /// Fallible variant of [`Self::get_or_insert_with`]; errors are propagated without caching.
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever error `f` produces on a cache miss.
+    pub fn get_or_try_insert_with<T: Send + Sync + 'static, E>(
+        &self,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E> {
+        self.cache.get_or_try_insert_with::<T, E>(f)
+    }
+
     /// Returns a custom cached value when one exists.
     pub(crate) fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.cache.get::<T>()
+    }
+
+    /// Inserts a [`TrialOutput`] into the per-site trial cache.
+    pub(crate) fn insert_trial_output(&self, trial: TrialOutput) {
+        self.cache
+            .get_or_insert_with(TrialOutputs::default)
+            .insert(trial);
+    }
+
+    /// Returns the cached [`TrialOutput`] for `scheme`, if any.
+    pub(crate) fn trial_output_for(&self, scheme: SchemeId) -> Option<TrialOutput> {
+        self.cache.get::<TrialOutputs>()?.get(scheme)
+    }
+
+    /// Returns the smallest cached [`TrialOutput`] from a scheme other than `exclude_scheme` whose
+    /// override threshold is strictly below `winner_nbytes`.
+    pub(crate) fn best_overriding_trial(
+        &self,
+        exclude_scheme: SchemeId,
+        winner_nbytes: u64,
+    ) -> Option<TrialOutput> {
+        self.cache
+            .get::<TrialOutputs>()?
+            .best_override(exclude_scheme, winner_nbytes)
     }
 
     /// Returns the array's null count if statistics generated so far already hold it, without
