@@ -501,6 +501,7 @@ mod test {
                 zone_len: zone_len as usize,
                 zone_map_schema: zoned_layout.zone_map_schema.clone(),
                 stats_table_dtype: zoned_layout.stats_table_dtype.clone(),
+                logical_stats: false,
             },
         )
         .into_typed()
