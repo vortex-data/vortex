@@ -224,7 +224,8 @@ fn scalar_helper_inner(value: &Bound<'_, PyAny>, dtype: Option<&DType>) -> PyRes
 
     // None
     if value.is_none() {
-        return Ok(Scalar::null(dtype.cloned().unwrap_or(DType::Null)));
+        return Scalar::try_new(dtype.cloned().unwrap_or(DType::Null), None)
+            .map_err(|error| PyValueError::new_err(error.to_string()));
     }
 
     // bool
