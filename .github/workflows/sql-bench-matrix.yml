@@ -50,6 +50,7 @@ jobs:
       contents: read
     outputs:
       benchmark_matrix: ${{ steps.resolve.outputs.benchmark_matrix }}
+      shared_remote_regions: ${{ steps.resolve.outputs.shared_remote_regions }}
       comment_groups: ${{ steps.resolve.outputs.comment_groups }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -88,6 +89,8 @@ jobs:
               % ($regions | length)]
             end)})' <<<"$matrix")"
           echo "benchmark_matrix=$matrix" >> "$GITHUB_OUTPUT"
+          regions="$(jq -c 'group_by(.region) | map(select(length > 1 and .[0].region != "us-east-1") | .[0].region)' <<<"$matrix")"
+          echo "shared_remote_regions=$regions" >> "$GITHUB_OUTPUT"
           # A case runs as one entry per scan when it covers every scan; its PR comment collects
           # the entries of its `group` into one table. A run of some queries comments separately.
           groups="$(jq -c '[group_by(.group)[] | {group: .[0].group, name: .[0].group_name, ids: map(.id), queries: (.[0].queries // "")}]' <<<"$matrix")"
@@ -95,6 +98,9 @@ jobs:
 
   build:
     timeout-minutes: 60
+    outputs:
+      binaries_sha256: ${{ steps.package.outputs.sha256 }}
+      binaries_origin: ${{ steps.origin.outputs.uri }}
     env:
       FLAT_LAYOUT_INLINE_ARRAY_NODE: "1"
     runs-on: >-
@@ -117,6 +123,23 @@ jobs:
             with:
               repo-token: ${{ secrets.GITHUB_TOKEN }}
               enable-sccache: ${{ (inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false) && 'true' || 'false' }}
+          - name: Configure the Virginia binary upload
+            id: origin-credentials
+            if: >-
+              github.repository == 'vortex-data/vortex'
+              && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)
+              && join(fromJSON(inputs.nvme_regions || vars.BENCH_NVME_REGIONS || '["us-east-1"]'), ',') != 'us-east-1'
+              && hashFiles('.github/actions/download-bench-binaries/action.yml') != ''
+            continue-on-error: true
+            uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6
+            with:
+              role-to-assume: arn:aws:iam::245040174862:role/GitHubBenchmarkRole
+              aws-region: us-east-1
+              aws-profile: benchmark-origin
+              retry-max-attempts: 2
+              inline-session-policy: >-
+                {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:AbortMultipartUpload"],
+                "Resource":"arn:aws:s3:::vortex-ci-benchmark-datasets/bench-binaries/${{ github.run_id }}/${{ github.run_attempt }}/*"}]}
       - name: Build binaries
         shell: bash
         env:
@@ -130,6 +153,7 @@ jobs:
       # upload-artifact would zip these with single-threaded zlib, which took 89s. Multi-threaded
       # zstd is much faster, and the tar keeps the executable bits.
       - name: Package binaries
+        id: package
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -150,13 +174,28 @@ jobs:
           fi
           files+=("${libduckdb[@]}")
           tar -I 'zstd -T0 -3' -cf "$GITHUB_WORKSPACE/bench-binaries.tar.zst" "${files[@]}"
-      - name: Upload binaries
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
-        with:
-          name: bench-binaries
-          path: bench-binaries.tar.zst
-          compression-level: 0
-          if-no-files-found: error
+          digest="$(sha256sum "$GITHUB_WORKSPACE/bench-binaries.tar.zst")"
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - parallel:
+          - name: Upload binaries
+            uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+            with:
+              name: bench-binaries
+              path: bench-binaries.tar.zst
+              compression-level: 0
+              if-no-files-found: error
+          - name: Upload binaries to Virginia S3
+            id: origin
+            if: steps.origin-credentials.outcome == 'success'
+            continue-on-error: true
+            shell: bash
+            env:
+              SHA256: ${{ steps.package.outputs.sha256 }}
+            run: |
+              set -euo pipefail
+              uri="s3://vortex-ci-benchmark-datasets/bench-binaries/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$SHA256.tar.zst"
+              aws s3 cp --profile benchmark-origin --region us-east-1 --only-show-errors bench-binaries.tar.zst "$uri"
+              echo "uri=$uri" >> "$GITHUB_OUTPUT"
 
   # The debuginfo upload takes several minutes. Running it in its own job keeps it off the path
   # to the bench jobs; Polar Signals matches debuginfo to profiles by build ID whenever it lands.
@@ -211,10 +250,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.resolve-matrix.outputs.benchmark_matrix) }}
 
-    # Artifacts cross regions. GitHub holds the files: since RunsOn v3.4.0 the runner agent forwards
-    # artifact requests to GitHub, so this job can download what the us-east-1 build uploaded, and
-    # the us-east-1 jobs can read its results. Only the `s3-cache` cache belongs to one region's
-    # stack.
+    # GitHub holds the build and result artifacts. Each RunsOn region has its own S3 cache.
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/region={4}/runner=bench-dedicated/family={1}/image=ubuntu26-full-arm64-pre-v2/tag={2}{3}', github.run_id, inputs.machine_type, matrix.id, (inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false) && '/extras=s3-cache' || '', matrix.region)
@@ -229,12 +265,34 @@ jobs:
             with:
               ref: ${{ inputs.mode == 'pr' && github.event.pull_request.head.sha || inputs.commit_sha || github.sha }}
               fetch-depth: ${{ inputs.mode == 'pr' && '0' || '1' }}
-      # Everything data generation needs is independent, so install it all at once.
       - parallel:
+          - name: Select the regional binary cache
+            id: regional-cache
+            if: >-
+              github.repository == 'vortex-data/vortex'
+              && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)
+              && contains(fromJSON(needs.resolve-matrix.outputs.shared_remote_regions), matrix.region)
+            shell: bash
+            run: |
+              # A manually selected benchmark commit can predate the cache action.
+              if [[ -f .github/actions/download-bench-binaries/action.yml ]]; then
+                echo "enabled=true" >> "$GITHUB_OUTPUT"
+              fi
           - uses: ./.github/actions/setup-prebuild
             with:
               repo-token: ${{ secrets.GITHUB_TOKEN }}
               enable-sccache: ${{ (inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false) && 'true' || 'false' }}
+      # Start sccache with the instance role before assuming the role for benchmark data.
+      - name: Setup AWS CLI
+        if: inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6
+        with:
+          role-to-assume: arn:aws:iam::245040174862:role/GitHubBenchmarkRole
+          aws-region: us-east-1
+          # Expand session window, otherwise some large scale runs time out.
+          role-duration-seconds: 7200
+      # Everything data generation needs is independent, so install it all at once.
+      - parallel:
           - name: Install uv
             uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
             with:
@@ -244,18 +302,17 @@ jobs:
             if: github.repository != 'vortex-data/vortex'
             uses: ./.github/actions/setup-duckdb
           - uses: ./.github/actions/system-info
+          - name: Download binaries through the regional cache
+            if: steps.regional-cache.outputs.enabled == 'true'
+            uses: ./.github/actions/download-bench-binaries
+            with:
+              sha256: ${{ needs.build.outputs.binaries_sha256 }}
+              origin: ${{ needs.build.outputs.binaries_origin }}
           - name: Download binaries
+            if: steps.regional-cache.outputs.enabled != 'true'
             uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
             with:
               name: bench-binaries
-          - name: Setup AWS CLI
-            if: inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false
-            uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6
-            with:
-              role-to-assume: arn:aws:iam::245040174862:role/GitHubBenchmarkRole
-              aws-region: us-east-1
-              # Expand session window, otherwise some large scale runs time out.
-              role-duration-seconds: 7200
 
       - name: Unpack binaries
         shell: bash
@@ -468,6 +525,28 @@ jobs:
           api-key: ${{ secrets.INCIDENT_IO_ALERT_TOKEN }}
           alert-title: "${{ matrix.name }} SQL benchmark failed on develop"
           deduplication-key: ci-sql-bench-${{ matrix.id }}-failure
+
+  remove-binaries-origin:
+    needs: [build, bench]
+    if: always() && needs.build.outputs.binaries_origin != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6
+        with:
+          role-to-assume: arn:aws:iam::245040174862:role/GitHubBenchmarkRole
+          aws-region: us-east-1
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:DeleteObject",
+            "Resource":"arn:aws:s3:::vortex-ci-benchmark-datasets/bench-binaries/${{ github.run_id }}/*"}]}
+      - name: Remove this build's temporary archive
+        env:
+          ORIGIN: ${{ needs.build.outputs.binaries_origin }}
+        run: |
+          aws s3api delete-object --bucket vortex-ci-benchmark-datasets \
+            --key "${ORIGIN#s3://vortex-ci-benchmark-datasets/}" > /dev/null
 
   # Merge every bench job's sampled file trees into one artifact, one directory per job, so a run
   # has a single zip to download.

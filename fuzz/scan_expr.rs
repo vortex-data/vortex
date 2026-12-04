@@ -18,9 +18,15 @@ use vortex::expr::Expression;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::variant_get::VariantPath;
+use vortex_array::ArrayEq;
 use vortex_array::ArrayRef;
+use vortex_array::EqMode;
+use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
 use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldName;
@@ -34,7 +40,9 @@ use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_panic;
+use vortex_expr::ArrayExprExt;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::VortexFile;
 use vortex_file::VortexWriteOptions;
@@ -77,27 +85,83 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
     let file = SESSION.open_options().open_buffer(buffer)?;
 
     let leaves = leaves(dtype);
-    let mut seeds = Node::new(&leaves, 0, slots, 0, 0);
+    let mut seeds = Node::new(&leaves, &array, 0, slots, 0, 0);
     let chunk_len = usize::max(slots.len() / SCANS / SLOT_BYTES, 1) * SLOT_BYTES;
     let mut chunks = slots.chunks(chunk_len);
     let mut ctx = SESSION.create_execution_ctx();
 
     for _ in 0..SCANS {
         let chunk = chunks.next().unwrap_or_default();
-        let root = Node::new(&leaves, MAX_DEPTH, chunk, 0, seeds.rng.random());
+        let root = Node::new(&leaves, &array, MAX_DEPTH, chunk, 0, seeds.rng.random());
         let Ok((projection, filter)) = get_projection_filter(root) else {
             continue;
         };
-        let mut once = || -> VortexResult<()> {
-            let filter = filter.as_ref().map(BoundExpression::optimize_recursive);
-            for batch in scan(&file, projection.optimize_recursive()?, filter.transpose()?)? {
-                batch?.execute::<RecursiveCanonical>(&mut ctx)?;
-            }
-            Ok(())
+        let mut once = |optimize: bool| -> VortexResult<Vec<ArrayRef>> {
+            let (projection, filter) = if optimize {
+                let filter = filter.as_ref().map(BoundExpression::optimize_recursive);
+                (projection.optimize_recursive()?, filter.transpose()?)
+            } else {
+                (projection.clone(), filter.clone())
+            };
+            scan(&file, projection, filter)?
+                .map(|batch| {
+                    Ok(batch?
+                        .execute::<RecursiveCanonical>(&mut ctx)?
+                        .0
+                        .into_array())
+                })
+                .collect()
         };
-        once().ok();
+        let plain = once(false);
+        let optimized = once(true);
+        let difference = match (plain, optimized) {
+            (Err(_), Err(_)) => None,
+            (Ok(_), Err(error)) => Some(format!("only optimized scan failed: {error}")),
+            (Err(error), Ok(_)) => Some(format!("only plain scan failed: {error}")),
+            (Ok(plain), Ok(optimized)) => difference(plain, optimized, &mut ctx)?,
+        };
+        if let Some(difference) = difference {
+            let filter = filter.map(|filter| filter.to_string()).unwrap_or_default();
+            vortex_bail!("{difference}\nprojection {projection}\nfilter {filter}");
+        }
     }
     Ok(true)
+}
+
+fn difference(
+    plain: Vec<ArrayRef>,
+    optimized: Vec<ArrayRef>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<String>> {
+    let rows = |chunks: &[ArrayRef]| chunks.iter().map(|chunk| chunk.len()).sum::<usize>();
+    if rows(&plain) != rows(&optimized) {
+        return Ok(Some(format!(
+            "scan has {} rows, optimized scan has {}",
+            rows(&plain),
+            rows(&optimized)
+        )));
+    }
+    let (Some(first), Some(second)) = (plain.first(), optimized.first()) else {
+        return Ok(None);
+    };
+    if first.dtype() != second.dtype() {
+        return Ok(Some(format!(
+            "scan has dtype {}, optimized scan has {}",
+            first.dtype(),
+            second.dtype()
+        )));
+    }
+    let dtype = first.dtype().clone();
+    let plain = ChunkedArray::try_new(plain, dtype.clone())?.into_array();
+    let optimized = ChunkedArray::try_new(optimized, dtype)?.into_array();
+    if plain.array_eq(&optimized, EqMode::Value) || all_non_distinct(&plain, &optimized, ctx)? {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "scan\n{}\noptimized scan\n{}",
+        plain.display_values(ctx),
+        optimized.display_values(ctx)
+    )))
 }
 
 fn input(u: &mut Unstructured<'_>) -> AResult<(ArrayRef, VortexWriteOptions)> {
@@ -134,7 +198,7 @@ fn get_projection_filter(
 ) -> AResult<(BoundExpression, Option<BoundExpression>)> {
     let goal = root.any();
     let projection = build(root.child(), &goal)?;
-    let filter = (root.below(4) != 0).then(|| filter(&mut root));
+    let filter = (root.below(10) != 0).then(|| filter(&mut root));
     Ok((projection, filter.transpose()?))
 }
 
@@ -174,6 +238,15 @@ fn build(mut node: Node<'_>, goal: &DType) -> AResult<BoundExpression> {
         .collect_vec();
     if !matching.is_empty() && node.below(4) != 0 {
         return Ok(node.pick(&matching).clone());
+    }
+    if !matching.is_empty() && !node.data.is_empty() && node.coin() {
+        let leaf = node.pick(&matching);
+        let row = node.below(node.data.len());
+        let mut ctx = SESSION.create_execution_ctx();
+        let value = node.data.clone().apply_bound(leaf);
+        if let Ok(value) = value.and_then(|values| values.execute_scalar(row, &mut ctx)) {
+            return call(&vx::lit(value), vec![]).ok_or(IncorrectFormat);
+        }
     }
     let literal = vx::lit(node.draw(|u| random_scalar(u, goal))?);
     call(&literal, vec![]).ok_or(IncorrectFormat)
@@ -272,6 +345,7 @@ fn rules(goal: &DType) -> &'static [Rule] {
 
 struct Node<'a> {
     leaves: &'a [BoundExpression],
+    data: &'a ArrayRef,
     depth: usize,
     slots: &'a [u8],
     index: u64,
@@ -282,6 +356,7 @@ struct Node<'a> {
 impl<'a> Node<'a> {
     fn new(
         leaves: &'a [BoundExpression],
+        data: &'a ArrayRef,
         depth: usize,
         slots: &'a [u8],
         index: u64,
@@ -297,6 +372,7 @@ impl<'a> Node<'a> {
         let rng = Xoshiro256PlusPlus::seed_from_u64(seed);
         Self {
             leaves,
+            data,
             depth,
             slots,
             index,
@@ -312,7 +388,14 @@ impl<'a> Node<'a> {
             .saturating_mul(BRANCHING)
             .saturating_add(self.children);
         let depth = self.depth.saturating_sub(1);
-        Self::new(self.leaves, depth, self.slots, index, self.rng.random())
+        Self::new(
+            self.leaves,
+            self.data,
+            depth,
+            self.slots,
+            index,
+            self.rng.random(),
+        )
     }
 
     fn below(&mut self, bound: usize) -> usize {

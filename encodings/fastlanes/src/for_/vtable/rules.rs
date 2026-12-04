@@ -13,6 +13,7 @@ use vortex_array::optimizer::rules::ArrayParentReduceRule;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::cast::CastReduceAdaptor;
 use vortex_error::VortexResult;
+use vortex_functions::list_contains::InList;
 use vortex_functions::list_contains::ListContains;
 use vortex_functions::list_contains::ListContainsElementReduceAdaptor;
 use vortex_session::VortexSession;
@@ -31,6 +32,11 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     kernels.register_reduce_parent_rule(Cast, FoR, const { &CastReduceAdaptor(FoR) });
     kernels.register_reduce_parent_rule(
         ListContains,
+        FoR,
+        const { &ListContainsElementReduceAdaptor(FoR) },
+    );
+    kernels.register_reduce_parent_rule(
+        InList,
         FoR,
         const { &ListContainsElementReduceAdaptor(FoR) },
     );

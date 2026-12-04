@@ -719,7 +719,8 @@ impl ArrowSession {
 
     /// Build the Vortex [`DType`] for an Arrow [`Field`].
     ///
-    /// A [`DataType::Dictionary`] field converts as its value field with the same metadata.
+    /// A [`DataType::Dictionary`] field converts as its value field with the same metadata. An
+    /// ordered dictionary fails, since no Vortex dtype keeps the order of its dictionary values.
     ///
     /// Plugins registered against the field's Arrow extension name are tried in
     /// registration order; the first plugin to return `Some(dtype)` wins. If no plugin is
@@ -732,6 +733,7 @@ impl ArrowSession {
     /// that extension type over the converted storage (see [`ArrowSession`]).
     pub fn from_arrow_field(&self, field: &Field) -> VortexResult<DType> {
         if let DataType::Dictionary(_, value_type) = field.data_type() {
+            ensure_unordered_dictionary(field)?;
             return self
                 .from_arrow_field(&field.clone().with_data_type(value_type.as_ref().clone()));
         }
@@ -931,7 +933,7 @@ impl ArrowSession {
     /// # Errors
     ///
     /// Returns an error for unsupported Arrow types, including Arrow `Null` with a non-nullable
-    /// request, or if an import plugin rejects the field or array.
+    /// request and ordered dictionaries, or if an import plugin rejects the field or array.
     pub fn from_arrow_array<'a>(
         &self,
         array: ArrowArrayRef,
@@ -1183,6 +1185,7 @@ impl ArrowSession {
         field: &Field,
         values_type: &DataType,
     ) -> VortexResult<ArrayRef> {
+        ensure_unordered_dictionary(field)?;
         let dict = array.as_any_dictionary_opt().ok_or_else(|| {
             vortex_err!(
                 "Arrow dictionary import requires a DictionaryArray, got {}",
@@ -1197,6 +1200,23 @@ impl ArrowSession {
         })?
         .into_array())
     }
+}
+
+/// Fails if `field` is an ordered Arrow dictionary.
+///
+/// An ordered dictionary orders its values by their position in the dictionary rather than by
+/// value, as a Polars `Enum` or an ordered pandas `Categorical` does. Vortex has no dtype that
+/// keeps that order, so importing one as its values would silently change how it sorts and
+/// compares.
+fn ensure_unordered_dictionary(field: &Field) -> VortexResult<()> {
+    vortex_ensure!(
+        field.dict_is_ordered() != Some(true),
+        "Arrow field {:?} is an ordered dictionary, which Vortex does not support: importing it \
+         as {} would lose the order of its dictionary values",
+        field.name(),
+        field.data_type()
+    );
+    Ok(())
 }
 
 /// The values field of an Arrow [`DataType::RunEndEncoded`], re-stamped with the run-end array's
@@ -1499,6 +1519,53 @@ mod tests {
             &mut SESSION.create_execution_ctx()
         );
         Ok(())
+    }
+
+    /// An ordered Arrow dictionary, the Arrow form of a Polars `Enum`.
+    fn ordered_dictionary() -> (ArrowArrayRef, Field) {
+        let dict: ArrowArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![0, 1, 0]),
+            Arc::new(StringArray::from(vec!["d", "a"])),
+        ));
+        let field = Field::new("e", dict.data_type().clone(), true).with_dict_is_ordered(true);
+        (dict, field)
+    }
+
+    fn ordered_dictionary_in_list() -> (ArrowArrayRef, Field) {
+        let (dict, element) = ordered_dictionary();
+        let element = Arc::new(element);
+        let list = GenericListArray::<i32>::new(
+            Arc::clone(&element),
+            OffsetBuffer::from_lengths([3]),
+            dict,
+            None,
+        );
+        (Arc::new(list), Field::new_list("l", element, true))
+    }
+
+    fn ordered_dictionary_in_struct() -> (ArrowArrayRef, Field) {
+        let (dict, child) = ordered_dictionary();
+        let fields = Fields::from(vec![child]);
+        let rows = StructArray::new(fields.clone(), vec![dict], None);
+        (Arc::new(rows), Field::new_struct("s", fields, true))
+    }
+
+    /// Vortex has no dtype that orders values by their dictionary position, so importing an
+    /// ordered dictionary as its values would change how it sorts. Both schema and array import
+    /// reject it instead, wherever it is nested.
+    #[rstest]
+    #[case::top_level(ordered_dictionary())]
+    #[case::list_element(ordered_dictionary_in_list())]
+    #[case::struct_field(ordered_dictionary_in_struct())]
+    fn ordered_dictionary_import_fails(#[case] input: (ArrowArrayRef, Field)) {
+        let (array, field) = input;
+        let session = SESSION.arrow();
+
+        let err = session.from_arrow_field(&field).unwrap_err();
+        assert!(err.to_string().contains("ordered dictionary"), "{err}");
+
+        let err = session.from_arrow_array(array, &field).unwrap_err();
+        assert!(err.to_string().contains("ordered dictionary"), "{err}");
     }
 
     static TRUNCATE_ID: CachedId = CachedId::new("test.truncate");

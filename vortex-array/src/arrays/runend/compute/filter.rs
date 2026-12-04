@@ -33,7 +33,6 @@
 
 use std::cmp::min;
 
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::dispatch;
 use fearless_simd_macros::simd;
@@ -41,6 +40,7 @@ use num_traits::AsPrimitive;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitChunkIterator;
 use vortex_buffer::BufferMut;
+use vortex_buffer::simd_level;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
@@ -171,7 +171,7 @@ where
 {
     // The x86-64 baseline has no POPCNT, so a plain build lowers every per-run popcount to a
     // bit-twiddling sequence that dominates the loop. Levels from SSE4.2 up enable POPCNT.
-    dispatch!(Level::new(), simd => {
+    dispatch!(simd_level(), simd => {
         run_end_ranks_simd(simd, run_ends, offset, length, mask, allocator)
     })
 }

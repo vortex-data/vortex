@@ -1101,7 +1101,7 @@ logical_opt [
                                                                         "name": "READ_VORTEX",
                                                                         "children": [],
                                                                         "extra_info": {
-                                                                            "Filters": "vortex.list.contains([\"blanched\", \"burnished\", \"slate\"], $.i_color, opts=sql_null_semantics)",
+                                                                            "Filters": "vortex.in_list($.i_color, [\"blanched\", \"burnished\", \"slate\"])",
                                                                             "Function": "Vortex Scan",
                                                                             "Estimated Cardinality": "400"
                                                                         }
@@ -1551,7 +1551,7 @@ physical_plan [
                                                 "children": [],
                                                 "extra_info": {
                                                     "Function": "Vortex Scan",
-                                                    "Filters": "vortex.list.contains([\"blanched\", \"burnished\", \"slate\"], $.i_color, opts=sql_null_semantics)",
+                                                    "Filters": "vortex.in_list($.i_color, [\"blanched\", \"burnished\", \"slate\"])",
                                                     "Projections": "i_item_id",
                                                     "Estimated Cardinality": "400"
                                                 }
