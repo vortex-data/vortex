@@ -195,6 +195,7 @@ pub fn register_default_encodings(session: &VortexSession) {
     vortex_zstd::initialize(session);
 
     vortex_pco::initialize(session);
+    vortex_pivco_bytes::initialize(session);
     session.arrays().register(Patched);
 
     vortex_alp::initialize(session);

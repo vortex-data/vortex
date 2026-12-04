@@ -8115,6 +8115,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pivco"
+version = "0.0.1"
+source = "git+https://github.com/spiraldb/pivco?rev=ece04d26489f978edaefbce12ac7aac9804637e4#ece04d26489f978edaefbce12ac7aac9804637e4"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11069,6 +11077,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco-bytes",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
@@ -11315,6 +11324,7 @@ dependencies = [
  "vortex-onpair",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco-bytes",
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
@@ -11828,6 +11838,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-onpair",
  "vortex-pco",
+ "vortex-pivco-bytes",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
@@ -12212,6 +12223,22 @@ dependencies = [
  "vortex-mask",
  "vortex-session",
  "vortex-zigzag",
+]
+
+[[package]]
+name = "vortex-pivco-bytes"
+version = "0.1.0"
+dependencies = [
+ "codspeed-divan-compat",
+ "pivco",
+ "prost 0.14.6",
+ "rand 0.10.4",
+ "rstest",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
 ]
 
 [[package]]
