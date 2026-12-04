@@ -134,10 +134,19 @@ pub(crate) fn pack_alprd_dictionary(entries: &[u16]) -> VortexResult<AlpRdDictio
 /// them down.
 const LOOP_RANGES_MIN_INPUT_LEN: u64 = 64;
 
-/// Kernel entry-point suffix and grid-sizing mode selected while packing a [`CudaDispatchPlan`].
+/// Launch configuration selected while packing a [`CudaDispatchPlan`].
+///
+/// Decouples the compiled kernel entry point from grid sizing: plans with large input stages
+/// request a resident grid (`dynamic_dispatch_<ptype>_loop_ranges`), while any record requiring a
+/// specialized entry point (such as `ScalarOp::DELTA` → `dynamic_dispatch_<ptype>_delta`, which
+/// supports both full and resident grids) overrides `suffix` without changing `resident_grid`.
 #[derive(Clone, Copy)]
 struct KernelLaunch {
+    /// Optional entry-point suffix after `dynamic_dispatch_<ptype>` (e.g. `"loop_ranges"` or
+    /// `"delta"`). `None` selects the default single-range kernel.
     suffix: Option<&'static str>,
+    /// When `true`, caps the grid to one wave of resident blocks so each block loops over multiple
+    /// output ranges and amortizes decoding its input stages into shared memory.
     resident_grid: bool,
 }
 
@@ -202,7 +211,7 @@ pub struct CudaDispatchPlan {
 /// contiguous. The packer writes those records from the front and puts payloads such as
 /// ALP-RD dictionaries at the back, where ops can reference them by byte offset.
 struct PlanPacker {
-    /// Kernel parameter and input-stage row count used for dispatch.
+    /// Kernel parameter and launch configuration used for dispatch.
     packed_plan: CudaDispatchPlan,
     /// Unwritten bytes in the plan: the next record starts at `start`, the next payload ends at `end`.
     unwritten_range: Range<usize>,
