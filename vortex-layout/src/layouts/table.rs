@@ -19,7 +19,9 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::StructFields;
 use vortex_error::VortexResult;
+use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
@@ -59,8 +61,8 @@ struct StructDispatch;
 impl TableDispatch for StructDispatch {
     fn dispatch(&self, dtype: &DType, table: &TableStrategy) -> Option<Arc<dyn LayoutStrategy>> {
         dtype
-            .is_struct()
-            .then(|| Arc::new(table.struct_strategy()) as Arc<dyn LayoutStrategy>)
+            .as_struct_fields_opt()
+            .map(|fields| Arc::new(table.struct_strategy(fields)) as Arc<dyn LayoutStrategy>)
     }
 }
 
@@ -72,12 +74,14 @@ impl TableDispatch for VariantDispatch {
             return None;
         }
         // The stored struct goes back through a clean dispatcher, so that its shredded child is
-        // split into columns, and a Variant in it is split in turn.
-        let storage = table.descend_clean();
-        Some(Arc::new(VariantStrategy::new(
-            Arc::new(storage),
-            Arc::clone(&table.leaf),
-        )))
+        // split into columns. Its residual core must never re-enter the logical column's shredding
+        // policy.
+        let mut writer =
+            VariantStrategy::new(Arc::new(table.descend_clean()), Arc::clone(&table.leaf));
+        if let Some((path, policy)) = &table.variant_shredding {
+            writer = writer.with_shredding(path.clone(), Arc::clone(policy));
+        }
+        Some(Arc::new(writer))
     }
 }
 
@@ -95,7 +99,7 @@ impl TableDispatch for ListDispatch {
         // whole column into one array: nested list validity has one row per parent element and
         // can grow to tens of megabytes. The leaf strategy chunks it like offsets.
         let list_layout = ListLayoutStrategy::default()
-            .with_elements(Arc::new(table.descend_clean()))
+            .with_elements(Arc::new(table.descend_field(&Field::ElementType)))
             .with_offsets(Arc::clone(&table.leaf))
             .with_validity(Arc::clone(&table.leaf))
             .with_fallback(Arc::clone(&table.leaf));
@@ -118,6 +122,8 @@ impl TableDispatch for ListDispatch {
 /// Custom rules can be prepended with [`with_dispatcher`][Self::with_dispatcher] or replaced
 /// wholesale with [`with_dispatchers`][Self::with_dispatchers].
 pub struct TableStrategy {
+    /// Logical column and schema policy, present only while traversing user data.
+    variant_shredding: Option<(FieldPath, Arc<dyn VariantShreddingPolicy>)>,
     /// A set of field-path overrides, e.g. to force one column to be compact-compressed. Keys are
     /// paths relative to the level this dispatcher sits at.
     leaf_writers: HashMap<FieldPath, Arc<dyn LayoutStrategy>>,
@@ -157,6 +163,7 @@ impl TableStrategy {
     /// ```
     pub fn new(validity: Arc<dyn LayoutStrategy>, fallback: Arc<dyn LayoutStrategy>) -> Self {
         Self {
+            variant_shredding: None,
             leaf_writers: Default::default(),
             validity,
             leaf: fallback,
@@ -213,6 +220,12 @@ impl TableStrategy {
             self.leaf_writers
                 .insert(self.validate_path(field_path), strategy);
         }
+        self
+    }
+
+    /// Selects shredding schemas for the logical Variant columns handled by this dispatcher.
+    pub fn with_variant_shredding(mut self, policy: Arc<dyn VariantShreddingPolicy>) -> Self {
+        self.variant_shredding = Some((FieldPath::root(), policy));
         self
     }
 
@@ -285,12 +298,18 @@ impl TableStrategy {
     ///
     /// Each field that has an override (or a deeper override beneath it) is resolved up front;
     /// every other field falls through to a clean descended dispatcher.
-    fn struct_strategy(&self) -> StructStrategy {
+    fn struct_strategy(&self, fields: &StructFields) -> StructStrategy {
         let mut field_writers: HashMap<FieldName, Arc<dyn LayoutStrategy>> = HashMap::default();
 
-        // The distinct named first-segments of our override paths are the only fields that need
-        // anything other than the default dispatcher.
+        // A Variant policy needs the path of each logical column it might reach.
         let mut named_first: HashSet<FieldName> = HashSet::default();
+        if self.variant_shredding.is_some() {
+            for (name, dtype) in fields.names().iter().zip(fields.fields()) {
+                if dtype.is_variant() || dtype.is_struct() || dtype.is_list() {
+                    named_first.insert(name.clone());
+                }
+            }
+        }
         for path in self.leaf_writers.keys() {
             if let Some(Field::Name(name)) = path.parts().first() {
                 named_first.insert(name.clone());
@@ -329,9 +348,17 @@ impl TableStrategy {
 
         Self {
             leaf_writers: new_writers,
-            validity: Arc::clone(&self.validity),
-            leaf: Arc::clone(&self.leaf),
-            dispatchers: self.dispatchers.clone(),
+            ..self.descend_field(field)
+        }
+    }
+
+    fn descend_field(&self, field: &Field) -> Self {
+        Self {
+            variant_shredding: self
+                .variant_shredding
+                .as_ref()
+                .map(|(path, policy)| (path.clone().push(field.clone()), Arc::clone(policy))),
+            ..self.descend_clean()
         }
     }
 
@@ -339,6 +366,7 @@ impl TableStrategy {
     /// that carry no override.
     fn descend_clean(&self) -> Self {
         Self {
+            variant_shredding: None,
             leaf_writers: HashMap::default(),
             validity: Arc::clone(&self.validity),
             leaf: Arc::clone(&self.leaf),
