@@ -3,13 +3,16 @@
 
 use hegel::TestCase;
 use hegel::generators as gs;
-use vortex_array::ArrayRef;
+use rstest::rstest;
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
@@ -21,17 +24,8 @@ use crate::Enum;
 use crate::EnumMetadata;
 use crate::SESSION;
 use crate::enum_to_utf8;
+use crate::tests::enum_array;
 use crate::utf8_to_enum;
-
-/// A nullable enum array over `variants` with the given storage codes.
-fn enum_array(variants: &[&str], codes: &[Option<u32>]) -> VortexResult<ArrayRef> {
-    let storage = PrimitiveArray::from_option_iter(codes.iter().copied()).into_array();
-
-    Ok(
-        ExtensionArray::try_new_from_vtable(Enum, EnumMetadata::try_new(variants)?, storage)?
-            .into_array(),
-    )
-}
 
 fn check_round_trip(tc: &TestCase) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
@@ -42,9 +36,10 @@ fn check_round_trip(tc: &TestCase) -> VortexResult<()> {
     );
     let variants = variants.iter().map(String::as_str).collect::<Vec<_>>();
     let len = tc.draw(gs::integers::<usize>().max_value(8));
+    let last_code = u32::try_from(variants.len())?.checked_sub(1);
     let codes = (0..len)
         .map(|_| {
-            let last_code = u32::try_from(variants.len()).ok()?.checked_sub(1)?;
+            let last_code = last_code?;
             tc.draw(gs::booleans())
                 .then(|| tc.draw(gs::integers::<u32>().max_value(last_code)))
         })
@@ -71,6 +66,21 @@ fn check_round_trip(tc: &TestCase) -> VortexResult<()> {
 #[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn test_enum_utf8_round_trip(tc: TestCase) {
     check_round_trip(&tc).vortex_expect("enum values must round-trip through UTF-8 text");
+}
+
+#[rstest]
+#[case::nullable(Nullability::Nullable)]
+#[case::non_nullable(Nullability::NonNullable)]
+fn test_empty_utf8_round_trip(#[case] nullability: Nullability) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = Canonical::empty(&DType::Utf8(nullability)).into_array();
+    let metadata = EnumMetadata::try_new(["red"])?;
+
+    let encoded = input.clone().apply(&utf8_to_enum(root(), metadata))?;
+    assert_eq!(encoded.dtype().nullability(), nullability);
+    assert_arrays_eq!(encoded.apply(&enum_to_utf8(root()))?, input, &mut ctx);
+
+    Ok(())
 }
 
 #[test]

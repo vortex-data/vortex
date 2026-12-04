@@ -123,19 +123,29 @@ impl ScalarFnVTable for EnumToUtf8 {
             .clone()
             .execute::<PrimitiveArray>(ctx)?;
         let mask = codes.validity()?.execute_mask(codes.len(), ctx)?;
-        let variant_count = metadata.len();
-        for (&code, valid) in codes.as_slice::<u32>().iter().zip(mask.iter()) {
-            vortex_ensure!(
-                !valid || (code as usize) < variant_count,
-                "enum code must be less than the variant count {variant_count}, got {code}"
-            );
-        }
+        validate_codes(codes.as_slice(), mask.iter(), metadata.len())?;
 
         let variants = VarBinViewArray::from_iter_str(metadata.variants()).into_array();
+
         Ok(DictArray::try_new(codes.into_array(), variants)?.into_array())
     }
 
     fn is_strict(&self, _: &Self::Options) -> bool {
         true
     }
+}
+
+fn validate_codes(
+    codes: &[u32],
+    valid_rows: impl Iterator<Item = bool>,
+    variant_count: usize,
+) -> VortexResult<()> {
+    for (&code, valid) in codes.iter().zip(valid_rows) {
+        vortex_ensure!(
+            !valid || (code as usize) < variant_count,
+            "enum code must be less than the variant count {variant_count}, got {code}"
+        );
+    }
+
+    Ok(())
 }

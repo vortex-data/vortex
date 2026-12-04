@@ -13,6 +13,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::varbinview::ResolvedViews;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtDTypeRef;
@@ -24,6 +25,7 @@ use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -106,37 +108,11 @@ impl ScalarFnVTable for Utf8ToEnum {
             return Ok(Canonical::empty(&DType::Extension(enum_dtype)).into_array());
         }
 
-        let len = input.len();
         let text = input.execute::<VarBinViewArray>(ctx)?;
         let validity = text.validity()?;
-        let mask = validity.execute_mask(len, ctx)?;
-        let views = text.resolved_views();
-
-        // Keys are the variant bytes, so rows are looked up without a UTF-8 check. Variants
-        // are unique, so no key is overwritten.
-        let codes_by_variant = metadata
-            .variants()
-            .zip(0u32..)
-            .map(|(variant, code)| (variant.as_bytes(), code))
-            .collect::<HashMap<_, _>>();
-
-        let mut codes = BufferMut::<u32>::with_capacity(len);
-        for (index, valid) in mask.iter().enumerate() {
-            let code = if valid {
-                let value = views.bytes(index);
-                *codes_by_variant.get(value).ok_or_else(|| {
-                    vortex_err!(
-                        "utf8_to_enum value must be one of the variants [{metadata}], got {:?}",
-                        String::from_utf8_lossy(value)
-                    )
-                })?
-            } else {
-                0
-            };
-            codes.push(code);
-        }
-
-        let storage = PrimitiveArray::new(codes.freeze(), validity);
+        let mask = validity.execute_mask(text.len(), ctx)?;
+        let codes = encode_variants(&text.resolved_views(), mask.iter(), metadata)?;
+        let storage = PrimitiveArray::new(codes, validity);
 
         Ok(ExtensionArray::try_new(enum_dtype, storage.into_array())?.into_array())
     }
@@ -144,6 +120,38 @@ impl ScalarFnVTable for Utf8ToEnum {
     fn is_strict(&self, _: &Self::Options) -> bool {
         true
     }
+}
+
+fn encode_variants(
+    text: &ResolvedViews<'_>,
+    valid_rows: impl Iterator<Item = bool>,
+    metadata: &EnumMetadata,
+) -> VortexResult<Buffer<u32>> {
+    // Look up variants by bytes so the loop does not revalidate UTF-8.
+    let codes_by_variant = metadata
+        .variants()
+        .zip(0u32..)
+        .map(|(variant, code)| (variant.as_bytes(), code))
+        .collect::<HashMap<_, _>>();
+
+    let mut codes = BufferMut::with_capacity(text.len());
+    for (view, valid) in text.views().iter().zip(valid_rows) {
+        if !valid {
+            codes.push(0);
+            continue;
+        }
+
+        let value = text.view_bytes(view);
+        let code = codes_by_variant.get(value).ok_or_else(|| {
+            vortex_err!(
+                "utf8_to_enum value must be one of the variants [{metadata}], got {:?}",
+                String::from_utf8_lossy(value)
+            )
+        })?;
+        codes.push(*code);
+    }
+
+    Ok(codes.freeze())
 }
 
 /// Resolves the enum dtype with `metadata` for a UTF-8 input.
