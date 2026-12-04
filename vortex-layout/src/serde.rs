@@ -6,7 +6,6 @@ use std::mem::size_of;
 use std::sync::LazyLock;
 
 use flatbuffers::FlatBufferBuilder;
-use flatbuffers::Follow;
 use flatbuffers::VerifierOptions;
 use flatbuffers::WIPOffset;
 use flatbuffers::root_with_opts;
@@ -24,6 +23,7 @@ use crate::DynLayout;
 use crate::LayoutBuildContext;
 use crate::LayoutContext;
 use crate::LayoutDeserialization;
+use crate::LayoutId;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::ViewedLayoutChildren;
