@@ -11116,7 +11116,6 @@ dependencies = [
  "arcref",
  "arrow-buffer 60.2.0",
  "bytes",
- "cfg-if",
  "codspeed-divan-compat",
  "enum-iterator",
  "fearless_simd",

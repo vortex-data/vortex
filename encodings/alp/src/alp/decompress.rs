@@ -19,6 +19,7 @@ use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::patches::Patches;
 use vortex_buffer::BufferMut;
+use vortex_buffer::simd_level;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -72,7 +73,7 @@ fn decode(
 
     Ok(match_each_alp_float_ptype!(ptype, |T| {
         let mut alp_buffer = encoded.into_buffer_mut();
-        decode_inplace::<T>(Level::new(), alp_buffer.as_mut_slice(), exponents);
+        decode_inplace::<T>(simd_level(), alp_buffer.as_mut_slice(), exponents);
 
         // SAFETY: `T::ALPInt` has the same size and alignment as `T`, and every bit pattern is a
         // valid `T`.
@@ -146,7 +147,7 @@ fn decode_and_patch_chunks<T, I, C>(
 {
     let array_len = values.len();
     let offset_within_chunk = patches.offset_within_chunk().unwrap_or(0);
-    let level = Level::new();
+    let level = simd_level();
 
     for chunk_idx in 0..patches_chunk_offsets.len() {
         let chunk_range = chunk_range(chunk_idx, patches.offset(), array_len);
