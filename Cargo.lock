@@ -11045,6 +11045,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vortex",
+ "vortex-aggregates",
  "vortex-alp",
  "vortex-array",
  "vortex-arrow",
@@ -11078,6 +11079,27 @@ dependencies = [
  "vortex-uuid",
  "vortex-zigzag",
  "vortex-zstd",
+]
+
+[[package]]
+name = "vortex-aggregates"
+version = "0.1.0"
+dependencies = [
+ "cfg-if",
+ "codspeed-divan-compat",
+ "enum-iterator",
+ "itertools 0.14.0",
+ "mimalloc",
+ "num-traits",
+ "prost 0.14.6",
+ "rand 0.10.4",
+ "rstest",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
 ]
 
 [[package]]
@@ -11153,6 +11175,7 @@ dependencies = [
  "tabled",
  "test-with",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-array-macros",
  "vortex-bench-support",
@@ -11616,6 +11639,7 @@ dependencies = [
  "rand 0.10.4",
  "rstest",
  "smallvec",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-bench-support",
  "vortex-buffer",
@@ -11720,6 +11744,7 @@ dependencies = [
  "rstest",
  "smallvec",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -11808,6 +11833,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "vortex-aggregates",
  "vortex-alp",
  "vortex-array",
  "vortex-arrow",
@@ -11882,6 +11908,7 @@ dependencies = [
  "rstest",
  "rustc-hash",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -12084,6 +12111,7 @@ dependencies = [
  "tracing",
  "twox-hash",
  "uuid",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-btrblocks",
@@ -12304,6 +12332,7 @@ dependencies = [
  "smallvec",
  "tokio",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
