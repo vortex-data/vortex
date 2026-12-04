@@ -228,8 +228,8 @@ paste = "1.0.15"
 pco = "1.1.0"
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.15"
-# spiraldb/pivco `develop` (includes `BytesView`, spiraldb/pivco#52, and the encode speed-ups up to spiraldb/pivco#58, and the integer codec of spiraldb/pivco#64).
-pivco = { git = "https://github.com/spiraldb/pivco", rev = "f41c3f96ac028522aee4049897cecf81dacaf4ab", features = [
+# spiraldb/pivco `develop` (includes `BytesView`, spiraldb/pivco#52, and the encode speed-ups up to spiraldb/pivco#58, the integer codec of spiraldb/pivco#64, and its encode speed-ups in spiraldb/pivco#57).
+pivco = { git = "https://github.com/spiraldb/pivco", rev = "cdb816b22a5a431538c536063f93d954987e6154", features = [
     "std",
 ] }
 primitive-types = { version = "0.14.0" }
