@@ -33,12 +33,12 @@ use crate::dtype::DType;
 ///
 /// Use [`super::AggregateFn::new()`] to construct, and [`super::AggregateFn::erased()`] to
 /// obtain an [`AggregateFnRef`].
-/// Projection does not inspect heap allocations owned by the bound options.
 #[derive(Clone)]
 pub struct AggregateFnRef(pub(super) Arc<dyn DynAggregateFn>);
 
 impl ProjectRetainedSize for AggregateFnRef {
     fn visit_retained<'a>(&'a self, size: &mut RetainedSize<'a>) {
+        // Bound options are erased with the function, so only the inline payload is visible.
         size.visit_arc(&self.0, |_, _| {});
     }
 }
