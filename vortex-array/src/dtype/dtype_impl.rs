@@ -321,6 +321,23 @@ impl DType {
         }
     }
 
+    /// Test this dtype and its nested logical dtypes, treating extensions as opaque.
+    pub fn any_node(&self, predicate: &impl Fn(&DType) -> bool) -> bool {
+        predicate(self)
+            || match self {
+                List(element, _) | FixedSizeList(element, ..) => element.any_node(predicate),
+                Struct(fields, _) => fields.field_dtypes().any(|field| field.any_node(predicate)),
+                Map(map, _) => {
+                    map.key_dtype().any_node(predicate) || map.value_dtype().any_node(predicate)
+                }
+                Union(variants, _) => variants
+                    .variants()
+                    .any(|variant| variant.any_node(predicate)),
+                Null | Bool(_) | Primitive(..) | Decimal(..) | Utf8(_) | Binary(_)
+                | FixedSizeBinary(..) | Variant(_) | Extension(_) => false,
+            }
+    }
+
     /// Returns the number of bytes occupied by a single scalar of this fixed-width type.
     ///
     /// Returns `None` for variable-width types and sizes that exceed [`usize::MAX`].

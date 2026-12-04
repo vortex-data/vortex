@@ -1526,6 +1526,11 @@ fn test_can_be_pushed_down_column_supported(test_schema: Schema) -> DFResult<()>
 #[rstest]
 #[case::interval(DataType::Interval(IntervalUnit::YearMonth))]
 #[case::fixed_size_binary(DataType::FixedSizeBinary(16))]
+#[case::list_of_fixed_size_binary(DataType::List(Arc::new(Field::new(
+    "item",
+    DataType::FixedSizeBinary(3),
+    true,
+))))]
 #[case::decimal32(DataType::Decimal32(1, 2))]
 #[case::decimal64(DataType::Decimal64(1, 2))]
 #[case::decimal128(DataType::Decimal128(1, 2))]

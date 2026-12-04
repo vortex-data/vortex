@@ -39,6 +39,7 @@ use vortex::expr::ArrayExprExt;
 use vortex_arrow::ArrowSessionExt;
 
 use crate::box_wrapper;
+use crate::dtype::check_arrow_import_dtype;
 use crate::dtype::vx_dtype;
 use crate::dtype::vx_dtype_variant;
 use crate::error::try_or;
@@ -491,6 +492,7 @@ pub unsafe extern "C" fn vx_array_from_arrow(
         drop(ffi_schema);
         let arrow_array = make_array(array_data);
         let vortex_array = session.arrow().from_arrow_array(arrow_array, &field)?;
+        check_arrow_import_dtype(vortex_array.dtype())?;
         Ok(vx_array::new(vortex_array))
     })
 }
@@ -722,9 +724,11 @@ mod tests {
 
     use crate::array::*;
     use crate::dtype::vx_dtype_free;
+    use crate::dtype::vx_dtype_from_arrow_schema;
     use crate::dtype::vx_dtype_get_variant;
     use crate::dtype::vx_dtype_variant;
     use crate::error::vx_error_free;
+    use crate::error::vx_error_message;
     use crate::expression::vx_expression_free;
     use crate::scalar::*;
     use crate::session::vx_session_free;
@@ -734,6 +738,54 @@ mod tests {
     use crate::tests::assert_no_error;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_arrow_import_rejects_nested_fixed_size_binary() -> VortexResult<()> {
+        let dtype = arrow_schema::DataType::Struct(
+            vec![Field::new(
+                "bytes",
+                arrow_schema::DataType::FixedSizeBinary(3),
+                false,
+            )]
+            .into(),
+        );
+        let array = arrow_array::new_empty_array(&dtype);
+        let (mut ffi_array, mut ffi_schema) = arrow_array::ffi::to_ffi(&array.to_data())?;
+        let session = vx_session_new_with(|s| s);
+        let mut error = ptr::null_mut();
+        let imported = unsafe {
+            vx_array_from_arrow(
+                session,
+                &raw mut ffi_array,
+                &raw mut ffi_schema,
+                false,
+                &raw mut error,
+            )
+        };
+        assert!(imported.is_null());
+        assert!(ffi_array.is_released());
+        assert!(ffi_schema.release().is_none());
+        assert!(
+            unsafe { vx_error_message(error).as_str() }?.contains("FixedSizeBinary Arrow imports")
+        );
+        unsafe { vx_error_free(error) };
+
+        let mut ffi_schema = FFI_ArrowSchema::try_from(&dtype)?;
+        let mut error = ptr::null_mut();
+        let imported =
+            unsafe { vx_dtype_from_arrow_schema(session, &raw mut ffi_schema, &raw mut error) };
+        assert!(imported.is_null());
+        assert!(ffi_schema.release().is_none());
+        assert!(
+            unsafe { vx_error_message(error).as_str() }?.contains("FixedSizeBinary Arrow imports")
+        );
+        unsafe {
+            vx_error_free(error);
+            vx_session_free(session);
+        }
+        Ok(())
+    }
 
     unsafe fn get_i32(session: *const vx_session, array: *const vx_array, index: usize) -> i32 {
         let mut error = ptr::null_mut();

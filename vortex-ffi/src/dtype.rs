@@ -10,6 +10,7 @@ use arrow_schema::Schema;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
 use vortex::error::VortexExpect;
+use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_panic;
 use vortex_arrow::ArrowSessionExt;
@@ -326,10 +327,18 @@ pub unsafe extern "C" fn vx_dtype_from_arrow_schema(
         let session = vx_session::try_as_ref(session)?;
         let arrow_schema = Schema::try_from(&ffi_schema)?;
         drop(ffi_schema);
-        Ok(vx_dtype::new(
-            session.arrow().from_arrow_schema(&arrow_schema)?,
-        ))
+        let dtype = session.arrow().from_arrow_schema(&arrow_schema)?;
+        check_arrow_import_dtype(&dtype)?;
+        Ok(vx_dtype::new(dtype))
     })
+}
+
+pub(crate) fn check_arrow_import_dtype(dtype: &DType) -> VortexResult<()> {
+    vortex_ensure!(
+        !dtype.any_node(&DType::is_fixed_size_binary),
+        "FixedSizeBinary Arrow imports are not supported in FFI yet"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

@@ -213,8 +213,18 @@ impl PyDType {
             .arrow()
             .from_arrow_field(&Field::new("_", arrow_dtype, !non_nullable))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        check_arrow_import_dtype(&dtype)?;
         Self::init(cls.py(), dtype)
     }
+}
+
+pub(crate) fn check_arrow_import_dtype(dtype: &DType) -> PyResult<()> {
+    if dtype.any_node(&DType::is_fixed_size_binary) {
+        return Err(PyValueError::new_err(
+            "FixedSizeBinary Arrow imports are not supported in Python yet",
+        ));
+    }
+    Ok(())
 }
 
 fn import_arrow_dtype(obj: &Bound<PyAny>) -> PyResult<DataType> {

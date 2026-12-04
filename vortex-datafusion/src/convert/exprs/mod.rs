@@ -353,6 +353,9 @@ impl DefaultExpressionConverter {
         else {
             return Ok(None);
         };
+        if !convertible::pushdown_dtype_supported(&input_dtype) {
+            return Ok(None);
+        }
         let Some(converted) = self.convert_tree(expr, &ctx, None)? else {
             return Ok(None);
         };
