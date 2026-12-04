@@ -14,6 +14,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::assert_arrays_eq;
+use vortex_array::dtype::extension::ExtDType;
 use vortex_array::session::ArraySessionExt;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_buffer::ByteBufferMut;
@@ -21,6 +22,8 @@ use vortex_buffer::buffer;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionInclusion;
 use vortex_edition::EditionSessionExt;
+use vortex_enum::Enum;
+use vortex_enum::EnumMetadata;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_file::OpenOptionsSessionExt;
@@ -172,5 +175,43 @@ async fn duration_file_round_trip() -> VortexResult<()> {
 
     let actual = file.scan()?.into_array_stream()?.read_all().await?;
     assert_arrays_eq!(actual, duration, &mut session.create_execution_ctx());
+    Ok(())
+}
+
+#[tokio::test]
+async fn enum_file_round_trip_requires_unstable_for_writes() -> VortexResult<()> {
+    let session = VortexSession::default();
+    let codes = buffer![1u32, 0, 1].into_array();
+    let metadata = EnumMetadata::try_new(["low", "high"])?;
+    let dtype = ExtDType::<Enum>::try_from_storage(metadata, codes.dtype().clone())?.erased();
+    let array = ExtensionArray::try_new(dtype, codes)?.into_array();
+
+    let mut rejected = ByteBufferMut::empty();
+    let error = session
+        .write_options()
+        .write(&mut rejected, array.clone().to_array_stream())
+        .await
+        .err()
+        .ok_or_else(|| vortex_err!("enum was accepted without an edition opt-in"))?;
+    assert!(
+        error
+            .to_string()
+            .contains("Extension DType vortex.enum not permitted"),
+        "{error}"
+    );
+
+    session.enable_edition(UNSTABLE)?;
+    let mut bytes = ByteBufferMut::empty();
+    session
+        .write_options()
+        .write(&mut bytes, array.clone().to_array_stream())
+        .await?;
+
+    let reader = VortexSession::default();
+    let file = reader.open_options().open_buffer(bytes)?;
+    assert_eq!(file.dtype(), array.dtype());
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, array, &mut reader.create_execution_ctx());
+
     Ok(())
 }
