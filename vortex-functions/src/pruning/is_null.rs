@@ -28,7 +28,9 @@ impl StatsRewriteRule for IsNullNullCountStatsRewrite {
         expr: &BoundExpression,
         session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
-        Ok(null_count(expr.child(0), session).map(|null_count| eq(null_count, lit(0u64))))
+        null_count(expr.child(0), session)
+            .map(|null_count| eq(null_count, lit(0u64)))
+            .transpose()
     }
 
     fn satisfy(
@@ -36,7 +38,9 @@ impl StatsRewriteRule for IsNullNullCountStatsRewrite {
         expr: &BoundExpression,
         session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
-        Ok(null_count(expr.child(0), session).map(|null_count| eq(null_count, row_count())))
+        null_count(expr.child(0), session)
+            .map(|null_count| eq(null_count, row_count()))
+            .transpose()
     }
 }
 

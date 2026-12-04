@@ -28,15 +28,15 @@ use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
 use vortex_expr::bound::checked_add;
+use vortex_expr::bound::compare_with_mode;
 use vortex_expr::bound::get_item;
-use vortex_expr::bound::gt;
-use vortex_expr::bound::gt_eq;
 use vortex_expr::bound::lit;
-use vortex_expr::bound::lt;
-use vortex_expr::bound::lt_eq;
 use vortex_expr::bound::numeric;
 use vortex_expr::stats::bound::stat;
 use vortex_functions::expr::bound::case_when;
@@ -166,12 +166,29 @@ fn square(e: BoundExpression) -> BoundExpression {
     numeric(NumericOperator::Mul, e.clone(), e)
 }
 
+/// Compares two f64 bounds of the query or zone.
+fn compare_bounds(
+    op: CompareOperator,
+    lhs: BoundExpression,
+    rhs: BoundExpression,
+) -> BoundExpression {
+    compare_with_mode(op, CompareMode::TOTAL_ORDER, lhs, rhs).vortex_expect("AABB bounds are f64")
+}
+
 /// `max(a, b)`.
 fn maximum(a: BoundExpression, b: BoundExpression) -> BoundExpression {
-    case_when(gt(a.clone(), b.clone()), a, b)
+    case_when(
+        compare_bounds(CompareOperator::Gt, a.clone(), b.clone()),
+        a,
+        b,
+    )
 }
 
 /// `min(a, b)`.
 fn minimum(a: BoundExpression, b: BoundExpression) -> BoundExpression {
-    case_when(lt(a.clone(), b.clone()), a, b)
+    case_when(
+        compare_bounds(CompareOperator::Lt, a.clone(), b.clone()),
+        a,
+        b,
+    )
 }

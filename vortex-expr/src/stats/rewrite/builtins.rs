@@ -24,12 +24,10 @@ use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::bound::and;
-use crate::bound::and_collect;
 use crate::bound::cast;
 use crate::bound::compare_with_mode;
 use crate::bound::eq;
@@ -295,10 +293,12 @@ fn compare_falsify<P: NonNanProof>(
         CompareOperator::Eq => {
             let left = min(lhs, session)
                 .zip(max(rhs, session))
-                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b))
+                .transpose()?;
             let right = min(rhs, session)
                 .zip(max(lhs, session))
-                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b))
+                .transpose()?;
             or_collect(left.into_iter().chain(right))
                 .map(|value_predicate| {
                     with_non_nan_guards::<P>([lhs, rhs], value_predicate, session)
@@ -313,8 +313,8 @@ fn compare_falsify<P: NonNanProof>(
                 with_non_nan_guards::<P>(
                     [lhs, rhs],
                     and(
-                        cmp(CompareOperator::Eq, min_lhs, max_rhs),
-                        cmp(CompareOperator::Eq, max_lhs, min_rhs),
+                        cmp(CompareOperator::Eq, min_lhs, max_rhs)?,
+                        cmp(CompareOperator::Eq, max_lhs, min_rhs)?,
                     ),
                     session,
                 )
@@ -324,28 +324,28 @@ fn compare_falsify<P: NonNanProof>(
         CompareOperator::Gt => max(lhs, session)
             .zip(min(rhs, session))
             .map(|(a, b)| {
-                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Lte, a, b), session)
+                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Lte, a, b)?, session)
             })
             .transpose()?
             .flatten(),
         CompareOperator::Gte => max(lhs, session)
             .zip(min(rhs, session))
             .map(|(a, b)| {
-                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Lt, a, b), session)
+                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Lt, a, b)?, session)
             })
             .transpose()?
             .flatten(),
         CompareOperator::Lt => min(lhs, session)
             .zip(max(rhs, session))
             .map(|(a, b)| {
-                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Gte, a, b), session)
+                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Gte, a, b)?, session)
             })
             .transpose()?
             .flatten(),
         CompareOperator::Lte => min(lhs, session)
             .zip(max(rhs, session))
             .map(|(a, b)| {
-                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Gt, a, b), session)
+                with_non_nan_guards::<P>([lhs, rhs], cmp(CompareOperator::Gt, a, b)?, session)
             })
             .transpose()?
             .flatten(),
@@ -414,18 +414,17 @@ fn compare_satisfy(
             .map(|(a, b)| cmp(CompareOperator::Lte, a, b)),
         CompareOperator::Eq | CompareOperator::NotEq => None,
     };
-    let Some(value_predicate) = value_predicate else {
+    let Some(value_predicate) = value_predicate.transpose()? else {
         return Ok(None);
     };
-    let Some(null_checks) = [lhs, rhs]
-        .into_iter()
-        .map(|operand| null_count(operand, session).map(|count| eq(count, lit(0u64))))
-        .collect::<Option<Vec<_>>>()
+    let (Some(lhs_nulls), Some(rhs_nulls)) = (null_count(lhs, session), null_count(rhs, session))
     else {
         return Ok(None);
     };
-    let guarded = and_collect(null_checks.into_iter().chain([value_predicate]))
-        .vortex_expect("at least one predicate");
+    let guarded = and(
+        and(eq(lhs_nulls, lit(0u64))?, eq(rhs_nulls, lit(0u64))?),
+        value_predicate,
+    );
     with_non_nan_guards::<NanCountProof>([lhs, rhs], guarded, session)
 }
 
@@ -463,7 +462,9 @@ impl StatsRewriteRule for IsNotNullNullCountStatsRewrite {
         expr: &BoundExpression,
         session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
-        Ok(null_count(expr.child(0), session).map(|null_count| eq(null_count, row_count())))
+        null_count(expr.child(0), session)
+            .map(|null_count| eq(null_count, row_count()))
+            .transpose()
     }
 
     fn satisfy(
@@ -471,7 +472,9 @@ impl StatsRewriteRule for IsNotNullNullCountStatsRewrite {
         expr: &BoundExpression,
         session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
-        Ok(null_count(expr.child(0), session).map(|null_count| eq(null_count, lit(0u64))))
+        null_count(expr.child(0), session)
+            .map(|null_count| eq(null_count, lit(0u64)))
+            .transpose()
     }
 }
 
@@ -1086,8 +1089,24 @@ mod tests {
     #[test]
     fn skips_falsifier_when_min_max_unsupported_for_dtype() -> VortexResult<()> {
         let s = struct_scalar();
-        assert_eq!(falsify(&lt_eq(col("n"), lit(s.clone())))?, None);
-        assert_eq!(falsify(&eq(col("n"), lit(s)))?, None);
+        assert_eq!(
+            falsify(&compare_with_mode(
+                CompareOperator::Lte,
+                CompareMode::TOTAL_ORDER,
+                col("n"),
+                lit(s.clone()),
+            ))?,
+            None
+        );
+        assert_eq!(
+            falsify(&compare_with_mode(
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+                col("n"),
+                lit(s),
+            ))?,
+            None
+        );
         Ok(())
     }
 
