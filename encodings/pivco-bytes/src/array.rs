@@ -192,7 +192,7 @@ fn empty_aligned_buffer() -> BufferHandle {
 impl PivcoBytesData {
     /// Constructs [`PivcoBytesData`] from its parts, checking the block geometry.
     ///
-    /// The buffers are checked against the array length by [`Self::validate`], which every array
+    /// The buffers are checked against the array length by `validate`, which every array
     /// construction runs.
     pub fn try_new(
         block_size: usize,
