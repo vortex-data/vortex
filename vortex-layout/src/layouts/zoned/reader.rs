@@ -15,7 +15,7 @@ use vortex_array::dtype::FieldMask;
 use vortex_buffer::BitBufferMut;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
 use vortex_expr::BoundExpression;
 use vortex_mask::Mask;
@@ -28,7 +28,7 @@ use crate::LazyReaderChildren;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::VTable;
-use crate::layouts::zoned::ZoneMapSpec;
+use crate::layouts::zoned::ZonePartitioning;
 use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::pruning::PruningState;
 use crate::segments::SegmentSource;
@@ -36,7 +36,7 @@ use crate::segments::SegmentSource;
 pub struct ZonedReader {
     dtype: DType,
     row_count: u64,
-    zone_map: ZoneMapSpec,
+    partitioning: ZonePartitioning,
     name: Arc<str>,
     lazy_children: Arc<LazyReaderChildren>,
     pruning: PruningState,
@@ -45,7 +45,6 @@ pub struct ZonedReader {
 impl ZonedReader {
     pub(super) fn try_new<V>(
         layout: Layout<V>,
-        zone_count: usize,
         name: Arc<str>,
         segment_source: Arc<dyn SegmentSource>,
         session: VortexSession,
@@ -54,8 +53,16 @@ impl ZonedReader {
     where
         V: VTable<LayoutData = ZonedData>,
     {
-        let aggregate_fns = layout.aggregate_fns();
-        let dtypes = vec![layout.dtype().clone(), layout.stats_table_dtype().clone()];
+        let zone_map = layout.data().only_zone_map()?;
+        // The only zone map is zone map 0, and zone map `i` is child `i + 1`.
+        let zones_child = 1;
+        let (Some(partitioning), Some(aggregate_fns)) =
+            (zone_map.partitioning(), zone_map.aggregate_fns())
+        else {
+            vortex_bail!("zoned layout reader requires a zone map that it can read");
+        };
+
+        let dtypes = vec![layout.dtype().clone(), zone_map.child_dtype()];
         let names = vec![Arc::clone(&name), format!("{}.zones", name).into()];
         let lazy_children = Arc::new(LazyReaderChildren::new(
             Arc::clone(layout.children()),
@@ -67,31 +74,28 @@ impl ZonedReader {
         ));
         let dtype = layout.dtype().clone();
         let row_count = layout.row_count();
-        let zone_map = layout.first_zone_map().clone();
 
         // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
-        vortex_ensure!(
-            zone_map.is_readable(),
-            "zoned layout reader requires a non-zero zone length"
-        );
+        let zone_count = layout.child_row_count(zones_child);
         vortex_ensure_eq!(
-            zone_count as u64,
-            zone_map.zone_count(row_count),
-            "zoned layout zone count must cover {row_count} rows of {}-row zones",
-            zone_map.zone_len()
+            zone_count,
+            partitioning.zone_count(row_count),
+            "zoned layout zone count must cover {row_count} rows of {partitioning}"
         );
 
         Ok(Self {
             pruning: PruningState::new(
-                layout,
-                zone_count,
+                &layout,
+                zones_child,
+                usize::try_from(zone_count)?,
+                partitioning,
                 aggregate_fns,
                 Arc::clone(&lazy_children),
                 session,
             ),
             dtype,
             row_count,
-            zone_map,
+            partitioning,
             name,
             lazy_children,
         })
@@ -103,13 +107,12 @@ impl ZonedReader {
 
     /// Get the range of zone IDs containing a row range.
     pub(crate) fn zone_range(&self, row_range: &Range<u64>) -> Range<u64> {
-        // `try_new` rejects a zone map that is not readable, so its zone length is not zero.
-        self.zone_map.zone_range(row_range)
+        self.partitioning.zone_range(row_range)
     }
 
     /// Get the row index for the first row in a zone with the given `zone_index`.
     pub(crate) fn first_row_offset(&self, zone_idx: u64) -> u64 {
-        self.zone_map.first_row_offset(zone_idx, self.row_count)
+        self.partitioning.first_row_offset(zone_idx, self.row_count)
     }
 }
 
@@ -284,7 +287,6 @@ mod test {
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::zoned::LegacyStatsLayoutEncoding;
-    use crate::layouts::zoned::ZoneMapSchema;
     use crate::layouts::zoned::ZoneMapSpec;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::ZonedData;
@@ -474,7 +476,12 @@ mod test {
         #[case] zone_len: u32,
         #[case] expected: [bool; 9],
     ) -> VortexResult<()> {
-        let zoned_layout = layout.as_::<Zoned>();
+        let aggregate_fns = layout
+            .as_::<Zoned>()
+            .data()
+            .only_zone_map()?
+            .aggregate_fns()
+            .vortex_expect("ZonedStrategy writes aggregate functions");
         let children = OwnedLayoutChildren::layout_children(vec![
             layout
                 .slot(0)?
@@ -491,10 +498,11 @@ mod test {
             layout.row_count(),
             vec![],
             children,
-            ZonedData::new(ZoneMapSpec {
-                zone_len: zone_len as usize,
-                ..zoned_layout.first_zone_map().clone()
-            }),
+            ZonedData::new(ZoneMapSpec::aggregates(
+                layout.dtype(),
+                zone_len as usize,
+                aggregate_fns,
+            )),
         )
         .into_typed()
         .into_layout();
@@ -544,15 +552,18 @@ mod test {
         #[from(stats_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
         #[case] zone_len: usize,
     ) {
-        let zoned = layout.as_::<Zoned>();
-        let ZoneMapSchema::AggregateFns(aggregate_fns) = &zoned.first_zone_map().schema else {
-            unreachable!("ZonedStrategy writes aggregate functions")
-        };
+        let aggregate_fns = layout
+            .as_::<Zoned>()
+            .data()
+            .only_zone_map()
+            .unwrap()
+            .aggregate_fns()
+            .vortex_expect("ZonedStrategy writes aggregate functions");
         let invalid_layout = ZonedLayout::try_new(
             layout.slot(0).unwrap().vortex_expect("data child"),
             layout.slot(1).unwrap().vortex_expect("zones child"),
             NonZeroUsize::new(zone_len).vortex_expect("non zero"),
-            Arc::clone(aggregate_fns),
+            aggregate_fns,
         )
         .unwrap()
         .into_layout();

@@ -34,6 +34,7 @@ use crate::VTable;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::SharedFutureSlot;
 use crate::layouts::is_shared_future_usable;
+use crate::layouts::zoned::ZonePartitioning;
 use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::zone_map::ZoneMap;
 
@@ -42,10 +43,13 @@ pub(super) type SharedPruningResult =
     Shared<BoxFuture<'static, SharedVortexResult<Arc<PruningResult>>>>;
 type PredicateCache = Arc<OnceLock<Option<BoundExpression>>>;
 
+/// The pruning state of one zone map of a zoned layout.
 pub(super) struct PruningState {
+    /// The layout child that holds the table of the zone map.
+    zones_child: usize,
     zone_count: usize,
     row_count: u64,
-    zone_len: u64,
+    partitioning: ZonePartitioning,
     dtype: DType,
     aggregate_fns: Arc<[AggregateFnRef]>,
     lazy_children: Arc<LazyReaderChildren>,
@@ -57,8 +61,10 @@ pub(super) struct PruningState {
 
 impl PruningState {
     pub(super) fn new<V>(
-        layout: Layout<V>,
+        layout: &Layout<V>,
+        zones_child: usize,
         zone_count: usize,
+        partitioning: ZonePartitioning,
         aggregate_fns: Arc<[AggregateFnRef]>,
         lazy_children: Arc<LazyReaderChildren>,
         session: VortexSession,
@@ -67,9 +73,10 @@ impl PruningState {
         V: VTable<LayoutData = ZonedData>,
     {
         Self {
+            zones_child,
             zone_count,
             row_count: layout.row_count(),
-            zone_len: layout.data().zone_len() as u64,
+            partitioning,
             dtype: layout.dtype().clone(),
             aggregate_fns,
             lazy_children,
@@ -152,7 +159,7 @@ impl PruningState {
             let zone_count = self.zone_count;
             let zones_reader = self
                 .lazy_children
-                .get(1)
+                .get(self.zones_child)
                 .vortex_expect("failed to get zone child");
             let root = root()
                 .bind(zones_reader.dtype())
@@ -165,7 +172,8 @@ impl PruningState {
                 )
                 .vortex_expect("Failed construct zone map evaluation");
             let session = self.session.clone();
-            let zone_len = self.zone_len;
+            let ZonePartitioning::Fixed { zone_len } = self.partitioning;
+            let zone_len = zone_len.get();
             let row_count = self.row_count;
             let dtype = self.dtype.clone();
             let aggregate_fns = Arc::clone(&self.aggregate_fns);
