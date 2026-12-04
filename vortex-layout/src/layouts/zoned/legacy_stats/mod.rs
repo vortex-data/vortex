@@ -134,8 +134,8 @@ impl VTable for LegacyStats {
         // converts to, as the scan plan does.
         ZonedReader::new_reader(
             layout,
-            &layout.zone_map,
-            layout.zones_projection.clone(),
+            [&layout.zone_map],
+            &layout.zones_projection,
             name,
             segment_source,
             session,

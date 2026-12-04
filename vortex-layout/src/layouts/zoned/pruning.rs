@@ -50,6 +50,8 @@ pub(super) struct PruningState {
     zone_len: u64,
     dtype: DType,
     aggregate_fns: Arc<[AggregateFnRef]>,
+    /// The layout child that holds the table of the zone map.
+    zones_child: usize,
     /// Reads the zones child as the zone map of `aggregate_fns`.
     zones_projection: BoundExpression,
     lazy_children: Arc<LazyReaderChildren>,
@@ -61,17 +63,18 @@ pub(super) struct PruningState {
 
 impl PruningState {
     /// Creates the pruning state of `layout`, whose children `lazy_children` reads and whose
-    /// zones child holds `zone_map` once it is read through `zones_projection`.
+    /// child `zones_child` holds `zone_map` once it is read through `zones_projection`.
     pub(super) fn try_new<V: VTable>(
         layout: &Layout<V>,
         zone_map: &ZoneMapSpec,
+        zones_child: usize,
         zones_projection: Expression,
         lazy_children: Arc<LazyReaderChildren>,
         session: VortexSession,
     ) -> VortexResult<Self> {
         let row_count = layout.row_count();
         let zone_len = zone_map.zone_len() as u64;
-        let zone_count = usize::try_from(layout.children().child_row_count(1))?;
+        let zone_count = usize::try_from(layout.children().child_row_count(zones_child))?;
 
         // A zone count that disagrees with `row_count` / `zone_len` would index past the mask.
         vortex_ensure!(
@@ -90,13 +93,19 @@ impl PruningState {
             zone_len,
             dtype: layout.dtype().clone(),
             aggregate_fns: Arc::clone(zone_map.aggregate_fns()),
-            zones_projection: zones_projection.bind(&V::child_dtype(layout, 1)?)?,
+            zones_child,
+            zones_projection: zones_projection.bind(&V::child_dtype(layout, zones_child)?)?,
             lazy_children,
             session,
             pruning_result: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
             zone_map: Default::default(),
             pruning_predicates: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
         })
+    }
+
+    /// The number of rows in each zone of the zone map, except possibly the last.
+    pub(super) fn zone_len(&self) -> u64 {
+        self.zone_len
     }
 
     pub(super) fn pruning_mask_future(
@@ -171,7 +180,7 @@ impl PruningState {
             let zone_count = self.zone_count;
             let zones_reader = self
                 .lazy_children
-                .get(1)
+                .get(self.zones_child)
                 .vortex_expect("failed to get zone child");
             let zones_eval = zones_reader
                 .projection_evaluation(
