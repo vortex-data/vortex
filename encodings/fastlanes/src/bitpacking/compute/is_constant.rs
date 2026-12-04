@@ -10,8 +10,7 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-use vortex_array::aggregate_fn::fns::is_constant::primitive::IS_CONST_LANE_WIDTH;
-use vortex_array::aggregate_fn::fns::is_constant::primitive::compute_is_constant;
+use vortex_array::aggregate_fn::fns::is_constant::primitive::is_constant_slice;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::IntegerPType;
@@ -52,7 +51,7 @@ impl DynAggregateKernel for BitPackedIsConstantKernel {
             false
         } else {
             match_each_integer_ptype!(array.dtype().as_ptype(), |P| {
-                bitpacked_is_constant::<P, { IS_CONST_LANE_WIDTH / size_of::<P>() }>(array, ctx)?
+                bitpacked_is_constant::<P>(array, ctx)?
             })
         };
 
@@ -60,7 +59,7 @@ impl DynAggregateKernel for BitPackedIsConstantKernel {
     }
 }
 
-fn bitpacked_is_constant<T: BitPackedUnpack, const WIDTH: usize>(
+fn bitpacked_is_constant<T: BitPackedUnpack>(
     array: ArrayView<'_, BitPacked>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
@@ -89,7 +88,7 @@ fn bitpacked_is_constant<T: BitPackedUnpack, const WIDTH: usize>(
             )
         }
 
-        if !compute_is_constant::<_, WIDTH>(header) {
+        if !is_constant_slice(header) {
             return Ok(false);
         }
         header_constant_value = Some(header[0]);
@@ -111,7 +110,7 @@ fn bitpacked_is_constant<T: BitPackedUnpack, const WIDTH: usize>(
                 )
             }
 
-            if !compute_is_constant::<_, WIDTH>(chunk) {
+            if !is_constant_slice(chunk) {
                 return Ok(false);
             }
 
@@ -144,7 +143,7 @@ fn bitpacked_is_constant<T: BitPackedUnpack, const WIDTH: usize>(
             )
         }
 
-        if !compute_is_constant::<_, WIDTH>(trailer) {
+        if !is_constant_slice(trailer) {
             return Ok(false);
         }
 

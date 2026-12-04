@@ -114,6 +114,15 @@ impl ArrayRef {
         Some(inner)
     }
 
+    pub(crate) unsafe fn inner_mut_unchecked<V: VTable>(
+        &mut self,
+    ) -> Option<&mut ArrayInner<ArrayData<V>>> {
+        let inner = self.inner_mut()?;
+        debug_assert!(inner.data.as_any().is::<ArrayData<V>>());
+        let typed = ptr::from_mut(inner).cast::<ArrayInner<ArrayData<V>>>();
+        Some(unsafe { &mut *typed })
+    }
+
     /// Returns the record of whether the optimizer has already taken this array to its fixpoint.
     ///
     /// Only the optimizer can read or set the record.

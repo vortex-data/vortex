@@ -528,6 +528,12 @@ impl<V: VTable> Array<V> {
         }
     }
 
+    pub(crate) unsafe fn try_data_mut(&mut self) -> Option<&mut V::TypedArrayData> {
+        let inner = unsafe { self.inner.inner_mut_unchecked::<V>() }?;
+        inner.stats = ArrayStats::default();
+        Some(&mut inner.data.data)
+    }
+
     /// Replace the array's statistics set and return the same typed handle.
     pub fn with_stats_set(self, stats: StatsSet) -> Self {
         self.statistics().replace(stats);
@@ -717,6 +723,8 @@ impl<V: VTable> From<Array<V>> for ArrayRef {
 mod tests {
     use std::sync::LazyLock;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use vortex_buffer::buffer;
     use vortex_session::VortexSession;
 
@@ -724,6 +732,7 @@ mod tests {
     use crate::VortexSessionExecute;
     use crate::arrays::Primitive;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::primitive::PrimitiveArrayExt;
     use crate::assert_arrays_eq;
     use crate::validity::Validity;
 
@@ -739,6 +748,45 @@ mod tests {
         let rebuilt = Array::<Primitive>::try_from_parts(parts).unwrap();
 
         assert_arrays_eq!(rebuilt, expected, &mut ctx);
+    }
+
+    #[hegel::test]
+    fn buffer_mut_write(tc: TestCase) {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = gs::vecs(gs::optional(gs::integers::<i32>()));
+        let mut model: Vec<Option<i32>> = tc.draw(values.min_size(1).max_size(64));
+        let index = tc.draw(gs::integers::<usize>().max_value(model.len() - 1));
+        let value = tc.draw(gs::integers::<i32>());
+
+        let mut array = PrimitiveArray::from_option_iter(model.iter().copied());
+        let array_addr = array.as_array().addr();
+        let buffer_addr = array.buffer_handle().as_host().as_ptr();
+        array.statistics().compute_min::<i32>(&mut ctx);
+
+        array.try_buffer_mut::<i32>().unwrap()[index] = value;
+        model[index] = model[index].map(|_| value);
+
+        assert_eq!(array.as_array().addr(), array_addr);
+        assert_eq!(array.buffer_handle().as_host().as_ptr(), buffer_addr);
+        assert_eq!(
+            array.statistics().compute_min::<i32>(&mut ctx),
+            model.iter().flatten().copied().min()
+        );
+        assert_arrays_eq!(array, PrimitiveArray::from_option_iter(model), &mut ctx);
+    }
+
+    #[test]
+    fn buffer_mut_requires_unique_array() {
+        let values = buffer![1i32, 2, 3];
+        let mut array = PrimitiveArray::new(values.clone(), Validity::NonNullable);
+        assert!(array.try_buffer_mut::<i32>().is_none());
+        drop(values);
+
+        let alias = array.clone();
+        assert!(array.try_buffer_mut::<i32>().is_none());
+        drop(alias);
+
+        assert!(array.try_buffer_mut::<i32>().is_some());
     }
 
     #[test]
