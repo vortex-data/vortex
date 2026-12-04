@@ -1,33 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::ArrayRef;
+use vortex_array::Columnar;
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::AggregateArgs;
+use vortex_array::aggregate_fn::AggregateFnId;
+use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnSatisfaction;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::dtype::DType;
+use vortex_array::partial_ord::partial_min;
+use vortex_array::scalar::Scalar;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProvider;
+use vortex_array::stats::StatsProviderExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-use crate::ArrayRef;
-use crate::Columnar;
-use crate::ExecutionCtx;
-use crate::aggregate_fn::AggregateArgs;
-use crate::aggregate_fn::AggregateFnId;
-use crate::aggregate_fn::AggregateFnRef;
-use crate::aggregate_fn::AggregateFnSatisfaction;
-use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::bounded_min::BoundedMin;
-use crate::aggregate_fn::fns::min_max::MinMax;
-use crate::aggregate_fn::fns::min_max::columnar_min_max;
-use crate::aggregate_fn::fns::min_max::min_max;
-use crate::aggregate_fn::fns::min_max::nan_scalar;
-use crate::aggregate_fn::fns::min_max::scalar_is_nan;
-use crate::dtype::DType;
-use crate::partial_ord::partial_min;
-use crate::scalar::Scalar;
-use crate::stats::Precision;
-use crate::stats::Stat;
-use crate::stats::StatsProvider;
-use crate::stats::StatsProviderExt;
+use crate::bounded_min::BoundedMin;
+use crate::min_max::MinMax;
+use crate::min_max::columnar_min_max;
+use crate::min_max::min_max;
+use crate::min_max::nan_scalar;
+use crate::min_max::scalar_is_nan;
 
 /// Compute the minimum non-null value of an array.
 ///
@@ -247,29 +247,34 @@ impl AggregateFnVTable for Min {
 
 #[cfg(test)]
 mod tests {
+
     use std::sync::LazyLock;
 
+    use vortex_array::IntoArray as _;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::Accumulator;
+    use vortex_array::aggregate_fn::DynAccumulator;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
+    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
-    use crate::IntoArray as _;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::Accumulator;
-    use crate::aggregate_fn::DynAccumulator;
-    use crate::aggregate_fn::NumericalAggregateOpts;
-    use crate::aggregate_fn::fns::min::Min;
-    use crate::arrays::PrimitiveArray;
-    use crate::dtype::DType;
-    use crate::dtype::Nullability;
-    use crate::dtype::PType;
-    use crate::scalar::Scalar;
-    use crate::scalar::ScalarValue;
-    use crate::stats::Precision;
-    use crate::stats::Stat;
-    use crate::validity::Validity;
+    use crate::min::Min;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        session
+    });
 
     #[test]
     fn min_aggregate_fn() -> VortexResult<()> {

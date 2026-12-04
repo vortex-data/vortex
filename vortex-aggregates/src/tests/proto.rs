@@ -18,8 +18,6 @@ use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::dtype::DType;
@@ -33,7 +31,9 @@ use crate::combined::PairOptions;
 use crate::count::Count;
 use crate::first::First;
 use crate::last::Last;
+use crate::max::Max;
 use crate::mean::Mean;
+use crate::min::Min;
 use crate::null_count::NullCount;
 use crate::sum::Sum;
 

@@ -7,6 +7,7 @@ use vortex_aggregates::all_nan::AllNan;
 use vortex_aggregates::all_non_nan::AllNonNan;
 use vortex_aggregates::all_non_null::AllNonNull;
 use vortex_aggregates::all_null::AllNull;
+use vortex_aggregates::min_max::MinMax;
 use vortex_aggregates::nan_count::NanCount;
 use vortex_aggregates::null_count::NullCount;
 use vortex_aggregates::sum::Sum;
@@ -14,7 +15,6 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::min_max::MinMax;
 use vortex_error::VortexExpect;
 
 use crate::BoundExpression;
