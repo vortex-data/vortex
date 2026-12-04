@@ -39,6 +39,7 @@ use zeroize::Zeroize;
 
 pub(crate) use self::cipher::*;
 pub(crate) use self::resolver::*;
+use crate::Footer;
 use crate::flatbuffers::footer as fb;
 
 /// The supported AES key lengths in bytes: AES-128, AES-192, and AES-256.
@@ -351,6 +352,17 @@ impl FileDecryption {
     pub fn with_plaintext_files_allowed(mut self) -> Self {
         self.allow_plaintext_files = true;
         self
+    }
+    /// Fail if `footer` describes a file without encryption and plaintext files are not allowed.
+    pub(crate) fn check_plaintext_file(&self, footer: &Footer) -> VortexResult<()> {
+        // Writers only record encryption specs for files written with encryption.
+        if footer.encryption_specs().is_empty() && !self.allow_plaintext_files {
+            vortex_bail!(
+                "Vortex file is not encrypted, but decryption was configured; allow plaintext \
+                 files with FileDecryption::with_plaintext_files_allowed"
+            );
+        }
+        Ok(())
     }
 }
 
