@@ -98,7 +98,8 @@ impl LayoutStrategy for FlatLayoutStrategy {
             )
             .into_layout());
         };
-        let (sequence_id, chunk) = chunk?;
+        // The flat writer records no aggregates, so it has no use for the definedness.
+        let (sequence_id, chunk, _) = chunk?.into_parts();
 
         let row_count = chunk.len() as u64;
 
@@ -215,6 +216,7 @@ mod tests {
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
+    use crate::sequence::SequentialChunk;
     use crate::sequence::SequentialStreamAdapter;
     use crate::sequence::SequentialStreamExt;
     use crate::test::SESSION;
@@ -472,7 +474,7 @@ mod tests {
             let stream = SequentialStreamAdapter::new(
                 dtype,
                 futures::stream::iter([
-                    Ok((ptr.advance(), array)),
+                    Ok(SequentialChunk::fully_defined(ptr.advance(), array)),
                     Err(vortex_err!("trailing upstream boom")),
                 ])
                 .boxed(),
