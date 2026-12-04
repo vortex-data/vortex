@@ -18,21 +18,12 @@ use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnPluginRef;
 use crate::aggregate_fn::AggregateFnVTable;
 use crate::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
-use crate::aggregate_fn::fns::is_constant::IsConstant;
-use crate::aggregate_fn::fns::is_sorted::IsSorted;
-use crate::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use crate::aggregate_fn::kernels::DynAggregateKernel;
 use crate::aggregate_fn::kernels::DynGroupedAggregateKernel;
 use crate::array::ArrayId;
 use crate::array::VTable;
 use crate::arrays::Chunked;
-use crate::arrays::Dict;
-use crate::arrays::RunEnd;
 use crate::arrays::chunked::compute::aggregate::ChunkedArrayAggregate;
-use crate::arrays::dict::compute::is_constant::DictIsConstantKernel;
-use crate::arrays::dict::compute::is_sorted::DictIsSortedKernel;
-use crate::arrays::runend::compute::is_constant::RunEndIsConstantKernel;
-use crate::arrays::runend::compute::is_sorted::RunEndIsSortedKernel;
 use crate::scalar::Scalar;
 use crate::stats::Stat;
 
@@ -47,9 +38,14 @@ pub type ComputeStatFn = fn(&ArrayRef, Stat, &mut ExecutionCtx) -> VortexResult<
 
 /// Session state for aggregate functions and encoding-specific aggregate kernels.
 ///
-/// The default session registers the built-in aggregate functions and kernels. Additional
-/// aggregate functions and kernels may be registered by extensions when they are added to a
-/// [`VortexSession`](vortex_session::VortexSession).
+/// The default session registers only the `all_non_distinct` aggregate and the `Chunked`
+/// aggregate kernel. The built-in aggregates are in the `vortex-aggregates` crate, and
+/// `vortex_aggregates::initialize` registers them together with the function that computes
+/// statistics. `VortexSessionDefault` and `vortex_file::register_default_encodings` call it.
+///
+/// A session without that function computes only the `NullCount` statistic. All other statistics
+/// are `None`. Additional aggregate functions and kernels may be registered by extensions when
+/// they are added to a [`VortexSession`](vortex_session::VortexSession).
 #[derive(Clone, Debug)]
 pub struct AggregateFnSession {
     registry: AggregateFnRegistry,
@@ -94,21 +90,11 @@ impl Default for AggregateFnSession {
             grouped_encoding_kernels: GroupedEncodingKernelRegistry::default(),
         };
 
-
-        // Register the built-in aggregate functions
+        // Register the built-in aggregate functions.
         this.register(AllNonDistinct);
-        this.register(IsConstant);
-        this.register(IsSorted);
-        this.register(UncompressedSizeInBytes);
 
         // Register the built-in aggregate kernels.
         this.register_aggregate_kernel(Chunked.id(), None::<AggregateFnId>, &ChunkedArrayAggregate);
-        this.register_aggregate_kernel(Dict.id(), Some(IsConstant.id()), &DictIsConstantKernel);
-        this.register_aggregate_kernel(Dict.id(), Some(IsSorted.id()), &DictIsSortedKernel);
-        this.register_aggregate_kernel(RunEnd.id(), Some(IsConstant.id()), &RunEndIsConstantKernel);
-        this.register_aggregate_kernel(RunEnd.id(), Some(IsSorted.id()), &RunEndIsSortedKernel);
-
-        // Register the built-in grouped aggregate kernels.
 
         this
     }
@@ -137,7 +123,6 @@ impl AggregateFnSession {
         let pluginref = Arc::new(vtable) as AggregateFnPluginRef;
         self.registry.insert(id, pluginref);
     }
-
 
     /// Returns the aggregate kernel registered for `array_id` and `agg_fn_id`, if any.
     ///

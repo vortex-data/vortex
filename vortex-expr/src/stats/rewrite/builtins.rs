@@ -956,8 +956,7 @@ mod tests {
         assert_eq!(
             stat_expr(
                 &bound,
-                &vortex_aggregates::min::Min
-                    .bind(NumericalAggregateOpts::skip_nans()),
+                &fns::min::Min.bind(NumericalAggregateOpts::skip_nans()),
                 &SESSION
             ),
             expected_mm
@@ -965,8 +964,7 @@ mod tests {
         assert_eq!(
             stat_expr(
                 &bound,
-                &vortex_aggregates::max::Max
-                    .bind(NumericalAggregateOpts::skip_nans()),
+                &fns::max::Max.bind(NumericalAggregateOpts::skip_nans()),
                 &SESSION
             ),
             expected_mm

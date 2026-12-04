@@ -57,6 +57,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .with::<KernelSession>()
         .with::<AggregateFnSession>()
         .with::<MemorySession>();
+    vortex_aggregates::initialize(&session);
     vortex_fastlanes::initialize(&session);
     session
 });

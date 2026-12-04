@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
+use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
+use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_error::VortexResult;
@@ -134,7 +134,11 @@ impl LayoutStrategy for CompressingStrategy {
                     let mut ctx = session.create_execution_ctx();
                     // Compute the stats for the chunk prior to compression. The exact
                     // uncompressed size is measured once here and cached for the compressor.
-                    chunk.statistics().compute_all(&stats, &mut ctx)?;
+                    // The built-in aggregates compute them, so a session without them registered
+                    // still writes them.
+                    for &stat in stats.iter() {
+                        vortex_aggregates::compute_stat(&chunk, stat, &mut ctx)?;
+                    }
                     let uncompressed_size =
                         if UncompressedSizeInBytes::supports_dtype(chunk.dtype()) {
                             u64::try_from(uncompressed_size_in_bytes(&chunk, &mut ctx)?)
