@@ -19,7 +19,6 @@ pub mod replace_time_zone;
 pub mod timestamp_to_date;
 pub mod timestamp_to_time;
 
-use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::dtype::session::DTypeSessionExt;
 use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
@@ -37,11 +36,10 @@ pub fn initialize(session: &VortexSession) {
     dtypes.register(Time);
     dtypes.register(Timestamp);
 
-    let aggregates = session.aggregate_fns();
-    aggregates.register_storage_ordered(Date);
-    aggregates.register_storage_ordered(Duration);
-    aggregates.register_storage_ordered(Time);
-    aggregates.register_storage_ordered(Timestamp);
+    vortex_aggregates::register_storage_ordered(session, Date);
+    vortex_aggregates::register_storage_ordered(session, Duration);
+    vortex_aggregates::register_storage_ordered(session, Time);
+    vortex_aggregates::register_storage_ordered(session, Timestamp);
 
     session.register_scalar_fn(change_time_unit::ChangeTimeUnit);
     session.register_scalar_fn(convert_time_zone::ConvertTimeZone);

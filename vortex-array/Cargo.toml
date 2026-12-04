@@ -111,9 +111,6 @@ harness = false
 name = "block_program"
 harness = false
 
-[[bench]]
-name = "aggregate_max"
-harness = false
 
 
 

@@ -22,7 +22,7 @@ pub use compress::sequence_encode;
 use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-use vortex_array::aggregate_fn::fns::min_max::MinMax;
+use vortex_aggregates::min_max::MinMax;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;

@@ -13,7 +13,7 @@ use mimalloc::MiMalloc;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use vortex_array::aggregate_fn::fns::min_max;
+use vortex_aggregates::min_max;
 use vortex_aggregates::sum;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;

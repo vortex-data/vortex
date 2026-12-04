@@ -3,7 +3,7 @@
 
 mod bool;
 mod decimal;
-pub use decimal::valid_range;
+pub use vortex_array::arrays::decimal::valid_range;
 mod extension;
 mod fixed_size_list;
 mod primitive;
@@ -11,6 +11,30 @@ mod varbinview;
 
 use std::sync::LazyLock;
 
+use vortex_array::ArrayRef;
+use vortex_array::Canonical;
+use vortex_array::Columnar;
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::Accumulator;
+use vortex_array::aggregate_fn::AggregateArgs;
+use vortex_array::aggregate_fn::AggregateDTypes;
+use vortex_array::aggregate_fn::AggregateFnId;
+use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::DynAccumulator;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::FieldNames;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::dtype::StructFields;
+use vortex_array::dtype::half::f16;
+use vortex_array::partial_ord::partial_max;
+use vortex_array::partial_ord::partial_min;
+use vortex_array::scalar::Scalar;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProvider;
+use vortex_array::stats::StatsProviderExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -23,31 +47,7 @@ use self::extension::accumulate_extension;
 use self::fixed_size_list::accumulate_fixed_size_bytes;
 use self::primitive::accumulate_primitive;
 use self::varbinview::accumulate_varbinview;
-use crate::ArrayRef;
-use crate::Canonical;
-use crate::Columnar;
-use crate::ExecutionCtx;
-use crate::aggregate_fn::Accumulator;
-use crate::aggregate_fn::AggregateArgs;
-use crate::aggregate_fn::AggregateDTypes;
-use crate::aggregate_fn::AggregateFnId;
-use crate::aggregate_fn::AggregateFnVTable;
-use crate::aggregate_fn::DynAccumulator;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::fixed_size_bytes::is_fixed_size_bytes;
-use crate::dtype::DType;
-use crate::dtype::FieldNames;
-use crate::dtype::Nullability;
-use crate::dtype::PType;
-use crate::dtype::StructFields;
-use crate::dtype::half::f16;
-use crate::partial_ord::partial_max;
-use crate::partial_ord::partial_min;
-use crate::scalar::Scalar;
-use crate::stats::Precision;
-use crate::stats::Stat;
-use crate::stats::StatsProvider;
-use crate::stats::StatsProviderExt;
+use crate::fixed_size_bytes::is_fixed_size_bytes;
 
 static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "max"]));
 
@@ -141,7 +141,7 @@ pub fn min_max(
 /// Aggregates that delegate to [`MinMax`] use this on the columnar form of their input, so that
 /// results are only ever cached on the array the aggregate was requested for, never on a
 /// temporary canonical array.
-pub(crate) fn columnar_min_max(
+pub fn columnar_min_max(
     batch: &Columnar,
     options: NumericalAggregateOpts,
     ctx: &mut ExecutionCtx,
@@ -165,14 +165,6 @@ fn nan_minmax_result(dtype: &DType) -> VortexResult<MinMaxResult> {
         min: nan.clone(),
         max: nan,
     })
-}
-
-/// Whether `dtype` can hold NaN values: floats, and extension types stored as floats.
-pub(crate) fn has_nan_values(dtype: &DType) -> bool {
-    match dtype {
-        DType::Extension(ext_dtype) => has_nan_values(ext_dtype.storage_dtype()),
-        _ => dtype.is_float(),
-    }
 }
 
 /// A non-nullable NaN scalar of `dtype`, a float or an extension type stored as a float.
@@ -341,6 +333,13 @@ fn minmax_compute_supported_dtype(input_dtype: &DType) -> bool {
             | DType::Binary(..)
             | DType::Extension(..)
     ) || is_fixed_size_bytes(input_dtype)
+}
+
+pub(crate) fn has_nan_values(dtype: &DType) -> bool {
+    match dtype {
+        DType::Extension(ext_dtype) => has_nan_values(ext_dtype.storage_dtype()),
+        _ => dtype.is_float(),
+    }
 }
 
 impl AggregateFnVTable for MinMax {
@@ -545,6 +544,41 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_array::ArrayRef;
+    use vortex_array::EmptyMetadata;
+    use vortex_array::IntoArray as _;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::Accumulator;
+    use vortex_array::aggregate_fn::AggregateDTypes;
+    use vortex_array::aggregate_fn::AggregateFnVTable;
+    use vortex_array::aggregate_fn::DynAccumulator;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::ExtensionArray;
+    use vortex_array::arrays::FixedSizeListArray;
+    use vortex_array::arrays::ListArray;
+    use vortex_array::arrays::NullArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::VarBinArray;
+    use vortex_array::dtype::BigCast;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::DecimalDType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::dtype::extension::ExtDType;
+    use vortex_array::dtype::extension::ExtId;
+    use vortex_array::dtype::extension::ExtVTable;
+    use vortex_array::match_each_decimal_value_type;
+    use vortex_array::scalar::DecimalValue;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
+    use vortex_array::stats::StatsProvider;
+    use vortex_array::validity::Validity;
     use vortex_buffer::BitBuffer;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
@@ -552,46 +586,11 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
-    use crate::ArrayRef;
-    use crate::EmptyMetadata;
-    use crate::IntoArray as _;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::Accumulator;
-    use crate::aggregate_fn::AggregateDTypes;
-    use crate::aggregate_fn::AggregateFnVTable;
-    use crate::aggregate_fn::DynAccumulator;
-    use crate::aggregate_fn::NumericalAggregateOpts;
-    use crate::aggregate_fn::fns::min_max::MinMax;
-    use crate::aggregate_fn::fns::min_max::MinMaxPartial;
-    use crate::aggregate_fn::fns::min_max::MinMaxResult;
-    use crate::aggregate_fn::fns::min_max::make_minmax_dtype;
-    use crate::aggregate_fn::fns::min_max::min_max;
-    use crate::arrays::BoolArray;
-    use crate::arrays::ChunkedArray;
-    use crate::arrays::ConstantArray;
-    use crate::arrays::DecimalArray;
-    use crate::arrays::ExtensionArray;
-    use crate::arrays::FixedSizeListArray;
-    use crate::arrays::ListArray;
-    use crate::arrays::NullArray;
-    use crate::arrays::PrimitiveArray;
-    use crate::arrays::VarBinArray;
-    use crate::dtype::BigCast;
-    use crate::dtype::DType;
-    use crate::dtype::DecimalDType;
-    use crate::dtype::Nullability;
-    use crate::dtype::PType;
-    use crate::dtype::extension::ExtDType;
-    use crate::dtype::extension::ExtId;
-    use crate::dtype::extension::ExtVTable;
-    use crate::match_each_decimal_value_type;
-    use crate::scalar::DecimalValue;
-    use crate::scalar::Scalar;
-    use crate::scalar::ScalarValue;
-    use crate::stats::Precision;
-    use crate::stats::Stat;
-    use crate::stats::StatsProvider;
-    use crate::validity::Validity;
+    use crate::min_max::MinMax;
+    use crate::min_max::MinMaxPartial;
+    use crate::min_max::MinMaxResult;
+    use crate::min_max::make_minmax_dtype;
+    use crate::min_max::min_max;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -1277,7 +1276,7 @@ mod tests {
         Ok(())
     }
 
-    use crate::dtype::half::f16;
+    use vortex_array::dtype::half::f16;
 
     #[test]
     fn test_bool_with_nulls() -> VortexResult<()> {

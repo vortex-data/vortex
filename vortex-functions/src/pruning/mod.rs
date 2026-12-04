@@ -6,8 +6,8 @@
 use std::cmp::Ordering;
 
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
 use vortex_aggregates::null_count::NullCount;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;

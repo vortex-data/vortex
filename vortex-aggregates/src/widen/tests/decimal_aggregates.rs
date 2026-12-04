@@ -42,9 +42,9 @@ use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
 use crate::last::Last;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::min_max::MinMax;
+use crate::max::Max;
+use crate::min::Min;
+use crate::min_max::MinMax;
 use crate::sum::Sum;
 use crate::sum_v2::SumV2;
 

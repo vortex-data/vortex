@@ -3,18 +3,18 @@
 
 use std::ops::BitAnd;
 
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::AggregateArgs;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::dtype::Nullability::NonNullable;
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_mask::AllOr;
 
 use super::MinMaxPartial;
 use super::MinMaxResult;
-use crate::ExecutionCtx;
-use crate::aggregate_fn::AggregateArgs;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::arrays::BoolArray;
-use crate::arrays::bool::BoolArrayExt;
-use crate::dtype::Nullability::NonNullable;
-use crate::scalar::Scalar;
 
 pub(super) fn accumulate_bool(
     args: AggregateArgs<'_, NumericalAggregateOpts>,

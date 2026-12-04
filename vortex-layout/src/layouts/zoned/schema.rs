@@ -208,8 +208,8 @@ pub(crate) fn default_bounded_stat_max_bytes() -> std::num::NonZeroUsize {
 mod tests {
     use std::sync::LazyLock;
 
-    use vortex_array::aggregate_fn::fns::max::Max;
-    use vortex_array::aggregate_fn::fns::min::Min;
+    use vortex_aggregates::max::Max;
+    use vortex_aggregates::min::Min;
     use vortex_aggregates::sum::Sum;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;

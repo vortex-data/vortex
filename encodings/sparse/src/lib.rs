@@ -76,7 +76,7 @@ mod slice;
 
 use vortex_array::aggregate_fn::AggregateFnVTable as _;
 use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-use vortex_array::aggregate_fn::fns::min_max::MinMax;
+use vortex_aggregates::min_max::MinMax;
 use vortex_aggregates::nan_count::NanCount;
 use vortex_aggregates::null_count::NullCount;
 use vortex_aggregates::sum::Sum;

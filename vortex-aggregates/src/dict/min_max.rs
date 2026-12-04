@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::dict::DictArrayExt;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use crate::ArrayRef;
-use crate::ExecutionCtx;
-use crate::aggregate_fn::AggregateFnRef;
-use crate::aggregate_fn::fns::min_max::MinMax;
-use crate::aggregate_fn::fns::min_max::make_minmax_dtype;
-use crate::aggregate_fn::fns::min_max::min_max;
-use crate::aggregate_fn::kernels::DynAggregateKernel;
-use crate::arrays::Dict;
-use crate::arrays::dict::DictArrayExt;
-use crate::arrays::dict::DictArraySlotsExt;
-use crate::scalar::Scalar;
+use crate::min_max::MinMax;
+use crate::min_max::make_minmax_dtype;
+use crate::min_max::min_max;
 
 /// Dict-specific min/max kernel.
 ///
@@ -63,18 +63,18 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_array::ArrayRef;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::builders::dict::dict_encode;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
-    use crate::ArrayRef;
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::NumericalAggregateOpts;
-    use crate::aggregate_fn::fns::min_max::min_max;
-    use crate::arrays::DictArray;
-    use crate::arrays::PrimitiveArray;
-    use crate::builders::dict::dict_encode;
+    use crate::min_max::min_max;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
