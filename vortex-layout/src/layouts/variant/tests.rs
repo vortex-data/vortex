@@ -3,6 +3,9 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt;
+use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::stream;
 use prost::Message;
 use vortex_array::ArrayContext;
@@ -22,6 +25,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::lit;
 use vortex_expr::mask;
+use vortex_io::Backpressure;
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::RuntimeSession;
 use vortex_io::session::RuntimeSessionExt;
@@ -32,6 +36,7 @@ use vortex_session::registry::ReadContext;
 use super::Variant;
 use super::VariantLayout;
 use super::VariantLayoutMetadata;
+use super::sample::sample_prefix;
 use super::storage_dtype;
 use super::writer::VariantStrategy;
 use crate::LayoutBuildContext;
@@ -248,6 +253,38 @@ fn variant_rejects_invalid_shredded_dtype() -> VortexResult<()> {
         err.to_string()
             .contains("invalid shredded dtype in Variant layout")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> VortexResult<()> {
+    let core = ConstantArray::new(Scalar::variant(1i32.into()), 1).into_array();
+    let chunk = VariantArray::try_new(core, None)?.into_array();
+    let (mut producer, eof) = SequenceId::root().split();
+    let tail = stream::iter([chunk.clone(), chunk.clone()]).map(move |chunk| {
+        let mut id = producer.advance();
+        // A sibling can finish its preceding writes before delivering this batch.
+        assert!(id.collapse().now_or_never().is_some());
+        Ok((id, chunk))
+    });
+    let input = SequentialStreamAdapter::new(chunk.dtype().clone(), tail).sendable();
+    let (sample, mut replay) = sample_prefix(
+        chunk,
+        10,
+        input,
+        eof,
+        &Backpressure::new(),
+        &mut SESSION.create_execution_ctx(),
+    )
+    .await?;
+    assert_eq!(sample.len(), 3);
+    let mut count = 0;
+    while let Some((mut id, _)) = replay.try_next().await? {
+        // Even an exhausted producer can hold an earlier sequence pointer until dropped.
+        assert!(id.collapse().now_or_never().is_some());
+        count += 1;
+    }
+    assert_eq!(count, 3);
     Ok(())
 }
 
