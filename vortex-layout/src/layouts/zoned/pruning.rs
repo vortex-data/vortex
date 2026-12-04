@@ -3,6 +3,7 @@
 
 //! Read-time pruning support for zoned layouts.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
@@ -34,7 +35,6 @@ use crate::VTable;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::SharedFutureSlot;
 use crate::layouts::is_shared_future_usable;
-use crate::layouts::zoned::ZonePartitioning;
 use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::zone_map::ZoneMap;
 
@@ -49,7 +49,7 @@ pub(super) struct PruningState {
     zones_child: usize,
     zone_count: usize,
     row_count: u64,
-    partitioning: ZonePartitioning,
+    zone_len: u64,
     dtype: DType,
     aggregate_fns: Arc<[AggregateFnRef]>,
     lazy_children: Arc<LazyReaderChildren>,
@@ -64,7 +64,7 @@ impl PruningState {
         layout: &Layout<V>,
         zones_child: usize,
         zone_count: usize,
-        partitioning: ZonePartitioning,
+        zone_len: NonZeroU64,
         aggregate_fns: Arc<[AggregateFnRef]>,
         lazy_children: Arc<LazyReaderChildren>,
         session: VortexSession,
@@ -76,7 +76,7 @@ impl PruningState {
             zones_child,
             zone_count,
             row_count: layout.row_count(),
-            partitioning,
+            zone_len: zone_len.get(),
             dtype: layout.dtype().clone(),
             aggregate_fns,
             lazy_children,
@@ -172,8 +172,7 @@ impl PruningState {
                 )
                 .vortex_expect("Failed construct zone map evaluation");
             let session = self.session.clone();
-            let ZonePartitioning::Fixed { zone_len } = self.partitioning;
-            let zone_len = zone_len.get();
+            let zone_len = self.zone_len;
             let row_count = self.row_count;
             let dtype = self.dtype.clone();
             let aggregate_fns = Arc::clone(&self.aggregate_fns);

@@ -35,7 +35,6 @@ pub use schema::MIN_IS_TRUNCATED;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 pub(crate) use schema::legacy_stats_to_aggregates;
 pub use spec::ZoneMapSpec;
-pub(crate) use spec::ZonePartitioning;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::proto::expr as pb;
@@ -112,7 +111,14 @@ impl VTable for Zoned {
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
-        ZonedData::child_dtype(layout, idx)
+        // Child 0 is the data, and child `i + 1` is the table of zone map `i`.
+        if idx == 0 {
+            return Ok(layout.dtype().clone());
+        }
+        match layout.zone_map_specs.get(idx - 1) {
+            Some(zone_map) => Ok(zone_map.child_dtype()),
+            None => vortex_bail!("Invalid child index: {idx}"),
+        }
     }
 
     fn child_type(_layout: &Layout<Self>, idx: usize) -> LayoutChildType {
@@ -147,7 +153,14 @@ impl VTable for LegacyStats {
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
-        ZonedData::child_dtype(layout, idx)
+        // Child 0 is the data, and child `i + 1` is the table of zone map `i`.
+        if idx == 0 {
+            return Ok(layout.dtype().clone());
+        }
+        match layout.zone_map_specs.get(idx - 1) {
+            Some(zone_map) => Ok(zone_map.child_dtype()),
+            None => vortex_bail!("Invalid child index: {idx}"),
+        }
     }
 
     fn child_type(_layout: &Layout<Self>, idx: usize) -> LayoutChildType {
@@ -191,8 +204,7 @@ fn zoned_plan<V: VTable<LayoutData = ZonedData>>(layout: &Layout<V>) -> VortexRe
         .table_dtype()
         .and_then(DType::as_struct_fields_opt)
         .is_some_and(|fields| fields.nfields() > 0);
-    let Some(ZonePartitioning::Fixed { zone_len }) = zone_map.partitioning().filter(|_| has_stats)
-    else {
+    let Some(zone_len) = zone_map.nonzero_zone_len().filter(|_| has_stats) else {
         return data_plan();
     };
     let slots = slots_from_layout_slots(&layout.to_layout(), [0, 1]);
@@ -372,20 +384,6 @@ impl ZonedData {
                 "Zoned layout holds {} zone maps, but only one is supported",
                 zone_maps.len()
             ),
-        }
-    }
-
-    /// The dtype of child `idx`: the data, or the table of zone map `idx - 1`.
-    fn child_dtype<V: VTable<LayoutData = Self>>(
-        layout: &Layout<V>,
-        idx: usize,
-    ) -> VortexResult<DType> {
-        if idx == 0 {
-            return Ok(layout.dtype().clone());
-        }
-        match layout.zone_map_specs.get(idx - 1) {
-            Some(zone_map) => Ok(zone_map.child_dtype()),
-            None => vortex_bail!("Invalid child index: {idx}"),
         }
     }
 }

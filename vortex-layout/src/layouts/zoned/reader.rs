@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::num::NonZeroU64;
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
@@ -28,7 +29,6 @@ use crate::LazyReaderChildren;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::VTable;
-use crate::layouts::zoned::ZonePartitioning;
 use crate::layouts::zoned::ZonedData;
 use crate::layouts::zoned::pruning::PruningState;
 use crate::segments::SegmentSource;
@@ -36,7 +36,7 @@ use crate::segments::SegmentSource;
 pub struct ZonedReader {
     dtype: DType,
     row_count: u64,
-    partitioning: ZonePartitioning,
+    zone_len: NonZeroU64,
     name: Arc<str>,
     lazy_children: Arc<LazyReaderChildren>,
     pruning: PruningState,
@@ -56,8 +56,8 @@ impl ZonedReader {
         let zone_map = layout.data().only_zone_map()?;
         // The only zone map is zone map 0, and zone map `i` is child `i + 1`.
         let zones_child = 1;
-        let (Some(partitioning), Some(aggregate_fns)) =
-            (zone_map.partitioning(), zone_map.aggregate_fns())
+        let (Some(zone_len), Some(aggregate_fns)) =
+            (zone_map.nonzero_zone_len(), zone_map.aggregate_fns())
         else {
             vortex_bail!("zoned layout reader requires a zone map that it can read");
         };
@@ -79,8 +79,8 @@ impl ZonedReader {
         let zone_count = layout.child_row_count(zones_child);
         vortex_ensure_eq!(
             zone_count,
-            partitioning.zone_count(row_count),
-            "zoned layout zone count must cover {row_count} rows of {partitioning}"
+            row_count.div_ceil(zone_len.get()),
+            "zoned layout zone count must cover {row_count} rows of {zone_len}-row zones"
         );
 
         Ok(Self {
@@ -88,14 +88,14 @@ impl ZonedReader {
                 &layout,
                 zones_child,
                 usize::try_from(zone_count)?,
-                partitioning,
+                zone_len,
                 aggregate_fns,
                 Arc::clone(&lazy_children),
                 session,
             ),
             dtype,
             row_count,
-            partitioning,
+            zone_len,
             name,
             lazy_children,
         })
@@ -107,12 +107,17 @@ impl ZonedReader {
 
     /// Get the range of zone IDs containing a row range.
     pub(crate) fn zone_range(&self, row_range: &Range<u64>) -> Range<u64> {
-        self.partitioning.zone_range(row_range)
+        let zone_len = self.zone_len.get();
+        let zone_start = row_range.start / zone_len;
+        let zone_end = row_range.end.div_ceil(zone_len);
+        zone_start..zone_end
     }
 
     /// Get the row index for the first row in a zone with the given `zone_index`.
     pub(crate) fn first_row_offset(&self, zone_idx: u64) -> u64 {
-        self.partitioning.first_row_offset(zone_idx, self.row_count)
+        zone_idx
+            .saturating_mul(self.zone_len.get())
+            .min(self.row_count)
     }
 }
 

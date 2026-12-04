@@ -8,7 +8,6 @@
 
 use std::fmt;
 use std::num::NonZeroU64;
-use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -100,12 +99,12 @@ impl ZoneMapSpec {
     /// Whether a reader can prune with this zone map: its zones have rows, and the session knows
     /// its aggregates.
     pub fn is_readable(&self) -> bool {
-        self.partitioning().is_some() && !matches!(self.schema, ZoneMapSchema::Unresolved(_))
+        self.nonzero_zone_len().is_some() && !matches!(self.schema, ZoneMapSchema::Unresolved(_))
     }
 
-    /// How the zone map divides its column into zones, or `None` when its zones have no rows.
-    pub(crate) fn partitioning(&self) -> Option<ZonePartitioning> {
-        NonZeroU64::new(self.zone_len as u64).map(|zone_len| ZonePartitioning::Fixed { zone_len })
+    /// The zone length for a reader to divide by, or `None` when the zones have no rows.
+    pub(crate) fn nonzero_zone_len(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.zone_len as u64)
     }
 
     /// What the table stores for each zone.
@@ -149,43 +148,5 @@ impl fmt::Display for ZoneMapSpec {
             self.zone_len,
             self.aggregate_names().join(", ")
         )
-    }
-}
-
-/// How a zone map divides the rows of its column into zones.
-///
-/// The mapping from rows to zones is derived from this alone, so it is never a division by a
-/// zone length that a file may have stored as zero.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ZonePartitioning {
-    /// Every zone holds `zone_len` rows, except possibly the last.
-    Fixed { zone_len: NonZeroU64 },
-}
-
-impl ZonePartitioning {
-    /// The number of zones that cover `row_count` rows.
-    pub(crate) fn zone_count(self, row_count: u64) -> u64 {
-        let Self::Fixed { zone_len } = self;
-        row_count.div_ceil(zone_len.get())
-    }
-
-    /// The zones that hold the rows of `row_range`.
-    pub(crate) fn zone_range(self, row_range: &Range<u64>) -> Range<u64> {
-        let Self::Fixed { zone_len } = self;
-        (row_range.start / zone_len)..row_range.end.div_ceil(zone_len.get())
-    }
-
-    /// The index of the first row of zone `zone_idx` in a column of `row_count` rows, which is
-    /// `row_count` for a zone past the end.
-    pub(crate) fn first_row_offset(self, zone_idx: u64, row_count: u64) -> u64 {
-        let Self::Fixed { zone_len } = self;
-        zone_idx.saturating_mul(zone_len.get()).min(row_count)
-    }
-}
-
-impl fmt::Display for ZonePartitioning {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self::Fixed { zone_len } = self;
-        write!(f, "{zone_len}-row zones")
     }
 }
