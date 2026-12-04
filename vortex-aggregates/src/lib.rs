@@ -4,15 +4,23 @@
 //! The built-in aggregate functions, built on the `vortex_array::aggregate_fn` framework.
 
 use vortex_array::VTable;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::is_constant;
 use vortex_array::aggregate_fn::fns::is_sorted;
 use vortex_array::aggregate_fn::fns::max;
 use vortex_array::aggregate_fn::fns::min;
 use vortex_array::aggregate_fn::fns::min_max;
-use vortex_array::aggregate_fn::fns::sum;
+use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
+use vortex_array::arrays::Bool;
+use vortex_array::arrays::Primitive;
+use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::Widen;
+use vortex_array::stats::Stat;
 use vortex_session::VortexSession;
 
 pub mod all_nan;
@@ -24,14 +32,25 @@ pub mod count;
 pub mod first;
 pub mod last;
 pub mod mean;
+pub mod nan_count;
+pub mod null_count;
+mod runend;
+mod stats;
+pub mod sum;
+pub mod sum_v2;
 mod widen;
 
 #[cfg(test)]
 mod tests;
 
+pub use self::stats::compute_stat;
+pub use self::stats::resolve_aggregate_fn;
+
 /// Register this crate's aggregate functions and kernels with the given session.
 pub fn initialize(session: &VortexSession) {
     let aggregate_fns = session.aggregate_fns();
+
+    aggregate_fns.register_compute_stat(stats::compute_uncached);
 
     aggregate_fns.register(all_non_nan::AllNonNan);
     aggregate_fns.register(all_non_null::AllNonNull);
@@ -41,6 +60,21 @@ pub fn initialize(session: &VortexSession) {
     aggregate_fns.register(first::First);
     aggregate_fns.register(last::Last);
     aggregate_fns.register(mean::Mean::combined());
+    aggregate_fns.register(nan_count::NanCount);
+    aggregate_fns.register(null_count::NullCount);
+    aggregate_fns.register(sum::Sum);
+    aggregate_fns.register(sum_v2::SumV2);
+
+    aggregate_fns.register_aggregate_kernel(
+        RunEnd.id(),
+        Some(sum::Sum.id()),
+        &runend::sum::RunEndSumKernel,
+    );
+    aggregate_fns.register_aggregate_kernel(
+        RunEnd.id(),
+        Some(sum_v2::SumV2.id()),
+        &runend::sum::RunEndSumKernel,
+    );
 
     for aggregate_fn in [
         min_max::MinMax.id(),
@@ -58,4 +92,37 @@ pub fn initialize(session: &VortexSession) {
     }
 
     aggregate_fns.register_grouped_kernel(count::Count.id(), &count::CountGroupedKernel);
+    aggregate_fns.register_grouped_encoding_kernel(
+        Primitive.id(),
+        sum::Sum.id(),
+        &sum::PrimitiveGroupedSumEncodingKernel,
+    );
+    aggregate_fns.register_grouped_encoding_kernel(
+        Primitive.id(),
+        sum_v2::SumV2.id(),
+        &sum_v2::PrimitiveGroupedSumV2EncodingKernel,
+    );
+    aggregate_fns.register_grouped_encoding_kernel(
+        Bool.id(),
+        sum_v2::SumV2.id(),
+        &sum_v2::BoolGroupedSumV2EncodingKernel,
+    );
+}
+
+/// Return the aggregate function backing `stat`, if the statistic has a stat slot.
+///
+/// Statistics follow NaN-skipping semantics.
+/// Sortedness and constancy have no stat slot, so they return `None`.
+pub fn stat_aggregate_fn(stat: Stat) -> Option<AggregateFnRef> {
+    Some(match stat {
+        Stat::Max => max::Max.bind(NumericalAggregateOpts::skip_nans()),
+        Stat::Min => min::Min.bind(NumericalAggregateOpts::skip_nans()),
+        Stat::Sum => sum::Sum.bind(NumericalAggregateOpts::skip_nans()),
+        Stat::NullCount => null_count::NullCount.bind(EmptyOptions),
+        Stat::NaNCount => nan_count::NanCount.bind(EmptyOptions),
+        Stat::UncompressedSizeInBytes => {
+            uncompressed_size_in_bytes::UncompressedSizeInBytes.bind(EmptyOptions)
+        }
+        Stat::IsConstant | Stat::IsSorted | Stat::IsStrictSorted => return None,
+    })
 }

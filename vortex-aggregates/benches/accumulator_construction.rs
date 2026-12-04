@@ -11,7 +11,7 @@ use divan::Bencher;
 use divan::counter::ItemsCount;
 use mimalloc::MiMalloc;
 use vortex_aggregates::count::Count;
-use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+use vortex_aggregates::sum_v2::SumV2;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::dtype::DType;

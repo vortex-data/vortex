@@ -29,7 +29,7 @@ use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::aggregate_fn::fns::min_max::MinMax;
 use vortex_array::aggregate_fn::fns::min_max::MinMaxResult;
 use vortex_array::aggregate_fn::fns::min_max::min_max;
-use vortex_array::aggregate_fn::fns::sum::Sum;
+use crate::sum::Sum;
 
 /// Computes aggregate partials from a [`Widen`]'s child without materializing widened values.
 #[derive(Debug)]

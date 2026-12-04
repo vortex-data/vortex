@@ -33,7 +33,7 @@ use vortex_session::SessionExt;
 use vortex_session::VortexSession;
 
 use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::sum::Sum;
+use crate::sum::Sum;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();

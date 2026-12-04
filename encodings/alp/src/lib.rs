@@ -18,7 +18,7 @@
 
 use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
+use vortex_aggregates::nan_count::NanCount;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::session::SessionRegisterExt;
 use vortex_compute::lane_kernels::for_each_mask_word;

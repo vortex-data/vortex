@@ -31,7 +31,7 @@ use vortex_session::VortexSession;
 use crate::combined::Combined;
 use crate::combined::PairOptions;
 use crate::mean::Mean;
-use vortex_array::aggregate_fn::fns::sum::Sum;
+use crate::sum::Sum;
 
 /// Each test registers its own kernels, so it needs a session no other test shares.
 fn fresh_session() -> VortexSession {

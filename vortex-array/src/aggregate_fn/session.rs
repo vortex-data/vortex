@@ -26,22 +26,13 @@ use crate::aggregate_fn::fns::is_sorted::IsSorted;
 use crate::aggregate_fn::fns::max::Max;
 use crate::aggregate_fn::fns::min::Min;
 use crate::aggregate_fn::fns::min_max::MinMax;
-use crate::aggregate_fn::fns::nan_count::NanCount;
-use crate::aggregate_fn::fns::null_count::NullCount;
-use crate::aggregate_fn::fns::sum::PrimitiveGroupedSumEncodingKernel;
-use crate::aggregate_fn::fns::sum::Sum;
-use crate::aggregate_fn::fns::sum_v2::BoolGroupedSumV2EncodingKernel;
-use crate::aggregate_fn::fns::sum_v2::PrimitiveGroupedSumV2EncodingKernel;
-use crate::aggregate_fn::fns::sum_v2::SumV2;
 use crate::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use crate::aggregate_fn::kernels::DynAggregateKernel;
 use crate::aggregate_fn::kernels::DynGroupedAggregateKernel;
 use crate::array::ArrayId;
 use crate::array::VTable;
-use crate::arrays::Bool;
 use crate::arrays::Chunked;
 use crate::arrays::Dict;
-use crate::arrays::Primitive;
 use crate::arrays::RunEnd;
 use crate::arrays::chunked::compute::aggregate::ChunkedArrayAggregate;
 use crate::arrays::dict::compute::is_constant::DictIsConstantKernel;
@@ -50,7 +41,6 @@ use crate::arrays::dict::compute::min_max::DictMinMaxKernel;
 use crate::arrays::runend::compute::is_constant::RunEndIsConstantKernel;
 use crate::arrays::runend::compute::is_sorted::RunEndIsSortedKernel;
 use crate::arrays::runend::compute::min_max::RunEndMinMaxKernel;
-use crate::arrays::runend::compute::sum::RunEndSumKernel;
 use crate::dtype::extension::ExtVTable;
 use crate::scalar::Scalar;
 use crate::stats::Stat;
@@ -113,7 +103,6 @@ impl Default for AggregateFnSession {
             grouped_encoding_kernels: GroupedEncodingKernelRegistry::default(),
         };
 
-        this.register_compute_stat(crate::stats::compute_uncached_builtin);
 
         // Register the built-in aggregate functions
         this.register(AllNonDistinct);
@@ -124,10 +113,6 @@ impl Default for AggregateFnSession {
         this.register(Max);
         this.register(Min);
         this.register(MinMax);
-        this.register(NanCount);
-        this.register(NullCount);
-        this.register(Sum);
-        this.register(SumV2);
         this.register(UncompressedSizeInBytes);
 
         // Register the built-in aggregate kernels.
@@ -138,25 +123,8 @@ impl Default for AggregateFnSession {
         this.register_aggregate_kernel(RunEnd.id(), Some(MinMax.id()), &RunEndMinMaxKernel);
         this.register_aggregate_kernel(RunEnd.id(), Some(IsConstant.id()), &RunEndIsConstantKernel);
         this.register_aggregate_kernel(RunEnd.id(), Some(IsSorted.id()), &RunEndIsSortedKernel);
-        this.register_aggregate_kernel(RunEnd.id(), Some(Sum.id()), &RunEndSumKernel);
-        this.register_aggregate_kernel(RunEnd.id(), Some(SumV2.id()), &RunEndSumKernel);
 
         // Register the built-in grouped aggregate kernels.
-        this.register_grouped_encoding_kernel(
-            Primitive.id(),
-            Sum.id(),
-            &PrimitiveGroupedSumEncodingKernel,
-        );
-        this.register_grouped_encoding_kernel(
-            Primitive.id(),
-            SumV2.id(),
-            &PrimitiveGroupedSumV2EncodingKernel,
-        );
-        this.register_grouped_encoding_kernel(
-            Bool.id(),
-            SumV2.id(),
-            &BoolGroupedSumV2EncodingKernel,
-        );
 
         this
     }

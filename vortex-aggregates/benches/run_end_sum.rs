@@ -7,10 +7,10 @@ use std::sync::LazyLock;
 
 use divan::Bencher;
 use mimalloc::MiMalloc;
+use vortex_aggregates::sum_v2::sum_v2;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::sum_v2::sum_v2;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::runend::RunEnd;
@@ -23,10 +23,12 @@ const LEN: usize = 65_536;
 const RUN_LENGTH: usize = 64;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    VortexSession::empty()
+    let session = VortexSession::empty()
         .with::<ArraySession>()
         .with::<KernelSession>()
-        .with::<AggregateFnSession>()
+        .with::<AggregateFnSession>();
+    vortex_aggregates::initialize(&session);
+    session
 });
 
 #[global_allocator]
