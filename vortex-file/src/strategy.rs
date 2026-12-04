@@ -23,6 +23,7 @@ use vortex_layout::layouts::compressed::CompressorPlugin;
 use vortex_layout::layouts::constant::ConstantStrategy;
 use vortex_layout::layouts::dict::writer::DictLayoutConstraints;
 use vortex_layout::layouts::dict::writer::DictLayoutOptions;
+use vortex_layout::layouts::dict::writer::DictLayoutTypes;
 use vortex_layout::layouts::dict::writer::DictStrategy;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::list::List;
@@ -52,8 +53,10 @@ struct Compressors {
     /// Compresses dictionary codes.
     codes: Arc<dyn CompressorPlugin>,
     /// Compresses everything else: chunks that dictionary encoding rejects, dictionary values and
-    /// stats tables. It also probes columns for dictionary encoding by default.
+    /// stats tables.
     full: Arc<dyn CompressorPlugin>,
+    /// Which column data types may use a dictionary layout.
+    dict_types: DictLayoutTypes,
 }
 
 impl CompressorConfig {
@@ -66,19 +69,27 @@ impl CompressorConfig {
     /// compressor is used as-is for both.
     fn into_compressors(self) -> Compressors {
         match self {
-            CompressorConfig::BtrBlocks(builder) => Compressors {
-                codes: Arc::new(
-                    builder
-                        .clone()
-                        .exclude_schemes([IntDictScheme.id()])
-                        .build(),
-                ),
-                full: Arc::new(builder.build()),
-            },
-            CompressorConfig::Opaque(compressor) => Compressors {
-                codes: Arc::clone(&compressor),
-                full: compressor,
-            },
+            CompressorConfig::BtrBlocks(builder) => {
+                let codes = builder
+                    .clone()
+                    .exclude_schemes([IntDictScheme.id()])
+                    .build();
+                let full = builder.build();
+                let dict_types = full.dict_layout_types();
+                Compressors {
+                    codes: Arc::new(codes),
+                    full: Arc::new(full),
+                    dict_types,
+                }
+            }
+            CompressorConfig::Opaque(compressor) => {
+                let dict_types = compressor.dict_layout_types();
+                Compressors {
+                    codes: Arc::clone(&compressor),
+                    full: compressor,
+                    dict_types,
+                }
+            }
         }
     }
 }
@@ -124,9 +135,9 @@ pub struct WriteStrategyBuilder {
     row_block_size: usize,
     data_block_target_bytes: Option<u64>,
     dict_max_bytes: usize,
+    dict_layout: bool,
     field_writers: HashMap<FieldPath, Arc<dyn LayoutStrategy>>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
-    probe_compressor: Option<Arc<dyn CompressorPlugin>>,
     /// Whether to write list fields using [`ListLayoutStrategy`].
     ///
     /// [`ListLayoutStrategy`]: vortex_layout::layouts::list::writer::ListLayoutStrategy
@@ -144,9 +155,9 @@ impl WriteStrategyBuilder {
             row_block_size: 8192,
             data_block_target_bytes: Some(ONE_MEG),
             dict_max_bytes: DictLayoutConstraints::default().max_bytes,
+            dict_layout: true,
             field_writers: HashMap::new(),
             flat_strategy: None,
-            probe_compressor: None,
             use_list_layout: session
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
@@ -217,14 +228,23 @@ impl WriteStrategyBuilder {
     ///
     /// The compressor is used as-is for both data and stats compression. Use this when the
     /// compressor is already fully configured and should not be modified by the builder.
+    ///
+    /// Outer shared dictionary layouts follow [`CompressorPlugin::dict_layout_types`] (which
+    /// inspects configured dictionary schemes for
+    /// [`BtrBlocksCompressor`](vortex_btrblocks::BtrBlocksCompressor) and defaults to all
+    /// supported data types for custom plugins). Call [`Self::with_dict_layout`] with `false` to
+    /// disable them unconditionally.
     pub fn with_compressor<C: CompressorPlugin>(mut self, compressor: C) -> Self {
         self.compressor = CompressorConfig::Opaque(Arc::new(compressor));
         self
     }
 
-    /// Override the compressor used to probe whether a column is dict-eligible.
-    pub fn with_probe_compressor<C: CompressorPlugin>(mut self, compressor: C) -> Self {
-        self.probe_compressor = Some(Arc::new(compressor));
+    /// Enable or disable the outer shared dictionary layout ([`DictStrategy`]).
+    ///
+    /// Enabled by default. When disabled, columns skip outer dictionary sharing while still
+    /// allowing per-block dictionary compression inside the configured compressor.
+    pub fn with_dict_layout(mut self, enabled: bool) -> Self {
+        self.dict_layout = enabled;
         self
     }
 
@@ -265,30 +285,30 @@ impl WriteStrategyBuilder {
             CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&full_compressor));
 
         // 3. apply dict encoding or fallback
-        let probe_compressor = if let Some(probe_compressor) = self.probe_compressor {
-            probe_compressor
-        } else {
-            full_compressor
-        };
-        let dict = DictStrategy::new(
-            codes,
-            compress_then_flat.clone(),
-            fallback,
-            DictLayoutOptions {
-                constraints: DictLayoutConstraints {
-                    max_bytes: self.dict_max_bytes,
-                    ..Default::default()
-                },
-                probe_len: self.row_block_size,
-            },
-            probe_compressor,
-        );
+        let data_strategy: Arc<dyn LayoutStrategy> =
+            if self.dict_layout && compressors.dict_types != DictLayoutTypes::none() {
+                Arc::new(DictStrategy::new(
+                    codes,
+                    compress_then_flat.clone(),
+                    fallback,
+                    DictLayoutOptions {
+                        constraints: DictLayoutConstraints {
+                            max_bytes: self.dict_max_bytes,
+                            ..Default::default()
+                        },
+                        probe_len: self.row_block_size,
+                        types: compressors.dict_types,
+                    },
+                ))
+            } else {
+                Arc::new(fallback)
+            };
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(
-            dict,
+            data_strategy,
             compress_then_flat.clone(),
             ZonedLayoutOptions {
                 block_size: row_block_size,

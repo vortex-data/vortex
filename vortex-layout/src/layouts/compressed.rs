@@ -12,6 +12,12 @@ use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSiz
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
+use vortex_btrblocks::SchemeExt;
+use vortex_btrblocks::schemes::binary::BinaryDictScheme;
+use vortex_btrblocks::schemes::decimal::DecimalDictScheme;
+use vortex_btrblocks::schemes::float::FloatDictScheme;
+use vortex_btrblocks::schemes::integer::IntDictScheme;
+use vortex_btrblocks::schemes::string::StringDictScheme;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
@@ -21,6 +27,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
+use crate::layouts::dict::writer::DictLayoutTypes;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -32,11 +39,24 @@ use crate::sequence::SequentialStreamExt;
 /// API consumers are free to implement this trait to provide new plugin compressors.
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+
+    /// Returns which column data types may use an outer shared dictionary layout when paired with
+    /// this compressor.
+    ///
+    /// Defaults to [`DictLayoutTypes::all()`] for opaque plugins; [`BtrBlocksCompressor`] derives
+    /// the enabled types from its configured dictionary schemes.
+    fn dict_layout_types(&self) -> DictLayoutTypes {
+        DictLayoutTypes::all()
+    }
 }
 
 impl CompressorPlugin for Arc<dyn CompressorPlugin> {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.as_ref().compress_chunk(chunk, ctx)
+    }
+
+    fn dict_layout_types(&self) -> DictLayoutTypes {
+        self.as_ref().dict_layout_types()
     }
 }
 
@@ -52,6 +72,16 @@ where
 impl CompressorPlugin for BtrBlocksCompressor {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.compress(chunk, ctx)
+    }
+
+    fn dict_layout_types(&self) -> DictLayoutTypes {
+        DictLayoutTypes {
+            integers: self.has_scheme(IntDictScheme.id()),
+            floats: self.has_scheme(FloatDictScheme.id()),
+            decimals: self.has_scheme(DecimalDictScheme.id()),
+            utf8: self.has_scheme(StringDictScheme.id()),
+            binary: self.has_scheme(BinaryDictScheme.id()),
+        }
     }
 }
 

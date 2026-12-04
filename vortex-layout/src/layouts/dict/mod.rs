@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod plugin;
-#[allow(dead_code)]
 mod probe;
 mod reader;
 pub mod writer;
