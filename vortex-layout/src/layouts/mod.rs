@@ -11,6 +11,7 @@ use vortex_error::SharedVortexResult;
 
 pub mod buffered;
 pub mod chunked;
+pub(crate) mod columnar;
 pub mod collect;
 pub mod compressed;
 pub mod constant;
