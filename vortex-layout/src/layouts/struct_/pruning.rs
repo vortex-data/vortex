@@ -23,7 +23,7 @@ use vortex_functions::dynamic::DynamicComparison;
 /// Removes masks for `parent_validity` where every original match is preserved.
 ///
 /// Each struct reader owns the mask for its own level.
-pub(super) fn unmask_pruning_filter(
+pub(in crate::layouts) fn unmask_pruning_filter(
     filter: BoundExpression,
     parent_validity: &BoundExpression,
 ) -> VortexResult<BoundExpression> {
