@@ -8,10 +8,14 @@ use std::sync::Once;
 
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
+use vortex::editions::ComponentKind;
+use vortex::editions::EditionSessionExt;
 use vortex::expr::Expression;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_array::ArrayRef;
+use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::Union;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::StructFields;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
@@ -107,6 +111,20 @@ impl WriteSettings {
         }
         options
     }
+
+    /// Whether [`Self::write_options`] can write an array of `dtype`.
+    ///
+    /// A writer that enforces editions rejects array encodings outside the enabled editions. A
+    /// union array is written as a canonical `vortex.union` array, which no edition that the fuzz
+    /// session enables declares yet.
+    pub fn can_write(&self, dtype: &DType) -> bool {
+        self.disable_editions
+            || self.unrestricted
+            || !contains_union(dtype)
+            || SESSION
+                .enabled_component_ids(ComponentKind::Array)
+                .contains(&VTable::id(&Union))
+    }
 }
 
 #[derive(Debug)]
@@ -135,6 +153,9 @@ pub fn file_input(u: &mut Unstructured<'_>) -> arbitrary::Result<(ArrayRef, Writ
     let mut write_settings = WriteSettings::arbitrary(u)?;
     write_settings.disable_editions = false;
     write_settings.unrestricted = false;
+    if !write_settings.can_write(array.dtype()) {
+        return Err(arbitrary::Error::IncorrectFormat);
+    }
     Ok((array, write_settings))
 }
 
@@ -171,4 +192,82 @@ fn struct_has_duplicate_names(struct_dtype: &StructFields) -> bool {
         || struct_dtype
             .fields()
             .any(|dtype| has_duplicate_field_names(&dtype))
+}
+
+fn contains_union(dtype: &DType) -> bool {
+    match dtype {
+        DType::Union(..) => true,
+        DType::Struct(fields, _) => fields.fields().any(|field| contains_union(&field)),
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => contains_union(element),
+        DType::Map(map, _) => {
+            contains_union(&map.key_dtype()) || contains_union(&map.value_dtype())
+        }
+        DType::Extension(ext) => contains_union(ext.storage_dtype()),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arbitrary::Arbitrary;
+    use arbitrary::Unstructured;
+    use vortex_array::dtype::DType;
+    use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
+
+    use super::FuzzFileAction;
+    use super::WriteSettings;
+    use crate::FUZZ_FILE_ARRAY_MAX_LEN;
+    use crate::RUNTIME;
+    use crate::array::arbitrary_array;
+
+    /// The `file_session` input of issue #12820. It decodes to a nullable union array that the
+    /// harness wrote with editions enforced.
+    const UNION_INPUT: &[u8] = &[
+        0x0b, 0xff, 0xcf, 0x00, 0xe9, 0x75, 0x88, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc,
+        0xdc, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc, 0xdc,
+    ];
+
+    #[test]
+    fn file_action_is_writable() -> VortexResult<()> {
+        let Ok(action) = FuzzFileAction::arbitrary(&mut Unstructured::new(UNION_INPUT)) else {
+            return Ok(());
+        };
+        action
+            .write_settings
+            .write_options()
+            .blocking(&*RUNTIME)
+            .write(Vec::new(), action.array.to_array_iterator())?;
+        Ok(())
+    }
+
+    /// `can_write` rejects the union array only when the writer does, so the fuzzers still write
+    /// unions with editions disabled.
+    #[test]
+    fn can_write_matches_the_writer() -> VortexResult<()> {
+        let mut u = Unstructured::new(UNION_INPUT);
+        let array = arbitrary_array(&mut u, 0..=FUZZ_FILE_ARRAY_MAX_LEN)
+            .map_err(|error| vortex_err!("{error}"))?;
+        assert!(matches!(array.dtype(), DType::Union(..)));
+        let settings = WriteSettings::arbitrary(&mut u).map_err(|error| vortex_err!("{error}"))?;
+        for disable_editions in [false, true] {
+            let settings = WriteSettings {
+                disable_editions,
+                unrestricted: false,
+                ..settings
+            };
+            let written = settings
+                .write_options()
+                .blocking(&*RUNTIME)
+                .write(Vec::new(), array.to_array_iterator())
+                .err();
+            assert_eq!(
+                settings.can_write(array.dtype()),
+                written.is_none(),
+                "disable_editions: {disable_editions}, write error: {written:?}"
+            );
+        }
+        Ok(())
+    }
 }
