@@ -27,4 +27,5 @@ vortex-utils = { workspace = true }
 [dev-dependencies]
 hegeltest = { workspace = true }
 rstest = { workspace = true }
+vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-hegel = { workspace = true }
