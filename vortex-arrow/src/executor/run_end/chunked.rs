@@ -15,12 +15,10 @@ use vortex_array::arrays::Masked;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
-use vortex_array::arrays::Slice;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::runend::RunEndArrayExt;
 use vortex_array::arrays::runend::RunEndArraySlotsExt;
-use vortex_array::arrays::slice::SliceArraySlotsExt;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
@@ -29,9 +27,10 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 
-use super::ArrowRunEndChunks;
 use super::ArrowRunEndExportable;
+use super::execute_preserving_runs;
 use super::relative_run_ends;
+use super::without_slices;
 
 #[cfg(test)]
 mod tests;
@@ -57,7 +56,7 @@ pub(super) fn combine_runs(
         if chunk.is_empty() {
             continue;
         }
-        let chunk = chunk.execute_until::<ArrowRunEndChunks>(ctx)?;
+        let chunk = execute_preserving_runs(chunk, ctx)?;
         if let Some(nested) = chunk.as_opt::<Chunked>() {
             pending.extend((0..nested.nchunks()).rev().map(|i| nested.chunk(i).clone()));
         } else {
@@ -137,13 +136,6 @@ fn all_chunks_preserve_runs(chunks: &ChunkedArray) -> bool {
             None => return true,
         }
     }
-}
-
-fn without_slices(mut array: &ArrayRef) -> &ArrayRef {
-    while let Some(slice) = array.as_opt::<Slice>() {
-        array = slice.child();
-    }
-    array
 }
 
 fn append_ends<E>(

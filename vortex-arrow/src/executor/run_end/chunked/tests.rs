@@ -14,12 +14,10 @@ use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-#[cfg(feature = "_test-harness-hegel")]
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DictArray;
-#[cfg(feature = "_test-harness-hegel")]
 use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
@@ -35,7 +33,6 @@ use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::Scalar;
-#[cfg(feature = "_test-harness-hegel")]
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -329,8 +326,53 @@ fn nested_empty_chunks_and_conversion_errors() -> VortexResult<()> {
     Ok(())
 }
 
+#[rstest]
+#[case(0)]
+#[case(usize::MAX / 2)]
+#[case(usize::MAX - 13)]
+fn sliced_masked_constant_exports_runs(#[case] offset: usize) -> VortexResult<()> {
+    let session = VortexSession::empty();
+    let mut ctx = session.create_execution_ctx();
+    let validity = RunEnd::try_new_offset_length(
+        PrimitiveArray::from_iter([3usize, 7, 13].map(|end| (offset + end) as u64)).into_array(),
+        BoolArray::from_iter([true, false, true]).into_array(),
+        offset,
+        13,
+        &mut ctx,
+    )?;
+    let input = MaskedArray::try_new(
+        ConstantArray::new(42i32, 13).into_array(),
+        Validity::Array(validity.into_array()),
+        &mut ctx,
+    )?
+    .into_array()
+    .slice(1..10)?;
+    let target = field(Field::new("values", DataType::Int32, true), DataType::Int32);
+    let output = input.execute_arrow(Some(&target), &mut ctx)?;
+    output.to_data().validate_full()?;
+    let runs = output
+        .as_any()
+        .downcast_ref::<RunArray<Int32Type>>()
+        .unwrap();
+    assert_eq!(runs.run_ends().values(), &[2, 6, 9]);
+    let imported = session.arrow().from_arrow_array(output, &target)?;
+    let expected = PrimitiveArray::from_option_iter([
+        Some(42i32),
+        Some(42),
+        None,
+        None,
+        None,
+        None,
+        Some(42),
+        Some(42),
+        Some(42),
+    ]);
+    vortex_array::assert_arrays_eq!(imported, expected, &mut ctx);
+    Ok(())
+}
+
 #[cfg(feature = "_test-harness-hegel")]
-#[hegel::test(test_cases = 2048)]
+#[vortex_hegel::test(test_cases = 2048)]
 fn masked_chunks_match_row_model(tc: hegel::TestCase) {
     let session = VortexSession::empty();
     let mut ctx = session.create_execution_ctx();
@@ -369,14 +411,30 @@ fn masked_chunks_match_row_model(tc: hegel::TestCase) {
     let mut cuts = tc.draw(gs::vecs(gs::integers::<usize>().max_value(bits.len())).max_size(16));
     cuts.extend([0, bits.len()]);
     cuts.sort_unstable();
+    let fallback = tc.draw(gs::integers::<usize>().max_value(cuts.len()));
     let parts = cuts
         .windows(2)
-        .map(|p| {
-            let part = source.slice(p[0]..p[1]).unwrap();
+        .enumerate()
+        .map(|(i, p)| {
+            let part = if i == fallback {
+                vortex_array::arrays::VarBinArray::from_iter(
+                    bits[p[0]..p[1]]
+                        .iter()
+                        .map(|&b| b.then_some("long string crossing physical chunk boundaries")),
+                    DType::Utf8(Nullable),
+                )
+                .into_array()
+            } else {
+                source.slice(p[0]..p[1]).unwrap()
+            };
             chunks(vec![part], source.dtype()).unwrap()
         })
         .collect();
-    let input = chunks(parts, source.dtype()).unwrap();
+    let input = if tc.draw(gs::booleans()) {
+        chunks(parts, source.dtype()).unwrap()
+    } else {
+        source
+    };
     let end = tc.draw(gs::integers::<usize>().max_value(bits.len()));
     let start = tc.draw(gs::integers::<usize>().max_value(end));
     let target = field(
@@ -387,20 +445,23 @@ fn masked_chunks_match_row_model(tc: hegel::TestCase) {
         ),
         DataType::Int16,
     );
-    let output = input
-        .slice(start..end)
-        .unwrap()
-        .execute_arrow(Some(&target), &mut ctx)
-        .unwrap();
-    output.to_data().validate_full().unwrap();
-    let imported = session.arrow().from_arrow_array(output, &target).unwrap();
     let expected = vortex_array::arrays::VarBinArray::from_iter(
         bits[start..end]
             .iter()
             .map(|&b| b.then_some("long string crossing physical chunk boundaries")),
         DType::Utf8(Nullable),
     );
-    vortex_array::assert_arrays_eq!(imported, expected, &mut ctx);
+    for target in [target, Field::new("value", DataType::Utf8, true)] {
+        let output = input
+            .slice(start..end)
+            .unwrap()
+            .execute_arrow(Some(&target), &mut ctx)
+            .unwrap();
+        output.to_data().validate_full().unwrap();
+        assert_eq!(output.data_type(), target.data_type());
+        let imported = session.arrow().from_arrow_array(output, &target).unwrap();
+        vortex_array::assert_arrays_eq!(imported, expected, &mut ctx);
+    }
 }
 
 #[cfg(feature = "_test-harness-hegel")]

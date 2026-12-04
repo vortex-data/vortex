@@ -218,46 +218,6 @@ fn masked_nonconstant_matches_row_model(tc: TestCase) {
     assert_arrays_eq!(input, expected, &mut ctx);
 }
 
-#[rstest]
-#[case(0)]
-#[case(usize::MAX / 2)]
-#[case(usize::MAX - 13)]
-fn test_sliced_masked_constant_preserves_runs(#[case] offset: usize) -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let validity = RunEnd::try_new_offset_length(
-        PrimitiveArray::from_iter([3usize, 7, 13].map(|end| (offset + end) as u64)).into_array(),
-        BoolArray::from_iter([true, false, true]).into_array(),
-        offset,
-        13,
-        &mut ctx,
-    )?;
-    let input = MaskedArray::try_new(
-        ConstantArray::new(42i32, 13).into_array(),
-        Validity::Array(validity.into_array()),
-        &mut ctx,
-    )?
-    .into_array()
-    .slice(1..10)?;
-    let encoded = input.execute_until::<RunEnd>(&mut ctx)?;
-    assert!(encoded.is::<RunEnd>());
-    assert_arrays_eq!(
-        encoded,
-        PrimitiveArray::from_option_iter([
-            Some(42i32),
-            Some(42),
-            None,
-            None,
-            None,
-            None,
-            Some(42),
-            Some(42),
-            Some(42),
-        ]),
-        &mut ctx
-    );
-    Ok(())
-}
-
 #[test]
 fn test_repeated_probe_preserves_masked_nulls() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();

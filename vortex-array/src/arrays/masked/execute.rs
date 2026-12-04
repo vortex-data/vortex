@@ -7,14 +7,9 @@ use std::sync::Arc;
 
 use vortex_error::VortexResult;
 
-use crate::AnyCanonical;
-use crate::ArrayRef;
-use crate::ArrayView;
 use crate::Canonical;
 use crate::IntoArray;
 use crate::arrays::BoolArray;
-use crate::arrays::Constant;
-use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
 use crate::arrays::ExtensionArray;
 use crate::arrays::FixedSizeBinaryArray;
@@ -22,11 +17,8 @@ use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListView;
 use crate::arrays::ListViewArray;
 use crate::arrays::MapArray;
-use crate::arrays::Masked;
 use crate::arrays::MaskedArray;
 use crate::arrays::PrimitiveArray;
-use crate::arrays::RunEnd;
-use crate::arrays::Slice;
 use crate::arrays::StructArray;
 use crate::arrays::UnionArray;
 use crate::arrays::VarBinViewArray;
@@ -39,74 +31,13 @@ use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::map::MapArrayExt;
 use crate::arrays::map::MapArraySlotsExt;
-use crate::arrays::masked::MaskedArraySlotsExt;
-use crate::arrays::masked::MaskedSlots;
-use crate::arrays::runend::RunEndArrayExt;
-use crate::arrays::runend::RunEndArraySlotsExt;
-use crate::arrays::slice::SliceArraySlotsExt;
 use crate::arrays::struct_::StructArrayExt;
 use crate::arrays::union::UnionArrayExt;
 use crate::arrays::union::UnionArraySlotsExt;
 use crate::arrays::variant::VariantArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::executor::ExecutionCtx;
-use crate::kernel::ExecuteParentKernel;
-use crate::matcher::Matcher;
 use crate::validity::Validity;
-
-#[derive(Debug)]
-pub(super) struct MaskedConstantRuns;
-
-struct EncodedValidity;
-
-impl Matcher for EncodedValidity {
-    type Match<'a> = &'a ArrayRef;
-
-    fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
-        (array.is::<RunEnd>() || array.is::<AnyCanonical>() || array.is::<Constant>())
-            .then_some(array)
-    }
-}
-
-impl ExecuteParentKernel<Constant> for MaskedConstantRuns {
-    type Parent = Masked;
-
-    fn execute_parent(
-        &self,
-        constant: ArrayView<'_, Constant>,
-        parent: ArrayView<'_, Masked>,
-        child_idx: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        if child_idx != MaskedSlots::CHILD {
-            return Ok(None);
-        }
-        let Some(validity) = parent.validity_child() else {
-            return Ok(None);
-        };
-        let mut inner = validity;
-        while let Some(slice) = inner.as_opt::<Slice>() {
-            inner = slice.child();
-        }
-        if !inner.is::<RunEnd>() {
-            return Ok(None);
-        }
-        let validity = validity.clone().execute_until::<EncodedValidity>(ctx)?;
-        let Some(runs) = validity.as_opt::<RunEnd>() else {
-            return Ok(None);
-        };
-        let values = ConstantArray::new(constant.scalar().clone(), runs.values().len())
-            .into_array()
-            .mask(runs.values().clone())?;
-        // SAFETY: Ends, offset, length and physical value count are preserved from the validity runs.
-        Ok(Some(
-            unsafe {
-                RunEnd::new_unchecked(runs.ends().clone(), values, runs.offset(), parent.len())
-            }
-            .into_array(),
-        ))
-    }
-}
 
 /// TODO: replace usage of compute fn.
 /// Apply a validity mask to a canonical array, ANDing with existing validity.
