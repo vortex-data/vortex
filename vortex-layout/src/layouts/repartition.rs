@@ -310,8 +310,8 @@ impl ChunksBuffer {
     }
 }
 
-/// Halves `block`, which holds `nbytes` bytes, by rows until each part holds less than twice
-/// `target` bytes or is a single row.
+/// Halves the canonical `block`, which holds `nbytes` bytes, by rows until each part holds less
+/// than twice `target` bytes or is a single row. The parts are canonical too.
 fn split_oversized(
     block: ArrayRef,
     nbytes: u64,
@@ -323,8 +323,12 @@ fn split_oversized(
         return Ok(vec![block]);
     }
     let mid = block.len() / 2;
-    let left = block.slice(0..mid)?;
-    let right = block.slice(mid..block.len())?;
+    // Slices are lazy, and the child expects canonical blocks.
+    let left = block.slice(0..mid)?.execute::<Canonical>(ctx)?.into_array();
+    let right = block
+        .slice(mid..block.len())?
+        .execute::<Canonical>(ctx)?
+        .into_array();
     let left_bytes = exact_size(&left, ctx)?;
     let right_bytes = nbytes.saturating_sub(left_bytes);
     let mut parts = split_oversized(left, left_bytes, target, ctx)?;
@@ -733,8 +737,8 @@ mod tests {
         let target = target_len as u64;
         let max_row = tc.draw(gs::sampled_from(&[12, 64, 4 * target_len]));
         let lens = tc.draw(gs::vecs(gs::integers::<usize>().max_value(max_row)).max_size(160));
-        let rows = VarBinViewArray::from_iter_bin(lens.iter().map(|&len| vec![b'x'; len]))
-            .into_array();
+        let rows =
+            VarBinViewArray::from_iter_bin(lens.iter().map(|&len| vec![b'x'; len])).into_array();
 
         let mut ctx = SESSION.create_execution_ctx();
         let nbytes = exact_size(&rows, &mut ctx).unwrap();

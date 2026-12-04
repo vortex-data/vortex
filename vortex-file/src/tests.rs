@@ -620,11 +620,9 @@ async fn wide_binary_rows_are_written_in_segments_near_the_block_target() -> Vor
     let rows = (0..NUM_ROWS)
         .map(|_| (0..ROW_BYTES).map(|_| rng.random()).collect::<Vec<u8>>())
         .collect::<Vec<_>>();
-    let array = StructArray::from_fields(&[(
-        "wide",
-        VarBinViewArray::from_iter_bin(&rows).into_array(),
-    )])?
-    .into_array();
+    let array =
+        StructArray::from_fields(&[("wide", VarBinViewArray::from_iter_bin(&rows).into_array())])?
+            .into_array();
 
     let mut buffer = ByteBufferMut::empty();
     let summary = SESSION
@@ -640,7 +638,7 @@ async fn wide_binary_rows_are_written_in_segments_near_the_block_target() -> Vor
         .max()
         .unwrap_or(0);
     assert!(
-        u64::from(largest) < 2 << 20,
+        largest < 2 << 20,
         "the largest segment holds {largest} bytes"
     );
 
