@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! The extension dtype vtable for enums.
+//!
+//! Binds [`Enum`] to the `vortex.enum` extension ID, non-nullable `u32` storage codes, the
+//! [`Claim::Ord`] ordering claim, and `O(1)` scalar unpacking through [`EnumMetadata`].
 
 use vortex_array::dtype::Claim;
 use vortex_array::dtype::Claims;
@@ -63,10 +66,11 @@ impl ExtVTable for Enum {
     ) -> VortexResult<Self::NativeValue<'a>> {
         let code = usize::try_from(storage_value.as_primitive().cast::<u32>()?)?;
         let metadata = ext_dtype.metadata();
+
         metadata.get(code).ok_or_else(|| {
             vortex_err!(
                 "enum code must be less than the variant count {}, got {code}",
-                metadata.len()
+                metadata.len(),
             )
         })
     }
@@ -87,6 +91,7 @@ mod tests {
 
     fn enum_dtype(variants: &[&str]) -> VortexResult<DType> {
         let metadata = EnumMetadata::try_new(variants)?;
+
         Ok(DType::Extension(
             ExtDType::<Enum>::try_new(metadata, Nullability::Nullable)?.erased(),
         ))
@@ -105,19 +110,23 @@ mod tests {
                 .to_string()
                 .contains("enum code must be less than the variant count 3, got 3")
         }));
+
         Ok(())
     }
 
     #[test]
     fn test_display_quotes_variants() -> VortexResult<()> {
         let dtype = enum_dtype(&["a, b", "\"c\""])?;
+
         assert_eq!(dtype.to_string(), r#"vortex.enum["a, b", "\"c\""](u32?)"#);
+
         Ok(())
     }
 
     #[test]
     fn test_enum_holds_ord() -> VortexResult<()> {
         assert!(enum_dtype(&["b", "a"])?.holds(Claim::Ord));
+
         Ok(())
     }
 }

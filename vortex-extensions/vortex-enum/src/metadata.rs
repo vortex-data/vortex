@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Metadata for the enum extension dtype.
+//!
+//! Owns [`EnumMetadata`], its uniqueness and `u32`-bound validation, and its protobuf wire
+//! encoding. Storage dtype and scalar unpacking live in `vtable`.
 
 use std::fmt;
 
 use prost::Message;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_utils::aliases::hash_set::HashSet;
 
@@ -31,6 +34,8 @@ struct EnumMetadataProto {
 /// still change.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EnumMetadata {
+    /// Declared variant names in code order. Every entry is unique and the length fits in `u32`,
+    /// both established at construction by [`validate_variants`].
     variants: Vec<String>,
 }
 
@@ -110,15 +115,18 @@ impl fmt::Display for EnumMetadata {
 
 /// Checks that `variants` fit in `u32` codes and contain no duplicates.
 fn validate_variants(variants: &[String]) -> VortexResult<()> {
-    if u32::try_from(variants.len()).is_err() {
-        vortex_bail!("enum variant count must fit in u32");
-    }
+    vortex_ensure!(
+        u32::try_from(variants.len()).is_ok(),
+        "enum variant count must fit in u32, got {}",
+        variants.len(),
+    );
 
     let mut seen = HashSet::with_capacity(variants.len());
     for variant in variants {
-        if !seen.insert(variant.as_str()) {
-            vortex_bail!("enum metadata contains duplicate variant {variant:?}");
-        }
+        vortex_ensure!(
+            seen.insert(variant.as_str()),
+            "enum variants must be unique, got duplicate {variant:?}",
+        );
     }
 
     Ok(())
@@ -142,6 +150,7 @@ mod tests {
     fn hash_of(value: &impl Hash) -> u64 {
         let mut hasher = DefaultHasher::new();
         value.hash(&mut hasher);
+
         hasher.finish()
     }
 
@@ -158,8 +167,8 @@ mod tests {
 
         let left_metadata = EnumMetadata::try_new(&left).unwrap();
         let right_metadata = EnumMetadata::try_new(&right).unwrap();
-
         let decoded = EnumMetadata::decode(&left_metadata.encode()).unwrap();
+
         assert_eq!(decoded, left_metadata);
         assert_eq!(left_metadata.variants().collect::<Vec<_>>(), left);
         assert_eq!(left_metadata == right_metadata, left == right);
@@ -171,6 +180,7 @@ mod tests {
     #[test]
     fn test_empty_variants_roundtrip() -> VortexResult<()> {
         let metadata = EnumMetadata::try_new(Vec::<&str>::new())?;
+
         assert!(metadata.is_empty());
         assert_eq!(metadata.len(), 0);
         assert_eq!(metadata.variants().len(), 0);
@@ -178,34 +188,41 @@ mod tests {
         let bytes = metadata.encode();
         assert!(bytes.is_empty());
         assert_eq!(EnumMetadata::decode(&bytes)?, metadata);
+
         Ok(())
     }
 
     #[test]
     fn test_proto_wire_bytes() -> VortexResult<()> {
         let metadata = EnumMetadata::try_new(["lo", "hi"])?;
+
         // Field 1, wire type 2 (length-delimited) = 0x0a.
         assert_eq!(
             metadata.encode(),
-            [0x0a, 0x02, b'l', b'o', 0x0a, 0x02, b'h', b'i']
+            [0x0a, 0x02, b'l', b'o', 0x0a, 0x02, b'h', b'i'],
         );
+
         Ok(())
     }
 
     #[test]
     fn test_decode_ignores_unknown_fields() -> VortexResult<()> {
         let mut bytes = EnumMetadata::try_new(["a", "b"])?.encode();
+
         // Append unknown field 2, wire type 0 (varint) = (2 << 3) | 0 = 0x10, value 1.
         bytes.extend_from_slice(&[0x10, 0x01]);
+
         let decoded = EnumMetadata::decode(&bytes)?;
         assert_eq!(decoded.variants().collect::<Vec<_>>(), vec!["a", "b"]);
+
         Ok(())
     }
 
     #[test]
     fn test_try_new_rejects_duplicate_variants() {
         let result = EnumMetadata::try_new(["a", "b", "a"]);
-        assert!(result.is_err_and(|error| error.to_string().contains("duplicate variant")));
+
+        assert!(result.is_err_and(|error| error.to_string().contains("must be unique")));
     }
 
     #[test]
@@ -214,16 +231,18 @@ mod tests {
             variants: vec!["a".to_owned(), "a".to_owned()],
         }
         .encode_to_vec();
+
         let result = EnumMetadata::decode(&bytes);
-        assert!(result.is_err_and(|error| error.to_string().contains("duplicate variant")));
+        assert!(result.is_err_and(|error| error.to_string().contains("must be unique")));
     }
 
     #[rstest]
-    #[case::truncated_varint(&[0x0a, 0x80], "invalid enum metadata protobuf")]
+    #[case::truncated_varint(&[0x0a, 0x80],             "invalid enum metadata protobuf")]
     #[case::truncated_string(&[0x0a, 0x04, b'a', b'b'], "invalid enum metadata protobuf")]
-    #[case::invalid_utf8(&[0x0a, 0x02, 0xff, 0xfe], "invalid enum metadata protobuf")]
+    #[case::invalid_utf8(    &[0x0a, 0x02, 0xff, 0xfe], "invalid enum metadata protobuf")]
     fn test_decode_rejects_malformed(#[case] bytes: &[u8], #[case] expected: &str) {
         let result = EnumMetadata::decode(bytes);
+
         assert!(result.is_err_and(|error| error.to_string().contains(expected)));
     }
 }

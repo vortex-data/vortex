@@ -18,9 +18,10 @@
 //! [`Scalar::default_value`]: vortex_array::scalar::Scalar::default_value
 
 mod metadata;
+pub use metadata::EnumMetadata;
+
 mod vtable;
 
-pub use metadata::EnumMetadata;
 use vortex_array::dtype::session::DTypeSessionExt;
 use vortex_session::VortexSession;
 
