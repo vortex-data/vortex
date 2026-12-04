@@ -148,7 +148,7 @@ impl VTable for LegacyStats {
         session: &VortexSession,
         ctx: &LayoutReaderContext,
     ) -> VortexResult<LayoutReaderRef> {
-        ZonedReader::new_reader(layout, name, segment_source, session, ctx)
+        ZonedReader::try_new(layout, name, segment_source, session, ctx)
     }
 
     /// Unoptimized, the plan reads only its data; the optimizer converts the zone table to the

@@ -61,7 +61,7 @@ impl ZonedReader {
     ///
     /// A layout with a zero zone length or no aggregates has nothing to prune with, so its reader
     /// is the reader of its data child.
-    pub(super) fn new_reader<V: ZoneMapped>(
+    pub(super) fn try_new<V: ZoneMapped>(
         layout: &Layout<V>,
         name: Arc<str>,
         segment_source: Arc<dyn SegmentSource>,
@@ -103,7 +103,7 @@ impl ZonedReader {
 
     /// Get the range of zone IDs containing a row range.
     pub(crate) fn zone_range(&self, row_range: &Range<u64>) -> Range<u64> {
-        // Callers rely on `zone_len > 0`. `new_reader` never constructs a `ZonedReader` for a
+        // Callers rely on `zone_len > 0`. `try_new` never constructs a `ZonedReader` for a
         // zero-length zone map (it reads the data child directly), so this holds by construction.
         debug_assert!(self.zone_len > 0, "zone_len must be > 0");
 
