@@ -29,11 +29,13 @@ use vortex::buffer::buffer;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex::encodings::fastlanes::RLEData;
+use vortex::extension::datetime::TimeUnit;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::scalar::PValue;
 use vortex::scalar::Scalar;
+use vortex::temporal::arrays::TemporalArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::varbin::builder::VarBinBuilder;
@@ -615,5 +617,95 @@ fn test_vortex_scan_v2_matches_v1(#[case] query: &str) -> Result<()> {
     let v2 = query_i64_column(&path, query)?;
 
     assert_eq!(v2, v1);
+    Ok(())
+}
+
+#[test]
+fn test_vortex_scan_zoned_timestamp_filters() -> Result<()> {
+    // Rows 0..5000 at i seconds after 2020-01-01 10:00:00 UTC in America/New_York, with every
+    // row where i % 7 == 3 set to null.
+    let timestamps = PrimitiveArray::from_option_iter(
+        (0..5000i64).map(|i| (i % 7 != 3).then_some(1_577_872_800_000_000 + i * 1_000_000)),
+    );
+    let timestamps = TemporalArray::new_timestamp(
+        timestamps.into_array(),
+        TimeUnit::Microseconds,
+        Some("America/New_York".into()),
+    );
+    let ids = PrimitiveArray::from_iter(0..5000i64);
+    let file = RUNTIME.block_on(write_vortex_file(
+        [("id", ids.into_array()), ("t", timestamps.into_array())].into_iter(),
+    ));
+    let path = file.path().to_string_lossy();
+
+    let cases = [
+        (
+            "SELECT count(*) FROM ? WHERE t >= TIMESTAMPTZ '2020-01-01 10:00:01+00'",
+            4285,
+        ),
+        (
+            "SELECT count(*) FROM ? WHERE t BETWEEN TIMESTAMPTZ '2020-01-01 10:00:01+00' AND TIMESTAMPTZ '2020-01-01 10:00:09+00'",
+            8,
+        ),
+        (
+            "SELECT count(*) FROM ? WHERE t IN (TIMESTAMPTZ '2020-01-01 10:00:01+00', TIMESTAMPTZ '2020-01-01 10:00:05+00')",
+            2,
+        ),
+        (
+            "SELECT count(*) FROM ? WHERE t >= TIMESTAMPTZ '2020-01-01 10:00:01+00' OR id = 0",
+            4286,
+        ),
+        ("SELECT id FROM ? ORDER BY t DESC NULLS LAST LIMIT 1", 4999),
+    ];
+
+    for (query, expected) in cases {
+        assert_eq!(query_i64_column(&path, query)?, vec![expected], "{query}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_vortex_scan_zoned_timestamp_cross_column_and_struct() -> Result<()> {
+    let base = 1_577_872_800_000_000i64;
+    let t1 = TemporalArray::new_timestamp(
+        PrimitiveArray::from_iter([base, base + 2_000_000, base + 4_000_000]).into_array(),
+        TimeUnit::Microseconds,
+        Some("America/New_York".into()),
+    )
+    .into_array();
+    let t2 = TemporalArray::new_timestamp(
+        PrimitiveArray::from_iter([base + 1_000_000, base + 1_000_000, base + 5_000_000])
+            .into_array(),
+        TimeUnit::Microseconds,
+        Some("Europe/London".into()),
+    )
+    .into_array();
+    let t_utc = TemporalArray::new_timestamp(
+        PrimitiveArray::from_iter([base + 1_000_000, base + 1_000_000, base + 5_000_000])
+            .into_array(),
+        TimeUnit::Microseconds,
+        Some("UTC".into()),
+    )
+    .into_array();
+    let nested = StructArray::try_from_iter([("t", t1.clone())])?.into_array();
+    let file = RUNTIME.block_on(write_vortex_file(
+        [("t1", t1), ("t2", t2), ("t_utc", t_utc), ("s", nested)].into_iter(),
+    ));
+    let path = file.path().to_string_lossy();
+
+    let cases = [
+        ("SELECT count(*) FROM ? WHERE t1 < t2", 2),
+        ("SELECT count(*) FROM ? WHERE t1 < t_utc", 2),
+        (
+            "SELECT count(*) FROM ? WHERE s.t >= TIMESTAMPTZ '2020-01-01 10:00:02+00'",
+            2,
+        ),
+    ];
+
+    for (query, expected) in cases {
+        assert_eq!(query_i64_column(&path, query)?, vec![expected], "{query}");
+    }
+
     Ok(())
 }
