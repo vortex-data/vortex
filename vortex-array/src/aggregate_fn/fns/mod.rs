@@ -2,12 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 pub mod all_non_distinct;
-pub mod bounded_max;
-pub mod bounded_min;
 mod fixed_size_bytes;
 pub mod is_constant;
 pub mod is_sorted;
-pub mod max;
-pub mod min;
-pub mod min_max;
 pub mod uncompressed_size_in_bytes;

@@ -24,11 +24,11 @@ use vortex_error::VortexResult;
 
 use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
 use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::min_max::MinMax;
-use vortex_array::aggregate_fn::fns::min_max::MinMaxResult;
-use vortex_array::aggregate_fn::fns::min_max::min_max;
+use crate::max::Max;
+use crate::min::Min;
+use crate::min_max::MinMax;
+use crate::min_max::MinMaxResult;
+use crate::min_max::min_max;
 use crate::sum::Sum;
 
 /// Computes aggregate partials from a [`Widen`]'s child without materializing widened values.

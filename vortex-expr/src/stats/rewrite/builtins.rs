@@ -5,8 +5,8 @@ use vortex_aggregates::all_nan::AllNan;
 use vortex_aggregates::all_non_nan::AllNonNan;
 use vortex_aggregates::all_non_null::AllNonNull;
 use vortex_aggregates::all_null::AllNull;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
 use vortex_aggregates::nan_count::NanCount;
 use vortex_aggregates::null_count::NullCount;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -956,7 +956,7 @@ mod tests {
         assert_eq!(
             stat_expr(
                 &bound,
-                &vortex_array::aggregate_fn::fns::min::Min
+                &vortex_aggregates::min::Min
                     .bind(NumericalAggregateOpts::skip_nans()),
                 &SESSION
             ),
@@ -965,7 +965,7 @@ mod tests {
         assert_eq!(
             stat_expr(
                 &bound,
-                &vortex_array::aggregate_fn::fns::max::Max
+                &vortex_aggregates::max::Max
                     .bind(NumericalAggregateOpts::skip_nans()),
                 &SESSION
             ),

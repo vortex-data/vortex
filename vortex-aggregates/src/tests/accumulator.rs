@@ -32,7 +32,7 @@ use vortex_error::VortexResult;
 use vortex_session::SessionExt;
 use vortex_session::VortexSession;
 
-use vortex_array::aggregate_fn::fns::min::Min;
+use crate::min::Min;
 use crate::sum::Sum;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {

@@ -24,7 +24,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::min_max;
+use vortex_aggregates::min_max;
 use vortex_aggregates::sum;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;

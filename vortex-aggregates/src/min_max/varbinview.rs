@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::AggregateArgs;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::varbinview::BinaryView;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability::NonNullable;
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 use vortex_mask::Mask;
 
 use super::MinMaxPartial;
 use super::MinMaxResult;
-use crate::ExecutionCtx;
-use crate::aggregate_fn::AggregateArgs;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::arrays::VarBinViewArray;
-use crate::arrays::varbinview::BinaryView;
-use crate::dtype::DType;
-use crate::dtype::Nullability::NonNullable;
-use crate::scalar::Scalar;
 
 pub(super) fn accumulate_varbinview(
     args: AggregateArgs<'_, NumericalAggregateOpts>,
@@ -165,17 +165,17 @@ mod tests {
     use rand::SeedableRng;
     use rand::rngs::StdRng;
     use rstest::rstest;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::dtype::Nullability;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use super::*;
-    use crate::IntoArray;
-    use crate::VortexSessionExecute;
-    use crate::aggregate_fn::NumericalAggregateOpts;
-    use crate::aggregate_fn::fns::min_max::min_max;
-    use crate::arrays::VarBinViewArray;
-    use crate::dtype::Nullability;
+    use crate::min_max::min_max;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 

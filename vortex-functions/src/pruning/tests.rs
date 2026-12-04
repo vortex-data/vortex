@@ -130,8 +130,8 @@ impl StatMask {
     fn allows(self, a: &AggregateFnRef) -> bool {
         let bits = self.bits();
         [
-            a.is::<vortex_array::aggregate_fn::fns::min::Min>(),
-            a.is::<vortex_array::aggregate_fn::fns::max::Max>(),
+            a.is::<vortex_aggregates::min::Min>(),
+            a.is::<vortex_aggregates::max::Max>(),
             a.is::<fns::null_count::NullCount>(),
             a.is::<fns::nan_count::NanCount>(),
             a.is::<fns::all_null::AllNull>(),
